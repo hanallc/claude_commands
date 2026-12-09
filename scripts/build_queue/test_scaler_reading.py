@@ -9,10 +9,10 @@ import threading
 import time
 import unittest
 
-from scripts.aws_target.daily_limit import DailyLimitScope
+from scripts.aws_target.daily_limit import DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.gate_pin import GatePin, gate_pin
 from scripts.build_queue import placement
-from scripts.build_queue.scaler_reading import UNAVAILABLE_PROVIDER, ScalerChild, ScalerReadingFailed
+from scripts.build_queue.scaler_reading import UNAVAILABLE_PROVIDER, ScalerChild, ScalerReadingFailed, no_answer_in
 from scripts.production.gate_routes import SuiteMode
 
 # The live reading costs about 0.7 s of CPU time for each mode.
@@ -22,12 +22,17 @@ VIEW_ANSWER_SECONDS = 0.5
 # A live view makes about ten times the blocking calls of a fixture view. After each call, the loop thread waits for
 # the Python lock up to one switch interval. Ten times the default interval gives the fixture view the live wait.
 LIVE_SWITCH_INTERVAL = 0.05
+# A child gets the time limit of one AWS call for each answer.
+ANSWER_LIMIT_SECONDS = 30.0
+# The fake provider never answers a run outside the daily limit, so its child ends at this limit.
+SHORT_ANSWER_LIMIT_SECONDS = 0.5
 
 
 def availability(*, mode: SuiteMode, daily_limit: DailyLimitScope, pin: GatePin
                  ) -> placement.Available | placement.Unavailable:
     """Use CPU time without a pause, as the ledger reading of the real provider does."""
-    _ = daily_limit
+    if isinstance(daily_limit, OutsideDailyLimit):
+        time.sleep(3600)
     if pin.pinned:
         return placement.Unavailable(pin.words())
     if mode is SuiteMode.TARGETED:
@@ -40,7 +45,7 @@ def availability(*, mode: SuiteMode, daily_limit: DailyLimitScope, pin: GatePin
 
 class ScalerChildTests(unittest.TestCase):
     def test_child_gives_each_answer_starts_again_and_ends_on_close(self) -> None:
-        child = ScalerChild(__name__)
+        child = ScalerChild(__name__, answer_limit=lambda: ANSWER_LIMIT_SECONDS)
         try:
             self.assertEqual(child.read(SuiteMode.TARGETED), placement.TemporaryExclusion(TARGETED_FULL))
             # The child gets the pin of the run (List 931).
@@ -59,8 +64,25 @@ class ScalerChildTests(unittest.TestCase):
         with self.assertRaises(ScalerReadingFailed):
             _ = child.read(SuiteMode.GATE)
 
+    def test_a_child_without_an_answer_in_the_limit_ends_and_the_next_reading_starts_a_new_child(self) -> None:
+        child = ScalerChild(__name__, answer_limit=lambda: SHORT_ANSWER_LIMIT_SECONDS)
+        try:
+            self.assertEqual(child.read(SuiteMode.TARGETED), placement.TemporaryExclusion(TARGETED_FULL))
+            silent = child.availability.process
+            assert silent is not None
+            started = time.monotonic()
+            with self.assertRaises(ScalerReadingFailed) as failed:
+                _ = child.read(SuiteMode.GATE, OutsideDailyLimit("nate: test"))
+            self.assertLess(time.monotonic() - started, SHORT_ANSWER_LIMIT_SECONDS * 10)
+            self.assertEqual(str(failed.exception), no_answer_in(SHORT_ANSWER_LIMIT_SECONDS))
+            self.assertIsNotNone(silent.poll())
+            self.assertEqual(child.read(SuiteMode.TARGETED), placement.TemporaryExclusion(TARGETED_FULL))
+            self.assertIsNot(child.availability.process, silent)
+        finally:
+            child.close()
+
     def test_provider_without_availability_is_a_temporary_exclusion(self) -> None:
-        child = ScalerChild("scripts.production.gate_routes")
+        child = ScalerChild("scripts.production.gate_routes", answer_limit=lambda: ANSWER_LIMIT_SECONDS)
         try:
             self.assertEqual(child.read(SuiteMode.GATE), placement.TemporaryExclusion(UNAVAILABLE_PROVIDER))
         finally:
@@ -92,7 +114,7 @@ class ScalerChildTests(unittest.TestCase):
             book.observe(ledger.InstanceObservation(now - 3600, 'terminated', 'fixture'))
             with mock.patch.dict(os.environ, {
                     **config_environment(root), 'HOME': str(root), 'BUILD_TARGETS_STATE_DIR': str(root)}):
-                child = ScalerChild(__name__)
+                child = ScalerChild(__name__, answer_limit=lambda: ANSWER_LIMIT_SECONDS)
                 try:
                     expected = aws_gate_spending((), now)
                     self.assertEqual(expected, placement.AllowedHost())
@@ -163,7 +185,7 @@ class ScalerChildTests(unittest.TestCase):
         from scripts.build_queue import admission_client as client
         from scripts.build_queue.admission_test_support import AdmissionFixture
 
-        child = ScalerChild(__name__)
+        child = ScalerChild(__name__, answer_limit=lambda: ANSWER_LIMIT_SECONDS)
         stop = threading.Event()
         readings: list[placement.AllowedHost | placement.TemporaryExclusion | placement.EvidenceNeeded] = []
 
@@ -193,6 +215,37 @@ class ScalerChildTests(unittest.TestCase):
         self.assertFalse(reader.is_alive())
         self.assertEqual([seconds for seconds in answer_seconds if seconds >= VIEW_ANSWER_SECONDS], [])
         self.assertIn(placement.AllowedHost(), readings)
+
+    def test_an_aws_reading_stuck_in_the_pipe_read_does_not_block_the_service_close(self) -> None:
+        from scripts.build_queue.admission_test_support import AdmissionFixture
+
+        child = ScalerChild(__name__, answer_limit=lambda: ANSWER_LIMIT_SECONDS)
+        failures: list[ScalerReadingFailed] = []
+
+        def read_stuck() -> None:
+            try:
+                # The fake provider never answers a run outside the daily limit.
+                _ = child.read(SuiteMode.GATE, OutsideDailyLimit("nate: test"))
+            except ScalerReadingFailed as error:
+                failures.append(error)
+
+        with AdmissionFixture() as fixture:
+            fixture.server.scaler_reader = child
+            reader = threading.Thread(target=read_stuck, name="placement-evidence-aws", daemon=True)
+            reader.start()
+            deadline = time.monotonic() + READING_CPU_SECONDS * 10
+            while child.availability.process is None or not child.availability.lock.locked():
+                self.assertLess(time.monotonic(), deadline, "the AWS reading did not start")
+                time.sleep(0.01)
+            process = child.availability.process
+            started = time.monotonic()
+            fixture.server.close()
+            seconds = time.monotonic() - started
+            reader.join(timeout=READING_CPU_SECONDS * 10)
+        self.assertLess(seconds, READING_CPU_SECONDS * 10)
+        self.assertFalse(reader.is_alive())
+        self.assertIsNotNone(process.poll())
+        self.assertEqual(len(failures), 1)
 
 
 if __name__ == "__main__":

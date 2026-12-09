@@ -90,7 +90,8 @@ class VerifyTokenWaitFixture(unittest.TestCase):
 
     def build_fixture(self) -> None:
         _ = (self.root / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev=on\n"
+            + f"lanes.natedev.fixture=99\nlanes.natedev.{self.root.name.lower()}=99\n"
             + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         home = self.root / "home"
         home.mkdir()
@@ -291,7 +292,8 @@ esac
                                 env=verify_test_environment(), capture_output=True, text=True, check=True)
         for line in result.stdout.splitlines():
             parts = line.split()
-            if len(parts) != 3 or parts[2].startswith("Z"):
+            # A zombie shows Z, then X for a short time while its parent reaps it. Neither runs.
+            if len(parts) != 3 or parts[2][:1] in ("Z", "X"):
                 continue
             pid = int(parts[0])
             if int(parts[1]) == group or self.session_of(pid) == group:
@@ -472,10 +474,12 @@ esac
         original_provider = admission.server.host_probe
         if wait_status == 75:
             _ = (self.root / "build_targets.conf").write_text(
-                "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-                + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac-settings\n" + UNREACHABLE_WAIT_FIXTURE)
+                "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev=on\n"
+                + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac-settings\nenabled.mac=on\n"
+                + f"lanes.mac.{self.root.name.lower()}=1\nlanes.natedev.{self.root.name.lower()}=99\n"
+                + "lanes.natedev.fixture=99\n" + UNREACHABLE_WAIT_FIXTURE)
             _ = write_config_fixture(self.root / "mac-settings",
-                f"offload=on\nlinux_only.{self.root.name}=\n", template="mac_test")
+                f"linux_only.{self.root.name}=\n", template="mac_test")
             from scripts.direct.verify_step_routes_test_support import RUNNER
 
             runner = self.root / "held-mac-runner.py"

@@ -8,9 +8,12 @@ kept for a manual removal list: <path> (<tool>, <reason>)
 
 Examples: a lint copy under `<target>/package/verify-lint-copy*`, a gate checkout, a scratch folder.
 
+This procedure does not apply to a numbered copy (`/build/<repo>/<unit>/<N>`) or to its lock and lease files.
+Remove those only with `copies.py remove --copy <path>` (see [Repository copies](copies.md)).
+
 ## When it applies
 
-This procedure applies only after nate answers who gives the yes for a removal. Until then, the hold of 2026-11-21 09:19 EST stays: remove no kept folder, by hand or by script. Keep all kept folders on disk.
+This procedure applies when nate or a showrunner gives the yes. A showrunner approves a written list of exact paths. Each path on the list must lose no work: it has no uncommitted change, and each commit in it is on main. A path that fails this check goes to nate for review.
 
 ## The four checks
 

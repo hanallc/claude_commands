@@ -29,6 +29,7 @@ from tempfile import TemporaryDirectory
 from typing import BinaryIO, Literal, NotRequired, TypedDict, cast
 import zlib
 
+from scripts.alerts import switch
 from scripts.build_targets import target_config
 from scripts.lib import conf, file_lock
 from scripts.lib.atomic_file import sync_folder, temporary_target
@@ -54,6 +55,8 @@ SECRET_PATTERNS = (
 SECRET_SCAN_OVERLAP = 20
 READ_BLOCK_SIZE = 1024 * 1024
 SHA256 = re.compile(r"[0-9a-f]{64}")
+# The State backup failed row on the Alerts page (scripts/alerts/registry.py).
+ALERT = 28
 ALERT_KEY = "state-backup:aws"
 ALERT_SENDER = "state-backup"
 
@@ -367,14 +370,23 @@ def run(state: Path) -> int:
             except OSError:
                 print("state_backup: cannot record the pending alert", file=sys.stderr)
                 reason += "\nA later successful run cannot retire this alert."
-            push = push_texts.render("alert.blocked", sender=ALERT_SENDER, title="AWS state backup failed",
-                                     action="Check the state backup service log on natedev.", body=reason)
-            _ = notify(push_texts.user_send_argv(push, key=ALERT_KEY, self_clearing=True, send_script=send_script))
+            if switch.allowed(ALERT):
+                push = push_texts.render("alert.blocked", sender=ALERT_SENDER, title="AWS state backup failed",
+                                         action="Check the state backup service log on natedev.", body=reason)
+                _ = notify(push_texts.user_send_argv(push, key=ALERT_KEY, self_clearing=True, send_script=send_script))
             return 1
         if not alert.is_symlink() and alert.is_file() and notify(session_send.send_argv(
                 "retire", "--to", "user", "--from", ALERT_SENDER, "--key", ALERT_KEY, send_script=send_script)):
             alert.unlink(missing_ok=True)
         return 0
+
+
+def archive_checksum(archive: Path) -> str:
+    checksum = checksum_path(archive).read_text(encoding="ascii").rstrip("\n")
+    digest, separator, name = checksum.partition("  ")
+    if not separator or name != archive.name or not SHA256.fullmatch(digest):
+        raise BackupRefused("the SHA-256 file is invalid")
+    return digest
 
 
 def restore(archive: Path, destination: Path, source: Path) -> None:
@@ -386,28 +398,35 @@ def restore(archive: Path, destination: Path, source: Path) -> None:
         raise BackupRefused("the restore folder overlaps the backup source")
     if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
         raise BackupRefused("the restore folder must be empty or absent")
-    checksum = checksum_path(archive).read_text(encoding="ascii").rstrip("\n")
-    digest, separator, name = checksum.partition("  ")
-    if not separator or name != archive.name or not SHA256.fullmatch(digest):
-        raise BackupRefused("the SHA-256 file is invalid")
-    with archive.open("rb") as data:
-        if file_digest(data, "sha256").hexdigest() != digest:
-            raise BackupRefused("the archive SHA-256 does not match")
-        _ = data.seek(0)
+    with verified_archive(archive) as (data, _digest):
         destination.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".restore-", dir=destination.parent) as temporary:
             stage = Path(temporary) / "files"
             stage.mkdir(mode=0o700)
-            try:
-                with gzip.GzipFile(fileobj=data) as decoded:
-                    with tarfile.open(fileobj=decoded, mode="r:") as bundle:
-                        extract_members(bundle, stage)
-                    # Read the gzip footer before publishing the restored files.
-                    while decoded.read(READ_BLOCK_SIZE):
-                        pass
-            except (EOFError, gzip.BadGzipFile, zlib.error, tarfile.ReadError) as error:
-                raise BackupRefused("the archive has invalid or incomplete gzip or tar data") from error
+            extract_archive(data, stage)
             os.rename(stage, destination)
+
+
+@contextmanager
+def verified_archive(archive: Path) -> Generator[tuple[BinaryIO, str]]:
+    digest = archive_checksum(archive)
+    with archive.open("rb") as data:
+        if file_digest(data, "sha256").hexdigest() != digest:
+            raise BackupRefused("the archive SHA-256 does not match")
+        _ = data.seek(0)
+        yield data, digest
+
+
+def extract_archive(data: BinaryIO, stage: Path) -> None:
+    try:
+        with gzip.GzipFile(fileobj=data) as decoded:
+            with tarfile.open(fileobj=decoded, mode="r:") as bundle:
+                extract_members(bundle, stage)
+            # Read the gzip footer before publishing the restored files.
+            while decoded.read(READ_BLOCK_SIZE):
+                pass
+    except (EOFError, gzip.BadGzipFile, zlib.error, tarfile.ReadError) as error:
+        raise BackupRefused("the archive has invalid or incomplete gzip or tar data") from error
 
 
 def extract_members(bundle: tarfile.TarFile, stage: Path) -> None:

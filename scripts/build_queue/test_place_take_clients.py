@@ -14,15 +14,16 @@ from unittest import mock
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records as records
 from scripts.build_queue import first_step, memory_feed, placement, queue_place, test_memory_feed
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, Exchange, GIB, ScriptedTransport, admitted_reply, publish_fixture_view, reply_bytes,
+    AdmissionFixture, Exchange, GIB, ScriptedTransport, admitted_reply, publish_fixture_view, reply_bytes, wait_reply,
 )
-from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON
+from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
 from scripts.build_queue.placement_test_support import local_candidate, placement_request
 from scripts.lib import build_folders
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.message.session_send_test_support import forbid_real_sender
 
 UNIT_LINE = "Replaced: a newer run of queue took the place of this run."
+WITHDRAWN_LINE = "Withdrawn: queue removed this waiting run with queue_place.py withdraw."
 NO_UNIT_LINE = "Replaced: a newer run of this unit took the place of this run."
 OTHER_REASON = "fixture refusal"
 NAMED_REASON = NAMED_MACHINES_RULE + " This run names natedev, and the caller is the unit verify."
@@ -49,6 +50,7 @@ class ReplacedClientTests(unittest.TestCase):
     def test_verify_client_prints_the_replaced_line_once_and_exits_with_its_refusal_status(self) -> None:
         for reason, shown, gate_reason in (
                 (REPLACED_REASON, UNIT_LINE, f"'{UNIT_LINE}'"),
+                (WITHDRAWN_REASON, WITHDRAWN_LINE, f"'{WITHDRAWN_LINE}'"),
                 (OTHER_REASON, f"memory admission check failed ({OTHER_REASON}); step refused", "''")):
             with self.subTest(reason=reason), AdmissionFixture() as fixture:
                 request = queue_request(fixture)
@@ -150,6 +152,87 @@ class ReplacedClientTests(unittest.TestCase):
                 self.assertEqual(str(refused.exception), shown)
                 self.assertEqual(refused.exception.exit_code, 2)
                 self.assertEqual(errors.getvalue(), printed)
+
+
+    def test_a_first_step_carries_its_replaced_runs_to_the_queue(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = queue_request(fixture)
+            configuration = replace(records.read_memory_config(), program_first_peaks={"gate": GIB})
+            replaced = (wire.RunIdentity(4242, "99"),)
+            with mock.patch.object(client, "step_request", return_value=request), \
+                 mock.patch.object(records, "read_memory_config", return_value=configuration):
+                program = first_step._program_request(  # pyright: ignore[reportPrivateUsage]
+                    ["python3", "gate.py", "--tests-only"], fixture.root, request.owner,
+                    CopyQueuePosition(request.episode, request.since),
+                    wire.RunIdentity(request.owner.pid, request.owner.start_time), replaces=replaced)
+                self.assertEqual(program.refresh().identity.replaces, replaced)
+
+class TeamRunsTests(unittest.TestCase):
+    """List 590: the first wait names the other waiting runs of the unit, and a unit withdraws its own run."""
+
+    def test_the_first_wait_names_the_other_waiting_runs_of_the_unit_once(self) -> None:
+        from scripts.build_queue.test_place_take import place_rules, unit_request
+
+        with AdmissionFixture() as fixture:
+            place_rules(fixture)
+            fixture.free(0)
+            fixture.hold_starts()
+            old_run, new_run = fixture.run_owner(), fixture.run_owner()
+            old = unit_request(fixture, old_run)
+            self.assertIsInstance(fixture.server.handle_request(old)[0], wire.Wait)
+            other = replace(unit_request(fixture, fixture.run_owner()), identity=replace(old.identity, unit="other"))
+            self.assertIsInstance(fixture.server.handle_request(other)[0], wire.Wait)
+            fixture.clock.advance(10)
+            reply, = fixture.server.handle_request(unit_request(fixture, new_run))
+            assert isinstance(reply, wire.Wait)
+            viewed, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(viewed, wire.ViewReply)
+            name = f"{old_run.pid}:{old_run.start_time}"
+            expected = ("queue has 1 other waiting run; the line holds 3 waiting steps.\n"
+                        f"  Run {name}: test-affected, place 1. Submit with --replace {name} to keep place 1.\n"
+                        "Remove a waiting run with: queue_place.py withdraw <run id>.\n")
+            output = client.WaitOutput(team_hint=client.TeamRunsHint(new_run))
+            with mock.patch.object(client, "CLOCK", fixture.clock), \
+                 mock.patch.object(client, "view", return_value=viewed.reading), \
+                 redirect_stderr(io.StringIO()) as errors:
+                output(reply)
+                fixture.clock.advance(120)
+                output(reply)
+            self.assertEqual(errors.getvalue().count(expected), 1)
+            self.assertEqual(client.team_runs_lines(viewed.reading.view.waiting, old_run)[1:2],
+                             [f"  Run {new_run.pid}:{new_run.start_time}: test-affected, place 3. " +
+                              f"Submit with --replace {new_run.pid}:{new_run.start_time} to keep place 1."])
+            self.assertEqual(client.team_runs_lines(viewed.reading.view.waiting,
+                                                    wire.RunIdentity(old_run.pid + 1000, "1")), [])
+
+    def test_a_wait_with_no_hint_or_no_service_prints_no_team_lines(self) -> None:
+        reply = wait_reply(records.NeedsMemory())
+        for name, hint in (("no hint", client.NO_TEAM_RUNS_HINT), ("no service", client.TeamRunsHint(wire.RunIdentity(1, "1")))):
+            with self.subTest(name), \
+                 mock.patch.object(client, "view", side_effect=wire.AdmissionUnavailable("fixture")), \
+                 redirect_stderr(io.StringIO()) as errors:
+                client.WaitOutput(team_hint=hint)(reply)
+            self.assertNotIn("Submit with --replace", errors.getvalue())
+
+    def test_withdraw_sends_the_unit_and_prints_its_answer(self) -> None:
+        run = wire.RunIdentity(4242, "99")
+        identity = wire.Identity("session", "queue", "withdraw", "/tree", "queue")
+        cases = ((wire.Ok(), 0, "Withdrawn: run 4242:99 of queue left the line.\n", ""),
+                 (wire.Refused("fixture refusal"), 2, "", "Refused: fixture refusal.\n"))
+        for answer, status, shown, refused in cases:
+            with self.subTest(answer=answer), \
+                 mock.patch.object(client, "step_identity", return_value=identity), \
+                 mock.patch.object(client, "withdraw_run", return_value=answer) as sent, \
+                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(queue_place.main(["withdraw", "4242:99"]), status)
+            sent.assert_called_once_with(run, "queue")
+            self.assertEqual((output.getvalue(), errors.getvalue()), (shown, refused))
+        for arguments in (["withdraw"], ["withdraw", "4242"], ["withdraw", "4242:99", "extra"]):
+            with self.subTest(arguments=arguments), mock.patch.object(client, "withdraw_run") as sent, \
+                 redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(queue_place.main(arguments), 2)
+            sent.assert_not_called()
+            self.assertEqual(errors.getvalue(), queue_place.WITHDRAW_USAGE + "\n")
 
 
 def clock_time(hour: int, minute: int) -> float:

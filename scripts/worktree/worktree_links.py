@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from scripts.lib import session_folder
+from scripts.lib import build_folders, session_folder
 from scripts.lib.transcripts import config_dirs, transcript_paths
 
 
@@ -184,6 +184,30 @@ def conversation_move(session: str, launch: Path) -> ConversationMove:
     return ConversationMove(tuple(steps))
 
 
+@dataclass(frozen=True)
+class ConversationPlaced:
+    moved: bool
+
+
+@dataclass(frozen=True)
+class ConversationKept:
+    reason: str
+
+
+def place_conversation(session: str, launch: Path) -> ConversationPlaced | ConversationKept:
+    """Move a stopped Claude conversation into its launch folder's project before its resume.
+
+    Every Claude resume path calls this. A failure keeps the file in place, because Claude
+    resumes a conversation from any project folder.
+    """
+    try:
+        move = conversation_move(session, launch)
+        move.apply()
+    except (OSError, ValueError) as error:
+        return ConversationKept(next(iter(str(error).splitlines()), type(error).__name__))
+    return ConversationPlaced(bool(move.steps))
+
+
 @dataclass
 class TranscriptMoves:
     folders: tuple[ProjectFolderRename, ...]
@@ -207,7 +231,16 @@ class TranscriptMoves:
         if temp_sources:
             _require_idle_temp_folders(temp_sources)
 
+    def publication_names(self) -> tuple[build_folders.PublicationName, ...]:
+        return build_folders.path_change_names(
+            path for folder in self.folders if folder.kind is _ProjectKind.TEMP
+            for path in (folder.source, folder.destination))
+
     def apply(self) -> None:
+        with build_folders.hold_publication_names(self.publication_names(), extend=True):
+            self._apply()
+
+    def _apply(self) -> None:
         self.require_idle()
         for folder in self.folders:
             folder.require_ready()
@@ -223,6 +256,10 @@ class TranscriptMoves:
             raise
 
     def restore(self) -> None:
+        with build_folders.hold_publication_names(self.publication_names(), extend=True):
+            self._restore()
+
+    def _restore(self) -> None:
         errors: list[str] = []
         while self.applied:
             folder = self.applied.pop()
@@ -235,12 +272,13 @@ class TranscriptMoves:
 
     @contextmanager
     def renaming(self) -> Generator[None]:
-        self.apply()
-        try:
-            yield
-        except BaseException:
-            self.restore()
-            raise
+        with build_folders.hold_publication_names(self.publication_names(), extend=True):
+            self._apply()
+            try:
+                yield
+            except BaseException:
+                self._restore()
+                raise
 
 
 def _require_idle_temp_folders(sources: tuple[Path, ...]) -> None:

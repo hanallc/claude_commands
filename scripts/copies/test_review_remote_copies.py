@@ -4,7 +4,7 @@ from __future__ import annotations
 from scripts.lib.process_supervisor import launch as launch_process
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 import fcntl
 import io
@@ -90,6 +90,13 @@ class RemoteEntryTests(unittest.TestCase):
         _ = ImmutableGitSeed.create(cls.case_root, "main", "Copy Tests", "copy@example.invalid",
                                     {"Cargo.toml": "[workspace]\n", "source.txt": "content\n"})
         cls.case_environment = private_copy_config(cls.case_root).environment
+        registry = Path(cls.case_environment["CONF_DIR"]) / "build_targets.conf"
+        _ = write_config_fixture(registry, "lanes.mac.origin=1\n")
+        # These tests cover the per-unit Mac mirrors, so the Mac keeps the per-unit build folder form.
+        settings = Path(cls.case_environment["CONF_DIR"]) / "build_folders.conf"
+        text = settings.read_text()
+        assert text.count("\nforms.build.mac=per-repository\n") == 1, text
+        _ = settings.write_text(text.replace("\nforms.build.mac=per-repository\n", "\nforms.build.mac=per-unit\n"))
         _ = cls.case_root.rename(cls.case_seed)
 
     def __init__(self, methodName: str = "runTest") -> None:
@@ -297,6 +304,7 @@ class RemoteEntryTests(unittest.TestCase):
         actual.mkdir()
         link = self.root / "linked"
         link.symlink_to(actual, target_is_directory=True)
+        _ = write_config_fixture(conf.path("mac_test"), "mirror_root=~/linked\n")
         mirror = self.mirror_record(path=link / "repository")
         args = mirror_arguments(mirror, "mirror-receive")
         _ = args.command = [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_text('copied')",
@@ -307,6 +315,118 @@ class RemoteEntryTests(unittest.TestCase):
         diagnostic = self.remove_idle_mirrors("alpha")
         self.assertFalse((actual / "repository").exists(), diagnostic)
         self.assertTrue(link.is_symlink())
+
+    def test_mirror_receive_and_remove_refuse_an_alias_outside_the_build_root(self) -> None:
+        build = build_folders.build_root()
+        build.mkdir(parents=True, exist_ok=True)
+        outside = self.root / "outside"
+        outside.mkdir()
+        alias = build / "mirror-alias"
+        alias.symlink_to(outside, target_is_directory=True)
+        setting = conf.path("mac_test")
+        _ = write_config_fixture(setting, "mirror_root=~/outside\n")
+        for operation in ("mirror-remove", "mirror-receive"):
+            self.assertEqual(publish_mirror(self.mirror_record(path=outside / operation)), 0)
+
+        _ = write_config_fixture(setting, f"mirror_root=~/{alias.relative_to(Path.home())}\n")
+        for operation in ("mirror-remove", "mirror-receive"):
+            real_tree = outside / operation
+            payload = real_tree / "payload"
+            record = real_tree / floor_claims.MIRROR_RECORD
+            authority = floor_claims.removal_authority_path(real_tree)
+            _ = payload.write_text("keep")
+            saved = record.read_bytes()
+            _ = authority.write_bytes(saved)
+            for path in (alias / operation, real_tree):
+                with self.subTest(operation=operation, path=path):
+                    args = mirror_arguments(self.mirror_record(path=path), operation)
+                    with self.assertRaisesRegex(build_folders.RemovalTreeChanged, "mirror alias leaves the build root"):
+                        if operation == "mirror-remove":
+                            _ = copies.mirror_remove(args)
+                        else:
+                            _ = copies.mirror_run(args)
+                    self.assertEqual(payload.read_text(), "keep")
+                    self.assertEqual(record.read_bytes(), saved)
+                    self.assertEqual(authority.read_bytes(), saved)
+
+    def test_mirror_setup_entries_keep_an_unconfigured_link_outside_build_untouched(self) -> None:
+        build = build_folders.build_root()
+        mirrors = build / "mirrors"
+        mirrors.mkdir(parents=True)
+        root = str(mirrors.relative_to(Path.home()))
+        _ = write_config_fixture(conf.path("mac_test"), f"mirror_root=~/{root}\n")
+        for entry, alias, relative_tree in (
+            ("receive", mirrors / "receive", "new/repository"),
+            ("wrapper", mirrors / "wrapper", "new/repository"),
+            ("fixed", build / "repository", "mac"),
+        ):
+            with self.subTest(entry=entry):
+                outside = self.root / entry
+                outside.mkdir()
+                alias.symlink_to(outside, target_is_directory=True)
+                tree = alias / relative_tree
+                with mock.patch.object(os, "execvp", side_effect=RuntimeError("started the command")) as start:
+                    with self.assertRaises(OSError):
+                        if entry == "receive":
+                            _ = copies.mirror_run(mirror_arguments(self.mirror_record(path=tree), "mirror-receive"))
+                        elif entry == "wrapper":
+                            sweep.run_after_mac_floor_group(str(tree), ["true"])
+                        else:
+                            sweep.run_after_mac_floor_group(str(tree), ["rsync", "--server", "-rlpc", ".", str(tree)])
+                self.assertEqual(list(outside.iterdir()), [])
+                start.assert_not_called()
+
+    def test_receive_keeps_a_replacement_parent_untouched_before_the_lease(self) -> None:
+        parent = build_folders.build_root() / "mirrors"
+        parent.mkdir(parents=True)
+        held = parent.with_name("held")
+        outside = self.root / "outside"
+        outside.mkdir()
+        tree = parent / "repository"
+        _ = write_config_fixture(conf.path("mac_test"), f"mirror_root=~/{parent.relative_to(Path.home())}\n")
+        hold = build_folders.mac_mirror_hold
+
+        def changed_hold(path: Path, mode: build_folders.MacMirrorHold, *,
+                         removal_parent: build_folders.AuthorizedRemovalParent | None = None,
+                         ) -> AbstractContextManager[int | build_folders.NotInMacMirror]:
+            if not held.exists():
+                _ = parent.rename(held)
+                parent.symlink_to(outside, target_is_directory=True)
+            return hold(path, mode, removal_parent=removal_parent)
+
+        with mock.patch.object(build_folders, "mac_mirror_hold", changed_hold), suppress(OSError):
+            _ = copies.mirror_run(mirror_arguments(self.mirror_record(path=tree), "mirror-receive"))
+        self.assertTrue(held.is_dir())
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_rsync_receiver_keeps_a_replacement_parent_untouched_at_startup(self) -> None:
+        parent = build_folders.build_root() / "mirrors"
+        parent.mkdir(parents=True)
+        held = parent.with_name("held")
+        outside = self.root / "outside"
+        outside.mkdir()
+        tree = parent / "repository"
+        _ = write_config_fixture(conf.path("mac_test"), f"mirror_root=~/{parent.relative_to(Path.home())}\n")
+        receiver = self.root / "rsync"
+        _ = receiver.write_text(f"#!{sys.executable}\n"
+                                + "import sys\nfrom pathlib import Path\n"
+                                + "Path(sys.argv[-1]).mkdir(exist_ok=True)\n"
+                                + "(Path(sys.argv[-1]) / 'payload').touch()\n")
+        receiver.chmod(0o755)
+        args = mirror_arguments(self.mirror_record(path=tree), "mirror-receive")
+        args.command = [str(receiver), "--server", "-rlpc", ".", str(tree)]
+        run = copies.run_mirror_receiver
+
+        def replace_before_launch(command: list[str], descriptors: tuple[int, ...],
+                                  environment: dict[str, str]) -> int:
+            _ = parent.rename(held)
+            parent.symlink_to(outside, target_is_directory=True)
+            return run(command, descriptors, environment)
+
+        with mock.patch.object(copies, "run_mirror_receiver", replace_before_launch):
+            self.assertEqual(copies.mirror_run(args), 0)
+        self.assertTrue((held / "repository/payload").is_file())
+        self.assertEqual(list(outside.iterdir()), [])
 
     def test_standing_checkout_offload_records_and_removes_the_gate_owner(self) -> None:
         with copies.standing("gate-owner", self.source, copies.CommittedSource("HEAD")) as tree:
@@ -461,7 +581,9 @@ class RemoteEntryTests(unittest.TestCase):
         _ = payload.write_text("keep")
         authority = floor_claims.removal_authority_path(self.mirror)
         receive = mirror_arguments(mirror, "mirror-receive")
-        with mock.patch.object(build_folders, "may_remove_folder_tree", return_value=False):
+        lock = self.mirror.with_name(self.mirror.name + ".lock")
+        with lock.open("a") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaisesRegex(copies.CopyError, "guarded removal refused"):
                 _ = copies.mirror_remove(mirror_arguments(mirror, "mirror-remove"))
             self.assertTrue(authority.is_file())
@@ -619,32 +741,39 @@ assert Path(sys.argv[1]).read_text() == 'complete replacement'
         if key in self.interruption_seeds:
             _ = self.restore_interrupted_mirror(original, key)
             return
-        authority = tree.parent / ("." + tree.name + ".copy-removing.json")
+        authority = floor_claims.removal_authority_path(tree)
         receive = mirror_arguments(replace(original, owner="beta", session="beta-session"), "mirror-receive")
-        clear = copies.clear_mirror_content
-        unlink = Path.unlink
+        parent_info = tree.parent.stat()
+        mkdir = os.mkdir
+        write_checked = build_folders.write_checked_removal_text
+        unlink = build_folders.AuthorizedRemovalParent.unlink
 
-        def clear_content(path: Path, pending: dict[str, object]) -> None:
-            clear(path, pending)
-            if stage == "clear":
+        def make_empty_mirror(path: str | Path, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+            mkdir(path, mode, dir_fd=dir_fd)
+            if (stage == "clear" and path == tree.name and dir_fd is not None
+                    and os.path.samestat(os.fstat(dir_fd), parent_info)):
                 raise InterruptedError("receive stopped")
 
-        def write_metadata(path: Path, content: str) -> None:
-            write_text_atomic(path, content)
-            if (stage == "record" and path == tree / ".copy-record.json"
-                    or stage == "marker" and path == tree / ".mac-test-mirror"):
+        def write_metadata(parent: build_folders.AuthorizedRemovalParent, name: str, content: str) -> None:
+            write_checked(parent, name, content)
+            if parent.path == tree and (stage, name) in (
+                    ("record", floor_claims.MIRROR_RECORD), ("marker", floor_claims.MIRROR_MARK)):
                 raise InterruptedError("receive stopped")
 
-        def unlink_authority(path: Path, missing_ok: bool = False) -> None:
-            if stage == "authority" and path == authority:
+        def unlink_authority(parent: build_folders.AuthorizedRemovalParent, name: str) -> None:
+            if stage == "authority" and parent.path == authority.parent and name == authority.name:
                 raise InterruptedError("receive stopped")
-            unlink(path, missing_ok=missing_ok)
+            unlink(parent, name)
 
-        with (mock.patch.object(copies, "clear_mirror_content", side_effect=clear_content),
-              mock.patch.object(copies, "write_text_atomic", side_effect=write_metadata),
-              mock.patch.object(Path, "unlink", autospec=True, side_effect=unlink_authority),
+        with (mock.patch.object(os, "mkdir", side_effect=make_empty_mirror),
+              mock.patch.object(build_folders, "write_checked_removal_text", side_effect=write_metadata),
+              mock.patch.object(build_folders.AuthorizedRemovalParent, "unlink", new=unlink_authority),
               self.assertRaisesRegex(InterruptedError, "receive stopped")):
             _ = copies.mirror_run(receive)
+        self.assertFalse((tree / "leftover").exists())
+        self.assertEqual((tree / floor_claims.MIRROR_RECORD).exists(), stage != "clear")
+        self.assertEqual((tree / floor_claims.MIRROR_MARK).exists(), stage in ("marker", "authority"))
+        self.assertTrue(authority.is_file())
         self.save_interrupted_mirror(original, key)
 
     def test_registered_owner_removes_after_each_receive_recovery_interruption(self) -> None:
@@ -819,7 +948,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
     def admission(self, *, free_gib: float = 200) -> Generator[tuple[offload.ProcessController,
             eligibility.OffloadConfig, offload.OffloadRequest]]:
         settings = self.root / "target.conf"
-        _ = write_config_fixture(settings, "offload=on\n", template="mac_test")
+        _ = write_config_fixture(settings, "", template="mac_test")
         target = target_config.SshTarget("mac", "macos", settings)
         config = eligibility.OffloadConfig(True, eligibility.SshConnectionSettings("host", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS),
                                       1, 1, 1, "1", {"mirror_busy_backoff_s": "120"})
@@ -838,36 +967,62 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
             attempt.answer = offload.read_claim_answer(reply)
             _ = controller.accept_claim_reply(reply)
 
-        def release(current: offload.ProcessController, name: str) -> None:
+        def release(current: offload.ProcessController, name: str, *, deadline: object = None
+                    ) -> offload.ClaimReleaseConfirmed:
+            _ = deadline
             self.assertIs(current, controller)
             identity = current.claim_identity
             if isinstance(identity, claim_state.NoClaimIdentity):
-                return
+                return offload.ClaimReleaseConfirmed()
             args = mac_test.CliArguments()
             args.pid = os.getpid()
             args.target = name
             args.claim_id, args.episode, args.attempt = identity.claim_id, identity.episode, identity.attempt
             _ = mac_test.command_release(args, mac_test.state_paths(name))
             current.claim_identity = claim_state.NO_CLAIM_IDENTITY
+            return offload.ClaimReleaseConfirmed()
+
+        checkout = self.root / "build/repository/mac"
+
+        @contextmanager
+        def hold(current: offload.ProcessController, _settings: eligibility.OffloadConfig,
+                 selected: offload.OffloadRequest, repository: eligibility.KnownRepository
+                 ) -> Generator[copies.RemoteFixedFolder]:
+            self.assertIs(current, controller)
+            self.assertIsInstance(current.claim_identity, claim_state.ClaimIdentity)
+            folder = copies.RemoteFixedFolder(selected.owner, copies.SelectedRepository(repository.name),
+                                             config.host, str(checkout), selected.holder_session)
+            with copies.remote_lease(folder):
+                copies.record_remote_holder(folder)
+                token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(checkout))
+                try:
+                    yield folder
+                finally:
+                    offload.offload_fixed_folder.reset(token)
+                    copies.unregister_remote(folder.host, folder.path)
+                    self.assertEqual(current.fixed_clearance, offload.FixedOffloadClearance.PERMITTED)
+                    current.fixed_clearance = offload.FixedOffloadClearance.CONFIRMED
 
         def stream(arguments: Sequence[str]) -> offload.ReportedMacStatus:
             self.assertIn("mirror-use", arguments[-1])
-            records = copies.owned_remote_mirrors("new-owner")
-            self.assertEqual(len(records), 1)
-            args = mirror_arguments(records[0], "mirror-use")
-            self.assertEqual(copies.mirror_run(args), 0)
+            self.assertEqual([record.path for record in copies.remote_registrations()
+                              if isinstance(record, copies.RemoteFixedFolder) and record.owner == "new-owner"],
+                             [str(checkout)])
             return offload.ReportedMacStatus(0, offload.CleanupKept())
 
-        def mirror_path(repository: eligibility.KnownRepository, target: str = "mac", slot: int = 1) -> str:
+        def claim_lease(_config: eligibility.OffloadConfig, selected: offload.OffloadRequest,
+                        repository: eligibility.KnownRepository) -> copies.RemoteMirror:
             self.assertEqual(repository.name, "repository")
-            self.assertEqual(target, "mac")
-            return str(self.mirror.parent / f"slot-{slot}")
+            self.assertEqual(selected.target, "mac")
+            return replace(self.mirror_record(selected.owner, self.mirror.parent / f"slot-{selected.slot}"),
+                           session=selected.holder_session)
 
         with (
             mock.patch.object(eligibility, "mac_step_eligibility", return_value=eligibility.KnownRepository("repository")),
             mock.patch.object(claim_state, "mac_repository_identity", return_value=replace(mirror, mirror_name="repository")),
             mock.patch.object(target_config, "configured_ssh_target", return_value=target),
-            mock.patch.object(offload, "remote_mirror", side_effect=mirror_path),
+            mock.patch.object(offload, "request_mirror", side_effect=claim_lease),
+            mock.patch.object(offload, "remote_fixed_folder", side_effect=hold),
             mock.patch.object(mac_test, "start_claim_watcher"),
             mock.patch.object(controller, "complete_claim", side_effect=claim),
             mock.patch.object(offload, "copy_tracked_scripts", return_value=True),
@@ -932,7 +1087,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
         for mirror in (first, second):
             self.assertEqual(json.loads((Path(mirror.path) / ".copy-record.json").read_text())["owner"], mirror.owner)
 
-    def test_successful_admission_keeps_the_unselected_slot_owner(self) -> None:
+    def test_fixed_admission_keeps_both_old_mirror_owners(self) -> None:
         first = self.mirror_record("first-owner", self.mirror.parent / "slot-1")
         second = self.mirror_record("second-owner", self.mirror.parent / "slot-2")
         self.assertEqual(publish_mirror(first), 0)
@@ -941,7 +1096,8 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
             result = offload.run_offload(controller, config, request, 0)
         self.assertIsInstance(result, offload.PassedOnMac)
         self.assertEqual(copies.owned_remote_mirrors("second-owner"), [second])
-        self.assertEqual([record.path for record in copies.owned_remote_mirrors("new-owner")], [first.path])
+        self.assertEqual(copies.owned_remote_mirrors("first-owner"), [first])
+        self.assertEqual(copies.owned_remote_mirrors("new-owner"), [])
         self.assertEqual(json.loads((Path(second.path) / ".copy-record.json").read_text())["owner"], "second-owner")
 
     def test_mac_adopts_a_wait_claim_after_leasing_its_mirror(self) -> None:
@@ -976,9 +1132,9 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
         self.assertIsInstance(result, offload.PassedOnMac)
         self.assertEqual(controller.attempt_evidence.slot, 1)
         self.assertEqual(copies.owned_remote_mirrors("unused-owner"), [unused])
-        self.assertEqual([record.path for record in copies.owned_remote_mirrors("new-owner")], [selected.path])
+        self.assertEqual(copies.owned_remote_mirrors("new-owner"), [])
         self.assertEqual(json.loads((Path(unused.path) / ".copy-record.json").read_text())["owner"], unused.owner)
-        self.assertEqual(json.loads((Path(selected.path) / ".copy-record.json").read_text())["owner"], "new-owner")
+        self.assertEqual(json.loads((Path(selected.path) / ".copy-record.json").read_text())["owner"], selected.owner)
 
     def test_refresh_keeps_the_owner_until_the_selected_run_starts(self) -> None:
         mirror = self.mirror_record()
@@ -1066,7 +1222,10 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
     def test_remote_removal_bounds_claim_readers_and_receipt_checks(self) -> None:
         _ = write_config_fixture(conf.path("mac_test"), "mirror_root=~/mirrors\n")
         config = conf.path("copies")
-        _ = write_config_fixture(config, "git_timeout_seconds=8\n")
+        # Keep the 6 s reserve for the sender. A loaded gate can delay the fixture ssh and receiver starts.
+        reply_reserve = 6.0
+        _ = write_config_fixture(config, "git_timeout_seconds=12\n")
+        _ = self.enterContext(mock.patch.object(copies, "MIRROR_REMOVAL_REPLY_RESERVE_SECONDS", reply_reserve))
         allowance = copies.load_config().git_timeout_seconds
         with self.subTest(wait="mixed receiver versions"):
             mirror = self.mirror_record(path=self.root / "wire-test")
@@ -1107,7 +1266,7 @@ def record(name):
     (case / name).write_text(str(os.getpid()))
 
 def hold():
-    time.sleep(12)
+    time.sleep(24 if case.name == "receipt" else 12)
     raise SystemExit(1)
 
 if program == "copies.py" and arguments[1:] and arguments[1] == "mirror-remove":
@@ -1123,7 +1282,7 @@ if os.environ.get("REMOVAL_RECEIVER"):
         reader = "local" if program == "floor_claims.py" else "remote"
         record(reader + ".pid")
         if case.name == "combined":
-            time.sleep(2 if reader == "local" else 4.5)
+            time.sleep(6 if reader == "local" else 9)
         elif case.name == "partial" and reader == "local":
             os.write(1, b'{"repositories":')
             hold()
@@ -1146,15 +1305,21 @@ os.execv(original, [original, *arguments])
         receipt = staff.RetiredUnitCopyCleanup("a" * 32, "natedev", (owner,), (owner,), parent)
         request = staff.RetiredCopyCleanupRequest(owner, receipt.token, receipt.machine)
         staff_file = Path(os.environ["STAFF_FILE"])
-        for name, started, refusal in (
-            ("combined", "remote", "claim evidence unavailable"),
-            ("partial", "local", "claim evidence unavailable"),
-            ("exit", "local", "claim evidence unavailable"),
-            ("record", "remote", "timed out acquiring lock"),
-            ("receipt", "receipt", "staff remote deadline expired"),
-            ("fits", "receipt", ""),
+        # Allow eight times the measured work before the block or the end of a successful removal.
+        # The combined case took 0.963 s of work before the remote reader started, after the local fixture wait.
+        # Its 6 s and 9 s waits together pass 14 s. Each wait alone leaves room for a slow reader.
+        # The record estimate adds 0.342 s from the receipt case to the 1.023 s remote reader start.
+        for name, receiver_seconds, started, refusal in (
+            ("combined", 14, "remote", "claim evidence unavailable"),
+            ("partial", 6, "local", "claim evidence unavailable"),
+            ("exit", 6, "local", "claim evidence unavailable"),
+            ("record", 11, "remote", "timed out acquiring lock"),
+            ("receipt", 17, "receipt", "staff remote deadline expired"),
+            ("fits", 15, "receipt", ""),
         ):
             with self.subTest(wait=name):
+                _ = write_config_fixture(config, f"git_timeout_seconds={receiver_seconds + reply_reserve:g}\n")
+                allowance = copies.load_config().git_timeout_seconds
                 case = self.root / name
                 case.mkdir()
                 tree = self.mirror.with_name(name)

@@ -14,12 +14,15 @@ _CONTRAST_QUOTA = "--error:#ffffff;--warning:#d6d6d6"
 
 _LIGHT = ("--bg:#f6f5f2;--card:#fcfcfb;--line:#dcdad4;--hover:#efede8;--ink:#0b0b0b;--ink-2:#52514e;--ink-3:#66645f;"
           "--filter-selected-bg:#19467f;--filter-selected-ink:#fcfcfb;"
+          "--filled-accent:#2a76d6;--filled-accent-ink:#fff;"
           f"--accent:#2a78d6;--room:#1baf7a;{_LIGHT_QUOTA};--edge:rgb(0 0 0 / 0.18)")
 _DARK = ("--bg:#121211;--card:#1a1a19;--line:#34332f;--hover:#242422;--ink:#f0efec;--ink-2:#c3c2b7;--ink-3:#9a988f;"
          "--filter-selected-bg:#24599a;--filter-selected-ink:#f0efec;"
+         "--filled-accent:var(--accent);--filled-accent-ink:#fff;"
          f"--accent:#3987e5;--room:#199e70;{_DARK_QUOTA};--edge:rgb(0 0 0 / 0.6)")
 _CONTRAST = ("--bg:#000000;--card:#101010;--line:#7c7c7c;--hover:#1c1c1c;--ink:#ffffff;--ink-2:#dedede;--ink-3:#bdbdbd;"
              "--filter-selected-bg:var(--accent);--filter-selected-ink:var(--bg);"
+             "--filled-accent:var(--accent);--filled-accent-ink:var(--bg);"
              f"--accent:#8cd2ff;--room:#eeeeee;{_CONTRAST_QUOTA};--edge:#7c7c7c")
 
 _HC = ':root[data-theme="contrast"]'
@@ -32,7 +35,8 @@ _CONTRAST_RULES = f"""{_HC} a{{color:var(--accent);text-decoration:underline}}
 {_HC} :is(button,summary):is(:hover,:active){{box-shadow:none}}
 {_HC} :is(button,summary):is(:hover,:active):not([aria-pressed=true]){{text-decoration:underline}}
 {_HC} button:disabled{{color:var(--ink-3);opacity:1}}
-{_HC} :is(.list-tell [value="tell"]:enabled,.list-schedule-dialog :is(.primary,[aria-pressed=true]),
+{_HC} :is(.list-tell [value="tell"]:enabled,[data-feedback-form] button[data-suggested],
+.list-schedule-dialog :is(.primary,[aria-pressed=true]),
 [data-later-menu] .primary,[data-later-menu] [aria-selected=true],[data-later-menu] [role=option]:hover,
 [data-later-menu] [role=menuitem]:focus){{color:var(--bg)}}
 {_HC} .list-tell [value="tell"]:disabled{{background:var(--card);border-color:var(--ink-3)}}

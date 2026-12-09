@@ -2,13 +2,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 import json
 import re
 import subprocess
-from typing import Protocol, cast, final, get_args
-
-from scripts.aws_target import ledger
+from typing import Protocol, cast, final
 
 
 class AwsExecutor(Protocol):
@@ -60,14 +57,6 @@ def aws_error_code(error: AwsUnavailable, *, first_attempt_of: str = '', allow_s
     return match['code']
 
 
-@dataclass(frozen=True)
-class InstanceEvidence:
-    instance_id: str
-    generation: str
-    state: ledger.InstanceState
-    observed_at: int
-
-
 @final
 class AwsCli:
     def __init__(self, profile: str, region: str, timeout_s: float,
@@ -108,20 +97,3 @@ class AwsCli:
                 return
             raise
         raise AwsUnavailable(f'{operation}: expected a dry-run response')
-
-    def observe(self, instance_id: str, now: int) -> InstanceEvidence:
-        row = self.call('describe-instances', '--instance-ids', instance_id)
-        try:
-            reservations = cast(list[dict[str, object]], row['Reservations'])
-            instances = [instance for reservation in reservations
-                         for instance in cast(list[dict[str, object]], reservation['Instances'])]
-            if len(instances) != 1 or instances[0].get('InstanceId') != instance_id:
-                raise AwsUnavailable('instance identity does not match')
-            instance = instances[0]
-            state = cast(dict[str, object], instance['State']).get('Name')
-            generation = instance.get('LaunchTime')
-            if state not in get_args(ledger.InstanceState) or state == 'unknown' or not isinstance(generation, str) or not generation:
-                raise AwsUnavailable('instance lifecycle evidence is incomplete')
-            return InstanceEvidence(instance_id, f'{instance_id}:{generation}', cast(ledger.InstanceState, state), now)
-        except (KeyError, TypeError, AttributeError, IndexError) as error:
-            raise AwsUnavailable('instance lifecycle reply is malformed') from error

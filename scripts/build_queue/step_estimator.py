@@ -301,9 +301,29 @@ def anonymous_history_rows(path: Path, window: HistoryWindow | AllHistoryRows = 
     return store.locked_rows_in_order(path, reached, may_match)
 
 
+def gpu_trial_root() -> Path:
+    """The folder that holds each GPU trial and its exported source."""
+    return Path.home() / ".local/state/gpu-size-trial"
+
+
+@dataclass(frozen=True)
+class AllFolders:
+    """The program history holds rows of every folder."""
+
+
+ALL_FOLDERS = AllFolders()
+
+
+def program_history_folder(profile: ProgramProfile) -> Path | AllFolders:
+    """A GPU trial build reads only the builds of GPU trials, never the Cargo builds of a repository."""
+    trial = gpu_trial_root()
+    return trial if Path(profile.worktree).is_relative_to(trial) else ALL_FOLDERS
+
+
 def program_peak_estimate(program: str, host: str, now: datetime, root: Path,
                           first_peak_bytes: int, *,
-                          share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE
+                          share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE,
+                          folder: Path | AllFolders = ALL_FOLDERS
                           ) -> MeasuredProgramPeak | FirstProgramPeak:
     """Read one program's peak history, without using cargo estimates."""
     cutoff = now - timedelta(days=HISTORY_DAYS)
@@ -312,6 +332,9 @@ def program_peak_estimate(program: str, host: str, now: datetime, root: Path,
                                       window=HistoryWindow(host, (program,), cutoff)):
         try:
             if row.get("host") != host or row.get("step") != program:
+                continue
+            worktree = row.get("worktree")
+            if isinstance(folder, Path) and not (isinstance(worktree, str) and Path(worktree).is_relative_to(folder)):
                 continue
             peak, ended = row.get("anon_peak_bytes"), row.get("ended_at")
             if not isinstance(peak, int) or peak <= 0 or not isinstance(ended, str):
@@ -1007,7 +1030,8 @@ def step_estimate(argv: list[str], cwd: str, profile: InferFromArgv | StepProfil
         if not sizing.estimated_at or estimate_time.timestamp() - sizing.estimated_at >= policy.timing.estimate_refresh_seconds:
             profile = replace(profile, sizing=replace(sizing,
                 estimate=program_peak_estimate(profile.program, store.host_name(), estimate_time, root,
-                                               sizing.first_peak_bytes, share_percent=share_percent),
+                                               sizing.first_peak_bytes, share_percent=share_percent,
+                                               folder=program_history_folder(profile)),
                 estimated_at=estimate_time.timestamp()))
     elif isinstance(profile, StepProfile) and profile.estimated_at and estimate_time.timestamp() - profile.estimated_at >= policy.timing.estimate_refresh_seconds:
         profile = InferFromArgv()

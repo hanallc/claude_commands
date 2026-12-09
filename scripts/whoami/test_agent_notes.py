@@ -522,7 +522,7 @@ class AgentNotesTests(unittest.TestCase):
             return {"claudeAiOauth": {"accessToken": "fixture"}}
 
         def usage_response(request: urllib.request.Request, *, timeout: int) -> io.BytesIO:
-            self.assertEqual(request.full_url, "https://api.anthropic.com/api/oauth/usage")
+            self.assertEqual(request.full_url, "https://api.anthropic.com/api/oauth/usage?cedar_ember=1")
             self.assertEqual(timeout, 15)
             return io.BytesIO(json.dumps({"seven_day": {
                 "utilization": 25, "resets_at": self.future.isoformat()}}).encode())
@@ -1416,7 +1416,7 @@ class AgentNotesTests(unittest.TestCase):
         refused_at = self.now - timedelta(seconds=3)
         with (patch.object(sys, "argv", ["agent_notes.py", "blocked", str(self.root / ".codex"),
                   "workers@example.invalid", "codex 1", "--window", "five_hour", "--refused-at", refused_at.isoformat()]),
-              patch.object(agent_notes, "blocked", return_value=[]) as blocked,
+              patch.object(agent_notes, "blocked", return_value=quota_alert.RefusalRecordedAndRouted([])) as blocked,
               patch.object(note_file, "read_notes", return_value=[])):
             agent_notes.main()
         blocked.assert_called_once()
@@ -1428,7 +1428,7 @@ class AgentNotesTests(unittest.TestCase):
     def test_blocked_cli_missing_time_has_explicit_unknown_refusal_time(self) -> None:
         with (patch.object(sys, "argv", ["agent_notes.py", "blocked", str(self.root / ".codex"),
                   "workers@example.invalid", "codex1"]),
-              patch.object(agent_notes, "blocked", return_value=[]) as blocked,
+              patch.object(agent_notes, "blocked", return_value=quota_alert.RefusalRecordedAndRouted([])) as blocked,
               patch.object(note_file, "read_notes", return_value=[])):
             agent_notes.main()
         self.assertEqual(blocked.call_args.kwargs["refused_at"], quota_alert.RefusalTimeUnknown())
@@ -1437,7 +1437,7 @@ class AgentNotesTests(unittest.TestCase):
     def test_blocked_cli_converts_stopped_worker_at_the_argument_boundary(self) -> None:
         with (patch.object(sys, "argv", ["agent_notes.py", "blocked", str(self.root / ".codex"),
                   "workers@example.invalid", "codex1", "--stopped", "own-director", "impl"]),
-              patch.object(agent_notes, "blocked", return_value=[]) as blocked,
+              patch.object(agent_notes, "blocked", return_value=quota_alert.RefusalRecordedAndRouted([])) as blocked,
               patch.object(note_file, "read_notes", return_value=[])):
             agent_notes.main()
         blocked.assert_called_once()
@@ -1568,8 +1568,7 @@ class AgentNotesTests(unittest.TestCase):
         _ = agent_notes.write_note(workers, {"role": ("worker",)}, stamp={"date_modified": "fixture"})
         stamp = self.now.isoformat(timespec="seconds")
         episode: quota_alert.Episode = {"since": stamp, "last": {}}
-        state: quota_alert.State = {"episodes": {"codex1": episode.copy()},
-                                    "fallback": quota_alert.NoCodexQuotaFallback()}
+        state: quota_alert.State = {"episodes": {"codex1": episode.copy()}}
         workers_report = Report("Codex", problem="Account unavailable", source=CodexHomeSource(selected))
         spare_report = Report("Codex", email="spare@example.com", source=CodexHomeSource(default),
             quotas=[Quota("Weekly", 95, self.future)], credit_balance="23")
@@ -2225,6 +2224,41 @@ class AgentNotesTests(unittest.TestCase):
         ]})
         self.assertEqual(history.weekly, {})
         self.assertEqual(history.credits, {})
+
+    def test_claude_fable_history_keeps_shared_and_fable_only_readings(self) -> None:
+        from scripts.whoami import run_out
+
+        login = "fable@example.invalid"
+        note = self.note("claude1.md", login)
+        weekly = Quota("Weekly", 40, self.future)
+        legacy = Report("Claude", email=login, quotas=[weekly])
+        _ = apply_quota_and_write([note], legacy, self.now)
+        for minute, used, quotas in ((5, 57, [weekly]), (10, 58, [])):
+            fable = agent_accounts.claude_fable_weekly({"limits": [{
+                "kind": "weekly_scoped", "scope": {"model": {"display_name": agent_accounts.FABLE_SCOPE_MODEL}},
+                "percent": used, "resets_at": self.future.isoformat(), "is_active": True,
+            }]})
+            report = Report("Claude", email=login, quotas=quotas, weekly_fable=fable)
+            _ = apply_quota_and_write([note], report, self.now + timedelta(minutes=minute))
+        _ = apply_quota_and_write([note], legacy, self.now + timedelta(minutes=15))
+
+        path = self.root / "readings.jsonl"
+        records = [cast(object, json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(records, [
+            {"account": "claude1", "at": self.now.isoformat(), "remaining": 60},
+            {"account": "claude1", "at": (self.now + timedelta(minutes=5)).isoformat(),
+             "remaining": 60, "fable_remaining": 43, "fable_reset": self.future.isoformat()},
+            {"account": "claude1", "at": (self.now + timedelta(minutes=10)).isoformat(),
+             "fable_remaining": 42, "fable_reset": self.future.isoformat()},
+            {"account": "claude1", "at": (self.now + timedelta(minutes=15)).isoformat(), "remaining": 60},
+        ])
+        history = run_out.read_account_history(path)
+        self.assertEqual(history.weekly["claude1"], [
+            run_out.Reading(self.now + timedelta(minutes=minute), 40) for minute in (0, 5, 15)])
+        self.assertEqual(history.fable["claude1"], [
+            run_out.FableReading(run_out.Reading(self.now + timedelta(minutes=5), 57), self.future),
+            run_out.FableReading(run_out.Reading(self.now + timedelta(minutes=10), 58), self.future),
+        ])
 
     def test_codex_reading_omits_absent_or_non_numeric_credit_balance(self):
         absent = self.note("codex1.md", "a@example.com")

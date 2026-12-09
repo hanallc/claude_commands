@@ -1,12 +1,12 @@
 ---
-description: Show an image to the user on the console Images page.
+description: Show an image to the user on the console Mockups page.
 argument-hint: "<image path> <title> | <before path> <after path> <title> | <image path> <name>... <title>"
 ---
 
 # Show image
 
 Use this when the user must look at an image: before and after shots of a page change, a screen defect, or a chart.
-Register the image on the console Images page and give the user the image's own link.
+Register the image on the console Mockups page and give the user the image's own link.
 A file path alone is not something the user can view.
 
 An image for the user's review is one dark mode shot at desktop width.
@@ -40,15 +40,23 @@ Check the light mode and phone width yourself when the change needs them.
    - The command accepts `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp` files.
    - It copies the images, so you can delete the source files after it prints `registered`.
 4. Give the user the `Image link:` that the command prints for each image, pair or sequence. Write it as the full URL in plain text, never as a Markdown link or a wikilink.
-   It opens the Images page at that image.
+   It opens the Mockups page at that image.
    In a notice to a showrunner, give the same links and the image ids.
 
 The page shows the oldest image first, and a new image goes to the end.
 The user answers on an image, pair or sequence with **Approved** or **Send Feedback**, and both can carry feedback.
 **Send Feedback** means the image is not approved; the first line of its message ends with `your image is not approved. The feedback follows.`
-The answer arrives as a message that starts `From the user (via the Images page):`.
+The answer arrives as a message that starts `From the user (via the Mockups page):`.
 For a linked item, the server saves the answer in the List log and sends it to the producer too.
-Act on it as on the user's words. Then delete the image with the command in the message.
+Act on it as on the user's words.
+**Send Feedback** asks for a new picture unless the feedback asks you to skip it.
+If other words imply a change, change the mockup and send the new picture with your answer.
+Send text alone only when nothing changes.
+Send the new picture the same way as the first one; for a List item, it goes to the item's producer first.
+Put the link of the new picture in the answer text.
 Answer **Ask question** with `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py answer --id <image> --question Q<n> --text "<answer>"`; keep the image for the user.
+The same rule applies: a question that implies a change gets the new picture with the answer.
 An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 To remove your own image, run `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id <id>`.
+The command creates the empty `removed_from_mockups` file in the picture folder.
+The command keeps the picture files. Links in items still open the picture.

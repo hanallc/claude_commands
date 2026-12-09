@@ -84,7 +84,7 @@ The other four subcommands use the same envelope. `queue` returns ordered ticket
 
 | Input | Cache key | Read |
 | --- | --- | --- |
-| Rust blob facts (tokens, declarations, names, modules, code identity) | blob id + reader version | One time ever. Blobs are immutable, so the entry never goes stale. |
+| Rust blob facts (tokens, declarations, names, modules, code identity) | none | Parsed again from the Git blob on each request. Since `s6-facts` (2026-12-02), no store keeps them: parsing again is faster than reading a stored reading. |
 | Tree membership, ignores, manifests | tree id | One time per tree. One manifest reader and one ignore reader. |
 | Rule catalog and rule metadata | rule pin set | One time per request. |
 | Decision files | path + blob id | One time per request. |
@@ -104,15 +104,18 @@ A wrong stored answer is worse than a slow answer. So the key holds every input 
 | Ledger version | Tickets, findings, approvals, judgments, sync, reservations held in the ledger | SQLite triggers (below) |
 | Decision digest | The decision files `next` reads (approval and open state). They live in hanadocs and can have open changes, so the key holds a hash of their bytes, not a commit. | the decision writers |
 | State digest | The `--state` file: board reservations and other units' dirty paths | the adapter |
-| Reader version | Fact output. A hash of the fact source files, made at build time. | the build |
 | Program version | Selection code and reply schema. A hash of the whole `cargo-style` source, made at build time. The Python reader client checks the installed crate version and protocol. | the build |
 | Unit | The unit asked about | the request |
 
-Facts are keyed by the reader version only, so a selection change keeps every fact. Derived rows and stored answers use the program version.
+Derived rows and stored answers use the program version. Facts have no stored rows, so they need no key (`s6-facts`, 2026-12-02).
 
-The ledger version: one row in a new ledger table, `ledger_revision`. A trigger on each table that `next` reads adds one to it on each insert, update and delete. A trigger is in the schema, so every writer changes the version, and no code path can forget it. `PRAGMA data_version` does not serve: it is local to one connection and is not stored.
+The ledger version: one row in a new ledger table, `ledger_revision`. A trigger on each ledger table except the Python refill memo tables gives it a new random value on each insert, update and delete. A random value, not a count, also changes when an older copy replaces the ledger and is written again. A trigger is in the schema, so every writer changes the version, and no code path can forget it. `PRAGMA data_version` does not serve: it is local to one connection and is not stored.
 
-Decision files are read every request (they are small). Their hash costs one read, which the request does anyway. The worktree is never read, so open changes in a worktree cannot make an answer stale.
+Decision files are read every request (they are small). Their hash costs one read, which the request does anyway.
+
+The S5 `next` reads more than this table names (style-unit, 2026-12-01): a snapshot of dirty reserved paths in the unit worktree for checkpoint pairs, the staff record (over `ssh` on the Mac), review-folder proposals, the held file, rule texts, approvals, the rename policy, crate manifests, the ripgrep configuration and the pushed style branch and peer branches. So `s6-answers` stores a checked answer, not an answer under a fixed key. The key holds the unit, the `--state` bytes, the program version, the ledger version, the rule catalog digest and the global mend configuration. The answer row also records each commit resolution and the sha256 of each outside file that the answer read. A hit checks each recorded input again. An answer that read a worktree snapshot is not stored.
+
+`s6-partitions` (style-unit, 2026-12-02, cargo-liner e7d8e7ce0) adds three things. First, one follow memo for each followed finding. A hit at a new tip replays only the changed paths, and each hit confirms every stored read again. Second, the whole answer records the staff record as its `DecisionStaff` projection (id, kind, parent, name, current session, document path and machine), not as the bytes of `staff.json`. So an unrelated staff change keeps the hit. Third, the proposal history is keyed by resolved commit ids and the attribute and diff settings. Rule: each memo gives the same reply as a full recalculation, or it is a miss. Measured on natedev at load 20 to 30, release build: hit 0.56 s, after one unit commit 2.87 s, full recalculation 28.2 s.
 
 ## Where the cache lives
 

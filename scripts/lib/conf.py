@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
 from importlib import import_module
+import json
 import math
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast
 
 from scripts.lib import conf_reads
+from scripts.lib.conf_reads import RECOVERY_REPOSITORY_FALLBACK_ENV as RECOVERY_REPOSITORY_FALLBACK_ENV
 
 
 if TYPE_CHECKING:
@@ -32,9 +34,11 @@ if TYPE_CHECKING:
 
 _LIMIT_PREFIXES = ("# whole:", "# range:", "# one of:", "# agent:")
 _CONF_WHITESPACE = " \t\n\v\f\r"
+RECOVERY_COMMITS_ENV = "CLAUDE_CONFIG_RECOVERY_COMMITS"
 
 
 _warning_sink: ContextVar[Callable[[str, bool], None] | None] = ContextVar("configuration_warning_sink", default=None)
+_defer_path_record: ContextVar[bool] = ContextVar("defer_config_path_record", default=False)
 
 
 def _print_warning(message: str) -> None:
@@ -261,6 +265,7 @@ class ConfigRead:
                 try:
                     settings, _ = _read_repository(self.file, repository)
                     value, _ = read_key(settings)
+                    conf_reads.unresolved_input(recovery=True)
                     return RecoveredValue(value, reason)
                 except _MissingKey as error:
                     if conf_reads.shift_reads_enabled():
@@ -397,6 +402,7 @@ class ConfigRead:
             try:
                 repository = _repository_path(self.file)
                 settings, _ = _read_repository(self.file, repository)
+                conf_reads.unresolved_input(recovery=True)
                 return settings.copy()
             except (OSError, UnicodeError):
                 pass
@@ -427,6 +433,12 @@ def read_bytes(source: Path) -> ConfigurationBytes:
         return ConfigurationBytes(stream.read(), stamp)
 
 
+def _read_config_input(stem: str, source: Path) -> ConfigurationBytes:
+    snapshot = read_bytes(source)
+    conf_reads.record_input(stem, source, snapshot.data)
+    return snapshot
+
+
 def _live_stem(file: str | Path) -> str | Path:
     """Use the stem of an active .conf path for repository recovery."""
     if isinstance(file, Path) and file.suffix == ".conf" and file.expanduser().parent.resolve() == directory().resolve():
@@ -436,20 +448,28 @@ def _live_stem(file: str | Path) -> str | Path:
 
 def read(file: str | Path, *, load: Callable[[Path], ConfigurationBytes] | None = None) -> ConfigRead:
     """Read and parse the live file once; resolve faults when a setting is used."""
-    return _read_file(_live_stem(file), path(file), load=load)
+    return _read_file(_live_stem(file), _read_path(file), load=load)
 
 
 def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], ConfigurationBytes] | None = None,
                fixture_stem: str | None = None) -> ConfigRead:
-    repository_allowed = "CONF_DIR" not in os.environ
+    repository_allowed = not _uses_directory_override()
     stamp: ConfigurationStamp | UnstampedConfiguration = UnstampedConfiguration.UNSTAMPED
+    recording = conf_reads.input_enabled()
     try:
         if fixture_stem is not None:
             settings, stamp = _read_repository(fixture_stem, source)
             return ConfigRead(file, source, settings.copy(), repository_allowed, stamp)
-        if load is not None:
-            snapshot = load(source)
-            stamp = snapshot.stamp
+        if load is not None or recording:
+            if load is not None:
+                if recording:
+                    conf_reads.unresolved_input()
+                snapshot = load(source)
+            else:
+                stem = file if isinstance(file, str) else file.stem
+                snapshot = _read_config_input(stem, source)
+            if load is not None or _report_changes.get():
+                stamp = snapshot.stamp
             contents = snapshot.data.decode("utf-8")
         elif _report_changes.get():
             with source.open(encoding="utf-8") as stream:
@@ -460,7 +480,9 @@ def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], Configu
         else:
             contents = source.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as error:
-        return ConfigRead(file, source, _UnreadableFile(str(error), isinstance(error, FileNotFoundError)),
+        if recording and load is None:
+            conf_reads.unresolved_input()
+        return ConfigRead(file, source, _UnreadableFile(str(error), isinstance(error, (FileNotFoundError, NotADirectoryError))),
                           repository_allowed, stamp)
     return ConfigRead(file, source, _read_settings(contents, source), repository_allowed, stamp)
 
@@ -472,14 +494,19 @@ def read_or_repository(stem: str, *, missing_keys_from_repository: bool = False)
     """
     source = _repository_override(stem)
     fixture_stem = stem if isinstance(source, Path) and conf_reads.shift_reads_enabled() else None
-    config = _read_file(source, path(source), fixture_stem=fixture_stem)
+    config = _read_file(source, _read_path(source), fixture_stem=fixture_stem)
     return replace(config, repository_allowed=True) if missing_keys_from_repository else config
 
 
 def _repository_override(stem: str) -> str | Path:
-    if "CONF_DIR" in os.environ and not path(stem).exists():
+    if _uses_directory_override() and not _read_path(stem).exists():
         return _repository_path(stem)
     return stem
+
+
+def _uses_directory_override() -> bool:
+    # A snapshot can set CONF_DIR and keep the default directory's recovery rules.
+    return "CONF_DIR" in os.environ and os.environ.get(RECOVERY_REPOSITORY_FALLBACK_ENV) != "1"
 
 
 def directory() -> Path:
@@ -487,8 +514,19 @@ def directory() -> Path:
     return Path(os.environ.get("CONF_DIR") or "~/.claude/config").expanduser()
 
 
+def _read_path(file: str | Path) -> Path:
+    """Leave the input record to the reader and use the public path resolver."""
+    if not conf_reads.input_enabled():
+        return path(file)
+    token = _defer_path_record.set(True)
+    try:
+        return path(file)
+    finally:
+        _defer_path_record.reset(token)
+
+
 def path(file: str | Path) -> Path:
-    conf_reads.record(file if isinstance(file, str) else file.stem)
+    conf_reads.record(file if isinstance(file, str) else file.stem, deferred=_defer_path_record.get())
     if isinstance(file, Path):
         return file.expanduser()
     if not file or Path(file).name != file or file.endswith(".conf"):
@@ -506,7 +544,7 @@ def repository_root() -> Path:
 
 def _repository_path(stem: str) -> Path:
     """Return the repository configuration file for a validated stem."""
-    conf_reads.record(stem)
+    conf_reads.record(stem, deferred=True)
     return repository_root() / "config" / f"{stem}.conf"
 
 
@@ -516,6 +554,11 @@ _COMMENT = re.compile(r"(?:^|\s)#", flags=re.ASCII)
 
 def _parse(source: str) -> dict[str, Setting]:
     return dict(_parsed(source))
+
+
+def may_have_host_override(source: str) -> bool:
+    """Treat every dotted setting as a possible override for a different host."""
+    return any("." in key for key, _ in _parsed(source))
 
 
 @lru_cache(maxsize=256)
@@ -552,6 +595,12 @@ _repository_fixtures_lock = Lock()
 
 # Implicit fallbacks use fixture rules in tests. Explicit reads use the stored file.
 def _read_repository(stem: str, source: Path) -> tuple[dict[str, Setting], ConfigurationStamp | UnstampedConfiguration]:
+    if conf_reads.input_enabled():
+        snapshot = _read_config_input(stem, source)
+        contents = snapshot.data.decode("utf-8")
+        if conf_reads.shift_reads_enabled():
+            return _fixture_settings(stem, source, contents), snapshot.stamp
+        return _read_settings(contents, source), UnstampedConfiguration.UNSTAMPED
     if not conf_reads.shift_reads_enabled():
         return _read_settings(source.read_text(encoding="utf-8"), source), UnstampedConfiguration.UNSTAMPED
     with source.open(encoding="utf-8") as stream:
@@ -710,6 +759,23 @@ def _git(folder: Path, *arguments: str) -> CompletedProcess[str]:
         return subprocess.CompletedProcess(["git", *arguments], 1, "", str(error))
 
 
+def capture_recovery_commits(directories: tuple[Path, ...]) -> dict[str, str]:
+    """Read one recovery commit per configuration checkout."""
+    commits: dict[str, str] = {}
+    for directory in directories:
+        root = _git(directory, "rev-parse", "--show-toplevel")
+        if root.returncode:
+            continue
+        checkout = Path(root.stdout.strip())
+        key = str(checkout.resolve())
+        if key in commits:
+            continue
+        head = _git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
+        if head.returncode == 0:
+            commits[key] = head.stdout.strip()
+    return commits
+
+
 def _committed_files(source: Path) -> Iterator[str]:
     root = _git(source.parent, "rev-parse", "--show-toplevel")
     if root.returncode:
@@ -719,7 +785,13 @@ def _committed_files(source: Path) -> Iterator[str]:
         relative = source.resolve().relative_to(checkout.resolve()).as_posix()
     except ValueError:
         return
-    history = _git(checkout, "log", "--format=%H", "--", relative)
+    revisions: tuple[str, ...] = ()
+    if recovery := os.environ.get(RECOVERY_COMMITS_ENV):
+        commits = cast(dict[str, str], json.loads(recovery))
+        if not (commit := commits.get(str(checkout.resolve()))):
+            return
+        revisions = (commit,)
+    history = _git(checkout, "log", "--format=%H", *revisions, "--", relative)
     for revision in history.stdout.splitlines() if history.returncode == 0 else ():
         committed = _git(checkout, "show", f"{revision}:{relative}")
         if committed.returncode == 0:
@@ -727,6 +799,7 @@ def _committed_files(source: Path) -> Iterator[str]:
 
 
 def _committed_settings(source: Path) -> Iterator[dict[str, Setting]]:
+    conf_reads.unresolved_input(recovery=True)
     stem = source.stem
     use_fixture_rules = (conf_reads.shift_reads_enabled()
                          and source.resolve() == _repository_path(stem).resolve())
@@ -792,16 +865,14 @@ def full_model_color_key(file: str | Path, key: str) -> bool:
     ) is not None
 
 
-def host_override(file: str | Path, settings: dict[str, Setting], key: str) -> str | None:
-    """Find an override. Require a known host suffix for full model color keys."""
+def host_override(settings: dict[str, Setting], key: str) -> str | None:
+    """Find a child key whose suffix names a known host."""
     prefix = f"{key}."
     candidates = [candidate for candidate in settings if candidate.startswith(prefix)]
     if not candidates:
         return None
-    if not full_model_color_key(file, key):
-        return candidates[0]
     names = known_host_names()
-    return next((candidate for candidate in candidates if host_suffix(candidate, names) == candidate[len(prefix):]), None)
+    return next((candidate for candidate in candidates if candidate[len(prefix):].casefold() in names), None)
 
 
 def editable_line(file: str | Path, key: str) -> tuple[int, str]:
@@ -813,7 +884,7 @@ def editable_line(file: str | Path, key: str) -> tuple[int, str]:
         if key not in settings:
             raise ValueError("exact stored key is missing")
         setting = settings[key]
-        if (candidate := host_override(source, settings, key)) is not None:
+        if (candidate := host_override(settings, key)) is not None:
             raise ValueError(
                 f"{key} at line {setting.line + 1} has host override "
                 + f"{candidate} at line {settings[candidate].line + 1}"

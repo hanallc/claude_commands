@@ -36,7 +36,7 @@ conf_value() {
         printf 'conf_value: configuration key %q must be lower case\n' "$key" >&2
         return 2
     fi
-    conf_record "$file"
+    conf_record "$file" deferred
     local raw line name value previous="" limit=""
     local base="" base_limit="" host_value="" host_limit="" base_seen=0 host_seen=0 found=0
     local low high choices choice numeric valid=1
@@ -104,6 +104,7 @@ conf_value() {
         fi
     fi
     if [[ "$valid" == 1 ]]; then
+        if [[ -n "${CONF_INPUT_SCOPE:-}" ]]; then conf_record_unknown_input; fi
         if [[ -n "${CONF_SHIFT_READ_LOG:-}" ]]; then
             name="$key"
             [[ "$host_seen" != 1 ]] || name="$key.$_CONF_HOST"

@@ -88,6 +88,8 @@ CROSS_SESSION_TAG = re.compile(r"^<cross-session-message\b[^>]*>")
 # Claude Code types these itself: a session it was asked to watch is idle, or a message was dropped.
 HARNESS_NOTICE = re.compile(r"^\[Cross-session [a-z]+ notice\]")
 USAGE_RESET = "Your claude.ai usage limit has reset."
+# Claude Code types a /loop timer's prompt itself, from ScheduleWakeup or a cron job.
+AUTONOMOUS_LOOP = re.compile(r"^# Autonomous loop (?:check|tick)\b")
 FROM_NAME = re.compile(r'\bfrom-name="([^"]*)"')
 CLIPPED_PROMPT_MARKER = re.compile(r"… \[\+\d+ chars\]")
 WHOLE_PASTE = re.compile(
@@ -320,7 +322,8 @@ def prompt_source(
             or HARNESS_NOTICE.match(text) is not None
             or text.startswith(USAGE_RESET)):
         return PromptSource.NOTICE
-    if _is_recorded_scheduled_prompt(text, scheduled_prompts()) or recorded_script:
+    if (AUTONOMOUS_LOOP.match(text) is not None
+            or _is_recorded_scheduled_prompt(text, scheduled_prompts()) or recorded_script):
         return PromptSource.SCHEDULED
     return PromptSource.TYPED
 

@@ -24,6 +24,7 @@ from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 from importlib import import_module
+from stat import S_ISDIR
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -80,11 +81,36 @@ def run_owner(fields: Mapping[str, object], record: staff.StaffSnapshot) -> staf
     return RunOwnerUnrecorded("run has no unit staff owner")
 
 
-def read_run_fields(folder: Path) -> dict[str, object]:
+@dataclass(frozen=True)
+class RunOwnerRetired:
+    """A past run's owner has no staff row. Retirement removes the rows of a unit and its workers."""
+
+    owner: str
+
+
+def recorded_run_owner(fields: Mapping[str, object],
+                       record: staff.StaffSnapshot) -> staff.StaffRow | RunOwnerUnrecorded | RunOwnerRetired:
+    """Resolve a run owner for a scan of past runs, where a retired owner is no error."""
+    from scripts.production import staff
+
+    reference = fields.get(OWNER_FIELD)
+    if isinstance(reference, str) and reference and record.by_id(staff.StaffId(reference)) is None:
+        return RunOwnerRetired(reference)
+    return run_owner(fields, record)
+
+
+def read_run_fields(folder: Path, *, strict: bool = False) -> dict[str, object]:
     """Read the exact run record. A missing record has no run state."""
+    path = folder / STATE_FILE
     try:
-        value = cast(object, json.loads((folder / STATE_FILE).read_text(encoding="utf-8")))
+        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
+        if strict:
+            try:
+                _ = path.lstat()
+            except FileNotFoundError:
+                return {}
+            raise
         return {}
     if not isinstance(value, dict):
         raise ValueError(f"{folder}: invalid recorder state")
@@ -135,19 +161,47 @@ def environ(name: str) -> str:
     return os.environ.get(f"UNIT_{name}") or os.environ.get(f"PLAN_DELEGATE_{former}", "")
 
 
-def session_run_roots() -> tuple[Path, ...]:
+def directory_children(path: Path) -> tuple[Path, ...]:
+    """List child directories. Only a missing directory gives an empty list."""
+    try:
+        entries = sorted(path.iterdir())
+    except FileNotFoundError:
+        try:
+            _ = path.lstat()
+        except FileNotFoundError:
+            return ()
+        raise
+    return tuple(entry for entry in entries if S_ISDIR(entry.stat().st_mode))
+
+
+def session_run_roots(*, strict: bool = False) -> tuple[Path, ...]:
     """The run root of each session folder that has one, read at each call."""
     from scripts.lib import session_folder
 
+    if strict:
+        root = session_folder.configured_root()
+        roots: list[Path] = []
+        for folder in directory_children(root):
+            if folder.name.startswith("."):
+                continue
+            run = folder / session_folder.RUN
+            try:
+                mode = run.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not S_ISDIR(mode) and not S_ISDIR(run.stat().st_mode):
+                raise NotADirectoryError(str(run))
+            roots.append(run)
+        return tuple(roots)
     root = session_folder.session_root()
     if root is None:
         return ()
     return tuple(sorted(path for path in root.glob(f"[!.]*/{session_folder.RUN}") if path.is_dir()))
 
 
-def run_roots(override: str | Path | None = None) -> tuple[Path, ...]:
+def run_roots(override: str | Path | None = None, *, strict: bool = False) -> tuple[Path, ...]:
     """The folders that hold run folders: session folders first, then the former roots."""
-    return (Path(override),) if override else (*session_run_roots(), RUN_ROOT, FORMER_RUN_ROOT)
+    return (Path(override),) if override else (*session_run_roots(strict=strict), RUN_ROOT, FORMER_RUN_ROOT)
 
 
 def new_run_root() -> Path:
@@ -247,6 +301,11 @@ def state_dir() -> Path:
     return Path.home() / ".local/state"
 
 
+def staff_run_folder(staff_id: str) -> Path:
+    """The run folder of a staff member that has no open run of its own."""
+    return state_dir() / "staff" / "workers" / staff_id
+
+
 def history_root_in(state: Path) -> Path:
     """The history folder inside one state folder, as history_root picks it, for a reader given that folder."""
     return moved_folder(state / HISTORY_NAME, state / FORMER_HISTORY_NAME)
@@ -272,7 +331,7 @@ def report_anomaly(message: str) -> None:
 
 def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
              record: staff.StaffSnapshot | RunStaffAtUse = RunStaffAtUse.LOCAL) -> str:
-    """Read the run owner's current session from staff."""
+    """Read the run owner's current session from staff. A retired owner directs no run."""
     from scripts.production import staff
 
     if dependencies is not None:
@@ -281,8 +340,15 @@ def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
     admission = import_module("scripts.production.worker_admission")
     missing_owner = cast(type[ValueError], admission.RunOwnerUnavailable)
     try:
+        snapshot = staff.local_snapshot() if isinstance(record, RunStaffAtUse) else record
+        try:
+            fields = read_run_fields(run)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{run / STATE_FILE}: {error}") from error
+        if isinstance(recorded_run_owner(fields, snapshot), RunOwnerRetired):
+            return ""
         find_parent = cast(Callable[..., staff.StaffRow], admission.parent)
-        return find_parent(staff.local_snapshot() if isinstance(record, RunStaffAtUse) else record, run=run).current_session
+        return find_parent(snapshot, run=run).current_session
     except missing_owner as error:
         if _has_resumable_workers(run, record=record):
             report_anomaly(f"anomaly: {run}: {error}")
@@ -292,10 +358,14 @@ def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
         return ""
 
 
-def run_folders(root_override: str | Path | None = None) -> list[Path]:
+def run_folders(root_override: str | Path | None = None, *, strict: bool = False) -> list[Path]:
     """List unique run folders in root and name order."""
     folders: dict[Path, Path] = {}
-    for root in run_roots(root_override):
+    for root in run_roots(root_override, strict=strict):
+        if strict:
+            for folder in directory_children(root):
+                _ = folders.setdefault(folder.resolve(strict=True), folder)
+            continue
         try:
             candidates = sorted(root.iterdir())
         except OSError:

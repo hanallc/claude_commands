@@ -40,7 +40,7 @@ Only `answer` and `update` accept `--keeper <staff ID>` to select a legacy keepe
 See `commands/producer/produce.md` for the commands that each producer uses on its own items.
 Closed items retain their records and logs.
 Do not write `current.md`, the `items` or `removed_items` parts of `checkins.json`, or `open-questions.json`.
-Each item has a stable number, showrunner owner, state, next action, ETA, latest report, source time, and unread flag.
+Each item has a stable number, owner (a showrunner, unit or producer), state, next action, ETA, latest report, source time, and unread flag.
 Retain unit names as supporting detail. Display only the showrunner in Owner.
 Resolve ownership from staff records when unclear. Never infer the owner from a unit name.
 Treat repeated requests as one item. Acknowledge briefly; do not ask nate to reconcile them.
@@ -104,6 +104,8 @@ Send each answer or review result to the item's owner in the same turn, in nate'
 Treat List page feedback as nate's words for the named item.
 Answer questions on your List items with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer L<N> --question <id> --text "<answer>"`.
 An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
+The answer saves at the first call. When the text fails the reply check, the reader's simple form saves in its place. A repeat of the same words saves nothing more.
+When a question of nate has no answer after `question_answer.owner_minutes` (the_list.conf), the item owner gets an urgent order. `question_answer.producer_minutes` after the owner order, the item producer gets the same order, and the item shows Late on the List page. A Closed or Parked item gets no order.
 You may answer any List question.
 Act through `the_list.py` and tell the owner, as for any instruction from nate.
 
@@ -152,9 +154,3 @@ Keep the user-facing status to one or two plain sentences: where it stands and w
 Standalone updates name the topic and number. Do not use the number alone.
 Surface decisions, completion, new blockers, and meaningful timing changes. Save routine detail for requests.
 Do not issue a separate progress announcement for every routine record update.
-
-## Daily `/simplify` failures
-
-Relay each new `/simplify` failure from a daily run at once, with its unit, date, and reason.
-Do not repeat the same failure. Label forced proof failures as tests, not production incidents.
-Honor a proof message's instruction that it needs no user alert. Reply to its sender when it asks for confirmation.

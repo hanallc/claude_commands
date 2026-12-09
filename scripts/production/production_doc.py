@@ -6,8 +6,8 @@ import re
 import shlex
 import subprocess
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
 from enum import Enum
 from importlib import import_module
 from pathlib import Path, PurePosixPath
@@ -16,20 +16,18 @@ from typing import NamedTuple, cast, override
 from zoneinfo import ZoneInfo
 
 from scripts.agents import remote
-from scripts.hooks.showrunner_guard_writes import matched_tools
-from scripts.lib import git_files
+from scripts.lib import conf, git_files
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
-from scripts.production import staff, showrunners
+from scripts.production import staff
 from scripts.production.production_names import (
-    BACKUP_CHECKOUT, BACKUP_ROOT, GUARD_READY_FILE, LIVE_DOCUMENT_SUFFIX, NOTES_DIRECTORY,
+    BACKUP_CHECKOUT, BACKUP_ROOT, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY,
 )
 
 
 WRAPPED = "> **Status: PRODUCTION — wrapped.**"
 DEMOTED = ("> **Status: ended {date}.** The user demoted this production to the one unit {child} under {parent}. "
            "That unit's plan is `{plan}`. This doc is a record and no session reads it as live state.")
-GUARD_REPOSITORY = Path(__file__).resolve().parents[2]
 
 
 def production_backup_root() -> Path:
@@ -202,7 +200,7 @@ def with_merge_checkout(lines: list[str], checkout: Path, *, newline: str = "") 
 def read_production(reference: str | staff.StaffRow, record: staff.StaffSnapshot | None = None) -> Production:
     """Read the document from the showrunner row."""
     try:
-        row = reference if isinstance(reference, staff.StaffRow) else showrunners.owner_for(reference, record)
+        row = reference if isinstance(reference, staff.StaffRow) else staff.showrunner_owner(reference, record)
         if not isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
             raise Refusal(f"{row.name}: no production document")
         document = read_new_production(row.doc.path, row.name, log=row.showrunner_log)
@@ -279,16 +277,31 @@ def _enrolled_document(doc: Path, name: str, enrolled: _EnrolledGitCheckouts,
                               enrolled_main=main)
 
 
-def local_production_documents() -> tuple[staff.StaffRow, ...]:
-    """Read local showrunner rows with live production documents."""
+def _same_document_host(recorded: str, local: str) -> bool:
+    if recorded == local:
+        return True
+    try:
+        with conf.diagnostics(report=False):
+            return staff.worktree_host(recorded) == staff.worktree_host(local)
+    except (OSError, ValueError):
+        return False
+
+
+def _local_document_bindings() -> tuple[str, list[tuple[staff.StaffRow, staff.LiveDoc]]]:
     try:
         machine = remote.local_machine()
-        return tuple(row for row in staff.local_snapshot().find(kind="showrunner")
-                     if isinstance(row.doc, staff.LiveDoc) and row.doc.machine == machine)
-    except staff.StaffAbsent:
-        return ()
+        with suppress(staff.StaffAbsent):
+            return machine, [(row, row.doc) for row in staff.local_snapshot().find(kind="showrunner")
+                             if isinstance(row.doc, staff.LiveDoc)]
+        return machine, []
     except (OSError, ValueError) as error:
         raise ProductionPathsError(f"cannot read the local staff record: {error}") from error
+
+
+def local_production_documents() -> tuple[staff.StaffRow, ...]:
+    """Read local showrunner rows with live production documents."""
+    machine, bindings = _local_document_bindings()
+    return tuple(row for row, binding in bindings if binding.machine == machine)
 
 
 def _notes_path(main: Path, owner: staff.StaffRow) -> Path:
@@ -346,9 +359,15 @@ def remember_document_rename(main: Path, owner: staff.StaffId, source: Path, des
 
 
 def _bound_owner(doc: Path, *previous: Path) -> staff.StaffRow:
-    rows = [(row, row.doc.path.resolve()) for row in local_production_documents()
-            if isinstance(row.doc, staff.LiveDoc)]
-    owners = [row for row, path in rows if path == doc] or [row for row, path in rows if path in previous]
+    machine, bindings = _local_document_bindings()
+
+    def matching_owners(accept_host: Callable[[str], bool]) -> list[staff.StaffRow]:
+        rows = [(row, binding.path.resolve()) for row, binding in bindings if accept_host(binding.machine)]
+        return [row for row, path in rows if path == doc] or [row for row, path in rows if path in previous]
+
+    owners = matching_owners(lambda name: name == machine)
+    if not owners:
+        owners = matching_owners(lambda name: name != machine and _same_document_host(name, machine))
     if len(owners) != 1:
         raise ProductionPathsError(f"{doc}: expected one showrunner with this document")
     return owners[0]
@@ -591,17 +610,13 @@ def _registered_branch_protection(row: staff.StaffRow) -> ProtectedOriginBranche
         if staff.declares_merge_checkout(lines):
             if isinstance(host, LocalProtectionHost):
                 return ProtectedOriginBranches(frozenset({_production_merge_git(doc.path, lines).branch}))
-            code = (
-                "from pathlib import Path; from sys import argv; "
-                "from scripts.production.session_staff import production_merge_git; "
-                "doc=Path(argv[1]); print(production_merge_git(doc, doc.read_text(encoding='utf-8').splitlines()).branch)"
-            )
-            result = _remote_protection_command(host, "sh", "-c", 'exec "$HOME/.claude/scripts/lib/py" -B -c "$@"',
-                                                "production-branch", code, str(doc.path))
-            branch = result.stdout.rstrip("\n")
-            if result.returncode or not branch:
-                raise ProductionPathsError(result.stderr.strip() or "cannot read the remote integration branch")
-            return ProtectedOriginBranches(frozenset({branch}))
+            integration = production_field(lines, MERGE_CHECKOUT_FIELD)
+            if not PurePosixPath(integration).is_absolute():
+                raise ProductionPathsError(f"{MERGE_CHECKOUT_FIELD} must be an absolute path")
+            head = _remote_protection_command(host, "git", "-C", integration, "symbolic-ref", "--quiet", "HEAD")
+            if head.returncode or not head.stdout.startswith("refs/heads/"):
+                raise ProductionPathsError(head.stderr.strip() or f"no attached HEAD in {integration}")
+            return ProtectedOriginBranches(frozenset({head.stdout.strip().removeprefix("refs/heads/")}))
         branches: set[str] = set()
         try:
             checkouts = _legacy_checkout_paths(row, host)
@@ -696,129 +711,6 @@ def _legacy_checkouts(row: staff.StaffRow) -> tuple[ProtectedCheckout, ...]:
         branch = head.name if isinstance(head, git_files.OnBranch) else ""
         result.append(ProtectedCheckout(path, checkout.common_dir, branch))
     return tuple(result)
-
-
-@dataclass(frozen=True)
-class ClaudeGuardHook:
-    settings: Path
-    event: str
-    matcher: str
-    command: str
-
-
-@dataclass(frozen=True)
-class CodexGuardHook:
-    codex_home: Path
-    event: str
-    tool: str
-    matcher: str
-    command: str
-
-
-@dataclass(frozen=True)
-class GuardReady:
-    revision: str
-    recorded_at: datetime
-    claude: tuple[ClaudeGuardHook, ...]
-    codex: tuple[CodexGuardHook, ...]
-
-
-def _json_fields(path: Path) -> dict[str, object]:
-    return _fields(cast(object, json.loads(path.read_text(encoding="utf-8"))))
-
-
-def _fields(value: object) -> dict[str, object]:
-    if not isinstance(value, dict):
-        raise ValueError("expected a JSON object")
-    return cast(dict[str, object], value)
-
-
-def _rows(value: object) -> tuple[object, ...]:
-    if not isinstance(value, list):
-        raise ValueError("expected a JSON list")
-    return tuple(cast(list[object], value))
-
-
-def _text(fields: dict[str, object], key: str) -> str:
-    value = fields[key]
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"{key} must contain text")
-    return value
-
-
-def _hook_present(path: Path, event: str, matcher: str, command: str) -> bool:
-    events = _fields(_json_fields(path)["hooks"])
-    for value in _rows(events[event]):
-        group = _fields(value)
-        if group.get("matcher") != matcher:
-            continue
-        for row in _rows(group["hooks"]):
-            hook = _fields(row)
-            if hook.get("type") == "command" and hook.get("command") == command:
-                return True
-    return False
-
-
-def _claude_guard(value: object) -> ClaudeGuardHook:
-    fields = _fields(value)
-    entry = ClaudeGuardHook(Path(_text(fields, "settings")), _text(fields, "event"),
-                            _text(fields, "matcher"), _text(fields, "command"))
-    if not entry.settings.is_absolute() or entry.event not in ("PreToolUse", "PostToolUse"):
-        raise ValueError("invalid Claude guard entry")
-    return entry
-
-
-def _codex_guard(value: object) -> CodexGuardHook:
-    fields = _fields(value)
-    matcher = fields["matcher"]
-    if not isinstance(matcher, str):
-        raise ValueError("invalid Codex guard matcher")
-    entry = CodexGuardHook(Path(_text(fields, "codex_home")), _text(fields, "event"),
-                           _text(fields, "tool"), matcher, _text(fields, "command"))
-    if (not entry.codex_home.is_absolute() or entry.event not in ("PreToolUse", "PostToolUse")
-            or entry.tool not in matched_tools(matcher, frozenset(("Bash", "apply_patch")))):
-        raise ValueError("invalid Codex guard entry")
-    return entry
-
-
-def read_guard_ready() -> GuardReady | None:
-    """Accept the guard proof only when main and both clients still match it."""
-    try:
-        fields = _json_fields(showrunners.SHOWRUNNER_STATE_DIR / GUARD_READY_FILE)
-        if type(fields["version"]) is not int or fields["version"] != 1:
-            return None
-        revision = _text(fields, "revision")
-        if not re.fullmatch(r"[0-9a-f]{40}", revision):
-            return None
-        recorded_at = datetime.fromisoformat(_text(fields, "recorded_at"))
-        if recorded_at.utcoffset() != timedelta(0):
-            return None
-        claude = tuple(_claude_guard(entry) for entry in _rows(fields["claude"]))
-        codex = tuple(_codex_guard(entry) for entry in _rows(fields["codex"]))
-        events = {"PreToolUse", "PostToolUse"}
-        if not claude or not codex:
-            return None
-        if any({entry.event for entry in claude if entry.settings == path} != events
-               for path in {entry.settings for entry in claude}):
-            return None
-        if any({(entry.event, entry.tool) for entry in codex if entry.codex_home == home}
-               != {(event, tool) for event in events for tool in ("Bash", "apply_patch")}
-               for home in {entry.codex_home for entry in codex}):
-            return None
-        ancestor = subprocess.run(
-            ["git", "--no-replace-objects", "-C", str(GUARD_REPOSITORY),
-             "merge-base", "--is-ancestor", revision, "refs/heads/main"],
-            capture_output=True, check=False,
-        )
-        if ancestor.returncode:
-            return None
-        if all(_hook_present(entry.settings, entry.event, entry.matcher, entry.command) for entry in claude) and all(
-            _hook_present(entry.codex_home / "hooks.json", entry.event, entry.matcher, entry.command) for entry in codex
-        ):
-            return GuardReady(revision, recorded_at, claude, codex)
-    except (OSError, UnicodeError, KeyError, ValueError, RuntimeError):
-        return None
-    return None
 
 
 def promotion_from_doc(lines: list[str]) -> NoPromotion | PromoteTo:

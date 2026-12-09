@@ -8,6 +8,19 @@ A rename sets the staff name and the display labels before it moves the folder.
 A same-name request sets the session, tab, and pane names to the staff name.
 A finished rename prints `unchanged`.
 
+## Former unit names
+
+The staff row keeps former unit names in order from oldest to newest.
+Older rows without a saved history start with an empty history.
+Admission and rename refuse a new unit name that matches another row's former name.
+This comparison ignores case.
+The staff row records the previous name even if another row still uses it.
+
+For a rename that predates this record, run `scripts/lib/py scripts/production/staff.py add-former-name <unit staff id> --name=<former name>`.
+The staff owner writes the name under the staff lock.
+The command refuses names that another row holds and leaves a repeat request unchanged.
+For multiple backfills, enter the newest former name first.
+
 ## Worker name migration
 
 Run `agents rename OWNER OWNER` once per owner at deploy.
@@ -82,17 +95,33 @@ A label repair, tab restore, or title hook keeps the saved position.
 A saved marker lets a rerun finish the sort after an interruption or a layout save failure.
 The command removes the marker only after it saves the new order.
 
-The folder and branch move only when the worktree is idle.
-The command reads live process working directories, including child folders.
-It also checks detached runs and verifies that each supervisor still owns its run record.
-A saved run record alone does not defer the move.
-When work runs, the command keeps the folder and branch and prints one line that explains the delay.
+The folder and branch move while copies run or wait in the build queue.
+A copies run releases the source checkout after it saves its snapshot.
+The rename uses the release record for detached copies.
+The command keeps the folder and branch while a copy takes its snapshot.
+Other live processes and detached runs still defer the move.
+The command verifies the supervisor for each detached run that it checks.
+It prints one line when it defers the move.
 The pending move remains saved.
 A rerun after the work ends moves the folder and branch and writes the staff location.
+The new branch goes to origin at the selected tip.
+The old branch stays on origin for pending merge work.
+A waiting build keeps its queue place.
+A running build finishes in its copy and reports its result.
+Numbered copies retain their paths.
 A stopped session stays stopped.
 A retry reports stopped rows and keeps them stopped.
+A director that was not running gets one `was already stopped` line with its `agents restart --only` command.
+Idle workers get one count line: `<n> idle workers not running; a dispatch resumes them`.
 Git command limits come from `config/production.conf` at use.
 A finished rerun prints one `unchanged` line.
+
+The rename updates saved List unit names and unit queue phase references.
+List owners retain their fixed staff IDs.
+The rename converts a legacy owner name to the fixed staff ID when the name identifies one row.
+It also converts queued name addresses to the fixed staff ID.
+Held messages keep their staff ID or conversation ID.
+The rename notice record retains the old name until the saved references are repaired.
 
 Use `unit_move.py move-folder --unit <staff id> --to <path>` to move only the folder.
 The command stops the live unit, moves the worktree, updates staff, and resumes the same session.

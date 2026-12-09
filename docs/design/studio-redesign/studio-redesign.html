@@ -1,0 +1,270 @@
+<!doctype html>
+<html data-theme="dark" lang="en">
+<head>
+<meta charset="utf-8">
+<title>The Studio: open item redesign</title>
+<style>
+/* Console tokens (console_theme.py, dark) and the state colors of list_page.py. */
+:root{color-scheme:dark;--bg:#121211;--card:#1a1a19;--line:#34332f;--hover:#242422;--ink:#f0efec;--ink-2:#c3c2b7;--ink-3:#9a988f;
+--accent:#3987e5;--room:#199e70;--error:#ef7372;--warning:#e3a83f;--done:#3fb950;
+--working:#5aa8ff;--needs-me:#edc46d;--answered:#34bd91;--delivered:#6fd08c;--closed:#a09f98;
+--owner:#a379fd;--producer:#90fe42;--unit:#ffaf02;--question:#af90ed}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:14px/22px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+-webkit-font-smoothing:antialiased}
+main{width:1060px;margin:0 auto;padding:6px 0 28px}
+button,input,select,textarea{font:inherit;color:inherit;margin:0}
+svg{flex:none}
+
+/* ---------- The List table ---------- */
+.list-table{border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
+table{width:100%;border-collapse:collapse;table-layout:fixed}
+th{height:42px;padding:0 8px;text-align:left;font-size:13px;font-weight:600;color:var(--ink-2);
+border-bottom:1px solid var(--line);white-space:nowrap}
+th:first-child{padding-left:35px}td.num{padding-left:20px}
+th:last-child,td.tags{padding-right:20px}
+th.producer{color:var(--producer)}
+td{padding:13px 8px 14px;vertical-align:top;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+tbody:last-child>tr:last-child>td{border-bottom:0}
+
+.list-toggle{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0;border:0;background:none;
+color:var(--ink-2);font-variant-numeric:tabular-nums;white-space:nowrap;cursor:pointer}
+.list-toggle svg{width:14px;height:14px;margin-left:-3px;color:var(--ink-3)}
+.open .list-toggle svg{transform:rotate(90deg);color:var(--ink)}
+.open .list-toggle{color:var(--ink)}
+.owner{color:var(--owner)}.producer-name{color:var(--producer)}
+
+.title{display:block;font-size:15px;font-weight:600;line-height:22px;color:var(--ink);text-wrap:balance}
+.title .mark{display:inline-flex;vertical-align:-2px;margin-right:6px}
+.title .flag{color:var(--warning)}.title .flag svg{width:14px;height:14px;fill:currentColor}
+.title .type svg{width:16px;height:16px}.title .type{vertical-align:-3px}
+.unit{display:block;margin-top:3px;font-size:12px;line-height:17px;color:var(--unit)}
+.icon-button{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0;border:0;
+border-radius:5px;background:none;color:var(--ink-3);cursor:pointer;vertical-align:-5px;margin-left:4px}
+
+.pill{display:inline-flex;align-items:center;height:22px;padding:0 9px;border-radius:999px;font-size:12px;font-weight:600;
+line-height:1;white-space:nowrap}
+.pill.working{color:var(--working);background:rgb(90 168 255/.16)}
+.pill.needs-me{color:var(--needs-me);background:rgb(237 196 109/.16)}
+.pill.answered{color:var(--answered);background:rgb(52 189 145/.16)}
+.pill.delivered{color:var(--delivered);background:rgb(111 208 140/.16)}
+.pill.closed{color:var(--closed);background:rgb(255 255 255/.07)}
+.state-note{display:block;margin-top:6px;font-size:12px;line-height:17px}
+.state-note.you{font-weight:600;color:var(--needs-me)}
+.state-note.check{color:var(--warning)}
+.state-note.new-answer{font-weight:600;color:var(--working)}
+
+td.next{color:var(--ink-2)}
+td.next p{margin:0;text-wrap:pretty}
+.eta{font-variant-numeric:tabular-nums;color:var(--ink-2)}
+.eta b{display:block;font-weight:400}
+.eta small{display:block;font-size:12px;line-height:17px;color:var(--ink-3)}
+.eta.soon,.eta.soon small{color:var(--warning)}
+.eta.none{color:var(--ink-3)}
+
+.row-tags{display:flex;flex-direction:column;align-items:flex-start;gap:6px}
+.tag-chip{display:inline-flex;align-items:center;height:22px;padding:0 9px;border:0;border-radius:999px;
+font-size:12px;line-height:1;color:var(--ink);background:color-mix(in srgb,var(--accent) 20%,var(--card));cursor:pointer}
+.tag-field{width:100%;height:22px;padding:0 9px;border:1px dashed #55534d;border-radius:999px;background:transparent;
+font-size:12px;color:var(--ink)}
+.tag-field::placeholder{color:var(--ink-3);opacity:1}
+
+/* ---------- The open item ---------- */
+tbody.open{background:var(--hover)}
+tbody.open>tr>td{border-bottom:0}
+tbody.open>tr>td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
+tbody.open>tr.detail>td{padding:4px 20px 0;border-bottom:1px solid var(--line)}
+.panel{display:grid;gap:20px;font-size:15px;line-height:23px}
+
+.status-card{padding:13px 16px 15px;border:1px solid color-mix(in srgb,var(--accent) 38%,var(--line));border-radius:10px;
+background:color-mix(in srgb,var(--accent) 9%,var(--card))}
+.status-card header{display:flex;align-items:baseline;gap:8px;margin-bottom:5px;font-size:13px;line-height:19px}
+.status-card header b{font-weight:600;color:var(--working)}
+.status-card header span{color:var(--ink-3)}
+.status-card header time{color:var(--ink-2);font-variant-numeric:tabular-nums}
+.status-card p{margin:0;color:var(--ink);text-wrap:pretty}
+
+.fields{display:grid;gap:16px}
+h3{display:flex;align-items:center;gap:4px;height:22px;margin:0 0 3px;font-size:13px;font-weight:600;line-height:22px;
+color:var(--ink-2)}
+h3 .count{font-weight:400;color:var(--ink-3)}
+h3 .count::before{content:"·";margin:0 6px 0 2px}
+h3 .icon-button{vertical-align:0;margin-left:2px}
+.field p{margin:0;text-wrap:pretty}.field p+p{margin-top:6px}
+
+.link-table{display:grid;grid-template-columns:minmax(0,1fr) 88px 54px 94px 50px;column-gap:10px;list-style:none;margin:0;padding:0;
+font-size:14px;line-height:20px}
+.link-table>li{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center;min-height:44px;
+border-top:1px solid var(--line)}
+.link-table>li.link-head{min-height:0;padding:2px 0 7px;border-top:0;font-size:12px;line-height:17px;color:var(--ink-3)}
+.link-item{display:flex;gap:10px;min-width:0}
+.link-item a{flex:none;min-width:34px;color:var(--working);font-weight:600;font-variant-numeric:tabular-nums;text-decoration:none}
+.link-item span{min-width:0}
+.is-closed .link-item span{color:var(--ink-2)}
+.link-state{display:flex;flex-direction:column;align-items:flex-start;gap:1px}
+.link-state .pill{height:20px;padding:0 8px;font-size:11.5px}
+.on-main{padding-left:8px;font-size:11px;line-height:14px;color:var(--done)}
+.link-eta{font-size:13px;color:var(--ink-2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.link-eta.none{color:var(--ink-3)}
+.sel{position:relative;display:block}
+.sel select{appearance:none;-webkit-appearance:none;display:block;width:100%;height:28px;padding:0 24px 0 9px;
+border:1px solid var(--line);border-radius:7px;background:var(--card);font-size:13px;line-height:26px;color:var(--ink);cursor:pointer}
+.sel::after{content:"";position:absolute;right:10px;top:50%;width:6px;height:6px;margin-top:-5px;border:solid var(--ink-3);
+border-width:0 1.5px 1.5px 0;transform:rotate(45deg);pointer-events:none}
+.unlink{justify-self:end;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:7px;
+background:none;color:var(--ink-3);cursor:pointer}
+.unlink svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.link-table>li.link-add{min-height:0;padding-top:10px}
+.link-add input{grid-column:1/4}
+.link-add input{min-width:0;height:32px;padding:0 11px;border:1px solid var(--line);border-radius:8px;background:var(--card);font-size:14px}
+.link-add input::placeholder,.composer textarea::placeholder{color:var(--ink-3);opacity:1}
+.link-add .sel select{height:32px;line-height:30px}
+
+.button{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 12px;border:1px solid #55534d;
+border-radius:8px;background:var(--hover);font-size:14px;font-weight:500;line-height:1;color:var(--ink);white-space:nowrap;cursor:pointer}
+.button.quiet{border-color:var(--line);background:transparent;color:var(--ink-2)}
+.button.primary{border-color:var(--accent);background:var(--accent);color:#fff;font-weight:600}
+.button:disabled{opacity:.5;cursor:default}
+.button svg{width:13px;height:13px;margin-right:-3px}
+.link-add .button{padding:0}
+
+.composer{border:1px solid #4a4944;border-radius:10px;background:var(--card);overflow:hidden}
+.composer textarea{display:block;width:100%;height:92px;padding:12px 14px;border:0;background:transparent;resize:vertical;
+font-size:15px;line-height:23px;outline:0}
+.composer footer{display:flex;align-items:center;gap:8px;padding:8px;border-top:1px solid var(--line);background:#1f1f1d}
+.composer .rule{align-self:stretch;width:1px;margin:2px 6px;background:var(--line)}
+.parked{margin:0 2px 0 4px;font-size:13px;color:var(--ink-2);white-space:nowrap}
+.composer .send{display:flex;gap:8px;margin-left:auto}
+
+.log{margin:0 -20px;border-top:1px solid var(--line)}
+.log-toggle{display:flex;align-items:center;gap:6px;width:100%;height:44px;padding:0 20px;border:0;background:none;
+font-size:13px;font-weight:600;color:var(--ink-2);cursor:pointer}
+.log-toggle svg{width:14px;height:14px;margin-left:-3px;color:var(--ink-3)}
+.log-toggle .n{font-weight:400;font-variant-numeric:tabular-nums;color:var(--ink-3)}
+</style>
+</head>
+<body>
+<main>
+<div class="list-table">
+<table>
+<colgroup>
+<col style="width:70px"><col style="width:72px"><col style="width:80px"><col>
+<col style="width:148px"><col style="width:220px"><col style="width:82px"><col style="width:100px">
+</colgroup>
+<thead><tr>
+<th>#</th><th>Owner</th><th class="producer">Producer</th><th>Item</th><th>State</th><th>Next step</th><th>ETA</th><th>Tags</th>
+</tr></thead>
+
+<tbody>
+<tr class="list-row">
+<td class="num"><button type="button" class="list-toggle" aria-expanded="false" aria-label="Show item 187"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>187</button></td>
+<td><span class="owner">linus</span></td>
+<td><span class="producer-name">brain</span></td>
+<td><strong class="title">Make claude_commands a private repo</strong><small class="unit">security</small></td>
+<td><span class="pill needs-me">Needs me</span>
+<small class="state-note you">You: Say go in the brain tab for one cold test run on AWS.</small>
+<small class="state-note check">Check overdue Nov 21 20:05 EST</small></td>
+<td class="next"><p>nate gives the go for one cold AWS test run. brain brings him this point with its cost.</p></td>
+<td><span class="eta none">—</span></td>
+<td class="tags"><div class="row-tags"><button type="button" class="tag-chip">speed</button><input class="tag-field" placeholder="+ tag" aria-label="Add a tag"></div></td>
+</tr>
+</tbody>
+
+<tbody>
+<tr class="list-row">
+<td class="num"><button type="button" class="list-toggle" aria-expanded="false" aria-label="Show item 884"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>884</button></td>
+<td><span class="owner">builds</span></td>
+<td><span class="producer-name">bob</span></td>
+<td><strong class="title"><span class="mark type" role="img" aria-label="Question" title="Question" style="color:var(--question)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg></span>why don't i see the 1.5GiB in use at this moment reflected in the memory chart for build that is active</strong></td>
+<td><span class="pill answered">Answered</span>
+<small class="state-note new-answer">New answer</small></td>
+<td class="next"><p>Not recorded</p></td>
+<td><span class="eta none">—</span></td>
+<td class="tags"><div class="row-tags"><input class="tag-field" placeholder="+ tag" aria-label="Add a tag"></div></td>
+</tr>
+</tbody>
+
+<tbody class="open">
+<tr class="list-row">
+<td class="num"><button type="button" class="list-toggle" aria-expanded="true" aria-label="Hide item 698"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>698</button></td>
+<td><span class="owner">sdlc</span></td>
+<td><span class="producer-name">bob</span></td>
+<td><strong class="title"><span class="mark flag" role="img" aria-label="Top priority" title="Top priority"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1v14h1.7V9.6h3.1l.6 1.4H13V3.4H9.2L8.6 2H4.7V1z"/></svg></span>The tool moves all folders to the folder model, no excuses<button type="button" class="icon-button" aria-label="Edit title" title="Edit title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg></button></strong><small class="unit">phases</small></td>
+<td><span class="pill working">Working</span></td>
+<td class="next"><p>nate decides the next cleanup points: two old things in the worktrees folder, old build output, five folders in rust, old history names.</p></td>
+<td><span class="eta soon" title="Dec 1 02:00 EST"><b>Dec 1</b><small>02:00 EST</small></span></td>
+<td class="tags"><div class="row-tags"><input class="tag-field" placeholder="+ tag" aria-label="Add a tag"></div></td>
+</tr>
+<tr class="detail"><td colspan="8">
+<div class="panel">
+
+<section class="status-card">
+<header><b>Latest status</b><span>·</span><time>Dec 1 01:30 EST</time></header>
+<p>No worktree is outside the folder model: the tool reads 0 to move and 0 in use at 01:30 EST Dec 1. nate decides the other leftovers one at a time.</p>
+</section>
+
+<div class="fields">
+<section class="field">
+<h3>Description<button type="button" class="icon-button" aria-label="Edit description" title="Edit description"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg></button></h3>
+<p>bob removed all 52 old links by hand at 15:27 EST.</p>
+<p>The move tool still makes a link at each move.</p>
+</section>
+<section class="field">
+<h3>Next step</h3>
+<p>nate decides the next cleanup points: two old things in the worktrees folder, old build output, five folders in rust, old history names.</p>
+</section>
+<section class="field">
+<h3>Done when</h3>
+<p>Each team folder and each showrunner folder is in the folder model, with no link and no folder at an old path. bob made one end check of all five showrunner folders. nate decided each leftover with an old name: history folders, lock files and staff rows.</p>
+</section>
+</div>
+
+<section class="links">
+<h3>Linked items<span class="count">4 of 7 closed</span></h3>
+<ul class="link-table">
+<li class="link-head"><span>Item</span><span>State</span><span>ETA</span><span>Order</span><span></span></li>
+<li class="is-closed"><span class="link-item"><a href="#733">#733</a><span>The showrunner move changes only the staff record</span></span><span class="link-state"><span class="pill closed">Closed</span><span class="on-main">✓ on main</span></span><span class="link-eta none">—</span><span class="sel"><select aria-label="Order of item 733"><option>Related</option><option>After</option></select></span><button type="button" class="unlink" title="Unlink" aria-label="Unlink item 733"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86zM15 9l-6 6m0-6 6 6"/></svg></button></li>
+<li><span class="link-item"><a href="#734">#734</a><span>Bug: scripts must read the showrunner folder from the staff record only</span></span><span class="link-state"><span class="pill delivered">Delivered</span><span class="on-main">✓ on main</span></span><span class="link-eta none">—</span><span class="sel"><select aria-label="Order of item 734"><option>Related</option><option>After</option></select></span><button type="button" class="unlink" title="Unlink" aria-label="Unlink item 734"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86zM15 9l-6 6m0-6 6 6"/></svg></button></li>
+<li class="is-closed"><span class="link-item"><a href="#738">#738</a><span>A folder move renames the conversation folder as Claude expects, with no link</span></span><span class="link-state"><span class="pill closed">Closed</span><span class="on-main">✓ on main</span></span><span class="link-eta none">—</span><span class="sel"><select aria-label="Order of item 738"><option>Related</option><option>After</option></select></span><button type="button" class="unlink" title="Unlink" aria-label="Unlink item 738"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86zM15 9l-6 6m0-6 6 6"/></svg></button></li>
+<li class="is-closed"><span class="link-item"><a href="#744">#744</a><span>A folder move moves the scratchpad files of the session to the new name</span></span><span class="link-state"><span class="pill closed">Closed</span><span class="on-main">✓ on main</span></span><span class="link-eta none">—</span><span class="sel"><select aria-label="Order of item 744"><option>Related</option><option>After</option></select></span><button type="button" class="unlink" title="Unlink" aria-label="Unlink item 744"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86zM15 9l-6 6m0-6 6 6"/></svg></button></li>
+<li><span class="link-item"><a href="#757">#757</a><span>The test times report reads the folder of builds from the staff record</span></span><span class="link-state"><span class="pill working">Working</span></span><span class="link-eta" title="Nov 30">Nov 30</span><span class="sel"><select aria-label="Order of item 757"><option>Related</option><option>After</option></select></span><button type="button" class="unlink" title="Unlink" aria-label="Unlink item 757"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86zM15 9l-6 6m0-6 6 6"/></svg></button></li>
+<li><span class="link-item"><a href="#766">#766</a><span>The permission text names no fixed folder for the hana showrunner</span></span><span class="link-state"><span class="pill working">Working</span></span><span class="link-eta" title="Nov 30">Nov 30</span><span class="sel"><select aria-label="Order of item 766"><option>Related</option><option>After</option></select></span><button type="button" class="unlink" title="Unlink" aria-label="Unlink item 766"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86zM15 9l-6 6m0-6 6 6"/></svg></button></li>
+<li class="is-closed"><span class="link-item"><a href="#767">#767</a><span>The feature log and the move tool read the folder of the hana showrunner from the staff record</span></span><span class="link-state"><span class="pill closed">Closed</span><span class="on-main">✓ on main</span></span><span class="link-eta none">—</span><span class="sel"><select aria-label="Order of item 767"><option>Related</option><option>After</option></select></span><button type="button" class="unlink" title="Unlink" aria-label="Unlink item 767"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86zM15 9l-6 6m0-6 6 6"/></svg></button></li>
+<li class="link-add">
+<input placeholder="Link another item: number or words" aria-label="Link another item: number or words">
+<span class="sel"><select aria-label="Order of the new link"><option>Related</option><option>After</option></select></span>
+<button type="button" class="button">Link</button>
+</li>
+</ul>
+</section>
+
+<form class="composer">
+<textarea placeholder="Your words for bob about this item" aria-label="Your words for bob about this item"></textarea>
+<footer>
+<button type="button" class="button quiet">Close item</button>
+<button type="button" class="button quiet">Mark read</button>
+<button type="button" class="button quiet">Clear top priority</button>
+<span class="rule"></span>
+<span class="parked">Parked until delivered</span>
+<button type="button" class="button quiet">Unpark</button>
+<button type="button" class="button quiet" aria-haspopup="menu">Park<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+<span class="send">
+<button type="button" class="button" disabled>Ask question</button>
+<button type="button" class="button primary" disabled>Tell bob</button>
+</span>
+</footer>
+</form>
+
+<div class="log">
+<button type="button" class="log-toggle" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>Log<span class="n">54</span></button>
+</div>
+
+</div>
+</td></tr>
+</tbody>
+</table>
+</div>
+</main>
+</body>
+</html>

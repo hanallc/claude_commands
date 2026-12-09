@@ -1,0 +1,82 @@
+"""Active alerts: a sender records an alert when it fires, and the record ends at its clear time or on clear()."""
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import TypedDict, cast
+
+from scripts.lib.atomic_file import write_text_atomic
+
+
+class ActiveFields(TypedDict):
+    happened: str
+    since: float
+    action: str
+    notice: str
+    sent_to: str
+    clears: str
+    until: float | None
+
+
+@dataclass(frozen=True)
+class ActiveAlert:
+    """What the page shows when the row of an active alert opens."""
+    happened: str
+    since: float
+    action: str
+    notice: str
+    sent_to: str
+    clears: str
+    # The record ends by itself at this time; None keeps it until clear().
+    until: float | None = None
+
+
+def folder() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "alerts" / "active"
+
+
+def _path(number: int) -> Path:
+    return folder() / f"{number}.json"
+
+
+def record(number: int, alert: ActiveAlert) -> None:
+    """Mark alert `number` active; a later record replaces an earlier one."""
+    path = _path(number)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path, json.dumps(asdict(alert), indent=1) + "\n", new_file_mode=0o644)
+
+
+def clear(number: int) -> None:
+    try:
+        _path(number).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _read(path: Path) -> ActiveAlert | None:
+    try:
+        fields = cast(ActiveFields, json.loads(path.read_text(encoding="utf-8")))
+        return ActiveAlert(str(fields["happened"]), float(fields["since"]), str(fields["action"]),
+                           str(fields["notice"]), str(fields["sent_to"]), str(fields["clears"]),
+                           None if fields.get("until") is None else float(cast(float, fields["until"])))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def active(now: float | None = None) -> dict[int, ActiveAlert]:
+    """The alerts active now, by number. An unreadable or ended record does not count."""
+    at = time.time() if now is None else now
+    found: dict[int, ActiveAlert] = {}
+    try:
+        paths = list(folder().glob("*.json"))
+    except OSError:
+        return found
+    for path in paths:
+        if not path.stem.isdigit() or (alert := _read(path)) is None:
+            continue
+        if alert.until is None or at < alert.until:
+            found[int(path.stem)] = alert
+    return found

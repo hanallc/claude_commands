@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Literal, NotRequired, ParamSpec, TypeVar, TypedDict, cast
 
 from scripts.accounts import worker_names
-from scripts.lib import conf
+from scripts.lib import conf, limit_stops
 from scripts.lib.user_zone import user_zone
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
@@ -30,6 +30,33 @@ ROLE_MAP_HOST = "natedev"
 ClaudeGroup = Literal["units", "showrunners", "producers"]
 CLAUDE_GROUPS: tuple[ClaudeGroup, ...] = ("units", "showrunners", "producers")
 Role = ClaudeGroup | Literal["workers"]
+RecordedRefusalWindow = Literal["weekly", "five_hour", "weekly_fable", "unknown"]
+
+
+def member_account_role(group: ClaudeGroup, family: Literal["claude", "codex"]) -> Role:
+    """Select the group that owns the member's account pin."""
+    return "workers" if family == "codex" else group
+
+
+class StoredMemberPin(TypedDict):
+    group: Role
+    selection: object
+    label: str
+
+
+def member_family_pins(value: object) -> dict[str, object]:
+    """Read the family map or infer the family of a legacy flat pin."""
+    if not isinstance(value, dict):
+        return {}
+    fields = cast(dict[str, object], value)
+    label = fields.get("label")
+    if isinstance(label, str) and isinstance(account := parse_account_label(label), NumberedAccountLabel):
+        return {account.tool: fields}
+    return fields.copy()
+
+
+LIVE_MEMBER_PINS = "member_pins"
+TEST_MEMBER_PINS = "test_member_pins"
 
 
 @dataclass(frozen=True)
@@ -49,7 +76,7 @@ class StoredGroupSelection(TypedDict):
     label: str
     move_id: str
     cause: Literal["by hand", "refusal", "auto"]
-    window: Literal["weekly", "five_hour", "unknown"]
+    window: RecordedRefusalWindow
     reset: NotRequired[str]
     why: NotRequired[str]
     at: NotRequired[str]
@@ -157,7 +184,7 @@ class RoleMapChange:
     at: str
     move_id: str = ""
     cause: Literal["by hand", "refusal", "auto", "credits off"] = "by hand"
-    window: Literal["weekly", "five_hour", "unknown"] = "unknown"
+    window: RecordedRefusalWindow = "unknown"
     reset: str = ""
 
 
@@ -196,7 +223,7 @@ class RoleChangeDocument(TypedDict):
     at: str
     move_id: str
     cause: Literal["by hand", "refusal", "auto", "credits off"]
-    window: Literal["weekly", "five_hour", "unknown"]
+    window: RecordedRefusalWindow
     reset: str
 
 
@@ -209,7 +236,7 @@ class RoleHistoryEntry(TypedDict):
     account_label: NotRequired[str]
     move_id: NotRequired[str]
     cause: NotRequired[Literal["by hand", "refusal", "auto", "credits off"]]
-    window: NotRequired[Literal["weekly", "five_hour", "unknown"]]
+    window: NotRequired[RecordedRefusalWindow]
     reset: NotRequired[str]
     source_account: NotRequired[str]
 
@@ -366,9 +393,10 @@ class _StdinOverride(TypedDict, total=False):
 
 
 def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
-                 lease: RequestChannelLease | NoRequestChannelLease = NoRequestChannelLease.INHERIT_STDIN) -> str:
+                 lease: RequestChannelLease | NoRequestChannelLease = NoRequestChannelLease.INHERIT_STDIN,
+                 record_timeout: bool = True) -> str:
     """Run an Accounts command on the other machine."""
-    timeout = float(conf.read("accounts").whole("role_map_timeout_seconds"))
+    configured = timeout = float(conf.read("accounts").whole("role_map_timeout_seconds"))
     command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
     ssh = ("ssh", "-o", "BatchMode=yes")
     stdin: _StdinOverride = {}
@@ -381,7 +409,13 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
             ssh = (*ssh, "-T", "-S", "none")
             timeout = min(timeout, lease.seconds)
         # run kills and reaps SSH on timeout before the caller can release its claims.
-        result = subprocess.run((*ssh, machine, command), capture_output=True, text=True, timeout=timeout, **stdin)
+        try:
+            result = subprocess.run((*ssh, machine, command), capture_output=True, text=True, timeout=timeout, **stdin)
+        except subprocess.TimeoutExpired:
+            if record_timeout and timeout == configured:
+                limit_stops.record(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), configured,
+                                   f"accounts {arguments[0] if arguments else 'command'} on {machine}")
+            raise
     if result.returncode:
         message = next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()),
                        "remote role map command failed")
@@ -427,13 +461,13 @@ def _groups(
             raise ValueError(f"invalid {group} account")
         if (not isinstance(fields.get("move_id"), str) or not fields["move_id"]
                 or fields.get("cause") not in ("by hand", "refusal", "auto")
-                or fields.get("window") not in ("weekly", "five_hour", "unknown")):
+                or fields.get("window") not in ("weekly", "five_hour", "weekly_fable", "unknown")):
             report_anomaly(f"invalid {group} transition metadata")
             groups[group] = cast(str, fields["label"])
             continue
         selected = StoredGroupSelection(label=cast(str, fields["label"]), move_id=cast(str, fields["move_id"]),
             cause=cast(Literal["by hand", "refusal", "auto"], fields["cause"]),
-            window=cast(Literal["weekly", "five_hour", "unknown"], fields["window"]))
+            window=cast(RecordedRefusalWindow, fields["window"]))
         for key in ("reset", "at"):
             if key not in fields:
                 continue
@@ -536,6 +570,16 @@ def _cached_role_map() -> tuple[RoleMap, datetime]:
     return decode_role_map(json.dumps(saved["map"])), stamp
 
 
+def read_authoritative_role_map() -> RoleMap:
+    """Read the current role map in memory."""
+    try:
+        if is_role_map_host():
+            return _local_role_map()
+        return decode_role_map_strict(ssh_role_map(("role-map-read",), record_timeout=False))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        raise RoleMapUnavailable(f"accounts: cannot verify the role map from {ROLE_MAP_HOST}: {error}") from error
+
+
 def read_role_map(*, fresh: bool = False) -> RoleMap:
     scope = MapNotRead() if fresh else _command_map.get()
     local_state: worker_names.AccountsState | NoLocalAccountsState = NoLocalAccountsState()
@@ -631,7 +675,8 @@ def decode_role_map_change(text: str) -> RoleMapChange | WorkersClaudeRouteChang
     move_id, reset = fields.get("move_id", ""), fields.get("reset", "")
     cause, window = fields.get("cause", "by hand"), fields.get("window", "unknown")
     if (not isinstance(move_id, str) or not isinstance(reset, str)
-            or cause not in ("by hand", "refusal", "auto", "credits off") or window not in ("weekly", "five_hour", "unknown")):
+            or cause not in ("by hand", "refusal", "auto", "credits off")
+            or window not in ("weekly", "five_hour", "weekly_fable", "unknown")):
         raise ValueError("invalid role change")
     if role != "workers" and cause == "credits off":
         raise ValueError("credits off is a workers transition cause")

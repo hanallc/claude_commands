@@ -18,13 +18,15 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 
 from scripts.lib import berth_board
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, config_environment
-from scripts.mac_test import eligibility, fix_return, offload
+from scripts.mac_test import claim_state, eligibility, fix_return, offload
 from scripts.mac_test.offload_test_commands import write_shell
 from scripts.lib import test_hang_guard
 
 HOST = "fixture-host"
 REPOSITORY = eligibility.KnownRepository("claude")
+REMOTE_CHECKOUT = Path("/Users/fixture/build/claude/mac")
 
 # Run the real rsync with the remote side mapped into a local folder.
 FAKE_RSYNC = r'''
@@ -46,7 +48,7 @@ exec "$FIX_TEST_RSYNC" "${words[@]}"
 def git_environment() -> dict[str, str]:
     environment = {name: value for name, value in os.environ.items()
                    if not name.startswith("GIT_") and name != "BASH_ENV"}
-    return {**environment, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    return {**environment, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE}
 
 
 def git(root: Path, *words: str) -> None:
@@ -133,8 +135,7 @@ class ReturnFixTests(unittest.TestCase):
         commit_all(self.worktree)
         (self.worktree / "target").mkdir()
         _ = (self.worktree / "target/build.txt").write_text("natedev build\n")
-        mirror_text = offload.remote_mirror(REPOSITORY, "mac", 1)
-        self.mirror = remote / mirror_text.lstrip("/") if mirror_text.startswith("/") else remote / mirror_text
+        self.mirror = remote / REMOTE_CHECKOUT.relative_to("/")
         self.mirror.parent.mkdir(parents=True)
         _ = shutil.copytree(self.worktree, self.mirror, ignore=shutil.ignore_patterns(".git", "target"))
 
@@ -160,7 +161,13 @@ class ReturnFixTests(unittest.TestCase):
         request = offload.OffloadRequest(
             self.worktree, "", "fix-call", offload.NO_RESULT_FILE, (), owner="verify",
             holder_session="fixture-session", verb="mend-fix", target="mac")
-        return offload.return_fix(offload.ProcessController(), config, request, REPOSITORY, sent)
+        controller = offload.ProcessController()
+        controller.claim_identity = claim_state.ClaimIdentity("fix-claim", "fix-episode", "fix-attempt")
+        token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(REMOTE_CHECKOUT))
+        try:
+            return offload.return_fix(controller, config, request, REPOSITORY, sent)
+        finally:
+            offload.offload_fixed_folder.reset(token)
 
     def test_mac_fix_returns_the_patch(self) -> None:
         sent = offload.read_tree_key(self.worktree)

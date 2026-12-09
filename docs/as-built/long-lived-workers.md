@@ -21,7 +21,6 @@ Unit workers retain their native conversations across assignments.
 Staff records identify each worker independently of its current session, run or account.
 A later assignment resumes the same conversation when the worker remains available.
 Codex code review uses read-only review workers.
-The [daily simplify run](simplify-lens.md) uses a fresh Claude review.
 Workers compact between assignments when their recorded context exceeds the configured limit.
 The launcher returns when a child accepts that dispatch through `scripts.lib.detached.start_detached`.
 The child uses a separate session, so a signal to the caller's process group does not stop it.
@@ -373,7 +372,9 @@ Each registered Codex home must trust the shared `hooks.json` handlers.
 2. Run `scripts/lib/py scripts/hooks/codex_hooks.py check` with the same `CODEX_HOME`.
 
 The installer reports the `turn-end` handler as trusted.
-A worker needs no new launch-line setting to use the installed Stop hook.
+The shared Stop hook needs no worker launch option.
+Private Codex accounts install and trust the additional `role-stop` handler with `install --private-role-home PATH`.
+The private handler applies director pause and continuation rules. The shared `turn-end` handler records worker completion.
 Every Codex session runs the handler at each turn end. A non-worker turn exits as ignored and adds one line to `~/.local/state/herdr/turn-end-ignored.jsonl`.
 A Codex process that started before the Stop hook was installed (2026-11-09 08:27 EST) runs no Stop hook. Measured: such a process finished turns after that time and added no line.
 Close that worker's pane. Its next assign starts a new process that has the hook.
@@ -393,6 +394,7 @@ Titles use the current staff placement and assignment role.
 ### Staff identity and admission
 
 A worker has one fixed staff id, name, parent and worktree.
+`worker.py` takes the staff id in place of the name. It changes the id to the name before it takes the worker lock.
 Its `role` records its last dispatch. Its `home` records the absolute account folder.
 `KnownWorkerRole | WorkerRoleUnknown` and `SessionHome | HomeUnknown` represent these values.
 Missing keys mean unknown. Serialization omits missing values.
@@ -539,7 +541,7 @@ The [account design](accounts.md) defines the selected workers account and its a
 Both machines resolve this selection through `role_map.py`.
 The selected account is separate from a worker's thread and role.
 Account moves preserve the thread while the native worker operation changes its home.
-Claude assignment fallback does not replace the selected Codex account.
+A move to Claude keeps the selected Codex account.
 
 ### Launchers
 
@@ -709,7 +711,7 @@ A failed end retains its transition record for retry.
 `unbind-run` removes the binding without ending the role.
 `list` reports roles and problems without a network request for a local read.
 An ended identity cannot reopen.
-`[roles] new_open=false` in `config/design_roles.conf` preserves existing roles and refuses new ones.
+`new_open=false` in the `roles` group of `config/design_roles.conf` preserves existing roles and refuses new ones.
 
 A design role uses `worker.py` operations.
 `worker.py list all --json` gives each retained worker row `name`, `id`, `current_session`, `state`, `role` and `activity`.
@@ -735,7 +737,7 @@ Older id formats have no creation bound.
 The reader skips invalid lines and keeps history events absent from the current pass slots.
 Stored account history resolves only the unit group and reads its history once.
 
-The authority host comes from `[ownership]` in `config/design_roles.conf`.
+The authority host comes from the `ownership` group in `config/design_roles.conf`.
 The configured authority host owns placement.
 Both roles remain on the design's recorded host.
 Host transfer is unsupported.
@@ -788,6 +790,7 @@ The supervisor records the command exit before it starts delivery.
 After the first delivery attempt, it marks the run finished and keeps the latest delivery outcome.
 A failed push saves the send error as pending delivery.
 The finished run leaves the live-run limit and keeps its record and log.
+Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
 The start lock serializes orphan scans.
 The reaper saves an ended orphan as finished before it makes one delivery attempt.
 The reaper alerts the director if a finished run still has a failed push and its supervisor is gone.
@@ -876,7 +879,14 @@ The supervisor stays alive to record the exit status and deliver the result.
 A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.
-A committed slice stop cancels the verified owning pass.
+A committed slice stop cancels the verified owning pass unless the worker parked for the result.
+Parking saves confirmation in each pending run record after the pane closes.
+A retry saves the same confirmation when Herdr's pane list proves the saved terminal is absent.
+A retry returns `Closed` without confirmation when it finds a closed worker whose saved launch has no terminal ID.
+A stop that runs before the retry uses the usual cancellation rules if the park still lacks confirmation.
+The stop reads this confirmation under the worker lock.
+A confirmed park keeps the pass active for result delivery and its DONE reply.
+Restoring the pane for another result keeps the confirmation in the run record.
 A group stop with `self_stop: true` keeps the pass active and sends the result to the owning worker.
 Delivery stays pending if the worker cannot receive the result.
 If the worker's staff row is gone, the director receives the run result.
@@ -897,6 +907,10 @@ The recorder saves a verified DONE through normal completion.
 The recorder saves the canceled status, stopped outcome, reason, and notice in one state write.
 After the stop or recorder cancellation, the normal close path closes the idle pane if no live run holds it.
 Restore can close the same idle pane while a stopped reply remains pending.
+A closed or stopped pane sends no DONE, so it ends the stopped reply wait for restore, `end`, and assignment.
+An unconfirmed result stops holding the pass after its alert is sent, when the open pane is idle and its transcript has no entry after the submit. The result is never sent twice; a late arrival reaches the worker once.
+`end` also closes a stopped pane whose only hold is the DONE wait of an interrupted pass; a live run still keeps it.
+Restore skips a finished result marked `already delivered` with no receipt: the transcript proved that delivery.
 The pane close keeps the staff row and native conversation.
 The close checks the current pass under the worker lock after the recorder releases its lock.
 `worker.py answer` reports `no active pass`.

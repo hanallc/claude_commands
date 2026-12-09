@@ -167,6 +167,9 @@ The change queue uses the saved urgency and move-to-end time to order the row.
 The command refuses a row without a withdrawn verdict.
 If an older withdrawal lacks the saved urgency or check instructions, the command names the missing fields and refuses to reopen it.
 `correct-withdraw-who --row <id> --at <ISO timestamp> --who <staff name>` corrects one withdrawal event in either table.
+`change_review.py producer-move --from ID --to SHOWRUNNER` previews changes to Producer cells in both review tables.
+Use a removed staff ID and a live showrunner name or staff ID.
+Add `--write` to save the changes.
 Use the full timestamp from the log, with its offset. The correction keeps the other log entries.
 
 `record_verdict` returns `VerdictRecorded`, `VerdictAlreadyRecorded`, or `VerdictConflict`.
@@ -225,8 +228,7 @@ The failure does not prevent pointer cleanup.
 A busy repository copy can remain through the separate `copies.py remove` step.
 
 The director creates a model worktree for a parallel phase or trial project.
-The director runs `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>` after the checkpoint reaches origin.
-The director sends the reported paths to the showrunner as a removal list.
+The director runs `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` when the merge notice says the phase is on main.
 Workers use numbered copies for tests and proofs that need source copies.
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --showrunner <name> --unit <unit> --work <word> --purpose <word> -- <command>`.
 Workers use `scratch.py new --worker [--name <word>]` only for downloads and files unrelated to builds, tests, gates, or source copies.

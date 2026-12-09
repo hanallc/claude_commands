@@ -245,6 +245,7 @@ class QuestionKey:
     console_draft_digest: str = field(default="", compare=False, repr=False)
     console_title: str = field(default="", compare=False, repr=False)
     title_change: QuestionTitleChange | Literal["keep title"] = field(default="keep title", compare=False, repr=False)
+    refusal_scope: str = field(default="", compare=False, repr=False)
 
     @property
     def digest(self) -> str:
@@ -260,6 +261,9 @@ class QuestionReview:
     key: QuestionKey
     console_kind: str = ""
     caption_layout: CaptionLayout | None = None
+    # List 2495: a rewrite request names the Console text kind that the rewrite must pass, and the check's findings.
+    rewrite_for: str = ""
+    rewrite_failures: str = ""
 
 
 @dataclass(frozen=True)
@@ -279,6 +283,7 @@ class QuestionReviewFailed:
     question: str
     details: tuple[str, ...]
     failures: tuple[RuleFailure, ...] = ()
+    model_refusal: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -667,6 +672,17 @@ def code_failures(draft: Draft) -> list[RuleFailure]:
 
 type ConsoleQuoteScope = Literal["draft"] | int
 
+# A reviewer can cite lines from several parts in one quote, joined by "; " or a line break.
+_QUOTE_JOIN = re.compile(r"; |\n")
+
+
+def quote_pieces(quote: str, text: str) -> tuple[str, ...]:
+    """Give the pieces of a quote that are each in the text, or no pieces when one is absent."""
+    if quote and quote in text:
+        return (quote,)
+    pieces = tuple(_QUOTE_JOIN.split(quote))
+    return pieces if len(pieces) > 1 and all(piece.strip() and piece in text for piece in pieces) else ()
+
 
 class UnmatchedConsoleQuote(ValueError):
     """A Console review cites text absent from the checked scope."""
@@ -691,7 +707,7 @@ def supported_failures(value: object, draft: Draft, *, reply: bool = False,
         rule, quote = _text(record, "rule"), _text(record, "quote")
         if console and not rule.strip():
             raise ValueError("A failed rule needs a name.")
-        matched = bool(quote) and any(quote in text for text in original)
+        matched = any(quote_pieces(quote, text) for text in original)
         if console and not matched:
             raise UnmatchedConsoleQuote(rule, quote, scope)
         if rule in CODE_RULES:
@@ -953,7 +969,7 @@ def console_questions(value: object, body: str, scope: ConsoleQuoteScope = "draf
         text, quote = _text(record, "text"), _text(record, "quote")
         if record.keys() != {"text", "quote"} or not text.strip() or not quote.strip():
             raise ValueError("A Console question needs text and a quote.")
-        if quote not in body:
+        if not quote_pieces(quote, body):
             raise UnmatchedConsoleQuote("question", quote, scope)
         questions.append(ConsoleReviewQuestion(text, quote))
     return tuple(questions)
@@ -1001,10 +1017,35 @@ class ConsoleDraftLine:
     end: int
 
 
+_DRAFT_SENTENCE_END = re.compile(r"""[.!?]+["'’”)\]}]*(?=\s|$)""")
+_LIST_MARK = re.compile(r"\d+\.")
+
+
+def draft_sentences(body: str) -> list[ConsoleDraftLine]:
+    """Give each sentence with its place. A heading stays whole, and a list number stays with its sentence."""
+    sentences: list[ConsoleDraftLine] = []
+    offset = 0
+    for raw in body.splitlines(keepends=True):
+        line = raw.rstrip()
+        ends = () if line.lstrip().startswith("#") else tuple(match.end() for match in _DRAFT_SENTENCE_END.finditer(line))
+        begin = 0
+        for end in (*ends, len(line)):
+            piece = line[begin:end]
+            if end < len(line) and _LIST_MARK.fullmatch(piece.strip()):
+                continue
+            if text := piece.strip():
+                start = offset + begin + len(piece) - len(piece.lstrip())
+                sentences.append(ConsoleDraftLine(text, start, start + len(text)))
+            begin = end
+        offset += len(raw)
+    return sentences
+
+
 @dataclass(frozen=True)
 class ConsoleLineReview:
     lines: tuple[str, ...] = ()
     passed: frozenset[int] = frozenset()
+    title_to_recheck: str = ""
 
     @classmethod
     def from_record(cls, value: object, rules: str) -> ConsoleLineReview:
@@ -1018,26 +1059,42 @@ class ConsoleLineReview:
         indexes = cast(list[object], passed)
         if any(type(index) is not int or not 0 <= index < len(lines) for index in indexes):
             raise ValueError("The Console record has an invalid passed line index.")
-        return cls(lines, frozenset(cast(list[int], indexes)))
+        passed_lines = set(cast(list[int], indexes))
+        sentences: list[str] = []
+        passed_sentences: set[int] = set()
+        for index, line in enumerate(lines):
+            spans = draft_sentences(line)
+            if index in passed_lines:
+                passed_sentences.update(range(len(sentences), len(sentences) + len(spans)))
+            sentences.extend(span.text for span in spans)
+        return cls(tuple(sentences), frozenset(passed_sentences))
 
     def record(self, rules: str) -> dict[str, object]:
         return {"rules": rules, "lines": self.lines, "passed": sorted(self.passed)}
 
+    def starts_with_title(self, title: str) -> bool:
+        if self.lines[:1] == (f"## {title}",):
+            return True
+        title_sentences = tuple(line.text for line in draft_sentences(title))
+        return bool(title_sentences) and self.lines[:len(title_sentences)] == title_sentences
+
     def reopen_title(self, title: str) -> ConsoleLineReview:
-        approved = frozenset(index for index in self.passed if self.lines[index].removeprefix("## ") != title)
-        return replace(self, passed=approved)
+        return replace(self, title_to_recheck=title)
 
     def apply(self, body: str, verdict: QuestionPartVerdict) -> tuple[QuestionPartVerdict, ConsoleLineReview]:
-        lines: list[ConsoleDraftLine] = []
-        offset = 0
-        for raw in body.splitlines(keepends=True):
-            if stripped := raw.strip():
-                start = offset + len(raw) - len(raw.lstrip())
-                lines.append(ConsoleDraftLine(stripped, start, start + len(stripped)))
-            offset += len(raw)
+        # Keep each passed sentence, so that a change to one sentence reopens only that sentence (List 2237).
+        lines = draft_sentences(body)
         text = tuple(line.text for line in lines)
         previous = {line for index, line in enumerate(line_occurrences(self.lines)) if index in self.passed}
         passed_before = {index for index, line in enumerate(line_occurrences(text)) if line in previous}
+        if self.title_to_recheck:
+            start = 0
+            for raw in body.splitlines(keepends=True):
+                end = start + len(raw)
+                if raw.splitlines()[0].removeprefix("## ") == self.title_to_recheck:
+                    passed_before -= {index for index in passed_before if start <= lines[index].start
+                                      and lines[index].end <= end}
+                start = end
         passed_now = set(range(len(lines)))
         failures: list[RuleFailure] = []
         for failure in verdict.failures:
@@ -1050,10 +1107,11 @@ class ConsoleLineReview:
             passed_now.difference_update(overlap)
         questions: list[ConsoleReviewQuestion] = []
         for question in verdict.questions:
-            overlap = quoted_lines(body, lines, question.quote) - passed_before if question.quote else set[int]()
-            if overlap or not question.quote:
-                questions.append(question)
-                passed_now.difference_update(overlap)
+            overlap = quoted_lines(body, lines, question.quote)
+            if overlap and overlap <= passed_before:
+                continue
+            questions.append(question)
+            passed_now.difference_update(overlap - passed_before)
         return QuestionPartVerdict(tuple(questions), tuple(failures)), ConsoleLineReview(text, frozenset(passed_now))
 
 
@@ -1066,11 +1124,12 @@ def line_occurrences(lines: Sequence[str]) -> Generator[tuple[str, int]]:
 
 def quoted_lines(body: str, lines: Sequence[ConsoleDraftLine], quote: str) -> set[int]:
     overlap: set[int] = set()
-    start = body.find(quote)
-    while start >= 0:
-        end = start + len(quote)
-        overlap.update(index for index, line in enumerate(lines) if line.start < end and start < line.end)
-        start = body.find(quote, start + 1)
+    for piece in quote_pieces(quote, body):
+        start = body.find(piece)
+        while start >= 0:
+            end = start + len(piece)
+            overlap.update(index for index, line in enumerate(lines) if line.start < end and start < line.end)
+            start = body.find(piece, start + 1)
     return overlap
 
 
@@ -1147,6 +1206,24 @@ def lock_question_verdicts(path: Path, deadline: float) -> Generator[None]:
         lock.release()
 
 
+def recent_verdict_record(entry: object, cutoff: float) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    saved_at = cast(dict[str, object], entry).get("saved_at")
+    return isinstance(saved_at, (int, float)) and not isinstance(saved_at, bool) and cutoff <= saved_at < math.inf
+
+
+def kept_verdict_record(verdict: QuestionPartVerdict, questions: Sequence[ConsoleReviewQuestion],
+                        failures: set[RuleFailure], saved_at: float) -> dict[str, object]:
+    return {
+        "questions": [{"text": item.text, "quote": item.quote} if item.quote else item.text
+                      for item in verdict.questions if item in questions],
+        "failed_rules": [{"rule": failure.rule, "quote": failure.quote}
+                         for failure in verdict.failures if failure in failures],
+        "saved_at": saved_at,
+    }
+
+
 def review_console(draft: Draft, context: QuestionReview, system_prompt: str, part_system_prompt: str,
                    draft_prompt: str,
                    ask: Callable[[Mapping[str, object], str, str], StructuredOutcome | MissingReviewerBinary],
@@ -1174,9 +1251,10 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
                                       sorted(LINE_REVIEW_FINGERPRINT_V1_RULES)))
     # The full draft includes whitespace between parts.
     draft_fingerprint = question_part_digest((line_rules, context.console_kind, key.console_draft_digest, draft.body))
+    split_digest = question_part_digest(("split draft", draft_fingerprint, rules))
     cache_rules = draft_fingerprint if whole else rules
-    fingerprints = ({number: question_part_digest((cache_rules, part, parts[:number - 1].count(part)))
-                     for number, part in enumerate(parts, 1)} if question else {})
+    fingerprints = {number: question_part_digest((cache_rules, part, parts[:number - 1].count(part)))
+                    for number, part in enumerate(parts, 1)}
 
     try:
         with ExitStack() as locks:
@@ -1194,17 +1272,35 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
             if question and saved.get("approved_draft") == draft_fingerprint:
                 return Approved(draft, metadata())
             line_review = ConsoleLineReview.from_record(saved.get("line_review", {}), line_rules)
-            default_title = line_review.lines[0].removeprefix("## ") if line_review.lines else ""
-            if key.console_title and key.console_title != saved.get("console_title", default_title):
-                line_review = line_review.reopen_title(key.console_title)
+            if title := key.console_title:
+                if "console_title" in saved:
+                    same_title = saved["console_title"] == title
+                elif isinstance(key.title_change, QuestionTitleChange):
+                    same_title = key.title_change.former_title == title
+                else:
+                    same_title = line_review.starts_with_title(title)
+                if not same_title:
+                    line_review = line_review.reopen_title(title)
             read_verdict = part_verdict if whole else independent_verdict
             reused = {
                 number: read_verdict(_object(saved[digest]), replace(draft, body=parts[number - 1]["text"]),
                                      "draft" if whole else number, saved=True)
                 for number, digest in fingerprints.items() if digest in saved
             }
-            if whole and reused:
-                cached, _, _ = combine_question_verdicts(draft, list(reused.values()), metadata(), line_review)
+            cached_verdicts = list(reused.values()) if whole else []
+            if not whole and len(reused) == len(parts) and split_digest in saved:
+                exact = _object(saved[split_digest])
+                entries = exact.get("parts")
+                part_records = cast(list[object], entries) if isinstance(entries, list) else []
+                if len(part_records) != len(parts):
+                    raise ValueError("The saved draft verdict needs a verdict for each part.")
+                cached_verdicts = [part_verdict(exact, draft, saved=True)]
+                for number, (part, entry) in enumerate(zip(parts, part_records, strict=True), 1):
+                    cached_verdicts.append(independent_verdict(
+                        _object(entry), replace(draft, body=part["text"]), number, saved=True))
+            if cached_verdicts:
+                cached, _, _ = combine_question_verdicts(
+                    draft, cached_verdicts, metadata(), ConsoleLineReview(), deduplicate_questions=question)
                 return cached
             if question and whole:
                 old_digest = question_part_digest((rules, parts[0], 0))
@@ -1216,11 +1312,18 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
             open_questions = set(_strings(saved.get("draft_question_parts", []), "draft_question_parts"))
             pending = {number: part for number, part in enumerate(parts, 1)
                        if number not in reused or fingerprints[number] in open_questions}
+            quote_instructions = QUESTION_QUOTE_INSTRUCTIONS
             if not whole:
-                fields = json.dumps({"draft": draft.body, "parts": pending}, ensure_ascii=False)
+                request_parts: dict[int, Mapping[str, object]] = dict(pending)
+                title_part = pending.get(1)
+                if (title_part and title_part["role"] == "title"
+                        and title_part["text"] == draft.body.partition("\n")[0]):
+                    request_parts[1] = {"role": "title", "text": ""}
+                    quote_instructions += " For a title part with empty text, use the first line of draft."
+                fields = json.dumps({"draft": draft.body, "parts": request_parts}, ensure_ascii=False)
                 draft_prompt = f"{review_date_and_zone}\nConsole text kind: question\n{fields}"
             answer = ask(CONSOLE_VERDICT_SCHEMA if whole else CONSOLE_PART_REVIEW_SCHEMA,
-                         f"{prompt}\n{QUESTION_QUOTE_INSTRUCTIONS}", draft_prompt)
+                         f"{prompt}\n{quote_instructions}", draft_prompt)
             if not isinstance(answer, StructuredAnswer):
                 result = model_failure(answer, draft, metadata(), console=True)
                 if isinstance(result, Unreviewed) and reused:
@@ -1256,27 +1359,28 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
             if isinstance(combined, Failed):
                 return combined
             kept: set[RuleFailure] = set(combined.failures) if isinstance(combined, (Questions, Rewritten)) else set()
-            saved = {
-                fingerprints[number]: {
-                    "questions": [{"text": item.text, "quote": item.quote} if item.quote else item.text
-                                  for item in verdict.questions if item in kept_questions],
-                    "failed_rules": [
-                        {"rule": failure.rule, "quote": failure.quote}
-                        for failure in verdict.failures if failure in kept
-                    ],
-                }
-                for number, verdict in latest.items() if number in fingerprints
+            saved_at = time.time()
+            cutoff = saved_at - QUESTION_VERDICT_MAX_AGE.total_seconds()
+            earlier = {name: entry for name, entry in saved.items()
+                       if re.fullmatch(r"[0-9a-f]{64}", name) and recent_verdict_record(entry, cutoff)}
+            updated = {
+                fingerprints[number]: kept_verdict_record(verdict, kept_questions, kept, saved_at)
+                for number, verdict in sorted(latest.items())
             }
-            record: dict[str, object] = {"line_review": line_review.record(line_rules), **saved}
+            if not whole:
+                exact = kept_verdict_record(draft_verdict, kept_questions, kept, saved_at)
+                # Keep the part results from this review. A later draft can update the shared part results.
+                exact["parts"] = list(updated.values())
+                updated[split_digest] = exact
+            record: dict[str, object] = {"line_review": line_review.record(line_rules), **earlier, **updated}
             if key.console_title:
                 record["console_title"] = key.console_title
             held_draft_questions = set(draft_verdict.questions).intersection(kept_questions)
             if held_draft_questions:
                 record["draft_question_parts"] = sorted(
                     fingerprints[number] for number, part in pending.items()
-                    if any(item.quote in part["text"] for item in held_draft_questions))
-            if question and isinstance(combined, Approved):
-                record["approved_draft"] = draft_fingerprint
+                    if any(piece in part["text"] for item in held_draft_questions
+                           for piece in quote_pieces(item.quote, draft.body)))
             write_text_atomic(path, json.dumps(record) + "\n", new_file_mode=0o600)
             return combined
     except (OSError, ValueError) as error:
@@ -1379,12 +1483,16 @@ def _review(draft: Draft, revision: bool, runner: ProcessRunner,
                 "Keep title empty and action null. Questions are empty unless the verdict is ask. "
                 "An ask stays awaiting facts on revision. No phone headers or length limits apply. "
                 "Times are in the user zone the draft gives.")
+            if context.rewrite_for:
+                prompt += (f"\nThe text is a Console {context.rewrite_for}. A rewrite must also pass this standard. "
+                           f"Write no action line. The Console check found: {context.rewrite_failures}\n"
+                           f"{CONSOLE_STANDARD.read_text(encoding='utf-8')}")
         if isinstance(context, ReplyContext):
             draft_prompt = (f"Reply date: {context.date.isoformat()}\n"
                             f"Previous reply:\n{context.previous_reply or '(none)'}\n"
                             f"Current reply:\n{draft.body}")
         elif isinstance(context, QuestionReview):
-            draft_prompt = f"Question:\n{draft.body}\nRevision: {str(revision).lower()}"
+            draft_prompt = f"Revision: {str(revision).lower()}\nQuestion:\n{draft.body}"
             if context.console_kind:
                 standard = CONSOLE_STANDARD.read_text(encoding="utf-8")
                 _, heading, instructions = PROMPT_FILE.read_text(encoding="utf-8").partition(CONSOLE_PROMPT_HEADING)
@@ -1395,7 +1503,7 @@ def _review(draft: Draft, revision: bool, runner: ProcessRunner,
                 part_prompt = f"{standard}\n{guidance}\n{PART_REVIEW_INSTRUCTIONS}"
                 layout = f"Image layout: {context.caption_layout}\n" if context.caption_layout is not None else ""
                 draft_prompt = (f"Console text kind: {context.console_kind}\n{layout}"
-                                f"Draft:\n{draft.body}\nRevision: {str(revision).lower()}")
+                                f"Revision: {str(revision).lower()}\nDraft:\n{draft.body}")
         else:
             body = notification_body(draft.action, draft.body)
             message = notification_message(draft.action, f"Body: {body}", draft.session)
@@ -1512,6 +1620,22 @@ def save_question_review(key: QuestionKey, result: QuestionOutcome) -> None:
         path.unlink(missing_ok=True)
 
 
+def rewrite_question(key: QuestionKey, question: str, console_kind: str, *, failures: str = "",
+                     runner: ProcessRunner = run_process) -> str:
+    """Return the reader's rewrite of a failed draft, or "" when it gives none (List 2495).
+
+    One model call. The rewrite aims at the Console standard; the caller checks it against its own rules.
+    """
+    context = QuestionReview(key, rewrite_for=console_kind, rewrite_failures=failures)
+    draft = Draft(key.name, "0", "", NoActionRequired(), question, False)
+    outcome = _review(draft, False, runner, context, timeout_seconds=review_timeout_seconds())
+    log_review(draft, outcome, sample=context)
+    if not isinstance(outcome, Rewritten):
+        return ""
+    # The reader can open with the push action line; an answer has no action line.
+    return outcome.version.body.strip().removeprefix(LEGACY_NO_ACTION_LINE).strip()
+
+
 def review_question(key: QuestionKey, question: str, revision: bool = False, *,
                     runner: ProcessRunner = run_process, console_kind: str = "",
                     caption_layout: CaptionLayout | None = None) -> QuestionOutcome:
@@ -1541,13 +1665,15 @@ def review_question(key: QuestionKey, question: str, revision: bool = False, *,
         result = QuestionAwaitingFacts(question, tuple(outcome.questions), outcome.failures)
     elif isinstance(outcome, Unreviewed):
         if console_kind and outcome.failures:
-            result = QuestionReviewFailed(question, (outcome.why,), outcome.failures)
+            result = QuestionReviewFailed(question, (outcome.why,), outcome.failures, model_refusal=False)
         else:
             result = QuestionReviewUnavailable(question, outcome.why)
     else:
         quoted_rules: set[str] = {failure.rule for failure in outcome.failures} if console_kind else set()
         details = tuple(rule for rule in outcome.failed_rules if rule not in quoted_rules)
-        result = QuestionReviewFailed(question, details, outcome.failures)
+        # A Console rewrite contains validated feedback on the draft.
+        result = QuestionReviewFailed(question, details, outcome.failures,
+                                      model_refusal=isinstance(outcome, Rewritten))
     save_question_review(key, result)
     return result
 
@@ -1973,7 +2099,7 @@ def replay(limit: int = 0) -> int:
 
 
 def transcript_replies(path: Path, since: datetime) -> list[TranscriptReply]:
-    """Read final text replies; older replies remain available as context."""
+    """Read final text replies and keep older replies as context."""
     replies: list[TranscriptReply] = []
     previous = ""
     seen: set[str] = set()
@@ -1991,7 +2117,7 @@ def transcript_replies(path: Path, since: datetime) -> list[TranscriptReply]:
                     continue
                 blocks = [_object(block) for block in cast(list[object], content)]
                 text = "\n".join(_text(block, "text") for block in blocks if block.get("type") == "text").strip()
-                if not text:
+                if text in {"", "-"}:
                     continue
                 stamp = datetime.fromisoformat(_text(record, "timestamp").replace("Z", "+00:00"))
                 if stamp.tzinfo is None:

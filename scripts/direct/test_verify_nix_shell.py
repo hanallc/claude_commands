@@ -18,6 +18,7 @@ import unittest
 
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import conf_reads
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.nix_env_test_support import NixFixture
 from scripts.lib.process_stat import process_fields
 from scripts.lib.shell_test_support import shell_functions
@@ -241,8 +242,9 @@ class VerifyScriptPinTests(NixFixture):
         _ = shutil.copytree(SCRIPTS / "lib", scripts / "lib", ignore=shutil.ignore_patterns("__pycache__"))
         _ = shutil.copytree(SCRIPTS / "build_hold", scripts / "build_hold", ignore=shutil.ignore_patterns("__pycache__"))
         # The folder removal guard reads the repository name and the staff rows.
-        for path in ("buildlog/__init__.py", "buildlog/store.py", "buildlog/repository.py",
-                     "production/staff.py", "production/production_names.py"):
+        for path in ("agents/staff_record.py", "buildlog/__init__.py", "buildlog/store.py", "buildlog/repository.py",
+                     "production/staff.py", "production/production_names.py", "production/development_roles.py",
+                     "herdr/launch_records.py"):
             (scripts / path).parent.mkdir(exist_ok=True)
             _ = shutil.copy2(SCRIPTS / path, scripts / path)
         self.helper = scripts / "copies/copies.py"
@@ -269,7 +271,7 @@ class VerifyScriptPinTests(NixFixture):
         _ = self.env.pop(conf_reads.CONF_SHIFT_READ_LOG, None)
         self.env.update({"IN_NIX_SHELL": "pure", "TMPDIR": str(self.temporary),
                          "CLAUDE_PYTHON": sys.executable, "GIT_CONFIG_NOSYSTEM": "1",
-                         "GIT_CONFIG_GLOBAL": "/dev/null"})
+                         "GIT_CONFIG_GLOBAL": "/dev/null", **NO_DETACHED_MAINTENANCE})
         _ = self.git("init", "-q")
         _ = self.git("add", "scripts")
         _ = self.git("commit", "-qm", "Initial Verify scripts")
@@ -330,8 +332,9 @@ class VerifyScriptPinTests(NixFixture):
         invoke = scripts / "lint/invoke.sh"
         _ = invoke.write_text('''if [[ ${1:-} == --prepare-temp ]]; then return 0; fi
 [[ -n "$VERIFY_SCRIPT_PIN" ]] || exit 98
-LIVE_BUILD_TARGETS_SCRIPT="$VERIFY_LIVE_HELPER_ROOT/build_targets/build_targets.py"
+# Like memory_gate.sh: name the script copy before verify.sh can read the live runner.
 BUILD_TARGETS_SCRIPT="$BUILD_HELPER_ROOT/build_targets/build_targets.py"
+[[ "$LIVE_BUILD_TARGETS_SCRIPT" == "$VERIFY_LIVE_HELPER_ROOT/build_targets/build_targets.py" ]] || exit 97
 cat > "$LIVE_BUILD_TARGETS_SCRIPT" <<'PYTHON'
 import os
 from pathlib import Path

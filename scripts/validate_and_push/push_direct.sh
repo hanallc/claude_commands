@@ -13,18 +13,6 @@ set -euo pipefail
 # land_main runs the repository's post-push hook after landing.
 # A hook failure reports its rerun command and keeps the landing successful.
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# PUSH_TARGET_BRANCH (from validate_and_push.sh --to) names the remote branch
-# to push HEAD to; otherwise the current branch is pushed under its own name.
-BRANCH="${PUSH_TARGET_BRANCH:-$(git branch --show-current)}"
-PRODUCTION_INTEGRATION_PUSH="${PRODUCTION_INTEGRATION_PUSH:-}"
-if [ -n "$PRODUCTION_INTEGRATION_PUSH" ]; then
-  BRANCH="${BRANCH#refs/heads/}"
-fi
-DEFAULT_BRANCH="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"
-DEFAULT_BRANCH="${DEFAULT_BRANCH#origin/}"
-
-SHA="$(git rev-parse HEAD)"
 PUSHED=true
 PUBLISH_ONLY=false
 FOLLOW_PUBLISHED=false
@@ -64,9 +52,19 @@ case "${1:-}" in
       *) echo 'push_direct.sh: invalid publication state' >&2; exit 64 ;;
     esac
     ;;
-  '') ;;
+  '') SHA="$(git rev-parse HEAD)" ;;
   *) echo "push_direct.sh: unknown argument: $1" >&2; exit 64 ;;
 esac
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# Use the target branch from validate_and_push.sh --to, or use the current branch name.
+BRANCH="${PUSH_TARGET_BRANCH:-$(git branch --show-current)}"
+PRODUCTION_INTEGRATION_PUSH="${PRODUCTION_INTEGRATION_PUSH:-}"
+if [ -n "$PRODUCTION_INTEGRATION_PUSH" ] || [ "$BRANCH" = refs/heads/main ]; then
+  BRANCH="${BRANCH#refs/heads/}"
+fi
+DEFAULT_BRANCH="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"
+DEFAULT_BRANCH="${DEFAULT_BRANCH#origin/}"
 
 if [ -n "$PRODUCTION_INTEGRATION_PUSH" ] && [ "$BRANCH" = main ]; then
   "${SCRIPT_DIR}/../lib/py" "$PRODUCTION_INTEGRATION_PUSH" --checkout "$PWD" --commit "$SHA" --branch "$BRANCH"
@@ -107,9 +105,12 @@ publish_branch() {
     "${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/../lib/land_main.py" \
       --checkout "$PWD" --commit "$SHA" --branch "$BRANCH" || PUSH_STATUS=$?
   elif [ "$PUSHED" = true ]; then
-    PUSH_COMMIT=HEAD
-    if [ -n "${CI_VALIDATED_BASE:-}" ]; then PUSH_COMMIT="$SHA"; fi
-    git push origin "${PUSH_COMMIT}:refs/heads/${BRANCH}" || PUSH_STATUS=$?
+    if [ "$BRANCH" = main ]; then
+      "${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/../lib/land_main.py" \
+        --checkout "$PWD" --push-ref "${SHA}:refs/heads/${BRANCH}" || PUSH_STATUS=$?
+    else
+      git push origin "${SHA}:refs/heads/${BRANCH}" || PUSH_STATUS=$?
+    fi
   fi
   if [ "$PUSH_STATUS" -ne 0 ]; then
     if [ -n "${CI_VALIDATED_BASE:-}" ]; then

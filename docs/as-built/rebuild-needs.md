@@ -88,6 +88,8 @@ When the list is unavailable, the display shows `Changes not read yet` and the c
 Each commit's `Claude-Session` id maps to a local session through the transcript that records it.
 The refresh finds that transcript with one `rg` scan of the Claude projects folders and keeps the answer in `<rebuild.cache>-sessions.json`.
 A new session id costs one scan; a known id costs none.
+The refresh writes each of the two files only when its text changes (List 1104).
+An unchanged file keeps its stamp, so the console does not render Studio or rebuild Review for it.
 A failed probe keeps the last list and its system identities.
 The status line names each waiting rebuild once in the `For you:` row.
 The status line shows the first cached commit subject for a rebuild found by the system check.
@@ -112,10 +114,12 @@ The page names each damaged archive and shows the valid records.
 A failed need read leaves the cached system comparison visible.
 For the partial count rule, see [For you](for-you.md).
 The refresh compares running systems with `rebuild.ref` in `rebuild.repo`.
-It reuses an evaluation only when both machine paths are valid for the same commit and source.
-A timeout, error, or empty path leaves no reusable evaluation.
+Each machine is evaluated in its own Nix command.
+A valid machine path is reused for the same commit and source.
+A timeout, error, or empty path leaves no reusable path for that machine only.
 Each valid machine path still supplies its current comparison when the other machine has no path.
-The cache records the failed commit, evaluation source, and failure time.
+The cache records the failed commit, evaluation source, failure time, and the machines that succeeded.
+After the wait, the retry evaluates only the machines that failed.
 `rebuild.eval_retry_seconds` sets a 600-second wait before another evaluation for that commit and source.
 Refreshes during this wait keep the cached row.
 A new commit or evaluation source bypasses the wait.

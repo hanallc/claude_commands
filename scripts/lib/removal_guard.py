@@ -19,15 +19,15 @@ import secrets
 import stat
 import sys
 import time
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol, cast, final
 
-from scripts.buildlog.repository import repo_name
+from scripts.buildlog.repository import build_repository_name, source_git_dir
 from scripts.lib import conf
 from scripts.lib.atomic_file import (
     AtomicDurabilityUnconfirmed, TEMPORARY_NAME, remove_abandoned_temporary_file, write_text_atomic,
@@ -40,9 +40,9 @@ OWNER_MARKER = ".build-folder-owner.json"
 PATH_TEMPLATES_KEY = "removal.path_templates"
 CARGO_TAG = "CACHEDIR.TAG"
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-LEGACY_TOP = frozenset(("cargo", "paths", "claude", "hana-ci", "session"))
+LEGACY_TOP = frozenset(("cargo", "paths", "hana-ci", "session"))
 PROTECTED_TOP = LEGACY_TOP | USER_REMOVAL_ROOTS
-RESERVED_UNIT_NAMES = frozenset(("main", "ci"))
+RESERVED_UNIT_NAMES = frozenset(("main", "ci", "scratch"))
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 
@@ -61,6 +61,10 @@ def identity(info: os.stat_result) -> Identity:
 class RefusalReason(Enum):
     INVALID_ROOT = "unsafe build folder root"
     OUTSIDE_ROOT = "path does not match a removal path template"
+    UNAPPROVED_REPO = "repo name is not approved"
+    UNAPPROVED_UNIT = "unit name is not approved"
+    UNMATCHED_FORM = "path does not match a configured form"
+    PARENT_NOT_EMPTY = "the parent folder is not empty"
     PROTECTED_PATH = "path is or contains the build root or the home folder"
     UNKNOWN_MAKER = UnknownMaker.NO_EVIDENCE.value
     MOUNT = "mount between the build root and the path, at the path, or below it"
@@ -85,55 +89,91 @@ class Form(Enum):
     EMPTY_REPO = ("<repo>",)
     MAIN = ("<repo>", "main")
 
-    def matches(self, parts: Sequence[str], names: KnownNames) -> bool:
-        if (len(parts) != len(self.value) or parts[0].casefold() in PROTECTED_TOP
-                or not all(NAME.fullmatch(part) and ".." not in part for part in parts)):
-            return False
-        for token, part in zip(self.value, parts, strict=True):
-            match token:
-                case "<repo>":
-                    allowed = part in names.repositories
-                case "<unit>":
-                    allowed = part.casefold() in names.units
-                case "<number>":
-                    allowed = part.isascii() and part.isdecimal()
-                case "<short>":
-                    allowed = not part.isdecimal()
-                case _:
-                    allowed = part.casefold() == token
-            if not allowed:
-                return False
-        return True
-
     @property
     def empty(self) -> bool:
         return self in (Form.EMPTY_UNIT, Form.EMPTY_REPO)
+
+
+class MirrorForm(Enum):
+    MAC = ("<repo>",)
+    LINUX = ("<repo-key>", "<target-slot>")
+
+
+def _matches_shape(tokens: Sequence[str], parts: Sequence[str]) -> bool:
+    if len(parts) != len(tokens):
+        return False
+    for token, part in zip(tokens, parts, strict=True):
+        match token:
+            case "<repo>" | "<repo-key>":
+                continue
+            case "<unit>":
+                allowed = part.casefold() not in ("main", "ci")
+            case "<number>":
+                allowed = part.isascii() and part.isdecimal()
+            case "<short>":
+                allowed = not part.isdecimal()
+            case "<target-slot>":
+                allowed = re.fullmatch(r".+-s[1-9][0-9]*", part) is not None
+            case _:
+                allowed = part.casefold() == token
+        if not allowed:
+            return False
+    return True
+
+
+def _mirror_layout(home: Path) -> tuple[Path, MirrorForm]:
+    if sys.platform == "darwin":
+        from scripts.mac_test.mirror_root import MacMirrorRoot
+
+        try:
+            configured = MacMirrorRoot.read(conf.read("mac_test"))
+        except conf.Unusable as error:
+            raise Refused(RefusalReason.UNAVAILABLE_ROOTS, str(error)) from error
+        return home / configured.relative, MirrorForm.MAC
+    if sys.platform == "linux":
+        # Use the same home-relative root as offload.linux_mirror_root().
+        return home / ".local/state/build-target/mirror", MirrorForm.LINUX
+    raise Refused(RefusalReason.OUTSIDE_ROOT)
 
 
 @dataclass(frozen=True)
 class KnownNames:
     repositories: frozenset[str]
     units: frozenset[str]
+    mac_mirror_repositories: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         names = frozenset(name.casefold() for name in self.units) - RESERVED_UNIT_NAMES
         object.__setattr__(self, "units", names)
 
 
+class _MainCheckoutReader(Protocol):
+    def verified_main_checkouts(self) -> dict[str, Path]: ...
+
+
 def known_names() -> KnownNames:
+    from importlib import import_module
+
     try:
         rows = staff.snapshot().all_rows
     except (OSError, staff.StaffRefused) as error:
         raise Refused(RefusalReason.UNAVAILABLE_STAFF, str(error)) from error
-    repositories: set[str] = set()
-    for row in rows:
-        if not isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)):
+    build_folders = cast(_MainCheckoutReader, cast(object, import_module("scripts.lib.build_folders")))
+    try:
+        repositories = build_folders.verified_main_checkouts()
+    except (OSError, conf.Unusable) as error:
+        raise Refused(RefusalReason.UNAVAILABLE_ROOTS, str(error)) from error
+    mac_mirror_repositories: dict[str, str] = {}
+    for name, checkout in repositories.items():
+        try:
+            mirror = Path(source_git_dir(str(checkout / ".git"))).parent.name
+        except (OSError, ValueError):
             continue
-        if row.kind == "producer":
-            repositories.add(row.worktree.path.name.removesuffix("-trunk"))
-        if row.kind in ("producer", "unit") and (name := repo_name(str(row.worktree.path))):
-            repositories.add(name)
-    return KnownNames(frozenset(repositories), frozenset(row.name for row in rows if row.kind == "unit"))
+        if mirror:
+            mac_mirror_repositories[mirror] = name
+    return KnownNames(frozenset(repositories), frozenset(
+        name for row in rows if row.kind == "unit" for name in row.current_and_former_names),
+        MappingProxyType(mac_mirror_repositories))
 
 
 @dataclass(frozen=True)
@@ -221,27 +261,182 @@ def review_evidence(path: Path) -> ManualReviewEvidence:
 
 
 @dataclass(frozen=True)
+class CheckedBuildRoot:
+    path: Path
+    expected: Identity
+
+    def recheck(self) -> None:
+        with self.open():
+            pass
+
+    @contextmanager
+    def open(self) -> Generator[int]:
+        """Hold the root that passed the check."""
+        with _open_build_root(self.path, create=False) as descriptor:
+            if identity(os.fstat(descriptor)) != self.expected:
+                raise ChangedEntry("the build root changed")
+            yield descriptor
+
+
+@dataclass(frozen=True)
+class MissingBuildRoot:
+    path: Path
+
+    def create(self) -> CheckedBuildRoot:
+        """Create the root that was absent during the check."""
+        with _open_build_root(self.path, create=True) as descriptor:
+            return CheckedBuildRoot(self.path, identity(os.fstat(descriptor)))
+
+
+@contextmanager
+def _open_build_root(path: Path, *, create: bool) -> Generator[int]:
+    with ExitStack() as opened:
+        parent = os.open(path.anchor, DIRECTORY_FLAGS)
+        _ = opened.callback(os.close, parent)
+        for index, name in enumerate(path.parts[1:], start=1):
+            at_root = index == len(path.parts) - 1
+            if create and at_root:
+                try:
+                    os.mkdir(name, dir_fd=parent)
+                except FileExistsError:
+                    raise ChangedEntry("the build root changed") from None
+            try:
+                directory = os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
+            except FileNotFoundError:
+                if not create or at_root:
+                    raise ChangedEntry("the build root changed") from None
+                try:
+                    os.mkdir(name, dir_fd=parent)
+                except FileExistsError:
+                    pass
+                directory = os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
+            _ = opened.callback(os.close, directory)
+            parent = directory
+        yield parent
+
+
+@dataclass(frozen=True)
 class RemovalGuard:
     home: Path
-    root: Path
-    root_identity: Identity
+    build_root: CheckedBuildRoot | MissingBuildRoot
     protected: frozenset[Identity]
     forms: tuple[Form, ...]
     names: KnownNames
     mounts: Mounts
 
+    @property
+    def root(self) -> Path:
+        return self.build_root.path
+
     def matching_form(self, parts: Sequence[str]) -> Form:
-        if form := next((form for form in self.forms if form.matches(parts, self.names)), None):
-            return form
+        """Match a relative name against the configured forms and approved names."""
+        return self._matching_form(parts, self.forms)
+
+    def _matching_form[PathForm: Form | MirrorForm](self, parts: Sequence[str],
+                                                  candidates: tuple[PathForm, ...]) -> PathForm:
+        if parts and parts[0].casefold() in PROTECTED_TOP:
+            raise Refused(RefusalReason.OUTSIDE_ROOT)
+        if not parts:
+            raise Refused(RefusalReason.UNMATCHED_FORM)
+        repo = parts[0]
+        repo_spelling = repo.removeprefix(".") if MirrorForm.MAC in candidates else repo
+        if any(not NAME.fullmatch(part) or ".." in part for part in (repo_spelling, *parts[1:])):
+            raise Refused(RefusalReason.UNMATCHED_FORM)
+        forms = tuple(form for form in candidates if _matches_shape(form.value, parts))
+        if not forms:
+            raise Refused(RefusalReason.UNMATCHED_FORM)
+        if MirrorForm.LINUX in forms:
+            repo, _, digest = repo.rpartition("-")
+            try:
+                length = conf.read("build_folders").whole("names.repository_key_length")
+            except conf.Unusable as error:
+                raise Refused(RefusalReason.UNAVAILABLE_ROOTS, str(error)) from error
+            if not repo or len(digest) != length or not re.fullmatch(r"[a-f0-9]+", digest):
+                raise Refused(RefusalReason.UNMATCHED_FORM)
+            try:
+                staff_repo = build_repository_name(repo)
+            except ValueError as error:
+                raise Refused(RefusalReason.UNMATCHED_FORM, str(error)) from error
+        elif MirrorForm.MAC in forms:
+            staff_repo = self.names.mac_mirror_repositories.get(repo, repo)
+        else:
+            staff_repo = repo
+        if staff_repo not in self.names.repositories:
+            raise Refused(RefusalReason.UNAPPROVED_REPO, repo)
+        for form in forms:
+            if "<unit>" not in form.value or parts[1].casefold() in self.names.units:
+                return form
+        raise Refused(RefusalReason.UNAPPROVED_UNIT, parts[1])
+
+    def _planned_forms(self, path: Path) -> tuple[Path, tuple[Form | MirrorForm, ...]]:
+        in_build = path.is_relative_to(self.root)
+        try:
+            mirror_root, mirror_form = _mirror_layout(self.home)
+        except Refused:
+            if not in_build:
+                raise
+        else:
+            if path.is_relative_to(mirror_root):
+                if not self.root.is_relative_to(mirror_root):
+                    if not mirror_root.is_relative_to(self.home):
+                        raise Refused(RefusalReason.INVALID_ROOT, str(mirror_root))
+                    if in_build and mirror_root.relative_to(self.root).parts[0].casefold() in PROTECTED_TOP:
+                        raise Refused(RefusalReason.OUTSIDE_ROOT)
+                    return mirror_root, (mirror_form,)
+                if not in_build:
+                    raise Refused(RefusalReason.INVALID_ROOT, str(mirror_root))
+        if in_build:
+            return self.root, self.forms
         raise Refused(RefusalReason.OUTSIDE_ROOT)
+
+    def match_planned_path(self, path: Path) -> Form | MirrorForm:
+        """Check a planned name and its existing directories before creation."""
+        if not path.is_absolute() or ".." in path.parts:
+            raise Refused(RefusalReason.OUTSIDE_ROOT)
+        root, forms = self._planned_forms(path)
+        if path == root:
+            raise Refused(RefusalReason.PROTECTED_PATH)
+        form = self._matching_form(path.relative_to(root).parts, forms)
+        build_depth = len(self.root.parts) - 1 if path.is_relative_to(self.root) else 0
+        root_depth = len(root.parts) - 1
+        expected = self.build_root.expected if isinstance(self.build_root, CheckedBuildRoot) else None
+        try:
+            with ExitStack() as opened:
+                parent = os.open(path.anchor, DIRECTORY_FLAGS)
+                _ = opened.callback(os.close, parent)
+                root_device = -1
+                root_mount = ""
+                for depth, name in enumerate(path.parts[1:], start=1):
+                    try:
+                        current = os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
+                    except FileNotFoundError:
+                        if depth <= build_depth and expected is not None:
+                            raise ChangedEntry("the build root changed") from None
+                        break
+                    _ = opened.callback(os.close, current)
+                    if depth in (build_depth, root_depth):
+                        key = identity(os.fstat(current))
+                        if depth == build_depth and key != expected:
+                            raise ChangedEntry("the build root changed")
+                        if depth == root_depth:
+                            if key in self.protected or (root != self.root and key == expected):
+                                raise Refused(RefusalReason.PROTECTED_PATH)
+                            root_device = key[0]
+                            root_mount = mount_id(current)
+                    elif depth > root_depth:
+                        _ = self._checked_directory(path, current, root_device, root_mount, check_submounts=False)
+                    parent = current
+        except OSError as error:
+            raise Refused(RefusalReason.UNVERIFIED_PATH, str(error)) from error
+        return form
 
     def checked_location(self, path: Path) -> tuple[Path, Form]:
         if not path.is_absolute() or ".." in path.parts:
             raise Refused(RefusalReason.OUTSIDE_ROOT, str(path))
-        if path.is_relative_to(self.root):
-            parts = path.relative_to(self.root).parts
-            if parts and parts[0].casefold() in USER_REMOVAL_ROOTS:
-                raise Refused(RefusalReason.OUTSIDE_ROOT, str(path))
+        inside = path.is_relative_to(self.root)
+        if inside and path != self.root and path.relative_to(self.root).parts[0].casefold() in USER_REMOVAL_ROOTS:
+            raise Refused(RefusalReason.OUTSIDE_ROOT, str(path))
+        form = self.matching_form(path.relative_to(self.root).parts) if inside and path != self.root else None
         try:
             resolved = path.resolve(strict=True)
             if not resolved.is_relative_to(self.root):
@@ -252,18 +447,36 @@ class RemovalGuard:
                 raise Refused(RefusalReason.PROTECTED_PATH)
             if path != resolved:
                 raise Refused(RefusalReason.UNVERIFIED_PATH, "the requested path has a link or alias")
-            return resolved, self.matching_form(resolved.relative_to(self.root).parts)
+            assert form is not None
+            return resolved, form
+        except (FileNotFoundError, NotADirectoryError) as error:
+            reason = RefusalReason.UNVERIFIED_PATH if inside else RefusalReason.OUTSIDE_ROOT
+            raise Refused(reason, str(error) if inside else "") from error
         except (OSError, RuntimeError, ValueError) as error:
             raise Refused(RefusalReason.UNVERIFIED_PATH, str(error)) from error
+
+    def _checked_directory(self, path: Path, descriptor: int, root_device: int, root_mount: str, *,
+                           check_submounts: bool) -> os.stat_result:
+        info = os.fstat(descriptor)
+        key = identity(info)
+        if (key[0] != root_device or mount_id(descriptor) != root_mount or key in self.mounts.points
+                or check_submounts and key in self.mounts.ancestors):
+            raise Refused(RefusalReason.MOUNT, str(path))
+        if key in self.protected:
+            raise Refused(RefusalReason.PROTECTED_PATH)
+        return info
 
     @contextmanager
     def check(self, path: Path) -> Generator[CheckedEntry]:
         """Hold the checked parent until the caller finishes with the entry."""
+        if isinstance(self.build_root, MissingBuildRoot):
+            raise Refused(RefusalReason.UNVERIFIED_PATH, str(self.root))
+        root_identity = self.build_root.expected
         resolved, form = self.checked_location(path)
         with ExitStack() as opened:
             root_fd = os.open(self.root, DIRECTORY_FLAGS)
             _ = opened.callback(os.close, root_fd)
-            if identity(os.fstat(root_fd)) != self.root_identity:
+            if identity(os.fstat(root_fd)) != root_identity:
                 raise ChangedEntry("the build root changed")
             parent = root_fd
             root_mount = mount_id(root_fd)
@@ -272,22 +485,17 @@ class RemovalGuard:
             for index, name in enumerate(parts):
                 current = os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
                 _ = opened.callback(os.close, current)
-                info = os.fstat(current)
-                key = identity(info)
-                if (key[0] != self.root_identity[0] or mount_id(current) != root_mount or key in self.mounts.points
-                        or index == len(parts) - 1 and key in self.mounts.ancestors):
-                    raise Refused(RefusalReason.MOUNT, str(resolved))
-                if key in self.protected:
-                    raise Refused(RefusalReason.PROTECTED_PATH)
-                if index == len(parts) - 1:
+                leaf = index == len(parts) - 1
+                info = self._checked_directory(resolved, current, root_identity[0], root_mount, check_submounts=leaf)
+                if leaf:
                     break
-                edges.append((parent, name, key))
+                edges.append((parent, name, identity(info)))
                 parent = current
             else:
                 raise Refused(RefusalReason.PROTECTED_PATH)
             if form.empty and os.listdir(current):
-                raise Refused(RefusalReason.OUTSIDE_ROOT, "the parent folder is not empty")
-            yield CheckedEntry(resolved, parent, name, info, form, self.root, self.root_identity,
+                raise Refused(RefusalReason.PARENT_NOT_EMPTY)
+            yield CheckedEntry(resolved, parent, name, info, form, self.root, root_identity,
                                tuple(edges), root_mount)
 
 
@@ -305,7 +513,8 @@ def _configured_path_templates(value: str) -> tuple[tuple[Path, Form], ...]:
 
 
 def read(*, mount_reader: Callable[[], tuple[Path, ...]] | None = None,
-         build_top: Path | None = None, names: KnownNames | None = None) -> RemovalGuard:
+         build_top: Path | None = None, names: KnownNames | None = None,
+         allow_missing_root: bool = False) -> RemovalGuard:
     """Read the path templates and mount table once."""
     setting = conf.read("build_folders").origin(PATH_TEMPLATES_KEY, _configured_path_templates)
     if not isinstance(setting, conf.UsableLiveValue):
@@ -315,10 +524,17 @@ def read(*, mount_reader: Callable[[], tuple[Path, ...]] | None = None,
     if any(root != top for root, _ in setting.value) or top == Path("/") or home.is_relative_to(top):
         raise Refused(RefusalReason.INVALID_ROOT, str(top))
     try:
-        resolved = top.resolve(strict=True)
         protected = frozenset(identity(path.stat()) for path in (home, *home.parents))
-        info = resolved.stat()
-        if top.is_symlink() or identity(info) in protected or resolved == Path("/"):
+        root: CheckedBuildRoot | MissingBuildRoot
+        try:
+            resolved = top.resolve(strict=True)
+            root = CheckedBuildRoot(resolved, identity(resolved.stat()))
+        except FileNotFoundError:
+            if not allow_missing_root:
+                raise
+            root = MissingBuildRoot(top)
+        if (top.is_symlink() or root.path == Path("/") or (allow_missing_root and top != root.path)
+                or (isinstance(root, CheckedBuildRoot) and root.expected in protected)):
             raise Refused(RefusalReason.INVALID_ROOT, str(top))
     except (OSError, RuntimeError, ValueError) as error:
         raise Refused(RefusalReason.UNVERIFIED_PATH, str(error)) from error
@@ -329,7 +545,7 @@ def read(*, mount_reader: Callable[[], tuple[Path, ...]] | None = None,
             mount_reader = _linux_mount_points
         else:
             raise Refused(RefusalReason.UNAVAILABLE_MOUNTS, sys.platform)
-    return RemovalGuard(home, resolved, identity(info), protected,
+    return RemovalGuard(home, root, protected,
                         tuple(form for _, form in setting.value), names or known_names(), mount_snapshot(mount_reader))
 
 
@@ -508,18 +724,31 @@ class RemovalPass(Enum):
 
 def remove(checked: CheckedEntry, *, account: Callable[[str, os.stat_result], None] | None = None) -> None:
     """Remove a checked build folder."""
-    _remove(checked, BuildRemoval.BY_FORM, account)
+    with _hold_cleanup_changes((checked.path,)):
+        _remove(checked, BuildRemoval.BY_FORM, account)
+
+
+class _PathChangeHolds(Protocol):
+    def hold_path_changes(self, paths: Iterable[Path]) -> AbstractContextManager[object]: ...
+
+
+def _hold_cleanup_changes(paths: Iterable[Path]) -> AbstractContextManager[object]:
+    from importlib import import_module
+
+    folders = cast(_PathChangeHolds, cast(object, import_module("scripts.lib.build_folders")))
+    return folders.hold_path_changes(paths)
 
 
 def remove_proved_copy(checked: CheckedCleanupPath, proof: ProvedCopyCleanup, approved_target: Path, *,
                        before_delete: Callable[[], None], after_copy_check: Callable[[], None]) -> None:
     """Remove only the checked source after verifying its approved copy."""
-    _remove(checked, proof, None, mode=RemovalPass.CHECK)
-    proof.require_unchanged_destination(approved_target)
-    before_delete()
-    proof.require_unchanged_destination(approved_target)
-    after_copy_check()
-    _delete_cleanup_entries(checked, proof, ())
+    with _hold_cleanup_changes((checked.path, approved_target)):
+        _remove(checked, proof, None, mode=RemovalPass.CHECK)
+        proof.require_unchanged_destination(approved_target)
+        before_delete()
+        proof.require_unchanged_destination(approved_target)
+        after_copy_check()
+        _delete_cleanup_entries(checked, proof, ())
 
 
 def remove_cleanup(checked: CheckedCleanupPath, approval: ApprovedCleanup, *additional: CleanupTarget,
@@ -527,12 +756,13 @@ def remove_cleanup(checked: CheckedCleanupPath, approval: ApprovedCleanup, *addi
     """Remove the exact entries approved for cleanup."""
     if any(isinstance(item, ProvedCopyCleanup) for item in (approval, *(target.approval for target in additional))):
         raise ChangedEntry("a copy proof requires removal with an approved move target")
-    _remove(checked, approval, None, mode=RemovalPass.CHECK)
-    for target in additional:
-        _remove(target.checked, target.approval, None, mode=RemovalPass.CHECK)
-    if before_delete is not None:
-        before_delete()
-    _delete_cleanup_entries(checked, approval, additional)
+    with _hold_cleanup_changes((checked.path, *(target.checked.path for target in additional))):
+        _remove(checked, approval, None, mode=RemovalPass.CHECK)
+        for target in additional:
+            _remove(target.checked, target.approval, None, mode=RemovalPass.CHECK)
+        if before_delete is not None:
+            before_delete()
+        _delete_cleanup_entries(checked, approval, additional)
 
 
 def _delete_cleanup_entries(checked: CheckedCleanupPath, approval: ApprovedCleanup | ProvedCopyCleanup,

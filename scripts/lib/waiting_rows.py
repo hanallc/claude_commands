@@ -16,19 +16,20 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
 from typing import Literal, NotRequired, TypedDict, cast
 
-from scripts.lib import build_folders, conf, conf_reads, git_index, registry_rows
-from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.lib import build_folders, checkout_move_lock, conf, conf_reads, git_index, registry_rows
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.transcripts import config_dirs
 
 WAITING_PATHS = ":(glob)config/*.conf"
 REGISTRY_PATH = "config/models.conf"
+ROLE_CONFIGURATION_PATHS = (REGISTRY_PATH, "config/cli.conf")
 ORDER_PATH = "config/settings-orders.json"
-LEGACY_GATE_STEM = "merge_gate"
 RegistryReplay = Callable[[str, str, str], str]
 # Each row of this stem is "<key> = <value>  # <name> = <name>", so a reader sees the names.
 NAMED_ROWS = "producer_map"
@@ -157,7 +158,7 @@ class WaitingChangeRecord(TypedDict):
 
 def migrated_setting_name(stem: str, key: str) -> tuple[str, str]:
     """Return the current name of a saved setting."""
-    return ("gate" if stem == LEGACY_GATE_STEM else stem), key.lower()
+    return stem, key.lower()
 
 
 def journal_path() -> Path:
@@ -226,6 +227,10 @@ class LockedJournal:
     def restore(self, checkout: Path, head: str) -> None:
         """Recover the move and apply pending values to the live files."""
         recover_move(checkout, head)
+        self.restore_rows(checkout, head)
+
+    def restore_rows(self, checkout: Path, head: str) -> None:
+        """Apply pending values after the move has recovered."""
         if (checkout / "config").resolve() != conf.directory().resolve():
             return
         orders = published_orders(checkout, head)
@@ -429,6 +434,7 @@ class WaitingRows:
     index_after_give: str
     index_after_git: str
     entries: str
+    matching_files: dict[str, FileVersion | None]
     plan: MovePlan
 
 
@@ -509,38 +515,6 @@ def _keep_legacy_comment(text: str, key: str, legacy_line: str) -> str:
     return "".join(lines)
 
 
-def _restore_legacy_gate_link(checkout: Path, head: str, keys: set[str], files: dict[str, str]) -> None:
-    relative = f"config/{LEGACY_GATE_STEM}.conf"
-    path = checkout / relative
-    if path.is_symlink() or not path.is_file():
-        return
-    text = live_text(path) or ""
-    rows = _legacy_row_lines(LEGACY_GATE_STEM, text, keys)
-    if not rows:
-        return
-    restored = _without_rows(text, rows.values())
-    gate_path = "config/gate.conf"
-    gate = tree_text(checkout, head, gate_path) or ""
-    absent = {migrated_setting_name(LEGACY_GATE_STEM, key)[1] for key in rows} - conf.settings(text).keys()
-    expected = _without_rows(gate, (setting.line for key, setting in conf.settings(gate).items() if key in absent))
-    entry = index_entry(checkout, head, relative)
-    if not entry.startswith("120000 ") or show(checkout, head, relative) != "gate.conf" or restored != expected:
-        raise OSError(f"{relative} has local edits other than replayed settings")
-    live = files[gate_path] if gate_path in files else live_text(checkout / gate_path) or ""
-    repaired = live
-    lines = text.splitlines(keepends=True)
-    for key, index in rows.items():
-        repaired = _keep_legacy_comment(repaired, migrated_setting_name(LEGACY_GATE_STEM, key)[1], lines[index])
-    if repaired != live:
-        write_files(checkout, {gate_path: repaired})
-        _ = files.pop(gate_path, None)
-    with tempfile.TemporaryDirectory(prefix="restore-gate-link-", dir=path.parent) as folder:
-        link = Path(folder) / path.name
-        link.symlink_to("gate.conf")
-        _ = link.replace(path)
-        sync_folder(path.parent)
-
-
 def _legacy_keys(pending: LockedJournal) -> dict[str, set[str]]:
     keys = {stem: {key for key, save in saves.items() if isinstance(save, AcceptedSave)}
             for stem, saves in pending.accepted.items()}
@@ -566,8 +540,6 @@ def _restore_legacy_rows(checkout: Path, head: str, keys: dict[str, set[str]], f
                     repaired = _keep_legacy_comment(repaired, migrated_setting_name(stem, key)[1], lines[index])
                 write_files(checkout, {relative: repaired})
                 _ = files.pop(relative, None)
-    if gate_keys := keys.get("gate"):
-        _restore_legacy_gate_link(checkout, head, gate_keys, files)
 
 
 def pending_files(checkout: Path, journal: LockedJournal) -> dict[str, dict[str, AcceptedOrder]]:
@@ -578,7 +550,8 @@ def pending_files(checkout: Path, journal: LockedJournal) -> dict[str, dict[str,
 
 
 def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
-         replace_registry: bool, replay_registry: RegistryReplay) -> MovePlan:
+         replace_registry: bool, replay_registry: RegistryReplay,
+         configuration_pair: bool = False) -> MovePlan:
     """Plan writes for paths that Git must leave in place."""
     target = move.tip
     changed = changed_paths(checkout, move.head, target, WAITING_PATHS)
@@ -586,6 +559,8 @@ def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
     orders = published_orders(checkout, target)
     plan = MovePlan(source=move.head, target=target, before={}, after={})
     forced = {REGISTRY_PATH} if replace_registry else set[str]()
+    if configuration_pair:
+        forced.update(ROLE_CONFIGURATION_PATHS)
     touched = (changed & set(waiting_files(checkout))) | managed.keys() | forced
     for path in sorted(touched):
         stem, saves = Path(path).stem, managed.get(path, {})
@@ -598,7 +573,11 @@ def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
         head = tree_text(checkout, move.head, path)
         local = live_text(checkout / path)
         plan["before"][path] = local
-        if path == REGISTRY_PATH and incoming is not None:
+        if configuration_pair and path in ROLE_CONFIGURATION_PATHS:
+            if local != head:
+                raise worktree_edit(path)
+            plan["after"][path] = incoming
+        elif path == REGISTRY_PATH and incoming is not None:
             plan["after"][path] = incoming if replace_registry else replay_registry(head or "", local or "", incoming)
         else:
             plan["after"][path] = replay_settings(path, head or "", local or "", incoming, saves, settled)
@@ -643,7 +622,7 @@ def replay_settings(path: str, head: str, local: str, target: str | None,
 
 
 def give(checkout: Path, rows: WaitingRows, environment: dict[str, str] | None = None) -> None:
-    """Give Git the target's blobs for waiting rows and refresh the index."""
+    """Give Git the checked index entries and refresh the index."""
     if rows.entries:
         _ = git(checkout, "update-index", "-z", "--index-info", input_text=rows.entries, environment=environment)
     refresh_index(checkout, environment)
@@ -752,8 +731,15 @@ def staged_overlap(path: str) -> OSError:
 
 
 def recover_move(checkout: Path, head: str) -> None:
-    """Recover only changes that the move recorded."""
+    """Recover an interrupted move with the journal lock held."""
     marker = move_marker(checkout)
+    if os.path.lexists(marker):
+        with checkout_move_lock.exclusive():
+            _recover_move(checkout, head, marker)
+
+
+def _recover_move(checkout: Path, head: str, marker: Path) -> None:
+    """Recover only changes that the move recorded."""
     if (record := live_text(marker)) is None:
         return
     plan = cast(MovePlan, json.loads(record))
@@ -804,6 +790,60 @@ def index_entry(checkout: Path, tree: str, path: str) -> str:
     return git(checkout, "--literal-pathspecs", "ls-tree", "-z", tree, "--", path)
 
 
+def matching_worktree_entries(repo: Path, target: str, paths: set[str],
+                              pass_fds: tuple[int, ...] = ()) -> dict[str, str]:
+    """Return target index entries, including deletions, that match the worktree."""
+    if not paths:
+        return {}
+    environment = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    _ = environment.pop("GIT_INDEX_FILE", None)
+    cwd = repo
+
+    def read(*arguments: str, data: bytes = b"") -> bytes:
+        result = subprocess.run(["git", *arguments], cwd=cwd, input=data or None, env=environment,
+                                capture_output=True, pass_fds=pass_fds, check=False)
+        if result.returncode:
+            raise OSError(f"git {arguments[0]}: {os.fsdecode(result.stderr).strip()}")
+        return result.stdout
+
+    cwd = Path(os.fsdecode(read("rev-parse", "--show-toplevel").removesuffix(b"\n"))).resolve()
+    target_entries: dict[str, str] = {}
+    for entry in os.fsdecode(read("ls-tree", "-rz", "--full-tree", target)).split("\0")[:-1]:
+        name = entry.split("\t", 1)[1]
+        if name in paths:
+            target_entries[name] = entry + "\0"
+
+    matches: dict[str, str] = {}
+    regular: dict[str, str] = {}
+    for name in sorted(paths):
+        entry = target_entries.get(name, "")
+        path = cwd / name
+        if path.parent.resolve() != path.parent:
+            continue
+        try:
+            file_mode = path.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            if not entry:
+                matches[name] = ""
+            continue
+        mode, _, blob = entry.split("\t", 1)[0].split() if entry else ("", "", "")
+        if mode == "120000" and stat.S_ISLNK(file_mode):
+            if read("cat-file", "blob", blob) == os.fsencode(os.readlink(path)):
+                matches[name] = entry
+        elif stat.S_ISREG(file_mode) and mode == ("100755" if file_mode & stat.S_IXUSR else "100644"):
+            regular[name] = blob
+
+    if regular:
+        # Git accepts C-quoted paths, including paths with line breaks.
+        quoted = "".join('"' + "".join(f"\\{byte:03o}" for byte in os.fsencode(name)) + '"\n' for name in regular)
+        hashes = read("hash-object", "--stdin-paths", data=quoted.encode("ascii")).decode("ascii").splitlines()
+        if len(hashes) != len(regular):
+            raise ValueError("Git returned an incomplete list of worktree hashes")
+        matches.update((name, target_entries[name]) for (name, blob), digest in zip(regular.items(), hashes)
+                       if blob == digest)
+    return matches
+
+
 def merge_index_entry(checkout: Path, current: str, base: str, other: str, path: str) -> str:
     """Keep the staged edit when Git can merge it with the move."""
     if current in (base, other):
@@ -836,7 +876,7 @@ def write_index_tree(checkout: Path, tree: str, entries: Mapping[str, str],
 
 
 def rollback_move(checkout: Path, plan: MovePlan, writes: MoveWrites) -> None:
-    """Reverse the recorded index changes and any files that Git wrote."""
+    """Reverse the recorded writes while the move lock is held."""
     with tempfile.TemporaryDirectory(prefix="waiting-rows-rollback-") as directory:
         index = Path(directory) / "index"
         trial = {**os.environ, "GIT_INDEX_FILE": str(index)}
@@ -885,6 +925,7 @@ def tree_without(checkout: Path, tree: str, paths: Iterable[str], environment: d
 
 def check_move(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
                replace_registry: bool = False, registry_move: bool = False,
+               configuration_pair: bool = False,
                replay_registry: RegistryReplay = registry_rows.replay_pending) -> WaitingRows:
     """Check the move on a private index before Git changes the checkout."""
     from scripts.production.production_doc import require_no_live_file_conflicts
@@ -897,8 +938,11 @@ def check_move(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
         environment = {**os.environ, "GIT_INDEX_FILE": str(trial)}
         git_index.private_copy(index, trial)
         index_before = git(checkout, "write-tree", environment=environment).strip()
-        staged = changed_paths(checkout, move.head, index_before, WAITING_PATHS)
-        plan = hold(checkout, move, pending, replace_registry=replace_registry, replay_registry=replay_registry)
+        staged = changed_paths(checkout, move.head, index_before)
+        if configuration_pair and (overlap := staged.intersection(ROLE_CONFIGURATION_PATHS)):
+            raise staged_overlap(min(overlap))
+        plan = hold(checkout, move, pending, replace_registry=replace_registry, replay_registry=replay_registry,
+                    configuration_pair=configuration_pair)
         target_entries = {path: index_entry(checkout, move.tip, path) for path in plan["after"]}
         merged_entries: dict[str, str] = {}
         for path in sorted(staged & target_entries.keys()):
@@ -912,9 +956,18 @@ def check_move(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
         target_entries.update(merged_entries)
         removed = [path for path, entry in target_entries.items() if not entry]
         source = tree_without(checkout, move.head, removed, environment) if removed else move.head
-        entries = index_changes(target, target_entries)
+        dirty = set(git(checkout, "diff-files", "--name-only", "--no-renames", "-z", "--").split("\0"))
+        # Git skips these entries in diff-files but checks them during the move.
+        flags = git(checkout, "ls-files", "-v", "-z").split("\0")
+        hidden = {item[2:] for item in flags if item and (item[0].islower() or item[0] == "S")}
+        candidates = (changed_paths(checkout, move.head, move.tip) & (dirty | hidden)) - staged - target_entries.keys()
+        versions = {name: file_version(checkout / name) for name in candidates}
+        matches = matching_worktree_entries(checkout, move.tip, candidates,
+                                           build_folders.held_build_folder_descriptors())
+        entries = index_changes(target, {**target_entries, **matches})
         git_index.private_copy(index, trial)
-        rows = WaitingRows(source, target, index_before, index_before, index_before, entries, plan)
+        rows = WaitingRows(source, target, index_before, index_before, index_before, entries,
+                           {name: versions[name] for name in matches}, plan)
         give(checkout, rows, environment)
         gave = git(checkout, "write-tree", environment=environment).strip()
         _ = git(checkout, "read-tree", "--dry-run", "-m", "-u", source, target, environment=environment)
@@ -929,28 +982,33 @@ def apply_move(checkout: Path, rows: WaitingRows, pending: LockedJournal) -> Non
     source, target = plan["source"], plan["target"]
     marker = move_marker(checkout)
     paths = changed_paths(checkout, source, target) | plan["before"].keys()
-    before = {path: file_version(checkout / path) for path in paths}
-    writes = MoveWrites(index_before=rows.index_before, expected_index=rows.index_after_git, files_before=before)
-    write_text_atomic(marker, json.dumps({**plan, "before_index_write": True}) + "\n", new_file_mode=0o600)
-    if changed := staged_paths(checkout, rows.index_before):
-        raise staged_overlap(min(changed))
-    plan["writes"] = writes
-    try:
-        write_text_atomic(marker, json.dumps(plan) + "\n")
-        give(checkout, rows)
-        writes["index_after_give"] = rows.index_after_give
-        write_text_atomic(marker, json.dumps(plan) + "\n")
-        _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target)
-        writes["index_after_git"] = rows.index_after_git
-        written_paths = changed_paths(checkout, rows.index_after_give, rows.index_after_git)
-        writes["files_written_by_git"] = {
-            path: version for path in (written_paths & before.keys()) - plan["before"].keys()
-            if (version := file_version(checkout / path)) != before[path]
-        }
-        write_text_atomic(marker, json.dumps(plan) + "\n")
-        _ = git(checkout, "update-ref", "-m", f"waiting_rows: move to {target}", "HEAD", target, source)
-    finally:
-        pending.restore(checkout, "HEAD")
+    with checkout_move_lock.exclusive():
+        before = {path: file_version(checkout / path) for path in paths}
+        for path, version in rows.matching_files.items():
+            if before[path] != version:
+                raise worktree_edit(path)
+        writes = MoveWrites(index_before=rows.index_before, expected_index=rows.index_after_git, files_before=before)
+        write_text_atomic(marker, json.dumps({**plan, "before_index_write": True}) + "\n", new_file_mode=0o600)
+        if changed := staged_paths(checkout, rows.index_before):
+            raise staged_overlap(min(changed))
+        plan["writes"] = writes
+        try:
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            give(checkout, rows)
+            writes["index_after_give"] = rows.index_after_give
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target)
+            writes["index_after_git"] = rows.index_after_git
+            written_paths = changed_paths(checkout, rows.index_after_give, rows.index_after_git)
+            writes["files_written_by_git"] = {
+                path: version for path in (written_paths & before.keys()) - plan["before"].keys()
+                if (version := file_version(checkout / path)) != before[path]
+            }
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            _ = git(checkout, "update-ref", "-m", f"waiting_rows: move to {target}", "HEAD", target, source)
+        finally:
+            _recover_move(checkout, "HEAD", marker)
+            pending.restore_rows(checkout, "HEAD")
 
 
 def move_to(checkout: Path, target: str, *, fast_forward: bool = False, expected_head: str = "") -> None:

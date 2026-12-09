@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import NamedTuple, NotRequired, TypedDict, cast
 
 from scripts.production import staff
+from scripts.berth.work_order import PHASE_ID as PHASE_ID
 from scripts.lib import conf, unit_runs
 from scripts.production import session_staff  # noqa: E402
 from scripts.agents import remote  # noqa: E402
@@ -33,9 +34,8 @@ DEFAULT_PERCENT_SPREAD = 10.0
 # commit annotation instead. Counting on the status marker alone silently
 # ignores every already-archived phase, which is how a 67%-complete plan once
 # reported 36%. Match the `Phase <id>` heading itself and classify after.
-PHASE_ID = r"\d+[a-z]?"
 PHASE_HEADING_PATTERN = re.compile(
-    r"^(?P<hashes>#{2,4})[ \t]+Phase[ \t]+(?P<id>" + PHASE_ID + r")\b(?P<rest>[^\n]*)$",
+    rf"^(?P<hashes>#{{2,4}})[ \t]+Phase[ \t]+(?P<id>{PHASE_ID})\b(?!\.\d)(?P<rest>[^\n]*)$",
     re.MULTILINE,
 )
 PHASE_STATUS_PATTERN = re.compile(r"·[ \t]*status:[ \t]*(?P<status>todo|done)\b")
@@ -225,7 +225,7 @@ def plan_phase_details(plan_path: Path) -> tuple[list[PlanPhase], list[str]]:
         if waits:
             phase["waits_for"] = waits.group(1).strip()
         if depends:
-            phase["depends_on"] = tuple(re.findall(r"\b(\d+[a-z]?)\b", depends.group(1), re.IGNORECASE))
+            phase["depends_on"] = tuple(re.findall(rf"(?<![\w.]){PHASE_ID}\b(?!\.\d)", depends.group(1)))
         phases.append(phase)
     if isinstance(snapshot, HistorySnapshot):
         snapshot.plans[plan_path] = (phases, duplicates)
@@ -280,7 +280,7 @@ def plan_runs(plan_path: Path, *,
                   else staff.StaffSnapshot(()))
     matches: list[tuple[float, str, Path]] = []
     for path, event in starts:
-        owner = unit_runs.run_owner(event, record)
+        owner = unit_runs.recorded_run_owner(event, record)
         fields = dict(event)
         if isinstance(owner, staff.StaffRow):
             pass_recorder.staff_paths(fields, owner)

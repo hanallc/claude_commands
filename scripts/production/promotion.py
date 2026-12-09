@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.lib import code_pin, land_main, live_settings, main_push_lock, waiting_rows
+from scripts.lib import code_pin, land_main, live_settings, main_publish, main_push_lock
 from scripts.production import checkpoint_gate, integration_push, production_doc, session_staff, staff, unit_lookup
 from scripts.production.integration_push import PushCommand
 from scripts.production.production_names import CARGO_LINER_PRODUCTION
@@ -60,7 +60,7 @@ class ApprovedPromotion:
     def install(self, checkout: Path, expected_head: str) -> None:
         # The steps after a promotion must not import new modules beside old ones.
         _ = code_pin.pin_before_move(checkout)
-        waiting_rows.move_to(checkout, self.sha, fast_forward=True, expected_head=expected_head)
+        main_publish.install_live_checkout(checkout, self.sha, fast_forward=True, expected_head=expected_head)
 
     def land(self, checkout: Path, *, installation: MainInstallation | None = None) -> land_main.Landed:
         advance = installation.advance if installation else None
@@ -157,8 +157,11 @@ def require_exact_commit(source: Path, tip: str) -> None:
 
 
 def _push_exact(source: Path, tip: str, destination: str, run_push: PushCommand) -> None:
+    def publish(checkout: Path, _command: str, _remote: str, refspec: str) -> str:
+        return land_main.push_to_origin(checkout, refspec, run_push)
+
     try:
-        integration_push.push_exact(source, tip, destination, run_push)
+        integration_push.push_exact(source, tip, destination, publish)
     except integration_push.PushStop as error:
         raise stop("promote", error) from error
 
@@ -176,7 +179,7 @@ def push_integration(source: Path, tip: str, branch: str, *, run_push: PushComma
 
 
 def push_checkpoint(production: production_doc.ProductionDocument, tip: str, *, run_push: PushCommand) -> None:
-    """Push the tested SHA to the branch that accepts checkpoints."""
+    """Push the exact commit to the branch that accepts checkpoints."""
     source, branch = production.checkout, production.merge_branch
     if is_main_branch(branch) and isinstance(production.enrolled_main, production_doc.LegacyProduction):
         with main_push_lock.main_push_lock(source):

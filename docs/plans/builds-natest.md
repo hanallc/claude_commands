@@ -51,13 +51,13 @@ The feedback: verify's Phase 41 cut `test_verify_mac_arguments.py` from 56.0 to 
   - `scripts/lib/terminal_cells.py` — terminal cell widths for aligned tables
   - `commands/build/status.md` — the form of a command that runs one script and shows its lines unchanged
   - `docs/as-built/merge-gate-and-test-speed.md` — the gate's as-built and its test rules: no live state, no wall-clock thresholds, no fixed waits in the code under test, few process launches, no trivial tests
-  - `~/.local/state/merge-gate/module_history.json` — the gate's last 5 wall times for each module, with no times of day; it seeds the first sort only
+  - `~/.local/state/gate/module_history.json` stores up to five recent durations for each module. The gate uses these durations to detect slow runs.
 - **Test lanes:** none as `tests/` folders. Each module's tests sit beside it as `scripts/<folder>/test_<name>.py`; the `test` worker writes those files.
 - **Build:** none (Python).
 - **Test:** for each named test file, `python3 -m unittest discover -s scripts/<folder> -p '<file>'` from the worktree root; always also `python3 -m unittest discover -s scripts/lib`. A worker's verification lists every test module that calls a changed function, unchanged callers and subprocess fixtures included (Phase 18: a caller's adjacency test was missed). Checkpoint gate: merge origin's merge branch first, then the targeted test: `env HERDR_BIN=/nonexistent/herdr python3 ~/.claude/scripts/production/targeted_test.py --checkout <tree>` (main's copy). Until Phase 36 is on main, main has only `merge_gate.py --checkout <tree> --tests-only`, which runs all modules.
 - **Lint:** `basedpyright <changed Python files>` passes when its output has the `0 errors, 0 warnings, 0 notes` line; the exit status says nothing.
 - **Invariants:**
-  - Tests use fixtures. They never read or write live state: `~/.claude` main, `~/.local/state/buildlog`, `~/.local/state/merge-gate`, `/tmp/claude` (the gate's as-built).
+  - Tests use fixtures. Keep test reads and writes out of live state under `~/.claude`, `~/.local/state/buildlog`, `~/.local/state/gate`, and `/tmp/claude`.
   - Python is typed throughout, with no `Any` and no file-level type ignores (user, `~/.claude/CLAUDE.md`).
   - All text uses Simplified Technical English (user, 2026-10-18).
   - One place for each thing (user, 2026-10-30): reuse the build log store and index, `conf.py`, `user_zone.py`, `terminal_cells.py` and the gate's `discover_test_modules`; never copy a reader, a parser or a module list.
@@ -4496,7 +4496,7 @@ Checkpoint 2cfdd87f1. Changed `scripts/message/test_notifier.py` (launcher stubs
 - `gate.py` run as a script puts itself in `sys.modules["scripts.production.gate"]` before its imports, so `cloud_gate` keeps the targeted selection (review F001).
 - `SuiteMode.GATE` and `SuiteMode.TARGETED`; `MERGE_GATE` and `TARGETED_TEST` stay as Enum aliases for callers outside `scripts/production` until chunk 6. Stored values unchanged until chunk 4.
 - The two support files and 14 test modules moved to gate names; `test_targeted_test.py` is `test_gate_targeted.py`.
-- The five matchers know `gate.py` by its exact base name; `ADMISSION_CODE_PATHS` gained `production/gate.py`, so the admission code version changes at merge. `checkpoint_gate.runs_merge_gate` accepts both names.
+- The five matchers know `gate.py` by its exact base name; `ADMISSION_CODE_PATHS` gained `production/gate.py`, so the admission code version changes at merge. `checkpoint_gate.runs_gate` accepts both names.
 - `config/fast_track.conf` `refused_paths` lists `gate.py` beside `merge_gate.py` (/tune on main 935154e9c). The sensitive-path test requires the `refused path:` text (review F002).
 - Config keys, helper and test method names that hold `merge_gate` are chunk 3 work. Checkpoint 0e19e746f; main merged at 935154e9c.
 

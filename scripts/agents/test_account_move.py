@@ -27,7 +27,7 @@ from scripts.production import showrunners
 from scripts.production.staff_test_support import fixture_member, recorded_showrunner
 from scripts.whoami import account
 from scripts.whoami import agent_accounts
-from scripts.accounts import accounts, moves, refusals
+from scripts.accounts import accounts, moves, refusal_watch, refusals
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.accounts.move_test_support import FakeSessionMoves, MoveCall, write_claude_move_credentials
 from scripts.agents import stop_resume
@@ -60,7 +60,7 @@ class AccountMoveTests(ShutdownTestCase):
             "NOTIFIER_SESSIONS_DIR": str(self.root / "registry"),
         })))
         del context
-        _ = self.enterContext(patch.object(agent_accounts, "user_zone", return_value=timezone.utc))
+        _ = self.enterContext(patch.object(refusal_watch, "refusal_zone", return_value=timezone.utc))
         self.moves = FakeSessionMoves()
         _ = self.enterContext(patch.object(stop_resume, "move_sessions", side_effect=self.moves))
         (self.root / ".claude").mkdir()
@@ -346,7 +346,7 @@ class AccountMoveTests(ShutdownTestCase):
                     row = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
                     self.moves.failures[row.id] = "live process account is unreadable"
                 family = "codex:gpt-test:high" if state == "control codex" else "claude:opus:max"
-                _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producers": {row.name: family}})
+                _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producer_defaults": {"model": family}})
                 live = [accounts.LiveGroupMember(identity, row.name, "producers", self.root / ".claude1")] if state == "interrupted" else []
                 move = self.moves.move
                 def start(session: str, target: str, *, why: str) -> stop_resume.MoveResult:

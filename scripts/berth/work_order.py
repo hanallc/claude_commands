@@ -26,7 +26,8 @@ PENDING_DECISION_HEADING = re.compile(
     r"^\*\*Pending decision:\s*(?P<subject>[^*\n]+)\*\*\s*$", re.MULTILINE
 )
 WORK_ORDER_HEADING = re.compile(r"^#### Work Order\s*$", re.MULTILINE)
-PHASE_HEADING = re.compile(r"^### Phase\s+(?P<identifier>\d+[a-z]?)\b(?P<title>.*)$", re.MULTILINE)
+PHASE_ID = r"[A-Z]?\d+(?:\.\d+)?[a-z]{0,2}"
+PHASE_HEADING = re.compile(rf"^### Phase[ \t]+(?P<identifier>{PHASE_ID})\b(?!\.\d)(?P<title>.*)$", re.MULTILINE)
 SECTION_HEADING = re.compile(r"^## ", re.MULTILINE)
 CODE_SPAN = re.compile(r"`([^`]+)`")
 LINE_REFERENCE = re.compile(r"(?::\d+(?:-\d+)?|#L\d+(?:-L\d+)?)$")
@@ -237,13 +238,9 @@ def _select_work_orders(
     if isinstance(selection, EveryWorkOrderSelection):
         return sources
     phase_selection = selection.phase
-    # An exact phase identifier wins outright. The heading substring match is a
-    # convenience for selecting by title, and on its own it makes every
-    # single-digit selector ambiguous once a plan reaches ten phases ("1" is a
-    # substring of "Phase 10"). Falling back to it only when nothing matched
-    # exactly keeps both spellings usable.
+    # Match a phase ID in full. Allow a heading substring for title searches.
     selected = tuple(source for source in sources if source.phase == phase_selection)
-    if not selected:
+    if not selected and re.fullmatch(PHASE_ID, phase_selection) is None:
         selected = tuple(
             source
             for source in sources

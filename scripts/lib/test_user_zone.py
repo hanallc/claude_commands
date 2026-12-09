@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import override
 from unittest.mock import patch
@@ -34,6 +35,7 @@ NAMES_A_ZONE = {
 MACHINE_ZONE = re.compile(r"\.astimezone\(\)")
 # The scripts that may use the machine's zone, each because the time there is stored or compared, never shown.
 USES_THE_MACHINE_ZONE = {
+    "lib/limit_stops.py": "a record stamp written with its offset, so a write never depends on a config read",
     "notify/pushover.py": "a log stamp written with its offset",
     "notify/review.py": "a log stamp written with its offset",
     "whoami/agent_notes.py": "reset times written with their offset, and the note's date as the vault's linter writes it",
@@ -128,6 +130,16 @@ class UserZoneTests(unittest.TestCase):
         result = subprocess.run([str(SCRIPT.with_name("py")), "-c", PROBE], env=env, capture_output=True,
                                 text=True, check=False)
         self.assertEqual(result.stdout, "America/New_York EDT EST\n", result.stderr)
+
+    def test_shown_time_labels_the_selected_zone_on_the_requested_date(self) -> None:
+        summer = datetime(2026, 7, 1, 12, tzinfo=UTC)
+        winter = datetime(2026, 12, 7, 23, 12, tzinfo=UTC)
+        with patch.dict(os.environ, {"CONF_DIR": str(self.conf.parent), "USER_ZONE": ""}):
+            _ = write_config_fixture(self.conf, "zone=America/New_York\n")
+            self.assertEqual(user_zone.shown_time(summer, labeled=True), "Jul 01, 2026, 08:00 EDT")
+            self.assertEqual(user_zone.shown_time(winter, labeled=True), "Dec 07, 2026, 18:12 EST")
+            _ = write_config_fixture(self.conf, "zone=America/Los_Angeles\n")
+            self.assertEqual(user_zone.shown_time(winter, labeled=True), "Dec 07, 2026, 15:12 PST")
 
     def test_no_script_writes_the_users_zone_into_its_own_code(self) -> None:
         scripts = SCRIPT.parents[1]

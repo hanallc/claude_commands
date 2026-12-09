@@ -42,6 +42,21 @@ It returns open waits in start order; the newest wait on a target replaces its e
 `phase_waits.phase_waits` excludes unit waits.
 The Units board reads these reasons from the run events it already reads.
 
+A director's declared turn wait belongs to the phase when exactly one phase is open.
+With zero or several open phases, the declaration names the work in a unit wait.
+If a new declaration names different work, the recorder ends the old unit wait as `Unclosed` and starts a new wait.
+The recorder removes the status prefix from the work and capitalizes its first letter.
+The unit wait records the supplier's name or `the user` in `wait_by`.
+If the recorder cannot find one supplier name, it records `a peer`.
+The board uses `the answer arrives` as the condition for ending the wait.
+An explicit address prefix names the supplier.
+Without a prefix, a declaration that contains the word `peer` leaves the supplier unresolved.
+For other supplier declarations, the recorder uses the run's showrunner when available.
+A direct reply or a verified postmaster forward from the named supplier ends a supplier wait.
+Typed input or a verified user relay from the showrunner ends a user wait.
+The prompt hook removes `turn_wait.json` when it ends either wait.
+Unit waits leave phase pause time and ETA unchanged.
+
 | Source | Where | Gives |
 |---|---|---|
 | Showrunner registrations | notifier timers under `~/.local/state/notifier/showrunner-*` (`NOTIFIER_STATE_DIR`), via `showrunners.registered_showrunners()` | Owner staff id; staff supplies the current session, name, and document; native records supply the socket |
@@ -300,6 +315,14 @@ The relay checks the current registry, connected peer PID, and process start bef
 
 The relay runs `command claude -p` with Sonnet, auto mode, and only the `SendMessage` tool.
 It disables MCP, slash commands, and settings sources and removes inherited `CLAUDE_*` variables.
+For a unit, showrunner, producer, or worker, the relay reads the sender's staff role and the current role map.
+The relay uses the workers account while its Claude route is active.
+The relay uses the existing caller account selection when the role has no account or the sender has no staff role.
+If a staff sender falls back to the default home, the relay checks credit for the numbered account that matches its login.
+An account refusal returns `REFUSED` before the relay starts and creates no queue entry.
+The queue saves the sender's fixed staff ID when it identifies a staff role.
+Socket queue recovery uses that ID to find the sender's current role.
+The saved native sender ID still identifies the sender in the message.
 The relay prompt gives the target, the summary and the short `RELAY_MESSAGE_STAND_IN` text.
 The prompt does not carry the message, so a long message takes no longer to relay than a short one.
 The PreToolUse hook approves the first `SendMessage` call and sets its `to`, `message`, and `summary` to the approved values.
@@ -317,7 +340,7 @@ A cold GPG agent causes queueing with `gpg-agent is cold on <machine>: run githu
 Claude queue records live under the recipient's session ID in `STATE/queue/`.
 The queue keeps the latest message per `--key`.
 `pending` prints and clears the messages.
-`--key` with `--repeat-minutes` skips a repeat within the window.
+`--key` with `--repeat-minutes` skips an ordinary repeat within the window. User announcements bypass the repeat window.
 `ack` skips every later send with the key until `reopen`.
 
 The relay name has the form `relay/<sender>`. A name alone does not identify a relay: a real session can use the same form. The message body always carries `Shown sender: <display name>`, even when the display name equals `--from`. The conversation-pause hook reads the original sender with `relay_identity.message_sender_name` for scheduled messages and its return question. The native SendMessage miss hook resolves the exact target through staff. A non-staff name can use a live roster row. Verified relay recovery retains its saved sender lookup. This name is display text. `send.py` records the runtime sender ID separately.
@@ -584,28 +607,36 @@ The roster keeps these rows for direct sends and other readers.
   Each selected non-worker with `CannotReceiveMessages` prints the refusal from `send.py`.
   These refusals do not affect the sent count or the exit status.
 - Broadcast reports the `KEPT` reason when the sender saves a message for a producer batch or a pause continuation.
-  A kept message leaves the sent count and exit status unchanged.
+  The summary counts kept messages separately. A kept message leaves the exit status unchanged.
 - Without `--here`, `ssh <other machine> env -u CODEX_THREAD_ID -u CLAUDE_CODE_SESSION_ID [BROADCAST_SEND=...] BROADCAST_CLOSING_MACHINES=... broadcast.py --here --from <sender> <same groups>` runs in parallel (120 s timeout); its lines print under `<host>: `. The replay spells an all-workers group `--all-workers` (accepted by `main`, absent from `USAGE`) so it does not inherit an earlier `--of`. ssh exit 255, a timeout, or a nonzero exit with no `NOT sent` line yields `<host>: NOT sent: <why>`.
 - `--of` is resolved once across both machines before any delivery: one director gives its machine and address; several give exit 2 with `<target> matches more than one unit director:` and their addresses; none gives `unknown unit <target>; known units:`. If the other machine is not reached, `--of` sends nothing: one `NOT sent` line, exit 1. `--of` without a following `--workers` is a usage error.
 - `--production` resolves a showrunner's staff name or session address across both machines before delivery.
   An unknown or ambiguous target exits 2 and lists the known or matching showrunners.
-  Any roster problem on either machine stops the whole command before delivery.
-  The command prints one `NOT sent: <first problem>` line and exits 1.
+  A staff read failure stops delivery on the affected machine.
+  The report names each missed unit that the roster or staff record identifies.
+  The other machine delivers when it can prove the production and its members.
+  Other roster problems stop the command before delivery. The command reports the first problem and exits 1.
   Roster warnings permit delivery.
   A scope without a later `--units` exits 2 with the usage line.
   The closing line names `unit directors of <production>`.
 - Remote replay carries the resolved address and production through the internal `--resolved-production` spelling.
   The replay also requires a roster without problems before delivery.
   The internal `--all-units` spelling keeps an unscoped group independent of an earlier production scope.
-- The output uses `<shown name> [<address>] - <outcome>[: <detail>]`. Outcomes are `sent`, `kept`, `held`, `no live session`, and `NOT sent`.
+- The output uses `<shown name> [<address>] - <outcome>[: <detail>]`.
+  The outcomes are `sent`, `kept`, `held`, `skipped`, `no live session`, `NOT sent` and `not reached`.
   The address appears in brackets when it differs from the shown name.
   A producer's `held` line uses the staff name. Other lines use the roster name, which can include the job.
+  An ordinary broadcast reports a skipped or replaced send as `skipped` with its reason. This outcome leaves the sent count and exit status unchanged.
+  An announcement reports each missed session as `not reached` with its reason. The `Sessions not reached - ` line lists those sessions and any unreachable machine.
   An empty group prints `<group> - none on this machine` on each machine.
   If the staff read fails, `--producers` reports `producers - NOT sent` with the reason.
   The report ends with `<N> sent in <S> s` and the closing line.
-  Exit 0 when nothing is `NOT sent`, 1 on a delivery failure, and 2 on a usage error. Roster problems print as `broadcast: roster: <problem>`.
+  The command exits 1 on `NOT sent` or `not reached`. It exits 2 on a usage error and 0 on success.
+  Roster problems print as `broadcast: roster: <problem>`.
   Without a production scope, delivery to the other rows continues.
-- Library API: `broadcast(sender, texts: Mapping[BroadcastGroup, str], *, scope=ALL_MACHINES) -> list[Delivery]` runs the same orchestration as the command; `report(deliveries) -> bool`; `send(session, sender, text, *options) -> str` (empty on success).
+- The library function `broadcast(sender, texts: Mapping[BroadcastGroup, str], *, scope=ALL_MACHINES) -> list[Delivery]` uses the same delivery procedure as the command.
+  `report(deliveries) -> bool` prints the report and returns `False` on delivery failure.
+  `send(session, sender, text, *options) -> str` returns an empty string for `sent` or `kept` and a reason for `skipped`, `NOT sent` or `not reached`.
 
 The commands `/announce` (`--all`), `/producer:announce` (`--producers`), `/unit:announce` (`--units`), and `/showrunner:announce` (`--showrunners`) use both machines.
 
@@ -702,7 +733,9 @@ Release recalculates the priority of a kept decision.
   Use `send.py --urgent` for urgent messages.
 - **Codex sessions** read `~/.codex/AGENTS.md`, workers included. Codex has no scriptable list, so its text points to `roster.py`, `send.py` and `broadcast.py` for every kind. `codex/AGENTS-messaging.md` is the source: listing, sending, groups, messaging the user, "Outcomes and recovery", partly missing results, the message rules, the sandbox rerun, the images and links rules, and the user-specified behavior rule.
 - Both texts carry the same outcome and recovery words.
-- `scripts/message/install_codex_agents.py [--machine HOST] [--agents-file PATH]` writes that text into `~/.codex/AGENTS.md` between `<!-- claude-messaging: begin -->` and `<!-- claude-messaging: end -->`:
+- `scripts/message/install_codex_agents.py [--machine HOST] [--agents-file PATH | --codex-home PATH]` installs that text in `AGENTS.md`.
+  The default file is `~/.codex/AGENTS.md`. Use `--codex-home` to select the file in a private account.
+  The installer writes between `<!-- claude-messaging: begin -->` and `<!-- claude-messaging: end -->`.
   - No markers: appends the block, creating the file and parent if needed.
   - Exactly one begin and one end, begin first: replaces only the block.
   - Any other marker state: exits 1 with the file unchanged.

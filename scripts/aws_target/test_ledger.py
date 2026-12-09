@@ -20,12 +20,13 @@ from unittest import mock
 import unittest
 from zoneinfo import ZoneInfo
 
-from scripts.aws_target import aws_trial, config, ledger, run_cost, spend
+from scripts.aws_target import aws_trial, config, ledger, spend
+from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
 )
-from scripts.buildlog import store
+from scripts.buildlog import aws_costs, store
 from scripts.lib import conf, process_stop
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
 
@@ -379,8 +380,8 @@ class LedgerTests(CostFixture):
 
         legacy = spend.read_spend(self.settings, self.state, now, '2026-11-20')
         assert isinstance(legacy, spend.Spend)
-        # Base 740aae528 counts every dispatch without evidence of refusal.
-        self.assertEqual(legacy.days[0].usd, Decimal('2.01288'))
+        # Each dispatch without a refusal record adds its compute estimate.
+        self.assertEqual(legacy.days[0].usd, Decimal('1.99288'))
         legacy_guard = self.book.accrued_cost(self.settings, now, window='day')
         self.assertEqual(legacy_guard.cost, Decimal('.28288'))
 
@@ -390,71 +391,56 @@ class LedgerTests(CostFixture):
         published = spend.read_spend(self.settings, self.state, now, '2026-11-20')
         assert isinstance(published, spend.Spend)
         self.assertEqual([(day.day, day.usd) for day in published.days], [
-            ('2026-11-20', Decimal('1.18')), ('2026-11-19', Decimal('1.18')), ('2026-11-18', Decimal('7.73'))])
+            ('2026-11-20', Decimal('1.18')),
+            ('2026-11-19', Decimal('1.18')),
+            ('2026-11-18', Decimal('7.73')),
+            *((f'2026-11-{day:02d}', Decimal('1.71')) for day in range(17, 0, -1)),
+        ])
         self.assertEqual(published.days[0].runs, 0)
         accrued = self.book.accrued_cost(self.settings, now, window='day')
         self.assertEqual((accrued.cost, accrued.limit_count), (Decimal('1.18'), Decimal('1.18')))
         costs = self.guard(now).evidence.costs
         assert isinstance(costs, ledger.CostEstimate)
         self.assertEqual((costs.daily.usd, costs.monthly.usd), (Decimal('1.18'), Decimal('10.09')))
-        scope = run_cost.SpotHoursScope(('m7a.4xlarge',), {'us-east-2': ('m7a.4xlarge',)})
-        hours = run_cost.day_hours_checks(self.book, datetime.fromtimestamp(today, UTC),
-            datetime.fromtimestamp(today + 86400, UTC), 'us-east-2', 'm7a.8xlarge', scope, Decimal(1),
-            settlement=config.read_settings(self.settings))
-        self.assertEqual(sum((row.hana_reserved_hours for row in hours.values()), Decimal(0)), Decimal(0))
 
     def test_run_related_usage_stays_on_run_days_and_unknown_usage_stays_on_idle_days(self) -> None:
+        self.costs({'cost_explorer_read_usd': '.01', 'cost_explorer_interval_seconds': '86400'})
         self.inventory(self.start)
         self.observe(self.start, 'terminated')
         end = self.start + 86400
-        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', end, self.start, end,
+        bill = ledger.ChargeRead('2026-01-15', end, self.start, end,
             Decimal(21), Decimal(0), Decimal(0), (
                 ledger.UsageTypeCost('USE2-EBS:VolumeUsage.gp3', Decimal(1)),
                 ledger.UsageTypeCost('USE2-EBS:VolumeP-IOPS.gp3', Decimal(3)),
                 ledger.UsageTypeCost('USE2-PublicIPv4:InUseAddress', Decimal(5)),
                 ledger.UsageTypeCost('UnknownUsage', Decimal(9)),
                 ledger.UsageTypeCost('USE2-Requests-Tier1', Decimal(3)),
-            )))
+            ))
         now = end + 2 * 86400 + 7200
         with self.book.transaction() as evidence:
             evidence.gate_reservations.append(ledger.GateReservation(
                 'completed', end, end + 86400, Decimal(2), Decimal(0),
                 state=ledger.GateTerminated(end + 86400, 'fixture'), region='us-east-2'))
         settings = config.read_settings(self.settings)
-        days = {row.day: row for row in self.book.spend_days(settings, now)}
-        # The completed run uses the estimate from base 740aae528.
-        self.assertEqual(days['2026-01-16'].usd, Decimal(69))
-        self.assertEqual(days['2026-01-17'].usd, Decimal(21))
-        self.assertEqual(days['2026-01-18'].usd, Decimal(13))
-
-    def test_dispatch_and_observed_acceptance_keep_the_original_hana_hours(self) -> None:
-        self.inventory(self.start)
-        self.observe(self.start, 'terminated')
-        now = self.start + 3600
-        journal = self.state / 'hana' / 'provider'
-        journal.mkdir(parents=True)
-        _ = (journal / 'renewed-start.json').write_text(json.dumps({
-            'action': 'start', 'generation': 2, 'dispatched': True, 'start_refusal_code': 'Blocked',
-        }))
-        scope = run_cost.SpotHoursScope(('m7a.4xlarge',), {'us-east-2': ('m7a.4xlarge',)})
-        for record in (
-                {'action': 'start', 'generation': 1, 'dispatched': True},
-                {'action': 'start', 'generation': 1, 'cancelled': True},
-                {'action': 'start', 'generation': 1, 'dispatched': True, 'cancelled': True},
-                {'action': 'start', 'generation': 1, 'accepted': True, 'accepted_at': now - 1800}):
-            with self.subTest(record=record):
-                _ = (journal / 'start.json').write_text(json.dumps(record))
-                with self.book.transaction() as evidence:
-                    evidence.hana_compute = [ledger.HanaComputeExposure(
-                        self.start, now, 2, Decimal(2), ledger.HanaExposureClosed(now), region='us-east-2')]
-                accrued = self.book.accrued_cost(self.settings, now, window='day')
-                # A possible start in an earlier generation keeps the full hour.
-                self.assertEqual((accrued.cost, accrued.reserves, accrued.limit_count),
-                                 (Decimal(2), Decimal(0), Decimal(2)))
-                hours = run_cost.day_hours_checks(self.book, datetime.fromtimestamp(self.start, UTC),
-                    datetime.fromtimestamp(self.start + 86400, UTC), 'us-east-2', 'm7a.8xlarge', scope, Decimal(1),
-                    settlement=config.read_settings(self.settings))
-                self.assertEqual(sum((row.hana_reserved_hours for row in hours.values()), Decimal(0)), Decimal(1))
+        for extra_usage, extra_carry in (
+            ((), Decimal(0)),
+            ((
+                ledger.UsageTypeCost('USE1-APIRequest', Decimal('30.84'), Decimal(3084), 'Requests'),
+                ledger.UsageTypeCost('APIRequest', Decimal('.01')),
+                ledger.UsageTypeCost('USE2-AWSSecretsManagerAPIRequest', Decimal('.25')),
+            ), Decimal('.25')),
+        ):
+            with self.subTest(extra_usage=extra_usage):
+                self.write_complete_bill_fixture(replace(bill,
+                    actual_usd=bill.actual_usd + sum(row.usd for row in extra_usage),
+                    usage_types=(*bill.usage_types, *extra_usage)))
+                days = {row.day: row for row in self.book.spend_days(settings, now)}
+                for day, base_usd in (('2026-01-16', 69), ('2026-01-17', 21), ('2026-01-18', 13)):
+                    spend_day = days[day]
+                    expected = Decimal(base_usd) + extra_carry
+                    self.assertEqual(spend_day.usd, expected, day)
+                    self.assertEqual(spend_day.query_usd, Decimal('.01'), day)
+                    self.assertEqual(sum(row.usd for row in spend_day.intervals), expected + Decimal('.01'), day)
 
     def test_legacy_start_cancellation_keeps_the_base_exposure(self) -> None:
         self.inventory(self.start)
@@ -480,11 +466,6 @@ class LedgerTests(CostFixture):
         costs = preview.evidence.costs
         assert isinstance(costs, ledger.CostEstimate)
         self.assertEqual((costs.daily.usd, costs.monthly.usd), (Decimal(2), Decimal(2)))
-        scope = run_cost.SpotHoursScope(('m7a.4xlarge',), {'us-east-2': ('m7a.4xlarge',)})
-        hours = run_cost.day_hours_checks(self.book, datetime.fromtimestamp(self.start, UTC),
-            datetime.fromtimestamp(self.start + 86400, UTC), 'us-east-2', 'm7a.8xlarge', scope, Decimal(1),
-            settlement=config.read_settings(self.settings))
-        self.assertEqual(sum((row.hana_reserved_hours for row in hours.values()), Decimal(0)), Decimal(1))
 
     def test_active_builder_at_utc_midnight_keeps_the_base_estimate(self) -> None:
         midnight = self.start + 86400
@@ -618,9 +599,39 @@ class LedgerTests(CostFixture):
             '2026-01-17', now, third, now, Decimal(5), Decimal(0), Decimal(0)))
         published = spend.read_spend(self.settings, self.state, now, '2026-01-18')
         assert isinstance(published, spend.Spend)
-        # Base 740aae528 hides the gap on the page and counts the gap in the guard.
-        self.assertEqual(sum((day.usd for day in published.days if day.day < '2026-01-18'), Decimal(0)), Decimal(7))
+        self.assertEqual(sum((day.usd for day in published.days if day.day < '2026-01-18'), Decimal(0)),
+                         Decimal('83.449'))
+        self.assertEqual([day.usd for day in published.days if day.source == 'AWS bill'], [Decimal(5), Decimal(2)])
+        gap = next(day for day in published.days if day.day == '2026-01-16')
+        self.assertEqual(gap.source, 'estimated from the newest bill')
         self.assertEqual(self.book.accrued_cost(self.settings, now, window='month').cost, Decimal(10))
+
+    def test_month_keeps_an_unsettled_day_older_than_a_settled_day(self) -> None:
+        self.replace('cost_explorer_unchanged_reads', '1')
+        november_bill = instant('2026-11-29T00:00:00+00:00')
+        december_bill = instant('2026-12-02T00:00:00+00:00')
+        now = december_bill + 86400
+        self.inventory(november_bill)
+        self.observe(november_bill, 'terminated')
+        self.write_complete_bill_fixture(ledger.ChargeRead(
+            '2026-11-29', now, november_bill, november_bill + 86400, Decimal(3), Decimal(0), Decimal(0)))
+        self.write_complete_bill_fixture(ledger.ChargeRead(
+            '2026-12-02', now, december_bill, now, Decimal(5), Decimal(0), Decimal(0), (
+                ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(3), Decimal(1), 'Hrs'),
+                ledger.UsageTypeCost('USE2-EBS:VolumeUsage.gp3', Decimal(2)),
+            )))
+
+        published = spend.read_spend(self.settings, self.state, now, '2026-12-02')
+        assert isinstance(published, spend.Spend)
+        self.assertEqual([(day.day, day.source, day.usd) for day in published.days], [
+            ('2026-12-02', 'AWS bill', Decimal(5)),
+            ('2026-12-01', 'estimated from the newest bill', Decimal(2)),
+            ('2026-11-29', 'AWS bill', Decimal(3)),
+        ])
+        month = spend.month_spend(published.days, date(2026, 12, 2), pace_days=7)
+        assert month is not None
+        self.assertEqual(month.to_date, Decimal(7))
+        self.assertEqual((month.pace, month.billed_days), (Decimal(4), 2))
 
     def test_quota_refusal_without_saved_time_is_expired(self) -> None:
         pool = ledger.SpotQuotaPool('us-west-2', ledger.SpotQuotaClass.STANDARD)
@@ -671,14 +682,11 @@ class LedgerTests(CostFixture):
         self.inventory(at)
         self.observe(at, "running")
 
-    def test_spot_quota_classes_use_the_instance_families(self) -> None:
-        for instance_type, quota_class in (
-                ('g6.8xlarge', ledger.SpotQuotaClass.G_AND_VT),
-                ('vt1.3xlarge', ledger.SpotQuotaClass.G_AND_VT),
-                ('p4d.24xlarge', ledger.SpotQuotaClass.P),
-                ('m7a.8xlarge', ledger.SpotQuotaClass.STANDARD)):
-            with self.subTest(instance_type=instance_type):
-                self.assertEqual(ledger.spot_quota_class(instance_type), quota_class)
+    def test_spot_quota_classes_use_the_machine_lists(self) -> None:
+        configuration = conf.read('cloud_gate')
+        self.assertEqual(ledger.spot_quota_class('g6.2xlarge', configuration), ledger.SpotQuotaClass.G_AND_VT)
+        self.assertEqual(ledger.spot_quota_class('m7a.8xlarge', configuration), ledger.SpotQuotaClass.STANDARD)
+        self.assertEqual(ledger.gate_vcpus('unlisted.2xlarge', configuration), 0)
 
     def test_spot_quota_snapshot_can_omit_the_p_limit(self) -> None:
         path = self.state / 'spot-prices.json'
@@ -712,6 +720,56 @@ class LedgerTests(CostFixture):
         self.assertIsInstance(rows[0].state, ledger.GateTerminated)
         self.assertIsInstance(rows[1].state, ledger.GateLaunchPending)
 
+        at = self.start + 10
+        destination = 'eu-central-1'
+        copy = ledger.GpuClosureCopy('copy', scope, 'gpu-bucket', 'closure.export',
+            ledger.GpuBundleTransfer(75_000_000_000, Decimal('1.50')), at, COUNTED_IN_DAILY_LIMIT,
+            route=ledger.GpuClosureCopyRoute('us-east-2', destination))
+        with self.book.gpu_input_uploads(destination, copy.key, trial=scope.trial_id, action='copy', clock=lambda: at):
+            admitted = self.book.reserve_gpu_closure_copy(self.settings, copy)
+            self.assertEqual(admitted, copy)
+            for state in ('pending', 'complete'):
+                with self.subTest(copy=state):
+                    proposed = replace(next_box, at=at, usd_per_hour=limit / 6)
+                    self.assertEqual(self.book.reserve_gate(self.settings, proposed),
+                                     ledger.GateCapReached('gpu_size_trial_limit_usd'))
+                    _ = self.book.complete_gpu_closure_copy(copy.identity, at)
+        charge, = self.book.read_snapshot().gpu_closure_copies
+        self.assertEqual(charge, replace(copy, state=ledger.GpuClosureCopyCompleted(at)))
+        days = self.book.spend_days(config.read_settings(self.settings), at + 1)
+        day = next(row for row in days if row.day == datetime.fromtimestamp(at, UTC).date().isoformat())
+        transfer, = (row for row in day.groups if row.group == 'data transfer')
+        self.assertEqual(transfer.usd, copy.transfer.usd)
+
+    def test_gpu_trial_reserves_the_cap_and_reprices_the_closed_box(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        request = ledger.GateReservation('gpu-first', self.start, self.start + 3600, Decimal('.8'), Decimal('.052'),
+            instance_type='g6.2xlarge', region='eu-south-2', mode='gpu-size-trial',
+            trial=ledger.GateTrialBudget('gpu-trial', Decimal(1)),
+            gpu_bundle_transfer=ledger.GpuBundleTransfer(9_750_000_000, Decimal('.195')))
+        ledger.write_spot_prices(self.state, (ledger.RegionalSpotPrice(
+            request.region, 'eu-south-2a', request.instance_type, Decimal('.32'), self.start),))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, request), ledger.GateReserved)
+        self.book.resolve_gate(request.attempt, ledger.GateRunning('i-gpu'))
+        open_box, = self.book.priced_snapshot(self.start + 900).gate_reservations
+        minimum = config.read_settings(self.settings).box_minimum_seconds
+        self.assertEqual(open_box.rate, ledger.cap_rate(Decimal('.8')))
+        self.assertEqual(ledger.trial_gate_cost(open_box, minimum), Decimal('.852'))
+
+        self.book.resolve_gate(request.attempt, ledger.GateTerminated(self.start + 900, 'i-gpu'))
+        closed, = self.book.priced_snapshot(self.start + 900).gate_reservations
+        self.assertEqual(closed.rate, ledger.BoxRate(Decimal('.32'), ledger.SAVED_SPOT_PRICE))
+        self.assertEqual(ledger.trial_gate_cost(closed, minimum), Decimal('.132'))
+
+        midnight = self.start + 86400
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', midnight, self.start, midnight,
+            Decimal('.06'), Decimal(0), Decimal(0), (
+                ledger.UsageTypeCost('EUS2-SpotUsage:g6.2xlarge', Decimal('.06'), Decimal('.25'), 'Hrs'),)))
+        billed, = self.book.priced_snapshot(midnight).gate_reservations
+        self.assertEqual(billed.rate, ledger.BoxRate(Decimal('.24'), 'AWS bill 2026-01-15'))
+        self.assertEqual(ledger.trial_gate_cost(billed, minimum), Decimal('.112'))
+
     def test_gpu_trial_restart_cannot_increase_its_budget(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
@@ -732,7 +790,93 @@ class LedgerTests(CostFixture):
         request = ledger.GateReservation('gpu-daily', self.start, self.start + 3600, limit / 2, Decimal(0),
             mode='gpu-size-trial', region='us-east-2', trial=ledger.GateTrialBudget('trial', limit))
         self.assertEqual(self.book.reserve_gate(self.settings, request), ledger.GateCapReached('daily_limit'))
+        destination = 'eu-central-1'
+        copy = ledger.GpuClosureCopy('copy', ledger.GateTrialBudget('trial', limit), 'gpu-bucket', 'closure.export',
+            ledger.GpuBundleTransfer(150_000_000_000, limit / 2), self.start, COUNTED_IN_DAILY_LIMIT,
+            route=ledger.GpuClosureCopyRoute('us-east-2', destination))
+        for cap, daily, monthly in (('daily_limit', limit / 3, limit), ('monthly_limit', limit, limit / 3)):
+            with self.subTest(cap=cap):
+                self.costs({'daily_limit_usd': str(daily), 'monthly_limit_usd': str(monthly)})
+                self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, copy), ledger.GateCapReached(cap))
+                self.assertEqual(self.book.read_snapshot().gpu_closure_copies, [])
+
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '.30', 'monthly_limit_usd': '2', 'cost_explorer_read_usd': '0'})
+        self.observe(self.start + 1, 'terminated')
+        self.book.record_inventory(ledger.ResourceInventory(self.start + 1, (), 'fixture', builder_removed=True))
+        midnight = instant('2026-02-01T00:00:00+00:00')
+        crossing = replace(copy, reserved_at=midnight - 1, transfer=ledger.GpuBundleTransfer(10**10, Decimal('.20')))
+        competing = ledger.GateReservation('new-month', midnight + 1, midnight + 3601, Decimal('.15'), Decimal(0))
+        with self.book.gpu_input_uploads(destination, crossing.key, trial=crossing.trial.trial_id,
+                                        action='copy', clock=lambda: midnight - 1):
+            self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, crossing), crossing)
+            for cap, daily, monthly in (('daily_limit', '.30', '2'), ('monthly_limit', '2', '.30')):
+                with self.subTest(crossing_month=cap):
+                    self.costs({'daily_limit_usd': daily, 'monthly_limit_usd': monthly})
+                    self.assertEqual(self.book.reserve_gate(self.settings, competing), ledger.GateCapReached(cap))
+                    for window in ('day', 'month'):
+                        exposure = self.book.accrued_cost(self.settings, midnight + 1, window=window)
+                        self.assertEqual(exposure.reserves, crossing.transfer.usd)
+            _ = self.book.complete_gpu_closure_copy(crossing.identity, midnight + 2)
+        self.assertEqual(self.book.reserve_gate(self.settings, replace(competing, at=midnight + 3)),
+                         ledger.GateCapReached('monthly_limit'))
+        costs = ledger.costs_from_evidence(self.book.read_snapshot(), config.read_settings(self.settings), midnight + 3)
+        charge, = (row for row in costs.intervals if row.kind == 'transfer')
+        self.assertEqual((charge.start, charge.usd), (midnight + 2, crossing.transfer.usd))
         self.assertEqual(self.book.read_snapshot().gate_reservations, [])
+
+        day = 86400
+        for name, progress, expected, lock_region, lock_key in (
+            ('before first part', 0, None, destination, 'another.export'),
+            ('lost part reply', 2_500_000_000, Decimal('.05'), 'us-west-2', crossing.key),
+            ('retry the same copy', 2_500_000_000, Decimal('.05'), destination, crossing.key),
+            ('older copy still holds the controller', 2_500_000_000, Decimal('.05'), destination, crossing.key),
+        ):
+            with self.subTest(abandoned_copy=name):
+                abandoned = replace(crossing, copy_id=name, reserved_at=midnight + day)
+                later = midnight + 36 * day
+                booking = replace(competing, attempt=name, at=later, expires=later + 3600)
+                self.costs({'monthly_limit_usd': '2'})
+                with self.book.gpu_input_uploads(destination, abandoned.key, trial=abandoned.trial.trial_id,
+                                                action='copy', clock=lambda: abandoned.reserved_at):
+                    self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, abandoned), abandoned)
+                    if progress:
+                        self.book.start_gpu_closure_copy_part(abandoned.identity, progress, abandoned.reserved_at + 1)
+                    self.costs({'monthly_limit_usd': '.30'})
+                    self.assertEqual(self.book.reserve_gate(self.settings, booking), ledger.GateCapReached('monthly_limit'))
+                if name == 'older copy still holds the controller':
+                    with control_lock(self.state / 'gpu-size-trial' / 'uploads'):
+                        decision = self.book.reserve_gate(self.settings, booking)
+                        self.assertEqual(decision, ledger.GateCapReached('monthly_limit'))
+                        pending, = (row for row in self.book.read_snapshot().gpu_closure_copies
+                                    if row.identity == abandoned.identity)
+                        self.assertIsInstance(pending.state, ledger.GpuClosureCopyPending)
+                action = 'copy' if (lock_region, lock_key) == (destination, crossing.key) else 'upload'
+                with self.book.gpu_input_uploads(lock_region, lock_key, trial='another-trial', action=action,
+                                                clock=lambda: later):
+                    self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+                charges = [row for row in self.book.read_snapshot().gpu_closure_copies if row.identity == abandoned.identity]
+                if expected is None:
+                    self.assertEqual(charges, [])
+                else:
+                    archived, = charges
+                    self.assertEqual(archived.transfer, ledger.GpuBundleTransfer(progress, expected))
+                    interval, = archived.charge(later, reserve=False)
+                    self.assertEqual((interval.start, interval.usd), (abandoned.reserved_at + 1, expected))
+                self.book.resolve_gate(booking.attempt, ledger.GateAbsent(later))
+
+    def test_a_refused_gate_booking_sends_one_limit_notice_each_day(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '1'})
+        for attempt in ('first', 'second'):
+            request = ledger.GateReservation(attempt, self.start, self.start + 3600, Decimal(2), Decimal(0),
+                                             region='us-east-2')
+            self.assertEqual(self.book.reserve_gate(self.settings, request), ledger.GateCapReached('daily_limit'))
+        events = self.book.read_snapshot().events
+        self.assertEqual([event.event_id for event in events], ['daily:2026-01-15'])
+        self.assertEqual(events[0].delivery, ledger.DeliveryState.DELIVERED)
+        self.assertEqual([notice.event_id for notice in self.limit_notices], ['daily:2026-01-15'])
 
     def test_repeated_observations_and_restart_charge_each_running_second_once(self) -> None:
         self.running(self.start)
@@ -831,13 +975,16 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.estimate(self.start + 3600).monthly.usd, Decimal("0.625"))
 
     def test_daily_spend_preserves_provisional_bill_state(self) -> None:
+        aws_state = self.root / 'aws'
+        self.book = ledger.CostLedger(aws_state)
         # One read settles each fixture bill, so the spend days show it as the bill.
         self.replace('cost_explorer_unchanged_reads', '1')
         self.inventory(self.start - 86400)
         self.observe(self.start - 86400, 'stopped')
+        self.observe(self.start - 60, 'stopped')
         reading = ledger.ChargeRead('2026-01-14', self.start, self.start - 86400, self.start,
             Decimal(1), Decimal(0), Decimal(0), (ledger.UsageTypeCost('storage', Decimal(1)),))
-        directory = self.state / 'charges'
+        directory = aws_state / 'charges'
         directory.mkdir()
         for provisional in (True, False):
             with self.subTest(provisional=provisional):
@@ -848,6 +995,69 @@ class LedgerTests(CostFixture):
                 self.assertEqual(days['2026-01-14'].source, 'AWS bill')
                 self.assertFalse(days['2026-01-15'].provisional_bill)
                 self.assertEqual(days['2026-01-15'].source, 'estimated from the newest bill')
+
+        destination = 'eu-central-1'
+        old_copy = ledger.GpuClosureCopy('old', ledger.GateTrialBudget('old', Decimal('6')), 'frankfurt', 'closure',
+            ledger.GpuBundleTransfer(10**10, Decimal('.20')), self.start - 20, COUNTED_IN_DAILY_LIMIT,
+            route=ledger.GpuClosureCopyRoute('us-east-2', destination))
+        gate = ledger.GateReservation('active', self.start, self.start + 3600, Decimal(0), Decimal(0))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, gate), ledger.GateReserved)
+        new_copy = replace(old_copy, copy_id='new', trial=ledger.GateTrialBudget('new', Decimal('6')),
+                           reserved_at=self.start + 140)
+        settings = config.read_settings(self.settings)
+        cases = (('legacy', (), -10, Decimal('.20'), Decimal(0)),
+                 ('recovered after midnight', ((10**10, -10, -9),), 10, Decimal('.20'), Decimal(0)),
+                 ('abandoned after transfer', ((10**10, -10, -9),), 10, Decimal('.20'), Decimal(0)),
+                 ('parts on both days', ((5 * 10**9, -10, -9), (10**10, -5, 5)), 10, Decimal('.10'), Decimal('.10')))
+        for timing, parts, settle_offset, billed, today in cases:
+            with self.subTest(timing=timing):
+                with self.book.gpu_input_uploads(destination, old_copy.key, trial=old_copy.trial.trial_id,
+                                                action='copy', clock=lambda: old_copy.reserved_at):
+                    self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, old_copy), old_copy)
+                    for end_byte, requested, finished in parts:
+                        self.book.start_gpu_closure_copy_part(old_copy.identity, end_byte, self.start + requested)
+                        self.book.finish_gpu_closure_copy_part(old_copy.identity, end_byte, self.start + finished)
+                if timing == 'abandoned after transfer':
+                    usage = (ledger.UsageTypeCost('USE2-EUC1-AWS-Out-Bytes', billed),)
+                    _ = (directory / '2026-01-14.json').write_text(json.dumps(ledger.charge_record(
+                        replace(reading, actual_usd=billed, usage_types=usage))))
+                    saved = self.book.path.read_bytes()
+                    now = self.start + 120
+                    with mock.patch.dict(os.environ, {'BUILD_TARGETS_STATE_DIR': str(self.root)}):
+                        page = {day['day']: day for day in aws_costs.read_saved_costs(now)['days']}
+                    self.assertEqual(page['2026-01-14']['amount_usd'], '0.20')
+                    self.assertEqual(page['2026-01-15']['amount_usd'], '0.00')
+                    cli = next(day for day in self.book.spend_days(settings, now) if day.day == '2026-01-15')
+                    transfer, = (row.usd for row in cli.groups if row.group == 'data transfer')
+                    self.assertEqual(transfer, Decimal('0.00'))
+                    pending, = self.book.read_snapshot().gpu_closure_copies
+                    self.assertIsInstance(pending.state, ledger.GpuClosureCopyPending)
+                    self.assertEqual(self.book.path.read_bytes(), saved)
+                original = self.book.complete_gpu_closure_copy(old_copy.identity, self.start + settle_offset)
+                _ = self.book.complete_gpu_closure_copy(old_copy.identity, self.start + 120)
+                copies = self.book.read_snapshot().gpu_closure_copies
+                self.assertEqual(copies, [original])
+                self.assertEqual(ledger.period_cost(tuple(original.charge(self.start + 120, reserve=False)),
+                                                   self.start, self.start + 120), today)
+
+                with self.book.gpu_input_uploads(destination, new_copy.key, trial=new_copy.trial.trial_id,
+                                                action='copy', clock=lambda: new_copy.reserved_at):
+                    self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, new_copy), new_copy)
+                    self.book.start_gpu_closure_copy_part(new_copy.identity, new_copy.transfer.size_bytes, self.start + 141)
+                    self.book.finish_gpu_closure_copy_part(new_copy.identity, new_copy.transfer.size_bytes, self.start + 145)
+                    _ = self.book.complete_gpu_closure_copy(new_copy.identity, self.start + 150)
+                for unrelated in (Decimal(0), Decimal('.07')):
+                    usage = (ledger.UsageTypeCost('USE2-EUC1-AWS-Out-Bytes', billed),
+                             ledger.UsageTypeCost('USE2-DataTransfer-Out-Bytes', unrelated))
+                    _ = (directory / '2026-01-14.json').write_text(json.dumps(
+                        ledger.charge_record(replace(reading, actual_usd=billed + unrelated, usage_types=usage))))
+                    for case, offset, expected in (('reuse', 120, Decimal(0)), ('new copy', 180, Decimal('.20'))):
+                        with self.subTest(estimate=case, unrelated=unrelated):
+                            day = next(row for row in self.book.spend_days(settings, self.start + offset) if row.day == '2026-01-15')
+                            transfer, = (row.usd for row in day.groups if row.group == 'data transfer')
+                            self.assertEqual(transfer, today + expected + unrelated)
+                with self.book.transaction() as state:
+                    state.gpu_closure_copies.clear()
 
     def rate_bill(self, day: str, rate: str) -> ledger.ChargeRead:
         start = instant(day + 'T00:00:00+00:00')
@@ -1717,6 +1927,34 @@ class LedgerTests(CostFixture):
         self.assertEqual(notice.estimate_usd, accrued.limit_count)
         self.assertEqual(accrued.limit_count, Decimal('7.03'))
 
+    def test_spend_days_give_the_card_parts(self) -> None:
+        """List 1023: bill machine time by usage type, the bill so far of an unsettled day, and the booked rest."""
+        first = instant('2026-01-01T00:00:00+00:00')
+        second = first + 86400
+        third = second + 86400
+        now = third + 3600
+        self.running(first)
+        self.observe(first + 4 * 3600, 'stopped')
+        self.observe(second, 'running')
+        self.observe(second + 3 * 3600, 'stopped')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(ledger.GateReservation(
+                'open', third, third + 3 * 3600, Decimal(1), Decimal(0), ledger.GateRunning('open'), region='us-east-2'))
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-01', now, first, second, Decimal(2), Decimal(0),
+            Decimal(0), (ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal('1.5')),
+                         ledger.UsageTypeCost('USE2-EBS:VolumeUsage.gp3', Decimal('.5')))))
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-02', now, second, third, Decimal(5), Decimal(0),
+            Decimal(0), (ledger.UsageTypeCost('USE2-BoxUsage:m7a.8xlarge', Decimal(4)),), provisional=False))
+
+        days = {day.day: day for day in self.book.spend_days(config.read_settings(self.settings), now)}
+        billed, unsettled, today = days['2026-01-01'], days['2026-01-02'], days['2026-01-03']
+        self.assertEqual((billed.source, billed.parts.machine, billed.bill_so_far), ('AWS bill', Decimal('1.5'), None))
+        self.assertNotEqual(unsettled.source, 'AWS bill')
+        self.assertEqual(unsettled.bill_so_far, ledger.BillSoFar(Decimal(5), Decimal(4)))
+        # The open gate ran one hour of three at 1 USD an hour.
+        self.assertEqual((today.parts.machine, today.parts.booked, today.parts.booked_outside),
+                         (Decimal(1), Decimal(2), Decimal(0)))
+
     def test_accrued_cost_estimates_a_day_with_a_damaged_charge_file(self) -> None:
         start = self.start
         now = start + 3600
@@ -1972,7 +2210,7 @@ class LedgerTests(CostFixture):
         ))
 
     def test_a_failed_charge_read_keeps_the_last_good_bill_and_counts_its_fee(self) -> None:
-        """List 947: a failed read keeps the last good bill, and only the hourly refresh pays for a new read."""
+        """List 947: a failed read keeps the last good bill; List 950: only the hourly refresh pays for a read."""
         self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1',
                     'cost_explorer_interval_seconds': '60'})
         start = self.start
@@ -1983,20 +2221,21 @@ class LedgerTests(CostFixture):
         self.write_complete_bill_fixture(bill)
         at = end + 61
         failing = mock.Mock(side_effect=ledger.ChargeReadError('Unit: expected nonempty text', Decimal('0.01')))
-        self.assertEqual(self.book.refresh_charges(self.settings, at, failing), bill)
+        with self.assertRaises(ledger.ChargeReadError):
+            _ = self.book.refresh_charges(self.settings, at, failing)
         failure = ledger.ChargeReadFailure(at, 'Unit: expected nonempty text', Decimal('0.01'))
         self.assertEqual(self.book.read_snapshot().charge_read_failures, [failure])
         costs = ledger.costs_from_evidence(self.book.read_snapshot(), config.read_settings(self.settings), at + 1)
         self.assertIn(ledger.ChargedInterval(at, at, Decimal('0.01'), 'failed Cost Explorer read', 'explorer'),
                       costs.intervals)
 
-        # A gate start after the failure makes no paid read.
-        self.assertEqual(self.book.refresh_charges(self.settings, at + 120, failing), bill)
+        # A gate start uses the saved bill and makes no paid read.
+        self.assertEqual(self.book.saved_charges(self.settings), bill)
         failing.assert_called_once()
 
-        # The hourly refresh reads again, and a good read ends the failure mark.
+        # The hourly refresh reads again when it is due.
         good = mock.Mock(return_value=(bill,))
-        _ = self.book.refresh_charges(self.settings, at + 180, good, after_failure=ledger.AfterFailedRead.READ_AGAIN)
+        _ = self.book.refresh_charges(self.settings, at + 180, good)
         _ = self.book.refresh_charges(self.settings, at + 300, good)
         self.assertEqual(good.call_count, 2)
         self.assertEqual(self.book.read_snapshot().charge_read_failures, [failure])
@@ -2017,10 +2256,8 @@ class LedgerTests(CostFixture):
         with mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice:
             for offset in (0, 5, 10):
                 with self.assertRaises(ledger.ChargeReadError):
-                    _ = self.book.refresh_charges(self.settings, at + offset, failing,
-                                                  after_failure=ledger.AfterFailedRead.READ_AGAIN)
-            self.assertEqual(self.book.refresh_charges(self.settings, at + 15, failing,
-                                                       after_failure=ledger.AfterFailedRead.READ_AGAIN), bill)
+                    _ = self.book.refresh_charges(self.settings, at + offset, failing)
+            self.assertEqual(self.book.refresh_charges(self.settings, at + 15, failing), bill)
         self.assertEqual(failing.call_count, 3)
         notice.assert_called_once_with(config.read_settings(self.settings), at + 10, 3, bill)
         self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at, at + 5, at + 10])
@@ -2028,7 +2265,7 @@ class LedgerTests(CostFixture):
         # A new UTC day counts from zero.
         tomorrow = at - at % 86400 + 86400
         good = mock.Mock(return_value=(bill,))
-        _ = self.book.refresh_charges(self.settings, tomorrow, good, after_failure=ledger.AfterFailedRead.READ_AGAIN)
+        _ = self.book.refresh_charges(self.settings, tomorrow, good)
         good.assert_called_once()
         self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [tomorrow])
 
@@ -2144,7 +2381,8 @@ class LedgerTests(CostFixture):
         self.costs({'daily_limit_usd': '.035'})
         prior_day = datetime.fromtimestamp(self.start - 86400, UTC).date().isoformat()
         self.write_complete_bill_fixture(ledger.ChargeRead(prior_day, self.start, self.start - 86400, self.start,
-            Decimal('.01'), Decimal(0), Decimal(0)))
+            Decimal('30.85'), Decimal(0), Decimal(0),
+            (ledger.UsageTypeCost('USE1-APIRequest', Decimal('30.84'), Decimal(3084), 'Requests'),)))
         reader = ledger.GateSpendingReader(self.state)
         for at, expected in ((now, ''), (now + 1, 'daily_limit')):
             with self.subTest(at=at):

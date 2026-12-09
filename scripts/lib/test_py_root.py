@@ -120,6 +120,31 @@ class PythonRootTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
 
+    def test_startup_hook_loads_without_writing_to_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shim = self.checkout(root / "selected", "selected")
+            environment = {**os.environ, "CLAUDE_PYTHON": sys.executable,
+                           "PYTHONPATH": "", "XDG_CACHE_HOME": str(root / "cache")}
+            warnings = "-Wdefault::DeprecationWarning"
+            probe = "import sys; assert callable(sys.modules['_devtools_python_startup'].checkout_root)"
+            package_probe = (
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                + "from scripts.lib.python_startup import sitecustomize; "
+                + "assert callable(sitecustomize.checkout_root)"
+            )
+            commands = (
+                [str(shim), warnings, "-c", probe],
+                [str(shim), "--isolated", warnings, "-c", probe],
+                [sys.executable, "-I", warnings, "-c", package_probe, str(root / "selected")],
+            )
+            for command in commands:
+                with self.subTest(command=command[:3]):
+                    result = subprocess.run(command, cwd=root, env=environment, capture_output=True,
+                                            text=True, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, "")
+
     def test_old_revision_uses_its_own_scripts_with_the_new_shim(self) -> None:
         repository = Path(__file__).resolve().parents[2]
         shim = Path("scripts/lib/py")
@@ -417,7 +442,7 @@ class PythonRootTests(unittest.TestCase):
             environment = {
                 **os.environ, "PYTHONPATH": os.pathsep.join((str(other), str(other), str(selected))),
                 "EXPECTED_CHECKOUT": str(selected), "CONF_DIR": str(selected / "config"),
-                "XDG_CACHE_HOME": str(base / "cache"), "BUILDLOG_SCOPE": "0",
+                "XDG_CACHE_HOME": str(base / "cache"), "BUILDLOG_SCOPE": "0", "TMPDIR": str(base),
             }
             # The other copy has regular packages, which import before any namespace portion.
             # A namespace copy caught no startup break that this copy misses.

@@ -7,9 +7,19 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from typing import Literal, cast
 
 from scripts.buildlog import store
 from scripts.lib import git_files
+from scripts.lib.build_folder_names import (
+    BUILD_FOLDER_SIDECAR as BUILD_FOLDER_SIDECAR,
+    CLAIM_LOCKS as CLAIM_LOCKS,
+    UNIT_LOCKS as UNIT_LOCKS,
+    InvalidFolderForm as InvalidFolderForm,
+    build_folder_component as build_folder_component,
+    check_build_folder_component as check_build_folder_component,
+    metadata_folder_name as metadata_folder_name,
+)
 
 GIT_TIMEOUT_S = 5
 MANIFEST_IDENTITY_PREFIX = "manifest-path:"
@@ -145,6 +155,73 @@ def _git_checkout(directory: str) -> git_files.Checkout | None:
         return git_files.locate(Path(directory))
     except git_files.GitFilesError:
         return None
+
+
+def build_repository_name(name: str) -> str:
+    """Apply the configured alias to a repository name."""
+    from scripts.lib import conf
+
+    word = build_folder_component(name)
+    if word != word.lower():
+        return word
+    key = f"repo_word.{word}"
+    return build_folder_component(conf.read_or_repository("build_folders").values(key).get(key, word))
+
+
+def checkout_git_environment() -> dict[str, str]:
+    """Prevent inherited Git variables from overriding the selected repository."""
+    return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+
+
+def repository_git_timeout() -> float:
+    """Read the Git timeout for repository operations."""
+    from scripts.lib import conf
+
+    return conf.read_or_repository("copies").number("git_timeout_seconds")
+
+
+def word_from_git_directory(git_directory: Path) -> str:
+    """Read the origin and apply its alias for the specified Git directory."""
+    return _read_repository_word(git_directory, source="git-directory")
+
+
+def word_from_checkout(repository: Path) -> str:
+    """Read the origin and apply its alias using Git discovery from this path."""
+    return _read_repository_word(repository, source="checkout")
+
+
+def _read_repository_word(directory: Path, *, source: Literal["git-directory", "checkout"]) -> str:
+    try:
+        timeout = repository_git_timeout()
+    except (OSError, ValueError) as error:
+        raise InvalidFolderForm(f"{directory}: cannot read the Git timeout setting for the origin URL: {error}") from error
+    git_location = ["--git-dir", str(directory)] if source == "git-directory" else ["-C", str(directory)]
+    try:
+        origin = subprocess.run(
+            ["git", *git_location, "remote", "get-url", "origin"],
+            env=checkout_git_environment(), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+            timeout=timeout,
+        ).stdout.rstrip("\n")
+    except subprocess.CalledProcessError as error:
+        detail = (cast(str | None, error.stderr) or "").strip() or str(error)
+        raise InvalidFolderForm(f"{directory}: Git could not read the origin URL: {detail}") from error
+    except subprocess.TimeoutExpired as error:
+        stderr = error.stderr
+        detail = stderr.decode(errors="replace").strip() if stderr else ""
+        message = f"{directory}: Git timed out after {timeout:g} s while reading the origin URL"
+        raise InvalidFolderForm(f"{message}: {detail}" if detail else message) from error
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        raise InvalidFolderForm(f"{directory}: cannot run Git to read the origin URL: {error}") from error
+    try:
+        if "://" in origin:
+            from urllib.parse import urlsplit
+
+            location = urlsplit(origin).path
+        else:
+            location = re.sub(r"^(?:[^/:]+@)?(?:\[[^\]]+\]|[^/:]+):", "", origin, count=1)
+    except ValueError as error:
+        raise InvalidFolderForm(f"{directory}: invalid origin URL: {error}") from error
+    return build_repository_name(location.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"))
 
 
 @dataclass(frozen=True)

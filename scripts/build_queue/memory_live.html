@@ -8,9 +8,10 @@
 html { overflow-anchor: none; }
 /*__CONSOLE_TOKENS__*/
 :root {
+  --memory-motion: 0.6s ease;
   --used: var(--accent); --cap: var(--error); --block: var(--warning);
   --res-a: #427caf; --res-b: #6b91b7;
-  --building: #007e78; --testing: #b00079;
+  --building: #1f6fd6; --testing: #c25a0c; --done-dim: #a3a19b; --dur-shift: -24%;
   --remote-memory: var(--remote-memory-light); --machine-natedev: var(--machine-natedev-light);
   --machine-mac: var(--machine-mac-light); --machine-aws: var(--machine-aws-light);
   --machine-icon-width: 28px; --machine-badge-outset: 7px;
@@ -21,7 +22,7 @@ html { overflow-anchor: none; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --res-a: #719fd8; --res-b: #567ca8;
-    --building: #27c6b8; --testing: #ca458f;
+    --building: #4d9bff; --testing: #f2913a; --done-dim: #6b6b6b; --dur-shift: 0%;
     --remote-memory: var(--remote-memory-dark); --machine-natedev: var(--machine-natedev-dark);
     --machine-mac: var(--machine-mac-dark); --machine-aws: var(--machine-aws-dark);
     --other: #5c5b57; --free: #2a2a28; --floor: #c98500;
@@ -31,7 +32,7 @@ html { overflow-anchor: none; }
 }
 :root[data-theme="dark"] {
   --res-a: #719fd8; --res-b: #567ca8;
-  --building: #27c6b8; --testing: #ca458f;
+  --building: #4d9bff; --testing: #f2913a; --done-dim: #6b6b6b; --dur-shift: 0%;
   --remote-memory: var(--remote-memory-dark); --machine-natedev: var(--machine-natedev-dark);
   --machine-mac: var(--machine-mac-dark); --machine-aws: var(--machine-aws-dark);
   --other: #5c5b57; --free: #2a2a28; --floor: #c98500;
@@ -46,7 +47,9 @@ __PAGE_FRAME_STYLE__
   padding: 4px 14px; border: 1px solid var(--cap); border-radius: 999px; background: var(--card); color: var(--cap); font-weight: 600; pointer-events: none; }
 .paused-badge[hidden] { display: none; }
 .paused-badge .pb { width: 10px; height: 11px; border-left: 3px solid currentColor; border-right: 3px solid currentColor; }
-.card, :root.layout-measuring .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 18px 14px; margin: 0 0 16px; }
+.card, :root.layout-measuring .card { --card-side-padding: 18px; background: var(--card); border: 1px solid var(--line);
+  border-radius: 12px; padding: 18px var(--card-side-padding) var(--card-bottom-padding, 14px); margin: 0 0 16px; }
+.running-card { --card-bottom-padding: var(--card-side-padding); }
 .answer { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-bottom: 6px; }
 .answer .big { font-size: 2.6rem; font-weight: 700; line-height: 1; letter-spacing: -0.02em; }
 .answer .big small { font-size: 1.1rem; font-weight: 600; color: var(--ink-2); }
@@ -59,8 +62,9 @@ __PAGE_FRAME_STYLE__
 :root { --amt: 7rem; --gap: 10px; --details: 0px; --bar-details: 0px; }
 .bar-wrap { position: relative; padding: 52px 0 54px; margin-top: 10px; margin-left: calc(var(--amt) + var(--gap)); margin-right: var(--bar-details); }
 .bar { display: flex; gap: 0; height: 44px; }
-.bar > div { height: 100%; border-radius: 2px; min-width: 0; transition: flex-basis 0.6s ease; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.bar > div { height: 100%; border-radius: 2px; min-width: 0; transition: flex-basis var(--memory-motion); position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .lbl { flex: none; font-size: 0.85rem; font-weight: 700; font-variant-numeric: tabular-nums; padding: 1px 6px; border-radius: 5px; background: color-mix(in srgb, var(--card) 82%, transparent); color: var(--ink); white-space: nowrap; pointer-events: none; transition: opacity 0.2s ease; }
+.memory-first-paint .lbl { transition: none; }
 .lbl.hide { opacity: 0; }
 .lbl.tight { padding: 1px 2px; font-size: 0.75rem; }
 .legend-box { margin-top: 12px; }
@@ -76,8 +80,23 @@ __PAGE_FRAME_STYLE__
 .build-limits-table tbody :is(th, td) { padding-block: 5px; vertical-align: middle; line-height: 20px; white-space: nowrap; }
 .build-limits-table tbody th { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .build-limits-table .quiet th { font-weight: 400; }
-.build-limit-cell { display: flex; align-items: center; gap: 8px; overflow: hidden; }
-.build-limit-cell .build-limit-marks { min-width: 0; overflow-x: auto; scrollbar-width: none; flex-wrap: nowrap; }
+.build-limit-cell { display: flex; align-items: center; gap: 10px; }
+.build-limit-cell > .build-limit-marks { flex-wrap: nowrap; gap: 6px; }
+.build-limit-control {
+  display: inline-grid; flex: none; grid-template-columns: 24px 42px 24px; height: 26px;
+  border: 1px solid var(--line); border-radius: 5px; background: var(--bg);
+}
+.build-limit-control > :is(button, span) {
+  display: grid; place-items: center; min-width: 0; padding: 0; border: 0; border-radius: 0;
+  font: inherit; line-height: 1; color: var(--ink); background: transparent;
+}
+.build-limit-control > button { color: var(--ink-2); cursor: pointer; }
+.build-limit-control > button:is(:disabled, [aria-disabled="true"]) { opacity: .55; cursor: default; }
+.build-limit-control > span { border-inline: 1px solid var(--line); font-weight: 600; }
+.build-limit-control > button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.lanes-off .build-limit-control > span { opacity: .55; }
+#build-limit-status { display: block; margin-top: 8px; }
+#build-limit-status:empty { display: none; }
 .build-limit-state { display: inline-block; margin-left: .55em; color: var(--ink-2); font-size: .8em; font-weight: 400; }
 .build-limit-metric, .build-limit-count { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
 .build-limit-metric { margin-top: 5px; font-weight: 400; }
@@ -100,12 +119,21 @@ __PAGE_FRAME_STYLE__
 .build-limit-marks .lucide-loader-circle, .build-limit-legend .lucide-loader-circle { color: var(--used); }
 .build-limit-marks .lucide-git-merge, .build-limit-legend .lucide-git-merge { color: var(--floor); }
 .build-limit-chip { display: inline-flex; flex: none; gap: 4px; align-items: center; color: var(--ink-2); }
-.build-limit-gpu:not(:first-child) { border-inline-start: 1px solid var(--line); padding-inline-start: 8px; }
 .build-limit-metric .build-limit-marks { gap: 2px; }
 .build-limit-metric .build-limit-mark:not(.line) { width: 8px; height: 8px; }
 .build-limit-note, .build-limit-facts { color: var(--ink-2); font-size: .8rem; font-weight: 400; overflow-wrap: anywhere; }
-.build-limit-cell .build-limit-marks { gap: 3px; }
-.build-limit-cell .build-limit-mark:is(.free, .kept) { width: 9px; height: 9px; }
+.build-limit-facts { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 10px; }
+.build-limit-battery { display: inline-flex; align-items: center; gap: 5px; color: var(--ink); cursor: help; }
+.build-limit-battery.on-mains { opacity: .58; }
+.build-limit-battery-icon {
+  position: relative; width: 18px; height: 10px; padding: 1px; margin-right: 2px;
+  border: 1px solid currentColor; border-radius: 2px;
+}
+.build-limit-battery-icon > i { display: block; width: var(--charge); height: 100%; border-radius: 1px; background: currentColor; }
+.build-limit-battery-icon::after {
+  content: ""; position: absolute; inset-inline-start: 100%; top: 2px;
+  width: 3px; height: 4px; border-radius: 0 1px 1px 0; background: currentColor;
+}
 .build-limit-wait { margin-top: 5px; }
 .build-limit-cell .build-limit-wait { margin-top: 0; }
 .build-limit-legend { display: flex; flex-wrap: wrap; gap: 5px 16px; margin-top: 10px; color: var(--ink-2); font-size: .8rem; }
@@ -175,30 +203,70 @@ __PAGE_FRAME_STYLE__
 .tip .group { margin-top: 6px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
 .tip .sum { font-weight: 700; }
 .tip .long { grid-column: 1 / -1; padding-left: 0; text-align: left; white-space: normal; opacity: 0.7; }
-.tip dd.call > div { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
-  overflow: hidden; white-space: normal; }
-.tip dd.call span { display: inline-block; width: max-content; max-width: 100%;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
-#tip > .tip:has(dd.folder) { min-width: min-content; grid-template-columns: fit-content(44%) minmax(min-content, 1fr); }
-.tip dd.folder { white-space: normal; overflow-wrap: normal; }
-.tip dd.folder span { display: inline-block; white-space: pre; }
+/* nate, 12-01 (List 1086), bob 22:20: a step tooltip is as wide as its longest line.
+   The columns are the labels, the values and the title status. The title spans the label and value columns,
+   so a long title adds no width to the label column. The title and each label stay on one line. */
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) { min-width: min-content;
+  grid-template-columns: max-content minmax(min-content, 1fr) max-content; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dt { grid-column: 1; max-width: none; white-space: nowrap; overflow-wrap: normal; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dd { grid-column: 2 / -1; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dt.title { grid-column: 1 / 3; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dd.title { grid-column: 3; white-space: nowrap; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > :is(.caption, .long, .program-memory) { grid-column: 1 / -1; }
+.tip dd:is(.folder, .path) { white-space: normal; overflow-wrap: normal; }
+.tip dd:is(.folder, .path) span { display: inline-block; white-space: pre; }
 @media (min-width: 900px) {
-  #tip > .tip:has(dd.folder) { max-width: min(36rem, var(--tip-width, 36rem)); }
+  #tip > .tip:has(dd:is(.folder, .path)) { max-width: min(36rem, var(--tip-width, 36rem)); }
 }
 /* shared:step-tip:end */
 #tip > .tip { max-height: var(--tip-height); overflow: hidden; }
+#tip > .tip:has(dd.path) { min-width: min-content; }
 #tip:has(.program-memory) { max-height: var(--tip-height); overflow: auto; border-radius: 8px; }
 #tip.on.scrollable:has(.program-memory) { pointer-events: auto; }
 #tip > .tip:has(.program-memory) { max-height: none; }
+/* nate, 12-01 (List 1093): the Step tooltip shows the command in parts, and each list of items as its own section. */
+#tip > .tip.call-tip { width: 28rem; max-width: min(28rem, var(--tip-width, 28rem)); max-height: none;
+  grid-template-columns: max-content minmax(0, 1fr); }
+#tip:has(.call-tip) { max-height: var(--tip-height); overflow: auto; border-radius: 8px; }
+#tip.on.scrollable:has(.call-tip) { pointer-events: auto; }
+.call-tip dt.section { grid-column: 1 / -1; margin-top: 6px; padding-top: 6px; font-weight: 700;
+  border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
+.call-tip .muted { opacity: 0.7; font-weight: 400; }
+.call-tip dd.items { grid-column: 1 / -1; padding-left: 0; text-align: left; overflow-wrap: break-word;
+  font: 0.76rem/1.4 ui-monospace, "DejaVu Sans Mono", monospace; }
+.call-tip dd.items .stem { margin-top: 4px; font-weight: 700; }
+.call-tip dd.items .leaf { padding-left: 14px; }
+.call-tip dd.items .stem + .leaf { margin-top: 1px; }
+.call-tip dd.items .one { margin-top: 4px; }
+.walk-table th.step[data-tip] { cursor: help; }
 .tip dt, .tip dd { white-space: normal; }
 .tip dt { max-width: min(13rem, 51vw); }
 .tip dd { min-width: 0; }
-/* The user, 11-30 (List 875): a tooltip with machine run times keeps each line on one line. */
-#tip > .tip:has(dd.machine-run) { max-width: min(40rem, var(--tip-width, 40rem)); }
-.tip:has(dd.machine-run) :is(dt, dd) { max-width: none; white-space: nowrap; overflow-wrap: normal; }
+#tip[data-running] > .tip:not(.call-tip) {
+  grid-template-columns: max-content minmax(min-content, 1fr) max-content; max-width: min(36rem, var(--tip-width, 36rem));
+}
+#tip[data-running] > .tip:not(.call-tip) > dt { grid-column: 1; }
+#tip[data-running] > .tip:not(.call-tip) > dd { grid-column: 2 / -1; }
+#tip[data-running] > .tip:not(.call-tip) > dt.title {
+  grid-column: 1 / 3; max-width: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#tip[data-running] > .tip:not(.call-tip) > dd.title { grid-column: 3; white-space: nowrap; }
+#tip[data-running] > .tip:not(.call-tip) > :is(.caption, .long, .program-memory) { grid-column: 1 / -1; }
+/* nate, 12-06 (List 2472): the run tooltip is narrow and stays inside the window.
+   A long value (Work, Bump, Folder, Testing, Machine 1) wraps onto more lines, and a word never breaks.
+   This replaces List 875 (each machine run on one line) and, here only, the List 1086 width of the longest line. */
+#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) { max-width: min(24rem, var(--tip-width, 24rem)); }
+#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) > dd:not(.title) { white-space: normal; overflow-wrap: break-word; }
 /* Targets show the Machine column icons, with a gap that leaves room for each badge. */
 .tip dt.target-icons { align-self: center; }
 .tip dd.target-icons { display: flex; justify-content: flex-end; align-items: center; gap: 12px; }
+.tip dd.machine-waits { grid-column: 1 / -1; min-width: 0; padding: 0; text-align: left; }
+.machine-waits table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.machine-waits :is(th, td) { padding: 0; border: 0; color: inherit; text-align: left; vertical-align: middle; }
+.machine-waits th { padding-bottom: 3px; font-weight: normal;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
+.machine-waits th:first-child { width: 4.8rem; }
+.machine-waits th:nth-child(2) { width: 3.1rem; }
 @media (min-width: 20rem) {
   .tip[data-build-tools-tip] dt { min-width: max-content; }
 }
@@ -228,18 +296,19 @@ __PAGE_FRAME_STYLE__
 .program-axis { stroke: var(--program-rule); }
 .program-reserve { stroke: var(--program-muted); stroke-dasharray: 4 3; }
 .program-marker { stroke: var(--program-muted); opacity: .65; }
-@media (min-width: 900px) {
-  #tip > .tip:has(.program-memory) { width: min(36rem, var(--tip-width, 36rem)); max-width: min(36rem, var(--tip-width, 36rem)); }
-  .tip .program-memory { min-width: 0; }
-}
+/* nate, 12-01 (List 1086): a tooltip with program memory is as wide as its text, up to 36rem, and the charts fill that width.
+   contain: inline-size keeps the charts, the caption and long lines out of the width. */
+#tip > .tip:has(dd.program-memory) { width: max-content; min-width: min-content; max-width: min(36rem, var(--tip-width, 36rem)); }
+.tip:has(dd.program-memory) :is(.program-memory, .caption, .long) { min-width: 0; contain: inline-size; }
 .program-times { display: flex; justify-content: space-between; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
 /* The user, 11-30 (List 893): memory bars of runs not on natedev are dim and see-through, so text under them stays clear. */
 .seg-remote { background: color-mix(in srgb, var(--remote-memory) 35%, transparent); }
-/* The one machine color map. Each name matches without case, so the hover words "Mac" and "AWS" match too.
-   mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws, hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
+/* The machine color map ignores case, so "AWS" matches "aws".
+   mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws and hana-gpu are AWS boxes, so they take the aws color. */
 .machine[data-machine="natedev" i] { color: var(--machine-natedev); }
 .machine:is([data-machine="mac" i], [data-machine="mac-linux" i]) { color: var(--machine-mac); }
-.machine:is([data-machine="aws" i], [data-machine="claude-aws" i], [data-machine="hana-aws" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
+.machine:is([data-machine="aws" i], [data-machine="claude-aws" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
+#tip .machine:not(.machine-icon) { color: inherit; }
 /* The icon fits the 20 px text line. */
 .machine-icon { position: relative; display: inline-flex; align-items: center; justify-content: center; width: var(--machine-icon-width); height: 24px;
   margin-block: -2px; vertical-align: top; border-radius: 6px; }
@@ -247,8 +316,11 @@ __PAGE_FRAME_STYLE__
 .machine-icon > .machine-badge, .machine-icon[data-badge]::after { position: absolute; right: calc(-1 * var(--machine-badge-outset)); bottom: -5px; }
 .machine-icon > .machine-badge { width: 14px; height: 14px; }
 .machine-icon[data-badge]::after { content: attr(data-badge); font: 14px/1 "Apple Color Emoji", "Noto Color Emoji", emoji; }
-.machine-icon.run { background: color-mix(in srgb, var(--ink) 7%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent); }
 .machine-icon.dim { opacity: 0.5; }
+/* nate, 12-01 (List 1080): a waiting row's dim icons have the same box as the running icon. */
+.machine-icon:is(.run, .dim) { background: color-mix(in srgb, var(--ink) 7%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent); }
+.machine-icon.run { box-shadow: 0 0 0 1px var(--ink-3); }
+.walk-table th.machine svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vertical-align: -3px; }
 .scale { margin-right: var(--bar-details); margin-left: calc(var(--amt) + var(--gap)); font-size: 0.75rem; color: var(--ink-2); margin-top: 6px; }
 .ticks { position: relative; height: 16px; }
 .ticks span { position: absolute; transform: translateX(-50%); }
@@ -316,7 +388,7 @@ td small { color: var(--ink-3); }
 .gauge { grid-column: 1 / -1; padding-bottom: 22px; display: grid; grid-template-columns: subgrid; gap: var(--gap); align-items: center; font-size: 0.88rem; cursor: help; }
 .gauge > span { white-space: nowrap; }
 .gauge .gt { position: relative; height: 14px; background: var(--free); border-radius: 3px; }
-.gauge .gf { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--room); transition: width 0.6s ease; }
+.gauge .gf { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--room); transition: width var(--memory-motion); }
 .gauge .gf.warn { background: var(--floor); } .gauge .gf.hold { background: var(--cap); }
 .gauge .gl { position: absolute; top: -4px; bottom: -4px; border-left: 3px solid var(--cap); margin-left: -1px; }
 .gauge .amounts { position: absolute; top: 14px; width: 100%; }
@@ -340,7 +412,10 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 .error { color: var(--cap); font-weight: 600; }
 #mac-idle-alert { white-space: pre-line; }
 .bump-notices { margin-bottom: 8px; line-height: 1.3; overflow-wrap: anywhere; }
-.walk-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+.walk-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.walk-title-row { display: flex; align-items: center; gap: inherit; min-width: 0; min-height: 30px; }
+.walk-head.tokens-below { display: grid; gap: 4px 12px; }
+.walk-head.tokens-below .walk-tokens { margin-left: auto; }
 .walk-tokens { margin-left: auto; display: flex; align-items: baseline; gap: 6px; color: var(--ink-2); font-size: 0.86rem; }
 .walk-tokens dl { display: grid; grid-template-columns: repeat(2, max-content); gap: 0 6px; margin: 0; }
 .walk-tokens dt { text-align: left; }
@@ -360,10 +435,14 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 .row-label .owner { color: var(--ink-2); }
 /* A small line never wraps, such as the job start of a CI row. In a pane too narrow for it, it ends in an ellipsis,
    and the row hover gives the full text. */
-.row-label :is(.owner, .wait-note) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* A waiting row's note can run on into the free space of its row, up to the first mark on its memory track.
-   fitWaitNotes sets the room. */
-.wrow.wait:not(.cloud-work) .wait-note { width: max-content; max-width: var(--note-room, 100%); }
+.row-label :is(.owner, .wait-note), .wrow.trial-wait > .wait-note { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* fitWaitNotes lets a wait note use free space up to the first mark on the memory track. */
+.wrow.wait:not(.cloud-work) .wait-note {
+  width: max-content; max-width: var(--note-room, 100%);
+}
+.wrow.trial-wait { row-gap: 0; }
+.wrow.trial-wait > .wait-note { grid-column: 1 / -1; width: max-content; max-width: 100%; }
+.walk.beside .wrow.trial-wait > .wait-note { max-width: min(100%, calc(var(--table-left) - var(--gap))); }
 /* When the queue shows reorder handles, every waiting row keeps the handle space, so a fixed row lines up with the others. */
 #walk:has(.queue-grip) .wrow:is(.wait, .held) .row-label { padding-inline-start: 30px; }
 .queue-grip { position: absolute; inset-inline-start: 0; top: 4px; width: 28px; height: 34px;
@@ -375,8 +454,8 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-lift { transform: translateY(-2px); }
 .walk-chart, .walk.beside .walk-table { z-index: 1; }
-.queue-emphasis { position: absolute; inset-inline: 0; border-radius: 6px; pointer-events: none;
-  background: color-mix(in srgb, #4f8ff0 14%, var(--card)); }
+.queue-emphasis, .machine-waits td.queue-highlight { background: color-mix(in srgb, #4f8ff0 14%, var(--card)); }
+.queue-emphasis { position: absolute; inset-inline: 0; border-radius: 6px; pointer-events: none; }
 .queue-emphasis.lift { outline: 1px solid #4f8ff0; box-shadow: 0 6px 18px #0005; transform: translateY(-2px); }
 .queue-feedback { display: inline-flex; align-items: baseline; gap: 12px; margin: 8px 0 0; padding: 6px 12px;
   border-radius: 7px; background: var(--ink); color: var(--card); font-size: 0.88rem; }
@@ -391,55 +470,79 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .row-memory { min-width: 0; }
 .cloud-status .cap { color: var(--cap); }
 .amounts { position: relative; height: 16px; margin-top: 2px; color: var(--ink-2); font-size: 0.7rem; line-height: 14px; font-variant-numeric: tabular-nums; }
+.walk-chart .row-memory:not(.cloud-status) .amounts { font-size: 0.8125rem; }
 .cloud-status .amounts { height: auto; min-height: 16px; overflow-wrap: anywhere; }
 .bar-amount { position: absolute; white-space: nowrap; cursor: help; }
-.wrow.room .row-heading { font-size: 0.75rem; gap: 8px; justify-content: space-between; }
-.wrow.room .name { flex: none; overflow: visible; text-overflow: clip; }
 .walk-table tr.wait-first > * { border-top: 1px solid var(--line); }
-.wrow.wait-first::before { content: ""; position: absolute; top: var(--divider-top, 0px); left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
+.wrow.wait-first::before { content: ""; position: absolute; top: 0; left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
 .wrow.held .row-label { grid-column: 1 / -1; }
 .walk.beside .wrow.held .row-label { max-width: calc(var(--table-left) - var(--gap)); }
-.wrow.room::after { content: ""; position: absolute; bottom: 0; left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
-.walk-chart .queue-head { display: flex; align-items: flex-end; padding-bottom: 3px; box-sizing: border-box; }
+/* nate, 12-01 (List 1092): Free shows in the Waiting title row. Its bar is beside the title, and its amount is under the bar end. */
+.walk-chart .queue-head { position: relative; display: grid; grid-template-columns: var(--amt) minmax(0, 1fr); gap: var(--gap);
+  align-items: start; height: auto; min-height: 44px; padding-top: var(--row-inset); box-sizing: border-box; }
+.walk-chart .queue-head::before { content: ""; position: absolute; top: 0; left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
+.walk-chart .queue-head .queue-title { grid-area: 1 / 1 / 2 / 3; line-height: var(--row-line); justify-self: start; }
+.walk-chart .queue-head .row-memory { grid-area: 1 / 2 / 2 / 3; }
+.walk-chart .queue-head.free-below-title .row-memory { margin-top: var(--row-line); }
 .queue-title { display: flex; min-width: 0; white-space: nowrap; }
 .queue-title > :first-child { overflow: hidden; text-overflow: ellipsis; }
 .queue-title > :last-child { flex: none; white-space: pre; }
-.wrow.room::before { content: ""; position: absolute; top: var(--divider-top, 0px); left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
 .walk-table tr:is(.wait, .held) { color: var(--ink-2); }
 /* A row that keeps the place of a failed run is dim. */
 .wrow.held, .walk-table tr.held { opacity: 0.45; }
 .walk-table { --column-gap: 12px; --machine-icon-gap: 10px; min-width: 0; width: max-content; max-width: 100%; }
 .walk-table table, :root.layout-measuring .walk-table table { width: max-content; max-width: 100%; margin: 0; table-layout: auto; font-size: 0.88rem; }
-.walk-table thead tr, .walk-table tbody tr.queue-head { height: 30px; }
+.walk-table thead tr { height: 30px; }
 .walk-table tbody tr { height: 44px; }
 .walk-table th, .walk-table td { padding: 3px var(--column-gap) 3px 0; border-bottom: 0; white-space: nowrap; text-align: left; }
 .walk-table tbody tr:not(.queue-head) > * { vertical-align: top; padding-block: var(--row-inset); line-height: var(--row-line); }
 .walk-table th:last-child, .walk-table td:last-child { padding-right: 0; }
 .walk-table tbody th { color: inherit; font-weight: 400; }
-.walk-table tr.queue-head th { color: var(--ink-2); font-weight: 600; vertical-align: bottom; }
+.walk-table tr.queue-head th { color: var(--ink-2); font-weight: 600; vertical-align: top; padding-top: var(--row-inset);
+  line-height: var(--row-line); border-top: 1px solid var(--line); }
 .walk-table .duration { width: var(--duration); min-width: var(--duration); }
 .walk-table .step { width: var(--step); min-width: var(--step); }
-.walk-table .machine:is(th, td) {
+/* List 1060: a running row shows one machine icon, so vCPU sits close to Machine. */
+.walk-table .machine:is(th, td) { min-width: calc(var(--machine-icon-width) + var(--machine-badge-outset)); }
+/* The Waiting icon cell spans the Running icon, Machine, Cost, vCPU and CPU columns. */
+.walk-table .machine[colspan] {
   min-width: calc(var(--machine-icon-count) * (var(--machine-icon-width) + var(--machine-icon-gap))
     - var(--machine-icon-gap) + max(var(--column-gap), var(--machine-badge-outset)));
 }
 .walk-table td.machine > * + * { margin-left: var(--machine-icon-gap); }
-.walk-table :is(.duration, .done, .pid, .vcpus, .tokens) { font-variant-numeric: tabular-nums; }
-.walk-table :is(.duration, .done, .pid, .vcpus, .tokens, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
-/* Keep the shared cell in the table grid. Show only its vCPU part. */
-.walk-table .vcpus[colspan="2"] { position: relative; right: var(--tokens-width, 0px);
-  clip-path: inset(0 0 0 var(--tokens-width, 0px)); }
+.walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost) { font-variant-numeric: tabular-nums; }
+.walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
+.walk-table .run-cost { min-width: 4ch; }
+.walk-table td.cost-missing { color: var(--ink-2); }
+/* List 1024: the run's mean CPU share shows small under its current share. */
+.walk-table .cpu-average { display: block; font-size: 0.75em; line-height: 1; color: var(--ink-3); }
+.walk-table .kill { padding-inline: 6px 0; text-align: right; }
+/* nate, 12-01 (Lists 1072 and 1073): the Stage word has its progress line color, and Done goes from dim to the full stage color. */
+.walk-table [data-stage="building"] { --stage-color: var(--building); }
+.walk-table [data-stage="testing"] { --stage-color: var(--testing); }
+.walk-table td.place[data-stage] { color: var(--stage-color); font-weight: 600; }
+.walk-table td.done[data-stage] { color: color-mix(in oklch, var(--stage-color) var(--done-mix), var(--done-dim)); font-weight: 600; }
+/* nate, 12-01 (List 1074): Dur is green under 20 min, yellow to 40 min, then red that is strongest at 60 min. */
+.walk-table td.duration[data-dur] { color: hsl(var(--dur-h) var(--dur-s) calc(var(--dur-l) + var(--dur-shift))); font-weight: 600; }
+.walk-table .kill .kill-run { margin-left: 0; }
 .kill-run { position: relative; display: inline-flex; vertical-align: middle; align-items: center; justify-content: center;
   width: 26px; height: 26px; margin-left: 4px; padding: 0; border: 0; border-radius: 6px;
   color: var(--ink-3); background: transparent; cursor: pointer; }
 .kill-run svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2;
   stroke-linecap: round; stroke-linejoin: round; }
 .kill-run:hover, .kill-run:focus-visible { color: #e5675c; background: var(--track); }
-.kill-run[aria-expanded="false"]:is(:hover, :focus-visible)::after {
-  content: attr(aria-label); position: absolute; z-index: 1; bottom: calc(100% + 2px); right: 0;
-  padding: 2px 6px; border-radius: 4px; background: var(--ink); color: var(--bg);
-  font: 12px/1.4 system-ui, sans-serif; white-space: nowrap; pointer-events: none;
-}
+#kill-tip { position: fixed; z-index: 20; display: grid; grid-template-columns: auto auto; align-items: center;
+  margin: 0; row-gap: 2px; padding: 10px 12px; border-radius: 8px; background: var(--ink); color: var(--bg);
+  font-size: 0.85rem; line-height: 1.45; }
+#kill-tip[hidden] { display: none; }
+#kill-tip .title { grid-column: 1 / -1; font-weight: 700; padding-bottom: 4px; }
+#kill-tip dd { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; margin: 0;
+  padding-left: 24px; font-variant-numeric: tabular-nums; }
+#kill-tip button { display: inline-flex; padding: 3px; border: 0; border-radius: 4px; background: transparent;
+  color: inherit; opacity: 0.75; cursor: pointer; }
+#kill-tip button:is(:hover, :focus-visible) { opacity: 1; background: color-mix(in srgb, currentColor 16%, transparent); }
+#kill-tip svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
 .kill-run[aria-expanded="true"] { color: white; background: #8f2a21; }
 .kill-state, #kill-results { color: var(--ink-2); font-size: .82rem; }
 .kill-state { display: block; white-space: nowrap; }
@@ -466,7 +569,7 @@ body:has(.queue-lift) #tip { visibility: hidden; }
   background: transparent; color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
 .kill-buttons [type=submit] { background: #b83126; border-color: #b83126; color: white; }
 .row-add { display: grid; place-items: center; width: 22px; height: 22px;
-  padding: 0; border: 1px solid var(--line); border-radius: 5px; background: var(--card); color: var(--ink-2); cursor: pointer; }
+  padding: 0; border: 1px solid var(--ink-3); border-radius: 5px; background: var(--card); color: var(--ink-2); cursor: pointer; }
 .row-add:is(:hover, :focus-visible) { color: var(--accent); border-color: currentColor; }
 .row-add svg { width: 14px; height: 14px; }
 .walk-table .row-action { padding-inline: 12px 0; }
@@ -481,17 +584,28 @@ body:not(:has(#review-new-item)) .walk-table .row-action { display: none; }
 .walk-table tr.wait .step .word { display: inline-block; max-width: 100%; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; vertical-align: top; }
 .walk.beside .walk-table { position: absolute; top: 0; left: var(--table-left); }
-.walk.beside .walk-chart .queue-head { max-width: calc(var(--table-left) - var(--queue-heading-gap)); }
-.walk.beside .wrow.room, .walk.beside .wrow.wait-first,
-.walk.beside .walk-table tr.wait-first > * { border-top: 0; border-bottom: 0; }
-.walk.beside .wrow.room::after { width: calc(100% + var(--details)); }
-.walk.beside .wrow.room::before, .walk.beside .wrow.wait-first::before {
-  content: ""; position: absolute; top: 0; left: 0; width: calc(100% + var(--details));
-  border-top: 1px solid var(--line); pointer-events: none;
-}
-.walk.beside .wrow.room::before, .walk.beside .wrow.wait-first::before { top: var(--divider-top, 0px); }
+.walk.beside .walk-chart .queue-head .queue-title { max-width: calc(var(--table-left) - var(--queue-heading-gap)); }
+.walk.beside .walk-table :is(tr.wait-first, tr.queue-head) > * { border-top: 0; border-bottom: 0; }
+.walk.beside :is(.wrow.wait-first, .walk-chart .queue-head)::before { width: calc(100% + var(--details)); }
 /* The table never moves under the chart: a pane too narrow for both scrolls the step chart sideways, never down. */
 .walk-scroll { overflow-x: auto; overflow-y: hidden; }
+.walk-scroll:has(> .walk.fits-width) { overflow: clip; --running-header-top: var(--page-top-height, 0px); }
+.walk-table:has(.running-header-held) { z-index: 2; }
+.walk-table thead.running-header-sticky {
+  position: sticky;
+  top: var(--running-header-top);
+  z-index: 2;
+  background: var(--card);
+}
+/* The card clips the band at both edges as the table moves. */
+.walk.fits-width .running-header-held th.place::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline: -100vw;
+  z-index: -1;
+  background: var(--card);
+}
 /* The table is measured at its own width, not cut to the walk. */
 .walk.measuring .walk-table, .walk.measuring .walk-table table { max-width: none; }
 /* Narrow the column gaps to keep the chart beside the table. */
@@ -507,7 +621,11 @@ body.queue-unavailable .card { display: none; }
 body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .track { position: relative; height: var(--track-height); margin-top: calc((var(--row-line) - var(--track-height)) / 2); cursor: help; overflow: hidden; }
 .track .bud { position: absolute; top: -5px; bottom: -5px; margin-left: -1px; border-left: 2px dashed var(--cap); pointer-events: none; }
-.track .b { position: absolute; top: 0; bottom: 0; border-radius: 3px; overflow: hidden; display: flex; z-index: 1; transition: left 0.6s ease, width 0.6s ease; }
+.track .b { position: absolute; top: 0; bottom: 0; border-radius: 3px; overflow: hidden; display: flex; z-index: 1; transition: left var(--memory-motion), width var(--memory-motion); }
+.memory-resizing :is(.bar > div, .track .b, .lbl, .gauge .gf) { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .bar > div, .track .b, .lbl, .gauge .gf { transition: none; }
+}
 .progress-track { position: absolute; left: 0; top: calc(50% - 1px); height: 2px; background: color-mix(in srgb, var(--ink) 20%, transparent); z-index: 0; pointer-events: none; }
 .track .b.row-progress { top: calc(50% - 1px); bottom: auto; height: 2px; border-radius: 0; z-index: 2; pointer-events: none; }
 .row-progress, .sw.progress { box-shadow: 0 -1px 0 var(--card), 0 1px 0 var(--card); }
@@ -528,8 +646,9 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .walk-axis .ticks { position: relative; height: 16px; line-height: 16px; }
 .walk-axis .ticks span { position: absolute; transform: translateX(-50%); }
 @media (max-width: 560px) {
-  .card { padding: 14px 12px; }
+  .card { --card-side-padding: 12px; padding: 14px var(--card-side-padding) var(--card-bottom-padding, 12px); }
   .walk-head { flex-wrap: wrap; gap: 4px; }
+  .walk-title-row { flex-wrap: wrap; }
   .walk-tokens { margin-left: 0; }
   .gauge { grid-template-columns: minmax(0, 1fr); row-gap: 6px; font-size: 0.75rem; }
   .gauge .gt { grid-column: 1 / -1; grid-row: 2; }
@@ -543,11 +662,11 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 }
 .brace[hidden], .taken[hidden], .taken-over[hidden], .cap-line[hidden], .bar-wrap[hidden], .scale[hidden], .bar > div[hidden] { display: none; }
 .reserved-amount { color: var(--ink-2); }
-.room-value { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .pressure-reason { color: var(--ink-2); overflow-wrap: anywhere; }
 .walk-key, .machine-key { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 24px; color: var(--ink-2); font-size: 0.85rem; }
 .walk-key { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
-.machine-key { margin-top: 8px; }
+/* Leave room for the badges below the legend icons. */
+.machine-key { margin-top: 8px; padding-bottom: 7px; }
 .walk-key .key, .machine-key .key { display: inline-flex; align-items: center; gap: 6px; }
 .walk-key .key { cursor: help; }
 .machine-key .key { gap: 12px; color: var(--ink); }
@@ -603,11 +722,27 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .aws-key-item { display: inline-flex; flex-wrap: wrap; gap: 2px 8px; }
 .aws-history { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line); }
 .aws-history h3 { margin: 0; font-size: 1rem; font-weight: 600; }
-#aws-costs .filter { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-#aws-costs .filter button { font: inherit; font-size: 0.86rem; color: var(--role-label-color, var(--ink-2)); background: transparent; border: 0; padding: 5px 12px; cursor: pointer; }
-#aws-costs .filter button + button { border-left: 1px solid var(--line); }
-#aws-costs .filter button[aria-pressed="true"] { background: var(--accent); color: #fff; }
-#aws-costs .filter button:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+:is(#aws-costs .filter, .machine-filter) { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+:is(#aws-costs .filter, .machine-filter) button { font: inherit; font-size: 0.86rem; color: var(--role-label-color, var(--ink-2)); background: transparent; border: 0; padding: 5px 12px; cursor: pointer; }
+:is(#aws-costs .filter, .machine-filter) button + button { border-left: 1px solid var(--line); }
+:is(#aws-costs .filter, .machine-filter) button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+:is(#aws-costs .filter, .machine-filter) button:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+@property --machine-motion-offset {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+.machine-filter {
+  flex: none; position: relative;
+  left: clamp(0px, calc(var(--machine-filter-left, 0px) - var(--machine-scroll-left, 0px)
+    + var(--machine-motion-offset, 0px)), var(--machine-filter-room, 0px));
+}
+.machine-filter button { display: grid; place-items: center; }
+.machine-filter svg { width: 18px; height: 18px; fill: none; stroke: currentColor;
+  stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+@media (max-width: 900px) {
+  .machine-filter button { padding-inline: 8px; }
+}
 .aws-scroll { overflow: auto; }
 .aws-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; margin-top: 6px; }
 .aws-table th, .aws-table td { padding: 6px 0; text-align: left; border-bottom: 1px solid var(--line); }
@@ -639,6 +774,7 @@ small .aws-point { cursor: help; }
 .aws-run-scroll .aws-table { min-width: 47rem; }
 .aws-run-scroll .aws-table :is(th, td) { padding-right: 12px; }
 .aws-run-scroll .aws-table :is(th, td):last-child { padding-right: 0; }
+.aws-run-scroll .aws-table tr:has(> td:last-child > .aws-hint) > td { vertical-align: baseline; }
 .aws-group-scroll { min-width: 0; overflow: auto; contain: inline-size; }
 .aws-group-scroll > .aws-table { min-width: 27rem; }
 .aws-group-scroll tr[data-aws-group] { cursor: pointer; }
@@ -655,7 +791,7 @@ small .aws-point { cursor: help; }
 }
 </style>
 </head>
-<body>
+<body class="memory-first-paint">
 <svg width="0" height="0" style="position: absolute" aria-hidden="true">
   <!-- Tux design by Larry Ewing (lewing@isc.tamu.edu), drawn with The GIMP. -->
   <symbol id="machine-linux" viewBox="0 0 24 24">
@@ -706,6 +842,12 @@ small .aws-point { cursor: help; }
   <div class="queue-error" id="queue-error" role="status"></div>
   <div class="paused-badge" id="paused" role="status" hidden><span class="pb"></span>Paused · press space to resume</div>
   <div class="pressure"><button type="button" class="pill" id="pill" data-tip="pill" aria-haspopup="dialog" aria-controls="builds-swap-dialog" data-page-action="builds-pressure" data-window-place="builds-swap-dialog"><span class="pd"></span><span id="pill-t">pressure –</span></button></div>
+
+  <details class="card legend-box" id="build-limits" hidden>
+    <summary><span class="chev" aria-hidden="true">▶</span><span class="name"></span></summary>
+    <div id="build-limits-content"></div>
+    <output id="build-limit-status" class="build-limit-note" role="status"></output>
+  </details>
 
   <section class="card targets" id="targets" aria-label="Target availability" hidden></section>
 
@@ -787,11 +929,27 @@ small .aws-point { cursor: help; }
     </details>
   </section>
 
-  <section class="card">
+  <section class="card running-card">
     <div id="kill-results" role="status" aria-live="polite"></div>
-    <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
+    <div class="walk-head">
+      <div class="walk-title-row">
+        <span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span>
+        <div class="filter machine-filter" id="machine-filter" role="group" aria-label="Filter running and waiting by machine">
+          <button type="button" data-machine-filter="natedev" aria-pressed="false" aria-label="natedev" title="natedev">
+            <svg aria-hidden="true"><use href="#machine-linux"></use></svg>
+          </button>
+          <button type="button" data-machine-filter="mac" aria-pressed="false" aria-label="Mac" title="Mac and Mac Linux">
+            <svg aria-hidden="true"><use href="#machine-apple"></use></svg>
+          </button>
+          <button type="button" data-machine-filter="cloud" aria-pressed="false" aria-label="Cloud" title="Cloud">
+            <svg aria-hidden="true"><use href="#machine-cloud"></use></svg>
+          </button>
+        </div>
+      </div>
+      <div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div>
+    </div>
     <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
-    <div class="walk-scroll"><div class="walk" id="walk"></div></div>
+    <div class="walk-scroll" data-page-top-offset><div class="walk" id="walk"></div></div>
     <div class="queue-feedback" id="queue-feedback" hidden>
       <span id="queue-status" role="status"></span><button type="button" id="queue-action" hidden>Undo</button>
     </div>
@@ -802,10 +960,6 @@ small .aws-point { cursor: help; }
     </div>
     <div class="machine-key" id="machine-key" aria-hidden="true"></div>
   </section>
-  <details class="card legend-box" id="build-limits" hidden>
-    <summary><span class="chev" aria-hidden="true">▶</span><span class="name"></span></summary>
-    <div id="build-limits-content"></div>
-  </details>
 
   <section class="card" id="outside-queue" hidden aria-labelledby="outside-queue-heading">
     <div class="section-head" id="outside-queue-heading">Tests outside the queue</div>
@@ -834,7 +988,7 @@ __BUILDS_PAGE_DIALOGS__
     <p id="kill-warning">The run stops at once and its work is lost. This message goes to <span id="kill-recipient"></span>:</p>
     <p id="kill-message"></p>
     <label for="kill-words">Your own words, added to the message (optional)</label>
-    <textarea id="kill-words" name="words" rows="2"></textarea>
+    <textarea id="kill-words" name="words" rows="2" data-paste-image></textarea>
     <div class="kill-buttons">
       <button id="kill-cancel" type="button" autofocus>Cancel</button>
       <button id="kill-submit" type="submit">Kill the run</button>
@@ -872,26 +1026,35 @@ function nameParts(parts) {
     : part.kind === 'machine-icon' ? machineIcon(part.text) : esc(part.text)).join('');
 }
 // A machine name shows in its machine color (the .machine rules).
-function machineName(name) {
-  return `<span class="machine" data-machine="${esc(name)}">${esc(name)}</span>`;
+function machineName(name, tip = "") {
+  const trigger = tip ? ` data-tip="${esc(tip)}"` : "";
+  return `<span class="machine" data-machine="${esc(name)}"${trigger}>${esc(name)}</span>`;
 }
+const HANA_MACHINE_BADGES = new Map([["cpu", "🌸"], ["gpu", "⚡"]]);
 const MACHINE_ICONS = new Map([["natedev", {symbol: "linux"}], ["mac", {symbol: "apple"}],
-  ["mac-linux", {symbol: "linux", badgeSymbol: "apple"}], ["aws", {symbol: "cloud", badgeSymbol: "linux"}],
+  ["mac-linux", {symbol: "apple", badgeSymbol: "linux"}], ["aws", {symbol: "cloud"}],
   ["claude-aws", {symbol: "cloud", badgeSymbol: "linux"}],
-  ["hana-aws", {symbol: "cloud", badge: "🌸"}], ["hana-gpu", {symbol: "cloud", badge: "⚡"}]]);
+  ["hana-gpu", {symbol: "cloud", defaultHanaKind: "gpu"}]]);
+function machineIconStyle(name, kind) {
+  const target = name?.toLowerCase();
+  const icon = MACHINE_ICONS.get(target);
+  if (!icon?.defaultHanaKind || kind === "unresolved") return icon;
+  return {...icon, badge:HANA_MACHINE_BADGES.get(kind) ?? HANA_MACHINE_BADGES.get(icon.defaultHanaKind)};
+}
 // A known machine shows as its icon in its machine color, with its name as the accessible name.
 // An unknown machine shows its name. The state is "run", "dim" or "".
-function machineIcon(name, state = "") {
-  const icon = MACHINE_ICONS.get(name.toLowerCase());
-  if (!icon) return machineName(name);
+function machineIcon(name, state = "", tip = "", kind) {
+  const icon = machineIconStyle(name, kind);
+  if (!icon) return machineName(name, tip);
+  const trigger = tip ? ` data-tip="${esc(tip)}"` : "";
   const mark = `<svg aria-hidden="true"><use href="#machine-${icon.symbol}"></use></svg>`;
   const badge = icon.badgeSymbol
     ? `<svg class="machine-badge" aria-hidden="true"><use href="#machine-${icon.badgeSymbol}"></use></svg>` : "";
   return `<span class="machine machine-icon${state && " " + state}" data-machine="${esc(name)}"` +
-    `${icon.badge ? ` data-badge="${icon.badge}"` : ""} role="img" aria-label="${esc(name)}">` +
+    `${icon.badge ? ` data-badge="${icon.badge}"` : ""}${trigger} role="img" aria-label="${esc(name)}">` +
     `${mark}${badge}</span>`;
 }
-// "natedev or Mac" and "natedev only" give each machine name its color.
+// "natedev or mac" and "natedev only" give each machine name its color.
 function machineParts(text) {
   return text.split(/( or | only$)/).map((part, index) => ({kind: index % 2 ? 'text' : 'machine', text: part}))
     .filter(part => part.text);
@@ -1387,9 +1550,7 @@ function runningReadings(data, add) {
     const bytes = gibBytes(row.reserved);
     const reserve = reserved.length === 1 && reserved[0] === row && Math.abs(bytes - target.bytes) < 1
       ? target : add(memoryBreakdown(bytes));
-    const counted = row.queued && row.reserved > 0 && recorded(used.bytes)
-      ? add(memoryBreakdown(used.bytes + reserve.bytes, [['Uses', used], ['+ Build reserved', reserve]])) : null;
-    return [row, {used, reserve, counted}];
+    return [row, {used, reserve}];
   }));
   const parts = reserved.map(row => amounts.get(row).reserve);
   if (parts.length && !parts.includes(target)) addMemorySum(target, ...parts);
@@ -1685,9 +1846,12 @@ function awsRunTable(runs, estimated, extraRows, units, group = "") {
   const columns = values => units ? values : values.filter((_, index) => index !== AWS_UNIT_COLUMN);
   const rows = runs.map(run => {
     const [job, unit, region, zone, machine, mode] = awsRunFields(run);
+    const transfer = run.gpu_bundle_transfer_estimate;
+    const cost = awsMoney(awsCents(run.cost_usd), estimated) + (transfer ?
+      `<span class="aws-dim aws-hint">Transfer estimate ${awsMoney(awsCents(transfer.usd))}</span>` : "");
     return {values:[awsDateTime(new Date(run.start * 1000)), esc(awsJob(job)), unit == null ? esc(awsUnit(unit)) : staffName(unit),
       ...[region, zone, machine, mode].map(value => value ? esc(value) : "—"),
-      awsRunTime(run.seconds), awsMoney(awsCents(run.cost_usd), estimated)]};
+      awsRunTime(run.seconds), cost]};
   });
   const tableRows = [...rows, ...extraRows].map(row => ({...row, values:columns(row.values)}));
   const headers = awsRunHeaders().map((label, index) => index === AWS_UNIT_COLUMN ? roleLabel("unit", label) : esc(label));
@@ -1839,7 +2003,7 @@ const TIPS = {
   progress: () => [field('Build progress', '', 'title'), field('Blue', 'building'), field('Pink', 'testing')],
   walkhead: () => [field('Running, in start order', '', 'title'), field('Blue', 'in use now'), field('Hatching', 'reserved'),
     field('Dashed outline', 'waiting step'), field('Red line', 'queue cap')],
-  queuehead: d => [field('Queued', d.waiters.length, 'title'),
+  queuehead: d => [field('Queued', visibleQueueRows(d).length, 'title'),
     ...(d.queued_priority_units?.length ? [staffField('Priority', d.queued_priority_units)] : []),
     field('Order', 'submission order')],
   taken: d => legendTip('Taken', hasCap(d) ? d.memory.taken.bytes : null, 'Memory used or held by builds', [
@@ -2019,10 +2183,14 @@ function macRow(row) {
   return row.kind === "mac-build" || row.kind === "mac-unavailable";
 }
 function ciRow(row) { return row.ci || !!row.ci_label; }
-// A placed row is the queue row of a run that the queue placed on mac-linux or on a scaler machine.
-// A mac-linux gate consumed the launch permission. An unconfirmed row has no confirmed guest attempt yet.
-function placedRow(row) { return !!row.guest_run || !!row.guest_unconfirmed || !!row.scaler_run; }
+// The queue supplies these rows for remote runs. The Mac reader supplies native Mac rows.
+function placedRow(row) { return !!row.guest_run || !!row.guest_unconfirmed || !!row.scaler_run || !!row.assignment_target; }
+const MISSING_MEMORY_LABEL = "no memory reading";
 const STEP_TABLE_HEADERS = {machine: "Machine", duration: "Dur", waiting: "Waiting"};
+// nate, 12-01 (List 1080): the Machine header is a server icon; its title and label keep the word.
+const SERVER_ICON = '<svg aria-hidden="true" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/>' +
+  '<rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>';
+const WAITING_MACHINE_SPAN = 5;
 function ownerText(text) {
   const shown = publicText(text || '');
   return /not recorded/.test(shown) || /^(?:session:)?[a-f0-9]{8}(?:-?[a-f0-9]{4}){3}-?[a-f0-9]{12}$/i.test(shown)
@@ -2034,17 +2202,42 @@ function stageText(row) {
   return row.progress?.kind === "RowProgress" ? row.progress.phase ?? (placedRow(row) ? "testing" : "—")
     : row.progress?.kind === "TokenWaitProgress" ? "waiting" : "—";
 }
-// bob, 11-30 (List 913): a row with no memory sample shows its Stage word, or nothing; no row says unavailable.
 function unsampledState(row) {
   const stage = stageText(row);
-  return stage === "—" ? "" : stage;
+  if (stage !== "—") return stage;
+  return row.kind === "mac-build" || placedRow(row) ? MISSING_MEMORY_LABEL : "";
+}
+function donePercent(row) {
+  const progress = row.progress;
+  if (!progress || progress.kind !== "RowProgress") return null;
+  return recorded(progress.percent) ? progress.percent
+    : progress.total > 0 && recorded(progress.done) ? 100 * progress.done / progress.total : null;
 }
 function doneText(row) {
-  const progress = row.progress;
-  if (!progress || progress.kind !== "RowProgress") return "—";
-  const percent = recorded(progress.percent) ? progress.percent
-    : progress.total > 0 && recorded(progress.done) ? 100 * progress.done / progress.total : null;
-  return recorded(percent) ? formatPercent(percent, progress.done === progress.total) : "—";
+  const percent = donePercent(row);
+  return recorded(percent) ? formatPercent(percent, row.progress.done === row.progress.total) : "—";
+}
+// nate, 12-01 (List 1074): the Dur color by run minutes; under 1 minute is green too.
+function durationColor(minutes) {
+  const m = Math.max(0, Math.min(60, minutes));
+  if (m < 20) return [135 - m / 20 * 30, 60, 55];
+  if (m < 40) return [58 - (m - 20) / 20 * 12, 88, 57];
+  const t = (m - 40) / 20;
+  return [4, 55 + 37 * t, 64 - 8 * t];
+}
+// The Stage, Done and Dur cell attributes of a running row (Lists 1072, 1073 and 1074).
+function runningRowLook(row, readAt) {
+  const stage = stageText(row);
+  const staged = stage === "building" || stage === "testing";
+  const percent = donePercent(row);
+  const look = {stage: staged ? ` data-stage="${stage}"` : "", done: "", duration: ""};
+  if (staged && recorded(percent))
+    look.done = ` data-stage="${stage}" style="--done-mix:${(30 + 0.7 * Math.max(0, Math.min(100, percent))).toFixed(1)}%"`;
+  if (row.started_at) {
+    const [h, s, l] = durationColor((readAt - row.started_at) / 60);
+    look.duration = ` data-dur="" style="--dur-h:${h.toFixed(1)};--dur-s:${s.toFixed(1)}%;--dur-l:${l.toFixed(1)}%"`;
+  }
+  return look;
 }
 function ownerFields(row) {
   const override = row.tooltip_owner_override;
@@ -2070,19 +2263,31 @@ function stepTitle(row, value) {
   }
   return unit ? staffTitle(unit, value, ' · ' + step) : field(step, value, 'title');
 }
+function valueRows(label, value, valueParts) {
+  return value.length <= 30 ? [{...field(label, value), valueParts}]
+    : [field(label, ''), {...field('', value, 'long'), valueParts}];
+}
 function detailRows(label, value, parts) {
   const phrase = value?.trim().replace(/[.!?]+$/, '');
-  if (!phrase) return [];
-  const valueParts = phrase === value ? parts : undefined;
-  return phrase.length <= 30 ? [{...field(label, phrase), valueParts}]
-    : [field(label, ''), {...field('', phrase, 'long'), valueParts}];
+  return phrase ? valueRows(label, phrase, phrase === value ? parts : undefined) : [];
+}
+function routeReasonFields(row) {
+  const aws = row.because?.match(/(^| · )aws: (.+?)(?= · |$)/);
+  if (aws) {
+    const reason = aws[2];
+    const missing = reason.match(/^The lane is missing\. Set (lanes\.[\w-]+\.claude_commands) in build_targets\.conf\.?$/)
+      || reason.match(/build_targets\.conf: (lanes\.[\w-]+\.claude_commands)='<missing>': key is missing$/);
+    if (missing) return [...detailRows('Because', row.because.replace(aws[0], `${aws[1]}AWS: no lane set`)),
+      ...detailRows('Details', `${missing[1]} in build_targets.conf`)];
+  }
+  return detailRows('Because', row.because, row.because_parts);
 }
 function hasGateReasons(row) {
   return /^(natedev|mac-linux|aws): /.test(row.because || '');
 }
 function routeFields(row) {
   return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
-    ...(row.runs_on === 'natedev or Mac' && !hasGateReasons(row) ? [] : detailRows('Because', row.because, row.because_parts))];
+    ...(row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row) ? [] : routeReasonFields(row))];
 }
 function runFolderFields(folder) {
   if (!folder) return [];
@@ -2103,36 +2308,44 @@ function progressRows(row, data) {
   if (!progress || progress.kind !== 'RowProgress')
     return row.kind === 'cloud' && row.stage ? [field('Stage', row.stage)] : [];
   const stage = row.kind === 'cloud' && row.stage ? row.stage : progress.phase ?? stageText(row);
-  return groupRows([field(sentence(stage), `${progress.done} of ${progress.total} ${progress.unit}`),
-    field('Done', formatPercent(progress.percent ?? 100 * progress.done / progress.total, progress.done === progress.total)),
+  // nate, 12-01 (List 1086): the stage line ends with the share done.
+  const done = formatPercent(progress.percent ?? 100 * progress.done / progress.total, progress.done === progress.total);
+  return groupRows([field(sentence(stage), `${progress.done} of ${progress.total} ${progress.unit} · ${done}`),
     ...(progress.unit === 'modules' ? [field('Order', 'slowest first')] : [])]);
 }
-function stepTooltip(key, data) {
+function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const row = stepRow(key, data);
   if (!row) return [];
   const waiting = key.startsWith('wait:');
+  const candidateReasons = detailRows('Waits for', row.candidate_reasons);
   const duration = tipDuration(key, row, data);
   const state = waiting ? 'waiting' : row.between_steps ? 'between steps' : 'running';
   const verify = row.verify;
   const stepFields = verify ? [field('Step', verify.total > 1
     ? `${verify.step} (${verify.position} of ${verify.total})` : verify.step)] : [];
-  const call = verify?.call || row.call;
-  const callFields = call ? [field('Call', call, 'call', true)] : [];
   const unavailable = row.kind === 'mac-unavailable' || (!waiting && !recorded(row.used) && (row.used || row.program_memory))
     || (waiting && row.kind !== 'cloud' && row.head_room?.unavailable);
+  const missingMemory = !waiting && row.kind !== 'cloud' && !recorded(row.used)
+    && unsampledState(row) === MISSING_MEMORY_LABEL;
   const placed = placedRow(row);
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
-  const machine = macRow(row) ? 'Mac' : row.kind === 'cloud' ? 'AWS' : row.machine || 'natedev';
+  const machine = row.kind === 'cloud' ? 'AWS' : row.machine || (macRow(row) ? 'mac' : 'natedev');
   // A run on an AWS machine names its region below Runs on.
-  const regionFields = row.aws_region ? [field('AWS region', row.aws_region)] : [];
-  const runningLocation = [machineField('Runs on', machine), ...regionFields, ...folderFields];
+  // A priced reading keeps its own region, so the region and the Spot price always match.
+  const awsRegion = displayedAws?.spotPrice ? displayedAws.region : displayedAws?.region ?? row.aws_region;
+  const regionFields = awsRegion ? [field('AWS region', awsRegion)] : [];
+  const spotPrice = displayedAws?.spotPrice;
+  const spotPriceFields = spotPrice ? [field('Spot price', `$${spotPrice.usd_per_hour} / hr`)] : [];
+  const runningLocation = [machineField('Runs on', machine), ...regionFields, ...spotPriceFields, ...folderFields];
   const placedFields = placed ? [...runningLocation, ...progressRows(row, data)] : [];
-  const unavailableLocation = placed ? placedFields : folderFields;
+  const unavailableLocation = placed ? placedFields : [...spotPriceFields, ...folderFields];
   const namesGuest = row.targets?.includes('mac-linux');
-  const namedTargets = !waiting && (placed || namesGuest)
-    ? [targetsField(row.runs_on || row.targets?.join(' or ') || '')] : [];
+  const targetNames = row.runs_on || row.targets?.join(' or ');
+  const namedTargets = !waiting && (placed || namesGuest) && targetNames ? [targetsField(targetNames)] : [];
   const runningReasons = !waiting && (namedTargets.length || hasGateReasons(row))
-    ? detailRows('Because', row.because, row.because_parts) : [];
+    ? routeReasonFields(row) : [];
+  const machineWaitTable = machineWaits.length ? [{kind:"machine-waits", waits:machineWaits, machineKinds:row.target_machine_kinds,
+    placesPending:data.machinePlacesPending && row.kind !== "cloud"}] : [];
   const group = row.group ? data.stepReadings.get(row).used : null;
   const title = group ? field(row.name, group.text, 'title')
     : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
@@ -2142,16 +2355,25 @@ function stepTooltip(key, data) {
   if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
   else if (row.about) rows.push(field('', row.about, 'caption'));
   if (row.changes) rows.push(field('Changes', row.changes));
+  if (!waiting && row.trial_wait) {
+    rows.push(...valueRows('Waits for', row.trial_wait.hover_text), field('Details', ''),
+      ...row.trial_wait.details.map(detail => ({...field('', detail.text, 'long'), valueIsPath: detail.kind === 'path'})));
+  }
   const detail = waiting ? '' : visibleDetail(row);
   const detailFields = detail && detail !== ownerText(row.unit) ? [field('Detail', detail)] : [];
+  if (!waiting && shownInRunningTable(row) && !row.between_steps && row.kind !== 'mac-unavailable') {
+    detailFields.push(field('Tokens', Number.isInteger(row.tokens) ? String(row.tokens) : '—'));
+  }
   if (macRow(row) && row.gate_label && !row.gate_label.startsWith('placement ')) {
     detailFields.push(field('Mac build', row.gate_label));
   }
   if (unavailable) return [...rows, ...ownerFields(row), ...detailFields, ...stepFields, ...unavailableLocation,
     ...(!waiting && !placed && hasGateReasons(row) ? [machineField('Runs on', machine)] : []),
     ...namedTargets, ...runningReasons,
-    ...(waiting && (namesGuest || hasGateReasons(row)) ? routeFields(row) : []),
-    ...groupRows(row.guest_run ? [field('In queue cap', 'no')] : []), ...callFields];
+    ...(missingMemory ? [field('Memory', MISSING_MEMORY_LABEL)] : []),
+    ...(machineWaitTable.length ? machineWaitTable : [...candidateReasons,
+      ...(waiting && (candidateReasons.length || namesGuest || hasGateReasons(row)) ? routeFields(row) : [])]),
+    ...groupRows(row.guest_run ? [field('In queue cap', 'no')] : [])];
   if (group) return [...rows, field('Started by', 'not the queue'),
     ...groupRows((row.parts || []).map((part, index) => {
       const suffix = [recorded(part.pid) ? part.pid : '', part.started_at > 0 ? ago(part.started_at, data.read_at) : '']
@@ -2164,8 +2386,14 @@ function stepTooltip(key, data) {
   if (row.priority_entries?.length) rows.push(...priorityFields(row.priority_entries, row.priority_lines));
   if (waiting) {
     if (row.place) rows.push(field('Place in line', row.place));
-    rows.push(field('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn'), ...routeFields(row));
-    if (['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
+    // List 1076: the Waiting table has no Pid column, so the row tooltip names the PID.
+    if (recorded(row.pid)) rows.push(field('PID', String(row.pid)));
+    if (machineWaitTable.length) rows.push(...machineWaitTable);
+    else {
+      rows.push(...(candidateReasons.length ? candidateReasons
+        : valueRows('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')), ...routeFields(row));
+      if (!candidateReasons.length && ['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
+    }
     if (row.order_note) rows.push(field('Order', row.order_note));
     if (row.job_start) rows.push(field('Job start', row.job_start));
     // The user, 11-30 (List 880): a waiting row keeps only Needs, a reminder to look for the memory detail.
@@ -2173,28 +2401,24 @@ function stepTooltip(key, data) {
       rows.push(...groupRows([field('Needs', data.waitReadings.get(row).need.text)]));
   } else {
     rows.push(...(placed ? placedFields : runningLocation), ...namedTargets, ...runningReasons);
+    if (missingMemory) rows.push(field('Memory', MISSING_MEMORY_LABEL));
     if (row.kind === 'cloud') {
       if (row.location) rows.push(field('Where', row.location));
       if (row.stage === undefined && row.activity) rows.push(field('Status', row.activity));
       if (row.failed_modules) rows.push(field('Failed modules', row.failed_modules));
     } else if (macRow(row) || placedRow(row) && recorded(row.used)) {
-      rows.push(...groupRows([field('Uses', data.stepReadings.get(row).used.text),
-        ...(row.read_at ? [field('Reading age', ago(row.read_at, data.read_at))] : []),
+      // nate, 12-01 (List 1086): the row memory bar shows the use; the tooltip keeps only its age and the cap note.
+      rows.push(...groupRows([...(row.read_at ? [field('Reading age', ago(row.read_at, data.read_at))] : []),
         field('In queue cap', 'no')]));
-    } else {
-      if (!row.queued && !row.ci) rows.push(field('Started by', 'not the queue'));
-      const {used, counted} = data.stepReadings.get(row);
-      if (counted) rows.push(...groupRows([...breakdownRows(counted), field('= In queue cap', counted.text, 'sum')]));
-      else if (recorded(row.used)) rows.push(...groupRows([field('Uses', used.text)]));
-    }
+    } else if (!row.queued && !row.ci) rows.push(field('Started by', 'not the queue'));
     // List 661: the exact CPU seconds of a running item. The feed leaves cpu out when no exact number exists.
     if (row.cpu) rows.push(...groupRows([field('CPU used', `${Math.round(row.cpu.seconds).toLocaleString('en-US')} s`)]));
     // The user, 11-30 (List 875): show the run time on each machine and the total.
     if (row.machine_runs?.length) rows.push(...groupRows(machineRunRows(row, data)));
     if (!placed) rows.push(...progressRows(row, data));
   }
-  rows.push(...callFields);
-  return rows.filter((row, index) => row.kind === 'title' || row.kind === 'long' || row.value || rows[index+1]?.kind === 'long');
+  return rows.filter((row, index) => row.kind === 'title' || row.kind === 'long' || row.kind === 'machine-waits'
+    || row.value || rows[index+1]?.kind === 'long');
 }
 function stepRow(key, data) {
   const kind = key.slice(0, key.indexOf(':'));
@@ -2258,10 +2482,12 @@ function tipRowsHtml(rows, withCIServices = false) {
 }
 function tipCellsHtml(rows) {
   return rows.map(row => {
-    const classes=[row.kind === 'field' ? '' : row.kind, row.group ? 'group' : ''].filter(Boolean).join(' ');
+    if (row.kind === "machine-waits") return machineWaitsTable(row.waits, row.placesPending, row.machineKinds);
+    const classes=[row.kind === 'field' ? '' : row.kind, row.valueIsPath ? 'path' : '',
+      row.group ? 'group' : ''].filter(Boolean).join(' ');
     const attr=classes ? ` class="${classes}"` : '';
-    const value = row.kind === 'call' ? `<div>${esc(row.value).replace(/\S+/g, '<span>$&</span>')}</div>`
-      : row.kind === 'folder' ? row.value.split(/(?<=\/)(?=.)/).map(segment => `<span>${esc(segment)}</span>`).join('<wbr/>')
+    const value = row.kind === 'folder' || row.valueIsPath
+      ? row.value.split(/(?<=\/)(?=.)/).map(segment => `<span>${esc(segment)}</span>`).join('<wbr/>')
       : row.valueParts ? nameParts(row.valueParts) : row.valueStaffNames ? row.valueStaffNames.map(name => staffName(name)).join(', ') : esc(row.value);
     const cell = `<dd${attr}>${value}</dd>`;
     if (['caption','long'].includes(row.kind)) return cell;
@@ -2323,38 +2549,86 @@ function publicParts(parts) {
   }
   return shown;
 }
+// nate, 12-01 (List 1093): items that share their first 2 to 6 words show as one group, longest shared words first.
+const ITEM_GROUP_WORDS = [6, 5, 4, 3, 2];
+const ITEM_UNITS = {"--filter": "tests", "--module": "modules"};
+function itemLinesHtml(values) {
+  const wrap = text => esc(text).replace(/_/g, "_<wbr>");
+  const words = values.map(value => value.split("_"));
+  const grouped = new Set(), groups = [];
+  for (const size of ITEM_GROUP_WORDS) {
+    const stems = new Map();
+    words.forEach((parts, index) => {
+      if (grouped.has(index) || parts.length <= size) return;
+      const stem = parts.slice(0, size).join("_");
+      stems.set(stem, [...(stems.get(stem) || []), index]);
+    });
+    for (const [stem, members] of stems) {
+      if (members.length < 2) continue;
+      members.forEach(index => grouped.add(index));
+      groups.push([stem, members]);
+    }
+  }
+  return groups.map(([stem, members]) => `<div class="stem">${wrap(stem)}_… <span class="muted">${members.length}</span></div>` +
+      members.map(index => `<div class="leaf">…${wrap(values[index].slice(stem.length + 1))}</div>`).join("")).join("") +
+    values.filter((_, index) => !grouped.has(index)).map(value => `<div class="one">${wrap(value)}</div>`).join("");
+}
+function callTooltipHtml(key, data) {
+  const row = stepRow(key, data), command = row?.command;
+  if (!command) return "";
+  const state = key.startsWith("wait:") ? "waiting" : row.between_steps ? "between steps" : "running";
+  const verify = row.verify;
+  const cells = (label, value) => `<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`;
+  const fields = [["Program", command.program], ["Verb", command.verb],
+    [command.packages.length > 1 ? "Packages" : "Package", command.packages.join(" ")],
+    ...(verify?.total > 1 ? [["Current step", `${verify.step} (${verify.position} of ${verify.total})`]] : []),
+    // A flag with no value shows as a Flag line; a bare word shows as an Argument line.
+    ...command.options.map(([flag, value]) => value === "" ? ["Flag", flag] : [flag || "Argument", value])]
+    .filter(([, value]) => value !== "");
+  const lists = command.lists.map(({flag, values}) => {
+    const name = sentence(flag.replace(/^-+/, ""));
+    return `<dt class="section">${esc(name.endsWith("s") ? name : name + "s")} <span class="muted">${values.length} ${ITEM_UNITS[flag] ?? "values"}</span></dt>` +
+      `<dd class="items">${itemLinesHtml(values)}</dd>`;
+  });
+  return `<dl class="tip call-tip"><dt class="title">${esc(verify?.step || queueRowLabels(row).step || row.name)}</dt>` +
+    `<dd class="title">${state}</dd><dt class="section">Command</dt>` +
+    fields.map(([label, value]) => cells(label, value)).join("") + lists.join("") + "</dl>";
+}
 // Use the same owner and step layout for all Running rows.
 function queueRowLabels(row) {
   const ci = ciRow(row);
   const unit = ci ? "" : ownerText(row.unit);
-  const verify = row.verify?.verb || "";
+  const command = row.command;
   const showrunner = ci || unit ? ownerText(row.showrunner) : "";
   if (ci && showrunner) {
     const split = row.name.indexOf(": ");
     const step = row.row_step ?? (split < 0 ? "" : row.name.slice(split + 2));
-    return {name: step ? "CI " + step : row.name, unit, owner: showrunner, step: "", verify};
+    return {name: step ? "CI " + step : row.name, unit, owner: showrunner, step: "", command};
   }
   const owner = showrunner === unit ? "" : showrunner;
   if (row.kind === "mac-build" && row.row_owner !== undefined) {
-    return {name: row.row_owner, unit, owner, step: row.row_step, verify};
+    return {name: row.row_owner, unit, owner, step: row.row_step, command};
   }
   if (!unit) {
     // A row with no unit starts with its owner, the text before ": " in its name. The step goes in Step.
     // The owner has no small line: it would repeat the owner.
     const split = row.name.indexOf(": ");
     return {name: split < 0 ? row.name : row.name.slice(0, split), unit, owner: "",
-      step: split < 0 ? "" : row.name.slice(split + 2), verify};
+      step: split < 0 ? "" : row.name.slice(split + 2), command};
   }
-  return {name: row.name, unit, owner, step: row.title?.unit ? row.title.step : "", verify};
+  return {name: row.name, unit, owner, step: row.title?.unit ? row.title.step : "", command};
 }
 // A unit always shows in the unit color, by its role, also when it has no staff entry. Python makes the span.
 function unitName(text) {
   return globalThis.staffNames?.unit(text) ?? esc(text);
 }
 // A row starts with its unit, or else with its owner in its staff color (plain ink when the owner has no staff entry).
-function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = ""}, note = "") {
+function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = ""},
+                  note = "", waitReason = "", candidateReasons = "") {
   return `<span class="row-label"><span class="row-heading"><span class="name">${unit ? unitName(unit) : staffName(name)}${esc(nameSuffix)}</span></span>` +
     `<span class="owner">${owner ? staffName(owner) : esc(failureNote)}</span>` +
+    (waitReason ? `<span class="wait-note" data-inline-wait-reason="">${esc(waitReason)}</span>` : "") +
+    (candidateReasons ? `<span class="wait-note" data-candidate-reasons="">${esc(candidateReasons)}</span>` : "") +
     (note ? `<span class="wait-note">${esc(note)}</span>` : "") + '</span>';
 }
 function rowMemory(tip, note = "") {
@@ -2385,14 +2659,14 @@ function durationMinutes(minutes) {
   return part ? `${whole} ${part}` : whole;
 }
 // Put the tooltip above the pointer, or below it near the top, and keep it inside the window.
-function placeTipAt(tip, x, y, fit, anchor) {
+function placeTipAt(tip, x, y, fit, anchor, rows) {
   const {clientWidth, clientHeight} = document.documentElement;
   const inset = 8;
   const maxHeight = Math.max(0, clientHeight - 2 * inset);
   tip.style.setProperty("--tip-width", `${Math.max(0, clientWidth - 2 * inset)}px`);
   tip.style.setProperty("--tip-height", `${maxHeight}px`);
   fit?.(tip, maxHeight);
-  const wideTip = tip.querySelector(':scope > .tip:has(dd.folder, .program-memory)');
+  const wideTip = tip.querySelector(':scope > .tip:has(dd.folder, dd.path, .program-memory)');
   if (wideTip) {
     tip.style.left = "0px";
     wideTip.style.zoom = "";
@@ -2412,13 +2686,20 @@ function placeTipAt(tip, x, y, fit, anchor) {
     left = bounds.right + inset <= rightEdge ? bounds.right + inset : bounds.left - inset - w;
     top = bounds.top - 4;
   }
+  if (rows) {
+    // Keep the tooltip clear of the rows when it fits beside them.
+    if (rows.top - h - inset >= inset) top = rows.top - h - inset;
+    else if (rows.bottom + h + 2 * inset <= clientHeight) top = rows.bottom + inset;
+    else if (rows.right + inset <= rightEdge) left = rows.right + inset;
+    else if (rows.left - w - inset >= inset) left = rows.left - w - inset;
+  }
   tip.style.left = `${Math.max(inset, Math.min(left, rightEdge))}px`;
   tip.style.top = `${Math.max(inset, Math.min(top, clientHeight - h - inset))}px`;
 }
 const f1 = (n) => recorded(n) ? n.toFixed(1) : "unavailable";
 const memoryAmount = (n) => recorded(n) ? `${f1(n)} GiB` : "use unavailable";
 // Open a tooltip on hover or click. Click its trigger again or press Escape to close it.
-function hoverTips(tip, content, fit, getAnchor) {
+function hoverTips(tip, content, fit, getAnchor, clearOf) {
   let shown = null;
   const refresh = (html, anchor = shown?.anchor) => {
     if (!shown) return;
@@ -2429,7 +2710,7 @@ function hoverTips(tip, content, fit, getAnchor) {
       return;
     }
     if (tip.innerHTML !== html) tip.innerHTML = html;
-    placeTipAt(tip, shown.x, shown.y, fit, anchor);
+    placeTipAt(tip, shown.x, shown.y, fit, anchor, clearOf?.(shown.key));
     tip.classList.toggle("scrollable", tip.scrollHeight > tip.clientHeight || tip.scrollWidth > tip.clientWidth);
   };
   const show = (key, x, y, trigger) => {
@@ -2469,9 +2750,15 @@ function hoverTips(tip, content, fit, getAnchor) {
   return {show, hide, refresh, key: () => shown?.key};
 }
 // shared:step-tip:end
+const runningTableRule = __RUNNING_TABLE_RULE__;
+function shownInRunningTable(row) {
+  return runningTableRule.kinds.includes(row.kind) || Object.entries(runningTableRule.flags)
+    .some(([flag, exclusions]) => row[flag] && !exclusions.some(exclusion => row[exclusion]));
+}
 const programMemoryMarkup = new WeakMap();
-// A step tooltip with program memory is 36rem wide on a 900 px viewport; its charts fill the 552 px content width.
-const programChartWidth = () => globalThis.matchMedia?.('(min-width: 900px)')?.matches === true ? 552 : 344;
+// nate, 12-01 (List 1086): the charts fill the width of the tooltip text. fitProgramCharts draws them at that width,
+// so their text keeps its size; the first draw of a tooltip uses the last width.
+let programChartWidth = 344;
 // The plot ends 106 px before the chart's right edge; the reserve and peak labels use that space.
 const programPlotRight = width => width - 106;
 function programSeconds(ms) { return durationMinutes(ms / 60000); }
@@ -2553,15 +2840,13 @@ function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memo
   </section></dd>` + tipCellsHtml(rows);
 }
 function programMemoryHtml(memory, amounts) {
-  const width = programChartWidth();
+  const width = programChartWidth;
   const cached = programMemoryMarkup.get(memory);
   if (cached?.width === width) return cached.html;
   const {live, past, compile_reserve: compileReserve, test_reserve: testReserve} = memory;
   const memoryMax = Math.max(GIB, compileReserve.bytes, testReserve?.bytes ?? 0,
     live.compile.peak?.[1] ?? 0, live.test.peak?.[1] ?? 0, past?.compile.peak?.[1] ?? 0, past?.test.peak?.[1] ?? 0);
-  const html = tipCellsHtml(groupRows([
-    field('Program memory', 'file cache excluded'), field('Past run', past ? '' : 'none recorded'),
-  ])) + `<dd class="program-memory">
+  const html = tipCellsHtml(groupRows([field('Past run', past ? '' : 'none recorded')])) + `<dd class="program-memory">
     <div class="program-key"><span>${programSwatch('live')}This run (live)</span><span>${programSwatch('past')}Past run</span></div>
   </dd>` +
     programMemoryPhase('Compile', live.compile, past?.compile, compileReserve, past?.hana_crate_bands ?? [], past?.hana_compile_ms, memoryMax, amounts.compile, width) +
@@ -2570,18 +2855,49 @@ function programMemoryHtml(memory, amounts) {
   return html;
 }
 let displayedQueue = null;
+const ordinalRules = new Intl.PluralRules("en", {type:"ordinal"});
+const ordinalSuffix = {one:"st", two:"nd", few:"rd", other:"th"};
+function machineWaitsTable(waits, placesPending, machineKinds) {
+  const rows = waits.map(({machine, place, reason}) => {
+    // A named state (OutsideMemoryLine, ReservedCloudSlot) or a feed from before an upgrade has no positive place.
+    const unnumbered = !(Number.isInteger(place) && place > 0);
+    const pending = placesPending && !unnumbered;
+    const placeText = unnumbered ? "—" : pending ? "Pending" : `${place}${ordinalSuffix[ordinalRules.select(place)]}`;
+    return `<tr><td>${machineIcon(machine, "", "", machineKinds?.[machine])}</td><td${pending ? ' class="queue-highlight"' : ""}>${placeText}</td><td>${esc(reason)}</td></tr>`;
+  }).join("");
+  return `<dd class="machine-waits"><table><thead><tr><th scope="col">Runs on</th>
+    <th scope="col">Place</th><th scope="col">Waiting for</th></tr></thead><tbody>${rows}</tbody></table></dd>`;
+}
+function waitingMachineTooltip(key, data) {
+  const waits = stepRow(key, data)?.machine_waits;
+  if (!waits?.length) return "";
+  return tipRowsHtml(stepTooltip(key, shownReading(data), {machineWaits:waits}));
+}
 function pageTooltipHtml(key, data) {
+  if (key.startsWith("row:")) {
+    const displayedAws = runningRows.displays.get(key.slice("row:".length))?.aws;
+    const rows = stepTooltip(key, shownReading(data), {displayedAws});
+    return rows.length ? tipRowsHtml(rows) : "";
+  }
+  if (key.startsWith("machine:wait:")) return waitingMachineTooltip(key.slice("machine:".length), displayedQueue ?? data);
   if (key.startsWith("outside:")) {
     const row = (data.outside_queue || []).find(row => outsideQueueKey(row) === key);
     return row ? tipRowsHtml([field(row.command, "", "title"), field("PID", String(row.pid)),
       field("Age", outsideQueueAge(row)), field("Current CPU", outsideQueueCpu(row)),
       field("CPU total", outsideQueueTotal(row))]) : "";
   }
+  if (key.startsWith("call:")) {
+    const rowKey = key.slice("call:".length);
+    return callTooltipHtml(rowKey, rowKey.startsWith("wait:") && displayedQueue ? displayedQueue : data);
+  }
   if (!key.startsWith("limit:")) {
-    const queueTip = key.startsWith("held:") || key.startsWith("wait:");
+    const queueTip = key === "queuehead" || key.startsWith("held:") || key.startsWith("wait:");
     return tooltipHtml(key, queueTip && displayedQueue ? displayedQueue : data);
   }
-  const rows = limitTooltipRows(key, data.build_limits);
+  return buildLimitTooltipHtml(key, data.build_limits);
+}
+function buildLimitTooltipHtml(key, limits) {
+  const rows = limitTooltipRows(key, limits);
   return rows.length ? tipRowsHtml(rows) : "";
 }
 function buildsTooltipHtml(key, data) {
@@ -2592,12 +2908,32 @@ function buildsTooltipHtml(key, data) {
 const currentBuildsTooltip = key => latest ? buildsTooltipHtml(key, latest) : "";
 const tip = document.getElementById("tip");
 // A modal dialog covers the page, so the tooltip shows from inside the open dialog.
+// The charts take no part in the tooltip width, so one more draw at the measured width is the last one.
+function fitProgramCharts(box) {
+  const card = box.firstElementChild;
+  const chart = card?.querySelector(':scope > dd.program-memory');
+  if (!chart) return;
+  card.style.zoom = "";
+  const width = Math.floor(chart.clientWidth);
+  if (width <= 0 || width === programChartWidth) return;
+  programChartWidth = width;
+  box.innerHTML = currentBuildsTooltip(tips.key());
+}
+function runningRowBounds(key) {
+  if (!/^(call:)?row:/.test(key)) return null;
+  const rows = [...$("walk").querySelectorAll('.wrow[data-run], .walk-table thead tr, .walk-table tr[data-tip^="row:"]')]
+    .map(row => row.getBoundingClientRect());
+  if (!rows.length) return null;
+  return {top:Math.min(...rows.map(row => row.top)), bottom:Math.max(...rows.map(row => row.bottom)),
+    left:Math.min(...rows.map(row => row.left)), right:Math.max(...rows.map(row => row.right))};
+}
 const tips = hoverTips(tip, key => {
   if (key === "pill" && document.getElementById("builds-swap-dialog").open) return "";
   const host = document.querySelector("dialog[open]") ?? document.body;
   if (tip.parentElement !== host) host.append(tip);
+  tip.toggleAttribute("data-running", key.startsWith("row:"));
   return currentBuildsTooltip(key);
-});
+}, fitProgramCharts, undefined, runningRowBounds);
 const showTip = tips.show, hideTip = tips.hide;
 document.getElementById("pill").addEventListener("click", hideTip);
 function placeTip(x, y) { placeTipAt(tip, x, y); }
@@ -2605,7 +2941,8 @@ const SECONDS = __MEMORY_FEED_INTERVAL_SECONDS__;
 __PAGE_REFRESH_SCRIPT__
 const $ = (id) => document.getElementById(id);
 $("machine-key").innerHTML = "<span>Legend:</span>" + [...MACHINE_ICONS.keys()]
-  .map(name => `<span class="key">${machineIcon(name)}${name}</span>`).join("");
+  .map(name => `<span class="key">${machineIcon(name)}${name}</span>`).join("") +
+  `<span>Hana AWS · ${HANA_MACHINE_BADGES.get("cpu")} CPU · ${HANA_MACHINE_BADGES.get("gpu")} GPU</span>`;
 // The widest supported gate wait has one icon for each machine family.
 const machineFamilies = new Set([...MACHINE_ICONS.values()].map(({symbol, emoji}) => symbol ?? emoji));
 $("walk").style.setProperty("--machine-icon-count", machineFamilies.size);
@@ -2639,7 +2976,10 @@ function captureReportView() {
     const bounds = element.getBoundingClientRect();
     return bounds.bottom > 0 && bounds.top < innerHeight;
   };
-  const tipRow = tips.key() && document.querySelector(`.wrow[data-tip="${CSS.escape(tips.key())}"]`);
+  const tipKey = tips.key();
+  const tipRow = tipKey?.startsWith("machine:wait:")
+    ? document.querySelector(`tr[data-tip="${CSS.escape(tipKey.slice("machine:".length))}"]`)
+    : tipKey && document.querySelector(`.wrow[data-tip="${CSS.escape(tipKey)}"]`);
   const focusedRow = active?.closest('.wrow, tr[data-tip]');
   const candidates = [...document.querySelectorAll('.wrow[data-tip], main > section[id]')];
   const anchor = [tipRow, focusedRow].find(inView) || candidates.find(element => inView(element) && element.getBoundingClientRect().top >= 0);
@@ -2660,7 +3000,8 @@ function restoreReportView(view) {
   if (anchor) window.scrollBy(0, anchor.getBoundingClientRect().top - view.top);
   const tipKey = tips.key();
   if (tipKey) {
-    if ((tipKey.startsWith('row:') || tipKey.startsWith('wait:')) && !stepRow(tipKey, latest)) {
+    const rowKey = tipKey.replace(/^(call:|machine:)/, '');
+    if ((rowKey.startsWith('row:') || rowKey.startsWith('wait:')) && !stepRow(rowKey, latest)) {
       hideTip();
       tip.replaceChildren();
     } else tips.refresh(currentBuildsTooltip(tipKey));
@@ -2671,6 +3012,9 @@ function render(d) {
     throw new Error("The queue did not answer.");
   }
   const view = captureReportView();
+  const movesCap = !queueDrag && !reducedCapMotion.matches && !document.body.classList.contains("queue-unavailable")
+    && latest && hasCap(latest) && hasCap(d) && capEnd(latest) !== capEnd(d);
+  const before = beginCapUpdate(movesCap);
   refreshBuildStaffNames(d);
   for (const [theme, colors] of Object.entries(d.colors)) {
     document.documentElement.style.setProperty(`--remote-memory-${theme}`, colors.remote_memory);
@@ -2749,6 +3093,7 @@ function render(d) {
   renderOutsideQueue(d);
   placeOutsideKillDialog();
   restoreReportView(view);
+  if (before) moveCap(before);
 }
 
 const buildLimitIcons = __BUILD_LIMIT_ICONS__;
@@ -2808,8 +3153,21 @@ function limitWaitFields(waits) {
     return count ? groupRows([staffField("Waiting", names.filter(Boolean)), field("Because", heading)]) : [];
   });
 }
-function limitGpuCount(gpu, words) {
-  return gpu?.used != null && gpu.limit != null ? limitWords(words, "count", gpu) : "";
+function buildLimitFacts({facts, battery}, machine, words) {
+  if (!facts && !battery) return "";
+  if (!battery) return `<div class="build-limit-facts">${esc(facts)}</div>`;
+  const {percent, mains} = battery;
+  const label = batteryText(battery, words);
+  return `<div class="build-limit-facts">${facts ? `<span>${esc(facts)}</span>` : ""}
+    <span class="build-limit-battery num${mains ? " on-mains" : ""}" data-tip="limit:battery:${machine}"
+          role="img" aria-label="${esc(label)}">
+      <span class="build-limit-battery-icon" style="--charge:${percent}%" aria-hidden="true"><i></i></span>
+      <span aria-hidden="true">${percent}%</span>
+    </span></div>`;
+}
+function batteryText({percent, mains}, words) {
+  const key = !mains ? "facts_battery_in_use" : percent === 100 ? "facts_battery_full" : "facts_battery_mains";
+  return limitWords(words, key, {percent});
 }
 function macClaimText(words, used, kept) {
   const working = used - kept;
@@ -2821,26 +3179,76 @@ function macHeadingCount(words, used, kept) {
   return `<div class="build-limit-count"><span class="build-limit-marks">${marks}</span>
     <span>${esc(macClaimText(words, used, kept))}</span></div>`;
 }
-function limitCell(cell, words, machine) {
-  const {limit, used, other_used, kept = 0, merge_above, waits, note, policy, show_marks = true} = cell;
-  const gpu = machine === "natedev" ? limitGpuCount(cell.gpu, words) : "";
-  const noLimit = limit == null && policy === "no_limit";
-  const onlyOther = limit == null && used == null;
+const laneSaves = new Map();
+const pendingLaneSaves = new Set();
+const hiddenLimitMetrics = new Set(["memory", "cloud", "money"]);
+
+function laneControl(value, setting, label) {
+  const pending = pendingLaneSaves.has(setting?.key);
+  const step = (delta, text, action, atBound) => `<button type="button" data-step="${delta}"
+    aria-label="${esc(action + " " + label)}"${!setting || atBound ? ' disabled="disabled"' : ""}
+    ${pending ? 'aria-disabled="true"' : ""}>${text}</button>`;
+  return `<span class="build-limit-control"${setting ? ` data-lane-key="${esc(setting.key)}" data-value="${value}"` : ""}>
+    ${step(-1, "−", "Decrease", setting?.minimum != null && BigInt(value) <= BigInt(setting.minimum))}
+    <span class="build-limit-value" aria-label="${esc(label + " " + value)}">${value}</span>
+    ${step(1, "+", "Increase", setting?.maximum != null && BigInt(value) >= BigInt(setting.maximum))}
+  </span>`;
+}
+function laneUseMark(kind, count, label) {
+  if (!count) return "";
+  return `<span class="build-limit-chip" data-lane-mark="${kind}" aria-label="${count} ${label}">
+    ${limitMarks(kind)}${count > 1 ? `<span>${count}</span>` : ""}</span>`;
+}
+function configuredLaneValue(cell, setting, saved) {
+  return cell.parent_lane_closed ? 0 : saved?.value ?? setting?.value ?? cell.limit;
+}
+function laneValue(cell, setting, saved) {
+  return configuredLaneValue(cell, setting, saved) ?? "—";
+}
+function limitCell(cell, words, machine, label = words[machine] ?? machine, setting = null, saved = null, route = "") {
+  const {used, other_used = 0, kept = 0, merge_above = [], waits = {}, note, show_marks = true} = cell;
+  const value = laneValue(cell, setting, saved);
+  const attributed = machine === "aws" ? (used ?? 0) + other_used : used ?? other_used;
+  const running = Math.max(0, attributed - merge_above.length - kept);
+  const marks = show_marks ? laneUseMark("run", running, "running") + laneUseMark("kept", kept, "kept")
+    + laneUseMark("merge", merge_above.length, "merge runs above the limit") : "";
   const waiting = limitWaitCount(waits);
-  const count = limit == null ? (used || other_used || "")
-    : limitWords(words, used == null ? "limit" : "count", {used, limit});
-  const runs = onlyOther ? other_used : Math.max(0, (used ?? 0) - merge_above.length - kept);
-  const marks = (show_marks ? limitPlaceMarks(used, limit, runs, merge_above.length, kept) : "")
-    + (noLimit ? limitMarks("unlimited") : "");
-  const detail = count === "" && !marks && !waiting && !gpu && note;
-  if (count === "" && !marks && !waiting && !gpu && !detail) return "";
-  return `<span class="build-limit-cell num">
+  const control = laneControl(value, cell.parent_lane_closed ? null : setting, label);
+  return `<span class="build-limit-cell num${String(value) === "0" ? " lanes-off" : ""}">${control}
+    ${route ? `<span class="build-limit-note">${esc(route)}</span>` : ""}
     ${marks ? `<span class="build-limit-marks">${marks}</span>` : ""}
-    ${count !== "" ? `<span>${esc(count)}</span>` : ""}
-    ${gpu ? `<span class="build-limit-chip build-limit-gpu" aria-label="${esc(words.gpu)}">
-      ${limitMarks("gpu")}<span>${esc(gpu)}</span></span>` : ""}
     ${waiting ? limitWaitChip(waiting) : ""}
-    ${detail ? '<span class="build-limit-note">ⓘ</span>' : ""}</span>`;
+    ${!marks && !waiting && note ? '<span class="build-limit-note">ⓘ</span>' : ""}</span>`;
+}
+function machineLimitWaits(data) {
+  return [data.waits, ...data.shared.filter(metric => hiddenLimitMetrics.has(metric.label)).map(metric => metric.waits)];
+}
+function sharesAwsGate(limits, machine, identity) {
+  return machine === "aws" && limits.shared_aws_gate_repositories?.includes(identity);
+}
+function laneCell(limits, identity, machine, cell) {
+  if (limits[machine].off_repositories?.includes(identity)) return {...cell, limit:0};
+  if (sharesAwsGate(limits, machine, identity)) {
+    const cloud = limits.aws.shared.find(metric => metric.label === "cloud");
+    return {...cell, limit:cloud?.limit, policy:"configured"};
+  }
+  if (machine === "aws" && identity === "hana" && cell.policy === "configured") {
+    return {...cell, other_used:0, other:[], note:cell.note === limits.words.uses_cloud ? "" : cell.note};
+  }
+  return cell;
+}
+function laneReading(limits, machine, identity) {
+  const scope = sharesAwsGate(limits, machine, identity) ? "claude_commands" : identity;
+  const id = machine + ":" + scope;
+  const setting = limits.lane_settings?.[machine]?.[scope];
+  return {id, setting, saved:laneSaves.get(id)};
+}
+function gpuLimitCell(limits, machine) {
+  if (machine === "aws") return limits.aws_hana_gpu ?? {};
+  if (machine === "natedev") {
+    return limits.natedev_hana_gpu ?? limits.repositories.find(row => row.name === "hana")?.natedev.gpu ?? {};
+  }
+  return {limit:0};
 }
 function limitTooltipRows(key, limits) {
   if (!limits) return [];
@@ -2851,25 +3259,40 @@ function limitTooltipRows(key, limits) {
   if (!data) return [];
   const name = {natedev: words.local, mac: words.mac, mac_linux: "mac-linux", aws: words.aws}[machine];
   const identity = parts.join(":");
+  if (kind === "battery") {
+    return data.battery ? [field("Battery", "", "title"), field("Status", batteryText(data.battery, words))] : [];
+  }
+  if (kind === "gpu") {
+    const gpu = gpuLimitCell(limits, machine);
+    const {setting, saved} = laneReading(limits, machine, identity);
+    if (machine !== "natedev" && machine !== "aws") return [];
+    const route = machine === "aws" ? [field("GPU runs", gpu.used ?? "—")] : [
+      field("In use", gpu.used ?? words.not_available), field("GPU limit", words.gpu_limit)];
+    return [field(identity, name, "title"), field("Limit", laneValue(gpu, setting, saved)),
+      ...route, ...limitWaitFields(gpu.waits ?? {})];
+  }
   if (kind === "machine") {
     return [...(data.unattributed_note ? [field("Repository counts", data.unattributed_note)] : []),
-      ...limitWaitFields(data.waits)];
+      ...machineLimitWaits(data).flatMap(limitWaitFields)];
   }
   if (kind === "metric") {
     const metric = data.shared.find(metric => metric.label === identity);
     return metric ? limitWaitFields(metric.waits) : [];
   }
-  const cell = limits.repositories.find(row => row.name === identity)?.[machine];
-  if (!cell) return [];
-  const {limit, used, runs, merge_above, other, other_used, waits, note, policy, verify_used, kept = 0} = cell;
-  const gpu = machine === "natedev" ? cell.gpu : null;
-  const policyText = limit != null ? (used == null ? limit : limitWords(words, "count", {used, limit}))
-    : policy === "no_limit" ? words.no_limit : policy === "configured" ? words.limit_set : "";
+  const rowCell = limits.repositories.find(row => row.name === identity)?.[machine];
+  if (!rowCell) return [];
+  const cell = laneCell(limits, identity, machine, rowCell);
+  const {setting, saved} = laneReading(limits, machine, identity);
+  const {used, runs, merge_above, other, other_used, waits, note, verify_used, kept = 0} = cell;
+  const limit = configuredLaneValue(cell, setting, saved);
+  const shared = sharesAwsGate(limits, machine, identity);
+  const policyText = limit != null ? (used == null || shared ? limit : limitWords(words, "count", {used, limit}))
+    : cell.policy === "configured" && !shared ? words.limit_set : "";
   const count = machine === "mac" ? field("Places", limit == null || kept ? macClaimText(words, used ?? 0, kept) : "")
     : field("Run count", limit == null ? used || "" : "");
-  const rows = [field("Limit", policyText), count,
+  const limitLabel = shared ? "Shared AWS gate limit" : machine === "aws" && identity === "hana" ? "CPU limit" : "Limit";
+  const rows = [field(limitLabel, policyText), count,
     field("Verify runs", verify_used || ""),
-    ...(gpu ? [field(words.gpu, limitGpuCount(gpu, words)), field("GPU limit", words.gpu_limit)] : []),
     staffField("Running", runs.filter(Boolean)),
     staffField("Merge above limit", merge_above.filter(Boolean)),
     field("Other running", other_used || ""), staffField("Other names", other.filter(Boolean)), field("Status", note),
@@ -2877,7 +3300,16 @@ function limitTooltipRows(key, limits) {
   return rows.length ? [field(identity, name, "title"), ...rows] : [];
 }
 let lastBuildLimitsHtml = "";
+let shownBuildLimits = null;
 function renderBuildLimits(limits) {
+  shownBuildLimits = limits;
+  for (const [machine, settings] of Object.entries(limits?.lane_settings ?? {})) {
+    for (const identity of Object.keys(settings)) {
+      const key = machine + ":" + identity;
+      const saved = laneSaves.get(key);
+      if (saved && limits.lane_read_at > saved.at) laneSaves.delete(key);
+    }
+  }
   const section = $("build-limits");
   section.hidden = !limits;
   if (!limits) return;
@@ -2892,36 +3324,94 @@ function renderBuildLimits(limits) {
   const headings = machines.map(([key, name]) => {
     const data = limits[key];
     const {unattributed, unattributed_kept = 0} = data;
+    const waiting = machineLimitWaits(data).reduce((total, waits) => total + limitWaitCount(waits), 0);
     return `<th scope="col"${data.unattributed_note ? ` data-tip="limit:machine:${key}"` : ""}><span class="machine" data-machine="${key === "mac_linux" ? name : key}">${esc(name)}</span>
     ${data.state ? `<span class="build-limit-state">${esc(data.state)}</span>` : ""}
-    ${data.facts ? `<div class="build-limit-facts">${esc(data.facts)}</div>` : ""}
+    ${buildLimitFacts(data, key, words)}
     ${!unattributed ? "" : key === "mac"
       ? macHeadingCount(words, unattributed, unattributed_kept)
       : `<div class="build-limit-note">${esc(limitWords(words, "other_running", {count: unattributed}))}</div>`}
-    ${data.shared.map(metric => limitMetric(metric, words, `limit:metric:${key}:${metric.label}`)).join("")}
-    ${limitWaitBadge(data.waits, `limit:machine:${key}`)}</th>`;
+    ${data.shared.filter(metric => !hiddenLimitMetrics.has(metric.label))
+      .map(metric => limitMetric(metric, words, `limit:metric:${key}:${metric.label}`)).join("")}
+    ${waiting ? `<div data-tip="limit:machine:${key}">${limitWaitChip(waiting)}</div>` : ""}</th>`;
   }).join("");
-  const rows = limits.repositories.map(row =>
+  const limitRow = (row, kind = "cell") =>
     `<tr${row.quiet ? ' class="quiet"' : ""}><th scope="row">${esc(row.name)}</th>
-      ${machines.map(([key]) => {
-        const cell = limitCell(row[key], words, key);
-        return cell ? `<td data-tip="${esc(`limit:cell:${key}:${row.name}`)}">${cell}</td>` : "<td></td>";
-      }).join("")}</tr>`).join("");
-  const legend = [["run", "legend_run"], ["kept", "legend_kept"], ["free", "legend_free"], ["line", "legend_line"],
-    ["merge", "merge_above"], ["wait", "legend_wait"], ["unlimited", "no_limit"], ["gpu", "gpu"]];
+      ${machines.map(([key, name]) => {
+        const cell = kind === "gpu" ? gpuLimitCell(limits, key) : laneCell(limits, row.name, key, row[key]);
+        const {id, setting, saved} = laneReading(limits, key, row.name);
+        const label = `${row.name} on ${name}`;
+        const shared = sharesAwsGate(limits, key, row.name);
+        const route = shared ? "Shared" : "";
+        return `<td data-tip="${esc(`limit:${kind}:${key}:${row.name}`)}" data-lane-id="${esc(id)}">
+          ${limitCell(cell, words, key, label, setting, saved, route)}</td>`;
+      }).join("")}</tr>`;
+  const hanaGpu = {name:"hana GPU tests"};
+  const hasHana = limits.repositories.some(row => row.name === "hana");
+  const showGpu = hasHana || limits.natedev_hana_gpu || limits.aws_hana_gpu
+    || laneReading(limits, "natedev", hanaGpu.name).setting || laneReading(limits, "aws", hanaGpu.name).setting;
+  const rows = limits.repositories.map(row => limitRow(row)
+    + (row.name === "hana" ? limitRow(hanaGpu, "gpu") : "")).join("")
+    + (!hasHana && showGpu ? limitRow(hanaGpu, "gpu") : "");
+  const legend = [["run", "legend_run"], ["kept", "legend_kept"], ["merge", "merge_above"]]
+    .filter(([kind]) => rows.includes(`data-lane-mark="${kind}"`) || headings.includes(`lucide-${kind === "run" ? "loader-circle" : kind}"`)
+      || kind === "kept" && headings.includes("build-limit-mark kept"));
+  if (rows.includes("data-wait-count") || headings.includes("data-wait-count") || limitWaitCount(limits.unplaced))
+    legend.push(["wait", "legend_wait"]);
   const html = `<div class="build-limits-scroll"><table class="build-limits-table" aria-label="${esc(words.table)}">
     <thead><tr><th scope="col">${esc(words.repository)}</th>${headings}</tr></thead><tbody>${rows}</tbody></table></div>
     ${limitWaitBadge(limits.unplaced, "limit:unplaced")}
-    ${limits.history_unavailable ? `<p class="build-limit-note">${esc(words.not_available)}</p>` : ""}
-    <div class="build-limit-legend">${legend.map(([kind, word]) => `<span>${limitMarks(kind)}${esc(words[word])}</span>`).join("")}</div>`;
+    ${limits.repositories_unavailable ? `<p class="build-limit-note">${esc(words.not_available)}</p>` : ""}
+    <div class="build-limit-legend"><span>Lanes at one time · 0 is off</span>
+      ${legend.map(([kind, word]) => `<span>${limitMarks(kind)}${esc(words[word])}</span>`).join("")}</div>`;
   if (lastBuildLimitsHtml === html) return;
+  const focus = container.ownerDocument?.activeElement;
+  const focusCell = focus?.closest("td")?.dataset.tip;
   const scrollLeft = container.querySelector(".build-limits-scroll")?.scrollLeft ?? 0;
   container.innerHTML = html;
   container.querySelector(".build-limits-scroll").scrollLeft = scrollLeft;
+  if (focusCell) {
+    const control = container.querySelector(`[data-tip="${CSS.escape(focusCell)}"] .build-limit-control`);
+    const button = control?.querySelector(`[data-step="${focus.dataset.step}"]:enabled`) ?? control?.querySelector("button:enabled");
+    button?.focus({preventScroll:true});
+  }
   lastBuildLimitsHtml = html;
 }
 
+async function saveLane(cell, key, value, shownValue) {
+  const {response,result} = await requestSettingSave({page:"builds", key, value, shown_value:shownValue});
+  if (typeof result.live_value === "string" && /^[0-9]+$/.test(result.live_value)
+      && Number.isFinite(result.live_read_at)) {
+    laneSaves.set(cell, {value:result.live_value, at:result.live_read_at});
+  }
+  if (!response.ok || result.state !== "saved") throw new Error(result.reason);
+  if (result.live_value == null) throw new Error("The live limit is unavailable.");
+}
 $("build-limits").addEventListener("toggle", () => renderBuildLimits(latest?.build_limits));
+$("build-limits-content").addEventListener("click", async event => {
+  const button = event.target.closest("button[data-step]");
+  if (!button || button.disabled) return;
+  const control = button.closest(".build-limit-control");
+  const key = control.dataset.laneKey;
+  if (!key || pendingLaneSaves.has(key)) return;
+  const cell = control.closest("td").dataset.laneId;
+  const shownValue = control.dataset.value;
+  const value = String(BigInt(shownValue) + BigInt(button.dataset.step));
+  pendingLaneSaves.add(key);
+  const status = $("build-limit-status");
+  status.textContent = "";
+  renderBuildLimits(shownBuildLimits);
+  try {
+    await saveLane(cell, key, value, shownValue);
+  } catch (error) {
+    status.textContent = error.message || "The limit could not be saved.";
+  } finally {
+    pendingLaneSaves.delete(key);
+    renderBuildLimits(shownBuildLimits);
+    const tipKey = tips.key();
+    if (tipKey?.startsWith("limit:")) tips.refresh(buildLimitTooltipHtml(tipKey, shownBuildLimits));
+  }
+});
 
 const swapView = new Map();
 function renderSwap(d) {
@@ -3310,6 +3800,13 @@ function buildStepEvidence(key, data, row, cells, tooltip, limits) {
   };
   return {evidence, clippedTip};
 }
+// Show the latest CPU percent and the run mean when available.
+function cpuSharePercent(value) { return value < 10 ? `${value.toFixed(1)}%` : `${Math.round(value)}%`; }
+function cpuShareText(share) {
+  if (!share) return "—";
+  const average = share.average == null ? "" : `<span class="cpu-average">avg ${cpuSharePercent(share.average)}</span>`;
+  return cpuSharePercent(share.now) + average;
+}
 const queueMovePath = "/console/builds/queue-move";
 const queueOutsideMessage = "Not moved. Release the row inside the list.";
 let queueAccess = null;
@@ -3337,6 +3834,32 @@ function queueMessage(text, action = null, conflict = false) {
   if (cancelled) queueMessageTimer = setTimeout(() => queueMessage(""), queueAccess.highlight_seconds * 1000);
 }
 
+function queueWithOrder(reading, line) {
+  // A kept place can move (List 835): the line names the kept places in their new order.
+  const byRun = new Map((reading.held_places ?? []).map(row => [row.key, row]));
+  const keptMembers = line.kept ?? [];
+  const kept = (line.kept_runs ?? []).map((run, index) =>
+    byRun.has(run) ? {...byRun.get(run), ...(keptMembers[index] ? {move:keptMembers[index]} : {})} : null);
+  if (kept.length !== byRun.size || kept.includes(null)) return {...reading, queueReady:false};
+  const rows = new Map(reading.waiters.filter(row => row.move).map(row => [row.move.row_id, row]));
+  const ordered = [], held = [];
+  let position = 0;
+  const numberKept = count => {
+    while (held.length < count) held.push({...kept[held.length], position:++position});
+  };
+  for (const member of line.members) {
+    numberKept(member.kept_before ?? 0);
+    position++;
+    const row = rows.get(member.row_id);
+    if (row) ordered.push({...row, move:member, place:position});
+  }
+  if (ordered.length !== rows.size) return {...reading, queueReady:false};
+  numberKept(kept.length);
+  let index = 0;
+  return {...reading, move_revision:line.revision, move_line:line, held_places:held,
+    waiters:reading.waiters.map(row => row.move ? ordered[index++] : row)};
+}
+
 // The reading with each move the person made that the reading does not hold yet.
 function queueReading(d) {
   if (!d.move_line || !queueMoves.length) return d;
@@ -3347,7 +3870,8 @@ function queueReading(d) {
       line = lineWithMove(line, move.rowId, move.drop);
     }
   }
-  return queueWithOrder(d, line);
+  const ordered = queueWithOrder(d, line);
+  return {...ordered, machinePlacesPending:ordered.queueReady !== false && line !== d.move_line};
 }
 
 function showQueue(d) {
@@ -3361,10 +3885,19 @@ function showQueue(d) {
     const ids = queueLineIds(d.move_line);
     queueMoves = queueMoves.filter(move => ids.includes(move.rowId) && !(move.answeredAt && d.read_at > move.answeredAt));
   }
-  if (!queueDrag) showWalk(queueReading(d));
+  if (!queueDrag) showQueueWithTooltip(queueReading(d));
+}
+
+function showQueueWithTooltip(d) {
+  const placesPendingChanged = Boolean(displayedQueue?.machinePlacesPending) !== Boolean(d.machinePlacesPending);
+  showWalk(d);
+  if (!placesPendingChanged) return;
+  const tipKey = tips.key();
+  if (tipKey?.startsWith("machine:wait:")) tips.refresh(currentBuildsTooltip(tipKey));
 }
 
 function showWalk(d) {
+  const before = beginCapUpdate();
   displayedQueue = d;
   const focusedMove = document.activeElement?.dataset.moveId;
   renderWalk({...d, queueControls:{
@@ -3373,7 +3906,7 @@ function showWalk(d) {
     highlighted:queueHighlight
   }});
   showKillResults();
-  fitLabels();
+  fitLabels(before);
   if (focusedMove) $("walk").querySelector(`.queue-grip[data-move-id="${CSS.escape(focusedMove)}"]`)?.focus({preventScroll:true});
 }
 
@@ -3439,10 +3972,19 @@ function previewQueueMove(neighbor) {
   const from = items.indexOf(drag.row), to = items.indexOf(neighbor);
   items.splice(from, 1);
   items.splice(to, 0, drag.row);
-  drag.items = items;
-  drag.destination = to === 0 ? {kind:"QueueHeadDrop"}
-    : {kind:"QueueDrop", neighbor:neighbor.move.row_id, side:to < from ? "before" : "after"};
-  const preview = queueWithOrder(drag.reading, lineWithMove(drag.reading.move_line, drag.row.move.row_id, drag.destination));
+  const filteredKeyboardMove = drag.pointer === null && machineFilter !== "all";
+  const originalItems = filteredKeyboardMove ? queueItems(drag.reading) : null;
+  let preview = drag.reading;
+  if (originalItems &&
+      items.filter(queueRowMatches).indexOf(drag.row) === originalItems.filter(queueRowMatches).indexOf(drag.row)) {
+    drag.items = originalItems;
+    drag.destination = null;
+  } else {
+    drag.items = items;
+    drag.destination = to === 0 && !filteredKeyboardMove ? {kind:"QueueHeadDrop"}
+      : {kind:"QueueDrop", neighbor:neighbor.move.row_id, side:to < from ? "before" : "after"};
+    preview = queueWithOrder(drag.reading, lineWithMove(drag.reading.move_line, drag.row.move.row_id, drag.destination));
+  }
   const place = queuePlace(preview, drag.row.move.row_id);
   queueMessage(drag.pointer === null ? `Place ${place}` : "");
   showWalk(preview);
@@ -3464,6 +4006,12 @@ function finishQueueDrag(commit, message = "") {
     queueMessage(message);
     if (latest) showQueue(latest);
   }
+  for (const key of runningRows.previewOnly) {
+    runningRows.displays.delete(key);
+    runningRows.origins.delete(key);
+  }
+  runningRows.previewOnly.clear();
+  restartRunningCostTimer();
 }
 
 function queueRequestId() {
@@ -3513,7 +4061,7 @@ function addQueueMove(row, reading, request, drop, id = queueRequestId()) {
       }
       addQueueMove(row, current, {kind:"QueueUndoRequest", move_request_id:id}, queueRestoreDrop(reading.move_line, rowId));
     }});
-  if (!queueDrag) showWalk(shown);
+  if (!queueDrag) showQueueWithTooltip(shown);
   queueSends = queueSends.then(() => sendQueueMove(move, row, reading.move_revision, request, drop));
 }
 
@@ -3607,13 +4155,78 @@ $("walk").addEventListener("keydown", event => {
   else if (queueDrag.pointer !== null) return;
   else if (event.key === " " || event.key === "Enter") finishQueueDrag(true);
   else {
-    const items = queueDrag.items;
+    const items = queueDrag.items.filter(queueRowMatches);
     previewQueueMove(items[items.indexOf(queueDrag.row) + (event.key === "ArrowUp" ? -1 : 1)]);
   }
 });
 
 const KILL_PATH = "/console/build-kill";
 const KILL_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86zM15 9l-6 6m0-6 6 6"/></svg>';
+const COPY_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>';
+const COPIED_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+// List 1076: the Kill hover names the action and the run's PID, with a button that copies the PID.
+// The tip takes the pointer, so it stays open while the pointer moves from Kill to the copy button.
+const killTip = Object.assign(document.createElement("dl"), {id: "kill-tip", hidden: true});
+killTip.setAttribute("role", "tooltip");
+let killTipHide = 0;
+function killTipPid(control) {
+  const cell = control.closest("td");
+  return cell?.dataset.pid || String(killInfo?.offers[cell?.dataset.killRef]?.pid ?? "");
+}
+function showKillTip(control) {
+  clearTimeout(killTipHide);
+  if (control.getAttribute("aria-expanded") === "true") return hideKillTip();
+  const pid = killTipPid(control);
+  killTip.innerHTML = `<dt class="title">Kill this run</dt>` + (pid ? `<dt>PID</dt><dd><span>${esc(pid)}</span>` +
+    `<button type="button" class="copy-pid" aria-label="Copy PID" title="Copy PID">${COPY_ICON}</button></dd>` : "");
+  if (!killTip.isConnected) document.body.append(killTip);
+  killTip.hidden = false;
+  const anchor = control.getBoundingClientRect(), box = killTip.getBoundingClientRect();
+  const above = anchor.top - box.height - 6;
+  killTip.style.left = `${Math.max(8, anchor.right - box.width)}px`;
+  killTip.style.top = `${above >= 8 ? above : anchor.bottom + 6}px`;
+}
+function hideKillTip() {
+  clearTimeout(killTipHide);
+  killTip.hidden = true;
+}
+function hideKillTipSoon() {
+  clearTimeout(killTipHide);
+  killTipHide = setTimeout(hideKillTip, 250);
+}
+const killTipParts = ".kill-run, #kill-tip";
+document.addEventListener("pointerover", event => {
+  const control = event.target.closest?.(".kill-run");
+  if (control) showKillTip(control);
+  else if (event.target.closest?.("#kill-tip")) clearTimeout(killTipHide);
+});
+document.addEventListener("pointerout", event => {
+  if (event.target.closest?.(killTipParts) && !event.relatedTarget?.closest?.(killTipParts)) hideKillTipSoon();
+});
+document.addEventListener("focusin", event => {
+  const control = event.target.closest?.(".kill-run");
+  if (control) showKillTip(control);
+  else if (event.target.closest?.("#kill-tip")) clearTimeout(killTipHide);
+  else hideKillTip();
+});
+document.addEventListener("click", event => {
+  if (event.target.closest?.(".kill-run")) hideKillTip();
+}, true);
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") hideKillTip();
+});
+killTip.addEventListener("click", async event => {
+  const button = event.target.closest(".copy-pid");
+  if (!button) return;
+  try {
+    await navigator.clipboard.writeText(button.previousElementSibling.textContent);
+  } catch {
+    return;
+  }
+  button.innerHTML = COPIED_ICON;
+  button.setAttribute("aria-label", "PID copied");
+  button.title = "PID copied";
+});
 let killInfo = null;
 let killRequest = 0;
 let nextKillRead = 0;
@@ -3657,7 +4270,8 @@ function killView(row, item, outside) {
   return {text: `Killed by you at ${status.time} · ${delivery}`, button: false, title: ""};
 }
 
-function showKillResults() {
+function showKillResults(refit = false) {
+  const before = beginCapUpdate();
   const visible = new Set();
   const rows = new Map(killInfo?.listed.map(reference => [reference, {offer: killInfo.offers[reference]}]));
   for (const status of killInfo?.results ?? []) {
@@ -3696,6 +4310,7 @@ function showKillResults() {
     return [details ? `${details.step} (pid ${details.pid}) · ${view.text}` : view.text];
   }).join("\n");
   if (strip && strip.textContent !== text) strip.textContent = text;
+  if (refit || before) fitLabels(before);
 }
 
 async function refreshKill() {
@@ -3722,8 +4337,7 @@ async function refreshKill() {
     if (request !== killRequest) return;
     killInfo = null;
   }
-  showKillResults();
-  fitLabels();
+  showKillResults(true);
 }
 
 function placeKillDialog(anchor) {
@@ -3850,11 +4464,111 @@ $("kill-form").addEventListener("submit", async event => {
   await refreshKill();
 });
 
+const RUN_COST_FORMAT_DIGITS = 3;
+const RUN_COST_FORMAT = new Intl.NumberFormat("en-US", {
+  style:"currency", currency:"USD",
+  minimumFractionDigits:RUN_COST_FORMAT_DIGITS, maximumFractionDigits:RUN_COST_FORMAT_DIGITS,
+});
+let runningCostTimer;
+let runningRows = {origins:new Map(), displays:new Map(), previewOnly:new Set()};
+function runningCostsAreLive() {
+  return document.querySelector("[data-page-status]")?.dataset.state === "Live";
+}
+function runningMachine(row) {
+  const target = row.machine ?? "";
+  const state = row.guest_unconfirmed === true ? "not confirmed" : row.guest_unconfirmed;
+  return {target, name:row.machine_name, state, destination:row.preparation_target ?? ""};
+}
+function runningRowsFor(d, live, now, preview) {
+  const origins = live ? new Map() : new Map(runningRows.origins);
+  const displays = live ? new Map() : new Map(runningRows.displays);
+  const rows = d.walk.filter(shownInRunningTable);
+  for (const row of rows) {
+    const {launch_id:launchId, elapsed_seconds:elapsed} = row.launch ?? {};
+    let launches = runningRows.origins.get(row.key);
+    const timed = launchId && Number.isFinite(elapsed) && elapsed >= 0;
+    if (timed) {
+      const candidate = now - elapsed * 1000;
+      const origin = Math.min(launches?.get(launchId) ?? candidate, candidate);
+      if (origin !== launches?.get(launchId)) launches = new Map(launches).set(launchId, origin);
+    }
+    if (launches) origins.set(row.key, launches);
+    if (!live && displays.has(row.key)) continue;
+    const price = row.spot_price;
+    const rate = price?.usd_per_hour ? Number(price.usd_per_hour) : NaN;
+    const hasRate = Number.isFinite(rate) && rate >= 0;
+    const seconds = timed && live ? (now - launches.get(launchId)) / 1000 : elapsed;
+    const shownCost = timed && hasRate ? rate * seconds / 3600 : null;
+    const aws = {region:row.aws_region, spotPrice:hasRate ? price : null};
+    displays.set(row.key, {launchId, machine:runningMachine(row), aws, shownCost});
+  }
+  const previewOnly = new Set();
+  if (preview) {
+    const keys = new Set(rows.map(row => row.key));
+    for (const row of preview.walk.filter(shownInRunningTable)) {
+      if (keys.has(row.key)) continue;
+      const display = runningRows.displays.get(row.key);
+      if (!display) continue;
+      displays.set(row.key, display);
+      const launches = runningRows.origins.get(row.key);
+      if (launches) origins.set(row.key, launches);
+      previewOnly.add(row.key);
+    }
+  }
+  return {origins, displays, previewOnly};
+}
+function restartRunningCostTimer() {
+  if ([...runningRows.displays.values()].some(display => display.shownCost !== null)) {
+    runningCostTimer ??= setInterval(refreshRunningCosts, SECONDS * 1000);
+  } else if (runningCostTimer !== undefined) {
+    clearInterval(runningCostTimer);
+    runningCostTimer = undefined;
+  }
+}
+function runningMachineHtml(machine) {
+  if (!machine) return "—";
+  return `<span class="machine" data-machine="${esc(machine.target)}">${esc(machine.name)}</span>` +
+    (machine.destination ? ` <span>→ ${machineName(machine.destination)}</span>` : "") +
+    (machine.state ? ` ${esc(machine.state)}` : "");
+}
+function runningCostText(display) {
+  return display?.shownCost == null ? "—" : RUN_COST_FORMAT.format(display.shownCost);
+}
+function runCostCell(key, display) {
+  const text = runningCostText(display);
+  return `<td class="run-cost${text === "—" ? " cost-missing" : ""}" data-cost-row="${esc(key)}">${text}</td>`;
+}
+function refreshRunningCosts() {
+  if (!runningCostsAreLive()) return;
+  const now = performance.now();
+  for (const [key, display] of runningRows.displays) {
+    if (display.shownCost === null || runningRows.previewOnly.has(key)) continue;
+    const origin = runningRows.origins.get(key).get(display.launchId);
+    display.shownCost = Number(display.aws.spotPrice.usd_per_hour) * (now - origin) / 3600000;
+  }
+  for (const cell of $("walk").querySelectorAll("td[data-cost-row]")) {
+    const text = runningCostText(runningRows.displays.get(cell.dataset.costRow));
+    if (cell.textContent !== text) cell.textContent = text;
+  }
+}
+function showRunningDisplays() {
+  for (const cell of $("walk").querySelectorAll("td[data-cost-row]")) {
+    const display = runningRows.displays.get(cell.dataset.costRow);
+    const machine = runningMachineHtml(display?.machine);
+    if (cell.previousElementSibling.innerHTML !== machine) cell.previousElementSibling.innerHTML = machine;
+    const text = runningCostText(display);
+    if (cell.textContent !== text) {
+      cell.textContent = text;
+      cell.classList.toggle("cost-missing", text === "—");
+    }
+  }
+}
+
 function renderWalk(d) {
+  const ordered = d.walk.filter(row => shownInRunningTable(row) && machineMatches(row.machine));
   const scale = d.total;
   const pct = (v) => `${v / scale * 100}%`;
   const tableRows = [];
-  const held = d.held_places || [];
   const {canMove, lifted, highlighted} = d.queueControls ?? {};
   const grip = row => {
     if (!canMove || !row.move || row.move.movable === false) return "";
@@ -3864,86 +4578,96 @@ function renderWalk(d) {
       <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>`;
   };
   const columns = (place, duration, running = false) => `<th scope="col" class="place">${place}</th><th scope="col" class="done">Done</th><th scope="col" class="duration">${duration}</th>` +
-    `<th scope="col" class="verify">Verify</th><th scope="col" class="step">Step</th><th scope="col" class="pid">Pid</th><th scope="col" class="machine">${STEP_TABLE_HEADERS.machine}</th><th scope="col" class="vcpus"${running ? "" : ' colspan="2"'}>vCPU</th>` +
-    (running ? '<th scope="col" class="tokens">Tokens</th>' : "") + '<th scope="col" class="row-action"></th>';
+    `<th scope="col" class="step">Step</th><th scope="col" class="machine" title="${STEP_TABLE_HEADERS.machine}" aria-label="${STEP_TABLE_HEADERS.machine}"${running ? "" : ` colspan="${WAITING_MACHINE_SPAN}"`}>${SERVER_ICON}</th>` +
+    (running ? '<th scope="col" class="machine-label">Machine</th><th scope="col" class="run-cost">Cost</th>' +
+      '<th scope="col" class="vcpus">vCPU</th><th scope="col" class="cpu">CPU</th>' : "") + '<th scope="col" class="row-action"></th><th scope="col" class="kill"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
-  const targetCell = (machine, named, state) => {
-    const icons = machine ? machineIcon(machine, "run") : (named || []).map(name => machineIcon(name, "dim")).join("");
-    return `<td class="machine">${icons || "—"}${state ? ` ${esc(state)}` : ""}</td>`;
+  const targetCell = (icons, waiting = false) => {
+    const span = waiting ? ` colspan="${WAITING_MACHINE_SPAN}"` : "";
+    return `<td class="machine"${span}>${icons || "—"}</td>`;
   };
+  const waitingTargetCell = (targets, tip = "", kinds) =>
+    targetCell((targets ?? []).map(name => machineIcon(name, "dim", tip, kinds?.[name])).join(""), true);
   const stepText = (step, waiting) => waiting
     ? step.split(" ").map(word => word.includes("-") ? `<span class="word">${esc(word)}</span>` : esc(word)).join(" ")
     : esc(step);
-  const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", tokens = "—", actionName = "", killRef = "") => {
+  const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", actionName = "", killRef = "",
+                 cpu = "—", look = {}) => {
     const kept = className.startsWith("held"), waiting = kept || className.startsWith("wait");
     const hint = tip ? ` data-tip="${esc(tip)}" tabindex="0"` : "";
     const kill = (killRef ? ` data-kill-ref="${esc(killRef)}"` : "") +
       (!waiting && typeof pid === "number" ? ' title="Kill is not available for this run yet"' : "");
-    tableRows.push(`<tr class="${className}"${hint}><td class="place">${esc(place)}</td><td class="done">${esc(done)}</td>` +
-      `<td class="duration">${esc(duration || "—")}</td><td class="verify">${esc(labels.verify)}</td><th scope="row" class="step"><span class="cell-text">${stepText(labels.step, waiting)}</span></th><td class="pid"${kill}>${kept ? "" : typeof pid === "number" ? pid : "—"}</td>` +
-      target + `<td class="vcpus"${waiting ? ' colspan="2"' : ""}>${typeof vcpus === "number" ? vcpus : waiting ? "" : "—"}</td>` +
-      (waiting ? "" : `<td class="tokens">${Number.isInteger(tokens) ? tokens : "—"}</td>`) +
-      `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td></tr>`);
+    tableRows.push(`<tr class="${className}"${hint}><td class="place"${look.stage ?? ""}>${esc(place)}</td><td class="done"${look.done ?? ""}>${esc(done)}</td>` +
+      `<td class="duration"${look.duration ?? ""}>${esc(duration || "—")}</td><th scope="row" class="step"${labels.command && tip ? ` data-tip="call:${esc(tip)}"` : ""}><span class="cell-text">${stepText(labels.step, waiting)}</span></th>` +
+      target + (waiting ? "" : `<td class="vcpus">${typeof vcpus === "number" ? vcpus : "—"}</td>` +
+        `<td class="cpu">${cpu}</td>`) +
+      `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td>` +
+      `<td class="kill"${kill}${!kept && typeof pid === "number" ? ` data-pid="${pid}"` : ""}></td></tr>`);
   };
-  const ordered = d.walk.filter(row => row.kind === "cloud" || macRow(row) || placedRow(row) || row.queued && !row.ci);
   const runningCount = ordered.filter(row => row.kind !== "mac-unavailable").length;
   $("walk-title").textContent = `Running, in start order (${runningCount})`;
   const rows = ordered.map(r => {
     const labels = queueRowLabels(r);
-    const target = targetCell(r.machine, undefined, r.guest_unconfirmed === true ? "not confirmed" : r.guest_unconfirmed);
-    cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
-      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref);
-    return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}">${rowLabel(labels)}` +
-      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`)) + `</div>`;
+    const display = runningRows.displays.get(r.key);
+    const target = targetCell(r.machine ? machineIcon(r.machine, "run", "", r.machine_kind) : "") +
+      `<td class="machine-label">${runningMachineHtml(display?.machine)}</td>` + runCostCell(r.key, display);
+    const stage = r.between_steps && Number.isInteger(r.next_step) && Number.isInteger(r.step_count)
+      ? `step ${r.next_step} of ${r.step_count}` : stageText(r);
+    cells(stage, labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
+      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
+      cpuShareText(r.cpu_share), runningRowLook(r, d.read_at));
+    const memoryNote = !recorded(r.used) ? unsampledState(r) : "";
+    const trialWait = r.trial_wait?.text || "";
+    const rowClass = r.kind === "cloud" ? " cloud-work" : trialWait ? " trial-wait" : "";
+    return `<div class="wrow${rowClass}" data-tip="row:${r.key}" data-run="${r.key}" data-motion-key="${r.run_key ?? r.key}">${rowLabel(labels)}` +
+      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, memoryNote)) +
+      (trialWait ? `<span class="wait-note">${esc(trialWait)}</span>` : "") + `</div>`;
   });
-  // The table row only holds the place of the chart room row beside it; its value shows in the chart.
-  const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "tokens", "row-action"];
-  tableRows.push(`<tr class="room" data-tip="room">${columnClasses.map(column => `<td class="${column}"></td>`).join("")}</tr>`);
-  rows.push(`<div class="wrow room">${rowLabel({name: "Free"})}` + rowMemory("room") + `</div>`);
   const notices = $("bump-notices");
   const bumpLines = d.bump_notices || [];
   notices.innerHTML = bumpLines.map(({unit, detail}) =>
     `<div>${unit ? `Bump for ${unitName(unit)}` : "Bumps"} ${esc(detail)}</div>`).join("");
   notices.hidden = !bumpLines.length;
-  const waitingCount = d.waiters.length, heldCount = held.length;
-  if (waitingCount || heldCount) tableRows.push(`<tr class="queue-head">${columns("#", STEP_TABLE_HEADERS.waiting)}</tr>`);
-  const units = waitingCount || heldCount ? d.queued_priority_units || [] : [];
+  const queue = visibleQueueRows(d);
+  if (queue.length) tableRows.push(`<tr class="queue-head">${columns("#", STEP_TABLE_HEADERS.waiting)}</tr>`);
+  const units = queue.length ? d.queued_priority_units || [] : [];
   const title = d.move_revision ? "Waiting, in queue order"
     : !units.length ? "Queued, in order of submission"
     : units.length === 1 ? `Queued, ${units[0]} first, then in submission order`
     : `Queued, ${units.join(" followed by ")} and then in submission order`;
   const titleHtml = d.move_revision || !units.length ? esc(title) : units.length === 1 ? `Queued, ${roleName(units[0])} first, then in submission order`
     : `Queued, ${units.map(unit=>roleName(unit)).join(' followed by ')} and then in submission order`;
-  rows.push(`<div class="walk-chart-head queue-head"><span class="queue-title section-head" title="${esc(title)}" data-tip="queuehead"><span>${titleHtml}</span><span> (${waitingCount + heldCount})</span></span></div>`);
-  let localPosition = 0;
-  queueRows(d.waiters, held).forEach((w, i) => {
+  rows.push(`<div class="walk-chart-head queue-head"><span class="queue-title section-head" title="${esc(title)}" data-tip="queuehead"><span>${titleHtml}</span><span> (${queue.length})</span></span>${rowMemory("room")}</div>`);
+  const firstNumberedWaiter = d.waiters.find(isNumberedWaiter);
+  queue.forEach(({row:w, place}, i) => {
     if (w.kind === "held") {
-      localPosition = w.position;
       const unit = ownerText(w.unit);
       const state = w.move && (w.move.row_id === lifted ? " queue-lift"
         : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
       const tip = `held:${w.key}`, rowClass = `held${i === 0 ? " wait-first" : ""}${state}`;
-      const target = targetCell("", w.targets);
+      const target = waitingTargetCell(w.targets, "", {"hana-gpu": "unresolved", ...w.target_machine_kinds});
       const deadline = w.kept_until.split(" ", 1)[0];
-      cells(String(w.position), {step:w.step, verify:w.verify}, `until ${deadline}`, null, target, null, tip, rowClass);
+      cells(String(w.position), {step:w.step}, `until ${deadline}`, null, target, null, tip, rowClass);
       const labels = {unit, name: "", nameSuffix: ": kept place",
         failureNote: w.failed_step ? `last run failed in ${w.failed_step}` : ""};
       rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:`${w.unit} kept place`})}${rowLabel(labels)}</div>`);
       return;
     }
-    if (w.kind !== "cloud") localPosition = w.place ?? localPosition + 1;
-    const place = w.kind === "cloud" ? "cloud" : String(localPosition);
     const tip = `wait:${w.key}`;
     const state = w.move && (w.move.row_id === lifted ? " queue-lift"
       : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
     const rowClass = `wait${i === 0 ? " wait-first" : ""}${state}`;
-    const target = targetCell("", w.targets?.length ? w.targets : w.machine ? [w.machine] : []);
+    const target = waitingTargetCell(w.targets?.length ? w.targets : w.machine ? [w.machine] : [],
+      w.machine_waits?.length ? `machine:${tip}` : "", w.target_machine_kinds);
     const labels = queueRowLabels(w);
-    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", "—", w.name);
-    const reason = w.order_note
+    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
+    const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
-    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, reason)}` +
+    const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
+    const candidateReasons = w.candidate_reasons || "";
+    const reason = showReason && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
+    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason, candidateReasons)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
   });
@@ -3966,6 +4690,34 @@ function renderWalk(d) {
   renderTaken(shown);
   $("walk-tokens").innerHTML = tokenPoolRows(d.tokens).map(row => `<dt>${esc(row.label)}</dt><dd>${esc(row.value)}</dd>`).join('');
 }
+
+const machineFilterTargets = {
+  natedev: new Set(["natedev"]),
+  mac: new Set(["mac", "mac-linux"]),
+};
+let machineFilter = "all";
+function machineMatches(machine) {
+  if (machineFilter === "all") return true;
+  if (machineFilter === "cloud") return machineIconStyle(machine)?.symbol === "cloud";
+  return machineFilterTargets[machineFilter].has(machine);
+}
+
+function queueRowMatches(row) {
+  if (machineFilter === "natedev" && /(^| · )natedev: /.test(row.because ?? "")) return false;
+  const targets = row.targets?.length ? row.targets : [row.machine];
+  return targets.some(machineMatches);
+}
+
+function visibleQueueRows(reading) {
+  let position = 0;
+  return queueRows(reading.waiters, reading.held_places ?? []).flatMap(row => {
+    // Assign positions before the filter hides rows.
+    if (row.kind === "held") position = row.position;
+    else if (isNumberedWaiter(row)) position = row.place ?? position + 1;
+    const place = row.kind === "cloud" ? "cloud" : row.place === 0 ? "—" : String(position);
+    return queueRowMatches(row) ? [{row, place}] : [];
+  });
+}
 // The taken bar under the memory bar: the part inside the cap, then the part over it, past the dashed cap line.
 function renderTaken(shown) {
   const total = recorded(shown.ram.total_bytes) ? shown.ram.total_bytes : 0;
@@ -3983,33 +4735,11 @@ function renderTaken(shown) {
   $("cap-line").style.left = `${pctOf(capBytes, total)}%`;
 }
 
-function queueWithOrder(reading, line) {
-  // A kept place can move (List 835): the line names the kept places in their new order.
-  const byRun = new Map((reading.held_places ?? []).map(row => [row.key, row]));
-  const keptMembers = line.kept ?? [];
-  const kept = (line.kept_runs ?? []).map((run, index) =>
-    byRun.has(run) ? {...byRun.get(run), ...(keptMembers[index] ? {move:keptMembers[index]} : {})} : null);
-  if (kept.length !== byRun.size || kept.includes(null)) return {...reading, queueReady:false};
-  const rows = new Map(reading.waiters.filter(row => row.move).map(row => [row.move.row_id, row]));
-  const ordered = [], held = [];
-  let position = 0;
-  const numberKept = count => {
-    while (held.length < count) held.push({...kept[held.length], position:++position});
-  };
-  for (const member of line.members) {
-    numberKept(member.kept_before ?? 0);
-    position++;
-    const row = rows.get(member.row_id);
-    if (row) ordered.push({...row, move:member, place:position});
-  }
-  if (ordered.length !== rows.size) return {...reading, queueReady:false};
-  numberKept(kept.length);
-  let index = 0;
-  return {...reading, move_revision:line.revision, move_line:line, held_places:held,
-    waiters:reading.waiters.map(row => row.move ? ordered[index++] : row)};
+// Cloud waits and floor waits have no numbered place.
+function isNumberedWaiter(row) {
+  return row.kind !== "cloud" && row.place !== 0;
 }
 
-// Cloud waits have no numbered place.
 function queueRows(waiters, held) {
   const rows = [];
   let next = 0, position = 1;
@@ -4019,7 +4749,7 @@ function queueRows(waiters, held) {
       rows.push(held[next++]);
     }
     rows.push(row);
-    if (row.kind !== "cloud") position = (row.place ?? position) + 1;
+    if (isNumberedWaiter(row)) position = (row.place ?? position) + 1;
   }
   return [...rows, ...held.slice(next)];
 }
@@ -4037,21 +4767,35 @@ document.addEventListener('click', event => {
     : tableRow.closest('table').tHead.rows[0];
   const cells = Array.from(tableRow.cells).flatMap((cell, i) => {
     if (cell.matches('.step, .row-action')) return [];
+    // List 1076: the PID has no column; the Kill cell keeps it for the evidence.
+    if (cell.matches('.kill')) return cell.dataset.pid ? [{label: 'Pid', value: cell.dataset.pid}] : [];
     const machines = Array.from(cell.querySelectorAll('.machine-icon'), icon => icon.getAttribute('aria-label'));
     const text = Array.from(cell.childNodes).filter(node => !node.matches?.('.machine-icon'))
       .map(node => node.textContent).join('').trim();
     const value = machines.length ? [machines.join(' or '), text].filter(Boolean).join(' · ') : text;
-    return [{label: headers.cells[i].textContent, value}];
+    return [{label: headers.cells[i].getAttribute('aria-label') || headers.cells[i].textContent, value}];
   });
   const {open, evidenceLimits} = window.reviewNewItem;
   const {evidence, clippedTip} = buildStepEvidence(key, reading, row, cells, tooltipRows(key, reading), evidenceLimits);
   const preview = document.createElement('template');
   preview.innerHTML = tipRowsHtml(clippedTip);
   hideTip();
-  const dialog = open({trigger: button, recipientName: 'builds', evidence, tipPreview: preview.content.firstElementChild});
+  const dialog = open({trigger: button, recipientPage: 'builds', evidence, tipPreview: preview.content.firstElementChild});
   dialog?.addEventListener('close', () => {
     if (!button.isConnected) document.querySelector(`tr[data-tip="${CSS.escape(key)}"] .row-add`)?.focus({preventScroll: true});
   }, {once: true});
+});
+
+$("machine-filter").addEventListener("click", event => {
+  const button = event.target.closest("[data-machine-filter]");
+  if (!button || (queueDrag && queueDrag.pointer !== null)) return;
+  if (queueDrag?.pointer === null) finishQueueDrag(false);
+  const selected = button.dataset.machineFilter;
+  machineFilter = machineFilter === selected ? "all" : selected;
+  for (const option of $("machine-filter").querySelectorAll("button")) {
+    option.setAttribute("aria-pressed", String(option.dataset.machineFilter === machineFilter));
+  }
+  if (displayedQueue) showWalk(displayedQueue);
 });
 
 
@@ -4093,23 +4837,23 @@ const MIN_TRACK_WIDTH = 160;
 const TABLE_CAP_GAP = 12;
 const MIN_TABLE_CAP_GAP = 4;
 const PREFERRED_STEP_REM = 10;
-function fitWalkDetails() {
+function fitWalkDetails(reading) {
   const walk = $("walk");
   const table = walk.querySelector(".walk-table");
   const track = walk.querySelector(".track");
-  if (!latest || !table || !track || document.body.classList.contains("queue-unavailable")) return;
+  if (!reading || !table || !track || document.body.classList.contains("queue-unavailable")) return;
   const root = document.documentElement;
   // A custom property inherits, so a write on :root recalculates the style of the whole page.
   // The measure passes write on the chart and the table; :root gets each final value once.
   const chart = walk.querySelector(".walk-chart");
   // Measure the table in the page flow, at the page width.
-  walk.classList.remove("beside", "tight");
+  walk.classList.remove("beside", "tight", "fits-width");
   walk.style.minWidth = "";
   walk.classList.add("measuring");
-  const capFraction = capEnd(latest);
+  const capFraction = capEnd(reading);
   const action = table.querySelector("thead .row-action");
   // With no cap, the action uses the horizontal scroll and the data columns keep their positions.
-  const tableWidth = () => table.getBoundingClientRect().width - (hasCap(latest) ? 0 : action.getBoundingClientRect().width);
+  const tableWidth = () => table.getBoundingClientRect().width - (hasCap(reading) ? 0 : action.getBoundingClientRect().width);
   let tableCapGap = TABLE_CAP_GAP;
   function measure(labelWidth) {
     // The table starts half the cap line plus the gap after the cap.
@@ -4149,13 +4893,13 @@ function fitWalkDetails() {
     table.style.setProperty(`--${name}`, `${width}px`);
     return width;
   }
-  context.font = canvasFont(walk.querySelector(".amounts"));
-  const shown = shownReading(latest);
-  const amountGroups = latest.walk.filter(row => row.kind !== "cloud" && (row.queued || row.kind === "mac-build"))
+  context.font = canvasFont(walk.querySelector(".queue-head .amounts"));
+  const shown = shownReading(reading);
+  const amountGroups = reading.walk.filter(row => row.kind !== "cloud" && (row.queued || row.kind === "mac-build"))
     .map(row => [useValue(row) > 0 ? shown.stepReadings.get(row).used.text : "", row.reserved > 0 ? shown.stepReadings.get(row).reserve.text : ""].filter(Boolean));
   const {room} = shown.memory;
-  amountGroups.push([room.text],
-    ...latest.waiters.filter(row => row.kind !== "cloud" && row.why !== "target").map(row => [shown.waitReadings.get(row).need.text]));
+  amountGroups.push([`Free ${room.text}`],
+    ...reading.waiters.filter(row => row.kind !== "cloud" && row.why !== "target").map(row => [shown.waitReadings.get(row).need.text]));
   const amountWidth = Math.max(...amountGroups.map(labels => labels.reduce((sum, label) =>
     sum + context.measureText(label).width, 0) + LABEL_GAP * Math.max(0, labels.length - 1)));
   // A cloud status shows before the cap on one or two lines, so it never wraps one letter to a line.
@@ -4166,19 +4910,23 @@ function fitWalkDetails() {
       context.measureText(words.slice(index).join(" ")).width)));
   }));
   const minimumTrackWidth = Math.max(MIN_TRACK_WIDTH, (Math.max(amountWidth + LABEL_GAP, statusWidth) + 1) / (capFraction || 1));
-  // The widest row title or small line sets the label column, with the reorder handle space of its row.
-  // A title never wraps; in a pane too narrow for it, it ends in an ellipsis and the row hover gives the full text.
-  const labels = [...walk.querySelectorAll(".wrow:not(.held) .row-label :is(.name, .owner, .wait-note)")].map(label =>
+  // Measure labels and order notes with their reorder handle space.
+  // fitWaitNotes gives inline wait reasons and candidate reasons the free space on their row.
+  const labels = [...walk.querySelectorAll(
+    ".wrow:not(.held) .row-label :is(.name, .owner, .wait-note):not([data-inline-wait-reason], [data-candidate-reasons])"
+  )].map(label =>
     [label, label.textContent, parseFloat(getComputedStyle(label.closest(".row-label")).paddingInlineStart)]);
-  const roomHeading = walk.querySelector(".wrow.room .row-heading");
-  context.font = canvasFont(roomHeading);
+  // The label column keeps the width of the Free label it held before List 1092.
+  // Without this floor, a change to the waiting rows moves the table columns when no step runs.
+  context.font = canvasFont(walk.querySelector(".queue-head .amounts"));
   const roomWidth = context.measureText(`Free ${room.text}`).width + 8;
   const textWidth = Math.ceil(Math.max(roomWidth, ...labels.map(([label, text, handle]) => {
     context.font = canvasFont(label);
     return context.measureText(text).width + handle;
   }))) + 1;
   const rem = parseFloat(getComputedStyle(root).fontSize);
-  const preferredStepWidth = PREFERRED_STEP_REM * rem;
+  // Keep extra Step width proportional to the panel so the cap can move beside the table.
+  const preferredStepWidth = Math.min(PREFERRED_STEP_REM * rem, Math.floor(walk.clientWidth * 0.09));
   const labelWidth = limit => `${Math.min(textWidth, limit * rem)}px`;
   root.classList.remove("layout-measuring");
   function layout(tight, label) {
@@ -4223,7 +4971,7 @@ function fitWalkDetails() {
   // The chart takes its scale from its own track: the memory bar is hidden when RAM readings disagree.
   const range = track.getBoundingClientRect();
   const tableRight = walk.getBoundingClientRect().right - naturalWidth;
-  // The queued heading row has no bar. When the walk has room to spare, the table moves right until the heading fits.
+  // When the walk has room to spare, the table moves right until the heading fits.
   const heading = walk.querySelector(".walk-chart .queue-title");
   let headingRight = 0;
   if (heading) {
@@ -4232,11 +4980,11 @@ function fitWalkDetails() {
       + parseFloat(getComputedStyle(walk).getPropertyValue("--queue-heading-gap"));
   }
   const capLeft = range.left + range.width * capFraction + 0.5 + tableCapGap;
-  const tableLeft = !hasCap(latest) ? tableRight : Math.max(capLeft, Math.min(tableRight, headingRight));
+  const tableLeft = !hasCap(reading) ? tableRight : Math.max(capLeft, Math.min(tableRight, headingRight));
   walk.style.setProperty("--table-left", `${tableLeft - walk.getBoundingClientRect().left}px`);
   // Each pass reads or writes all rows, so the rows share one style and layout pass.
-  const pairs = [...walk.querySelectorAll(".wrow[data-tip], .wrow.room")].map(row =>
-    [row, table.querySelector(row.dataset.tip ? `tr[data-tip="${row.dataset.tip}"]` : "tr.room")]).filter(([, metadata]) => metadata);
+  const pairs = [...walk.querySelectorAll(".wrow[data-tip]")].map(row =>
+    [row, table.querySelector(`tr[data-tip="${row.dataset.tip}"]`)]).filter(([, metadata]) => metadata);
   const tableBoxLeft = table.getBoundingClientRect().left;
   const detailWidths = pairs.filter(([row]) => row.classList.contains("cloud-work")).map(([row]) => {
     const detail = row.querySelector(".amounts");
@@ -4253,6 +5001,53 @@ function fitWalkDetails() {
     row.style.minHeight = `${heights[index]}px`;
     metadata.style.height = `${heights[index]}px`;
   });
+  const scroll = walk.parentElement;
+  walk.classList.toggle("fits-width", scroll.scrollWidth <= scroll.clientWidth);
+}
+
+let runningHeader = {kind: "in-flow"};
+function measureRunningHeader() {
+  const walk = $("walk");
+  const scroll = walk.parentElement;
+  const table = walk.querySelector(".walk-table table");
+  if (!table) return;
+  const header = table.tHead;
+  const inset = parseFloat(getComputedStyle(scroll).getPropertyValue("--page-top-height")) || 0;
+  const start = scroll.getBoundingClientRect().top;
+  const waiting = table.querySelector(".queue-head");
+  const runningEnd = waiting ? waiting.getBoundingClientRect().top : table.getBoundingClientRect().bottom;
+  runningHeader = {kind: "in-flow"};
+  if (walk.classList.contains("fits-width") && runningEnd - start > document.documentElement.clientHeight - inset) {
+    const height = header.offsetHeight;
+    runningHeader = {kind: "sticky", header, inset, heldFrom: scrollY + start - inset,
+      releaseFrom: scrollY + runningEnd - inset - height, releaseEnd: scrollY + runningEnd - inset};
+  }
+  header.classList.toggle("running-header-sticky", runningHeader.kind === "sticky");
+  if (runningHeader.kind === "sticky") {
+    updateRunningHeader();
+  } else {
+    header.classList.remove("running-header-held");
+    header.style.top = "";
+  }
+}
+
+function updateRunningHeader() {
+  if (runningHeader.kind !== "sticky") return;
+  const {header, inset, heldFrom, releaseFrom, releaseEnd} = runningHeader;
+  const scroll = scrollY;
+  const held = scroll > heldFrom && scroll < releaseEnd;
+  if (header.classList.contains("running-header-held") !== held) header.classList.toggle("running-header-held", held);
+  const top = scroll >= releaseEnd ? "auto" : scroll > releaseFrom ? `${inset + releaseFrom - scroll}px` : "";
+  if (header.style.top !== top) header.style.top = top;
+}
+window.addEventListener("scroll", updateRunningHeader, {passive:true});
+window.addEventListener("page-top-resize", measureRunningHeader);
+const runningHeaderResize = new ResizeObserver(measureRunningHeader);
+for (const area of document.querySelectorAll("main > .card:has(~ .running-card), .running-card > :has(~ .walk-scroll), .walk-scroll"))
+  runningHeaderResize.observe(area);
+
+function fitQueueEmphasis() {
+  const walk = $("walk");
   walk.querySelectorAll(".queue-emphasis").forEach(node => node.remove());
   const fields = [...walk.querySelectorAll(".wrow.queue-lift, .wrow.queue-highlight")].map(row => {
     const field = document.createElement("div");
@@ -4262,17 +5057,9 @@ function fitWalkDetails() {
     return field;
   });
   walk.append(...fields);
-  const queueRow = table.querySelector("tr.queue-head");
-  const queueSpacer = walk.querySelector(".walk-chart .queue-head");
-  if (queueRow && queueSpacer) {
-    const tokensWidth = table.querySelector("thead .tokens").getBoundingClientRect().width;
-    table.style.setProperty("--tokens-width", `${tokensWidth}px`);
-    queueRow.style.height = queueSpacer.style.height = "";
-    const height = Math.ceil(Math.max(queueRow.getBoundingClientRect().height, queueSpacer.getBoundingClientRect().height));
-    queueRow.style.height = queueSpacer.style.height = `${height}px`;
-  }
 }
 
+const FREE_LABEL_INSET = 6;
 function placeMemoryBars(d) {
   const shown = shownReading(d);
   const track = $("walk").querySelector(".track");
@@ -4342,13 +5129,26 @@ function placeMemoryBars(d) {
       else if (!recorded(run.used)) row.querySelector(".amounts").textContent = unsampledState(run);
     }
   }
-  const roomTrack = document.querySelector(".wrow.room .track");
+  // List 1092: the Free amount ends FREE_LABEL_INSET px before the end of its bar.
+  const roomTrack = document.querySelector(".walk-chart .queue-head .track");
   if (roomTrack) {
     roomTrack.innerHTML = capBox(roomAt, room, "roomb");
-    roomTrack.closest(".wrow").querySelector(".room-value")?.remove();
-    roomTrack.closest(".wrow").querySelector(".row-heading").insertAdjacentHTML("beforeend",
-      `<span class="room-value">${shown.memory.room.text}</span>`);
-    roomTrack.closest(".wrow").querySelector(".amounts").replaceChildren();
+    const heading = roomTrack.closest(".queue-head");
+    const title = heading.querySelector(".queue-title");
+    const bar = roomTrack.firstElementChild;
+    heading.classList.toggle("free-below-title", Boolean(bar &&
+      bar.getBoundingClientRect().left < title.getBoundingClientRect().right + LABEL_GAP));
+    const tableHeading = $("walk").querySelector(".walk-table tr.queue-head");
+    if (tableHeading) {
+      tableHeading.style.height = heading.style.height = "";
+      const height = Math.ceil(Math.max(tableHeading.getBoundingClientRect().height, heading.getBoundingClientRect().height));
+      tableHeading.style.height = heading.style.height = `${height}px`;
+    }
+    const amounts = heading.querySelector(".amounts");
+    amounts.innerHTML = `<span class="bar-amount free-amount">Free ${esc(shown.memory.room.text)}</span>`;
+    const barEnd = roomAt + Math.max(0, Math.min(room, chartEdge - roomAt));
+    amounts.firstElementChild.style.left =
+      `${Math.max(0, barEnd - FREE_LABEL_INSET - amounts.firstElementChild.getBoundingClientRect().width)}px`;
   }
   for (const row of document.querySelectorAll(".wrow.wait")) {
     const waiter = stepRow(row.dataset.tip, d);
@@ -4364,62 +5164,126 @@ function placeMemoryBars(d) {
   const amountLimit = !hasCap(d) ? width : Math.max(0, progressEnd - LABEL_GAP);
   const amountSizes = amountContainers.map(barLabelSizes);
   amountContainers.forEach((container, index) => setBarLabels(container, amountSizes[index], amountLimit));
-  const roomRow = roomTrack.closest(".wrow");
-  const placeDivider = (row, top) => row.style.setProperty("--divider-top", `${top - row.getBoundingClientRect().top}px`);
-  let dividerTop = Math.round(roomRow.getBoundingClientRect().top);
-  const previousAmounts = [...roomRow.previousElementSibling.querySelectorAll(".bar-amount")];
-  if (previousAmounts.length) {
-    const context = document.createElement("canvas").getContext("2d");
-    const inkBottom = Math.max(...previousAmounts.map(label => {
-      const style = getComputedStyle(label);
-      context.font = canvasFont(label);
-      const metrics = context.measureText(label.textContent);
-      const leading = (parseFloat(style.lineHeight) - metrics.fontBoundingBoxAscent - metrics.fontBoundingBoxDescent) / 2;
-      return label.getBoundingClientRect().top + leading + metrics.fontBoundingBoxAscent + metrics.actualBoundingBoxDescent;
-    }));
-    dividerTop = Math.round((inkBottom + roomTrack.getBoundingClientRect().top - 1) / 2);
-  }
-  placeDivider(roomRow, dividerTop);
-  const dividerOffset = Math.floor(roomTrack.getBoundingClientRect().top) - dividerTop;
-  for (const row of document.querySelectorAll(".wrow.wait-first")) {
-    // A held place has no memory track, so its text sets the divider.
-    const anchor = row.querySelector(".track") || row.querySelector(".row-label");
-    placeDivider(row, Math.floor(anchor.getBoundingClientRect().top) - dividerOffset);
-  }
 }
 
 const CAP_TEXT_GAP = 3;
-// The cap line stops at each line of chart text that it would cross, so no text sits on it.
-function cutCapLine() {
-  const line = $("walk").querySelector(".walk-bud");
-  if (!line) return;
-  const bounds = line.getBoundingClientRect();
-  const range = document.createRange();
+const reducedCapMotion = matchMedia("(prefers-reduced-motion: reduce)");
+let capMotion = null;
+
+function capMotionParts(readTracks = false) {
+  const walk = $("walk");
+  const parts = [
+    ["walk-cap", walk.querySelector(".walk-bud")], ["table", walk.querySelector(".walk-table")],
+    ["top-cap", $("cap-line")],
+  ];
+  for (const bar of walk.querySelectorAll(".track .b")) {
+    // The first class after b names the bar. The other classes show its state.
+    const row = bar.closest(".wrow")?.dataset;
+    const key = row?.motionKey ? `run:${row.motionKey}` : row?.tip ?? "room";
+    parts.push([`${key}/${bar.classList[1]}`, bar, bar.parentElement]);
+  }
+  const tracks = new Map();
+  return new Map(parts.filter(([, element]) => element && !element.hidden)
+    .map(([key, element, track]) => {
+      if (readTracks && track && !tracks.has(track)) tracks.set(track, track.getBoundingClientRect());
+      return [key, {element, bounds:element.getBoundingClientRect(), track:tracks.get(track)}];
+    }));
+}
+
+function clearCapMotion(motion) {
+  capMotion = null;
+  motion.restoreLine?.();
+}
+
+function stopCapMotion() {
+  if (!capMotion) return;
+  const motion = capMotion;
+  clearCapMotion(motion);
+  for (const animation of motion.animations) animation.cancel();
+}
+
+function beginCapUpdate(movesCap = false) {
+  if (!capMotion && !movesCap) return null;
+  const before = reducedCapMotion.matches ? null : capMotionParts();
+  stopCapMotion();
+  return before;
+}
+
+function moveCap(before) {
+  const after = capMotionParts(true);
+  const [seconds, easing] = getComputedStyle(document.documentElement).getPropertyValue("--memory-motion").trim().split(/\s+/);
+  const timing = {duration:parseFloat(seconds) * 1000, easing};
+  const motion = {animations:[], restoreLine:null};
+  for (const [key, {element, bounds, track}] of after) {
+    const old = before.get(key)?.bounds;
+    if (!old) continue;
+    const startLeft = track ? Math.max(track.left, Math.min(track.right, old.left)) : old.left;
+    const startWidth = track ? Math.max(0, Math.min(track.right, old.right) - startLeft) : old.width;
+    if (track && startWidth === 0) continue;
+    const offset = startLeft - bounds.left;
+    if (Math.abs(offset) < 1 && (!track || Math.abs(startWidth - bounds.width) < 1)) continue;
+    const frames = track
+      ? [{left:`${parseFloat(element.style.left) + offset}px`, width:`${startWidth}px`},
+         {left:element.style.left, width:element.style.width}]
+      : [{transform:`translateX(${offset}px)`}, {transform:"translateX(0)"}];
+    if (key === "walk-cap") {
+      const finalParts = element.innerHTML;
+      motion.restoreLine = () => { element.innerHTML = finalParts; };
+      cutCapLine(element, bounds, offset);
+    }
+    motion.animations.push(element.animate(frames, timing));
+    if (key === "table") {
+      const filter = $("machine-filter");
+      motion.animations.push(filter.animate([
+        {"--machine-motion-offset":`${offset}px`}, {"--machine-motion-offset":"0px"},
+      ], timing));
+    }
+  }
+  if (!motion.animations.length) return;
+  capMotion = motion;
+  Promise.all(motion.animations.map(animation => animation.finished)).then(() => {
+    if (capMotion === motion) clearCapMotion(motion);
+  }, () => {});
+}
+
+// Cut gaps for the text that the line crosses between its start and end.
+function cutCapLine(line, bounds, offset = 0) {
+  const left = bounds.left + Math.min(0, offset);
+  const right = bounds.right + Math.max(0, offset);
   const gaps = [];
+  const range = document.createRange();
   const walker = document.createTreeWalker(line.parentElement, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (!node.textContent.trim()) continue;
     range.selectNodeContents(node);
     // Text past the edge of a clipped box, such as a name that ends in an ellipsis, does not show.
-    let right = Infinity;
+    let visibleLeft = -Infinity, visibleRight = Infinity;
     for (let box = node.parentElement; box !== line.parentElement; box = box.parentElement) {
-      if (getComputedStyle(box).overflowX !== "visible") right = Math.min(right, box.getBoundingClientRect().right);
+      if (getComputedStyle(box).overflowX === "visible") continue;
+      const clip = box.getBoundingClientRect();
+      visibleLeft = Math.max(visibleLeft, clip.left);
+      visibleRight = Math.min(visibleRight, clip.right);
     }
     for (const rect of range.getClientRects()) {
-      if (rect.width && rect.left < bounds.right + CAP_TEXT_GAP && Math.min(rect.right, right) > bounds.left - CAP_TEXT_GAP &&
+      const textLeft = Math.max(rect.left, visibleLeft), textRight = Math.min(rect.right, visibleRight);
+      if (textLeft < textRight && textLeft < right + CAP_TEXT_GAP && textRight > left - CAP_TEXT_GAP &&
         rect.top < bounds.bottom && rect.bottom > bounds.top) {
         gaps.push([rect.top - bounds.top - CAP_TEXT_GAP, rect.bottom - bounds.top + CAP_TEXT_GAP]);
       }
     }
   }
-  gaps.sort((a, b) => a[0] - b[0]);
+  drawCapLine(line, bounds.height, gaps);
+}
+
+function drawCapLine(line, height, gaps) {
   const parts = [];
   let end = 0;
-  for (const [top, bottom] of gaps) {
+  for (const [top, bottom] of gaps.sort((a, b) => a[0] - b[0])) {
+    if (top >= height) break;
     if (top > end) parts.push([end, top]);
     end = Math.max(end, bottom);
   }
-  if (end < bounds.height) parts.push([end, bounds.height]);
+  if (end < height) parts.push([end, height]);
   line.innerHTML = parts.map(([top, bottom]) => `<span class="cap-part" style="top:${top}px;height:${bottom - top}px"></span>`).join("");
 }
 
@@ -4443,11 +5307,49 @@ function fitWaitNotes() {
   notes.forEach((note, index) => note.style.setProperty("--note-room", rooms[index]));
 }
 
-function fitLabels() {
-  fitWalkDetails();
-  if (latest) placeMemoryBars(latest);
+function placeMachineFilter(before) {
+  const scroll = $("walk").parentElement;
+  const table = $("walk").querySelector(".walk-table");
+  if (!table) return;
+  const filter = $("machine-filter");
+  const head = filter.closest(".walk-head");
+  const bounds = scroll.getBoundingClientRect();
+  const right = bounds.left + scroll.clientWidth;
+  const gap = parseFloat(getComputedStyle(head).columnGap);
+  const width = filter.getBoundingClientRect().width;
+  const tokensWidth = head.querySelector(".walk-tokens").getBoundingClientRect().width;
+  const title = $("walk-title");
+  const column = table.querySelector("thead .machine").getBoundingClientRect();
+  const center = column.left + column.width / 2 + scroll.scrollLeft;
+  const tableLeft = table.getBoundingClientRect().left;
+  const motionOffset = (before?.get("table")?.bounds.left ?? tableLeft) - tableLeft;
+  const titleWidth = title.getBoundingClientRect().width;
+  const filterRight = Math.max(bounds.left + titleWidth + gap + width, center + width / 2 + Math.max(0, motionOffset));
+  head.classList.toggle("tokens-below", filterRight + gap > right - tokensWidth);
+
+  const start = title.getBoundingClientRect().right + gap;
+  filter.style.setProperty("--machine-filter-left", `${center - width / 2 - start}px`);
+  filter.style.setProperty("--machine-filter-room", `${Math.max(0, right - start - width)}px`);
+  filter.style.setProperty("--machine-scroll-left", `${scroll.scrollLeft}px`);
+}
+
+$("walk").parentElement.addEventListener("scroll", event => {
+  $("machine-filter").style.setProperty("--machine-scroll-left", `${event.currentTarget.scrollLeft}px`);
+}, {passive:true});
+
+function fitLabels(before = beginCapUpdate()) {
+  const reading = (queueDrag && displayedQueue) || latest;
+  const scroll = $("walk").parentElement;
+  const scrollLeft = scroll.scrollLeft;
+  fitWalkDetails(reading);
+  if (scroll.scrollLeft !== scrollLeft) scroll.scrollLeft = scrollLeft;
+  placeMachineFilter(before);
+  if (reading) placeMemoryBars(reading);
+  fitQueueEmphasis();
   fitWaitNotes();
-  cutCapLine();
+  measureRunningHeader();
+  const line = $("walk").querySelector(".walk-bud");
+  if (line) cutCapLine(line, line.getBoundingClientRect());
   fitAxisLabels();
   // A narrow bracket shows two lines when no bracket is under it, then the amount alone, then nothing.
   for (const label of document.querySelectorAll("#barwrap .brace-label")) {
@@ -4470,8 +5372,24 @@ function fitLabels() {
     if (label.offsetWidth + 8 > part.clientWidth) label.classList.add("outside");
   }
   placeOutsideKillDialog();
+  if (before) moveCap(before);
 }
-window.addEventListener("resize", fitLabels);
+function settleCapLayout() {
+  stopCapMotion();
+  const body = document.body;
+  body.classList.add("memory-resizing");
+  try {
+    fitLabels();
+  } finally {
+    // Apply the final styles before enabling transitions.
+    void body.offsetWidth;
+    body.classList.remove("memory-resizing");
+  }
+}
+window.addEventListener("resize", settleCapLayout);
+reducedCapMotion.addEventListener("change", () => {
+  if (reducedCapMotion.matches && capMotion) settleCapLayout();
+});
 
 function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -4486,6 +5404,7 @@ const consoleHidden = () => window.frameElement?.hidden === true;
 let paused = false;
 function setPaused(on) {
   paused = on;
+  if (on) reportPauseGeneration++;
   $("paused").hidden = !on;
   pageRefresh.abandon();
   pageRefresh.restart();
@@ -4508,27 +5427,54 @@ async function tick(supersede=false,current=()=>true) {
   const d = await r.json();
   if (!current() || paused) return;
   if (!d.ok || d.error) throw new Error(d.error || "The queue did not answer.");
-  render(d);
-  if (performance.now() >= nextKillRead && (!killRead || d.walk.some(row => row.kill_ref) || d.outside_queue?.some(row => row.kill_ref)
-      || killInfo?.results.length || killItems.size)) void refreshKill();
-  if (d.report_version !== reportVersion) await loadReport(d.report_version,current);
-  if (!current() || paused) return;
-  const lv=level(latest);
-  $("pill").className=`pill ${lv}`;
-  $("pill-t").textContent=({ok:"no memory pressure",warn:"memory pressure near limit",
-    hold:"pressure: queue holds",neutral:"stall not recorded"})[lv];
   return {readAt:d.read_at,answeredAt:d.fresh_until,renderSeconds:d.render_seconds,
-    failure:d.read_error ? "The queue did not answer." : ""};
+    failure:d.read_error ? "The queue did not answer." : "",
+    aroundStatusDraw(draw) {
+      draw();
+      const previous = runningRows;
+      runningRows = runningRowsFor(d, runningCostsAreLive(), performance.now(), queueDrag?.reading);
+      try {
+        render(d);
+        if (queueDrag) showRunningDisplays();
+      } catch (error) {
+        runningRows = previous;
+        showRunningDisplays();
+        throw error;
+      } finally {
+        const body = document.body;
+        if (body?.classList.contains("memory-first-paint")) {
+          // Apply the first label styles before enabling transitions.
+          void body.offsetWidth;
+          body.classList.remove("memory-first-paint");
+        }
+      }
+      if (performance.now() >= nextKillRead && (!killRead || d.walk.some(row => row.kill_ref) || d.outside_queue?.some(row => row.kill_ref)
+          || killInfo?.results.length || killItems.size)) void refreshKill();
+      const lv=level(d);
+      $("pill").className=`pill ${lv}`;
+      $("pill-t").textContent=({ok:"no memory pressure",warn:"memory pressure near limit",
+        hold:"pressure: queue holds",neutral:"stall not recorded"})[lv];
+      restartRunningCostTimer();
+      void loadReport(d.report_version);
+    }};
 }
 // Read the costs only when the feed names a new report version.
 let reportVersion = null;
-async function loadReport(version,current) {
+let reportRequest;
+let reportPauseGeneration = 0;
+function loadReport(version) {
+  if (reportRequest || version === reportVersion || paused) return reportRequest;
+  reportRequest = readReport(version).finally(() => { reportRequest = undefined; });
+  return reportRequest;
+}
+async function readReport(version) {
+  const generation = reportPauseGeneration;
   try {
     const r = await fetch(`report.json?v=${encodeURIComponent(version)}`, { cache: "no-store" });
     if (!r.ok) return;
     const report = await r.json();
-    // A paused page keeps its costs until the next reading after resume.
-    if (!current() || paused) return;
+    // Discard a report if the page paused during its request.
+    if (paused || generation !== reportPauseGeneration) return;
     renderReport(report);
     reportVersion = version;
   } catch (e) { /* The next reading tries again. */ }

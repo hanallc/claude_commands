@@ -33,7 +33,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from itertools import product
 from pathlib import Path
-from typing import ClassVar, TextIO, cast, override
+from typing import ClassVar, Literal, TextIO, cast, override
 from unittest.mock import ANY, patch
 
 from scripts.production import change_review, session_staff, staff, unit_config, unit_phases
@@ -217,21 +217,23 @@ class ProgressHistoryTests(unittest.TestCase):
         reads = self.root / "config-reads"
         registry = settings / "models.conf"
         original = self.models_config_file.read_text()
-        configuration = models_registry.LaunchModelConfiguration(registry, original, ())
-        for inherited in (False, True):
+        _ = registry.write_text(original)
+        _ = (settings / "cli.conf").write_text("[interactive]\n")
+        snapshot_key = models_registry.OPERATION_ENVIRONMENT[0]
+        configuration = models_registry.launch_snapshot({"CONF_DIR": str(settings)})
+        snapshot = configuration.environment({})[snapshot_key]
+        expected = hashlib.sha256(original.encode() + b"fixture=1\n").hexdigest()[:12]
+        for inherited, registry_text in ((False, original), (True, original + "# later edit\n")):
             _ = reads.write_text("")
+            _ = registry.write_text(registry_text)
             with self.subTest(inherited=inherited), patch.object(pass_recorder, "inherited_registry_text", wraps=pass_recorder.inherited_registry_text) as launches, patch.object(models_registry, "__file__", str(script.parent.parent / "lib/models_registry.py")), patch.dict(os.environ, {
-                "HOME": str(self.root), "CONF_DIR": str(settings),
+                "HOME": str(self.root), "CONF_DIR": str(settings), "MODELS_CONFIG_FILE": str(registry),
                 "MODELS_CONFIG_TIER_ONLY": "0", "CODEX_CATALOG_SYNC_STATE_FILE": str(self.root / "missing-sync-state"),
-                "MODELS_LAUNCH_CONFIGURATION": configuration.environment({})["MODELS_LAUNCH_CONFIGURATION"] if inherited else "",
+                snapshot_key: snapshot if inherited else "",
             }):
-                # The two subtests call the digest in one process with a changed environment and file,
-                # as verify_helper.py does in two calls.
-                _ = registry.write_text(original + "# later edit\n")
-                text = original if inherited else registry.read_text()
+                # Verify that each call uses the configuration for its own environment.
                 with conf_reads.record_reads(reads):
-                    self.assertEqual(pass_recorder.config_digest(),
-                                     hashlib.sha256(text.encode() + b"fixture=1\n").hexdigest()[:12])
+                    self.assertEqual(pass_recorder.config_digest(), expected)
                 self.assertIn("direct", reads.read_text().splitlines())
                 self.assertFalse(log.exists(), "progress telemetry ran catalog synchronization")
                 self.assertEqual(launches.call_count, int(inherited), "telemetry decoded unexpected inherited text")
@@ -2117,25 +2119,39 @@ print('two homes isolated; recorder lock retained; caller restored')
         """Make an empty commit in the fixture working dir and return its full hash."""
         return commit_repository(self.working_dir, message, allow_empty=True)
 
-    def covered_wait_phase(self, name: str) -> Path:
-        session = self.start_run(name, 1000)
+    def covered_wait_phase(self, name: str, *, unit_owned: bool = False) -> Path:
+        session = self.start_run(name, 1000, unit_owned=unit_owned)
         _ = self.run_command("start-phase", "--session-dir", str(session), "--phase-id", "6",
                              "--phase-title", "Wait coverage", at=1010)
         return session
 
-    def forwarded_supplier_wait(self, name: str, body: str = "The checkpoint is merged.") -> tuple[Path, Path, str]:
-        session = self.covered_wait_phase(name)
+    def forwarded_supplier_wait(self, name: str, body: str = "The checkpoint is merged.", *,
+                                open_phases: Literal[0, 1, 2] = 1,
+                                showrunner_wait: bool = False) -> tuple[Path, Path, str]:
+        session = (self.covered_wait_phase(name, unit_owned=showrunner_wait) if open_phases else
+                   self.start_run(name, 1000, unit_owned=showrunner_wait))
+        if open_phases == 2:
+            _ = self.run_command("start-phase", "--session-dir", str(session), "--phase-id", "7",
+                                 "--phase-title", "Concurrent work", at=1015)
         self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
             "UNIT_NOW_EPOCH": "1020", "CLAUDE_PROBE_SESSION": "0", "UNIT_SYNC_WRITES": "0",
         }))
         postmaster = fixture_member("producer", name="postmaster", runtime_id=fixture_runtime_id("postmaster"))
-        _ = self.enterContext(patch.object(staff, "local_snapshot", return_value=staff.snapshot()))
-        _ = self.enterContext(patch("scripts.message.sessions.live_sessions", return_value=[{
+        live_sessions: list[dict[str, object]] = [{
             "name": "postmaster", "sessionId": postmaster.current_session, "formerNames": [],
             "messagingSocketPath": "/fixture/postmaster/socket",
-        }]))
-        self.assertTrue(progress_history.record_turn_wait(session, "director", "blocked: waiting on uds:/supplier.sock"))
+        }]
+        supplier = "uds:/supplier.sock"
+        if showrunner_wait:
+            showrunner = fixture_member("showrunner", name="reservation")
+            live_sessions.append({"name": showrunner.name, "sessionId": showrunner.current_session,
+                                  "formerNames": [], "messagingSocketPath": "/supplier.sock"})
+            supplier = "linus"
+        _ = self.enterContext(patch.object(staff, "local_snapshot", return_value=staff.snapshot()))
+        _ = self.enterContext(patch("scripts.message.sessions.live_sessions", return_value=live_sessions))
+        declaration = f"Report sent.\n\n— blocked: waiting on {supplier} for the checkpoint"
+        self.assertTrue(progress_history.record_turn_wait(session, "director", declaration))
         replies = self.root / "state/message/postmaster/replies"
         replies.mkdir(parents=True, exist_ok=True)
         record = replies / "1030000-2.json"
@@ -2277,6 +2293,105 @@ print('two homes isolated; recorder lock retained; caller restored')
                                 ("former-only", progress_history.NoNamedSupplier("supplier alias has 0 live addresses"))):
             with self.subTest(supplier_alias=alias), patch.object(messaging_sessions, "live_sessions", return_value=records):
                 self.assertEqual(progress_history._supplier_address(alias, resolver=resolver), expected)  # pyright: ignore[reportPrivateUsage]
+
+    def assert_unit_supplier_wait_finishes(self, name: str, open_phases: Literal[0, 2], *, forwarded: bool) -> Path:
+        session, record, prompt = self.forwarded_supplier_wait(name, open_phases=open_phases, showrunner_wait=True)
+        started, = [event for event in self.read_events(name) if str(event["event_type"]).startswith("wait_")]
+        self.assertEqual(started["event_type"], "wait_started")
+        self.assertEqual(started["wait_scope"], "unit")
+        self.assertEqual(started["target_work"], "Waiting on linus for the checkpoint")
+        self.assertEqual(started["wait_by"], "reservation")
+        self.assertEqual(started["wait_reason"], "the answer arrives")
+        self.assertEqual(started["wait_attribution"], {"state": "UnitTarget"})
+        self.assertEqual(started["expected_supplier"], {"state": "NamedSupplier", "address": "showrunner:reservation"})
+        self.assertEqual(started.get("phase_instance_id", ""), "")
+        other = '<cross-session-message from="uds:/other.sock" from-name="linus">Ready.</cross-session-message>'
+        self.assert_forwarded_supplier_wait_stays_open(name, session, other)
+        if not forwarded:
+            record.unlink()
+            prompt = '<cross-session-message from="uds:/supplier.sock">The checkpoint is merged.</cross-session-message>'
+        progress_history.finish_turn_wait(session, "director", source="PEER", prompt=prompt)
+        waits = [event for event in self.read_events(name) if str(event["event_type"]).startswith("wait_")]
+        self.assertEqual([event["event_type"] for event in waits], ["wait_started", "wait_finished"])
+        finished = waits[1]
+        self.assertEqual(finished["wait_id"], started["wait_id"])
+        self.assertEqual(finished["wait_end"], {"state": "Finished", "at": finished["timestamp"], "epoch": 1030})
+        self.assertFalse((session / "turn_wait.json").exists())
+        return session
+
+    def test_forwarded_showrunner_reply_closes_a_unit_wait_without_an_open_phase(self) -> None:
+        _ = self.assert_unit_supplier_wait_finishes("no-phase-supplier", 0, forwarded=True)
+
+    def test_direct_showrunner_reply_closes_a_unit_wait_without_pausing_either_open_phase(self) -> None:
+        name = "parallel-phase-supplier"
+        session = self.assert_unit_supplier_wait_finishes(name, 2, forwarded=False)
+        for phase in ("6", "7"):
+            _ = self.run_command("finish-phase", "--session-dir", str(session), "--phase-id", phase,
+                                 "--status", "completed", at=1090)
+        finished = [event for event in self.read_events(name) if event["event_type"] == "phase_finished"]
+        self.assertEqual([(event["phase_elapsed_seconds"], event["phase_active_seconds"]) for event in finished],
+                         [(80, 80), (75, 75)])
+
+    def test_different_work_replaces_a_unit_wait_on_the_same_supplier(self) -> None:
+        name = "unit-wait-target-change"
+        session = self.start_run(name, 1000)
+        first = "Waiting on uds:/supplier.sock for the first checkpoint"
+        second = "Waiting on uds:/supplier.sock for the second checkpoint"
+        with patch.dict(os.environ, {"UNIT_NOW_EPOCH": "1020", "CLAUDE_PROBE_SESSION": "0"}):
+            self.assertTrue(progress_history.record_turn_wait(session, "director", f"blocked: {first}"))
+            os.environ["UNIT_NOW_EPOCH"] = "1030"
+            self.assertTrue(progress_history.record_turn_wait(session, "director", f"BLOCKED: {first}"))
+            self.assertTrue(progress_history.record_turn_wait(session, "director", f"blocked: {second}"))
+            marker = cast(dict[str, object], json.loads((session / "turn_wait.json").read_text()))
+            os.environ["UNIT_NOW_EPOCH"] = "1040"
+            prompt = '<cross-session-message from="uds:/supplier.sock">The checkpoint is merged.</cross-session-message>'
+            progress_history.finish_turn_wait(session, "director", source="PEER", prompt=prompt)
+        waits = [event for event in self.read_events(name) if str(event["event_type"]).startswith("wait_")]
+        self.assertEqual([(event["event_type"], event["target_work"]) for event in waits],
+                         [("wait_started", first), ("wait_unclosed", first),
+                          ("wait_started", second), ("wait_finished", second)])
+        original, closed, replacement, finished = waits
+        self.assertEqual(closed["wait_id"], original["wait_id"])
+        self.assertNotEqual(replacement["wait_id"], original["wait_id"])
+        self.assertEqual((marker["target_work"], marker["wait_id"]), (second, replacement["wait_id"]))
+        self.assertEqual((replacement["wait_by"], finished["wait_id"]), ("a peer", replacement["wait_id"]))
+        self.assertEqual(replacement["wait_reason"], "the answer arrives")
+        self.assertFalse((session / "turn_wait.json").exists())
+
+    def test_unit_wait_uses_the_staff_name_for_a_supplier_address(self) -> None:
+        supplier = fixture_member("producer", name="build-director")
+        socket = "/fixture/build-director.sock"
+        records = [{"sessionId": supplier.current_session, "messagingSocketPath": socket}]
+        for address in (f"session:{supplier.current_session}", f"uds:{socket}"):
+            with self.subTest(address=address):
+                name = f"unit-wait-staff-{address.partition(':')[0]}"
+                session = self.start_run(name, 1000)
+                with (patch.dict(os.environ, {"UNIT_NOW_EPOCH": "1020", "CLAUDE_PROBE_SESSION": "0"}),
+                      patch("scripts.message.sessions.live_sessions", return_value=records)):
+                    declaration = f"blocked: waiting on {address} for the build"
+                    self.assertTrue(progress_history.record_turn_wait(session, "director", declaration))
+                started, = [event for event in self.read_events(name) if event["event_type"] == "wait_started"]
+                self.assertEqual(started["wait_by"], "build-director")
+                self.assertEqual(started["expected_supplier"], {"state": "NamedSupplier", "address": address})
+
+    def test_typed_answer_closes_a_unit_wait_after_declaration_recovery(self) -> None:
+        name = "unit-user-wait-recovery"
+        session = self.start_run(name, 1000)
+        message = "decision: choose the next phase"
+        with patch.dict(os.environ, {"UNIT_NOW_EPOCH": "1020", "CLAUDE_PROBE_SESSION": "0"}):
+            with stop_once(progress_history, "_record_wait"), self.assertRaises(InjectedStop):
+                _ = progress_history.record_turn_wait(session, "director", message)
+            self.assertTrue(progress_history.record_turn_wait(session, "director", message))
+            os.environ["UNIT_NOW_EPOCH"] = "1030"
+            progress_history.finish_turn_wait(session, "director", source="TYPED", prompt="Continue.")
+        started, finished = [event for event in self.read_events(name) if str(event["event_type"]).startswith("wait_")]
+        self.assertEqual((started["event_type"], started["wait_scope"], started["wait_by"]),
+                         ("wait_started", "unit", "the user"))
+        self.assertEqual(started["target_work"], "Choose the next phase")
+        self.assertEqual(started["wait_reason"], "the answer arrives")
+        self.assertEqual(finished["wait_id"], started["wait_id"])
+        self.assertEqual(finished["wait_end"], {"state": "Finished", "at": finished["timestamp"], "epoch": 1030})
+        self.assertFalse((session / "turn_wait.json").exists())
 
     def test_malformed_reply_record_is_rejected_after_one_read_without_sleep(self) -> None:
         session, record, prompt = self.forwarded_supplier_wait("forward-read-malformed")
@@ -2447,13 +2562,12 @@ print('two homes isolated; recorder lock retained; caller restored')
                                  "--phase-title", "Another phase", at=1030)
             self.assertTrue(progress_history.record_turn_wait(session, "director", message))
         events = self.read_events(name)
-        original, = [event for event in events if event["event_type"] == "wait_started"]
-        unresolved, = [event for event in events if event["event_type"] == "wait_not_recorded"]
-        attribution = cast(dict[str, object], unresolved["wait_attribution"])
-        candidates = cast(list[dict[str, object]], attribution["candidates"])
-        self.assertEqual({candidate["phase_id"] for candidate in candidates}, {"6", "7"})
+        original, closed, replacement = [event for event in events if str(event["event_type"]).startswith("wait_")]
+        self.assertEqual((original["event_type"], original["phase_id"]), ("wait_started", "6"))
+        self.assertEqual((closed["event_type"], closed["wait_id"]), ("wait_unclosed", original["wait_id"]))
+        self.assertEqual((replacement["event_type"], replacement["wait_scope"]), ("wait_started", "unit"))
         marker = cast(dict[str, object], json.loads((session / "turn_wait.json").read_text()))
-        self.assertEqual(marker["wait_id"], unresolved["wait_id"])
+        self.assertEqual(marker["wait_id"], replacement["wait_id"])
         self.assertNotEqual(marker["wait_id"], original["wait_id"])
 
     def test_phase_finish_closes_an_open_declared_supplier_wait_as_unclosed(self) -> None:
@@ -9616,32 +9730,39 @@ class PublicPhaseHelperTests(unittest.TestCase):
 
     def test_plan_phases_classifies_and_cleans_every_heading_form(self) -> None:
         plan = self.root / "plan.md"
-        _ = plan.write_text(
-            "\n".join(
-                (
-                    "### Phase 1 — Archived delivery (`abc1234`)",
-                    "",
-                    "### Phase 2 — Finished delivery  · status: done",
-                    "",
-                    "#### Phase 2 — Duplicate is ignored  · status: done",
-                    "",
-                    "### Phase 2 Review",
-                    "",
-                    "### Phase 3 — Live delivery  · status: todo",
-                    "",
+        for identifier in ("1", "4b", "44al", "14.5", "D0a", "N4", "N4b", "N15", "S1", "M3"):
+            with self.subTest(identifier=identifier):
+                _ = plan.write_text(
+                    "\n".join(
+                        (
+                            f"### Phase {identifier} — Archived delivery (`abc1234`)",
+                            "",
+                            "### Phase 2 — Finished delivery  · status: done",
+                            "",
+                            "#### Phase 2 — Duplicate is ignored  · status: done",
+                            "",
+                            "### Phase 2 Review",
+                            "",
+                            "### Phase 3 — Live delivery  · status: todo",
+                            f"**Depends on:** {identifier}, 2, N, Review",
+                            "",
+                            "### Phase N — Template",
+                            "",
+                            "### Phase Review — Notes",
+                            "",
+                        )
+                    ),
+                    encoding="utf-8",
                 )
-            ),
-            encoding="utf-8",
-        )
 
-        self.assertEqual(
-            plan_history.plan_phases(plan),
-            [
-                {"id": "1", "title": "Archived delivery", "done": True},
-                {"id": "2", "title": "Finished delivery", "done": True},
-                {"id": "3", "title": "Live delivery", "done": False},
-            ],
-        )
+                self.assertEqual(
+                    plan_history.plan_phases(plan),
+                    [
+                        {"id": identifier, "title": "Archived delivery", "done": True},
+                        {"id": "2", "title": "Finished delivery", "done": True},
+                        {"id": "3", "title": "Live delivery", "done": False, "depends_on": (identifier, "2")},
+                    ],
+                )
 
     def test_plan_phases_preserves_descriptive_parentheticals(self) -> None:
         plan = self.root / "plan.md"
@@ -9735,6 +9856,33 @@ class PublicPhaseHelperTests(unittest.TestCase):
             {"UNIT_HISTORY_DIR": str(self.root / "history")},
         ):
             self.assertEqual(plan_history.plan_runs(plan), [older, newer])
+
+    def test_plan_runs_reads_past_a_run_of_a_retired_unit(self) -> None:
+        working_dir = self.root / "worktree"
+        plan = working_dir / "docs" / "plan.md"
+        plan.parent.mkdir(parents=True)
+        _ = plan.write_text("# Plan\n", encoding="utf-8")
+        runs_dir = self.root / "history" / "runs"
+        runs_dir.mkdir(parents=True)
+        retired = runs_dir / "retired.jsonl"
+        _ = retired.write_text(json.dumps({"event_type": "run_started", "working_dir": str(self.root / "other"),
+                                           "plan_doc": "docs/other.md", "run_started_at": 50,
+                                           unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f"}) + "\n",
+                               encoding="utf-8")
+        mine = runs_dir / "mine.jsonl"
+        _ = mine.write_text(json.dumps({"event_type": "run_started", "working_dir": str(working_dir),
+                                        "plan_doc": "docs/plan.md", "run_started_at": 100}) + "\n", encoding="utf-8")
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.root / "history")}):
+            self.assertEqual(plan_history.plan_runs(plan, record=staff.StaffSnapshot(())), [mine])
+
+    def test_checkpoint_readers_read_past_a_run_of_a_retired_unit(self) -> None:
+        retired: dict[str, object] = {unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f",
+                                      "run_id": "run", "phase_id": "1"}
+        checkpoint = {**retired, "event_type": "checkpoint", "checkpoint_commit": "a" * 40}
+        with (patch.object(progress_history, "load_events", return_value=([checkpoint], 0)),
+              patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(()))):
+            self.assertEqual(progress_history.events_for_worktrees((self.root,), frozenset({"checkpoint"})), [])
+        self.assertEqual(pass_recorder.staff_directory(dict(retired), staff.StaffSnapshot(())), retired)
 
     def test_plan_runs_matches_a_plan_saved_under_the_former_worktree(self) -> None:
         from scripts.worktree import worktree_records

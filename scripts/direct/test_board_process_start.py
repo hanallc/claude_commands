@@ -22,6 +22,12 @@ from scripts.lib.shell_test_support import shell_function
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
+# board.sh reads the leader start from VERIFY_PROC_ROOT, but it lists live groups with the real ps.
+# A fixed small group such as 4242 can be a live group on a new AWS box, where pids start low.
+# Linux pids are at most 4194304 and macOS pids are at most 99999, so no process has this group.
+UNUSED_GROUP = 4_194_305
+
+
 class BoardProcessStartTests(unittest.TestCase):
     def test_expired_owner_policy_distinguishes_unreadable_gone_and_pid_reuse(self) -> None:
         for state, expected in (("live", 1), ("unreadable", 1), ("gone", 0), ("reused", 0)):
@@ -32,13 +38,14 @@ class BoardProcessStartTests(unittest.TestCase):
                 _ = (lock / "holder").write_text("first")
                 _ = (lock / "holder_pid").write_text(str(os.getpid()))
                 _ = (lock / "expires").write_text("1")
-                _ = (lock / "owned").write_text(json.dumps({"group": 4242, "start": "123", "start_format": identity.process_start_format()}))
-                proc = root / "proc/4242"
+                _ = (lock / "owned").write_text(json.dumps({"group": UNUSED_GROUP, "start": "123",
+                                                                 "start_format": identity.process_start_format()}))
+                proc = root / f"proc/{UNUSED_GROUP}"
                 proc.mkdir(parents=True)
                 if state == "unreadable":
                     _ = (proc / "stat").write_text("broken")
                 elif state != "gone":
-                    _ = (proc / "stat").write_text("4242 (step) S " + "0 " * 18 + ("456" if state == "reused" else "123"))
+                    _ = (proc / "stat").write_text(f"{UNUSED_GROUP} (step) S " + "0 " * 18 + ("456" if state == "reused" else "123"))
                 result = subprocess.run(["bash", str(BOARD), "acquire", str(root), "second", "cargo", "--wait", "0"],
                     env={**os.environ, "VERIFY_PROC_ROOT": str(root / "proc")},
                     capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)

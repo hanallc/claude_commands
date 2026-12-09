@@ -4,11 +4,15 @@ description: Hold the Mac, audit packages, or run a queued Mac command.
 
 `$ARGUMENTS` is `block <why> [hours N]`, `unblock`, `status`, or `audit <repo dir>`.
 
-Run `block` only on nate's explicit request for a Mac hold. Quote his words with the place and the time in `<why>`.
+Run `block` only on nate's explicit request for a Mac hold.
 A go from nate for a Mac run means a normal queued run, not a hold.
 Source: nate, bob session, 2026-11-23 about 12:14 PST: "yes a hold has to be explicitly requested by me - but i don't know how you are making that be invariant".
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_test.py block --holder '<your session name>' --for '<why>' [--hours N]`.
+Only Nate's typed words from the last `quote_max_age_hours` hours allow a block.
+Ask Nate for those words before you take a block.
+Use the session record of the natedev tab where Nate typed them.
+
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_test.py block --holder '<your session name>' --for '<why>' --quote "<Nate's exact typed words>" --source <natedev session record> [--hours N]`.
    A unit director also passes `--showrunner '<showrunner name>'`.
    Resolve the name with `~/.claude/scripts/lib/py ~/.claude/scripts/production/showrunners.py name <showrunner name>`.
    The block admits the holder's claims and refuses other sessions' new Mac work.
@@ -34,17 +38,17 @@ Run `block`, `unblock`, and `status` with the sandbox off; they write state, cal
 
 ## Run a command from natedev
 
-Use `mac_queue_run.py` for every Mac build, test, install, or run of built code from natedev.
+Use `mac_queue_run.py` or a queued build route for Mac work from natedev.
 The runner takes a queue placement and sends `MAC_PLACEMENT` with the command over SSH.
 The Mac cargo gate requires a live placement for agent and SSH calls. A separate Mac claim gives no permission to run.
 The runner returns the placement after the command ends or a signal stops it.
 `mac_run.sh` uses one placement for its builds and launch.
 The user's own Mac terminal needs no placement. The detector reports unplaced runs to builds.
 
-1. Build Hana for a shot:
+1. Build Hana for a shot in the fixed Mac checkout:
 
    ```sh
-   ~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py --what 'Hana camera shot' --kind shot --package hana --worktree ~/rust/hana --cwd /Users/natemccoy/.local/state/mac-test/mirror/hana -- /bin/zsh -c 'cargo build -p hana'
+   ~/.claude/scripts/lib/py ~/.claude/scripts/production/hand_made.py --why 'Build Hana for a camera shot' --machine mac --repo ~/rust/hana -- cargo build -p hana
    ```
 
 2. Install cargo-liner:

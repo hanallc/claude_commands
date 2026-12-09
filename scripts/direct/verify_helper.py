@@ -292,14 +292,30 @@ def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProce
     return status, output, errors
 
 
-def ignore_group_signal(_number: int, _frame: FrameType | None) -> None:
-    """Keep serving a placement request; verify.sh stops it after it stops the request."""
+def signal_marker() -> Path | None:
+    """Name the file, next to the helper lock, where the helper records a group signal."""
+    return Path(sys.argv[1] + ".signal") if len(sys.argv) == 2 else None
 
 
 def keep_for_cleanup() -> None:
+    """Keep serving a placement request; verify.sh stops it after it stops the request.
+
+    The helper shares the verify.sh process group, so it also gets each group signal. Bash can drop a
+    trapped signal, so the helper writes the signal number to the marker and verify.sh sends it again.
+    """
+    marker = signal_marker()
+
+    def record_group_signal(number: int, _frame: FrameType | None) -> None:
+        if marker is None:
+            return
+        try:
+            _ = marker.write_text(f"{number}\n")
+        except OSError:
+            pass
+
     # A handler, not SIG_IGN: a child process starts with the default action.
     for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-        _ = signal.signal(number, ignore_group_signal)
+        _ = signal.signal(number, record_group_signal)
 
 
 def stop_when_parent_exits(parent: int) -> None:
@@ -340,8 +356,9 @@ def main() -> int:
             sources.record(started)
             _ = reply.write(b"".join(os.fsencode(value) + b"\0" for value in result))
             reply.flush()
-    if len(sys.argv) == 2:
+    if marker := signal_marker():
         Path(sys.argv[1]).unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
     return 0
 
 

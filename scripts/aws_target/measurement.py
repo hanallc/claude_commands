@@ -14,7 +14,7 @@ from scripts.aws_target.ledger import ChargeRead as ChargeRead, read_charge as r
 from scripts.aws_target.config import MeasurementUnavailable as MeasurementUnavailable, SpendingSettings, read_settings
 from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib import conf
-from scripts.mac_test import mac_test
+from scripts.mac_test.claim_state import read_json_object
 
 
 @dataclass(frozen=True)
@@ -85,7 +85,7 @@ def read_measurement(settings_path: Path, directory: Path, now: int, *,
     if isinstance(status, MeasurementUnavailable):
         return status
     try:
-        go_live_row = mac_test.read_json_object(directory / 'go-live.json')
+        go_live_row = read_json_object(directory / 'go-live.json')
         go_live = ledger.instant(go_live_row, 'at') if go_live_row is not None else MeasurementUnavailable('go-live time is not recorded')
         readings = tuple(read_charge(path) for path in sorted((directory / 'charges').glob('*.json')))
         return AwsMeasurement(status.permission, status.costs, status.events,
@@ -98,11 +98,10 @@ def charge_period_day(_settings: SpendingSettings, now: int) -> date:
     return ledger.charge_period_day(now)
 
 
-def read_charges(settings_path: Path, directory: Path, now: int, fetch: Callable[[int, int], Sequence[ChargeRead]], *,
-                 after_failure: ledger.AfterFailedRead = ledger.AfterFailedRead.REUSE_LAST_GOOD
-                 ) -> ChargeRead | MeasurementUnavailable:
+def read_charges(settings_path: Path, directory: Path, now: int,
+                 fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
     """Read charges through the ledger's schedule and recovery lock."""
-    return ledger.CostLedger(directory).refresh_charges(settings_path, now, fetch, after_failure=after_failure)
+    return ledger.CostLedger(directory).refresh_charges(settings_path, now, fetch)
 
 
 def number(value: object) -> Decimal:

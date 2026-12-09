@@ -1,4 +1,4 @@
-"""The use record of a remote gate run: vCPU count, memory use, pid, AWS region and Spot retry.
+"""The use record of a remote gate run: vCPU count, memory use, pid, AWS region, Spot retry and box CPU.
 
 The guest gate on the Mac and the AWS gate write the record beside the placement sidecar.
 The admission service reads it for each guest and scaler row on the Builds page.
@@ -63,14 +63,27 @@ class SpotRetry:
 
 
 @dataclass(frozen=True)
+class CpuNotReported:
+    """The remote run reported no CPU sample: its box has not pushed a log yet, or the record is older."""
+
+
+@dataclass(frozen=True)
+class BoxCpu:
+    """The busy percent of the whole box in its newest sample, and the mean of all its samples."""
+    now: float
+    average: float
+
+
+@dataclass(frozen=True)
 class RemoteUse:
-    """The remote run reported this vCPU count, memory use in bytes, pid, AWS region and Spot retry at this time."""
+    """The remote run reported this vCPU count, memory use in bytes, pid, AWS region, Spot retry and CPU at this time."""
     vcpus: int | UnknownVcpus
     used: int | UnknownUse
     pid: int | PidNotReported
     at: float
     region: str | RegionNotReported = RegionNotReported()
     spot: SpotRetry | NoSpotRetry = NoSpotRetry()
+    cpu: BoxCpu | CpuNotReported = CpuNotReported()
 
 
 @dataclass(frozen=True)

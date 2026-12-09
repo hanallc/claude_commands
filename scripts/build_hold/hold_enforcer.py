@@ -26,11 +26,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, cast
 
-from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold
-from scripts.build_queue import admission_protocol, admission_service, placement
-from scripts.aws_target import hana_placement
+from scripts.build_queue import admission_protocol, admission_service
 from scripts.build_targets import target_config
 from scripts.mac_test import claim_state
 from scripts.build_hold import override_guard
@@ -43,6 +41,7 @@ from scripts.buildlog import store
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
+from scripts.production.hold_words import WordsNotRecorded
 
 
 def ci_placement_lines(proc_root: Path) -> list[str]:
@@ -229,35 +228,6 @@ def remote_step_callers() -> frozenset[build_hold.ProcessIdentity] | build_hold.
     return frozenset(callers)
 
 
-def hana_remote_waiters(
-    target: target_config.SshTarget, claim: claim_state.HeldClaim, proc_root: Path,
-) -> frozenset[build_hold.ProcessIdentity]:
-    """Return exact Hana waiters without changing protection for live claims."""
-    try:
-        if (target.platform != 'linux'
-                or not isinstance(target_config.read_execution_transport(target), hana_placement.HanaControlTransport)):
-            return frozenset()
-        state = admission_service.read_state(store.root() / 'admission')
-        record = claim.record
-        key = execution_identity.attempt_key(record['episode'], record['attempt'])
-        saved = state.assignments.get(key)
-        if (saved is None or state.current_assignments.get(record['episode']) != key
-                or not isinstance(saved.state, placement.CurrentAssignment)):
-            return frozenset()
-        assignment = saved.assignment
-        if (assignment.destination.target != target.name or assignment.destination.scope != claim.scope
-                or record['claim_id'] != execution_identity.assigned_claim_id(assignment.episode, assignment.attempt)
-                or record['submitting_session'] != claim_state.session_id(assignment.session)):
-            return frozenset()
-        coordinator = build_hold.ProcessIdentity(assignment.owner.pid, assignment.owner.start_time)
-        if (assignment.owner.host == store.host_name()
-                and build_hold.process_start_time(coordinator.pid, proc_root) == coordinator.start_time):
-            return frozenset({build_hold.ProcessIdentity(record['pid'], record['proc_start']), coordinator})
-    except (OSError, ValueError):
-        pass
-    return frozenset()
-
-
 def claimed_processes(proc_root: Path = build_hold.PROC_ROOT) -> build_hold.LiveClaims | build_hold.ClaimsUnreadable:
     """Read local claim and step records without contacting the Mac or AWS.
 
@@ -267,7 +237,6 @@ def claimed_processes(proc_root: Path = build_hold.PROC_ROOT) -> build_hold.Live
     if isinstance(routed, build_hold.ClaimsUnreadable):
         return routed
     claimed: set[build_hold.ProcessIdentity] = set()
-    waiters: set[build_hold.ProcessIdentity] = set()
     try:
         for target in target_config.read_targets():
             if not isinstance(target, target_config.SshTarget):
@@ -277,12 +246,11 @@ def claimed_processes(proc_root: Path = build_hold.PROC_ROOT) -> build_hold.Live
                 identity = build_hold.ProcessIdentity(claim.record["pid"], claim.record["proc_start"])
                 if build_hold.process_start_time(identity.pid, proc_root) == identity.start_time:
                     claimed.add(identity)
-                    waiters.update(hana_remote_waiters(target, claim, proc_root))
     except claim_state.ClaimStateUnreadable as error:
         return build_hold.ClaimsUnreadable(f"{error.path}: {error}")
     except target_config.ConfigError as error:
         return build_hold.ClaimsUnreadable(str(error))
-    return build_hold.LiveClaims(frozenset(claimed | routed | waiters), routed - claimed - waiters, frozenset(waiters))
+    return build_hold.LiveClaims(frozenset(claimed | routed), routed - claimed)
 
 
 def holds_claim(
@@ -329,8 +297,7 @@ def classify_drain_runs(
         family = [item for item in processes.values()
                   if item.identity == process.identity or process in ancestors[item.identity.pid]]
         identities = {item.identity for item in (*family, *ancestors[process.identity.pid])}
-        reason = ("remote waiter" if holds_claim(process, processes, claimed.remote_waiters) else
-                  "cargo child" if any(build_hold.audit_command(item) in build_hold.CARGO_COMMANDS
+        reason = ("cargo child" if any(build_hold.audit_command(item) in build_hold.CARGO_COMMANDS
                                         for item in family) else
                   "admission reservation" if identities & admitted else
                   "Mac or AWS claim" if holds_claim(process, processes, claimed.identities - claimed.routed) else "")
@@ -358,7 +325,7 @@ def drain_identities(
         print(f"{error}; the drain keeps every outermost gate and reads runs from BUILDLOG_RUN", file=sys.stderr)
         admission = AdmissionUnreadable(str(error))
     holder = build_hold.Holder(identity.name, datetime.now(timezone.utc), "drain",
-                               build_hold.UnknownReleaseEta(), identity.key)
+                               build_hold.UnknownReleaseEta(), identity.key, words=WordsNotRecorded())
     claims = claimed_processes(proc_root)
     claimed: frozenset[build_hold.ProcessIdentity] = (
         claims.identities if isinstance(claims, build_hold.LiveClaims) else frozenset())
@@ -753,45 +720,43 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def overdue_notice_path(directory: Path, key: str, since: datetime, release: datetime) -> Path:
-    """Identify one notice by its holder, hold start, and release instant."""
-    hold_id = hashlib.sha256(json.dumps([key, since.isoformat(), release.isoformat()]).encode()).hexdigest()
-    return directory / "overdue-notices" / f"{hold_id}.json"
+def end_release(holder_directory: Path, key: str, now: datetime) -> str:
+    """Release one hold only when its end time is at or before `now`."""
+    return build_hold.release_cycle(holder_directory, key, ended_by=now)
 
 
-def send_overdue_notices(
-    holders: Sequence[build_hold.Holder], directory: Path, retry_after: dict[Path, datetime], *,
-    sent: set[Path],
+def end_holds_at_end_time(
+    holders: Sequence[build_hold.Holder], holder_directory: Path, retry_after: dict[str, datetime], *,
+    release: Callable[[Path, str, datetime], str],
     send: Callable[[str, str], build_hold.HolderMessageSent | build_hold.HolderMessageFailed],
     clock: Callable[[], datetime],
 ) -> None:
-    """Attempt at most one overdue notice per pass and retry failures after 60 seconds."""
+    """End each hold at its stated end time and tell its holder. Retry a failed release after 60 seconds."""
     now = clock()
     for holder in holders:
-        release = holder.release
-        if not build_hold.release_overdue(release, now) or not isinstance(release, build_hold.KnownReleaseEta):
-            continue
-        path = overdue_notice_path(directory, holder.key, holder.since, release.at)
-        if path in sent or path.exists() or (path in retry_after and now < retry_after[path]):
+        end = holder.release
+        if (not isinstance(end, build_hold.KnownReleaseEta) or not build_hold.release_overdue(end, now)
+                or (holder.key in retry_after and now < retry_after[holder.key])):
             continue
         try:
-            text = (f"Your natedev hold for {holder.purpose} is overdue. "
-                    f"Its release time is {build_hold.release_eta_text(release)}. The hold stays in force. "
-                    "Use /build:hold release, or a new clear or drain with a later --release-eta.")
-            result = send(holder.key, text)
-        except Exception as error:
-            result = build_hold.HolderMessageFailed(str(error))
-        if isinstance(result, build_hold.HolderMessageFailed):
-            retry_after[path] = clock() + timedelta(seconds=60)
-            line = " ".join(f"build_hold: could not tell {holder.name}: {result.reason}".splitlines())
+            result = release(holder_directory, holder.key, now)
+        except (OSError, ValueError) as error:
+            retry_after[holder.key] = now + timedelta(seconds=60)
+            line = " ".join(f"build_hold: could not end the hold of {holder.name}: {error}".splitlines())
             print(line, file=sys.stderr, flush=True)
-            return
-        sent.add(path)
+            continue
+        _ = retry_after.pop(holder.key, None)
+        if not result.startswith("released"):
+            continue
         try:
-            write_text_atomic(path, json.dumps({"sent_at": now.isoformat()}) + "\n")
-        except OSError as error:
-            print(f"build_hold: could not save overdue notice: {error}", file=sys.stderr, flush=True)
-        return
+            text = (f"Your natedev hold for {holder.purpose} ended at its end time "
+                    + f"{build_hold.release_eta_text(end)}. New natedev work may start.")
+            sent = send(holder.key, text)
+        except Exception as error:
+            sent = build_hold.HolderMessageFailed(str(error))
+        if isinstance(sent, build_hold.HolderMessageFailed):
+            line = " ".join(f"build_hold: could not tell {holder.name}: {sent.reason}".splitlines())
+            print(line, file=sys.stderr, flush=True)
 
 
 def record_clear_cutoff(identity: build_hold.HolderIdentity, since: datetime) -> None:
@@ -1292,6 +1257,7 @@ def run(
     stopper: StopBuildsAndTests, sleep: Callable[[float], None] = time.sleep,
     cgroup_root: Path = build_hold.SYSTEM_CGROUP_ROOT,
     send: Callable[[str, str], build_hold.HolderMessageSent | build_hold.HolderMessageFailed] = build_hold.send_holder_message,
+    release: Callable[[Path, str, datetime], str] = end_release,
     clock: Callable[[], datetime] = utc_now,
 ) -> int:
     override_guard.require_shared_state_write(
@@ -1305,14 +1271,17 @@ def run(
             return 0
         claims_unreadable = False
         cleared: set[build_hold.ProcessIdentity] = set()
-        retry_after: dict[Path, datetime] = {}
-        sent: set[Path] = set()
+        # The former overdue notice kept its records here.
+        shutil.rmtree(directory / "overdue-notices", ignore_errors=True)
+        retry_after: dict[str, datetime] = {}
         while True:
             holders = build_hold.home_holds(holder_directory).in_force
             if not holders:
-                shutil.rmtree(directory / "overdue-notices", ignore_errors=True)
                 return 0
-            send_overdue_notices(holders, directory, retry_after, sent=sent, send=send, clock=clock)
+            end_holds_at_end_time(holders, holder_directory, retry_after, release=release, send=send, clock=clock)
+            holders = build_hold.home_holds(holder_directory).in_force
+            if not holders:
+                return 0
             processes = read_processes(proc_root, uid, cgroup_root)
             claims = claimed_processes(proc_root)
             if isinstance(claims, build_hold.ClaimsUnreadable):
@@ -1334,7 +1303,6 @@ def run(
                     # Recheck the holder set in case a release or another hold followed the table read.
                     current_holders = build_hold.home_holds(holder_directory).in_force
                     if not current_holders:
-                        shutil.rmtree(directory / "overdue-notices", ignore_errors=True)
                         return 0
                     current = decision if current_holders == holders else next(
                         item for item in decide_builds(processes, current_holders, uid, enforcer_pid, claimed)

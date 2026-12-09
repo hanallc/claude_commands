@@ -56,6 +56,30 @@ def setUpModule() -> None:
 
 @final
 class MergeCheckpointTests(MergeCheckpointFixture):
+    def test_checkpoint_promotes_from_the_enrolled_integration_checkout(self) -> None:
+        _ = self.git("switch", "--detach", "main", cwd=self.promote)
+        _ = self.git("switch", "main")
+        integration = self.root / "integration"
+        _ = self.git("worktree", "add", str(integration), "production")
+        self.promotions = str(self.checkout)
+        self.production_doc()
+        live_doc = self.checkout / "docs/plans/example-production-live.md"
+        self.write(self.checkout, str(live_doc.relative_to(self.checkout)),
+                   self.doc.read_text() + f"- **Merge checkout:** `{integration}`\n")
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+            owner = showrunners.owner_for("example")
+            _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), live_doc))
+        checkpoint = self.checkpoint()
+
+        result = self.run_checkpoint(checkpoint).process
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tip = self.git("rev-parse", "HEAD", cwd=integration)
+        self.assertEqual(tip, self.git("rev-parse", "production", cwd=self.origin), result.stdout)
+        self.assertEqual(self.git("rev-parse", f"{tip}^2"), checkpoint)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+        self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+
     def test_behavior_refusal_keeps_live_main_and_its_worktree(self) -> None:
         path = "test_promotion.py"
         original = "def test_fixture():\n    assert 1\n"
@@ -103,6 +127,25 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 approval=promotion.CollectedCi(self.doc), label="fixture", local_only=True)
         self.assertEqual(result, promotion.PublishedMain(tip))
         self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), tip)
+
+        with self.subTest(change="live configuration"):
+            self.write(self.checkout, "config/live_settings.conf", "readers=user_zone:aws-page\n")
+            self.write(self.checkout, "config/user_zone.conf", "zone=UTC\n")
+            _ = self.git("add", "config", cwd=self.checkout)
+            _ = self.git("commit", "-m", "Change the zone", cwd=self.checkout)
+            _ = self.git("push", "origin", "production", cwd=self.checkout)
+            target = self.git("rev-parse", "HEAD", cwd=self.checkout)
+            _ = self.git("fetch", "origin", "production", cwd=self.promote)
+
+            def launch(reader: str) -> None:
+                self.assertEqual(reader, "aws-page")
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), target)
+                self.assertEqual((self.promote / "config/user_zone.conf").read_text(), "zone=UTC\n")
+
+            with (mock.patch.dict(os.environ, {**self.env, "CONF_DIR": str(self.promote / "config")}, clear=True),
+                  mock.patch.object(main_publish, "launch_reader", side_effect=launch) as start):
+                promotion.ApprovedPromotion(target).install(self.promote, tip)
+            start.assert_called_once_with("aws-page")
 
     def test_standard_promotion_holds_a_tip_with_a_workflow_and_no_ci_record(self) -> None:
         workflow = ".github/workflows/ci.yml"
@@ -687,6 +730,52 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         merged = self.git("rev-parse", "HEAD", cwd=repo)
         self.assertFalse(merge_checkpoint.settings_commits_only(repo, merged, outside))
 
+    def test_retained_green_rerun_checks_main_before_publication(self) -> None:
+        for settings_only in (True, False):
+            with self.subTest(settings_only=settings_only):
+                fixture = MergeCheckpointTests("runTest")
+                try:
+                    fixture.setUp()
+                    fixture.assert_retained_green_rerun(settings_only=settings_only)
+                finally:
+                    self.assertTrue(fixture.doCleanups())
+
+    def assert_retained_green_rerun(self, *, settings_only: bool) -> None:
+        showrunner = self.showrunner_state()
+        checkpoint = self.checkpoint()
+        self.executable(self.bin / "checkpoint-test", STUB + r'''
+import subprocess
+tested = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=TEST_HANG_GUARD_SECS)
+with (state / "tested-tips").open("a") as output:
+    output.write(tested)
+''')
+        with mock.patch.object(merge_checkpoint, "publish_checkpoint", side_effect=checkpoint_gate.Stop(
+                "push", "failed", "fixture push stopped", "retry")):
+            stopped = self.run_checkpoint(checkpoint).process
+        self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
+        green, = (self.state / "tested-tips").read_text().splitlines()
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), green)
+        self.assertEqual(self.showrunner_state(), showrunner)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), showrunner.head)
+        if settings_only:
+            main = self.push_main_change("config/alpha.conf", "limit=2\n", "tune(alpha): limit=2")
+        else:
+            main = self.push_main_change("src/main-fix.txt", "main fix\n")
+
+        resumed = self.run_checkpoint(checkpoint).process
+
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertIn(f"test: ok — a test run ended green on {green}", resumed.stdout)
+        tested = (self.state / "tested-tips").read_text().splitlines()
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        if settings_only:
+            self.assertIn("main moved only by settings commits", resumed.stdout)
+            self.assertEqual(tested, [green])
+        else:
+            self.assertEqual(tested, [green, tip])
+        self.assertEqual(self.git("show", "-s", "--format=%P", tip).split(), [green, main])
+        self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+
     def test_handoff_retest_blocks_main_push_until_promotion_finishes(self) -> None:
         self.promotions = str(self.promote)
         self.production_doc()
@@ -783,9 +872,9 @@ with lock.open("a") as held:
             self.assert_main_push_lock_available()
             return original_tests(request, paths, merge_head)
 
-        def push(production: Production, may_undo: bool) -> str:
+        def push(production: ProductionDocument, tested_tip: str) -> str:
             started.append(time.monotonic())
-            return original_push(production, may_undo)
+            return original_push(production, tested_tip)
 
         def promote_with_contender(checkout: Path, branch: str, approved: promotion.ApprovedPromotion) -> (
                 merge_checkpoint.PromotionAlreadyAtTip | merge_checkpoint.PromotionOriginPushed |
@@ -1056,16 +1145,19 @@ with lock.open("a") as held:
                 _ = self.git("update-ref", "-d", f"refs/remotes/origin/{branch}", cwd=checkout)
             self.assertEqual(self.git("for-each-ref", "refs/remotes/origin/production", "refs/remotes/origin/main", cwd=checkout), "")
 
-        def prepare_without_refs(production: ProductionDocument, merge_head: str, *, published_tip: str = "") -> tuple[str, ...]:
+        def prepare_without_refs(
+            production: ProductionDocument, merge_head: str, *, published_tip: str = "",
+            batch_checkout: merge_checkpoint.BatchGateRun | merge_checkpoint.NoBatchGateRun = merge_checkpoint.NO_BATCH_GATE_RUN,
+        ) -> tuple[str, ...]:
             remove_origin_refs(production.checkout)
             missing_at.append("prepare")
-            return original_prepare(production, merge_head, published_tip=published_tip)
+            return original_prepare(production, merge_head, published_tip=published_tip, batch_checkout=batch_checkout)
 
-        def push_without_refs(production: ProductionDocument, may_undo: bool) -> str:
+        def push_without_refs(production: ProductionDocument, tested_tip: str) -> str:
             _ = self.git("update-ref", "-d", "refs/remotes/origin/production", cwd=production.checkout)
             self.assertEqual(self.git("for-each-ref", "refs/remotes/origin/production", cwd=production.checkout), "")
             missing_at.append("push")
-            return original_push(production, may_undo)
+            return original_push(production, tested_tip)
 
         def promote_without_refs(checkout: Path, branch: str, approved: promotion.ApprovedPromotion) -> (
                 merge_checkpoint.PromotionAlreadyAtTip | merge_checkpoint.PromotionOriginPushed |
@@ -1180,13 +1272,19 @@ with lock.open("a") as held:
         _ = config.write_text("# whole: 1..\nmac_pull_tries=3\n# range: 0..\nmac_pull_retry_seconds=0\n")
         self.env["CONF_DIR"] = str(Path(config).parent)
         self.promotions = str(self.promote) + ", mac " + str(self.root / "mac-installed")
-        self.production_doc()
+        review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
+        self.production_doc(change_review=review)
         self.executable(self.bin / "ssh", STUB.replace('if name == "ssh":\n',
             'if name == "ssh":\n'
             + '    calls = [json.loads(line) for line in (state / "events.jsonl").read_text().splitlines()]\n'
             + '    rc = "128" if sum(row["command"] == "ssh" for row in calls) == 1 else "0"\n'
             + '    (state / "mac-rc").write_text(rc)\n'))
-        result = self.run_checkpoint(self.checkpoint())
+        checkpoint = self.dated_checkpoint("checkpoint(alpha): retry Mac pull\n\n"
+                                           + "Change-Review: Mac pull retries | Promote a checkpoint | "
+                                           + "The Mac checkout has the checkpoint | image 012345abcdef")
+        result = self.run_checkpoint(checkpoint)
+        self.assertEqual([row["Change"] for row in change_review.pending(review)], ["Mac pull retries"],
+                         result.process.stdout + result.process.stderr)
         self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
         calls = self.events("ssh")
         self.assertEqual(len(calls), 2)

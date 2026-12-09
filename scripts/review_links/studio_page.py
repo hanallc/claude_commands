@@ -14,6 +14,10 @@ from scripts.review_links import change_page, page_frame, record_table
 
 PAGE_PATH = page_frame.STUDIO_PAGE_PATH
 TITLE = "The Studio"
+LIST_TABLE_START = '<table aria-label="The List">'
+LIST_END = '<!-- studio-list-end -->'
+DELTA_HEADER = "X-Studio-Delta"
+DELTA_MEDIA = "application/vnd.studio-delta+json"
 AVATAR_PATH = f"/{change_page.CONSOLE_FOLDER}/studio/avatars"
 # The All tab reads the folder "all"; each producer tab reads the folder named by its staff ID.
 FOLDER = re.compile(r"all|[0-9a-f-]{36}")
@@ -51,16 +55,21 @@ def pictures(root: Path, folder: str) -> tuple[str, ...]:
     return tuple(sorted(number for number, found in sizes.items() if found == set(SIZES)))
 
 
+def picture_html(root: Path, folder: str, keep: str, size: int) -> str:
+    """Show a random picture of the folder at this size, or return "" when the folder has none."""
+    numbers = pictures(root, folder)
+    if not numbers:
+        return ""
+    base = f"{AVATAR_PATH}/{folder}/{choice(numbers)}-"
+    sources = ", ".join(f"{base}{width}.webp {width}w" for width in SIZES)
+    return (f'<img data-keep-src="{html.escape(keep, quote=True)}" src="{base}128.webp"'
+            + f' srcset="{sources}" sizes="{size}px" width="{size}" height="{size}" alt="">')
+
+
 def tab_label(root: Path, chip: record_table.Chip) -> record_table.Chip:
     """Put a random picture, or the initial in a circle, above the chip name."""
-    folder = chip.value.removeprefix("staff:")
-    numbers = pictures(root, folder)
-    if numbers:
-        base = f"{AVATAR_PATH}/{folder}/{choice(numbers)}-"
-        sources = ", ".join(f"{base}{size}.webp {size}w" for size in SIZES)
-        picture = (f'<img data-keep-src="{html.escape(chip.value, quote=True)}" src="{base}128.webp"'
-                   + f' srcset="{sources}" sizes="88px" width="88" height="88" alt="">')
-    else:
+    picture = picture_html(root, chip.value.removeprefix("staff:"), chip.value, 88)
+    if not picture:
         initial = html.escape(html.unescape(chip.label_html)[:1].upper())
         picture = f'<span class="studio-initial" aria-hidden="true">{initial}</span>'
     return replace(chip, label_html=picture + f'<span class="studio-name">{chip.label_html}</span>')
@@ -69,8 +78,10 @@ def tab_label(root: Path, chip: record_table.Chip) -> record_table.Chip:
 def producer_ids(members: staff.StaffSnapshot, with_items: Iterable[the_list.ItemOwner]) -> set[the_list.ItemOwner]:
     """Include active producers that have no items."""
     producers = set(with_items)
-    producers.update(row.id for row in staff.active(members, "producer")
-                     if not isinstance(row.retirement, staff.RetiredProducer))
+    for producer in staff.active(members, "producer"):
+        row = page_frame.owner_row(members, producer.id)
+        if row is not None and not isinstance(row.retirement, staff.RetiredProducer):
+            producers.add(row.id)
     return producers
 
 
@@ -131,7 +142,290 @@ letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
 .list-top-meta small{color:var(--ink-3);font-size:12px}
 .list-top-flag{width:14px;height:14px;fill:currentColor;flex:none}
 .list-top-mark{display:inline-flex;vertical-align:-2px;margin-right:4px;color:var(--warning)}
+/* List 1103: the view switch at the right end of the Live status row (morty, Dec 1), so the frozen top stays short.
+   The Org chart view hides the List, its tabs and its filters. */
+.studio-view{display:inline-flex;justify-self:end;padding:2px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.studio-view button{height:26px;margin:0;padding:0 12px;border:0;border-radius:7px;background:none;font-size:14px;font-weight:500;
+color:var(--ink-2)}
+.studio-view button[aria-pressed=true]{background:var(--filter-selected-bg);color:var(--filter-selected-ink,var(--ink));font-weight:600}
+body[data-studio-active-view=org-chart] :is([data-list]>:not(.page-top),[data-page-top-controls]){display:none}
+[data-org-view]{margin-top:16px}
+@media(width > 640px){
+[data-list]>.page-top{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:12px;align-items:center}
+[data-list]>.page-top>*{grid-column:1/-1}
+[data-list]>.page-top>.page-status{grid-column:1}
+[data-list]>.page-top>.studio-view{grid-column:2}
+}
+@media(max-width:640px){.studio-view{margin-bottom:20px}}
+[data-org-view][hidden]{display:none}
+.org-failure{color:var(--ink-2)}
+/* Each column takes the room its names need; a narrow page puts the columns on more lines. */
+.org-chart{display:flex;flex-wrap:wrap;border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
+.org-col{flex:1 1 auto;min-width:max-content;padding:14px 4px 16px;box-shadow:-1px 0 0 var(--line)}
+@media(max-width:900px){.org-chart{flex-wrap:wrap}.org-col{min-width:200px;box-shadow:-1px -1px 0 var(--line)}}
+/* The page buttons are 44 px high; the chart and the queue use the small quiet buttons of the approved picture. */
+[data-org-view] button{min-height:0}
+.org-chart button{font:inherit;margin:0;color:inherit}
+.org-producer{display:flex;align-items:center;gap:12px;width:100%;padding:4px;border:0;border-radius:10px;background:none;text-align:left}
+.org-producer img,.org-picture{flex:none;display:grid;place-items:center;width:56px;height:56px;border-radius:50%;object-fit:cover;
+box-shadow:0 0 0 1px var(--line);background:var(--hover);font-size:22px;font-weight:600;color:var(--ink-2)}
+.org-none .org-picture{background:none;box-shadow:none;border:1px dashed var(--line)}
+.org-producer .org-name{display:block;font-size:15px;font-weight:600;line-height:21px}
+.org-none .org-name{color:var(--ink-2)}
+.org-producer .org-count{display:block;font-size:13px;line-height:19px;color:var(--ink-3);font-variant-numeric:tabular-nums}
+.org-tree{list-style:none;margin:0;padding:0 0 0 12px}
+.org-col>.org-tree{margin:6px 0 0 14px;padding-left:12px}
+.org-node+.org-tree{margin-left:17px}
+.org-tree>li{position:relative}
+.org-tree>li::before{content:"";position:absolute;left:-12px;top:0;width:10px;height:18px;border:solid var(--line);
+border-width:0 0 1px 1px;border-bottom-left-radius:7px}
+.org-tree>li:not(:last-child)::after{content:"";position:absolute;left:-12px;top:0;bottom:0;border-left:1px solid var(--line)}
+.org-tree .org-tree>li::before{height:15px}
+.org-node{display:flex;align-items:center;gap:6px;width:100%;height:36px;padding:0 6px 0 4px;border:0;border-radius:8px;
+background:none;font-size:14px;text-align:left}
+.org-tree .org-tree .org-node{height:30px;font-size:13px}
+.org-initial{flex:none;display:grid;place-items:center;width:26px;height:26px;border-radius:50%;background:var(--hover);
+font-size:12px;font-weight:600;line-height:1;color:var(--ink-2)}
+.org-tree .org-tree .org-initial{width:20px;height:20px;font-size:10.5px}
+.org-node .org-name{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.org-showrunner .org-name{font-weight:600}
+.org-node .org-count{font-size:13px;font-variant-numeric:tabular-nums;color:var(--ink-2)}
+.org-node .org-count.zero{color:var(--ink-3)}
+:is(.org-node,.org-producer):hover{background:var(--hover)}
+:is(.org-node,.org-producer)[aria-expanded=true]{background:color-mix(in srgb,var(--accent) 20%,var(--card));
+box-shadow:inset 0 0 0 1px var(--accent)}
+.org-node[aria-expanded=true] .org-count{color:var(--ink);font-weight:600}
+:is(.org-node[aria-expanded=true],.org-queue-head) .org-initial{background:var(--accent);color:#fff}
+.org-queue{position:relative;margin-top:16px;border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
+/* The blue bar runs along the full height of the open queue, above the row backgrounds. */
+.org-queue::before{content:"";position:absolute;inset:0 auto 0 0;z-index:1;width:3px;background:var(--accent);pointer-events:none}
+.org-queue-head{display:flex;align-items:center;gap:9px;min-height:52px;padding:0 20px;border-bottom:1px solid var(--line);
+background:var(--hover)}
+.org-queue-head img{width:26px;height:26px;border-radius:50%;object-fit:cover}
+.org-fold{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;margin:0 0 0 -6px;padding:0;border:0;
+border-radius:5px;background:none;color:var(--ink)}
+.org-fold svg{width:14px;height:14px}
+.org-queue-head b{font-size:15px;font-weight:600}
+.org-queue-head small{font-size:13px;color:var(--ink-3);font-variant-numeric:tabular-nums}
+.org-queue-error{margin:0 0 0 auto;color:light-dark(#b42323,#ff7070);font-size:13px}
+.org-part{margin:0;padding:0}
+.org-part>header{display:flex;align-items:center;gap:7px;height:42px;padding:0 20px;border-bottom:1px solid var(--line);
+font-size:13px;line-height:1}
+.org-part+.org-part>header{border-top:1px solid var(--line);margin-top:-1px}
+.org-part h3{margin:0;font-size:13px;font-weight:600;color:var(--ink-2)}
+.org-n{font-variant-numeric:tabular-nums;color:var(--ink-3)}
+.org-eta-head{margin-left:auto;width:124px;font-size:12px;color:var(--ink-3)}
+.org-part ol{list-style:none;margin:0;padding:0}
+.org-row{display:grid;grid-template-columns:50px 56px 64px minmax(0,1fr) auto;column-gap:8px;align-items:center;min-height:44px;
+padding:0 20px;border-bottom:1px solid var(--line);background:var(--card)}
+.org-part:last-child .org-row:last-child{border-bottom:0}
+.org-lead{display:flex;align-items:center;gap:8px}
+.org-grip{display:inline-flex;align-items:center;justify-content:center;width:18px;height:28px;margin:0 0 0 -5px;padding:0;border:0;
+border-radius:5px;background:none;color:var(--ink-3);cursor:grab;touch-action:none}
+.org-grip svg{width:10px;height:16px;fill:currentColor}
+.org-place{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}
+.org-num{color:var(--working,#5aa8ff);font-weight:600;font-variant-numeric:tabular-nums;text-decoration:none}
+.org-num:hover{text-decoration:underline}
+.org-by{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.org-item{display:flex;align-items:center;gap:8px;min-width:0}
+.org-item .list-type{display:inline-flex}.org-item .list-type svg{width:16px;height:16px}
+.org-item .list-top-mark{margin:0}
+.org-title{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.org-item .list-state{flex:none;height:20px;padding:0 8px;font-size:11.5px}
+.org-end{display:flex;gap:6px;min-width:124px}
+.org-eta{font-size:13px;font-variant-numeric:tabular-nums;color:var(--ink-2);white-space:nowrap}
+.org-end button{display:inline-flex;align-items:center;height:28px;margin:0;padding:0 10px;border:1px solid var(--line);
+border-radius:7px;background:transparent;font-size:13px;font-weight:500;line-height:1;color:var(--ink-2);white-space:nowrap}
+.org-end button:hover{background:var(--hover);color:var(--ink)}
+.org-row[aria-busy=true]{opacity:.6}
+.org-parked>:not(.org-lead),.org-parked .org-place{opacity:.45}
+.org-slot{position:relative;border-bottom:1px solid var(--line)}
+.org-slot::before{content:"";position:absolute;inset:4px 12px;border:1px dashed color-mix(in srgb,var(--accent) 70%,var(--line));
+border-radius:8px;background:color-mix(in srgb,var(--accent) 7%,transparent)}
+.org-row.org-held{position:fixed;box-sizing:border-box;z-index:20;min-height:42px;border:1px solid var(--accent);border-radius:10px;background:var(--hover);
+box-shadow:0 8px 16px rgb(0 0 0/.42),0 1px 3px rgb(0 0 0/.4);cursor:grabbing;pointer-events:none}
+.org-row.org-held .org-grip{color:var(--accent)}
+.org-empty{margin:0;padding:14px 20px;color:var(--ink-3)}
+@media(max-width:640px){
+.org-row{grid-template-columns:44px 52px minmax(0,1fr);row-gap:4px;padding:8px 16px}
+.org-item,.org-end{grid-column:1/-1}
+.org-end{min-width:0;flex-wrap:wrap}
+.org-eta-head{display:none}
+}
 </style>'''
+
+VIEWS = (("list", "List"), ("org-chart", "Org chart"))
+VIEW_KEY = "studio-view"
+# The Studio path reads the chart with ?org-chart=1 and the open queue with &person=<staff id>.
+CHART_QUERY = "org-chart"
+PERSON_QUERY = "person"
+
+
+def view_switch() -> str:
+    """The List and Org chart buttons. The saved view applies before the List shows, so the page does not flash."""
+    buttons = ''.join(f'<button type="button" data-studio-view-button="{view}" aria-pressed="{str(view == "list").lower()}">'
+                      + f'{label}</button>' for view, label in VIEWS)
+    return ('<div class="studio-view" role="group" aria-label="View" data-studio-view>' + buttons + '</div>'
+            + "<script>(()=>{const node=document.currentScript.previousElementSibling;let view='list';"
+            + f"try{{view=localStorage.getItem('{VIEW_KEY}')==='org-chart' ? 'org-chart' : 'list';}}catch(_){{}}"
+            + "document.body.dataset.studioActiveView=view;"
+            + "for(const button of node.children) button.setAttribute('aria-pressed',String(button.dataset.studioViewButton===view));"
+            + "})();</script>")
+
+
+# The org chart lives outside the List, so a List refresh does not replace it.
+ORG_VIEW = '<section data-org-view aria-label="Org chart" hidden></section>'
+
+ORG_SCRIPT = f'''
+/* List 1103: the org chart view and the queue of one person. */
+const orgSwitch=document.querySelector('[data-studio-view]');
+const orgView=document.querySelector('[data-org-view]');
+if(orgSwitch && orgView){{
+ let orgPerson='';
+ try{{orgPerson=localStorage.getItem('studio-org-person') || '';}}catch(_){{}}
+ let orgRead=0,orgTimer=0,orgDrag=null,orgSaves=0,orgFailure='';
+ const orgShown=()=>document.body.dataset.studioActiveView==='org-chart';
+ const orgSeconds=()=>Number(content.dataset.refreshSeconds) || 30;
+ function showStudioView(view){{
+  if(document.body.dataset.studioActiveView!==view) document.body.dataset.studioActiveView=view;
+  for(const button of orgSwitch.children) button.setAttribute('aria-pressed',String(button.dataset.studioViewButton===view));
+  orgView.hidden=view!=='org-chart';
+  try{{localStorage.setItem('{VIEW_KEY}',view);}}catch(_){{}}
+  clearTimeout(orgTimer);
+  if(view==='org-chart') void loadOrgChart();
+ }}
+ function orgFocus(){{
+  const node=document.activeElement;
+  if(!node || !orgView.contains(node)) return '';
+  const row=node.closest('[data-org-row]');
+  if(row && node.matches('[data-org-grip]')) return '[data-org-row="'+CSS.escape(row.dataset.orgRow)+'"] [data-org-grip]';
+  if(node.matches('[data-org-person]')) return '[data-org-person="'+CSS.escape(node.dataset.orgPerson)+'"]';
+  return node.matches('[data-org-fold]') ? '[data-org-fold]' : '';
+ }}
+ function applyOrgChart(markup){{
+  const focus=orgFocus();
+  const template=document.createElement('template');template.innerHTML=markup;
+  for(const picture of orgView.querySelectorAll('img[data-keep-src]')){{
+   const next=template.content.querySelector('img[data-keep-src="'+CSS.escape(picture.dataset.keepSrc)+'"]');
+   for(const name of ['src','srcset']) next?.setAttribute(name,picture.getAttribute(name));
+  }}
+  orgView.replaceChildren(template.content);
+  orgError(orgFailure);
+  if(focus) orgView.querySelector(focus)?.focus();
+ }}
+ async function loadOrgChart(){{
+  clearTimeout(orgTimer);
+  const read=++orgRead;
+  const query=new URLSearchParams({{'{CHART_QUERY}':'1'}});
+  if(orgPerson) query.set('{PERSON_QUERY}',orgPerson);
+  try{{
+   const response=await fetch(actionPath+'?'+query,{{cache:'no-store',signal:listRequestSignal()}});
+   if(!response.ok) throw new Error('HTTP '+response.status);
+   const markup=await response.text();
+   if(read===orgRead && !orgDrag && !orgSaves && orgShown()) applyOrgChart(markup);
+  }}catch(_){{
+   if(read===orgRead && !orgView.firstElementChild)
+    orgView.innerHTML='<p class="org-failure" role="status">The org chart could not be read. It tries again.</p>';
+  }}finally{{
+   if(read===orgRead && orgShown()) orgTimer=setTimeout(()=>{{
+    if(orgDrag || orgSaves) orgTimer=setTimeout(loadOrgChart,1000); else void loadOrgChart();
+   }},orgSeconds()*1000);
+  }}
+ }}
+ function openOrgPerson(person){{
+  orgPerson=person;
+  orgFailure='';
+  try{{localStorage.setItem('studio-org-person',person);}}catch(_){{}}
+  for(const node of orgView.querySelectorAll('[data-org-person]'))
+   node.setAttribute('aria-expanded',String(node.dataset.orgPerson===person));
+  if(!person) orgView.querySelector('.org-queue')?.remove();
+  void loadOrgChart();
+ }}
+ function orgPlaces(list){{
+  list.querySelectorAll('.org-place').forEach((place,index)=>{{place.textContent=String(index+1);}});
+ }}
+ // A failed save keeps its reason in the queue head over the next reads, until a save works or the queue closes.
+ function orgError(message){{
+  orgFailure=message;
+  const line=orgView.querySelector('[data-org-error]');
+  if(!line) return;
+  line.textContent=message;line.hidden=!message;
+ }}
+ async function saveQueue(row,action,words=''){{
+  const {{key,request,token}}=row.dataset;
+  if(!key) return;
+  const [keeper,id]=key.split('/');
+  const body=new URLSearchParams({{keeper,id,request:freshListRequest(request),token,action,words,until:''}});
+  orgSaves++;
+  row.setAttribute('aria-busy','true');
+  for(const button of row.querySelectorAll('[data-org-action]')) button.disabled=true;
+  try{{await postListEdit(body,'The queue could not be saved. Try again.');orgError('');}}
+  catch(error){{orgError(error.message);}}
+  finally{{orgSaves--;void loadOrgChart();}}
+ }}
+ orgSwitch.addEventListener('click',event=>{{
+  const button=event.target.closest('[data-studio-view-button]');
+  if(button) showStudioView(button.dataset.studioViewButton);
+ }});
+ orgView.addEventListener('click',event=>{{
+  const person=event.target.closest('[data-org-person]');
+  if(person){{openOrgPerson(person.getAttribute('aria-expanded')==='true' ? '' : person.dataset.orgPerson);return;}}
+  if(event.target.closest('[data-org-fold]')){{openOrgPerson('');return;}}
+  const action=event.target.closest('[data-org-action]');
+  if(action){{void saveQueue(action.closest('[data-org-row]'),action.dataset.orgAction);return;}}
+  // An item number opens the item in the List view.
+  if(event.target.closest('.org-num[href]')) showStudioView('list');
+ }});
+ function moveQueued(row){{
+  const after=row.nextElementSibling;
+  orgPlaces(row.parentElement);
+  void saveQueue(row,'queue-move',after?.dataset.orgRow || '');
+ }}
+ orgView.addEventListener('keydown',event=>{{
+  const grip=event.target.closest('[data-org-grip]');
+  if(!grip || !['ArrowUp','ArrowDown'].includes(event.key) || orgSaves) return;
+  event.preventDefault();
+  const row=grip.closest('[data-org-row]');
+  const other=event.key==='ArrowUp' ? row.previousElementSibling : row.nextElementSibling;
+  if(!other) return;
+  if(event.key==='ArrowUp') other.before(row); else other.after(row);
+  grip.focus();
+  moveQueued(row);
+ }});
+ orgView.addEventListener('pointerdown',event=>{{
+  const grip=event.target.closest('[data-org-grip]');
+  if(!grip || event.button!==0 || orgDrag || orgSaves) return;
+  event.preventDefault();
+  const row=grip.closest('[data-org-row]'),box=row.getBoundingClientRect();
+  const slot=document.createElement('li');slot.className='org-slot';slot.style.height=box.height+'px';
+  row.before(slot);
+  row.classList.add('org-held');
+  Object.assign(row.style,{{left:box.left+'px',width:box.width+'px',top:box.top+'px'}});
+  grip.setPointerCapture(event.pointerId);
+  orgDrag={{row,slot,grip,next:row.nextElementSibling,offset:event.clientY-box.top}};
+ }});
+ orgView.addEventListener('pointermove',event=>{{
+  if(!orgDrag) return;
+  const {{row,slot,offset}}=orgDrag;
+  row.style.top=(event.clientY-offset)+'px';
+  const rows=[...slot.parentElement.children].filter(node=>node!==row && node!==slot);
+  const below=rows.find(node=>{{const box=node.getBoundingClientRect();return event.clientY<box.top+box.height/2;}});
+  if(below) below.before(slot); else slot.parentElement.append(slot);
+ }});
+ function dropQueued(save){{
+  const {{row,slot,grip,next}}=orgDrag;
+  orgDrag=null;
+  row.classList.remove('org-held');row.removeAttribute('style');
+  slot.replaceWith(row);
+  grip.focus();
+  if(save && row.nextElementSibling!==next) moveQueued(row);
+  else if(next) next.before(row); else row.parentElement.append(row);
+ }}
+ orgView.addEventListener('pointerup',()=>{{if(orgDrag) dropQueued(true);}});
+ orgView.addEventListener('pointercancel',()=>{{if(orgDrag) dropQueued(false);}});
+ if(orgShown()) showStudioView('org-chart');
+}}
+'''
 
 def avatar(relative: str) -> bytes:
     """Read one picture below the avatar root. Raise FileNotFoundError for any other path."""

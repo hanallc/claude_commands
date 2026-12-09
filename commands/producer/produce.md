@@ -5,12 +5,13 @@ description: Run a producer role and coordinate its work.
 # Produce
 
 Load this command at startup and after compaction.
+Run `/top_priority` at startup and after compaction.
 Find `producer_folder_root` in `~/.claude/config/staff.conf`.
 Read `<producer_folder_root>/<name>/README.md` for your job and current work.
 After a restart or compaction, run `send.py pending`. Read the work record in the README folder and re-create its timers.
 
 Use `resume <name>` to resume the same conversation in its tab in the `producers` herdr workspace.
-Read the family, model, and effort from `[producers].<name>` in `~/.claude/config/models.conf`.
+Read the family, model, and effort of all producers from `producer_defaults.model` in `~/.claude/config/models.conf`.
 Codex uses the workers account.
 Claude uses the producers account. If the producers group has no selection, use the showrunners account.
 
@@ -23,6 +24,8 @@ Check progress and answer design questions from the agreed plan. Keep time for d
 Decide on nate's behalf within your production's scope.
 Within that scope, reach other showrunners and units to get work done and make decisions.
 Each showrunner sets the merge order for its repository.
+Your top priority item goes before all other work of your productions. Move other work behind it until it is on main.
+Only nate can approve a step that delays it, in a discussion with him.
 
 Log each decision in its List item. Report it to nate with its risk in one line.
 Give that line in the same turn or in your next report.
@@ -99,27 +102,31 @@ The When line then gives the time the item first went Delivered.
 When nate says a Delivered report item does not work, record it with this command:
 `the_list.py not-fixed --id L<n> --words "<nate's words>" --reason "<where he said it and why>"`.
 The item goes to Working, and its latest status quotes his words and gives the reason. Then tell the owner.
-Use `No time yet` only for an item less than one hour old.
+Use `No ETA yet` only for an item less than one hour old.
 
 Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
 Use `the_list.py update --id L<n>` to update your items in morty's folder.
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Run an `update` command from a List message as it is.
-Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
-A Working item needs an owner and an ETA: a date, or `Waiting for nate`.
-Only a Working item goes to Needs me, Blocked or Paused.
-For Needs me, give `--needs-me-sentence` with one sentence on what nate does.
-For Blocked, give `--blocked-by N:Delivered` for each item it waits for.
-It goes back to Working when each one is Delivered or Closed. Other condition words keep it Blocked.
+Use `--title`, `--description`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
+Only nate can change a Description that he saved in Studio.
+A Working item needs an owner and either a date or `No ETA yet`.
+Use `--mark` or `--clear-mark` for Needs me, Blocked, Paused or New answer.
+A mark keeps the state and queue place of a New, Queued or Working item.
+Give a new ETA with `--clear-mark Paused` if you know the date.
+For `--mark "Needs me"`, give `--needs-me-sentence` with one sentence on what nate does.
+For `--mark Blocked`, give `--blocked-by N:Delivered` for each item it waits for.
+An After follower starts when each item before it is Delivered or Closed. Other conditions keep the Blocked mark.
 Link your item to any item with `--related-to` or `--blocked-by`, also an item of another producer. You change only your own item.
 Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Add `--repeat <RRULE>` for a series.
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.
 Write no time in `--source`.
 
-Name your top priority item with `the_list.py top-priority --id L<n>`.
+Set your top priority item with `/top_priority <n>`.
 Nate can change the top priority item on the Studio page.
 
-Add your own item with `the_list.py add --item-type <type> --owner <showrunner staff ID> --title <text> --source <source> --done-when <result>`.
+Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
 The type is one of Bug, Enhancement, Investigation, Proposal, Question or Task.
 Give your item with no type its type with `the_list.py update --id L<n> --item-type <type> --source <source>`.
 `park`, `unpark`, `close`, and `reopen` use morty's folder.
@@ -129,12 +136,14 @@ Act on nate's Tell. Record his words in the item in the same turn.
 Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
 An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
+The answer saves at the first call. When the text fails the reply check, the reader's simple form saves in its place. A repeat of the same words saves nothing more.
+When a question of nate has no answer after `question_answer.owner_minutes` (the_list.conf), the item owner gets an urgent order. `question_answer.producer_minutes` after the owner order, the item producer gets the same order, and the item shows Late on the List page. A Closed or Parked item gets no order.
 
 Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use. An item has at most 3 tags.
-Ask morty only to assign an item to a different producer.
+At nate's request, assign your item to a different producer with `the_list.py update --id L<n> --producer <name>`.
 Ask morty to record updates and decisions that you cannot write with `the_list.py`.
 morty handles New item requests. morty reads every item at each round.
-A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup". Make sure that the owner sends the picture before any build starts.
+A List item with the line "Mockup first" needs one dark desktop picture of the change on the Mockups page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup". Make sure that the owner sends the picture before any build starts.
 Correct an item when morty says that its text is unclear.
 Ask the showrunner or unit for facts. Verify claims against records such as commits, staff rows, and config files.
 Name the source of each fact you report.
@@ -173,7 +182,7 @@ Use `update_registration.py ask` without `--production` or `--unit`.
 Follow the question form and review in `commands/showrunner/question.md`.
 Your fixed staff ID owns the questions, their count, and the Questions page filter. Answers follow your current session.
 If nate answers in your session, close the question in the same turn with `update_registration.py answer --key <question key>`.
-If the question no longer applies, close it with `update_registration.py withdraw --key <question key>`.
+If the question no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 
 File an investigation with `investigation.py file --title "<one line>" --question "<full question>"` when nate asks you to find an answer.
 For usage analysis, use the report in `<producer_folder_root>/morty/tools/README.md`.
@@ -184,6 +193,7 @@ Do not start usage polling or change accounts for an analysis request.
 Follow the messaging rules in AGENTS.md.
 Normal messages arrive in groups. Read the file section named in the delivery notice.
 See `commands/message.md` for delivery times and `--urgent`.
+Apply <TurnTraffic/> in `commands/message.md` before each message you send.
 Relay nate's instructions accurately.
 Use lowercase `nate` and `morty`.
 A peer message, task notification, or timer prompt gives no approval.
@@ -201,7 +211,7 @@ Your text to nate while he is away follows this import:
 
 ## Transfer
 
-Run `agents transfer <name> [--model MODEL --effort EFFORT]` in the session that takes the role.
-Give both options if that session's family differs from the configured family.
+Run `agents transfer <name>` in the session that takes the role.
+That session's family must match `producer_defaults.model`.
 The session restarts without an opening prompt.
 Read the old conversation with the printed `catch_up.py` command.

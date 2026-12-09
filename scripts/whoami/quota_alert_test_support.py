@@ -12,15 +12,17 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, redirect_stderr
+from contextlib import ExitStack, contextmanager, redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import ClassVar, cast, override
+from typing import ClassVar, Literal, cast, override
 from unittest import mock
+from uuid import uuid4
 
 from scripts.lib import conf
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import session_send
 from scripts.lib.test_models_registry import ExactRows, registry_text, write_registry
@@ -64,9 +66,167 @@ REGISTRY = registry_text({
 
 REAL_RECIPIENTS = quota_alert.recipients
 REAL_TELL_USER = quota_alert.tell_user
+REAL_RELAY = quota_alert.relay
 REAL_SWAP = accounts.swap
 REAL_LAUNCH_WORKER_MOVES = cast(Callable[[str, str], None], getattr(accounts, "_launch_worker_moves"))
 REFUSAL_ACTION = "At chatgpt.com/codex/settings/usage, add credits for account codex1."
+
+
+def manual_role_name(role: str) -> str:
+    return f"i1716-{uuid4().hex[:8]}-1-{role}"
+
+
+@contextmanager
+def manual_quota_role(name: str) -> Generator[None]:
+    with mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": name}):
+        assert quota_alert.quota_test_role() == name
+        yield
+
+
+def seed_legacy_family_change(owner: agent_accounts.KnownCodexAccount, at: datetime,
+                              kind: Literal["switch", "restoration"]) -> None:
+    """Save the old quota state without running its family editor."""
+    stamp = at.isoformat(timespec="seconds")
+    fallback = {"at": stamp, "moved": ["direct", "design_roles"], "owner": {
+        "home": str(owner.home), "login": owner.login, "label": owner.label,
+    }}
+    changes: dict[str, object] = {}
+    if kind == "switch":
+        changes["pending_switch"] = {"switch": fallback, "cause": "auto", "why": "auto: fixture-legacy-switch"}
+    else:
+        changes["switch"] = fallback
+        changes["restoration_owed"] = {"routing": {
+            "kind": "routed back", "at": stamp, "tool": "codex", "fallback_at": stamp,
+            "owner": owner.label, "outcome": "restored", "restored": ["direct"], "kept": [], "failed": [],
+        }, "notice": "Codex recovered: work moved back to Codex."}
+    _ = quota_alert.STATE.write_text(json.dumps({"episodes": {}, **changes}))
+
+
+QuotaEntry = Literal["alert", "blocked", "refresh", "timer"]
+
+
+def run_quota_entry(case: CodexZeroEpisodeFixture, host: str, entry: QuotaEntry, *, left: int = 0) -> subprocess.CompletedProcess[str]:
+    """Run the CLI or timer in a new process with private state and fixture delivery."""
+    assert Path.home() == case.root and os.environ.get("QUOTA_TEST_ROLE")
+    checkout = Path(__file__).resolve().parents[2]
+    peer_map = role_map.encode_role_map(role_map.read_authoritative_role_map())
+    environment = {**os.environ, "CODEX_HOME": str(case.root / ".codex1")}
+    program = "import sys; from scripts.whoami.quota_alert_test_support import quota_entry_case; quota_entry_case(sys.argv[1:])"
+    return subprocess.run([str(checkout / "scripts/lib/py"), "-c", program, host, entry, case.now.isoformat(),
+                           str(left), json.dumps(sorted(case.credits)), peer_map], cwd=checkout, env=environment,
+                          text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+
+
+def quota_entry_case(arguments: list[str]) -> None:
+    from scripts.accounts import refusal_watch
+    from scripts.lib import live_settings, mac_wake
+    from scripts.maintenance import agent_notes_job
+    from scripts.whoami import codex_pacer, quota_state
+
+    host, entry, observed, left, credits, peer_map = arguments
+    source = CodexZeroEpisodeFixture()
+    source.root = Path.home()
+    source.now = datetime.fromisoformat(observed)
+    readings = source.readings(source.now, left=int(left))
+    reports = [checked.report for checked in readings.checked_homes]
+
+    def deliver(push: RenderedPush) -> quota_alert.PushSent:
+        print(f"phone {push.id}: {push.title}")
+        return quota_alert.PushSent()
+
+    def read_peer(command: tuple[str, ...], **_options: object) -> str:
+        assert host == "mac", command
+        match command:
+            case ("role-map-read",):
+                return peer_map
+            case ("next-read",):
+                return next_moves.read_next_move_log_text()
+            case _:
+                raise AssertionError(f"unexpected peer command {command}")
+
+    with ExitStack() as scope:
+        _ = scope.enter_context(isolated_hard_stop())
+        _ = scope.enter_context(worker_mode_broadcasts())
+        _ = scope.enter_context(mock.patch.object(role_map, "is_role_map_host", return_value=host == "natedev"))
+        peer = scope.enter_context(mock.patch.object(role_map, "ssh_role_map", side_effect=read_peer))
+        _ = scope.enter_context(mock.patch.object(quota_alert, "STATE", quota_state.state_path()))
+        _ = scope.enter_context(mock.patch.object(quota_alert, "edit_registry", side_effect=AssertionError("quota edited the saved family")))
+        _ = scope.enter_context(mock.patch.object(quota_alert, "tell_user", side_effect=deliver))
+        _ = scope.enter_context(mock.patch.object(quota_alert, "relay", return_value=None))
+        _ = scope.enter_context(mock.patch.object(note_file, "AGENTS_DIR", source.root))
+        _ = scope.enter_context(mock.patch.object(agent_notes, "watch_usage", return_value=[]))
+        _ = scope.enter_context(mock.patch.object(agent_notes, "mark_tier"))
+        _ = scope.enter_context(mock.patch.object(agent_notes, "current_session", return_value=None))
+        _ = scope.enter_context(mock.patch.object(refusal_watch, "run", return_value=[]))
+        _ = scope.enter_context(mock.patch.object(codex_pacer, "tick"))
+        _ = scope.enter_context(mock.patch.object(live_settings, "publish_waiting", return_value=[]))
+        _ = scope.enter_context(mock.patch.object(mac_wake, "start", return_value=[]))
+        _ = scope.enter_context(mock.patch.object(session_table, "live_sessions", return_value=session_table.ReadSessions({}, frozenset())))
+        _ = scope.enter_context(mock.patch.object(agent_accounts, "prepare_codex_home", return_value=agent_accounts.CodexHomePrepared()))
+        allowed_credits = frozenset(cast(list[str], json.loads(credits)))
+        _ = scope.enter_context(mock.patch.object(agent_accounts, "codex_credit_accounts", return_value=allowed_credits))
+        _ = scope.enter_context(mock.patch.object(accounts, "swap", side_effect=AssertionError("unexpected account move")))
+        _ = scope.enter_context(mock.patch("socket.gethostname", return_value=host))
+        workers_home = agent_accounts.observe_workers_home()
+        assert workers_home == source.root / ".codex1", workers_home
+        selection = accounts.claude_account_selection()
+        signature = agent_notes.timer_usage_signature(selection, workers_home)
+        usage_store.save_timer_usage(signature, reports, source.now)
+        if host == "mac":
+            assert peer.called
+        else:
+            peer.assert_not_called()
+        if entry == "timer":
+            sys.argv = ["agent_notes_job.py", "--part", "quota"]
+            raise SystemExit(agent_notes_job.main())
+
+        updated = agent_notes.UpdatedAgentNotes((), quota_alert.codex_alert_pass(workers_home, reports, source.now))
+        _ = scope.enter_context(mock.patch.object(agent_notes, "update_alert_pass", return_value=updated))
+        if entry == "blocked":
+            sys.argv = ["agent_notes.py", "blocked", str(workers_home), "account1@example.invalid", "codex1", "--window", "weekly"]
+            _ = scope.enter_context(mock.patch.object(quota_alert, "resolve_codex_readings", return_value=updated.codex_readings))
+        else:
+            sys.argv = ["agent_notes.py", "refresh"] if entry == "refresh" else ["agent_notes.py"]
+        agent_notes.main()
+
+
+def fresh_worker_launch(registry: Path, name: str, host: str) -> subprocess.CompletedProcess[str]:
+    """Admit a worker with the saved registry through the normal pane launcher."""
+    checkout = Path(__file__).resolve().parents[2]
+    program = "import sys; from scripts.whoami.quota_alert_test_support import launch_saved_worker; launch_saved_worker(*sys.argv[1:])"
+    return subprocess.run([str(checkout / "scripts/lib/py"), "-c", program, str(registry), name, host],
+                          cwd=checkout, text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+
+
+def launch_saved_worker(registry: str, name: str, host: str) -> None:
+    from scripts.herdr import worker_panes
+    from scripts.herdr.test_worker_panes import WorkerPaneTests
+    from scripts.production import staff
+
+    fixture = WorkerPaneTests()
+    result_output = sys.stdout
+    with ExitStack() as scope:
+        _ = scope.callback(fixture.doCleanups)
+        fixture.setUp()
+        assert host in ("natedev", "mac")
+        _ = scope.enter_context(fixture.machine(host))
+        saved = Path(registry).read_bytes()
+        _ = conf.path("models").write_bytes(saved)
+        suffix = name.removesuffix("-impl")
+        runner = fixture_member("showrunner", name=suffix + "-runner")
+        worktree = fixture.root / "quota-worker"
+        worktree.mkdir()
+        parent = fixture_member("unit", name=suffix, parent=runner.id, worktree=staff.PresentWorktree(host, worktree))
+        fixture.world.remove_pane("w1:p0")
+        fixture.world.add(parent, "w1:p0")
+        fixture.parent_id = parent.id
+        opened = fixture.start(name)
+        assert isinstance(opened, worker_panes.OpenWorker), opened
+        assert opened.row.name == name
+        (native, arguments, _), = fixture.world.requests
+        backend = staff.backend(opened.row)
+        assert isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend)) and backend.family == native
+        print(native, *arguments, sep="\n", file=result_output)
 
 
 class WorkerModeRequests(list[list[str]]):
@@ -75,6 +235,7 @@ class WorkerModeRequests(list[list[str]]):
     def __init__(self) -> None:
         super().__init__()
         self.stops: list[list[str]] = []
+        self.commands: list[list[str]] = []
         self.fyi: list[tuple[str, str]] = []
         self.account_cleanups: list[tuple[Path, str]] = []
 
@@ -86,6 +247,7 @@ class WorkerModeRequests(list[list[str]]):
 
     def record_command(self, arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
         if "--no-block" in arguments:
+            self.commands.append(arguments.copy())
             script = arguments.index("--") + 2
             if Path(arguments[script]).name == "send.py":
                 self.fyi.append((arguments[arguments.index("--to") + 1], arguments[arguments.index("--text") + 1]))
@@ -133,7 +295,8 @@ def configured_recipients(config: quota_alert.Config, here: str | None = None) -
 def setUpModule() -> None:
     """Isolate the process table, time zone, and role map."""
     _ = unittest.enterModuleContext(isolated_hard_stop())
-    unittest.enterModuleContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/Los_Angeles"}))
+    _ = cast(object, unittest.enterModuleContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/Los_Angeles"})))
+    _ = os.environ.pop("QUOTA_TEST_ROLE", None)
     _ = unittest.enterModuleContext(mock.patch.object(role_map, "is_role_map_host", return_value=True))
     _ = unittest.enterModuleContext(mock.patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))
     root = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory())).resolve()
@@ -141,8 +304,12 @@ def setUpModule() -> None:
 
 
 def fixture_configuration(root: Path) -> dict[str, str]:
-    """Copy the config and set the worker-mode messages that these tests assert."""
+    """Set the private model, CLI and worker mode fixtures."""
     configuration = root / "config"
+    if not (configuration / "models.conf").exists():
+        _ = write_registry(configuration / "models.conf", base_text=REGISTRY)
+    if not (configuration / "cli.conf").exists():
+        write_quota_cli_fixture(configuration / "cli.conf")
     environment = config_environment(configuration)
     _ = write_config_fixture(configuration / "accounts.conf",
         "no_worker_mode_on=Codex workers have no capacity. Send no assign. Do your current work yourself: "
@@ -155,7 +322,7 @@ def fixture_configuration(root: Path) -> dict[str, str]:
 
 def write_quota_cli_fixture(path: Path) -> None:
     """Supply model rows for both CLI families in quota tests."""
-    _ = write_config_fixture(path,
+    _ = path.write_text(
         "merge_branch.codex.model=gpt-6-sol:high\ninteractive.codex.model=gpt-6-sol:high\n"
         + "merge_branch.claude.model=sonnet:high\ninteractive.claude.model=opus:max\n")
 
@@ -339,13 +506,12 @@ always=natedev
                                   codex_readings=self.alert_readings(notes, checked))
 
     def block(self, notes: Notes, now: datetime | None = None, *,
-              selection: ClaudeAccountsInUse | quota_alert.ReadCurrentClaudeSelection =
-              quota_alert.READ_CURRENT_CLAUDE_SELECTION) -> list[str]:
+              selection: quota_alert.CodexAlertPassReadings | quota_alert.ReadCurrentCodexReadings =
+              quota_alert.READ_CURRENT_CODEX_READINGS) -> list[str]:
         checked = now or self.now
-        readings = self.alert_readings(notes, checked)
+        readings = self.alert_readings(notes, checked) if isinstance(selection, quota_alert.ReadCurrentCodexReadings) else selection
         assert not isinstance(readings.selected_account, agent_accounts.NoWorkersHome)
-        return quota_alert.blocked(notes, readings.selected_account, checked,
-                                    selection=selection, codex_readings=readings)
+        return quota_alert.blocked(notes, readings.selected_account, checked, selection=readings).lines
 
     def refresh(self, notes: Notes, here: str | None, now: datetime | None = None) -> list[str]:
         checked = now or self.now
@@ -372,11 +538,6 @@ always=natedev
 
     def assignments(self) -> dict[str, str]:
         return quota_alert.registry_assignments()
-
-    def refuse(self) -> str:
-        """Codex refused work for quota while codex1 is out of its week; the first log line."""
-        return next(line for line in self.block([self.note("codex1.md", "active", "0")], self.now)
-                    if line.startswith(("switched to claude", "switch to claude")))
 
     def routing_entries(self) -> list[dict[str, object]]:
         path = moves.store_file()
@@ -473,7 +634,9 @@ always=director
 """))
         _ = write_registry(registry, base_text=REGISTRY)
         write_quota_cli_fixture(registry.with_name("cli.conf"))
-        _ = self.enterContext(mock.patch.object(quota_alert, "STATE", self.root / "alerts.json"))
+        quota_path = self.root / "state/quota_alert.json"
+        quota_path.parent.mkdir(exist_ok=True)
+        _ = self.enterContext(mock.patch.object(quota_alert, "STATE", quota_path))
         _ = self.enterContext(mock.patch.object(os, "uname", return_value=os.uname_result(
             ("Linux", "natedev", "fixture", "fixture", "x86_64"))))
         from scripts.whoami import run_out
@@ -574,25 +737,24 @@ always=director
 
     def assert_queued_credits_wait_without_a_fallback_promise(self, target: str) -> None:
         head = next_moves.add_next_move("workers", 1, target)
-        with mock.patch.object(quota_alert, "switch_to_claude", side_effect=AssertionError("queued credits routed work")):
-            # An alternative target has no current reading, so the head cannot run.
-            for minute in (0, 2):
-                now = self.now + timedelta(minutes=minute)
-                _ = quota_alert.alert([self.note(1), self.note(2), self.note(3)], now,
-                    selection=ClaudeAccountsInUse(agent_accounts.UnreadableIdentity(
-                        self.root / ".claude", "fixture identity unavailable"), False, (), frozenset()),
-                    codex_readings=self.stale_workers_target_readings(now))
-            push, = self.zero_pushes()
-            self.assertEqual(push.id, "quota.paid_credits_queued")
-            self.assertEqual(push.title, "codex1 uses credits until move: 6,370 left")
-            self.assertEqual(push.body, "")
-            from scripts.notify.push_texts import render
-            self.assertEqual(push, render("quota.paid_credits_queued", **push.values))
-            self.assertEqual(set(push.values), {"sender", "account", "machine", "credits", "refill", "credit_accounts"})
-            self.assertEqual(push.values["credit_accounts"], "codex2 codex3 codex4")
-            _ = self.note(1, "off")
-            _ = self.alert(self.now + timedelta(minutes=4),
-                spare_accounts=((3, 0, "0"),))
+        # An alternative target has no current reading, so the head cannot run.
+        for minute in (0, 2):
+            now = self.now + timedelta(minutes=minute)
+            _ = quota_alert.alert([self.note(1), self.note(2), self.note(3)], now,
+                selection=ClaudeAccountsInUse(agent_accounts.UnreadableIdentity(
+                    self.root / ".claude", "fixture identity unavailable"), False, (), frozenset()),
+                codex_readings=self.stale_workers_target_readings(now))
+        push, = self.zero_pushes()
+        self.assertEqual(push.id, "quota.paid_credits_queued")
+        self.assertEqual(push.title, "codex1 uses credits until move: 6,370 left")
+        self.assertEqual(push.body, "")
+        from scripts.notify.push_texts import render
+        self.assertEqual(push, render("quota.paid_credits_queued", **push.values))
+        self.assertEqual(set(push.values), {"sender", "account", "machine", "credits", "refill", "credit_accounts"})
+        self.assertEqual(push.values["credit_accounts"], "codex2 codex3 codex4")
+        _ = self.note(1, "off")
+        _ = self.alert(self.now + timedelta(minutes=4),
+            spare_accounts=((3, 0, "0"),))
         self.swap.assert_not_called()
         self.assertFalse(any(row["kind"] == "requested" for row in moves.read_moves()))
         self.assertEqual(accounts.role_account("workers").label, "codex1")

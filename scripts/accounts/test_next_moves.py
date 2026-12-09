@@ -10,17 +10,20 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import math
+import os
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import ANY, patch
 
 from scripts.accounts.home_test_support import scratch_account_home
-from scripts.accounts import accounts, next_moves, refusal_watch, refusals, role_map, test_refusal_watch as watch_tests
+from scripts.accounts import accounts, moves, next_moves, refusal_watch, refusals, role_map, test_refusal_watch as watch_tests
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib import conf
+from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami import agent_accounts, run_out, usage_store
-from scripts.whoami import quota_alert
+from scripts.whoami import quota_alert, quota_alert_test_support
+from scripts.whoami.account_test_support import create_claude_account
 
 NOW = datetime(2026, 10, 17, tzinfo=timezone.utc)
 
@@ -56,6 +59,16 @@ class NextMovesTests(unittest.TestCase):
         self.assertEqual(next_moves.decode_next_moves(document), (legacy,))
         self.assertEqual(legacy.fallback_targets, ())
 
+    def test_recovery_uses_the_first_scheduled_move_in_the_saved_family(self) -> None:
+        claude = next_moves.ClaudeGroupMove("unit", "units", 0, 0, "claude2", NOW)
+        codex = next_moves.WorkersMove("codex", 0, next_moves.CodexWorkersTarget("codex2"), NOW)
+        switch = next_moves.WorkersMove("switch", 0, next_moves.WorkersToClaude(), NOW)
+        queue = next_moves.decode_next_moves(next_moves.encode_next_moves((claude, switch, codex)))
+        self.assertTrue(next_moves.has_same_family_move(queue, "units", "claude"))
+        self.assertFalse(next_moves.has_same_family_move(queue, "workers", "claude"))
+        self.assertFalse(next_moves.has_same_family_move(queue, "workers", "codex"))
+        self.assertTrue(next_moves.has_same_family_move((claude, codex, switch), "workers", "codex"))
+
     def test_legacy_log_defaults_to_all_models_and_fable_round_trips(self) -> None:
         legacy = {"id": "old", "group": "units", "at_percent": 7, "to": "claude2", "added_at": NOW.isoformat()}
         old, = next_moves.decode_next_moves(json.dumps([legacy]))
@@ -66,6 +79,21 @@ class NextMovesTests(unittest.TestCase):
         self.assertEqual(next_moves.read_next_moves(), (fable,))
         with self.assertRaisesRegex(next_moves.NextMoveError, "measure must be"):
             _ = next_moves.decode_next_moves(json.dumps([{**legacy, "measure": "weekly"}]))
+
+    def test_worker_choices_keep_the_saved_worker_target_format(self) -> None:
+        legacy = {"id": "legacy", "group": "workers", "at_percent": 7, "to": "claude", "added_at": NOW.isoformat()}
+        path = next_moves.next_moves_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps([legacy]), encoding="utf-8")
+        old, = next_moves.read_next_moves()
+        self.assertEqual(old, next_moves.WorkersMove("legacy", 7, next_moves.WorkersToClaude(), NOW))
+
+        claude = next_moves.add_next_move("workers", 2.5, "claude2")
+        codex = next_moves.set_first_next_move("workers", 1, "codex2")
+        self.assertEqual(next_moves.read_next_moves(), (codex, claude))
+        self.assertEqual(claude, next_moves.WorkersMove(claude.id, 2.5,
+            next_moves.WorkersToClaude(next_moves.ClaudeWorkersTarget("claude2")), claude.added_at))
+        self.assertEqual(codex, next_moves.WorkersMove(codex.id, 1, next_moves.CodexWorkersTarget("codex2"), codex.added_at))
 
     def test_signed_zero_formats_as_zero_for_both_measures(self) -> None:
         signed_zero = float("-0")
@@ -138,6 +166,23 @@ class NextMovesTests(unittest.TestCase):
                 self.assertEqual(next_moves.read_next_moves(), ())
                 self.assertIn("auto: " + entry.id, accounts.roles_history_file().read_text())
                 self.assertEqual(fixture.notifications, [])
+
+    def test_zero_percent_entry_waits_until_the_source_has_no_quota(self) -> None:
+        with self.watch_fixture() as fixture:
+            _ = fixture.groups()
+            _ = fixture.owner("unit", host="unit")
+            fixture.reading(watch_tests.SOURCE_LOGIN, 0.5)
+            fixture.reading(watch_tests.TARGET_LOGIN, 80)
+            entry = next_moves.set_first_next_move("units", 0, "claude2")
+
+            _ = refusal_watch.run_auto_moves(watch_tests.NOW)
+            self.assertEqual(next_moves.read_next_moves(), (entry,))
+            self.assertEqual(fixture.moves.calls, [])
+
+            fixture.reading(watch_tests.SOURCE_LOGIN, 0)
+            _ = refusal_watch.run_auto_moves(watch_tests.NOW)
+            self.assertEqual([call.target for call in fixture.moves.calls], ["claude2"])
+            self.assertEqual(next_moves.read_next_moves(), ())
 
     def test_due_entry_uses_else_for_each_blocked_first_target(self) -> None:
         for cause in ("low", "zero", "stale", "missing reading", "refusal", "login", "missing account"):
@@ -358,6 +403,31 @@ class NextMovesTests(unittest.TestCase):
         with self.assertRaises(next_moves.NextMoveError):
             _ = next_moves.set_first_next_move("units", 1, "codex2")
         self.assertEqual(next_moves.read_next_moves(), (runner, changed_percent, later))
+
+    def test_reset_entry_replaces_the_first_entry_round_trips_and_lists_its_time(self) -> None:
+        reset = next_moves.TargetReset(NOW + timedelta(hours=5))
+        _ = next_moves.add_next_move("units", 5, "claude4", next_moves.HalfPointHold(), fallback_targets=("claude2",))
+        entry = next_moves.set_first_next_move("units", 0, "claude3", at_reset=reset)
+        assert isinstance(entry, next_moves.ClaudeGroupMove)
+        self.assertEqual((entry.at_reset, entry.hold_mode, entry.fallback_targets, entry.measure),
+                         (reset, next_moves.FixedHold(0), (), next_moves.QuotaMeasure.ALL_MODELS))
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        self.assertIn('"at_reset": "2026-10-17T05:00:00+00:00"', next_moves.encode_next_moves((entry,)))
+        self.assertEqual(next_moves.set_first_next_move("units", 0, "claude3", at_reset=reset), entry)
+        with patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            self.assertEqual(next_moves.format_next_move_trigger(entry), "claude3 reset Sat 10-17 05:00 UTC")
+        percent = next_moves.set_first_next_move("units", 1, "claude3")
+        assert isinstance(percent, next_moves.ClaudeGroupMove)
+        self.assertEqual(percent.at_reset, next_moves.NO_TARGET_RESET)
+        self.assertNotIn('"at_reset"', next_moves.encode_next_moves((percent,)))
+        with self.assertRaisesRegex(next_moves.NextMoveError, "reset entry takes no percent"):
+            _ = next_moves.ClaudeGroupMove("bad", "units", 1, 0, "claude2", NOW, at_reset=reset)
+        with self.assertRaises(next_moves.NextMoveError):
+            _ = next_moves.TargetReset(datetime(2026, 10, 17))
+        workers = {"id": "w", "group": "workers", "at_percent": 0, "to": "codex2", "added_at": NOW.isoformat(),
+                   "at_reset": reset.at.isoformat()}
+        with self.assertRaisesRegex(next_moves.NextMoveError, "workers entries cannot move at a reset"):
+            _ = next_moves.decode_next_moves(json.dumps([workers]))
 
     def test_remote_set_first_keeps_the_hosts_hold_and_fallback_in_one_write(self) -> None:
         original = next_moves.add_next_move("units", 1, "claude2", next_moves.HalfPointHold(),
@@ -737,3 +807,37 @@ class NextMovesTests(unittest.TestCase):
             hold = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW, account_config=settings)
         self.assertEqual(rate, run_out.NoUsageRate())
         self.assertEqual(hold, next_moves.ResolvedHold(default, next_moves.NoUsablePace()))
+
+
+class WorkersNextMoveTests(unittest.TestCase):
+    def test_workers_move_to_a_chosen_claude_account_at_the_saved_percent(self) -> None:
+        _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
+        _ = self.enterContext(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))
+        fixture = set_up_fixture(self.addCleanup, quota_alert_test_support.CodexZeroEpisodeFixture())
+        _ = (fixture.root / ".claude.json").write_text("{}", encoding="utf-8")
+        create_claude_account("claude2", "fixture-claude@example.invalid")
+        entry = next_moves.set_first_next_move("workers", 1, "claude2")
+
+        with patch.dict(os.environ, {"QUOTA_TEST_ROLE": "", "MODELS_CONFIG_PUBLISH": "0"}):
+            _ = quota_alert.run_workers_next_moves(fixture.readings(fixture.now, left=2), fixture.now)
+            self.assertEqual(next_moves.read_next_moves(), (entry,))
+            self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+            self.assertEqual(moves.read_moves(), [])
+
+            _ = quota_alert.run_workers_next_moves(fixture.readings(fixture.now, left=1), fixture.now)
+            self.assertEqual(next_moves.read_next_moves(), ())
+            self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+            self.assertEqual(role_map.read_role_map().workers_claude,
+                             role_map.NamedWorkersClaudeAccount("claude2", quota_alert.OPERATOR_CLAUDE_ROUTE_END))
+
+            _ = quota_alert.run_workers_next_moves(fixture.readings(fixture.now, left=1), fixture.now)
+
+        request, confirmation = moves.read_moves()
+        assert request["kind"] == "requested"
+        assert confirmation["kind"] == "confirmed"
+        self.assertEqual((request["tool"], request["subject"], request["from"], request["to"]),
+                         ("claude", "workers", "codex1", "claude2"))
+        self.assertEqual((request.get("request_id"), request.get("cause"), request["why"]),
+                         (entry.id, "by hand", f"nate: queued workers move {entry.id}"))
+        self.assertEqual(confirmation["move_id"], request["move_id"])
+        fixture.swap.assert_not_called()

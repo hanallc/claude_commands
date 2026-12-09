@@ -5,6 +5,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import Enum, auto
 import hashlib
 import io
 import json
@@ -259,6 +260,20 @@ def module_read_record(configs: object, folders: object, contents: object) -> Mo
     return ModuleReadRecord(config_record, folder_record, content_record)
 
 
+def used_read_record(configs: object, paths: list[str]) -> ModuleReadRecord:
+    """Convert a used-read list to the records the folder matcher reads."""
+    folders: list[str] = []
+    files: list[str] = []
+    for path in paths:
+        if path.endswith("/**"):
+            folders.append(path[:-2])
+        elif path.endswith("/"):
+            folders.append(path[:-1] or ".")
+        else:
+            files.append(path)
+    return module_read_record(configs, folders, files)
+
+
 def folder_scan_strings(scans: RecordedFolderScans) -> list[str]:
     """Encode the named folder states in the existing JSON format."""
     return sorted(folder.path if isinstance(folder, ListedDirectory)
@@ -343,11 +358,14 @@ def kept_read_set_text(host_folder: Path, field: ReadSetField, digest: object) -
     if not isinstance(digest, str) or not READ_SET_DIGEST.fullmatch(digest):
         return None
     try:
-        text = read_set_path(host_folder, digest).read_text(encoding="utf-8")
+        data = read_set_path(host_folder, digest).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            return None
+        text = data.decode("utf-8")
         canonical = read_set_text(field, cast(object, json.loads(text)))
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
-    return text if canonical == text and read_set_digest(text) == digest else None
+    return text if canonical == text else None
 
 
 @dataclass(frozen=True)
@@ -738,11 +756,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+class _NoHistoryFactor(Enum):
+    EXTERNAL_DEADLINE = auto()
+
+
 @dataclass(frozen=True)
 class GateTimeLimit:
-    """The history supports a deadline for this run."""
+    """The deadline duration and the factor if gate history set it."""
 
     seconds: float
+    # The factor does not change how two durations compare.
+    history_factor: float | _NoHistoryFactor = field(default=_NoHistoryFactor.EXTERNAL_DEADLINE, compare=False)
 
 
 @dataclass(frozen=True)
@@ -813,7 +837,7 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
                  AND selection = 'full' AND step = 'gate' AND wall_s > 0 AND modules_run > 0
                ORDER BY started_at DESC, id DESC LIMIT ?""", (vcpus, jobs, count)).fetchall())]
         if walls:
-            return GateTimeLimit(factor * statistics.median(walls))
+            return GateTimeLimit(factor * statistics.median(walls), factor)
         return NoGateTimeLimit(f"no passing full gate history for {vcpus} vCPUs at {jobs} jobs")
     names = [path.removeprefix("scripts/") for path in modules]
     keys = [name.split("/", 1) for name in names]
@@ -828,7 +852,7 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
             return NoGateTimeLimit(f"no passing module history for {name} on {vcpus} vCPUs")
         medians.append(median)
     if medians:
-        return GateTimeLimit(factor * max(max(medians), sum(medians) / jobs))
+        return GateTimeLimit(factor * max(max(medians), sum(medians) / jobs), factor)
     return NoGateTimeLimit(f"no passing module history for {vcpus} vCPUs")
 
 

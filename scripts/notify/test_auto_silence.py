@@ -12,8 +12,9 @@ from pathlib import Path
 import os
 import tempfile
 import unittest
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
+from importlib import import_module
 from typing import cast, override
 from unittest import mock
 
@@ -30,6 +31,8 @@ from scripts.hooks import conversation_pause
 PUSH: silence.KeptPush = {"source": "build", "priority": "0", "title": "Build done",
                           "message": "The build passed.", "detail": "", "key": "", "text_id": ""}
 START = 1_000_000.0
+HOOK = import_module("scripts.hooks.user-prompt-submit-conversation-pause")
+LOOP_TICK = "# Autonomous loop tick (dynamic pacing)\n\nRun the autonomous check using the loop instructions."
 
 
 class AutoSilenceTests(unittest.TestCase):
@@ -61,15 +64,17 @@ class AutoSilenceTests(unittest.TestCase):
         self.now += auto_silence.DEFAULT_IDLE
         _ = self.main("check")
         before = silence.state_file().read_bytes()
+        active = staff.Active()
 
         def historical_resume(cause: str, *,
+                              pause: staff.Paused | staff.Active = active,
                               move: resume_message.NoAccountMove | resume_message.AccountMove = resume_message.NO_ACCOUNT_MOVE,
                               workers: resume_message.ResumeWorkers = resume_message.NO_WORKERS,
                               context: str = "",
                               own_pass: resume_message.BusyPass | resume_message.NoOwnPass = resume_message.NO_OWN_PASS,
                               unit: staff.StaffRow | None = None) -> str:
             self.assertEqual(cause, "you were stopped and resumed")
-            return resume_message.resume_message("the herdr server restarted", move=move,
+            return resume_message.resume_message("the herdr server restarted", pause=pause, move=move,
                                                   workers=workers, context=context, own_pass=own_pass, unit=unit)
 
         for name, identity in (("devtools", "33c5eac0-86d3-4b40-907c-8b24fc8831bd"),
@@ -282,6 +287,45 @@ class AutoSilenceTests(unittest.TestCase):
                 self.assertEqual(len(self.pushes), 1)
                 self.assertEqual(self.posted, [])
         self.assertEqual([event["event"] for event in self.events()], ["start", *["ignored_activity"] * 4])
+
+    def silence_on(self) -> None:
+        _ = self.main("45min")
+        self.now += 3000
+        _ = self.main("check")
+        self.assertIsNotNone(silence.read_state())
+
+    def test_a_typed_prompt_in_a_producer_tab_ends_auto_silence(self) -> None:
+        """The prompt hook sends nate's typed prompt from a session with no director role."""
+        self.silence_on()
+        record = cast(Callable[[str, str, str, staff.StaffSnapshot], None], getattr(HOOK, "_record_activity"))
+        spawned: list[list[str]] = []
+
+        def spawn(_path: str, command: list[str], _environment: object, **_options: object) -> int:
+            spawned.append(command)
+            return 0
+
+        with (mock.patch.dict(os.environ, {"AUTO_SILENCE_COMMAND": "auto-silence-fixture"}),
+              mock.patch("os.posix_spawnp", new=spawn)):
+            record("morty-session", "UserTypedPrompt", "fix it", staff.StaffSnapshot(()))
+        [argv] = spawned
+        self.assertEqual(argv[:2], ["auto-silence-fixture", "active"])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(auto_silence.main(argv[1:], self.runner, "Linux", sender=self.sender,
+                                               deliver=self.deliver, clock=lambda: self.now), 0)
+        self.assertIsNone(silence.read_state())
+        self.assertEqual([event["session_id"] for event in self.events() if event["event"] == "end"], ["morty-session"])
+
+    def test_the_loop_timer_tick_keeps_auto_silence(self) -> None:
+        self.silence_on()
+        before = auto_silence.config_file().read_bytes()
+        source = conversation_pause.prompt_source(LOOP_TICK, frozenset, tuple, lambda _text: False)
+        activity_name = cast(Callable[[conversation_pause.PromptSource, str], str], getattr(HOOK, "activity_name"))
+        name = activity_name(source, LOOP_TICK)
+        _ = self.main("active", "--source", name, "--session-id", "report-session")
+        self.assertIsNotNone(silence.read_state())
+        self.assertEqual(auto_silence.config_file().read_bytes(), before)
+        self.assertEqual((self.events()[-1]["event"], self.events()[-1]["prompt_source"]),
+                         ("ignored_activity", "ScriptPrompt"))
 
     def test_typed_end_appends_its_session_before_the_notice_and_releases_once(self) -> None:
         _ = self.main("45min")

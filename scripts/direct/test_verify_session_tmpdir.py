@@ -151,7 +151,10 @@ wait() {
     os.close(1)
     os.close(2)
     observed.with_suffix(".group").write_text(str(os.getpgrp()))
-    observed.write_text(str(temporary))
+    observation = observed.with_suffix(".tmp")
+    observation.write_text(str(temporary))
+    # Publish by rename so the reader always sees the complete path.
+    os.replace(observation, observed)
     while True:
         signal.pause()
 """)
@@ -260,7 +263,7 @@ class StepGroupWaitErrorTests(unittest.TestCase):
             _ = group_helper.write_text("#!/bin/sh\nexit 3\n")
             group_helper.chmod(0o755)
             functions = shell_functions(VERIFY, "wait_for_verify_child", "wait_for_verify_step_group", "stop_verify_step",
-                                        "cancel_tree_run")
+                                        "finish_hana_gpu_cost", "cancel_tree_run")
             script = ("set -euo pipefail\n" + functions + "release_token() { :; }\n"
                       + 'exec 9</dev/null; VERIFY_SESSION_TEMP_FD=9; true & step=$!\n' + body)
             result = subprocess.run(

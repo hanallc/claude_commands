@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import io
 import os
@@ -15,17 +15,19 @@ import time
 from types import SimpleNamespace
 from typing import cast, final, override
 from collections.abc import Sequence
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from unittest import mock
 from zoneinfo import ZoneInfo
-from scripts.production import gate, land_runs
+from scripts.build_queue import named_machines
+from scripts.notify import push_texts
+from scripts.production import gate
 from scripts.lib import build_folders, conf
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE
 from scripts.production.affected_modules import CertifiedBase, FullSuite
 from scripts.buildlog.store import host_name
-from scripts.production.gate_test_support import FIXTURE_FOLDERS, GATE_TEST_SETTINGS, MergeGateFixture, gate_suites
+from scripts.production.gate_test_support import FIXTURE_FOLDERS, GATE_TEST_SETTINGS, MergeGateFixture, gate_suites, nightly_child_process
 
 
 # Run the same fixture test in one child. The suite tests cover the full runner.
@@ -147,7 +149,7 @@ def pin_ledger_settings(directory: Path, root: Path) -> None:
     _ = (directory / "build_admission.conf").write_text(
         ADMISSION_CONFIG_FIXTURE.read_text() + """
 # range: 0.125..64
-merge_gate_governor_gib=4
+gate_memory_limit_gib=4
 # whole: 0..50
 peak_history_share_percent=10
 # range: 0..
@@ -305,7 +307,6 @@ class MergeGateLedgerTests(MergeGateFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = cast(object, self.enterContext(mock.patch.object(gate, "push_nightly_result")))
         _ = cast(object, self.enterContext(mock.patch.object(gate, "_sweep_nightly_build_folders")))
         # The memory tests measure real processes. The ledger tests need only available capacity.
         _ = self.enterContext(mock.patch.object(gate, "process_memory_mib", new=fixture_job_memory))
@@ -379,7 +380,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                 self.assertEqual(self.pass_records()[-1]["kind"], "full")
 
     @gate_suites("lib", "hooks")
-    def test_merge_gate_runs_all_modules_on_a_small_change(self) -> None:
+    def test_gate_runs_all_modules_on_a_small_change(self) -> None:
         subject, _ = self.prepare_affected_subject()
         first = self.run_gate("--tests-only", "--full")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -491,13 +492,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                                             sorted(self.suites))
         with mock.patch.dict(os.environ, self.environment):
             with mock.patch.dict(os.environ, {"HOME": str(self.state / "default-home")}):
-                old = Path.home() / ".local/state/merge-gate"
-                old.mkdir(parents=True)
                 _ = os.environ.pop("GATE_PASSED_DIR", None)
-                with self.assertRaises(land_runs.GateStateMoveRequired):
-                    _ = ledger.path
-                with self.assertRaises(land_runs.GateStateMoveRequired):
-                    _ = gate.push_record_path(self.checkout, "checkpoint", "fixture")
                 os.environ["GATE_PASSED_DIR"] = str(self.state / "explicit-passes")
                 self.assertEqual(ledger.path, self.state / "explicit-passes/passed-trees.jsonl")
                 self.assertEqual(gate.push_record_path(self.checkout, "checkpoint", "fixture").parent,
@@ -536,7 +531,8 @@ class MergeGateLedgerTests(MergeGateFixture):
         tip = self.commit(self.checkout, "repository without a build cache")
         _ = self.git(self.checkout, "push", "origin", "HEAD:integration")
         self.write(self.state / "red-hooks", "red")
-        with mock.patch.object(showrunners, "tell", return_value="sent to quiet") as notice:
+        with (mock.patch.object(showrunners, "tell", return_value="sent to quiet") as notice,
+              nightly_child_process(), mock.patch.object(gate, "_sweep_nightly_build_folders")):
             result = self.run_gate("--nightly")
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -555,7 +551,7 @@ class MergeGateLedgerTests(MergeGateFixture):
         self.assertEqual(record["tree"], tree)
         self.assertEqual(record["failed_modules"], ["hooks/test_first.py"])
         notice.assert_called_once()
-        self.assertEqual(notice.call_args.args[:2], ("quiet", f"merge-gate-nightly:{tree}"))
+        self.assertEqual(notice.call_args.args[:2], ("quiet", f"gate-nightly:{tree}"))
         message = cast(str, notice.call_args.args[2])
         self.assertIn("hooks/test_first.py", message)
         self.assertNotIn(str(checkout), message)
@@ -586,7 +582,8 @@ class MergeGateLedgerTests(MergeGateFixture):
                     return gate.GateRun((gate.GateJobResult("hooks", "test_first.py", int(red), 0, "fixture"),), 0, 0)
 
                 output = io.StringIO()
-                with mock.patch.dict(os.environ, self.environment), \
+                with mock.patch.dict(os.environ, self.environment), nightly_child_process(), \
+                        mock.patch.object(gate, "_sweep_nightly_build_folders"), \
                         mock.patch.object(gate, "run_gate_suites", side_effect=suite_run), \
                         mock.patch.object(gate, "tell_nightly_red", return_value=gate.NightlyNoticeUnreceived()) as notice, \
                         mock.patch.object(gate, "nightly_owner", return_value="quiet"), redirect_stdout(output):
@@ -602,6 +599,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                 self.assertEqual(len(set(copies)), 1)
                 self.assertEqual(len(set(caches)), 1)
                 self.assertTrue(caches[0].is_dir())
+                self.assertFalse((Path(self.environment["GATE_STATE_DIR"]) / "nightly-red").exists())
                 if red:
                     record = cast(dict[str, object], json.loads(marker.read_text()))
                     self.assertEqual(record["tree"], self.git(self.checkout, "rev-parse", f"{self.checkpoint}^{{tree}}"))
@@ -626,7 +624,8 @@ class MergeGateLedgerTests(MergeGateFixture):
             self.assertTrue((repo / ".git").is_file())
             return gate.GateRun((gate.GateJobResult("hooks", "test_first.py", 0, 0, "fixture"),), 0, 0)
 
-        with (mock.patch.dict(os.environ, self.environment),
+        with (mock.patch.dict(os.environ, self.environment), nightly_child_process(),
+              mock.patch.object(gate, "_sweep_nightly_build_folders"),
               mock.patch.object(change_review, "production_doc", side_effect=change_review.ChangeReviewError("none")),
               mock.patch.object(showrunners, "timer_docs", return_value={}),
               mock.patch.object(gate, "run_suites", side_effect=suite_run),
@@ -661,9 +660,82 @@ class MergeGateLedgerTests(MergeGateFixture):
         send.assert_called_once()
         arguments = send.call_args
         assert arguments is not None
-        self.assertEqual(arguments.args[:2], ("quiet", "merge-gate-nightly:fixture-tree"))
+        self.assertEqual(arguments.args[:2], ("quiet", "gate-nightly:fixture-tree"))
         self.assertIn("hooks/test_first.py", cast(str, arguments.args[2]))
         self.assertIn("could not tell quiet: offline", output.getvalue())
+
+    def test_only_the_daily_unassigned_type_failure_sends_one_push(self) -> None:
+        from scripts.production import showrunners
+        from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+
+        passed = gate.GateJobResult("types", "basedpyright", 0, 0, "0 errors, 0 warnings, 0 notes",
+                                    kind=gate.GateJobKind.TYPE_CHECK)
+        failed = gate.GateJobResult("types", "basedpyright", 1, 0, "1 error, 0 warnings, 0 notes",
+                                    kind=gate.GateJobKind.TYPE_CHECK)
+        for case in ("success", "automatic assignment", "manual assignment", "unassigned", "trial", "other branch", "legacy"):
+            state = self.state / case / "nightly-red"
+            environment = {**self.environment, "GATE_STATE_DIR": str(state.parent)}
+            args = gate.GateArguments(merge_branch="trial-branch" if case == "other branch" else "main",
+                                      types_only=True, prepared_copy=True)
+            with (self.subTest(case=case), mock.patch.dict(os.environ, environment),
+                  isolated_staff_file(state.parent / "staff.json", {}),
+                  mock.patch.object(named_machines, "in_service", return_value=case != "trial"),
+                  mock.patch.object(gate, "nightly_owner", return_value="quiet"),
+                  mock.patch.object(gate, "nightly_owner_name", return_value="quiet"),
+                  mock.patch.object(showrunners, "tell", return_value="told quiet") as notice,
+                  mock.patch.object(push_texts, "user_send_argv", return_value=[
+                      sys.executable, "-c", "print('SENT: fixture')"]) as send,
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                owner = fixture_member("showrunner", name="quiet")
+                fixer = fixture_member("unit", name="fixer", parent=owner.id)
+                now = datetime.now(UTC)
+                assignment = gate.NightlyTypeNotices(())
+                if case == "automatic assignment":
+                    assignment = gate.NightlyTypeNotices((), gate.NightlyFixAssigned(str(fixer.id), now.isoformat()))
+                if case == "legacy":
+                    state.mkdir(parents=True)
+                    gate.save_nightly_red(state, gate.NightlyRedResult("legacy", "main", "trial-tree",
+                        (now - timedelta(days=1)).isoformat(), ("types/basedpyright",), "failed", "not part of this check",
+                        delivery=gate.LegacyNightlyPushIneligible()))
+                else:
+                    run = gate.GateRun((passed if case == "success" else failed,), 0, 0)
+                    with (mock.patch.object(gate, "run_gate_suites", return_value=run),
+                          mock.patch.object(gate, "_notify_nightly_type_authors", return_value=assignment)):
+                        self.assertEqual(gate.type_check(args, self.checkout, lambda: "natedev"), int(not run.passed))
+                send.assert_not_called()
+                if case in ("success", "trial", "other branch"):
+                    self.assertEqual(list(state.glob("*.json")), [])
+                    if case != "success":
+                        notice.assert_called_once()
+                        self.assertNotIn("nightly-assigned", cast(str, notice.call_args.args[2]))
+                    continue
+                path, = state.glob("*.json")
+                if case == "automatic assignment":
+                    self.assertEqual(gate.read_nightly_red(path).assignment, assignment.assignment)
+                if case == "legacy":
+                    self.assertEqual(gate.check_nightly_assignments(), 0)
+                    send.assert_not_called()
+                if case in ("manual assignment", "legacy"):
+                    self.assertEqual(gate.assign_nightly_red(str(fixer.id), path.stem), 0)
+                    self.assertIsInstance(gate.read_nightly_red(path).assignment, gate.NightlyFixAssigned)
+                if case == "unassigned":
+                    self.assertEqual(gate.check_nightly_assignments(), 0)
+                    send.assert_not_called()
+                clock = SimpleNamespace(fromisoformat=datetime.fromisoformat,
+                                        now=mock.Mock(return_value=now + timedelta(hours=1)))
+                with mock.patch.object(gate, "datetime", clock):
+                    if case == "unassigned":
+                        notice.side_effect = OSError("Owner unavailable")
+                        self.assertEqual(gate.check_nightly_assignments(), 1)
+                        send.assert_called_once()
+                        notice.side_effect = None
+                    self.assertEqual(gate.check_nightly_assignments(), 0)
+                    self.assertEqual(gate.check_nightly_assignments(), 0)
+                if case == "unassigned":
+                    send.assert_called_once()
+                    self.assertEqual(send.call_args.kwargs["key"], f"nightly-result:{path.stem}")
+                else:
+                    send.assert_not_called()
 
     def test_unavailable_ledger_runs_all_modules_and_reports_once(self) -> None:
         directory = Path(self.environment["GATE_PASSED_DIR"])

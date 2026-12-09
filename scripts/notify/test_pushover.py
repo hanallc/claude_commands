@@ -1231,6 +1231,43 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(form["message"], [footed("merged")])
         self.assertNotIn("retry", form)
 
+    def test_ups_templates_follow_the_alert_switch(self) -> None:
+        config = self.keys.parent / "alerts.conf"
+        cases = (
+            ("nixos.ups_battery", "1", ("charge=80", "minutes=20"),
+             "Power out: natedev on battery, 20 min left", "2"),
+            ("nixos.ups_power_back", "0", ("charge=80",), "Power is back on natedev", "0"),
+            ("nixos.ups_shutdown", "1", (), "Power out: natedev shuts down", "2"),
+            ("nixos.ups_replace_battery", "0", (), "natedev UPS battery is worn out", "0"),
+            ("nixos.ups_no_contact", "0", (), "natedev lost contact with its UPS", "0"),
+        )
+        for state in ("off", "on", "unreadable"):
+            if state == "unreadable":
+                config.unlink()
+                config.mkdir()
+            else:
+                _ = write_config_fixture(config, "off=6 7\n" if state == "off" else "off=7\n")
+            for text_id, priority, values, title, posted_priority in cases:
+                arguments = ["--priority", priority, "--text-id", text_id,
+                             *(part for value in values for part in ("--value", value))]
+                with self.subTest(state=state, text_id=text_id), redirect_stdout(io.StringIO()) as output:
+                    code, form = self.run_send(arguments)
+                    self.assertEqual(code, 0)
+                    if state == "off":
+                        self.assertEqual(form, {})
+                        line, = output.getvalue().splitlines()
+                        self.assertRegex(line, r"(?i)\b(?:UPS|alert 6)\b")
+                    else:
+                        self.assertEqual(form["title"], [title])
+                        self.assertEqual(form["priority"], [posted_priority])
+
+    def test_another_nixos_template_sends_with_both_alerts_off(self) -> None:
+        _ = write_config_fixture(self.keys.parent / "alerts.conf", "off=6 7\n")
+        with redirect_stdout(io.StringIO()):
+            code, form = self.run_send(["--text-id", "nixos.disk_low", "--value", "free=149", "--value", "shortfall=1"])
+        self.assertEqual(code, 0)
+        self.assertEqual(form["title"], ["Builds need more disk space"])
+
     def test_no_action_send_with_session_posts_session_and_body(self) -> None:
         code, form = self.run_send(["--no-action", "Owner is ready", "Session: Owner\nThe check passed."])
         self.assertEqual(code, 0)
@@ -1246,6 +1283,24 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(form["title"], ["Power is back on natedev"])
         self.assertEqual(form["message"], ["Sent by: ups · Template: nixos.ups_power_back"])
+
+    def test_aws_refused_read_posts_the_approved_text_with_one_empty_line(self) -> None:
+        url = "http://console.test:8769/console/?page=for-you"
+        code, form = self.run_send([
+            "--text-id", "aws.snapshot_failed",
+            "--value", 'failures=[{"region": "us-east-2", "read": "price"}]',
+            "--value", f"for_you_url={url}",
+        ])
+        self.assertEqual(code, 0)
+        self.assertEqual(form["title"], ["AWS refused a price read"])
+        self.assertEqual(form["message"], [footed(
+            "Action: Do the step under For you on the console.\n\n"
+            + "AWS refused the us-east-2 price read, because our AWS setup does not allow it yet. "
+            + "The step adds the permission. After 2 hours without the read, "
+            + "test runs on AWS can pick a region that costs more.\n"
+            + f"For you: {url}",
+            "buildlog", "aws.snapshot_failed",
+        )])
 
     def test_emergency_repeats_until_acknowledged(self) -> None:
         code, form = self.run_send(["--priority", "2", "--action", "run github-warmup", "Hana: blocked",
@@ -2182,6 +2237,24 @@ class PushoverTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             code, form = self.run_send(["--no-action", "Third", "Third body."])
         self.assertEqual(form["title"], ["Third"])
+
+    def test_ups_push_kept_during_silence_is_dropped_if_the_alert_is_off_at_release(self) -> None:
+        config = self.keys.parent / "alerts.conf"
+        _ = write_config_fixture(config, "off=none\n")
+        self.silence_on()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(self.run_send(["--text-id", "nixos.ups_no_contact"]), (0, {}))
+        self.assertEqual([push["text_id"] for push in silence.read_kept()], ["nixos.ups_no_contact"])
+
+        _ = write_config_fixture(config, "off=6\n")
+
+        def post(_url: str, _data: bytes) -> tuple[int, bytes]:
+            self.fail("The UPS push posted after its alert switched off.")
+
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(silence.off(lambda _argv: 0, lambda push: pushover.post_kept(push, self.keys, post)), 0)
+        self.assertEqual(silence.read_kept(), [])
+        self.assertIn("0 kept pushes delivered; 1 dropped", output.getvalue())
 
 
     def test_silence_release_discards_saved_repeat_flood_pushes_and_posts_other_pushes(self) -> None:

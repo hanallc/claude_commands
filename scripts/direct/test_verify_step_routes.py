@@ -150,6 +150,122 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         self.assertTrue(any(event["args"][:1] == ["check"] for event in self.fixture.cargo_events()))
         self.assert_removed()
 
+    def test_linux_only_check_uses_a_separate_natedev_placement_after_mac(self) -> None:
+        self.prepare_linux_only_repository()
+        admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
+        previous = admission.server.handle_request
+        requests: dict[str, wire.PlacementRequest] = {}
+
+        def handle(request: wire.Request, connection: service.Connection | service.NoConnection = service.NO_CONNECTION
+                   ) -> list[wire.Reply]:
+            if isinstance(request, wire.PlacementRequest):
+                _ = requests.setdefault(request.episode, request)
+            return previous(request, connection)
+
+        with mock.patch.object(admission.server, "handle_request", side_effect=handle):
+            result = self.run_verify("check", "cargo-tonnage")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.mac_rows()), 1)
+        self.assertEqual(len(requests), 2, list(requests.values()))
+        self.assertEqual(len([event for event in self.fixture.cargo_events() if event["args"][:1] == ["check"]]), 1)
+        mac, local = requests.values()
+        self.assertEqual(local.constraints.command, mac.constraints.command)
+        self.assertEqual(local.identity.verify, mac.identity.verify)
+        self.assertEqual(local.route, target_config.LocalRequired("the package has Linux-only code"))
+        self.assert_removed()
+
+    def test_linux_only_check_reports_a_natedev_failure_after_mac(self) -> None:
+        self.prepare_linux_only_repository()
+        self.fixture.environment["TEST_LOCAL_CHECK_STATUS"] = "101"
+        result = self.run_verify("check", "cargo-tonnage")
+        self.assertEqual(result.returncode, 101, result.stdout + result.stderr)
+        self.assertEqual(len(self.mac_rows()), 1)
+        self.assertIn("check failed on natedev (exit 101)", result.stderr)
+        self.assert_removed()
+
+    def test_linux_only_check_rejects_an_edit_after_the_mac_copies_the_tree(self) -> None:
+        self.prepare_linux_only_repository()
+        self.fixture.environment["TEST_EDIT_AFTER_MAC_COPY"] = "1"
+        result = self.run_verify("check", "cargo-tonnage")
+        self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
+        self.assertIn("the tree changed between the Mac and natedev runs", result.stderr)
+        self.assertEqual(len(self.mac_rows()), 1)
+        self.assertFalse(any(event["args"][:1] == ["check"] for event in self.fixture.cargo_events()))
+        self.assert_removed()
+
+    def test_check_reads_linux_only_settings_again_after_the_mac_passes(self) -> None:
+        self.prepare_linux_only_repository()
+        settings = Path(self.fixture.environment["MAC_TEST_CONFIG"])
+        _ = settings.write_text(settings.read_text().replace("linux_only.cargo-liner=cargo-tonnage", "linux_only.cargo-liner="))
+        self.fixture.environment["TEST_CHANGE_MAC_SETTINGS"] = "linux-only"
+        result = self.run_verify("check", "cargo-tonnage")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.mac_rows()), 1)
+        self.assertEqual(sum(event["args"][:1] == ["check"] for event in self.fixture.cargo_events()), 1)
+        self.assert_removed()
+
+    def test_check_refuses_unreadable_linux_only_settings_after_the_mac_passes(self) -> None:
+        self.prepare_linux_only_repository()
+        self.fixture.environment["TEST_CHANGE_MAC_SETTINGS"] = "remove"
+        result = self.run_verify("check", "cargo-tonnage")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("cannot check Linux-only package coverage after the Mac pass", result.stderr)
+        self.assertIn("cannot read linux_only.cargo-liner", result.stderr)
+        self.assertEqual(len(self.mac_rows()), 1)
+        self.assertFalse(any(event["args"][:1] == ["check"] for event in self.fixture.cargo_events()))
+        self.assert_removed()
+
+    def test_portable_named_check_runs_only_on_mac(self) -> None:
+        self.prepare_linux_only_repository()
+        result = self.run_verify("check", "portable")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.mac_rows()), 1)
+        self.assertFalse(any(event["args"][:1] == ["check"] for event in self.fixture.cargo_events()))
+        self.assert_removed()
+
+    def test_linux_only_check_runs_once_when_natedev_runs_first(self) -> None:
+        self.prepare_linux_only_repository()
+        (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
+        config = self.fixture.root / "build_targets.conf"
+        _ = config.write_text(config.read_text().replace("targets=mac,natedev", "targets=natedev,mac"))
+        result = self.run_verify("check", "cargo-tonnage")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.mac_rows(), [])
+        self.assertEqual(len([event for event in self.fixture.cargo_events() if event["args"][:1] == ["check"]]), 1)
+        self.assert_removed()
+
+    def test_linux_only_lint_runs_mend_and_clippy_on_both_machines(self) -> None:
+        self.prepare_linux_only_repository()
+        self.fixture.environment["TEST_HOLD_AFTER_MEND"] = "1"
+        result = self.run_verify("lint", "cargo-tonnage", "--check", "--no-cache")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([cast(list[str], row["args"])[cast(list[str], row["args"]).index("--verb") + 1]
+                          for row in self.mac_rows()], ["mend-check", "clippy"])
+        self.assertEqual([event["args"][0] for event in self.fixture.cargo_events()
+                          if event["args"][0] in ("mend", "clippy")], ["mend", "clippy"])
+        self.assert_removed()
+
+    def test_linux_only_lint_reports_a_natedev_clippy_failure_after_mac(self) -> None:
+        self.prepare_linux_only_repository()
+        self.fixture.environment.update({"TEST_HOLD_AFTER_MEND": "1", "TEST_LOCAL_CLIPPY_STATUS": "101"})
+        result = self.run_verify("lint", "cargo-tonnage", "--check", "--no-cache")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        mac_commands = [cast(list[str], row["args"]) for row in self.mac_rows()]
+        self.assertEqual([args[args.index("--verb") + 1] for args in mac_commands], ["mend-check", "clippy"])
+        self.assertIn("clippy failed on natedev (exit 101)", result.stderr)
+        self.assert_removed()
+
+    def test_linux_only_final_runs_check_and_nextest_on_natedev(self) -> None:
+        self.prepare_linux_only_repository()
+        (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
+        result = self.run_verify("final", "cargo-tonnage")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.mac_rows(), [])
+        commands = [event["args"] for event in self.fixture.cargo_events()]
+        self.assertEqual(sum(args[:1] == ["check"] for args in commands), 1)
+        self.assertEqual(sum(args[:2] == ["nextest", "run"] and "--no-run" not in args for args in commands), 1, commands)
+        self.assert_removed()
+
     def test_each_verify_verb_sends_its_call_and_step_position(self) -> None:
         admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
         previous = admission.server.handle_request

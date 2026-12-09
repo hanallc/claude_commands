@@ -89,7 +89,7 @@ def tell_not_run(branch: str, production: str, reason: str) -> None:
     try:
         owner = showrunners.owner_for(production)
         job = read_step_names().shown("test-nightly")
-        outcome = showrunners.tell(owner.name, f"merge-gate-nightly-not-run:{branch}",
+        outcome = showrunners.tell(owner.name, f"gate-nightly-not-run:{branch}",
                                    f"The {job} job gave no result on {branch}. {reason}. Log: {log_place()}.")
         print(f"Nightly notice: {outcome}", flush=True)
     except (OSError, ValueError) as error:

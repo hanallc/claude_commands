@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.rebuild import need
-from scripts.review_links import change_browser, change_page, for_you, review_items, review_page, staff_names
+from scripts.review_links import change_browser, change_page, for_you, review_page, staff_names
 from scripts.statusline import assignment, rebuild_row
 
 
@@ -65,10 +65,20 @@ class RebuildReasonTests(unittest.TestCase):
 
     def refresh_changes(self, active: str, target: str, *, probe: bool = True) -> rebuild_row.RebuildAnswer:
         command_result = need.command_result
+        evaluations: list[str] = []
+        expected = {
+            'nixosConfigurations."natedev"': "/nix/store/configured-natedev",
+            'darwinConfigurations."MacBook-Pro"': "/nix/store/configured-mac",
+        }
 
         def run(command: list[str], *, timeout: int = 30) -> str | None:
             if command[0] == "nix":
-                return json.dumps({"natedev": "/nix/store/configured-natedev", "mac": "/nix/store/configured-mac"})
+                self.assertIn(f"?rev={target}", command[-1])
+                attributes = [attribute for attribute in expected if attribute in command[-1]]
+                self.assertEqual(len(attributes), 1)
+                attribute, = attributes
+                evaluations.append(attribute)
+                return json.dumps(expected[attribute])
             if command[0] == "realpath":
                 return self.running
             if command[0] == "ssh":
@@ -82,7 +92,9 @@ class RebuildReasonTests(unittest.TestCase):
         with patch.object(need, "command_result", side_effect=run):
             rebuild_row.write(self.config, clock=lambda: 9_999_999_900)
             rebuild_row.write_changes(self.config)
+        self.assertEqual(evaluations, list(expected))
         answer = rebuild_row.read(self.config)
+        self.assertIsInstance(answer.expected, rebuild_row.ExpectedSystems)
         self.assertEqual(answer.configured_revision(), target)
         return answer
 
@@ -90,7 +102,7 @@ class RebuildReasonTests(unittest.TestCase):
         members = staff.snapshot()
         inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), members, 4,
                                               {}, ZoneInfo("America/New_York"), staff_names.StaffNames(members))
-        return review_page.details(review_items.for_you_item(row, members), inputs)
+        return review_page.details(for_you.review_item(row, members), inputs)
 
     def test_comparison_shows_the_same_commit_subjects_on_review_and_rebuilds(self) -> None:
         active = self.commit("Running settings", ("settings.nix",))

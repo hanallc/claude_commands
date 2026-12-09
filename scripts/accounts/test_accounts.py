@@ -36,12 +36,12 @@ import tempfile
 import time
 import unittest
 import urllib.request
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from collections.abc import Callable, Generator, Iterator
 from types import SimpleNamespace
-from typing import BinaryIO, Literal, Self, TextIO, TypedDict, cast, final, override
+from typing import BinaryIO, Literal, Protocol, Self, TextIO, TypedDict, cast, final, override
 from uuid import UUID
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 from zoneinfo import ZoneInfo
@@ -50,17 +50,19 @@ from scripts.accounts.home_test_support import clear_notes_directory_cache, scra
 from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.accounts import accounts, next_moves, refusal_watch, refusals, role_map, session_state
 from scripts.accounts.nix_env_fake import FakeShellRefusal, fake_nix_loader, imports_with_nix_loader, installed_program
-from scripts.lib import atomic_file, conf, file_lock, unit_runs
+from scripts.lib import atomic_file, conf, file_lock, process_start, session_folder, unit_runs
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import models_registry
 from scripts.production import codex_hard_stop, showrunners, staff
-from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_worker
+from scripts.production.staff_test_support import (
+    StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, private_publication_peer,
+)
 from scripts.agents import stop_resume
-from scripts.agents import remote, stop_results
+from scripts.agents import remote, restart, stop_results
 from scripts.agents.test_support import write_machine_config
 from scripts.accounts import pane_moves
-from scripts.message import sessions
+from scripts.message import codex_daemon, process_table, sessions
 from scripts.herdr import herdr, worker_panes
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.accounts import moves, worker_names
@@ -83,8 +85,131 @@ decode_session_counts = cast(Callable[[str, str], accounts.MachineSessionCounts]
 machine_role_counts = cast(Callable[[tuple[accounts.StatusRow, ...], datetime],
     accounts.MachineRoleCounts], getattr(accounts, "_machine_role_counts"))
 fetch_session_counts = cast(Callable[[], int], getattr(accounts, "_fetch_session_counts"))
-local_codex_processes = cast(Callable[[], dict[str, accounts.CodexRoleProcess]],
+local_codex_processes = cast(Callable[[], dict[str | int, accounts.CodexRoleProcess]],
     getattr(accounts, "_local_codex_processes"))
+
+
+def _older_decode_model_count(value: object, total: int) -> list[accounts.SessionModelCountDocument]:
+    """Keep optional model evidence only if it fits the verified role total."""
+    if not isinstance(value, list):
+        return []
+    models: list[accounts.SessionModelCountDocument] = []
+    for item in cast(list[object], value):
+        fields = accounts._model_fields(item)  # pyright: ignore[reportPrivateUsage]
+        model, effort, count = fields.get("model"), fields.get("effort"), fields.get("count")
+        if (not isinstance(model, str) or not accounts._full_session_model(model)  # pyright: ignore[reportPrivateUsage]
+                or not isinstance(effort, str) or effort not in accounts.MODEL_EFFORTS
+                or not isinstance(count, int) or isinstance(count, bool) or not 0 < count <= total):
+            return []
+        entry = accounts.SessionModelCountDocument(model=model, effort=effort, count=count)
+        if fields.get("launch_only") is True:
+            entry["launch_only"] = True
+        if names := accounts._decode_model_names(fields.get("names"), count):  # pyright: ignore[reportPrivateUsage]
+            entry["names"] = names
+        models.append(entry)
+        total -= count
+    return models
+
+
+def _older_decode_session_counts(text: str, machine: str) -> accounts.MachineSessionCounts:
+    """Decode with the implementation from 736d4d0ac3."""
+    value = cast(object, json.loads(text))
+    if not isinstance(value, dict):
+        raise ValueError("invalid session counts")
+    fields = cast(dict[str, object], value)
+    stamp, raw_accounts = fields.get("at"), fields.get("accounts")
+    if fields.get("machine") != machine or not isinstance(stamp, str) or accounts._stored_time(stamp) is None or not isinstance(raw_accounts, dict):  # pyright: ignore[reportPrivateUsage]
+        raise ValueError("invalid session counts")
+    claude_registry_unreadable = fields.get("claude_registry_unreadable") is True
+    checked: dict[str, dict[str, accounts.RoleSessionCountsDocument]] = {}
+    for label, roles in cast(dict[str, object], raw_accounts).items():
+        if not re.fullmatch(r"(?:claude|codex)[1-9][0-9]*", label) or not isinstance(roles, dict):
+            raise ValueError("invalid account counts")
+        if claude_registry_unreadable and label.startswith("claude"):
+            continue
+        checked[label] = {}
+        for role, raw in cast(dict[str, object], roles).items():
+            if role not in (*accounts.MODEL_ROLES, "spare") or not isinstance(raw, dict):
+                raise ValueError("invalid role counts")
+            count = cast(dict[str, object], raw)
+            starting = count.get("starting", 0)
+            busy, idle, paused, exited, total = (count.get(key) for key in ("busy", "idle", "paused", "exited", "total"))
+            if any(type(value) is not int for value in (busy, starting, idle, paused, exited, total)):
+                raise ValueError("invalid activity counts")
+            starting = cast(int, starting)
+            busy, idle, paused, exited, total = (cast(int, value) for value in (busy, idle, paused, exited, total))
+            if min(busy, starting, idle - starting, paused, exited, total) < 0 or busy + idle + paused + exited != total:
+                raise ValueError("invalid count total")
+            checked[label][role] = accounts.RoleSessionCountsDocument(busy=busy + starting, idle=idle - starting, paused=paused, exited=exited, total=total)
+    document = accounts.MachineSessionCounts(machine=machine, at=stamp, accounts=checked)
+    if claude_registry_unreadable:
+        document["claude_registry_unreadable"] = True
+    payload = accounts._model_fields(fields.get("models"))  # pyright: ignore[reportPrivateUsage]
+    names_payload = accounts._model_fields(fields.get("unknown_model_names"))  # pyright: ignore[reportPrivateUsage]
+    models: dict[str, dict[str, list[accounts.SessionModelCountDocument]]] = {}
+    unknown_names: dict[str, dict[str, list[str]]] = {}
+    for label, roles in checked.items():
+        model_roles = accounts._model_fields(payload.get(label))  # pyright: ignore[reportPrivateUsage]
+        name_roles = accounts._model_fields(names_payload.get(label))  # pyright: ignore[reportPrivateUsage]
+        for role, count in roles.items():
+            entries = _older_decode_model_count(model_roles.get(role), count["total"])
+            if entries:
+                models.setdefault(label, {})[role] = entries
+            remainder = count["total"] - sum(entry["count"] for entry in entries)
+            if names := accounts._decode_model_names(name_roles.get(role), remainder):  # pyright: ignore[reportPrivateUsage]
+                unknown_names.setdefault(label, {})[role] = names
+    if models:
+        document["models"] = models
+    if unknown_names:
+        document["unknown_model_names"] = unknown_names
+    return document
+
+
+class PaneMoveFixture(Protocol):
+    session: str
+    locations: dict[str, dict[str, object]]
+    processes: dict[int, herdr.NativeAgentProcess]
+    foreground: dict[str, tuple[int, str, list[str]]]
+    commands: list[tuple[str, ...]]
+    closed: list[tuple[str, str]]
+    launches: list[herdr.ExistingPane | herdr.SplitPane]
+    requests: list[tuple[str, list[str], dict[str, str]]]
+    stops: list[str]
+    outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted
+    process_root: Path
+    descendants: Callable[..., object]
+    native_process: Callable[..., herdr.NativeAgentProcess]
+    launch: Callable[..., herdr.AgentLaunched]
+    stop: Callable[[staff.StaffRow, herdr.Herdr], bool]
+    panes: Callable[[], list[herdr.PaneIdentity]]
+    prompt: Callable[..., None]
+    launch_directories: list[Path]
+
+    def process_starts(self) -> AbstractContextManager[None]: ...
+
+    def run(self, *arguments: str, deadline: float = ...) -> str: ...
+
+    def end_agent(self, pane: str) -> None: ...
+
+    def add(self, row: staff.StaffRow, pane: str, *, live: bool = True,
+            family: Literal["claude", "codex"] = "claude", terminal: str = "",
+            label: str = "", workspace: str = "w1", tab: str = "w1:t1") -> None: ...
+
+
+def pane_move_fixture() -> PaneMoveFixture:
+    factory = cast(Callable[[], PaneMoveFixture], import_module("scripts.herdr.test_worker_panes").PaneWorld)
+    return factory()
+
+
+def idle_transcript(row: staff.StaffRow) -> None:
+    write = cast(Callable[[staff.StaffRow], None], import_module("scripts.herdr.test_worker_panes").idle_transcript)
+    write(row)
+
+
+def live_detached_run(run: Path, row: staff.StaffRow) -> AbstractContextManager[None]:
+    fixture = cast(Callable[[Path, staff.StaffRow], AbstractContextManager[None]],
+                   import_module("scripts.herdr.test_worker_panes").live_detached_run)
+    return fixture(run, row)
 
 
 def stored_group_labels(path: Path) -> dict[str, str]:
@@ -118,11 +243,21 @@ def accounts_reader_calls(source: str) -> dict[str, set[str]]:
                 and isinstance(node.annotation.value, ast.Name)
                 and node.annotation.value.id == "conf" and node.annotation.attr == "ConfigRead"):
             configured_names.add(node.arg)
+    # A module constant such as UNLOCK_DAYS_KEY = "github_unlock_days" names its key.
+    constants = {target.id: statement.value.value for statement in tree.body
+                 if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Constant)
+                 and isinstance(statement.value.value, str)
+                 for target in statement.targets if isinstance(target, ast.Name)}
     readers: dict[str, set[str]] = {}
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.args and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args):
+            continue
+        first = node.args[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            key = first.value
+        elif isinstance(first, ast.Name) and first.id in constants:
+            key = constants[first.id]
+        else:
             continue
         receiver = node.func.value
         configured = isinstance(receiver, ast.Name) and receiver.id in configured_names
@@ -137,7 +272,7 @@ def accounts_reader_calls(source: str) -> dict[str, set[str]]:
             kind = node.func.attr
             if kind == "value" and len(node.args) == 2 and isinstance(node.args[1], ast.Name) and node.args[1].id == "str":
                 kind = "text"
-            readers.setdefault(node.args[0].value, set()).add(kind)
+            readers.setdefault(key, set()).add(kind)
     return readers
 
 
@@ -223,6 +358,335 @@ class AccountsConfigurationTests(unittest.TestCase):
                 self.assertTrue(cast(Callable[[datetime, datetime], bool], getattr(accounts, "_reading_is_old"))(now - timedelta(minutes=11), now))
                 _ = config.write_text(contents.replace("usage_stale_minutes=10", "usage_stale_minutes=12"))
                 self.assertFalse(cast(Callable[[datetime, datetime], bool], getattr(accounts, "_reading_is_old"))(now - timedelta(minutes=11), now))
+
+
+@final
+class LaunchWarningTests(unittest.TestCase):
+    warnings = (
+        "herdr agents:w16:p6BC: pane is starting",
+        "herdr pid 165: pane is starting",
+        "herdr agents:w16:p6BC tab w16:t4: pane evidence is unknown: two foreground processes; row placement retained",
+        "anomaly: worker-1: pane evidence is incomplete; absence is unproved; correct the evidence and retry",
+    )
+    account_notes = ("claude1: fixture account problem", "mac unavailable: counts are natedev only")
+    start = datetime(2026, 11, 26, 7, 56, tzinfo=timezone.utc)
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.record = Path()
+        self.config = conf.ConfigRead("accounts", Path("fixture-accounts.conf"), {}, repository_allowed=False)
+        self.reports: list[accounts.LaunchWarningReport] = []
+        self.fail_report = False
+        self.start_report = accounts._start_launch_warning_report  # pyright: ignore[reportPrivateUsage]
+        self.send_report = accounts._send_launch_warning  # pyright: ignore[reportPrivateUsage]
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.record = root / "launch_warnings.json"
+        _ = self.enterContext(patch.object(accounts, "_launch_warning_record", return_value=self.record))
+        _ = self.enterContext(patch.object(accounts, "_start_launch_warning_report", new=self.deliver))
+        _ = self.enterContext(patch.object(accounts, "_send_launch_warning", new=self.send))
+
+    def deliver(self, path: Path) -> None:
+        self.assertEqual(path, self.record)
+        _ = accounts._deliver_launch_warnings(path)  # pyright: ignore[reportPrivateUsage]
+
+    def send(self, report: accounts.LaunchWarningReport) -> None:
+        self.reports.append(report)
+        if self.fail_report:
+            raise OSError("fixture offline\nsecond line")
+
+    def read(self, now: datetime, *warnings: str) -> tuple[str, ...]:
+        reading = accounts.StatusReading((), self.account_notes, (), timezone.utc, now)
+
+        def emit(*_args: object, **_options: object) -> accounts.StatusReading:
+            for warning in warnings:
+                print(warning, file=sys.stderr)
+            return reading
+
+        with (patch.object(accounts, "_read_status", side_effect=emit),
+              patch.object(accounts, "_with_upcoming_moves", return_value=reading),
+              patch.object(accounts, "_launch_warning_now", return_value=now)):
+            return accounts.read_status(source=accounts.StoredUsageOnly(), account_config=self.config).notes
+
+    def test_launch_warning_kinds_never_appear_in_page_notes(self) -> None:
+        self.assertEqual(self.read(self.start, *self.warnings), self.account_notes)
+        self.assertEqual(self.read(self.start + timedelta(hours=23), *self.warnings), self.account_notes)
+
+    def test_each_read_counts_a_kind_once_and_the_next_pst_day_resets_counts(self) -> None:
+        first, unrelated = self.warnings[:2]
+        second = first.replace("p6BC", "p6BD")
+        later = self.start + timedelta(minutes=2)
+        midnight = self.start + timedelta(minutes=4)
+        _ = self.read(self.start, first, first, second, unrelated)
+        _ = self.read(later, second, first)
+        _ = self.read(later + timedelta(seconds=1))
+        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-25", "warnings": {
+            "ROW_PANE_STARTING": {"first_line": first, "first_seen": self.start.isoformat(),
+                                  "last_seen": later.isoformat(), "read_count": 2, "reported": True},
+            "CODEX_PANE_STARTING": {"first_line": unrelated, "first_seen": self.start.isoformat(),
+                                    "last_seen": self.start.isoformat(), "read_count": 1, "reported": True},
+        }})
+        _ = self.read(midnight, second)
+        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-26", "warnings": {
+            "ROW_PANE_STARTING": {"first_line": second, "first_seen": midnight.isoformat(),
+                                  "last_seen": midnight.isoformat(), "read_count": 1, "reported": True},
+        }})
+
+    def test_unrecognized_warning_appears_on_the_first_read(self) -> None:
+        line = self.warnings[0] + "; pane retained"
+        self.assertEqual(self.read(self.start, line), (*self.account_notes, f"accounts: read warning; {line}"))
+        self.assertEqual(self.reports, [])
+
+    def test_brain_gets_the_first_line_of_each_kind_per_pst_day(self) -> None:
+        other = self.warnings[0].replace("p6BC", "p6BD")
+        _ = self.read(self.start, *self.warnings, other)
+        self.assertEqual([report.kind for report in self.reports], list(accounts.LaunchWarningKind))
+        self.assertEqual(self.reports[0].text,
+            "accounts to brain: bug to track (Accounts page launch warning, item 483): "
+            + f"row pane starting seen; example: {self.warnings[0]}; first seen 2026-11-25 23:56:00 PST. "
+            + "The page shows no launch warning; the record ~/.local/state/accounts/launch_warnings.json "
+            + "has the first time and the count for each kind.")
+        _ = self.read(self.start + timedelta(minutes=1), other, *self.warnings)
+        self.assertEqual(len(self.reports), len(self.warnings))
+        _ = self.read(self.start + timedelta(minutes=4), other, *self.warnings)
+        self.assertEqual([report.kind for report in self.reports], list(accounts.LaunchWarningKind) * 2)
+        self.assertIn(f"example: {other};", self.reports[len(self.warnings)].text)
+
+    def test_failed_brain_report_retries_on_the_next_read(self) -> None:
+        line = self.warnings[1]
+        self.fail_report = True
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(self.read(self.start, line), self.account_notes)
+        self.assertEqual(errors.getvalue().splitlines(),
+                         ["accounts: launch warnings: could not report to brain: fixture offline second line"])
+        self.fail_report = False
+        _ = self.read(self.start + timedelta(seconds=1), line.replace("165", "166"))
+        _ = self.read(self.start + timedelta(seconds=2), line)
+        self.assertEqual(len(self.reports), 2)
+        self.assertEqual(self.reports[0], self.reports[1])
+
+    def test_a_pending_report_does_not_hold_the_record_lock(self) -> None:
+        line = self.warnings[0]
+
+        def start(_command: list[str], *, pass_fds: tuple[int, ...],
+                  start_new_session: bool, **_options: object) -> MagicMock:
+            self.assertTrue(start_new_session)
+            claimed, = pass_fds
+            self.addCleanup(os.close, os.dup(claimed))
+            with file_lock.exclusive(self.record.with_suffix(".lock"), wait=False) as lock:
+                self.assertIs(lock, file_lock.LockResult.ACQUIRED)
+            return MagicMock()
+
+        with (patch.object(accounts, "_start_launch_warning_report", new=self.start_report),
+              patch.object(subprocess, "Popen", side_effect=start) as process):
+            self.assertEqual(self.read(self.start, line), self.account_notes)
+            self.assertEqual(self.read(self.start + timedelta(minutes=3), line), self.account_notes)
+        process.assert_called_once()
+
+    def test_detached_report_uses_a_private_log_and_no_input(self) -> None:
+        log = self.record.with_suffix(".log")
+
+        def start(_command: list[str], *, stdin: int, stdout: BinaryIO, stderr: BinaryIO,
+                  start_new_session: bool, **_options: object) -> MagicMock:
+            self.assertEqual(stdin, subprocess.DEVNULL)
+            self.assertIs(stdout, stderr)
+            self.assertTrue(start_new_session)
+            self.assertEqual(os.fstat(stdout.fileno()).st_ino, log.stat().st_ino)
+            _ = os.write(stdout.fileno(), b"fixture output\n")
+            _ = os.write(stderr.fileno(), b"fixture error\n")
+            return MagicMock()
+
+        with (redirect_stderr(io.StringIO()) as errors,
+              patch.object(accounts, "_start_launch_warning_report", new=self.start_report),
+              patch.object(subprocess, "Popen", side_effect=start) as process):
+            self.assertEqual(self.read(self.start, self.warnings[0]), self.account_notes)
+        process.assert_called_once()
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(log.read_text(), "fixture output\nfixture error\n")
+
+    def test_quiet_reads_retry_a_report_across_pst_midnight(self) -> None:
+        self.fail_report = True
+        midnight = self.start + timedelta(minutes=4)
+        with redirect_stderr(io.StringIO()):
+            _ = self.read(self.start, self.warnings[0])
+            _ = self.read(self.start + timedelta(seconds=1))
+            _ = self.read(midnight)
+        self.assertEqual(len(self.reports), 3)
+        self.assertIn('"pending": {"2026-11-25":', self.record.read_text())
+        self.fail_report = False
+        _ = self.read(midnight + timedelta(seconds=1))
+        _ = self.read(midnight + timedelta(seconds=2))
+        self.assertEqual(self.reports, [self.reports[0]] * 4)
+        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-26", "warnings": {}})
+
+    def test_example_drops_the_free_reason_and_unvalidated_location(self) -> None:
+        email = "fixture@example.invalid"
+        line = self.warnings[2].replace("two foreground processes", f"unknown login {email}")
+        _ = self.read(self.start, line)
+        example = "herdr agents:w16:p6BC: pane evidence is unknown; row placement retained"
+        self.assertIn(example, self.record.read_text())
+        self.assertIn(example, self.reports[0].text)
+        self.assertNotIn(email, self.record.read_text())
+        self.assertNotIn(email, self.reports[0].text)
+        bad_location = line.replace("agents:w16:p6BC", f"agents:{email}")
+        self.assertEqual(self.read(self.start + timedelta(days=1), bad_location), self.account_notes)
+        self.assertIn('example: pane evidence is unknown; row placement retained;', self.reports[1].text)
+        self.assertNotIn(email, self.reports[1].text)
+        self.assertNotIn(email, self.record.read_text())
+
+    def test_failed_send_reports_both_output_streams(self) -> None:
+        rejected = subprocess.CompletedProcess(["send.py"], 1, stdout="fixture output\n", stderr="fixture error\n")
+        with (redirect_stderr(io.StringIO()) as errors,
+              patch.object(accounts, "_send_launch_warning", new=self.send_report),
+              patch.object(subprocess, "run", return_value=rejected)):
+            self.assertEqual(self.read(self.start, self.warnings[1]), self.account_notes)
+        self.assertEqual(errors.getvalue(), "accounts: launch warnings: could not report to brain: "
+                         + "stderr: fixture error stdout: fixture output\n")
+
+    def test_a_corrupt_record_moves_aside_and_reports_resume(self) -> None:
+        corrupt_contents = b'{"day":'
+        _ = self.record.write_bytes(corrupt_contents)
+        self.assertEqual(self.read(self.start, self.warnings[0]), self.account_notes)
+        saved, = self.record.parent.glob("launch_warnings.json.*.corrupt")
+        self.assertEqual(saved.read_bytes(), corrupt_contents)
+        self.assertEqual(len(self.reports), 1)
+        _ = self.read(self.start + timedelta(seconds=1))
+        self.assertEqual(len(self.reports), 1)
+        self.assertIn('"reported": true', self.record.read_text())
+
+    def test_a_corrupt_timestamp_moves_the_record_aside(self) -> None:
+        stamp = self.start.isoformat()
+        for first, last in (
+            ("0001-01-01T00:00:00+00:00", stamp),
+            (stamp, "9999-12-31T23:59:59-09:00"),
+            ((self.start - timedelta(days=1)).isoformat(), stamp),
+            (stamp, (self.start + timedelta(days=1)).isoformat()),
+        ):
+            with self.subTest(first=first, last=last):
+                contents = json.dumps({"day": "2026-11-25", "warnings": {"ROW_PANE_STARTING": {
+                    "first_line": self.warnings[0], "first_seen": first, "last_seen": last,
+                    "read_count": 1, "reported": False,
+                }}})
+                previous = set(self.record.parent.glob("launch_warnings.json.*.corrupt"))
+                _ = self.record.write_text(contents)
+                self.reports.clear()
+                self.assertEqual(self.read(self.start, self.warnings[1]), self.account_notes)
+                saved, = set(self.record.parent.glob("launch_warnings.json.*.corrupt")) - previous
+                self.assertEqual(saved.read_text(), contents)
+                self.assertEqual([report.kind for report in self.reports], [accounts.LaunchWarningKind.CODEX_PANE_STARTING])
+
+    def test_capture_before_midnight_keeps_its_day_after_the_lock_wait(self) -> None:
+        captured = self.start + timedelta(minutes=3, seconds=59)
+        after_midnight = captured + timedelta(seconds=2)
+        now = captured
+        exclusive = file_lock.exclusive
+
+        @contextmanager
+        def lock(path: Path) -> Generator[file_lock.LockResult]:
+            nonlocal now
+            now = after_midnight
+            with exclusive(path) as result:
+                yield result
+
+        with (patch.object(file_lock, "exclusive", new=lock),
+              patch.object(accounts, "_launch_warning_now", side_effect=lambda: now)):
+            stream = accounts.LaunchWarningStream(io.StringIO())
+            _ = stream.write(self.warnings[0] + "\n")
+            self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-25", "warnings": {
+                "ROW_PANE_STARTING": {"first_line": self.warnings[0], "first_seen": captured.isoformat(),
+                                      "last_seen": captured.isoformat(), "read_count": 1, "reported": False},
+            }})
+            stream.finish()
+
+        self.assertEqual(len(self.reports), 1)
+        self.assertEqual(self.reports[0].day.isoformat(), "2026-11-25")
+        self.assertIn("first seen 2026-11-25 23:59:59 PST", self.reports[0].text)
+
+    def test_unknown_pane_warning_with_no_tab_is_hidden(self) -> None:
+        line = self.warnings[2].replace("tab w16:t4:", "tab :")
+        self.assertEqual(self.read(self.start, line), self.account_notes)
+        self.assertEqual(self.reports[0].kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
+        self.assertIn("example: herdr agents:w16:p6BC: pane evidence is unknown; row placement retained;",
+                      self.reports[0].text)
+
+    def test_later_read_can_save_before_the_first_captured_warning(self) -> None:
+        first, second = self.warnings[0], self.warnings[0].replace("p6BC", "p6BD")
+        later = self.start + timedelta(minutes=2)
+        reading = accounts.StatusReading((), self.account_notes, (), timezone.utc, later)
+
+        def emit(*_args: object, **_options: object) -> accounts.StatusReading:
+            _ = sys.stderr.write(first[:16])
+            _ = sys.stderr.write(first[16:] + "\n")
+            return reading
+
+        def finish(_reading: accounts.StatusReading, **_options: object) -> accounts.StatusReading:
+            self.assertEqual(self.read(later, second), self.account_notes)
+            self.assertIn(f'"last_seen": "{later.isoformat()}"', self.record.read_text())
+            return reading
+
+        with (patch.object(accounts, "_read_status", new=emit),
+              patch.object(accounts, "_with_upcoming_moves", new=finish),
+              patch.object(accounts, "_launch_warning_now", side_effect=(self.start, later)),
+              patch.object(accounts, "_start_launch_warning_report")):
+            self.assertEqual(accounts.read_status(source=accounts.StoredUsageOnly(), account_config=self.config).notes,
+                             self.account_notes)
+        _ = self.read(later)
+        self.assertEqual(len(self.reports), 1)
+        self.assertIn(f"example: {first}; first seen 2026-11-25 23:56:00 PST.", self.reports[0].text)
+        self.assertIn(f'"last_seen": "{later.isoformat()}", "read_count": 2', self.record.read_text())
+
+    def test_a_durably_queued_report_clears_the_pending_send(self) -> None:
+        queued = subprocess.CompletedProcess(["send.py"], 1, stdout="QUEUED: fixture mailbox\n", stderr="")
+        with (redirect_stderr(io.StringIO()) as errors,
+              patch.object(accounts, "_send_launch_warning", new=self.send_report),
+              patch.object(subprocess, "run", return_value=queued) as send):
+            _ = self.read(self.start, self.warnings[0])
+            _ = self.read(self.start + timedelta(seconds=1))
+        send.assert_called_once()
+        self.assertEqual(errors.getvalue(), "")
+        self.assertIn('"reported": true', self.record.read_text())
+
+    def test_a_read_that_finishes_first_sends_the_earlier_reads_example(self) -> None:
+        first = self.warnings[0]
+        later = self.start + timedelta(minutes=2)
+        reading = accounts.StatusReading((), self.account_notes, (), timezone.utc, later)
+
+        def emit(*_args: object, **_options: object) -> accounts.StatusReading:
+            print(first, file=sys.stderr)
+            self.assertIn(f'"first_line": "{first}"', self.record.read_text())
+            self.assertEqual(self.reports, [])
+            self.assertEqual(self.read(later, first.replace("p6BC", "p6BD")), self.account_notes)
+            self.assertEqual(len(self.reports), 1)
+            self.assertIn(f"example: {first}; first seen 2026-11-25 23:56:00 PST.", self.reports[0].text)
+            return reading
+
+        with (patch.object(accounts, "_read_status", new=emit),
+              patch.object(accounts, "_with_upcoming_moves", return_value=reading),
+              patch.object(accounts, "_launch_warning_now", side_effect=(self.start, later))):
+            self.assertEqual(accounts.read_status(source=accounts.StoredUsageOnly(), account_config=self.config).notes,
+                             self.account_notes)
+        self.assertEqual(len(self.reports), 1)
+        self.assertIn('"read_count": 2', self.record.read_text())
+
+    def test_a_durably_kept_report_clears_the_pending_send(self) -> None:
+        kept = subprocess.CompletedProcess(["send.py"], 0, stdout="KEPT: durable acceptance. fixture review\n", stderr="")
+        with (redirect_stderr(io.StringIO()) as errors,
+              patch.object(accounts, "_send_launch_warning", new=self.send_report),
+              patch.object(subprocess, "run", return_value=kept) as send):
+            _ = self.read(self.start, self.warnings[0])
+            _ = self.read(self.start + timedelta(seconds=1))
+        send.assert_called_once()
+        self.assertEqual(errors.getvalue(), "")
+        self.assertIn('"reported": true', self.record.read_text())
+
+    def test_unknown_pane_warning_with_no_pane_id_is_hidden(self) -> None:
+        line = self.warnings[2].replace("agents:w16:p6BC tab", "agents: tab")
+        self.assertEqual(self.read(self.start, line), self.account_notes)
+        self.assertEqual(self.reports[0].kind, accounts.LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN)
+        self.assertIn("example: pane evidence is unknown; row placement retained;", self.reports[0].text)
+        self.assertIn('"first_line": "pane evidence is unknown; row placement retained"', self.record.read_text())
 
 
 def failed_read_cell(read: datetime) -> str:
@@ -358,6 +822,8 @@ class AccountsTests(unittest.TestCase):
         )
         del environment_context
         write_machine_config(Path(os.environ["CONF_DIR"]))
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf")
+        _ = self.enterContext(private_publication_peer(self.root))
         _ = self.enterContext(patch.object(unit_runs, "ASTRA_RUN_ROOT", self.root / "astra-runs"))
         counts_cache = session_counts_cache()
         counts_cache.parent.mkdir(parents=True, exist_ok=True)
@@ -768,9 +1234,8 @@ class AccountsTests(unittest.TestCase):
         if evidence == "damaged history":
             _ = (records / "damaged.json").write_text('{"broken-pane": {}}')
         from scripts.herdr import herdr, worker_panes
-        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.production.staff_test_support import fixture_worker
-        world = PaneWorld()
+        world = pane_move_fixture()
         world.add(members["a"], "w1:p0")
         for index in range(4):
             child = fixture_worker(f"codex-{index}", members["a"].id,
@@ -839,23 +1304,20 @@ class AccountsTests(unittest.TestCase):
             self.write_note(label, label + "@example.invalid")
             self.codex_login(label + "@example.invalid", self.home / ("." + label))
         machine = cast(Callable[[], str], getattr(accounts, "_session_counts_machine"))()
-        claude = fixture_member("producer", name="fixture-claude")
-        codex = fixture_member("producer", name="fixture-codex")
-        paused = replace(fixture_member("producer", name="fixture-paused"),
+        codex = fixture_member("producer", name="i1716-fixture-codex")
+        paused = replace(fixture_member("producer", name="i1716-fixture-paused"),
                          paused=staff.Paused("now", "user", "hold"))
-        stopped = replace(fixture_member("producer", name="fixture-stopped"),
+        stopped = replace(fixture_member("producer", name="i1716-fixture-stopped"),
                           home=staff.SessionHome(self.home / ".codex1"))
-        remote_member = replace(fixture_member("producer", name="fixture-remote"),
+        remote_member = replace(fixture_member("producer", name="i1716-fixture-remote"),
                                doc=staff.LiveDoc(remote.other_machine(), self.root / "remote.md"))
-        unmapped = fixture_member("producer", name="fixture-unmapped")
+        unmapped = fixture_member("producer", name="i1716-fixture-unmapped")
         runner = fixture_member("showrunner", name="fixture-runner")
-        membership = staff.StaffSnapshot((claude, codex, paused, stopped, remote_member, unmapped, runner))
-        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producers": {
-            member.name: "claude:opus:max" if member == claude else "codex:gpt-test:high"
-            for member in (claude, codex, paused, stopped, remote_member, unmapped)}})
-        live = [sessions.SessionRecord(pid=990901 + index, sessionId=member.current_session,
-            name=member.name, messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="busy")
-            for index, member in enumerate((claude, runner))]
+        membership = staff.StaffSnapshot((codex, paused, stopped, remote_member, unmapped, runner))
+        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                                  {"producer_defaults": {"model": "codex:gpt-test:high"}})
+        live = [sessions.SessionRecord(pid=990902, sessionId=runner.current_session,
+            name=runner.name, messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="busy")]
         before = Path(os.environ["STAFF_FILE"]).read_bytes()
         with (patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH}),
               patch.object(staff, "local_snapshot", return_value=membership),
@@ -876,13 +1338,13 @@ class AccountsTests(unittest.TestCase):
                                  getattr(accounts, "_read_local_role_sessions"))
             observed = read_sessions({"showrunners": "claude1"})
         self.assertEqual(observed.counts, {
-            (self.home / ".claude4", "producers"): {claude.current_session: "busy"},
             (self.home / ".claude4", "showrunners"): {runner.current_session: "busy"},
             (self.home / ".codex2", "producers"): {codex.current_session: "idle", paused.current_session: "paused"},
             (self.home / ".codex1", "producers"): {stopped.current_session: "exited"}})
         self.assertEqual({member.session_id for member in observed.members["showrunners"]}, {runner.current_session})
-        self.assertEqual({member.session_id for member in observed.members["producers"]}, {claude.current_session})
-        self.assertIn("producer fixture-unmapped: unmapped fixture", observed.session_lines)
+        self.assertEqual(observed.members["producers"], [])
+        self.assertEqual(observed.native_account_problems,
+                         (f"{unmapped.name} ({unmapped.current_session}): native account evidence unavailable",))
         publish = cast(Callable[[dict[tuple[Path, str], dict[str, session_state.SessionState]]], accounts.MachineSessionCounts],
                        getattr(accounts, "_session_counts_document"))
         document = publish(observed.counts)
@@ -898,14 +1360,12 @@ class AccountsTests(unittest.TestCase):
 
         for label in ("claude2", "claude4"):
             self.login_directory(label, label + "@example.invalid")
-        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producers": {
-            "producer-claude": "claude:opus:max", "producer-codex": "codex:gpt-test:high"}})
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH})))
+        registry = Path(os.environ["CONF_DIR"]) / "models.conf"
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"PATH": MODELS_RESOLVER_PATH})))
         cases: tuple[tuple[staff.Kind, accounts.ClaudeGroup, str, str, str], ...] = (
             ("unit", "units", "claude", "", ""), ("producer", "producers", "claude", "", ""),
             ("producer", "producers", "codex", "", ""),
-            ("unit", "units", "claude", "live", ""), ("producer", "producers", "claude", "live", ""),
-            ("unit", "units", "claude", "stopped", ""), ("producer", "producers", "claude", "stopped", ""),
+            ("unit", "units", "claude", "live", ""), ("unit", "units", "claude", "stopped", ""),
             ("unit", "units", "claude", "", "paused"),
             ("showrunner", "showrunners", "claude", "", "paused"),
             ("unit", "units", "claude", "", "wrapped"),
@@ -915,6 +1375,8 @@ class AccountsTests(unittest.TestCase):
             ("producer", "producers", "claude", "", "paused"))
         for kind, group, family, missing_settings, state in cases:
             with self.subTest(kind=kind, family=family, missing_settings=missing_settings, state=state):
+                profile = "claude:opus:max" if family == "claude" else "codex:gpt-test:high"
+                _ = write_registry(registry, {"producer_defaults": {} if missing_settings else {"model": profile}})
                 member = (unit_membership("fixture", "models") if kind == "unit" else
                     fixture_member(kind, name=kind + "-" + family))
                 if state == "paused":
@@ -940,7 +1402,7 @@ class AccountsTests(unittest.TestCase):
                 members = [member]
                 live = [owner]
                 if missing_settings:
-                    invalid = fixture_member("producer", name="missing-settings-producer")
+                    invalid = fixture_member("producer", name="excluded-producer")
                     members.append(invalid)
                     if missing_settings == "live":
                         live.append(sessions.SessionRecord(pid=990902, sessionId=invalid.current_session, name=invalid.name,
@@ -966,17 +1428,19 @@ class AccountsTests(unittest.TestCase):
                             unproved = accounts.move_group(group, "claude2", dry_run=True)
                 if missing_settings:
                     self.assertEqual(len(errors.getvalue().splitlines()), 1)
-                    self.assertIn("invalid launch settings for producers.missing-settings-producer:", errors.getvalue())
+                    self.assertIn("producers: invalid launch settings for producer_defaults.model:", errors.getvalue())
                 else:
                     self.assertEqual(errors.getvalue(), "")
                 document = cast(accounts.StatusDocument, json.loads(accounts.render_status_json(reading)))
                 rows = {row["label"]: row for row in document["accounts"]}
                 board_role = "producers" if kind == "producer" else group
-                self.assertEqual(rows["claude4"]["roles"], [board_role] if family == "claude" else [])
+                visible_roles = [] if kind == "producer" and family == "codex" else [board_role]
+                self.assertEqual(rows["claude4"]["roles"], visible_roles)
                 if state == "paused":
                     self.assertEqual(rows["claude4"]["role_counts"], [{"busy": 0, "paused": 1, "exited": 0, "idle": 0, "total": 1}])
                 else:
-                    self.assertEqual(rows["claude4"]["role_counts"], [{"busy": 1, "paused": 0, "exited": 0, "idle": 0, "total": 1}] if family == "claude" else [])
+                    self.assertEqual(rows["claude4"]["role_counts"],
+                                     [{"busy": 1, "paused": 0, "exited": 0, "idle": 0, "total": 1}] * len(visible_roles))
                 selected_roles = [group, "producers"] if group == "showrunners" else [group]
                 self.assertEqual(rows["claude2"]["roles"], selected_roles)
                 self.assertEqual(rows["claude2"]["role_counts"],
@@ -1121,6 +1585,13 @@ class AccountsTests(unittest.TestCase):
             name=registry_name, messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="busy")
             for index, (member, registry_name) in enumerate(zip(members,
                 ("old-producer", "old-runner", "old-unit", "A registry name", "", "old-worker"), strict=True))]
+        lives.append(sessions.SessionRecord(pid=999, sessionId="unassigned", name="unassigned",
+            messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], procStart="verified-start"))
+        first_start = datetime(2026, 11, 15, tzinfo=timezone.utc)
+
+        def started_at(_pid: int, identity: str) -> datetime:
+            return first_start if identity == "verified-start" else first_start + timedelta(minutes=1)
+
         folder = self.home / ".claude1"
         known = accounts.ObservedSessionModel("claude-opus-5-5", "high")
         observe = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
@@ -1135,14 +1606,17 @@ class AccountsTests(unittest.TestCase):
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
               patch.object(accounts, "producer_settings", return_value=configuration),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(folder)),
+              patch.object(accounts, "_session_started_at", new=started_at),
+              patch.object(codex_daemon, "read_daemons", return_value=[]),
               patch.object(accounts.SessionModelReader, "claude", side_effect=[
                   known, known, known, known, accounts.SessionModelUnknown(), known]) as model_read):
-            observed = observe({}, include_models=True)
+            observed = observe({}, include_models=True, include_session_starts=True)
         staff_read.assert_called_once_with()
         registry_read.assert_called_once_with(dependencies=ANY)
         self.assertEqual(model_read.call_count, len(members))
         row = replace(SharedStatusDocumentTests().row(), label="claude1", tool="claude", folder=str(folder))
         rows, _ = count((row,), observed)
+        self.assertEqual(rows[0].running_since, first_start)
         board = accounts.models_board(accounts.StatusReading(rows, (), (), timezone.utc, datetime.now(timezone.utc)), {})
         short_id = unnamed.current_session[:8]
         model, unknown, total = board.rows
@@ -1260,13 +1734,13 @@ class AccountsTests(unittest.TestCase):
 
         states = [("busy", "", "busy", "none"), ("idle", "", "idle", "none"), ("shell", "", "busy", "none"),
                   ("busy", "pause", "paused", "none"), ("", "pause", "paused", "none"),
-                  ("busy", "exit", "exited", "none"), ("", "exit", "exited", "none"),
-                  ("busy", "both", "exited", "none"), ("", "both", "exited", "none"), ("", "", "exited", "none"),
+                  ("busy", "exit", "busy", "none"), ("", "exit", "exited", "none"),
+                  ("busy", "both", "paused", "none"), ("", "both", "paused", "none"), ("", "", "exited", "none"),
                   ("idle", "", "busy", "live"), ("busy", "", "busy", "live"),
                   ("starting", "", "busy", "none"), ("starting", "", "busy", "live"),
-                  ("starting", "pause", "paused", "live"), ("starting", "exit", "exited", "live"),
+                  ("starting", "pause", "paused", "live"), ("starting", "exit", "busy", "live"),
                   ("idle", "", "idle", "dead"),
-                  ("idle", "pause", "paused", "live"), ("idle", "exit", "exited", "live")]
+                  ("idle", "pause", "paused", "live"), ("idle", "exit", "busy", "live")]
         for kind in ("unit", "showrunner"):
             for activity, hold, expected, supervisor in states:
                 with self.subTest(kind=kind, activity=activity, hold=hold, supervisor=supervisor):
@@ -1362,6 +1836,7 @@ class AccountsTests(unittest.TestCase):
                     self.assertNotIn(field, decoded)
 
     def test_native_codex_counts_share_one_conversation_and_activity_read(self) -> None:
+        from scripts.agents import pane_record
         from scripts.herdr import herdr
 
         agents = [herdr.AgentOccupant(pane_id="w1:p1", agent="codex", agent_status=herdr.AgentStatus.WORKING,
@@ -1370,16 +1845,138 @@ class AccountsTests(unittest.TestCase):
                      agent_session=herdr.ReportedAgentSession("idle-thread")),
                   herdr.AgentOccupant(pane_id="w1:p3", agent="codex", agent_status=herdr.AgentStatus.STARTING,
                      agent_session=herdr.ReportedAgentSession("starting-thread"))]
+        processes = {pid: process_table.Process(pid, 1, "codex", "/bin/codex") for pid in range(990, 993)}
+        processes[993] = process_table.Process(993, 1, "codex", "/bin/codex app-server --managed-daemon")
+        conversations = [herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "start", {})
+                         for identity in ("busy-thread", "idle-thread", "starting-thread")]
+
+        def arguments(pid: int) -> list[str]:
+            return processes[pid].arguments.split()
+
         with (patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN),
               patch.object(herdr.Herdr, "agents", return_value=agents) as activity,
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({
-                  "busy-thread": (990,), "idle-thread": (991,), "starting-thread": (992,)}, ())) as conversations):
+              patch.object(process_table, "snapshot", return_value=processes) as table,
+              patch.object(pane_record, "process_arguments", new=arguments),
+              patch.object(herdr, "native_process", side_effect=conversations) as native):
             observed = local_codex_processes()
         activity.assert_called_once_with()
-        conversations.assert_called_once_with(wanted="busy-thread")
-        self.assertEqual(observed, {"busy-thread": accounts.CodexRoleProcess(990, "busy"),
-                                    "idle-thread": accounts.CodexRoleProcess(991, "idle"),
-                                    "starting-thread": accounts.CodexRoleProcess(992, "starting")})
+        table.assert_called_once_with()
+        self.assertEqual(native.call_count, 3)
+        self.assertEqual(observed, {"busy-thread": accounts.CodexRoleProcess(990, "busy", "start"),
+                                    "idle-thread": accounts.CodexRoleProcess(991, "idle", "start"),
+                                    "starting-thread": accounts.CodexRoleProcess(992, "starting", "start")})
+
+    def test_standalone_codex_process_counts_without_a_proved_conversation_id(self) -> None:
+        from scripts.agents import pane_record
+
+        folder = self.home / ".codex2"
+        process = process_table.Process(990, 1, "codex", "/bin/codex --no-daemon resume thread")
+        native = herdr.NativeAgentProcess(herdr.LaunchArgument("thread"), "start", {})
+        started = datetime(2026, 11, 15, 14, tzinfo=timezone.utc)
+        observe = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
+        with (patch.object(accounts, "_local_codex_processes", new=local_codex_processes),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(sessions, "running_sessions", return_value=[]),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+              patch.object(herdr.Herdr, "agents", return_value=[]),
+              patch.object(process_table, "snapshot", return_value={process.pid: process}),
+              patch.object(pane_record, "process_arguments", return_value=process.arguments.split()),
+              patch.object(herdr, "native_process", return_value=native),
+              patch.object(process_start, "process_start", side_effect=[
+                  process_start.Started("start"), process_start.Started("start"),
+                  process_start.Started("start"), process_start.Started("reused PID"), process_start.Started("start")]),
+              patch.object(account, "process_codex_home", side_effect=[account.ProcessCodexHome(folder),
+                  account.ProcessCodexHome(folder), account.ProcessEnvironmentUnread("denied")]),
+              patch.object(accounts, "_session_started_at", return_value=started) as start,
+              patch.object(codex_daemon, "read_daemons", return_value=[])):
+            self.assertEqual(observe({}, include_session_starts=True).running_since, {folder: started})
+            self.assertEqual(observe({}, include_session_starts=True).running_since, {})
+            self.assertEqual(observe({}, include_session_starts=True).running_since, {})
+        start.assert_called_once_with(process.pid, "start")
+
+    def test_codex_inventory_excludes_administrative_commands_without_a_conversation(self) -> None:
+        from scripts.agents import pane_record
+
+        proc = self.root / "codex-inventory-proc"
+        resume = "9d4d53df-794c-45f9-8093-2eda4da36955"
+        commands = {
+            990: ("--no-daemon", "resume", resume),
+            991: ("--model", "login", "--", "Review a file"),
+            992: ("login",),
+            993: ("--model", "fixture-model", "logout"),
+            994: ("mcp-server",),
+            995: ("--help",),
+        }
+        processes: dict[int, process_table.Process] = {}
+        for pid, arguments in commands.items():
+            words = ("/bin/codex", *arguments)
+            directory = proc / str(pid)
+            directory.mkdir(parents=True)
+            _ = (directory / "cmdline").write_bytes("\0".join(words).encode() + b"\0")
+            processes[pid] = process_table.Process(pid, 1, "codex", " ".join(words))
+
+        def arguments_for(pid: int) -> list[str]:
+            return ["/bin/codex", *commands[pid]]
+
+        with (patch.dict(os.environ, {"HERDR_PROC": str(proc), "HERDR_PLATFORM": "linux"}),
+              patch.object(herdr.Herdr, "agents", return_value=[]),
+              patch.object(process_table, "snapshot", return_value=processes),
+              patch.object(pane_record, "process_arguments", new=arguments_for),
+              patch.object(herdr, "native_process", side_effect=ValueError("no conversation report")),
+              patch.object(process_start, "process_start", return_value=process_start.Started("start"))):
+            observed = local_codex_processes()
+        self.assertEqual(observed, {pid: accounts.CodexRoleProcess(pid, "idle", "start") for pid in (990, 991)})
+
+    def test_loaded_codex_thread_uses_its_first_live_observation_as_its_start(self) -> None:
+        started = datetime(2026, 11, 15, 14, tzinfo=timezone.utc)
+        thread = str(UUID(int=(int(started.timestamp() * 1000) << 80) | (7 << 76) | (2 << 62)))
+        folder = self.home / ".codex2"
+        daemon = codex_daemon.CodexDaemon(folder, folder / "control.sock")
+        daemon_read = codex_daemon.DaemonRead(daemon, [codex_daemon.DaemonSession(thread, str(self.root), "idle")])
+        observe = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
+        count = cast(Callable[..., tuple[tuple[accounts.StatusRow, ...], tuple[str, ...]]],
+                     getattr(accounts, "_count_role_sessions"))
+        before = datetime.now(timezone.utc)
+        with (patch.object(accounts, "_local_codex_processes", return_value={}),
+              patch.object(accounts, "_codex_loaded_starts", accounts.CodexLoadedStarts()),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(sessions, "running_sessions", return_value=[]),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+              patch.object(codex_daemon, "read_daemons", side_effect=[
+                  [daemon_read], [daemon_read], [codex_daemon.DaemonRead(daemon, [])], [daemon_read]]) as daemons,
+              patch.object(account, "process_codex_home", side_effect=AssertionError("The thread has no PID."))):
+            observed = observe({}, include_session_starts=True)
+            daemons.assert_called_once_with(os.environ)
+            self.assertEqual(observe({}, include_session_starts=True).running_since, observed.running_since)
+            self.assertEqual(observe({}, include_session_starts=True).running_since, {})
+            before_reload = datetime.now(timezone.utc)
+            reloaded = observe({}, include_session_starts=True)
+        self.assertEqual(daemons.call_count, 4)
+        self.assertGreaterEqual(observed.running_since[folder], before)
+        self.assertGreaterEqual(reloaded.running_since[folder], before_reload)
+        row = replace(SharedStatusDocumentTests().row(), label="codex2", tool="codex", folder=str(folder))
+        rows, _ = count((row,), observed)
+        self.assertEqual(rows[0].running_since, observed.running_since[folder])
+
+    def test_daemon_read_failure_keeps_the_first_live_observation(self) -> None:
+        folder = self.home / ".codex2"
+        daemon = codex_daemon.CodexDaemon(folder, folder / "control.sock")
+        live = codex_daemon.DaemonRead(daemon, [codex_daemon.DaemonSession("thread", str(self.root), "idle")])
+        unreadable = codex_daemon.DaemonRead(daemon, codex_daemon.DaemonUnreadable("timed out"))
+        initial = datetime(2026, 11, 15, 14, tzinfo=timezone.utc)
+        at = initial
+        starts = accounts.CodexLoadedStarts()
+
+        def now(zone: tzinfo) -> datetime:
+            return at.astimezone(zone)
+
+        with (patch.object(accounts, "datetime", SimpleNamespace(now=now)),
+              patch.object(codex_daemon, "read_daemons", side_effect=[[live], [unreadable], [live]])):
+            self.assertEqual(starts.read(), {(folder, "thread"): initial})
+            at = initial + timedelta(minutes=1)
+            self.assertEqual(starts.read(), {})
+            at = initial + timedelta(minutes=2)
+            self.assertEqual(starts.read(), {(folder, "thread"): initial})
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_exited_directors_use_selected_accounts_and_absent_codex_workers_do_not_count(self) -> None:
@@ -1441,14 +2038,14 @@ class AccountsTests(unittest.TestCase):
         run_records.mkdir(parents=True)
         run_path = run_records / "fixture.json"
         cases: tuple[tuple[Literal["busy", "idle", "starting"], str, str, str, str], ...] = (
-                 ("busy", "pause", "none", "paused", "recorded"), ("idle", "exit", "none", "exited", "recorded"),
+                 ("busy", "pause", "none", "paused", "recorded"), ("idle", "exit", "none", "idle", "recorded"),
                  ("idle", "", "live", "busy", "recorded"), ("busy", "", "live", "busy", "recorded"),
                  ("starting", "", "none", "busy", "recorded"), ("starting", "", "live", "busy", "recorded"),
-                 ("starting", "pause", "live", "paused", "recorded"), ("starting", "exit", "live", "exited", "recorded"),
+                 ("starting", "pause", "live", "paused", "recorded"), ("starting", "exit", "live", "busy", "recorded"),
                  ("starting", "", "none", "busy", "pane"), ("starting", "", "live", "busy", "pane"),
-                 ("starting", "pause", "live", "paused", "pane"), ("starting", "exit", "live", "exited", "pane"),
+                 ("starting", "pause", "live", "paused", "pane"), ("starting", "exit", "live", "busy", "pane"),
                  ("idle", "", "dead", "idle", "recorded"),
-                 ("idle", "pause", "live", "paused", "recorded"), ("idle", "exit", "live", "exited", "recorded"),
+                 ("idle", "pause", "live", "paused", "recorded"), ("idle", "exit", "live", "busy", "recorded"),
                  ("idle", "", "live", "busy", "renamed"), ("idle", "", "live", "busy", "fallback"),
                  ("idle", "", "live", "busy", "saved dispatch"))
         for family, target, label in (("claude", claude_worker, "claude4"), ("codex", worker, "codex1")):
@@ -1516,7 +2113,7 @@ class AccountsTests(unittest.TestCase):
                     worker_account = next(row for row in document["accounts"] if row["label"] == label)
                     self.assertEqual(worker_account["role_counts"][worker_account["roles"].index("workers")],
                                      {"busy": int(expected == "busy"), "idle": int(expected == "idle"),
-                                      "paused": int(expected == "paused"), "exited": int(expected == "exited"), "total": 1})
+                                      "paused": int(expected == "paused"), "exited": 0, "total": 1})
 
 
 
@@ -1760,7 +2357,6 @@ class AccountsTests(unittest.TestCase):
 
     def test_open_worker_counts_use_the_recorded_home_with_shared_sessions(self) -> None:
         from scripts.herdr import worker_panes
-        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.production.staff_test_support import unit_membership
 
         numbered = self.home / ".codex1"
@@ -1772,7 +2368,7 @@ class AccountsTests(unittest.TestCase):
         owner = staff.set_worktree(owner.id, staff.PresentWorktree(remote.local_machine(), self.root), expected=owner.worktree)
         row = fixture_worker("shared-worker", owner.id, backend=staff.CodexBackend(numbered))
         _ = staff.set_home(row.id, staff.SessionHome(numbered))
-        world = PaneWorld()
+        world = pane_move_fixture()
         world.add(owner, "w1:p0")
         world.add(row, "w1:p99", family="codex")
         read_sessions = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
@@ -1782,6 +2378,134 @@ class AccountsTests(unittest.TestCase):
               patch.object(herdr, "_startup_processes", side_effect=world.descendants)):
             observed = read_sessions(accounts.GroupAccounts())
         self.assertEqual(observed.counts[(numbered, "workers")], {row.current_session: "idle"})
+
+    def test_worker_model_uses_the_staff_pane_when_the_pane_list_has_no_session_id(self) -> None:
+        self._check_worker_model(
+            screen="›\n\n  gpt-6.2-sol medium · fixture",
+            reported=False, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium"))
+
+    def test_worker_model_uses_launch_settings_when_the_narrow_pane_shows_the_draft(self) -> None:
+        self._check_worker_model(
+            screen="› A long draft extends beyond the\n   visible part of the composer.\n  Keep the draft for the next turn",
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh", launch_only=True))
+
+    def test_worker_model_reads_equals_flags_when_the_narrow_pane_shows_the_draft(self) -> None:
+        self._check_worker_model(
+            screen="› A long draft extends beyond the\n   visible part of the composer.\n  Keep the draft for the next turn",
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium", launch_only=True),
+            flags=["--model=gpt-6.2-sol", "--config=model_reasoning_effort=medium"],
+            changes=((-1, "gpt-6.2-astra", "xhigh"),))
+
+    def test_worker_model_reads_the_change_after_launch_when_the_footer_is_hidden(self) -> None:
+        self._check_worker_model(
+            screen="› A draft covers the footer",
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"),
+            flags=["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"'],
+            changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.2-astra", "xhigh")))
+
+    def test_worker_model_keeps_a_confirmed_codex_pair_after_a_turn_without_effort(self) -> None:
+        self._check_worker_model(
+            screen="› A draft covers the footer",
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium"),
+            changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.2-sol", None)))
+
+    def test_worker_model_rejects_an_older_pair_after_a_conflicting_turn(self) -> None:
+        self._check_worker_model(
+            screen="› A draft covers the footer",
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh", launch_only=True),
+            changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.1-sol", None)))
+
+    def test_worker_model_reads_claude_turn_settings_from_the_current_launch(self) -> None:
+        home = self.home / ".claude1"
+        project = home / "projects" / "fixture"
+        project.mkdir(parents=True, exist_ok=True)
+        identity = "models-worker"
+        started = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        path = project / f"{identity}.jsonl"
+
+        def turn(offset: int, effort: str, *, session: str = identity) -> str:
+            return json.dumps({
+                "timestamp": (started + timedelta(seconds=offset)).isoformat(),
+                "type": "assistant", "sessionId": session, "effort": effort,
+                "message": {"model": "claude-opus-5-5"},
+            }) + "\n"
+
+        _ = path.write_text(turn(-1, "xhigh") * 512 + turn(2, "ultra", session="other-worker"), encoding="utf-8")
+        arguments = ["claude", "--model", "claude-opus-5-5", "--effort", "medium"]
+        reader = accounts.SessionModelReader()
+        with (patch.object(reader, "_footer", return_value=()),
+              patch.object(reader, "_worker_launch", return_value=(arguments, started))):
+            with patch.object(json, "loads", wraps=json.loads) as decode:
+                self.assertEqual(reader.worker(home, identity, "claude"),
+                                 accounts.ObservedSessionModel("claude-opus-5-5", "medium", launch_only=True))
+            self.assertLess(decode.call_count, 10)
+            with path.open("a", encoding="utf-8") as stream:
+                _ = stream.write(turn(1, "high"))
+                _ = stream.write('{"type":"assistant","nested":' + "[" * 12000 + "0" + "]" * 12000 + "}\n")
+                _ = stream.write(turn(3, "max").removesuffix("\n"))
+            self.assertEqual(reader.worker(home, identity, "claude"),
+                             accounts.ObservedSessionModel("claude-opus-5-5", "high"))
+
+    def _check_worker_model(self, *, screen: str, reported: bool, expected: accounts.ObservedSessionModel,
+                            flags: list[str] | None = None, changes: tuple[tuple[int, str, str | None], ...] = ()) -> None:
+        from scripts.production.staff_test_support import unit_membership
+
+        home = self.home / ".codex1"
+        home.mkdir()
+        parent = unit_membership("show", "unit")
+        parent = staff.set_worktree(parent.id, staff.PresentWorktree(remote.local_machine(), self.root),
+                                   expected=parent.worktree)
+        row = fixture_worker("models-worker", parent.id, backend=staff.CodexBackend(home))
+        world = pane_move_fixture()
+        world.add(parent, "w1:p0")
+        pane = "w1:p1"
+        world.add(row, pane, family="codex")
+        if reported:
+            world.locations[pane]["agent_session"] = {"value": row.current_session}
+        pid = world.foreground[pane][0]
+        started = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        if changes:
+            rollouts = home / "sessions"
+            rollouts.mkdir(exist_ok=True)
+            _ = (rollouts / f"rollout-{row.current_session}.jsonl").write_text("".join(json.dumps({
+                "timestamp": (started + timedelta(seconds=offset)).isoformat(),
+                "type": "event_msg" if effort is not None else "turn_context",
+                "payload": ({"type": "thread_settings_applied", "thread_id": row.current_session,
+                             "thread_settings": {"model": model, "reasoning_effort": effort}}
+                            if effort is not None else {"model": model}),
+            }) + "\n" for offset, model, effort in changes), encoding="utf-8")
+        if flags is None:
+            flags = ["--model", "gpt-6.2-astra", "-c", 'model_reasoning_effort="xhigh"']
+        launch = herdr.ForegroundLaunch(world.processes[pid], pid, str(self.root), [
+            "codex", "resume", row.current_session, *flags])
+        read_sessions = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
+        with (patch.dict(os.environ, {"CODEX_HOME": str(home)}),
+              patch.object(worker_panes, "_client", return_value=world),
+              patch.object(herdr, "Herdr", return_value=world),
+              patch.object(herdr, "native_process", side_effect=world.native_process),
+              patch.object(herdr, "_startup_processes", side_effect=world.descendants),
+              patch.object(accounts, "_session_started_at", return_value=started),
+              patch.object(world, "run", return_value=screen) as read_screen,
+              patch.object(world, "foreground_launch", return_value=launch) as read_launch):
+            pane_row = next(item for item in world.panes() if item["pane_id"] == pane)
+            self.assertEqual(pane_row["session_id"], row.current_session if reported else None)
+            observed = read_sessions(accounts.GroupAccounts(), include_models=True)
+        self.assertEqual(observed.counts[(home, "workers")], {row.current_session: "idle"})
+        self.assertEqual(observed.models[(home, row.current_session)], expected)
+        read_screen.assert_called_once_with("pane", "read", pane, "--source", "detection")
+        if reported:
+            read_launch.assert_called_once_with(pane, "codex")
+        else:
+            read_launch.assert_not_called()
+
+        count = cast(Callable[..., tuple[tuple[accounts.StatusRow, ...], tuple[str, ...]]],
+                     getattr(accounts, "_count_role_sessions"))
+        account_row = replace(SharedStatusDocumentTests().row(), label="codex1", tool="codex", folder=str(home))
+        rows, _ = count((account_row,), observed)
+        board = accounts.models_board(accounts.StatusReading(rows, (), (), timezone.utc, started), {})
+        model_row, _ = board.rows
+        label = f"{expected.effort} (launch settings)" if expected.launch_only else expected.effort
+        self.assertEqual(model_row["cells"]["effort"][0]["text"], label)
 
     def test_peer_counts_age_failure_and_recovery_use_only_the_local_counts(self) -> None:
         row = replace(SharedStatusDocumentTests().row(), label="claude1", roles=("units",),
@@ -1847,17 +2571,131 @@ class AccountsTests(unittest.TestCase):
         with patch.object(subprocess, "Popen", side_effect=OSError("cannot detach")):
             self.assertFalse(start_session_counts_fetch())
 
+    def test_legacy_publication_matches_the_previous_claude_producer_counts(self) -> None:
+        identity = staff.StaffId("56c41448-ddcd-4d75-b53e-bf93687b217a")
+        producer = staff.StaffRow(identity, "producer", "fixture-inactive-producer", staff.STAFF_ROOT,
+                                  current_session=identity, home=staff.SessionHome(self.home / ".claude1"),
+                                  exited=staff.Exited(RoleWriteTime.now(timezone.utc).isoformat(), "fixture", "fixture stop"))
+        read_counts = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_local_session_counts"))
+        removed = replace(producer, worktree=staff.RemovedWorktree("natedev", self.root))
+        live = sessions.SessionRecord(pid=990901, sessionId=identity, name=removed.name, status="busy",
+                                      messagingSocketPath="", updatedAt=1, tmux="", formerNames=[])
+        with (patch.object(accounts, "datetime", RoleWriteTime),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((producer,))) as membership,
+              patch.object(sessions, "running_sessions", return_value=[]) as running,
+              patch.object(accounts, "group_accounts", return_value=accounts.GroupAccounts(producers="claude2")),
+              patch.object(accounts, "producer_settings",
+                           return_value=models_registry.LaunchSettings("claude", "opus", "high", "")),
+              patch.object(accounts, "_local_codex_processes", return_value={}),
+              patch.object(accounts, "_session_config_dir",
+                           return_value=account.ConfiguredClaudeFolder(self.home / ".claude1"))):
+            code, output, errors = self.run_cli("session-counts-read")
+            observed = read_counts(include_models=True)
+            membership.return_value = staff.StaffSnapshot((removed,))
+            running.return_value = [live]
+            removed_code, removed_output, removed_errors = self.run_cli("session-counts-read")
+        self.assertEqual((code, errors), (0, ""))
+        document = cast(accounts.MachineSessionCounts, json.loads(output))
+        expected = accounts.MachineSessionCounts(machine=document["machine"], at=RoleWriteTime.now(timezone.utc).isoformat(),
+            accounts={"claude2": {"producers": accounts.RoleSessionCountsDocument(
+                busy=0, idle=0, paused=0, exited=1, total=1)}},
+            unknown_model_names={"claude2": {"producers": [producer.name]}})
+        self.assertEqual(output, json.dumps(expected) + "\n")
+        self.assertEqual(observed.counts[self.home / ".claude2", "producers"], {producer.current_session: "exited"})
+        self.assertEqual((removed_code, removed_errors), (0, ""))
+        expected["accounts"] = {"claude1": {"producers": accounts.RoleSessionCountsDocument(
+            busy=1, idle=0, paused=0, exited=0, total=1)}}
+        expected["unknown_model_names"] = {"claude1": {"producers": [removed.name]}}
+        self.assertEqual(removed_output, json.dumps(expected) + "\n")
+
+    def test_legacy_counts_keep_the_previous_model_labels(self) -> None:
+        document = accounts.MachineSessionCounts(machine="mac", at=RoleWriteTime.now(timezone.utc).isoformat(),
+            accounts={"claude1": {"producers": accounts.RoleSessionCountsDocument(
+                busy=1, idle=0, paused=0, exited=0, total=1)}},
+            models={"claude1": {"producers": [accounts.SessionModelCountDocument(
+                model="gpt-fixture", effort="high", count=1)]}})
+        encoded = json.dumps(document)
+        self.assertEqual(decode_session_counts(encoded, "mac"), _older_decode_session_counts(encoded, "mac"))
+
+    def test_unreadable_claude_counts_keep_valid_codex_counts(self) -> None:
+        codex = {"workers": {"busy": 1, "idle": 0, "paused": 0, "exited": 0, "total": 1}}
+        document = {"machine": "mac", "at": RoleWriteTime.now(timezone.utc).isoformat(),
+                    "claude_registry_unreadable": True,
+                    "accounts": {"claude1": {"workers": {"total": "invalid"}}, "codex1": codex},
+                    "models": {"claude1": {"designer": "unreadable"}}}
+        encoded = json.dumps(document)
+        self.assertEqual(decode_session_counts(encoded, "mac"), _older_decode_session_counts(encoded, "mac"))
+        self.assertEqual(decode_session_counts(encoded, "mac")["accounts"], {"codex1": codex})
+
+    def test_session_counts_publish_the_legacy_format_with_job_counts_present(self) -> None:
+        home = self.home / ".claude1"
+        model = accounts.ObservedSessionModel("claude-opus-5-5", "high")
+        observed = accounts.LocalRoleSessions(
+            {(home, "workers"): {"worker": "idle"}, (home, "spare"): {},
+             (home, "designer"): {"designer": "busy"}, (home, "reviewer"): {"reviewer": "busy"}},
+            {}, (), (), (), False, frozenset(),
+            {(home, "designer"): model}, {(home, "reviewer"): "reviewer"})
+        for host, peer in (("natedev", "mac"), ("mac", "natedev")):
+            with (self.subTest(host=host), patch.object(remote, "other_machine", return_value=peer),
+                  patch.object(accounts, "_local_session_counts", return_value=observed),
+                  patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected peer request"))):
+                code, output, errors = self.run_cli("session-counts-read")
+            self.assertEqual((code, errors), (0, ""))
+            payload = _older_decode_session_counts(output, host)
+            self.assertEqual(decode_session_counts(output, host), payload)
+            self.assertEqual(tuple(payload["accounts"]["claude1"]), ("workers", "spare"))
+            self.assertEqual(payload["accounts"]["claude1"]["workers"]["total"], 1)
+            self.assertNotIn("models", payload)
+            self.assertNotIn("unknown_model_names", payload)
+
+    def test_session_counts_fetch_validates_peer_jobs_before_replacing_the_cache(self) -> None:
+        cache = self.root / "peer-counts.json"
+        stamp = RoleWriteTime.now(timezone.utc).isoformat()
+        job = accounts.RoleSessionCountsDocument(busy=1, idle=0, paused=0, exited=0, total=1)
+        peer_counts = accounts.MachineSessionCounts(machine="mac", at=stamp, accounts={"claude1": {}})
+        with (patch.object(remote, "other_machine", return_value="mac"),
+              patch.object(accounts, "_session_counts_cache", return_value=cache),
+              patch.object(role_map, "ssh_role_map") as transport):
+            for roles in (("designer",), ("reviewer",), ("designer", "reviewer")):
+                with self.subTest(roles=roles):
+                    peer_counts["accounts"]["claude1"] = dict.fromkeys(roles, job)
+                    peer_counts["models"] = {"claude1": {"designer": [accounts.SessionModelCountDocument(
+                        model="claude-opus-5-5", effort="high", count=1)]}} if "designer" in roles else {}
+                    peer_counts["unknown_model_names"] = {"claude1": {"reviewer": ["reviewer"]}} if "reviewer" in roles else {}
+                    transport.return_value = json.dumps(peer_counts)
+                    self.assertEqual(fetch_session_counts(), 0)
+                    payload = decode_session_counts(cache.read_text(), "mac")
+                    self.assertEqual(tuple(payload["accounts"]["claude1"]), roles)
+                    self.assertEqual(bool(payload.get("models")), "designer" in roles)
+                    self.assertEqual(bool(payload.get("unknown_model_names")), "reviewer" in roles)
+
+            before = cache.read_text()
+            for defect in ("wrong total", "orphan model", "orphan name", "wrong model family"):
+                with self.subTest(defect=defect):
+                    invalid = cast(accounts.MachineSessionCounts, json.loads(before))
+                    if defect == "wrong total":
+                        invalid["accounts"]["claude1"]["designer"]["total"] += 1
+                    elif defect == "orphan model":
+                        del invalid["accounts"]["claude1"]["designer"]
+                    elif defect == "orphan name":
+                        del invalid["accounts"]["claude1"]["reviewer"]
+                    else:
+                        invalid.get("models", {})["claude1"]["designer"][0]["model"] = "gpt-fixture"
+                    transport.return_value = json.dumps(invalid)
+                    self.assertEqual(fetch_session_counts(), 1)
+                    self.assertEqual(cache.read_text(), before)
+
     def test_counts_read_uses_only_local_registries_and_shared_transport_selects_the_peer(self) -> None:
         from scripts.message import sessions
         peer = remote.other_machine()
         before = {path: path.read_bytes() for path in self.home.rglob("*") if path.is_file()}
+        local = "mac" if peer == "natedev" else "natedev"
         with (patch.object(sessions, "running_sessions", return_value=[]),
               patch.object(role_map, "ssh_role_map", side_effect=AssertionError("role fetch")),
               patch.object(accounts, "account_statuses", side_effect=AssertionError("account read")),
               patch.object(subprocess, "run", side_effect=AssertionError("network or process probe"))):
             result, text, error = self.run_cli("session-counts-read")
         self.assertEqual((result, error), (0, ""))
-        local = "mac" if peer == "natedev" else "natedev"
         self.assertEqual(decode_session_counts(text, local)["accounts"], {})
         self.assertEqual({path: path.read_bytes() for path in self.home.rglob("*") if path.is_file()}, before)
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=text, stderr="")) as fetch:
@@ -2528,7 +3366,7 @@ class AccountsTests(unittest.TestCase):
                 assert isinstance(result, accounts.MoveRefused)
                 self.assertIn(f"{name} 0% left, resets unknown", result.reason)
 
-    def test_exec_refuses_fresh_weekly_zero_with_credit_use_off(self) -> None:
+    def test_exec_checks_weekly_credit_only_for_claude_sessions(self) -> None:
         _, reset = self.seed_claude_credit_check()
         local = reset.astimezone(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d %H:%M %z")
         reason = "accounts: claude3 has credit use off and no weekly usage left. " + f"Weekly usage resets at {local}."
@@ -2537,6 +3375,36 @@ class AccountsTests(unittest.TestCase):
                 with self.subTest(arguments=arguments):
                     self.assertEqual(self.run_cli("exec", *arguments), (2, "", reason + "\n"))
         shell.assert_not_called()
+
+        _ = (self.home / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"emailAddress": "credit-check@example.invalid"}}))
+        named_home = str(self.home / ".claude3")
+        claude = str(self.home / ".local/bin/claude")
+        login_variables = {"CLAUDE_CODE_OAUTH_TOKEN": "fixture-oauth",
+                           "ANTHROPIC_AUTH_TOKEN": "fixture-auth", "ANTHROPIC_API_KEY": "fixture-api-key"}
+        maintenance = ((("auth", "status"), ["auth", "status"]),
+                       (("--version",), ["--version"]), (("--help",), ["--help"]))
+        login = (("login",), ["auth", "login"])
+        for selection, config_dir, cases in (
+            (("claude3",), named_home, (*maintenance, login)),
+            (("claude",), None, (*maintenance, login)),
+            (("--bare", "claude"), named_home, maintenance),
+        ):
+            inherited = {"CLAUDE_CONFIG_DIR": named_home if selection[0] == "--bare" else str(self.root / "inherited")}
+            for arguments, expected_arguments in cases:
+                is_login = arguments == login[0]
+                with (self.subTest(selection=selection, arguments=arguments),
+                      patch.dict(os.environ, {**inherited, **(login_variables if is_login else {})}),
+                      patch.object(sys.stdin, "isatty", return_value=is_login),
+                      patch.object(os, "execvpe") as launch):
+                    self.assertEqual(self.run_cli("exec", *selection, *arguments), (0, "", ""))
+                    launch.assert_called_once()
+                    program, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+                    self.assertEqual((program, argv), (claude, [claude, *expected_arguments]))
+                    self.assertEqual(environment.get("CLAUDE_CONFIG_DIR"), config_dir)
+                    self.assertNotIn("CLAUDE_SESSION_FOLDER", environment)
+                    for name in login_variables:
+                        self.assertNotIn(name, environment)
 
     def test_exec_checks_the_resolved_numbered_claude_home(self) -> None:
         _ = self.seed_claude_credit_check()
@@ -2807,8 +3675,8 @@ class AccountsTests(unittest.TestCase):
         self.login_directory("claude2", "main@example.invalid", default=True)
         self.login_directory("claude3", "expected@example.invalid")
         self.write_identity("claude3", "other@example.invalid")
-        line = ("accounts: ~/.claude3 holds a different login from claude3; run "
-            + f"env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR={shlex.quote(str(accounts.account_dir('claude3')))} claude, then /login as claude3")
+        line = ("accounts: ~/.claude3 holds a different login from claude3; "
+                "Run claude3 login in a terminal.")
         self.assertIsInstance(accounts.account_directory_readiness("claude3"), accounts.AccountDirectoryWrongLogin)
         self.assertEqual(accounts.check("claude3"), [line])
         with patch.object(os, "execvpe") as launch:
@@ -7593,12 +8461,12 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             self.assertEqual(accounts.renew_login("claude2"),
                              accounts.LoginRenewalFailed("usage still shows no login token"))
 
-    def test_login_renewal_reports_the_probes_weekly_credit_refusal(self) -> None:
+    def test_a_probe_refused_by_the_weekly_credit_check_is_not_a_failed_renewal(self) -> None:
         _ = self.seed_claude_credit_check()
         code, _, reason = self.run_cli("exec", "--probe", "claude3", "-p", "hello")
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
                 [], code, b"private output", b"private detail\n" + reason.encode())) as probe:
-            self.assertEqual(accounts.renew_login("claude3"), accounts.LoginRenewalFailed(reason.rstrip("\n")))
+            self.assertEqual(accounts.renew_login("claude3"), accounts.LoginProbeRefused(reason.rstrip("\n")))
         probe.assert_called_once()
         self.live_reads.assert_not_called()
 
@@ -7615,7 +8483,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed",
                     "detail": "probe exited with status 7"}} if failed else {}))
                 cause = "no login token" + ("; a probe session at 08:11 failed" if failed else "")
-                step = "run claude2 in a terminal, then /login as claude2" if failed else "start a session on it"
+                step = "Run claude2 login in a terminal." if failed else "start a session on it"
                 expected = f"claude2: usage unavailable; {cause}; {step}"
                 for flags in ((), ("--json",)):
                     with self.subTest(platform=platform, failed=failed, flags=flags), patch.object(sys, "platform", platform):
@@ -7655,7 +8523,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed", "detail": "probe exited with status 7"}}))
         note = ("claude2: usage unavailable; login token expired; a probe session at 08:11 failed; "
-                "run claude2 in a terminal, then /login as claude2")
+                "Run claude2 login in a terminal.")
         code, output, error = self.run_cli("status", "--stored")
         self.assertEqual((code, error), (0, ""))
         self.assertIn("* " + note, output)
@@ -7664,6 +8532,55 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         code, output, error = self.run_cli("status", "--stored", "--json")
         self.assertEqual((code, error), (0, ""))
         self.assertIn(note, cast(list[str], cast(dict[str, object], json.loads(output))["problems"]))
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_an_expired_token_whose_probe_the_credit_check_refused_shows_no_problem_or_step(self) -> None:
+        self.login_directory("claude2", "idle@example.invalid")
+        at = datetime(2026, 10, 22, 15, 11, tzinfo=timezone.utc)
+        usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], at)
+        path = accounts.login_renewals_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        detail = ("accounts: claude2 has credit use off and no weekly usage left. "
+                  "Weekly usage resets at 2026-10-24 12:54 -0400.")
+        attempt = accounts.LoginRenewalAttempt(at, accounts.LoginProbeRefused(detail))
+        _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+        self.assertEqual(accounts.login_renewal_attempts(), {"claude2": attempt})
+        code, output, error = self.run_cli("status", "--stored")
+        self.assertEqual((code, error), (0, ""))
+        self.assertNotIn("claude2: usage unavailable", output)
+        self.assertNotIn("/login", output)
+        self.assertNotIn("start a session", output)
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertFalse(any("claude2" in step for step in reading.hand_steps))
+        code, output, error = self.run_cli("status", "--stored", "--json")
+        self.assertEqual((code, error), (0, ""))
+        problems = cast(list[str], cast(dict[str, object], json.loads(output))["problems"])
+        self.assertFalse(any(problem.startswith("claude2:") for problem in problems), problems)
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_a_reading_that_a_refused_probe_cannot_renew_counts_as_current(self) -> None:
+        self.login_directory("claude2", "idle@example.invalid")
+        read = datetime.now(timezone.utc) - timedelta(days=2)
+        usage_store.save([self.reading("idle@example.invalid", None,
+                                       agent_accounts.Quota("Weekly", 100, read + timedelta(days=3)))], read)
+        usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], read + timedelta(days=1))
+        path = accounts.login_renewals_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for result, current in ((accounts.LoginProbeRefused("refused"), True),
+                                (accounts.LoginRenewalFailed("probe exited with status 7"), False)):
+            attempt = accounts.LoginRenewalAttempt(read + timedelta(days=1), result)
+            _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+            with self.subTest(result=type(result).__name__):
+                code, output, error = self.run_cli("status", "--stored", "--json")
+                self.assertEqual((code, error), (0, ""))
+                document = cast(accounts.StatusDocument, json.loads(output))
+                row, = (row for row in document["accounts"] if row["label"] == "claude2")
+                self.assertIs(row["read_ok"], current)
+                self.assertEqual(row["weekly_left_percent"], 0)
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
@@ -8434,7 +9351,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(source),
             doc=staff.LiveDoc(machine, self.root / "codex-producer/plan.md"),
             worktree=staff.PresentWorktree(machine, self.root / "codex-producer"))
-        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producers": {"codex-producer": "codex:gpt-test:high"}})
+        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}})
         identity = str(producer.current_session)
 
         with (patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH}),
@@ -8476,7 +9393,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(source),
             doc=staff.LiveDoc(machine, self.root / "codex-producer/plan.md"),
             worktree=staff.PresentWorktree(machine, self.root / "codex-producer"))
-        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producers": {"codex-producer": "codex:gpt-test:high"}})
+        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}})
 
         with (patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH}),
               patch.object(stop_resume, "move_sessions", return_value=[stop_results.ResumePending(
@@ -8512,88 +9429,69 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 self.assertEqual(self.run_cli("move", *arguments)[0], 1)
 
     def test_workers_swap_selects_the_target_before_stops_and_keeps_pending_and_refused_workers(self) -> None:
-        for missing_settings in (False, True):
-            with self.subTest(missing_settings=missing_settings):
-                _, target = self.workers_fixture()
-                failed = self.workers_member("project-review")
-                pending = self.workers_member("project-test")
-                machine = cast(Callable[[], str], getattr(accounts, "_session_counts_machine"))()
-                producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(self.home / ".codex2"),
-                    doc=staff.LiveDoc(machine, self.root / "codex-producer/plan.md"),
-                    worktree=staff.PresentWorktree(machine, self.root / "codex-producer"))
-                for name, paused, document_machine, worktree_machine in (
-                        ("paused-producer", True, machine, machine),
-                        ("remote-document-producer", False, remote.other_machine(), machine),
-                        ("remote-worktree-producer", False, machine, remote.other_machine())):
-                    excluded = fixture_member("producer", name=name,
-                        doc=staff.LiveDoc(document_machine, self.root / name / "plan.md"),
-                        worktree=staff.PresentWorktree(worktree_machine, self.root / name))
-                    if paused:
-                        _ = staff.set_hold(str(excluded.id), staff.Paused("now", "user", "hold"))
-                _ = fixture_member("producer", name="claude-producer")
-                if missing_settings:
-                    _ = fixture_member("producer", name="missing-settings-producer",
-                        doc=staff.LiveDoc(machine, self.root / "missing-settings-producer/plan.md"),
-                        worktree=staff.PresentWorktree(machine, self.root / "missing-settings-producer"))
-                registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producers": {
-                    "codex-producer": "codex:gpt-test:high", "claude-producer": "claude:opus:max",
-                    "paused-producer": "codex:gpt-test:high", "remote-document-producer": "codex:gpt-test:high",
-                    "remote-worktree-producer": "codex:gpt-test:high"}})
-                _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH})))
-                before = Path(os.environ["STAFF_FILE"]).read_bytes()
+        _, target = self.workers_fixture()
+        failed = self.workers_member("project-review")
+        pending = self.workers_member("project-test")
+        machine = cast(Callable[[], str], getattr(accounts, "_session_counts_machine"))()
+        producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(self.home / ".codex2"),
+            doc=staff.LiveDoc(machine, self.root / "codex-producer/plan.md"),
+            worktree=staff.PresentWorktree(machine, self.root / "codex-producer"))
+        for name, paused, document_machine, worktree_machine in (
+                ("paused-producer", True, machine, machine),
+                ("remote-document-producer", False, remote.other_machine(), machine),
+                ("remote-worktree-producer", False, machine, remote.other_machine())):
+            excluded = fixture_member("producer", name=name,
+                doc=staff.LiveDoc(document_machine, self.root / name / "plan.md"),
+                worktree=staff.PresentWorktree(worktree_machine, self.root / name))
+            if paused:
+                _ = staff.set_hold(str(excluded.id), staff.Paused("now", "user", "hold"))
+        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                                  {"producer_defaults": {"model": "codex:gpt-test:high"}})
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH})))
+        before = Path(os.environ["STAFF_FILE"]).read_bytes()
 
-                observed: list[Path] = []
-                def move(row: staff.StaffRow, record: staff.StaffSnapshot, target_label: str,
-                         why: str, run: Path) -> accounts.SessionMoveOutcome:
-                    del why
-                    self.assertEqual(record.backends[row.id].family, "codex")
-                    self.assertEqual((target_label, run), ("codex1", self.root / "worker-run"))
-                    observed.append(agent_accounts.workers_home())
-                    return (accounts.SessionMoveRefused(row.id, "source process could not stop") if row.id == failed.id
-                            else stop_results.ResumePending(row.id, target_label, "destination is not ready"))
+        observed: list[Path] = []
+        def move(row: staff.StaffRow, record: staff.StaffSnapshot, target_label: str,
+                 why: str, run: Path) -> accounts.SessionMoveOutcome:
+            del why
+            self.assertEqual(record.backends[row.id].family, "codex")
+            self.assertEqual((target_label, run), ("codex1", self.root / "worker-run"))
+            observed.append(agent_accounts.workers_home())
+            return (accounts.SessionMoveRefused(row.id, "source process could not stop") if row.id == failed.id
+                    else stop_results.ResumePending(row.id, target_label, "destination is not ready"))
 
-                with (patch.object(pane_moves, "move_worker", side_effect=move) as stopped,
-                      patch.object(stop_resume, "move_sessions", return_value=[stop_results.ResumePending(
-                          producer.current_session, "codex1", "destination is not ready")]) as producer_move):
-                    code, output, errors = self.run_cli("swap", "workers", "codex1")
-                if missing_settings:
-                    self.assertEqual(code, 1)
-                    self.assertEqual(len(errors.splitlines()), 1)
-                    self.assertIn("invalid launch settings for producers.missing-settings-producer:", errors)
-                else:
-                    self.assertEqual((code, errors), (1, ""), errors)
-                self.assertEqual(agent_accounts.workers_home(), target)
-                self.assertEqual(Path(os.environ["STAFF_FILE"]).read_bytes(), before)
-                self.assertEqual({cast(staff.StaffRow, entry.args[0]).id for entry in stopped.call_args_list}, {failed.id, pending.id})
-                self.assertEqual(stopped.call_count, 2)
-                producer_move.assert_called_once_with([str(producer.current_session)], "codex1", why="by hand",
-                                                     cause="by hand", source_accounts={},
-                                                     intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=True)
-                self.assertEqual(observed, [target, target])
-                self.assertEqual(self.run_cli("role", "workers"), (0, "codex1\n", ""))
-                lines = output.splitlines()
-                self.assertEqual(len(lines), 3)
-                failed_line = next(line for line in lines if failed.id in line)
-                self.assertIn("source process could not stop", failed_line)
-                self.assertNotIn("resumed", failed_line)
-                pending_line = next(line for line in lines if pending.id in line)
-                self.assertIn("pending", pending_line)
-                self.assertIn("codex1", pending_line)
-                self.assertNotIn("failed", pending_line)
-                with (patch.object(pane_moves, "preview_worker", return_value=accounts.SessionMoveRefused(
-                          failed.id, "preview refusal")) as preview,
-                      patch.object(stop_resume, "move_sessions") as producer_move):
-                    code, output, errors = self.run_cli("swap", "workers", "codex1", "--dry-run")
-                if missing_settings:
-                    self.assertEqual(code, 0)
-                    self.assertEqual(len(errors.splitlines()), 1)
-                    self.assertIn("invalid launch settings for producers.missing-settings-producer:", errors)
-                else:
-                    self.assertEqual((code, errors), (0, ""))
-                self.assertEqual({cast(staff.StaffRow, entry.args[0]).id for entry in preview.call_args_list}, {failed.id, pending.id})
-                self.assertEqual(len(output.splitlines()), 3)
-                self.assertIn(f"{producer.name} ({producer.id}): would stop and resume", output)
-                producer_move.assert_not_called()
+        with (patch.object(pane_moves, "move_worker", side_effect=move) as stopped,
+              patch.object(stop_resume, "move_sessions", return_value=[stop_results.ResumePending(
+                  producer.current_session, "codex1", "destination is not ready")]) as producer_move):
+            code, output, errors = self.run_cli("swap", "workers", "codex1")
+        self.assertEqual((code, errors), (1, ""), errors)
+        self.assertEqual(agent_accounts.workers_home(), target)
+        self.assertEqual(Path(os.environ["STAFF_FILE"]).read_bytes(), before)
+        self.assertEqual({cast(staff.StaffRow, entry.args[0]).id for entry in stopped.call_args_list}, {failed.id, pending.id})
+        self.assertEqual(stopped.call_count, 2)
+        producer_move.assert_called_once_with([str(producer.current_session)], "codex1", why="by hand",
+                                             cause="by hand", source_accounts={},
+                                             intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=True)
+        self.assertEqual(observed, [target, target])
+        self.assertEqual(self.run_cli("role", "workers"), (0, "codex1\n", ""))
+        lines = output.splitlines()
+        self.assertEqual(len(lines), 3)
+        failed_line = next(line for line in lines if failed.id in line)
+        self.assertIn("source process could not stop", failed_line)
+        self.assertNotIn("resumed", failed_line)
+        pending_line = next(line for line in lines if pending.id in line)
+        self.assertIn("pending", pending_line)
+        self.assertIn("codex1", pending_line)
+        self.assertNotIn("failed", pending_line)
+        with (patch.object(pane_moves, "preview_worker", return_value=accounts.SessionMoveRefused(
+                  failed.id, "preview refusal")) as preview,
+              patch.object(stop_resume, "move_sessions") as producer_move):
+            code, output, errors = self.run_cli("swap", "workers", "codex1", "--dry-run")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual({cast(staff.StaffRow, entry.args[0]).id for entry in preview.call_args_list}, {failed.id, pending.id})
+        self.assertEqual(len(output.splitlines()), 3)
+        self.assertIn(f"{producer.name} ({producer.id}): would stop and resume", output)
+        producer_move.assert_not_called()
 
     def test_worker_release_refusals_name_the_reason_and_next_action(self) -> None:
         _ = self.workers_fixture()
@@ -8918,12 +9816,11 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     def __init__(self, methodName: str = "runTest") -> None:
         from scripts.agents import restart
-        from scripts.herdr.test_worker_panes import PaneWorld
 
         super().__init__(methodName)
         self.fixture = StaffTestCase()
         self.root = Path()
-        self.world = PaneWorld()
+        self.world = pane_move_fixture()
         self.run_dir = Path()
         self.owner_id = staff.StaffId("")
         self.stop = MagicMock()
@@ -8949,12 +9846,11 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
         self.fixture = set_up_fixture(self.addCleanup, StaffTestCase())
         self.root = self.fixture.root
-        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.agents import restart
         from scripts.lib.test_models_registry import write_registry
         from scripts.lib import unit_runs
 
-        self.world = PaneWorld()
+        self.world = pane_move_fixture()
         self.run_dir = self.root / "run"
         self.run_dir.mkdir()
         runner = fixture_member("showrunner", name="showrunner")
@@ -8968,7 +9864,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
         write_session_retries_fixture(config)
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
                                      config / "accounts.conf")
-        for name in ("detached_runs.conf", "postmaster.conf"):
+        for name in ("detached_runs.conf", "postmaster.conf", "staff.conf"):
             _ = write_config_fixture(config / name)
         _ = (config / "direct.conf").write_text("# range: 0.1..0.9\nworker_split_ratio=0.667\n"
                                                + "# whole: 1..\nunit_compact_above_tokens=43000\n"
@@ -8989,7 +9885,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
         _ = self.enterContext(patch.object(herdr, "_startup_processes", side_effect=self.world.descendants))
         _ = self.enterContext(patch.object(herdr, "launch_prepared_agent", side_effect=self.world.launch))
         self.stop = cast(MagicMock, self.enterContext(patch.object(restart, "stop_row", side_effect=self.stop_worker)))
-        _ = self.enterContext(patch.object(accounts, "_codex_move_target"))
+        _ = self.enterContext(patch.object(accounts, "_codex_move_target", side_effect=self.codex_target))
         _ = self.enterContext(patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(accounts.NamedAccount("claude2", self.root / ".claude2"))))
         _ = self.enterContext(patch.object(accounts, "_codex_account_home", side_effect=self.account_home))
         _ = self.enterContext(patch.object(accounts, "codex_home_label", side_effect=self.account_label))
@@ -9024,6 +9920,10 @@ class PaneWorkerMoveTests(unittest.TestCase):
     def codex_home(self, label: str) -> agent_accounts.CodexHomeHoldingLogin:
         return agent_accounts.CodexHomeHoldingLogin(label, self.account_home(label), "fixture")
 
+    def codex_target(self, label: str) -> accounts.SelectableCodexAccount:
+        home = self.codex_home(label)
+        return accounts.SelectableCodexAccount(home.home, home.login, home.label)
+
     def claude_process_home(self, pid: int) -> account.ConfiguredClaudeFolder:
         return account.ConfiguredClaudeFolder(self.process_home(pid, "CLAUDE_CONFIG_DIR", ".claude1"))
 
@@ -9047,7 +9947,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     def worker(self, name: str = "implementer", *, family: Literal["claude", "codex"] = "claude", live: bool = True) -> staff.StaffRow:
         from scripts.lib.test_models_registry import write_registry
-        from scripts.herdr.test_worker_panes import idle_transcript
 
         _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
         row = fixture_worker(name, self.owner.id, backend=staff.ClaudeBackend() if family == "claude" else staff.CodexBackend(self.root / ".codex1"))
@@ -9154,12 +10053,12 @@ class PaneWorkerMoveTests(unittest.TestCase):
         from scripts.herdr import pane_launch
         from scripts.production import worker_admission
 
-        for name, pane, saved_model, role_effort, turn_model, turn_effort, expected_effort in (
-            ("implementer", "w1:p1", "", "", "", "", ""),
-            ("reviewer", "w1:p2", "", "high", "opus", "xhigh", "xhigh"),
-            ("tester", "w1:p3", "", "high", "opus", "", "high"),
-            ("saved-opus", "w1:p4", "opus", "high", "claude-opus-5-5", "", "high"),
-            ("empty-saved-model", "w1:p5", "", "medium", "opus", "", "medium"),
+        for name, pane, saved_model, role_effort, turn_model, turn_effort in (
+            ("implementer", "w1:p1", "", "", "", ""),
+            ("reviewer", "w1:p2", "", "high", "opus", "xhigh"),
+            ("tester", "w1:p3", "", "high", "opus", ""),
+            ("saved-opus", "w1:p4", "opus", "high", "claude-opus-5-5", ""),
+            ("empty-saved-model", "w1:p5", "", "medium", "opus", ""),
         ):
             with self.subTest(worker=name):
                 row = self.worker(name)
@@ -9202,8 +10101,8 @@ class PaneWorkerMoveTests(unittest.TestCase):
                 if final_turn:
                     arguments = self.world.requests[-1][1]
                     self.assertEqual(arguments[:2], ["--resume", row.current_session])
-                    self.assertEqual(arguments[arguments.index("--model") + 1], turn_model)
-                    self.assertEqual(arguments[arguments.index("--effort") + 1], expected_effort)
+                    self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
+                    self.assertEqual(arguments[arguments.index("--effort") + 1], role_effort)
 
     def test_codex_move_reads_the_process_account_and_resumes_the_same_thread(self) -> None:
         row = self.worker(family="codex")
@@ -9254,7 +10153,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
                     arguments = self.world.requests[-1][1]
                     self.assertEqual(arguments[:2], ["--resume", row.current_session])
                     self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
-                    self.assertEqual(arguments[arguments.index("--effort") + 1], "xhigh")
+                    self.assertEqual(arguments[arguments.index("--effort") + 1], "high")
                 self.assertEqual(self.world.closed, [])
 
     def test_stopped_idle_worker_move_closes_the_pane_and_keeps_the_conversation(self) -> None:
@@ -9344,7 +10243,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
     def test_worker_move_preview_lists_actions_and_refusals_and_counts_empty_rows(self) -> None:
         from scripts.accounts import pane_moves
         from scripts.lib.test_models_registry import write_registry
-        from scripts.herdr.test_worker_panes import live_detached_run
         from scripts.herdr import worker_panes
 
         opened = self.worker("open", family="codex")
@@ -9410,7 +10308,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
     def test_idle_worker_with_a_live_run_resumes_and_receives_its_result_on_the_target(self) -> None:
         from scripts.agents import detached_runs
         from scripts.direct import progress_history
-        from scripts.herdr.test_worker_panes import live_detached_run
         from scripts.lib.test_models_registry import write_registry
         from scripts.message import send, send_budget
         from scripts.production import worker
@@ -9472,7 +10369,8 @@ class PaneWorkerMoveTests(unittest.TestCase):
                         self.assertEqual(kind, "claude")
                         self.assertEqual(arguments[:2], ["--resume", row.current_session])
                         model = arguments.index("--model")
-                        self.assertEqual(arguments[model:model + len(saved_options)], saved_options)
+                        expected = ["--model", "sonnet", "--permission-mode", "bypassPermissions", "--effort", "low"]
+                        self.assertEqual(arguments[model:model + len(expected)], expected)
                         self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["instance_id"], "dispatch-" + name)
                     prompt = next(command[-1] for command in reversed(self.world.commands)
                                   if command[:2] == ("agent", "prompt"))
@@ -9528,7 +10426,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     def test_stopped_worker_preview_keeps_its_detached_context(self) -> None:
         from scripts.agents import detached_runs, inventory
-        from scripts.herdr.test_worker_panes import live_detached_run
 
         row = self.worker("stopped-preview", live=False)
         with (live_detached_run(self.run_dir, row),
@@ -9540,7 +10437,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     def test_worker_name_preview_keeps_the_same_run_context_as_its_staff_id(self) -> None:
         from scripts.agents import inventory
-        from scripts.herdr.test_worker_panes import live_detached_run
 
         row = self.worker("w74", live=False)
         with (live_detached_run(self.run_dir, row),
@@ -9580,7 +10476,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.assertNotEqual(row.id, other_worker.id)
 
     def test_worker_name_collision_with_a_non_worker_has_no_detached_context(self) -> None:
-        from scripts.herdr.test_worker_panes import live_detached_run
 
         row = self.worker("w74", live=False)
         other_member = fixture_member("unit", name=row.name, parent=self.owner.parent)
@@ -9591,7 +10486,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     def test_worker_name_move_puts_the_run_context_in_the_resume_text(self) -> None:
         from scripts.agents import inventory, pane_record
-        from scripts.herdr.test_worker_panes import live_detached_run
         from scripts.lib.script_envelope import script_prompt
 
         row = self.worker("w74", live=False)
@@ -9767,6 +10661,35 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("plan", self.world.requests[-1][1])
 
+    def test_codex_rollback_pins_the_former_account_before_the_launch(self) -> None:
+        from scripts.agents import member_launch
+        from scripts.herdr import worker_panes
+
+        row = self.worker(family="codex")
+        self.dispatch(row)
+        start = worker_panes.start_or_resume
+
+        def refuse_destination(parent: staff.StaffId, name: staff.WorkerName, role: staff.WorkerRole, *,
+                               account: worker_panes.DestinationWorkerAccount, lock: worker_panes.WorkerLockHold,
+                               policy: worker_panes.LaunchPolicy) -> worker_panes.WorkerStart:
+            if account.label == "codex2":
+                return worker_panes.StartRefused(worker_panes.StartRefusal.ACCOUNT_UNAVAILABLE, "target unavailable")
+            self.assertEqual(member_launch.configured_launch(row.id).account.label, "codex1")
+            return start(parent, name, role, account=account, lock=lock, policy=policy)
+
+        with patch.object(worker_panes, "start_or_resume", side_effect=refuse_destination):
+            failed = self.move("codex2")
+
+        self.assertIsInstance(failed, accounts.GroupMoveStartFailed)
+        self.assertIn("source resumed on codex1", failed.stderr)
+        self.assertEqual(role_map.read_role_map().workers, "codex2")
+        self.assertEqual(self.world.requests[-1][2]["CODEX_HOME"], str(self.account_home("codex1")))
+        self.assertEqual(member_launch.configured_launch(row.id).account.label, "codex1")
+
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "fixture new selection",
+                                                      datetime.now(timezone.utc).isoformat(), move_id="next-move"))
+        self.assertEqual(member_launch.configured_launch(row.id).account.label, "codex2")
+
     def test_transcript_refusal_marks_the_same_open_pass_before_the_move(self) -> None:
         from scripts.direct import progress_history
 
@@ -9789,6 +10712,40 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.assertEqual((self.run_dir / "progress_history_state.json").read_bytes(), before)
 
 
+class PaneWorkerMoveLaunchTests(unittest.TestCase):
+    def test_group_account_move_keeps_saved_document_job_settings(self) -> None:
+        for role in ("designer", "reviewer"):
+            with self.subTest(role=role), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                name = f"i1716-00e4a339-6-{role}-move"
+                identity = staff.native_id(fixture_runtime_id(name))
+                claim = staff.DesignWorkerClaim(identity, role)
+                row = staff.ensure_worker(identity, name, fixture.owner.id, design_claim=claim)
+                fixture.world.add(row, "w1:p1", family="claude", live=True)
+                dispatch_role = "astra-designer" if role == "designer" else "astra-reviewer"
+                fixture.dispatch(row, role=dispatch_role)
+                _ = write_registry(fixture.root / "conf/models.conf", {
+                    "roles": {"worker.implement.model": "codex:gpt-test:high", f"{role}.model": "codex:gpt-test:high"},
+                    "design_roles.claude": {role: "opus:high"},
+                }, update=True)
+                source = {"CLAUDE_CONFIG_DIR": str(fixture.root / ".claude1")}
+                saved = ["--model", "sonnet", "--effort", "medium"]
+                # The i1716- name takes the test-role continuation check; this test covers launch settings only.
+                with (patch.object(restart, "session_launch", return_value=("claude", source, saved)),
+                      patch.object(pane_moves, "_continue_pass", return_value=True)):
+                    result = fixture.move("claude2")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                (family, arguments, environment), = fixture.world.requests
+                self.assertEqual(family, "claude")
+                self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
+                self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
+                self.assertEqual(arguments[arguments.index("--effort") + 1], "medium")
+                self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(fixture.root / ".claude2"))
+                moved = staff.by_id(row.id)
+                assert moved is not None
+                self.assertEqual(moved.role, staff.KnownWorkerRole(dispatch_role))
+                self.assertEqual((moved.current_session, moved.design_claim), (row.current_session, claim))
+
 
 class PickerTests(unittest.TestCase):
     home: Path = Path()
@@ -9800,6 +10757,7 @@ class PickerTests(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         _ = cast(object, self.enterContext(scratch_account_home(self.home, {
             "AGENT_NOTES_DIR": str(self.home / "notes"), "USER_ZONE": "UTC",
+            session_folder.ROOT_ENV: str(self.home / "session"),
         }, clear=True)))
         write_machine_config(Path(os.environ["CONF_DIR"]))
         (self.home / "notes").mkdir()
@@ -9978,8 +10936,9 @@ class PickerTests(unittest.TestCase):
             "why": "manual", "scope": "group", "window": "unknown", "cause": "by hand"}
         moves.append_move(request)
         stamp = self.now.isoformat()
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=stamp, tool="codex",
-            fallback_at=stamp, owner="codex1", cause="credits off", why="credits off", moved=["direct", "fix"]))
+        with moves.store_file().open("a", encoding="utf-8") as output:
+            _ = output.write(json.dumps(dict(kind="routed to claude", at=stamp, tool="codex",
+                fallback_at=stamp, owner="codex1", cause="credits off", why="credits off", moved=["direct", "fix"])) + "\n")
         with patch.object(accounts, "datetime", PickerTime):
             text = accounts.status_report(detail=True)
         self.assertIn("by hand", text)
@@ -9990,13 +10949,17 @@ class PickerTests(unittest.TestCase):
         self.assertIn("direct", routing)
         self.assertIn("— open", routing)
         self.assertNotIn("routed to claude", text.split("Codex work routing:", 1)[0])
-        moves.append_routing(moves.RoutedBack(kind="routed back", at=stamp, tool="codex",
-            fallback_at=stamp, owner="codex1", restored=["direct"], kept=["fix"]))
         failed_at = (self.now + timedelta(minutes=1)).isoformat()
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=failed_at, tool="codex",
-            fallback_at=failed_at, owner="unknown", cause="refusal", why="Codex refused work for quota", moved=["direct"]))
-        moves.append_routing(moves.RoutingNotRestored(kind="routing not restored", at=failed_at, tool="codex",
-            fallback_at=failed_at, owner="unknown", outcome="failed", restored=[], kept=[], failed=["worker (unreadable)"]))
+        with moves.store_file().open("a", encoding="utf-8") as output:
+            for row in (
+                dict(kind="routed back", at=stamp, tool="codex", fallback_at=stamp, owner="codex1",
+                     restored=["direct"], kept=["fix"]),
+                dict(kind="routed to claude", at=failed_at, tool="codex", fallback_at=failed_at, owner="unknown",
+                     cause="refusal", why="Codex refused work for quota", moved=["direct"]),
+                dict(kind="routing not restored", at=failed_at, tool="codex", fallback_at=failed_at, owner="unknown",
+                     outcome="failed", restored=[], kept=[], failed=["worker (unreadable)"]),
+            ):
+                _ = output.write(json.dumps(row) + "\n")
         with patch.object(accounts, "datetime", PickerTime):
             routing = accounts.status_report(detail=True).split("Codex work routing:", 1)[1]
         self.assertEqual(routing.count("routed to claude"), 2)
@@ -10010,8 +10973,10 @@ class PickerTests(unittest.TestCase):
     def test_status_detail_shows_scheduled_claude_routing_as_auto(self) -> None:
         self.codex("default", "worker@example.invalid")
         stamp = self.now.isoformat()
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=stamp, tool="codex",
-            fallback_at=stamp, owner="codex1", cause="auto", why="auto: workers-once", moved=["direct"]))
+        path = moves.store_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps(dict(kind="routed to claude", at=stamp, tool="codex",
+            fallback_at=stamp, owner="codex1", cause="auto", why="auto: workers-once", moved=["direct"])) + "\n")
         with patch.object(accounts, "datetime", PickerTime):
             text = accounts.status_report(detail=True)
         routing = text.split("Codex work routing:", 1)[1]
@@ -10390,12 +11355,12 @@ class PickerTests(unittest.TestCase):
 
     def test_group_family_reads_the_staff_model_setting(self) -> None:
         registry = conf.path("models")
-        for producers, expected in (("morty=claude:fable:high\nbob=claude:fable:high\n", refusals.ModelFamily("fable")),
-                                    ("morty=claude:fable:high\nbob=claude:opus:high\n", refusals.UNKNOWN_FAMILY)):
+        for producers, expected in (("[producer_defaults]\nmodel=claude:fable:high\n", refusals.ModelFamily("fable")),
+                                    ("[producers]\nmorty=claude:fable:high\n", refusals.UNKNOWN_FAMILY)):
             with self.subTest(producers=producers):
                 families = "[claude.families]\nfable=fable\nopus=opus\nsonnet=sonnet\n"
                 staff = "[production.claude]\ndirector=opus:xhigh\nshowrunner=sonnet:high\n"
-                _ = registry.write_text(f"{families}\n[producers]\n{producers}\n{staff}")
+                _ = registry.write_text(f"{families}\n{producers}\n{staff}")
                 self.assertEqual(accounts.group_family("producers"), expected)
                 self.assertEqual(accounts.group_family("units"), refusals.ModelFamily("opus"))
                 self.assertEqual(accounts.group_family("showrunners"), refusals.ModelFamily("sonnet"))
@@ -10702,6 +11667,94 @@ class PickerTests(unittest.TestCase):
         self.reading("Codex", "second@example.invalid", 1, 2)
         self.assert_picked("codex2", tool="codex")
 
+    def test_worker_recovery_picks_only_the_account_that_can_admit_the_move(self) -> None:
+        """A worker destination is eligible only if worker admission accepts it."""
+        self.codex("default", "source@example.invalid")
+        self.codex("codex2", "workers@example.invalid")
+        self.codex("codex3", "spare@example.invalid")
+        self.reading("Codex", "source@example.invalid", 0, 1)
+        self.reading("Codex", "workers@example.invalid", 20, 3)
+        self.reading("Codex", "spare@example.invalid", 50, 2)
+        identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
+        worker = staff.StaffRow(identity, "worker", "i1716-fixture-1-worker", staff.STAFF_ROOT,
+                                current_session=identity)
+        record = staff.StaffSnapshot((worker,))
+        self.assert_picked("codex3", tool="codex", exclude=frozenset({"codex1"}))
+        accounts.set_role("workers", "codex2")
+        self.assertEqual(moves.member_move_revision("workers", member=worker.id, target="codex3"), "")
+        target = accounts.quota_recovery_target(worker, record, "codex", "codex1", self.now)
+        assert isinstance(target, accounts.PickedAccount)
+        self.assertEqual(target.label, "codex2")
+        self.reading("Codex", "workers@example.invalid", 0, 3)
+        self.assertIsInstance(accounts.quota_recovery_target(worker, record, "codex", "codex1", self.now),
+                              accounts.NoAccountWithRoom)
+
+    def test_quota_stop_checks_the_admitted_claim_for_the_current_session(self) -> None:
+        _ = self.enterContext(isolated_staff_file(self.home / "staff.jsonl", {}, private_model_config=True))
+        host = remote.local_machine()
+        director = fixture_member("showrunner", name="i1716-fixture-1-showrunner")
+        unit = fixture_member("unit", name="i1716-fixture-1-director", parent=director.id)
+        previous = unit.current_session
+        unit = staff.publish_owner(unit, previous, "claude", host, started_at=self.now)
+        current = staff.native_id(fixture_runtime_id("quota-stop-current"))
+        unit = staff.publish_owner(unit, current, "claude", host, started_at=self.now)
+
+        def admit(identity: staff.StaffId) -> moves.MemberMoveClaim:
+            request = moves.MemberMoveRequest(identity, "fixture", "claude3", moves.NativeGroupMove(unit.id, identity))
+            _ = moves.queue_member_move(unit.id, request)
+            claim = moves.admit_member_move(unit.id, request, request.revision)
+            assert isinstance(claim, moves.MemberMoveClaim)
+            return claim
+
+        stale = admit(previous)
+        home = agent_accounts.claude_home_for_directory(accounts.account_dir("claude1"))
+        lifetime = ProcessLifetime(41, "41")
+        process = codex_hard_stop.AccountStopProcess(
+            codex_hard_stop.AccountProcess(lifetime, "/opt/claude", ("claude",)), lifetime)
+        signals: list[codex_hard_stop.AccountStopProcess] = []
+        with (patch.object(staff, "runtime_id", return_value=current),
+              patch.object(accounts, "quota_stop_account", return_value="claude1"),
+              patch.object(accounts, "quota_recovery_target", return_value=accounts.NoAccountWithRoom(
+                  accounts.NoResetKnown(), ()))):
+            prepare = codex_hard_stop._owner_stop_signal  # pyright: ignore[reportPrivateUsage]
+            deferred = prepare(home, "claude", (process,), signals.append)
+            self.assertEqual(deferred.deferred, (lifetime,))
+            self.assertEqual(deferred.processes, ())
+            plan = prepare(home, "claude", (process,), signals.append, recovery=frozenset(deferred.deferred))
+            plan.signal(process)
+            self.assertEqual(signals, [process])
+            self.assertTrue(moves.finish_member_move(unit.id, stale))
+            _ = admit(current)
+            with self.assertRaisesRegex(PermissionError, "an account move owns the session"):
+                plan.signal(process)
+            self.assertEqual(signals, [process])
+            record = staff.local_snapshot()
+            owner = staff.resolve_owner(record, unit.id)
+            assert isinstance(owner, staff.StaffOwner)
+            for driver in (moves.PaneWorkerMove.PANE, moves.ProfileFamilyMove.SWITCH):
+                request = moves.MemberMoveRequest("fixture", "revision", "claude3", driver)
+                claim = moves.MemberMoveClaims(admitted=moves.MemberMoveClaim(request, 2, "claude1"))
+                with (self.subTest(driver=driver), patch.object(moves, "read_member_move_claims", return_value=claim),
+                      patch.object(accounts, "quota_stop_account") as quota):
+                    self.assertTrue(accounts.try_quota_member_move(owner, record, home, self.now))
+                    quota.assert_not_called()
+
+    def test_pinned_fable_recovery_requires_fable_capacity(self) -> None:
+        _ = write_registry(conf.path("models"), {"production.claude": {"director": "fable:high"}})
+        identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
+        unit = staff.StaffRow(identity, "unit", "i1716-fixture-1-director", staff.STAFF_ROOT,
+                             current_session=identity)
+        record = staff.StaffSnapshot((unit,))
+        self.assertTrue(moves.pin_member(unit.id, "units", "claude1", test_pin=True))
+        self.store_fable("claude1", 0)
+        self.assertTrue(accounts.account_quota_available("claude", "claude1", accounts.account_dir("claude1"), self.now))
+        self.assertIsInstance(accounts.quota_recovery_target(unit, record, "claude", "claude2", self.now),
+                              accounts.NoAccountWithRoom)
+        self.store_fable("claude1", 30)
+        recovered = accounts.quota_recovery_target(unit, record, "claude", "claude2", self.now)
+        assert isinstance(recovered, accounts.PickedAccount)
+        self.assertEqual(recovered.label, "claude1")
+
     def test_codex_exclude_home_number_excludes_the_numbered_home_account(self) -> None:
         """F003: the home number excludes its current numbered login."""
         self.codex("default", "main@example.invalid")
@@ -10899,291 +11952,6 @@ class PickerTests(unittest.TestCase):
 
 
 @final
-class SessionModelReaderTests(unittest.TestCase):
-    def __init__(self, methodName: str = "runTest") -> None:
-        super().__init__(methodName)
-        self.home = Path()
-        self.settings = Path()
-        self.claude = Path()
-
-    @override
-    def setUp(self) -> None:
-        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.settings = self.home / "config/accounts.conf"
-        _ = write_config_fixture(self.settings)
-        self.claude = self.home / "projects/fixture/session.jsonl"
-        self.claude.parent.mkdir(parents=True)
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            "CONF_DIR": str(self.settings.parent), "XDG_CACHE_HOME": str(self.home / "cache"),
-        })))
-
-    @staticmethod
-    def claude_turn(model: str) -> bytes:
-        return (json.dumps({"type": "assistant", "message": {"model": model}, "effort": "high"}) + "\n").encode()
-
-    @staticmethod
-    def output(size: int) -> bytes:
-        return (json.dumps({"type": "response_item", "text": "x" * size}) + "\n").encode()
-
-    @contextmanager
-    def transcript_reads(self) -> Generator[list[tuple[int, int]]]:
-        reads: list[tuple[int, int]] = []
-        open_path = Path.open
-
-        @contextmanager
-        def open_file(path: Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
-                      errors: str | None = None, newline: str | None = None) -> Generator[object]:
-            if path != self.claude or mode != "rb":
-                with open_path(path, mode, buffering, encoding, errors, newline) as stream:
-                    yield cast(object, stream)
-                return
-            with open_path(path, "rb") as stream:
-                tracked = MagicMock(wraps=stream)
-
-                def read(size: int) -> bytes:
-                    reads.append((stream.tell(), size))
-                    return stream.read(size)
-
-                cast(MagicMock, tracked.read).side_effect = read
-                yield tracked
-
-        with patch.object(Path, "open", open_file):
-            yield reads
-
-    def test_codex_model_reader_finds_a_turn_beyond_128_kib(self) -> None:
-        identity = "12345678-1234-4234-8234-123456789abc"
-        path = self.home / "archived_sessions" / f"rollout-fixture-{identity}.jsonl"
-        path.parent.mkdir()
-        turn = b'{"type":"turn_context","payload":{"model":"gpt-6.2-astra","effort":"xhigh"}}\n'
-        _ = path.write_bytes(turn + self.output(256 * 1024))
-        self.assertEqual(accounts.SessionModelReader().codex(self.home, identity),
-                         accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"))
-
-    def test_claude_model_reader_finds_an_assistant_row_beyond_128_kib(self) -> None:
-        _ = self.claude.write_bytes(self.claude_turn("claude-opus-5-5") + self.output(256 * 1024))
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                         accounts.ObservedSessionModel("claude-opus-5-5", "high"))
-
-    def test_model_reader_stops_at_the_configured_scan_limit(self) -> None:
-        _ = write_config_fixture(self.settings, "session_model_scan_kib=256\n")
-        turn = self.claude_turn("claude-opus-5-5")
-        tail = self.output(300 * 1024)
-        _ = self.claude.write_bytes(turn + tail)
-        with self.transcript_reads() as reads:
-            self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"), accounts.SessionModelUnknown())
-        self.assertEqual(sum(size for _, size in reads), 256 * 1024)
-
-        _ = self.claude.write_bytes(turn)
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                         accounts.ObservedSessionModel("claude-opus-5-5", "high"))
-        with self.claude.open("ab") as stream:
-            _ = stream.write(tail)
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"), accounts.SessionModelUnknown())
-
-    def test_model_reader_reads_only_appended_bytes_and_finds_the_newer_turn(self) -> None:
-        original = self.output(160 * 1024) + self.claude_turn("claude-opus-5-5")
-        _ = self.claude.write_bytes(original)
-        old_model = accounts.ObservedSessionModel("claude-opus-5-5", "high")
-        with self.transcript_reads() as reads:
-            self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"), old_model)
-        self.assertEqual(reads, [(len(original) - 16 * 1024, 16 * 1024)])
-
-        noise = self.output(10)
-        with self.claude.open("ab") as stream:
-            _ = stream.write(noise)
-        with self.transcript_reads() as reads:
-            self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"), old_model)
-        self.assertEqual(reads, [(len(original), len(noise))])
-
-        newer = self.claude_turn("claude-opus-5-6")
-        with self.claude.open("ab") as stream:
-            _ = stream.write(newer)
-        new_model = accounts.ObservedSessionModel("claude-opus-5-6", "high")
-        with self.transcript_reads() as reads:
-            self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"), new_model)
-        self.assertEqual(reads, [(len(original) + len(noise), len(newer))])
-        with self.transcript_reads() as reads:
-            self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"), new_model)
-        self.assertEqual(reads, [])
-
-    def test_model_reader_scans_a_replaced_or_truncated_transcript_again(self) -> None:
-        tail = self.output(256 * 1024)
-        first = self.claude_turn("claude-opus-5-5")
-        second = self.claude_turn("claude-opus-5-6")
-        _ = self.claude.write_bytes(tail + first)
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                         accounts.ObservedSessionModel("claude-opus-5-5", "high"))
-
-        old = self.claude.stat()
-        replacement = self.claude.with_suffix(".new")
-        _ = replacement.write_bytes(second + tail)
-        os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
-        _ = replacement.replace(self.claude)
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                         accounts.ObservedSessionModel("claude-opus-5-6", "high"))
-
-        _ = self.claude.write_bytes(first)
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                         accounts.ObservedSessionModel("claude-opus-5-5", "high"))
-
-    def test_model_reader_keeps_a_damaged_complete_row_unknown(self) -> None:
-        prefix = self.output(160 * 1024) + self.claude_turn("claude-opus-5-5")
-        newest = self.claude_turn("claude-opus-5-6")
-        damaged = newest[:-3] + b"\n"
-        _ = self.claude.write_bytes(prefix + damaged)
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"), accounts.SessionModelUnknown())
-        with self.claude.open("ab") as stream:
-            _ = stream.write(newest[:-3])
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"), accounts.SessionModelUnknown())
-        with self.claude.open("ab") as stream:
-            _ = stream.write(newest[-3:])
-        with self.transcript_reads() as reads:
-            self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                             accounts.ObservedSessionModel("claude-opus-5-6", "high"))
-        self.assertEqual(reads, [(len(prefix) + len(damaged), len(newest))])
-
-    def test_status_model_cache_survives_a_new_process(self) -> None:
-        _ = self.claude.write_bytes(self.claude_turn("claude-opus-5-5") + self.output(256 * 1024))
-        program = """
-from pathlib import Path
-import sys
-from unittest.mock import patch
-
-from scripts.accounts import accounts
-
-with accounts.SessionModelReader.status_scan(include_models=True) as reader:
-    if sys.argv[2] == "warm":
-        with patch.object(accounts, "_model_tail_lines", side_effect=AssertionError("warm scan read the transcript")):
-            result = reader.claude(Path(sys.argv[1]), "session")
-    else:
-        result = reader.claude(Path(sys.argv[1]), "session")
-    assert result == accounts.ObservedSessionModel("claude-opus-5-5", "high"), result
-"""
-        cache = self.home / "cache/claude/session-models.json"
-        for scan in ("cold", "warm", "damaged"):
-            with self.subTest(scan=scan):
-                if scan == "damaged":
-                    _ = cache.write_bytes(b'{"version":1,"entries":[{}]}')
-                result = subprocess.run([sys.executable, "-c", program, str(self.home), scan],
-                                        capture_output=True, text=True, check=False)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertTrue(cache.is_file())
-                self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
-
-    def test_model_reader_skips_a_damaged_output_row_with_a_model_marker(self) -> None:
-        prior = self.claude_turn("claude-opus-5-5")
-        damaged = b'{"type":"response_item","text":"assistant",\n'
-        _ = self.claude.write_bytes(prior + damaged)
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                         accounts.ObservedSessionModel("claude-opus-5-5", "high"))
-
-    def test_model_reader_skips_the_already_scanned_part_of_a_long_unfinished_row(self) -> None:
-        _ = write_config_fixture(self.settings, "session_model_scan_kib=128\n")
-        prior = self.claude_turn("claude-opus-5-5")
-        partial = b'{"type":"response_item","text":"' + b"x" * (256 * 1024)
-        _ = self.claude.write_bytes(prior + partial)
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"), accounts.SessionModelUnknown())
-
-        with self.claude.open("ab") as stream:
-            _ = stream.write(b"x")
-        with self.transcript_reads() as reads:
-            self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"), accounts.SessionModelUnknown())
-        self.assertEqual(reads, [(len(prior) + len(partial), 1)])
-
-        appended = b'"}\n' + self.claude_turn("claude-opus-5-6")
-        with self.claude.open("ab") as stream:
-            _ = stream.write(appended)
-        with self.transcript_reads() as reads:
-            self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                             accounts.ObservedSessionModel("claude-opus-5-6", "high"))
-        self.assertEqual(reads, [(len(prior) + len(partial) + 1, len(appended))])
-
-    def test_model_reader_rejects_a_longer_rewrite_with_the_same_inode(self) -> None:
-        first = self.claude_turn("claude-opus-5-5")
-        second = self.claude_turn("claude-opus-5-6")
-        tail = self.output(128 * 1024)
-        _ = self.claude.write_bytes(first + tail)
-        inode = self.claude.stat().st_ino
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                         accounts.ObservedSessionModel("claude-opus-5-5", "high"))
-
-        _ = self.claude.write_bytes(second + tail + self.output(12))
-        self.assertEqual(self.claude.stat().st_ino, inode)
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                         accounts.ObservedSessionModel("claude-opus-5-6", "high"))
-
-    def test_model_reader_keeps_a_complete_row_at_the_scan_limit(self) -> None:
-        _ = write_config_fixture(self.settings, "session_model_scan_kib=128\n")
-        turn = self.claude_turn("claude-opus-5-5")
-        tail = self.output(128 * 1024 - len(turn) - len(self.output(0)))
-        self.assertEqual(len(turn) + len(tail), 128 * 1024)
-        _ = self.claude.write_bytes(self.output(20) + turn + tail)
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                         accounts.ObservedSessionModel("claude-opus-5-5", "high"))
-
-
-    def test_damaged_codex_model_row_can_start_with_a_timestamp(self) -> None:
-        identity = "12345678-1234-4234-8234-123456789abc"
-        path = self.home / "archived_sessions" / f"rollout-fixture-{identity}.jsonl"
-        path.parent.mkdir()
-        prior = b'{"type":"turn_context","payload":{"model":"gpt-6.2-astra","effort":"xhigh"}}\n'
-        damaged = b'{"timestamp":"2026-11-18T12:00:00Z","type":"turn_context","payload":{"model":\n'
-        _ = path.write_bytes(prior + damaged)
-        self.assertEqual(accounts.SessionModelReader().codex(self.home, identity), accounts.SessionModelUnknown())
-
-    def test_model_reader_keeps_the_scan_when_the_transcript_grows(self) -> None:
-        initial = self.claude_turn("claude-opus-5-5")
-        appended = self.claude_turn("claude-opus-5-6")
-        _ = self.claude.write_bytes(initial)
-        original = cast(Callable[[BinaryIO, int], str], getattr(accounts, "_model_file_edge"))
-
-        def append_after_edge(stream: BinaryIO, size: int) -> str:
-            edge = original(stream, size)
-            with self.claude.open("ab") as writer:
-                _ = writer.write(appended)
-            return edge
-
-        with patch.object(accounts, "_model_file_edge", side_effect=append_after_edge):
-            self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                             accounts.ObservedSessionModel("claude-opus-5-5", "high"))
-        with self.transcript_reads() as reads:
-            self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                             accounts.ObservedSessionModel("claude-opus-5-6", "high"))
-        self.assertEqual(reads, [(len(initial), len(appended))])
-
-    def test_status_model_cache_drops_an_oversized_entry(self) -> None:
-        _ = write_config_fixture(self.settings, "session_model_cache_entries=1\n")
-        _ = self.claude.write_bytes(self.claude_turn("claude-opus-5-5"))
-        effort = "x" * (40 * 1024)
-        oversized = self.claude.with_name("oversized.jsonl")
-        turn = json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-6"}, "effort": effort})
-        _ = oversized.write_text(turn + "\n")
-        expected = accounts.ObservedSessionModel("claude-opus-5-5", "high")
-        with accounts.SessionModelReader.status_scan(include_models=True) as reader:
-            self.assertEqual(reader.claude(self.home, "session"), expected)
-            self.assertEqual(reader.claude(self.home, "oversized"), accounts.SessionModelUnknown())
-        cache = self.home / "cache/claude/session-models.json"
-        self.assertLessEqual(cache.stat().st_size, 32 * 1024 + 64)
-        with (accounts.SessionModelReader.status_scan(include_models=True) as reader,
-              patch.object(accounts, "_model_tail_lines", side_effect=AssertionError("warm scan read the transcript"))):
-            self.assertEqual(reader.claude(self.home, "session"), expected)
-
-    def test_model_reader_checks_a_rewritten_model_between_matching_edges(self) -> None:
-        prefix, suffix = self.output(128), self.output(128 * 1024)
-        original = self.claude_turn("claude-opus-5-5")
-        replacement = self.claude_turn("claude-opus-5-6")
-        _ = self.claude.write_bytes(prefix + original + suffix)
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                         accounts.ObservedSessionModel("claude-opus-5-5", "high"))
-        with self.claude.open("r+b") as stream:
-            _ = stream.seek(len(prefix))
-            _ = stream.write(replacement)
-            _ = stream.seek(0, os.SEEK_END)
-            _ = stream.write(self.output(12))
-        self.assertEqual(accounts.SessionModelReader().claude(self.home, "session"),
-                         accounts.ObservedSessionModel("claude-opus-5-6", "high"))
-
-
 class StoredWeeklyQuotaTests(unittest.TestCase):
     def test_quota_lookup_reads_both_tools_and_skips_an_ended_window(self) -> None:
         now = datetime(2026, 11, 18, tzinfo=timezone.utc)
@@ -11657,6 +12425,18 @@ class StatusProblemCauseTests(unittest.TestCase):
         lines = [line for line in reading.notes if "login is stored in two homes" in line]
         self.assertEqual(len(lines), 1)
         self.assertEqual(len(reading.notes), len(set(reading.notes)))
+
+    def test_duplicate_codex_home_supplies_the_earliest_running_session(self) -> None:
+        statuses = self.codex_inventory(duplicate=True)
+        preferred = self.home / ".codex1"
+        duplicate = self.home / ".codex2"
+        self.assertEqual([status.home for status in statuses], [preferred])
+        earliest = datetime(2026, 11, 15, tzinfo=timezone.utc)
+        for starts in ({duplicate: earliest}, {duplicate: earliest, preferred: earliest + timedelta(minutes=1)}):
+            live = accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset(), running_since=starts)
+            with self.subTest(starts=starts), patch.object(accounts, "_read_local_role_sessions", return_value=live):
+                reading = self.status_with([], statuses, usage_store.StoredUsage())
+            self.assertEqual([row.running_since for row in reading.rows], [earliest])
 
     def test_duplicate_pairs_are_complete_and_stable_across_three_homes_and_both_producers(self) -> None:
         notes = self.home / "notes"

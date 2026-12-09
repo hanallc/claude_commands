@@ -295,6 +295,7 @@ class RosterEntry:
     pane: HerdrPlace | NoHerdrPane = NoHerdrPane()
     registry_name: RegistryName | NoRegistryName = NoRegistryName()
     worker_closure: WorkerClosure = WorkerClosure.UNCONFIRMED
+    staff_address: str = ""
 
 
 @dataclass(frozen=True)
@@ -398,7 +399,7 @@ def shown_name(entry: RosterEntry) -> ShownName:
             slot = assignment.slot
             job = ShownJob("code_reviewer" if assignment.role == "review" else "worker",
                            JobSlot(slot) if slot else Unqualified())
-    address = _address(entry) or _session_address(entry)
+    address = _address(entry) or native_session_address(entry)
     return ShownName(ProductionPart(production) if production else NoProduction(),
                      UnitPart(unit) if unit else NoUnit(), job, address or entry.name,
                      entry.registry_name if entry.kind == "claude" and entry.role == "freestanding"
@@ -462,6 +463,7 @@ class SnapshotEntry(TypedDict):
     daemon: NotRequired[dict[str, str]]
     pane: NotRequired[dict[str, str]]
     registry_name: NotRequired[dict[str, str]]
+    staff_address: NotRequired[str]
 
 
 def _tagged_state(state: TaggedSnapshotState) -> dict[str, str]:
@@ -483,7 +485,7 @@ def _assignment_snapshot(assignment: Assignment) -> dict[str, object]:
 
 
 def _snapshot_entry(entry: RosterEntry) -> SnapshotEntry:
-    return SnapshotEntry(
+    snapshot = SnapshotEntry(
         machine=entry.machine, kind=entry.kind, role=entry.role, name=entry.name,
         status=entry.status, cwd=entry.cwd, reach=_tagged_state(entry.reach),
         showrunner=_tagged_state(entry.showrunner), director=_tagged_state(entry.director),
@@ -495,6 +497,9 @@ def _snapshot_entry(entry: RosterEntry) -> SnapshotEntry:
               if isinstance(entry.pane, HerdrPlace) else {}),
         registry_name=_tagged_state(entry.registry_name),
     )
+    if entry.staff_address:
+        snapshot["staff_address"] = entry.staff_address
+    return snapshot
 
 
 def _snapshot_object(value: object) -> dict[str, object]:
@@ -516,9 +521,12 @@ def _snapshot_string(values: Mapping[str, object], key: str) -> str:
 def _decode_state(value: object) -> SnapshotState:
     values = _snapshot_object(value)
     tag = _snapshot_string(values, "tag")
-    if tag == "HeldDesignRole" or (tag == "WorkerAssignment"
-            and values.get("slot_role") in ("astra-designer", "astra-reviewer")):
-        if set(values) != {"tag", "slot_role", "session_dir"}:
+    assignment_fields = {"tag", "slot_role", "session_dir"}
+    # Older snapshots used the short WorkerAssignment form for held roles.
+    legacy_held_role = (tag == "WorkerAssignment" and values.keys() == assignment_fields
+                        and values.get("slot_role") in ("astra-designer", "astra-reviewer"))
+    if tag == "HeldDesignRole" or legacy_held_role:
+        if values.keys() != assignment_fields:
             raise ValueError("invalid fields for snapshot held design role")
         label = _snapshot_string(values, "slot_role")
         if label not in ("astra-designer", "astra-reviewer"):
@@ -526,8 +534,7 @@ def _decode_state(value: object) -> SnapshotState:
         return HeldDesignRole("designer" if label == "astra-designer" else "reviewer",
                               _snapshot_string(values, "session_dir"))
     if tag == "WorkerAssignment":
-        required = {"tag", "slot_role", "session_dir"}
-        if not required <= set(values) or set(values) - required - {"role", "slot"}:
+        if not assignment_fields <= values.keys() or values.keys() - assignment_fields - {"role", "slot"}:
             raise ValueError("invalid fields for snapshot worker assignment")
         role: WorkerRoleState = AssignmentUnrecorded()
         if "role" in values:
@@ -556,7 +563,7 @@ def _decode_state(value: object) -> SnapshotState:
 
 def _decode_entry(value: object) -> RosterEntry:
     values = _snapshot_object(value)
-    optional = {"account", "daemon", "pane", "registry_name"}
+    optional = {"account", "daemon", "pane", "registry_name", "staff_address"}
     required = set(SnapshotEntry.__annotations__) - optional
     if not required <= set(values) or set(values) - required - optional:
         raise ValueError("invalid snapshot entry fields")
@@ -601,13 +608,14 @@ def _decode_entry(value: object) -> RosterEntry:
         role=role, name=_snapshot_string(values, "name"),
         status=_snapshot_string(values, "status"), cwd=_snapshot_string(values, "cwd"),
         reach=reach, showrunner=showrunner, director=director, assignment=assignment,
+        staff_address=_snapshot_string(values, "staff_address") if "staff_address" in values else "",
         thread=thread, session=session, account=attributed, daemon=daemon, pane=pane, registry_name=registry_name,
     )
 
 
 @dataclass(frozen=True)
 class RosterSnapshot:
-    """Lossless states exchanged between the two workstations."""
+    """Roster data for exchange between the two workstations."""
 
     result: Roster
 
@@ -625,12 +633,23 @@ class RosterSnapshot:
 
     @classmethod
     def decode(cls, text: str) -> RosterSnapshot:
+        """Decode a snapshot and reject any unreadable entry."""
+        return cls._decode(text, keep_readable_entries=False)
+
+    @classmethod
+    def decode_peer(cls, text: str) -> RosterSnapshot:
+        """Decode a peer snapshot and report each unreadable entry."""
+        return cls._decode(text, keep_readable_entries=True)
+
+    @classmethod
+    def _decode(cls, text: str, *, keep_readable_entries: bool) -> RosterSnapshot:
         values = _snapshot_object(cast(object, json.loads(text)))
         entries, problems = values.get("entries"), values.get("problems")
         warnings = values.get("warnings", [])
         if (values.get("tag") != "RosterSnapshot" or not isinstance(entries, list)
                 or not isinstance(problems, list)):
             raise ValueError("not a roster snapshot")
+        raw_entries = cast(list[object], entries)
         raw_problems = cast(list[object], problems)
         if not all(isinstance(problem, str) for problem in raw_problems):
             raise ValueError("snapshot problems must be strings")
@@ -644,17 +663,28 @@ class RosterSnapshot:
             decoded_problems[index] = UnreadableSessionRecordProblem(decoded_problems[index])
         if not isinstance(warnings, list) or not all(isinstance(warning, str) for warning in cast(list[object], warnings)):
             raise ValueError("snapshot warnings must be strings")
-        rows = [_decode_entry(entry) for entry in cast(list[object], entries)]
         closed_workers = values.get("closed_workers", [])
         if not isinstance(closed_workers, list):
             raise ValueError("snapshot closed workers must be a list")
+        closed_indices: set[int] = set()
         for index in cast(list[object], closed_workers):
-            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(rows):
+            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(raw_entries):
                 raise ValueError("snapshot closed worker index is invalid")
-            row = rows[index]
-            if row.role != "worker" or not isinstance(row.reach, CannotReceiveMessages):
-                raise ValueError("snapshot closure requires an unreachable worker")
-            rows[index] = replace(row, worker_closure=WorkerClosure.CONFIRMED)
+            closed_indices.add(index)
+        rows: list[RosterEntry] = []
+        for index, entry in enumerate(raw_entries):
+            try:
+                row = _decode_entry(entry)
+                if index in closed_indices:
+                    if row.role != "worker" or not isinstance(row.reach, CannotReceiveMessages):
+                        raise ValueError("snapshot closure requires an unreachable worker")
+                    row = replace(row, worker_closure=WorkerClosure.CONFIRMED)
+            except ValueError as error:
+                if not keep_readable_entries:
+                    raise
+                decoded_problems.append(f"roster snapshot entry {index + 1}: {error}")
+                continue
+            rows.append(row)
         return cls(Roster(rows, decoded_problems, cast(list[str], warnings)))
 
 
@@ -687,19 +717,23 @@ def is_sender(entry: RosterEntry, identity: SenderIdentity) -> bool:
 
 def is_top_level(entry: RosterEntry) -> bool:
     return (
-        entry.kind == "claude"
+        (entry.kind == "claude" or bool(entry.staff_address))
         and entry.role != "worker"
         and not (entry.role == "unit director" and isinstance(entry.showrunner, UnderShowrunner))
     )
 
 
 def _address(entry: RosterEntry) -> str:
-    return entry.reach.address if isinstance(entry.reach, Messageable) else ""
+    return (entry.staff_address or entry.reach.address) if isinstance(entry.reach, Messageable) else ""
 
 
-def _session_address(entry: RosterEntry) -> str:
+def native_session_address(entry: RosterEntry) -> str:
     """Hierarchy links keep their Claude identity even without a messaging socket."""
     return f"session:{entry.session.session_id}" if isinstance(entry.session, ClaudeSession) else ""
+
+
+def hierarchy_address(entry: RosterEntry) -> str:
+    return entry.staff_address or native_session_address(entry)
 
 
 def _production(entry: RosterEntry) -> str:
@@ -884,7 +918,7 @@ def _held_location(parent: staff.StaffRow, membership: staff.StaffSnapshot,
     runner = parent
     if parent.kind == "unit":
         director = UnderDirector(parent.name, session.name if session else parent.name,
-                                 _session_address(session) if session else "")
+                                 native_session_address(session) if session else "")
         parent_runner = membership.parent_of(parent)
         if parent_runner is None or parent_runner.kind != "showrunner":
             raise ValueError("design worker has no showrunner staff parent")
@@ -893,7 +927,7 @@ def _held_location(parent: staff.StaffRow, membership: staff.StaffSnapshot,
         raise ValueError("design worker parent is not a unit or showrunner")
     runner_session = claude.get(runner.current_session)
     showrunner: ShowrunnerRelationship = (
-        UnderShowrunner(runner.name, runner_session.name, _session_address(runner_session))
+        UnderShowrunner(runner.name, runner_session.name, native_session_address(runner_session))
         if runner_session else ProductionWithoutRunningShowrunner(runner.name))
     return showrunner, director
 
@@ -996,7 +1030,7 @@ def _run_place(
         return _stopped_run_place(run.path, membership)
     place = production_places.get(run.director.session_id)
     unit = place.director.unit if place is not None else ""
-    director_link = UnderDirector(unit, director.name, _session_address(director))
+    director_link = UnderDirector(unit, director.name, native_session_address(director))
     return _RunPlace(
         director=director_link,
         showrunner=place.showrunner if place is not None else NoShowrunner(),
@@ -1287,12 +1321,15 @@ def _unit_workers(
             scanned = worker_panes.parent_run_index(membership)
             for parent in parents:
                 run = worker_panes.worker_run(parent, record=membership, scanned=scanned)
+                parent_owner = staff.resolve_owner(membership, parent.id)
                 for state in observations[parent.id]:
                     row = state.row
                     backend = membership.backends.get(row.id)
                     director, showrunner = staff_relationships(
                         membership, row, {key: item.name for key, item in claude_entries.items()},
                         {key: item.showrunner for key, item in claude_entries.items()})
+                    if parent.kind == "unit" and isinstance(parent_owner, staff.StaffOwner):
+                        director = UnderDirector(parent.name, parent.name, f"staff:{parent.id}")
                     worker_threads.add(row.current_session)
                     existing = claude_entries.get(row.current_session)
                     if (isinstance(state, worker_panes.OpenWorker)
@@ -1568,7 +1605,54 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
     entries = [entry for entry in [*claude.values(), *unit_workers, *codex_sessions, *interactive.entries]
                if not (isinstance(entry.session, ClaudeSession) and entry.session.session_id in excluded
                        or isinstance(entry.thread, CodexThread) and entry.thread.thread_id in excluded)]
-    return Roster(entries, problems, warnings, tuple(diagnostics.anomalies.values()))
+    return Roster(_current_owner_entries(entries, membership), problems, warnings, tuple(diagnostics.anomalies.values()))
+
+
+def _current_owner_entries(entries: list[RosterEntry], membership: staff.StaffSnapshot) -> list[RosterEntry]:
+    current: list[RosterEntry] = []
+    host = staff.worktree_host(remote.local_machine())
+    for entry in entries:
+        native = (entry.thread.thread_id if isinstance(entry.thread, CodexThread)
+                  else entry.session.session_id if isinstance(entry.session, ClaudeSession) else "")
+        row = membership.by_current_session(native)
+        if row is None:
+            current.append(entry)
+            continue
+        match staff.resolve_owner(membership, row.id):
+            case staff.LegacyOwner():
+                parent = membership.parent_of(row)
+                if (row.kind == "worker" and entry.role == "worker" and parent is not None and parent.kind == "unit"
+                        and isinstance(staff.resolve_owner(membership, parent.id), staff.StaffOwner)):
+                    entry = replace(entry, director=UnderDirector(parent.name, parent.name, f"staff:{parent.id}"))
+                current.append(entry)
+                continue
+            case staff.StaffOwner() as owner:
+                if (owner.native_session != native or owner.family != entry.kind
+                        or staff.worktree_host(owner.host) != host):
+                    continue
+            case staff.OwnerFenced() | staff.OwnerStopped() | staff.OwnerUnproved() as unavailable:
+                current.append(replace(entry, reach=CannotReceiveMessages(unavailable.reason)))
+                continue
+        showrunner = entry.showrunner
+        director = entry.director
+        parent = membership.parent_of(row)
+        if parent is not None and isinstance(staff.resolve_owner(membership, parent.id), staff.StaffOwner):
+            address = f"staff:{parent.id}"
+            if row.kind == "unit":
+                showrunner = UnderShowrunner(parent.name, parent.name, address)
+            elif row.kind == "worker":
+                director = UnderDirector(parent.name, parent.name, address)
+        match row.kind:
+            case "showrunner":
+                entry = replace(entry, role="showrunner", showrunner=RunsProduction(row.name))
+            case "unit":
+                entry = replace(entry, role="unit director", director=DirectsUnit(row.name), showrunner=showrunner)
+            case "worker":
+                entry = replace(entry, director=director)
+            case "producer" | "session":
+                pass
+        current.append(replace(entry, name=row.name, staff_address=f"staff:{owner.staff_id}"))
+    return current
 
 
 @dataclass(frozen=True)
@@ -1630,7 +1714,7 @@ def peer_snapshot(environment: Mapping[str, str],
         lines = why.splitlines()
         return PeerNotReached(host, lines[0] if lines else type(error).__name__)
     try:
-        result = RosterSnapshot.decode(ssh_text.unpack(done.stdout)).result
+        result = RosterSnapshot.decode_peer(ssh_text.unpack(done.stdout)).result
     except (ValueError, TypeError):
         detail = (done.stderr or "invalid roster snapshot").strip().splitlines()
         return PeerNotReached(host, detail[0] if detail else "invalid roster snapshot")
@@ -1731,7 +1815,7 @@ def _chosen_entries(
                 if _director_address(worker)
                 and entry.machine == worker.machine
                 and entry.role == "unit director"
-                and _session_address(entry) == _director_address(worker)
+                and native_session_address(entry) == _director_address(worker)
             ),
             None,
         )
@@ -1744,7 +1828,7 @@ def _chosen_entries(
                 if _showrunner_address(worker)
                 and entry.machine == worker.machine
                 and entry.role == "showrunner"
-                and _session_address(entry) == _showrunner_address(worker)
+                and native_session_address(entry) == _showrunner_address(worker)
             ),
             None,
         )
@@ -1774,7 +1858,7 @@ def _print_text(
 
         runners = sorted(
             (entry for entry in rows if entry.role == "showrunner"),
-            key=lambda entry: (entry.name, _session_address(entry)),
+            key=lambda entry: (entry.name, native_session_address(entry)),
         )
         for runner in runners:
             emit(runner, 1)
@@ -1782,7 +1866,7 @@ def _print_text(
                 (
                     entry for entry in rows
                     if entry.role == "unit director"
-                    and _showrunner_address(entry) == _session_address(runner)
+                    and _showrunner_address(entry) == native_session_address(runner)
                 ),
                 key=lambda entry: (_unit(entry), entry.name),
             )
@@ -1792,7 +1876,7 @@ def _print_text(
                     (
                         entry for entry in rows
                         if entry.role == "worker"
-                        and _director_address(entry) == _session_address(director)
+                        and _director_address(entry) == native_session_address(director)
                     ),
                     key=lambda entry: (_slot_role_for(entry), entry.name),
                 ):
@@ -1810,7 +1894,7 @@ def _print_text(
                 (
                     entry for entry in rows
                     if entry.role == "worker"
-                    and _director_address(entry) == _session_address(director)
+                    and _director_address(entry) == native_session_address(director)
                 ),
                 key=lambda entry: (_slot_role_for(entry), entry.name),
             ):

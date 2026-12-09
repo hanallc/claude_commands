@@ -35,7 +35,7 @@ Claude's `Edit|MultiEdit|Write` PostToolUse group runs basedpyright and fn-lengt
 
 ### Codex registration and trust
 
-`scripts/hooks/codex_hooks.py install|check` manages twelve handlers.
+`scripts/hooks/codex_hooks.py install|check` manages thirteen handlers.
 The `queue-start` and `queue-tools` handlers run `codex-queue-drain.py` at `SessionStart` and `PostToolUse`.
 Both use matcher `*` and 10-second timeouts.
 `docs/as-built/session-roster.md` describes these handlers.
@@ -80,7 +80,7 @@ Claude registration in `settings.json` and Codex installation are separate deplo
 Claude's `SessionStart` registration runs `session-start-ste.py` with matcher `startup|resume|clear|compact`.
 Its `SubagentStart` registration runs the same script.
 On natedev and the Mac, `~/.codex`, `~/.codex1`, and `~/.codex2` share one `hooks.json`.
-Each home must trust its twelve handlers separately.
+Each home must trust its thirteen handlers separately.
 
 Codex 0.167.0 requires integer `timeout` values in `hooks.json`. A floating value such as `10.0` rejects the whole file, including fn-length, STE, and queue handlers. The installer rounds configured timeouts up to whole seconds. It also rounds existing floating timeouts up to integers in every handler, including user handlers. It keeps every other field of a user handler unchanged. This preserves their groups and indexes. The listed `timeoutSec` is then an integer. No older-version matching rule is used.
 
@@ -106,8 +106,7 @@ An install that removes nothing makes no extra app-server calls for cleanup. A s
 
 The user retired the reply footer, its `Waiting on:` block, and `/showrunner:footer` on 2026-10-18.
 The user retired the question Stop hook on 2026-10-19.
-The user reads counts in the status line.
-The remaining readers supply production questions for that line.
+The status line shows no production counts since List 1096 (nate 2026-12-01).
 
 Files: `scripts/hooks/showrunner_footer.py`, `scripts/production/footer_counts.py`, the Open-questions list and The hook bullets of `commands/showrunner/produce.md`. The Stop hook that checked a showrunner's reply is gone (2026-10-19).
 
@@ -120,7 +119,6 @@ The router reads the fixed staff id in each row's Producer cell.
 It follows the unit's staff parents to its showrunner.
 An empty Producer cell belongs to the list's showrunner.
 An unknown id or a broken parent chain counts under `unrouted`.
-The status line shows that count as a separate item.
 This global count includes the same lists as the page across independent production roots.
 The page, footer, and `/next` use the same typed waiting rule.
 The status count watches staff, lists, and delivery records.
@@ -136,7 +134,6 @@ An unreadable source contributes zero.
 `counts_line` prints `For you: 1 question, 2 changes, 130 efficiency, 1 proposal` and omits zero counts.
 It returns `None` when all counts are zero.
 Every kind is available through `/next`.
-The status line includes open questions from `open_questions` through `showrunner_footer.counts_line`.
 Replies carry no count line.
 - **Old state.** Switch files left in `~/.local/state/showrunner/footers-off/` are not read; `tidy_wrapped.py` deletes a production's file at wrap. Pause records still load. Their footer keys have no effect. Shutdown restart keeps only staff row IDs.
 
@@ -296,8 +293,8 @@ Run files keep staff references instead of copied native identities.
 
 - `settings.json` order: the `Edit|MultiEdit|Write` group keeps basedpyright first with the fn-length hook after it. An edit to either group keeps every entry.
 
-- `load_settings` reads `showrunners.conf` from the live configuration folder.
-  Set `SHOWRUNNERS_CONFIG` to select a different file.
+- `load_settings` reads `showrunners.conf` through `conf.read`.
+  `CONF_DIR` selects a test folder.
 
 - Stalled detection belongs to the stall watcher, not `unit_status.sh`. Idleness rests on the pane hash plus transcript and `subagents/` mtimes, never on status-file text.
 

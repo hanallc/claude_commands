@@ -1,0 +1,188 @@
+"""Test the Alerts page: row states, details, the one switch, the navigation mark and the page controls."""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from typing import cast, override
+from unittest.mock import patch
+
+from scripts.alerts import active, registry, switch
+from scripts.console_text.test_support import accepting_console_text
+from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
+from scripts.review_links import alerts_page, console_tune
+from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.review_links.setting_controls_test_support import assert_shared_switches
+
+REPOSITORY = Path(__file__).resolve().parents[2]
+SPEND = active.ActiveAlert("AWS spend reached the daily limit: $21 of $20.", 1_000.0, "New AWS work drains to natedev.",
+                           "AWS daily limit reached.", "builds", "The day ends.", until=10_000.0)
+DEGRADED = tuple(alert.number for alert in registry.alerts() if isinstance(alert.sender, registry.Missing))
+
+
+class AlertsPageTests(unittest.TestCase):
+    root: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.enterContext(accepting_console_text())
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="alerts-page-test-")))
+        config = self.root / "config"
+        config.mkdir()
+        for name in ("console", "change_review", "review_links"):
+            _ = write_config_fixture(config / f"{name}.conf")
+        _ = write_config_fixture(config / "machines.conf",
+            "aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n"
+            + "mac.platform=darwin\nmac.hosts=mac-host\n")
+        files = {part.file for alert in registry.alerts() for part in (*alert.threshold, *alert.repeats)
+                 if isinstance(part, registry.Setting)} | {file for file, _ in alerts_page.OWN_SETTINGS.values()}
+        for name in files:
+            _ = copy_config_file_fixture(REPOSITORY / "config" / f"{name}.conf", config / f"{name}.conf")
+        # A fixture copy omits word values, so the test writes each switch value it reads.
+        for file, key in alerts_page.OWN_SETTINGS.values():
+            _ = write_config_fixture(config / f"{file}.conf", f"{key}=on\n")
+        _ = write_config_fixture(config / f"{switch.FILE}.conf", f"{switch.KEY}={switch.NONE}\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "CONF_DIR": str(config), "XDG_STATE_HOME": str(self.root / "state"), "USER_ZONE": "America/New_York",
+            "REVIEW_LINKS_ROOT": str(self.root / "reviews")})))
+
+    def row(self, body: str, number: int) -> str:
+        found = re.search(rf'<tr id="alert-{number}"[^>]*>.*?</tr>', body)
+        assert found is not None, number
+        return found.group(0)
+
+    def test_rows_show_active_degraded_and_working_states(self) -> None:
+        active.record(21, SPEND)
+        body = alerts_page.render(5_000.0).decode()
+        self.assertIn('data-state="red"', self.row(body, 21))
+        self.assertIn("AWS spend reached the daily limit: $21 of $20.", body)
+        for number in DEGRADED:
+            with self.subTest(number=number):
+                self.assertIn('data-state="yellow"', self.row(body, number))
+                self.assertIn(f'data-open="{number}"', self.row(body, number))
+                self.assertIn(f'>{registry.Switch.LOCKED.value}</span>', self.row(body, number))
+        self.assertEqual(body.count("Locked until a sender exists."), len(DEGRADED))
+        self.assertIn('data-state="green"', self.row(body, 22))
+        self.assertNotIn("data-open=", self.row(body, 22))
+        self.assertNotIn('data-detail="22"', body)
+        self.assertRegex(body, r'<details class="alerts-group" id="alerts-aws" data-section open>')
+        self.assertRegex(body, r'<details class="alerts-group" id="alerts-disk" data-section>')
+        self.assertEqual(body.count('class="chip"'), 3)
+        self.assertEqual(body.count("<table class=\"alerts\">"), len(registry.SECTIONS))
+
+    def test_an_ended_record_shows_the_row_as_working(self) -> None:
+        active.record(21, SPEND)
+        body = alerts_page.render(10_000.0).decode()
+        self.assertIn('data-state="green"', self.row(body, 21))
+
+    def test_each_working_row_has_a_switch_and_the_rest_show_locked(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / f"{switch.FILE}.conf", f"{switch.KEY}=4\n")
+        page = alerts_page.render()
+        assert_shared_switches(self, page)
+        body = page.decode()
+        switchable = [alert for alert in registry.alerts() if alerts_page.switchable(alert)]
+        self.assertEqual(body.count('class="setting-switch" role="switch"'), len(switchable))
+        self.assertIn('aria-checked="false"', self.row(body, 4))
+        self.assertIn('aria-checked="true"', self.row(body, 5))
+        for number, name in ((6, "UPS"), (7, "GPU stopped"), (8, "Setup check")):
+            with self.subTest(number=number):
+                row = self.row(body, number)
+                self.assertIn(f'role="switch" aria-checked="true" aria-label="{name} on"', row)
+                self.assertIn(f'data-alert-switch="{number}"', row)
+                self.assertNotIn("Locked", row)
+        for number in alerts_page.OWN_SETTINGS:
+            self.assertIn('aria-checked="true"', self.row(body, number))
+        for alert in registry.alerts():
+            if not alerts_page.switchable(alert):
+                with self.subTest(alert=alert.number):
+                    self.assertIn(f">{alert.switch.value}</span>", self.row(body, alert.number))
+                    if alert.locked:
+                        self.assertIn(f'title="{alert.locked}"', self.row(body, alert.number))
+
+    def test_the_switch_saves_only_on_or_off(self) -> None:
+        self.assertIsInstance(alerts_page.save_switch("4", "maybe"), console_tune.Refused)
+        self.assertIsInstance(alerts_page.save_switch("9", "off"), console_tune.Refused)
+        self.assertIsInstance(alerts_page.save_switch("99", "off"), console_tune.Refused)
+        with patch.object(console_tune, "publish_setting", return_value=console_tune.Saved()) as publish:
+            self.assertIsInstance(alerts_page.save_switch("4", "off"), console_tune.Saved)
+            self.assertEqual(publish.call_args.args, (switch.FILE, switch.KEY, "4"))
+            self.assertIsInstance(alerts_page.save_switch("1", "off"), console_tune.Saved)
+            self.assertEqual(publish.call_args.args, (switch.FILE, switch.KEY, "1"))
+            self.assertIsInstance(alerts_page.save_switch("18", "off"), console_tune.Saved)
+            self.assertEqual(publish.call_args.args, (*alerts_page.OWN_SETTINGS[18], "off"))
+
+        def publish_to_fixture(file: str, key: str, value: str, *, why: str, user_words: str) -> console_tune.Saved:
+            del why, user_words
+            _ = write_config_fixture(self.root / "config" / f"{file}.conf", f"{key}={value}\n")
+            return console_tune.Saved()
+
+        with patch.object(console_tune, "publish_setting", new=publish_to_fixture):
+            for number in (6, 7, 8):
+                with self.subTest(number=number):
+                    self.assertIsInstance(alerts_page.save_switch(str(number), "off"), console_tune.Saved)
+                    self.assertIn('aria-checked="false"', self.row(alerts_page.render().decode(), number))
+                    self.assertIsInstance(alerts_page.save_switch(str(number), "on"), console_tune.Saved)
+                    self.assertIn('aria-checked="true"', self.row(alerts_page.render().decode(), number))
+
+    def test_the_navigation_mark_names_the_worst_state(self) -> None:
+        self.assertEqual(alerts_page.nav_alert(5_000.0), {"level": "warning", "name": f"{len(DEGRADED)} alerts degraded"})
+        active.record(21, SPEND)
+        self.assertEqual(alerts_page.nav_alert(5_000.0), {"level": "urgent", "name": "1 alert active"})
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_filter_sort_fold_and_refresh_keep_what_the_user_chose(self) -> None:
+        active.record(21, SPEND)
+        page = alerts_page.render(5_000.0).decode()
+        probe = """<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const q=selector=>document.querySelector(selector),all=selector=>[...document.querySelectorAll(selector)];
+ const shownRows=()=>all('tr[data-state]').filter(row=>!row.hidden);
+ const refresh=()=>new Promise((resolve,reject)=>{
+  const view=q('[data-alerts]');
+  const observer=new MutationObserver(()=>{if(view.isConnected) return;observer.disconnect();clearTimeout(deadline);resolve();});
+  const deadline=setTimeout(()=>{observer.disconnect();reject(new Error('The page did not refresh.'));},4000);
+  observer.observe(view.parentElement,{childList:true});
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ });
+ try{
+  check(q('#alerts-aws').open && !q('#alerts-disk').open,'open only the section with an active alert');
+  q('[data-filter="yellow"]').click();
+  check(shownRows().length===DEGRADED && shownRows().every(row=>row.dataset.state==='yellow'),'show only the degraded rows');
+  check(all('[data-section]').filter(section=>!section.hidden).every(section=>section.open),'open each section with a shown row');
+  check(q('#alerts-sessions').hidden,'hide a section with no shown row');
+  q('[data-filter="yellow"]').click();
+  check(shownRows().length===all('tr[data-state]').length && !q('#alerts-disk').open && q('#alerts-aws').open,
+   'restore the rows and the open sections');
+  q('#alerts-aws th[data-sort="name"] .sort').click();
+  const names=all('#alerts-aws tr[data-state]').map(row=>row.dataset.sortName);
+  check(JSON.stringify(names)===JSON.stringify([...names].sort((a,b)=>a.localeCompare(b))),'sort by name');
+  check(all('th[data-sort="name"]').every(head=>head.getAttribute('aria-sort')==='ascending'),'mark the sorted head');
+  q('#alerts-aws th[data-sort="name"] .sort').click();
+  check(q('#alerts-aws th[data-sort="name"]').getAttribute('aria-sort')==='descending','reverse the sort');
+  q('[data-open="21"]').click();
+  const detail=q('[data-detail="21"]');
+  check(!detail.hidden && detail.previousElementSibling.id==='alert-21','open the detail under its row');
+  q('[data-filter="red"]').click();
+  await refresh();
+  check(q('[data-filter="red"]').getAttribute('aria-pressed')==='true' && shownRows().length===1,'keep the filter after a refresh');
+  check(!q('[data-detail="21"]').hidden,'keep the open detail after a refresh');
+  check(q('#alerts-aws th[data-sort="name"]').getAttribute('aria-sort')==='descending','keep the sort after a refresh');
+  q('[data-filter="red"]').click();
+  q('[data-fold]').click();
+  check(all('[data-section]').every(section=>section.open) && q('[data-fold]').dataset.fold==='collapse','expand all');
+  q('[data-fold]').click();
+  check(all('[data-section]').every(section=>!section.open),'collapse all');
+  q('[data-section-link][href="#alerts-disk"]').click();
+  check(q('#alerts-disk').open,'a section link opens its section');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>""".replace("DEGRADED", str(len(DEGRADED)))
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+
+if __name__ == "__main__":
+    _ = unittest.main()
