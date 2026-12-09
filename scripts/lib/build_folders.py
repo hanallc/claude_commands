@@ -7181,9 +7181,12 @@ def temporary_build_folder(request: UniqueBuildFolder | BuildFolderSpec, *,
     with ExitStack() as cleanup:
         allocation = _TemporaryFolderRequest(request, cleanup, keep_on_exit)
         if isinstance(command_use, AllocateCommandFolder):
-            yield create_build_folder(allocation, command_use=command_use)
+            path = create_build_folder(allocation, command_use=command_use)
         else:
-            yield create_build_folder(allocation)
+            path = create_build_folder(allocation)
+        if isinstance(request, GateSuiteFolder):
+            _ = cleanup.enter_context(folder_publication.use_gate_suite_publications(path))
+        yield path
 
 
 def _claim_tool_folder(tool: str, parent: Path | None, allocate: Callable[[BuildFolderSpec], Path], *,
