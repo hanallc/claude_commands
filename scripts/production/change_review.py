@@ -3272,7 +3272,7 @@ def remove_changes(merge: str, production: Path) -> list[str]:
                     or not record_entry(row.get(CHECK, ""))):
                 continue
             if withdraw_row(path, row["#"], "The change did not reach main, so it is taken off its item",
-                            datetime.now(UTC), production):
+                            datetime.now(UTC), production, off_item=True):
                 removed.append(f"{_owner(path)}/{row['#']}")
     return removed
 
@@ -4769,8 +4769,12 @@ def _caller_name() -> str:
     return (showrunners.session_name(identity) if identity else "") or "unknown"
 
 
-def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: Path) -> bool:
-    """Close a row as withdrawn and keep its earlier verdict in the log."""
+def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: Path, *, off_item: bool = False) -> bool:
+    """Close a row as withdrawn and keep its earlier verdict in the log.
+
+    A withdrawn row stays on its List item as withdrawn. off_item also takes the link off the item:
+    a take-back and the repair of an entry on the wrong item use it.
+    """
     reason = _words("reason", words)
     event = review_events.ReviewLog(stamp, _caller_name(), WITHDRAWAL_PREFIX + reason)
 
@@ -4797,7 +4801,8 @@ def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: 
             if isinstance(slots.verdict, delivery_state.DeliveryIntent):
                 raise ChangeReviewError(f"{row} has a pending verdict message. Withdraw it after delivery.")
             # List 2607 point 7: the item loses the link before the row closes, so a failed write can run again.
-            _unlink_item(_plain(cells.get(ITEM, "")), f"{_owner(path)}/{row}")
+            if off_item:
+                _unlink_item(_plain(cells.get(ITEM, "")), f"{_owner(path)}/{row}")
             if previous:
                 previous_date = _plain(cells.get("Date", ""))
                 try:
@@ -6210,6 +6215,7 @@ class CommandLine(argparse.Namespace):
     from_name: str = ""
     to_name: str = ""
     dry_run: bool = False
+    off_item: bool = False
     owner: list[str] | None = None
     matches: str = ""
     unsure: str = ""
@@ -6621,7 +6627,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
     "set-kind": ("list", "production", "row", "kind"),
     "clear-item": ("list", "row", "item"),
     "verdict": ("list", "production", "row", "verdict", "validation"),
-    "withdraw": ("list", "production", "row", "reason"),
+    "withdraw": ("list", "production", "row", "reason", "off_item"),
     "reopen": ("list", "production", "row", "reason"),
     "correct-withdraw-who": ("list", "production", "row", "at", "who"),
     "list-path": ("production",),
@@ -6637,7 +6643,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
 
 def _run(options: CommandLine) -> int:
     for name, value in cast(dict[str, object], vars(options)).items():
-        default = "." if name == "repo" else None if name in {"hold", "owner", "slices"} else False if name in {"write", "dry_run"} else ""
+        default = "." if name == "repo" else None if name in {"hold", "owner", "slices"} else False if name in {"write", "dry_run", "off_item"} else ""
         if name != "action" and value != default and name not in ACTION_OPTIONS[options.action]:
             raise ChangeReviewError(f"{options.action} does not accept --{name.replace('_', '-')}")
     if options.image and options.output:
@@ -6770,7 +6776,8 @@ def _run(options: CommandLine) -> int:
         case "withdraw":
             target = _row_option(options)
             shown = row_display_id(target.path, target.row)
-            written = withdraw_row(target.path, target.row, options.reason, now(), production_doc(options.production))
+            written = withdraw_row(target.path, target.row, options.reason, now(), production_doc(options.production),
+                                   off_item=options.off_item)
             print(f"{shown} withdrawn" if written else f"{shown} already withdrawn")
             for line in end_row_scratch(target.path, target.row):
                 print(line)
@@ -6843,6 +6850,7 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--from", dest="from_name", default="")
     _ = parser.add_argument("--to", dest="to_name", default="")
     _ = parser.add_argument("--dry-run", action="store_true")
+    _ = parser.add_argument("--off-item", action="store_true")
     _ = parser.add_argument("--hold", action="append")
     _ = parser.add_argument("--owner", action="append")
     for name in ("matches", "unsure", "plan", "backup", "restore"):
