@@ -466,13 +466,17 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.now = expires
             save.reset_mock()
 
+        path = self.folder / 'outcome.json'
         with (mock.patch.object(worker, 'publish_use', side_effect=expire),
               mock.patch.object(ledger, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as save):
-            outcome = worker.execute(self.folder, self.request, self.deployment)
+            outcome = worker.execute(self.folder, self.request, self.deployment, outcome_path=path)
             save.assert_called_once()
             self.assertEqual(save.call_args.args[0], self.book.path)
         self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate booking cannot launch a box'})
         self.assertEqual(self.fake.launches, [])
+        self.assertCountEqual(ledger.rows(cloud_gate.read(path), 'dropped_offers'), [
+            {'region': 'fixture-region', 'instance_type': size, 'zone': zone, 'reason': 'launch_deadline'}
+            for size in ('m7a.8xlarge', 'm7a.4xlarge') for zone in ('a', 'b')])
         state = self.book.read_snapshot()
         booking, = state.gate_reservations
         settled, = state.gpu_closure_copies
@@ -1251,13 +1255,17 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+        path = self.folder / 'outcome.json'
         with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(889, 2.0)),
               redirect_stdout(StringIO())):
-            outcome = worker.execute(self.folder, self.request, self.deployment)
+            outcome = worker.execute(self.folder, self.request, self.deployment, outcome_path=path)
         self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before launch'})
         self.assertEqual(len(self.fake.launches), 1)
         self.assertIn('arguments', cloud_gate.read(self.folder / 'launch.json'))
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
+        saved = cloud_gate.read(path)
+        self.assertEqual(saved['dropped_offers'], [])
+        self.assertEqual(saved['launch_unknown'], {'region': 'fixture-region', 'instance_type': 'm7a.8xlarge', 'zone': 'a'})
 
     def test_time_limit_requires_a_complete_result_and_ends_the_box(self) -> None:
         import sqlite3
@@ -4335,6 +4343,15 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(drops), 4)
         self.assertEqual(drops[0], first)
         self.assertTrue(all(row['reason'] == code for row in drops))
+
+    def test_saved_offers_require_a_reason(self) -> None:
+        offer = {'region': 'fixture-region', 'instance_type': 'm7a.8xlarge', 'zone': 'a', 'reason': 'launch_deadline'}
+        incomplete = {**offer, 'zone': 'b'}
+        del incomplete['reason']
+        launch: dict[str, object] = {'dropped_offers': [offer, incomplete, None,
+            {**offer, 'reason': 42}, {**offer, 'reason': ''}, {**offer, 'reason': '  '}]}
+
+        self.assertEqual(cloud_gate.saved_dropped_offers(launch), {('fixture-region', 'm7a.8xlarge', 'a'): offer})
 
     def test_rejected_parameter_falls_back_and_records_a_refusal(self) -> None:
         reason = ('An error occurred (InvalidParameterValue) when calling the RunInstances operation: '
@@ -8856,6 +8873,9 @@ print('200', end='')
             ({'status': 'fallback', 'reason': 'Spot capacity is unavailable in every configured region'},
              'Spot capacity is unavailable in every configured region'),
             ({'status': 'fallback', 'reason': 'fixture permission refusal'}, 'fixture permission refusal'),
+            ({'status': 'fallback', 'reason': cloud_gate.GATE_REQUEST_EXPIRED_BEFORE_LAUNCH,
+              'launch_unknown': {'region': 'us-east-2', 'instance_type': 'm7a.4xlarge', 'zone': 'us-east-2a'}},
+             cloud_gate.GATE_REQUEST_EXPIRED_BEFORE_LAUNCH),
             ({'status': 'pending', 'reason': 'fixture pending cleanup'}, 'fixture pending cleanup'),
             ({'status': 'complete', 'result': {}}, 'The result differs from the current attempt'),
         )
@@ -8877,6 +8897,7 @@ print('200', end='')
                 self.assertEqual(len(rows), before + 1)
                 self.assertEqual((rows[-1]['attempt'], rows[-1]['reason']), (attempts[-1], reason))
                 self.assertEqual((rows[-1]['spot_price_reads'], rows[-1]['dropped_offers']), ([], []))
+                self.assertEqual(rows[-1].get('launch_unknown'), reply.get('launch_unknown'))
                 self.assertTrue(self.admission.callers_released())
 
     def test_offer_fallbacks_keep_the_worker_evidence(self) -> None:
