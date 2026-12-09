@@ -153,6 +153,18 @@ class MergeGatePromotionTests(MergeGateFixture):
         _ = self.enterContext(mock.patch.object(
             showrunners, "SHOWRUNNER_STATE_DIR", Path(self.environment["SHOWRUNNER_STATE_DIR"])))
 
+    def test_a_failed_legacy_push_takes_back_only_what_origin_main_does_not_hold(self) -> None:
+        """Opus read round 2, point 2: a push that origin took keeps its entries; an unread origin keeps them too."""
+        self.write(self.checkout / "legacy.txt", "legacy\n")
+        _ = self.git(self.checkout, "add", "legacy.txt")
+        _ = self.git(self.checkout, "commit", "-m", "legacy push")
+        merged = self.git(self.checkout, "rev-parse", "HEAD")
+        self.assertFalse(gate.reached_origin_main(self.checkout, merged))
+        _ = self.git(self.checkout, "push", "origin", f"{merged}:refs/heads/main")
+        self.assertTrue(gate.reached_origin_main(self.checkout, merged))
+        _ = self.git(self.checkout, "remote", "set-url", "origin", str(self.root / "missing-origin"))
+        self.assertTrue(gate.reached_origin_main(self.checkout, "0" * 40))
+
     def test_failed_main_push_keeps_the_entry_not_on_main_until_promote_only_succeeds(self) -> None:
         review, _ = self.review_list()
         before = review.read_bytes()
