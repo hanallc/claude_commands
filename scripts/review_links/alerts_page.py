@@ -50,17 +50,14 @@ class Row:
 @dataclass(frozen=True)
 class DutyReceiver:
     duty: staff.Duty
-    holder: staff.StaffRow | staff.NoDutyHolder
-
-    @property
-    def name(self) -> str:
-        return self.holder.name if isinstance(self.holder, staff.StaffRow) else "No duty holder"
+    recipient: duty_alert.Recipient
+    name: str
 
     @property
     def tooltip(self) -> str:
-        if isinstance(self.holder, staff.NoDutyHolder):
+        if self.recipient.missing_duty is not None:
             return f"No agent holds the duty {self.duty}"
-        return f"{self.holder.name} holds the duty {self.duty}"
+        return f"{self.name} holds the duty {self.duty}"
 
 
 @dataclass(frozen=True)
@@ -162,8 +159,9 @@ def _receiver(alert: registry.Alert, configs: registry.Configs,
         return record
     try:
         duty = _route_duty(alert.goes_to, configs)
-        return DutyReceiver(duty, staff.duty_holder(record, duty))
-    except (KeyError, ValueError, staff.StaffRefused) as error:
+        recipient = duty_alert.recipient(duty, record)
+        return DutyReceiver(duty, recipient, record.page_name(recipient.staff_id))
+    except (KeyError, OSError, ValueError, staff.StaffRefused) as error:
         print(f"alerts receiver {alert.number}: {error}", file=sys.stderr)
         return ReceiverUnavailable()
 
@@ -173,14 +171,16 @@ def _receiver_html(number: int, receiver: str | DutyReceiver | ReceiverUnavailab
         return receiver, html.escape(receiver)
     if isinstance(receiver, ReceiverUnavailable):
         return "Receiver unavailable", '<span class="receiver-empty">Receiver unavailable</span>'
-    holder = receiver.holder.id if isinstance(receiver.holder, staff.StaffRow) else ""
-    empty = ' class="receiver-empty"' if not holder else ""
+    current = html.escape(receiver.recipient.staff_id)
+    holder = current if receiver.recipient.missing_duty is None else ""
+    empty = '<span class="receiver-empty" data-no-holder>No duty holder</span>' if not holder else ""
+    notice = f'alert-receiver-failure-{number}'
     button = (f'<button type="button" class="receiver-control" data-receiver="{number}" data-duty="{receiver.duty}"'
-              f' data-holder="{html.escape(holder)}" data-receiver-tip="{html.escape(receiver.tooltip)}"'
+              f' data-holder="{holder}" data-current="{current}" data-receiver-tip="{html.escape(receiver.tooltip)}"'
               ' aria-haspopup="dialog" aria-expanded="false" aria-controls="alert-receiver-menu"'
-              ' aria-describedby="alert-receiver-tip">'
-              f'<span data-receiver-name{empty}>{html.escape(receiver.name)}</span>{RECEIVER_CHEVRON}</button>')
-    return receiver.name, button
+              f' aria-describedby="alert-receiver-tip {notice}">'
+              f'<span data-receiver-name>{html.escape(receiver.name)}</span>{RECEIVER_CHEVRON}</button>')
+    return receiver.name, button + empty + page_frame.action_failure(notice)
 
 
 def _receiver_menu(record: staff.StaffSnapshot | ReceiverUnavailable) -> str:
@@ -330,7 +330,7 @@ def render(now: float | None = None) -> bytes:
             + page_frame.action_failure("alert-action-failure")
             + f'<div data-alerts data-refresh-seconds="{seconds}" data-request-timeout-seconds="{request_timeout}">'
             + content(now) + '</div><script>' + SCRIPT + '</script>')
-    return page_frame.rendered(change_page.document(body, "Alerts"), started, read_at)
+    return page_frame.rendered(change_page.document(body, "Alerts", wide=True), started, read_at)
 
 
 def _icon(paths: str) -> str:
@@ -351,7 +351,7 @@ OCTAGON = _icon(('<path d="M12 16h.01"/><path d="M12 8v4"/><path d="M15.312 2a2 
                  '4.688A2 2 0 0 1 2 15.312V8.688a2 2 0 0 1 .586-1.414l4.688-4.688A2 2 0 0 1 8.688 2z"/>'))
 
 STYLE = '''<style>[hidden]{display:none!important}
-main{max-width:1640px}
+main.page-wide{max-width:none}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none}
 .dot.green{background:#4fb477}.dot.yellow{background:var(--warning)}.dot.red{background:var(--error)}
 .alerts-roll{list-style:none;margin:0 0 18px;padding:0;border:1px solid var(--line);background:var(--card);border-radius:8px;max-width:420px}
@@ -413,6 +413,8 @@ col.c-rep{width:9%}col.c-clear{width:11%}col.c-prog{width:18%}col.c-on{width:7%}
 .receiver-control svg{width:13px;height:13px;flex:none;color:var(--ink-3)}
 .receiver-control:hover,.receiver-control[aria-expanded=true]{background:var(--hover)}
 .receiver-empty{color:var(--ink-3)}
+[data-no-holder]{display:inline-block;margin-inline-start:6px}
+.receiver-control ~ .action-failure{margin:4px 0 0}
 .receiver-menu{position:fixed;z-index:5;width:min(560px,calc(100vw - 16px));box-sizing:border-box;
  padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card);
  box-shadow:0 8px 24px #0005;overflow:auto;overscroll-behavior:contain}
@@ -510,7 +512,7 @@ function toggleReceiver(button){
  const menu=receiverMenu(),search=menu.querySelector('[data-receiver-search]');
  search.value='';
  for(const choice of menu.querySelectorAll('[data-recipient]')){
-  choice.setAttribute('aria-pressed',String(choice.dataset.recipient===button.dataset.holder));
+  choice.setAttribute('aria-pressed',String(choice.dataset.recipient===button.dataset.current));
  }
  menu.hidden=false;filterReceivers();showReceiverTip(button);search.focus({preventScroll:true});
 }
@@ -518,15 +520,15 @@ function updateReceivers(duty,recipient,name){
  for(const button of content.querySelectorAll('[data-receiver]')){
   if(button.dataset.duty!==duty) continue;
   button.dataset.holder=recipient;
+  button.dataset.current=recipient;
   button.dataset.receiverTip=name+' holds the duty '+duty;
-  const label=button.querySelector('[data-receiver-name]');
-  label.textContent=name;label.classList.remove('receiver-empty');
+  button.querySelector('[data-receiver-name]').textContent=name;
+  button.parentElement.querySelector('[data-no-holder]')?.remove();
   button.closest('tr').dataset.sortTo=name.toLowerCase();
  }
  hideReceiverTip();apply();
 }
-async function saveAlert(values,update){
- const status=document.getElementById('alert-action-failure');
+async function saveAlert(values,update,status=document.getElementById('alert-action-failure')){
  saving++;generation++;active=false;pageRefresh.abandon();showActionFailure(status);
  let saved=false;
  try{
@@ -620,7 +622,8 @@ function bind(){
   const {receiver:alert,duty,holder}=receiverButton.dataset;
   const recipient=choice.dataset.recipient;
   closeReceiver(true);
-  if(recipient!==holder) void saveAlert({alert,duty,recipient},reply=>updateReceivers(duty,recipient,reply.receiver));
+  if(recipient!==holder) void saveAlert({alert,duty,recipient},reply=>updateReceivers(duty,recipient,reply.receiver),
+   document.getElementById('alert-receiver-failure-'+alert));
  });
 }
 async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}){
@@ -643,6 +646,9 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}){
   const place=focus?.dataset.open || focus?.dataset.filter || focus?.dataset.receiver || focus?.closest?.('th')?.dataset.sort || '';
   const onReceiver=focus?.hasAttribute('data-receiver');
   hideReceiverTip();
+  for(const notice of content.querySelectorAll('.action-failure:not([hidden])')){
+   fresh.querySelector('#'+notice.id)?.replaceWith(notice);
+  }
   content.replaceWith(fresh);content=fresh;bind();apply();
   if(place) content.querySelector(onReceiver ? `[data-receiver="${place}"]` :
    `[data-open="${place}"],[data-filter="${place}"],th[data-sort="${place}"] .sort`)?.focus({preventScroll:true});
