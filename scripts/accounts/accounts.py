@@ -4997,7 +4997,7 @@ def _swap_claim_busy(group: ClaudeGroup, selection: str = "") -> bool:
 def _check_swap_admission(group: ClaudeGroup, batch_id: str, groups: StoredGroupSelections) -> None:
     for plan, leg in _swap_claims(group):
         if isinstance(leg.batch, SwapBatchStarted) and batch_id == leg.batch.id:
-            if not _role_swap_current(plan, groups) or not _swap_batch_live(leg):
+            if moves.selection_id(groups, group) != leg.selection or not _swap_batch_live(leg):
                 raise moves.GroupAdmissionClosed("The group selection changed before the stop.")
         elif (any(_swap_batch_live(item) for item in plan)
               and any(moves.selection_id(groups, item.group) == item.selection for item in plan)):
@@ -5045,8 +5045,7 @@ def _publish_role_swap(plan: RoleSwap, now: datetime, *, resume: bool = False,
                 _ = startup.stage(leg.selection, previous=previous, revision=moves.group_revision(groups, leg.group))
             else:
                 moves.register_remote_group_batch(leg.group, batch_id, leg.selection, registrations[index])
-        if registrations is not None:
-            _save_role_swap(_swap_claim_path(first.group, second.group), plan)
+        _save_role_swap(_swap_claim_path(first.group, second.group), plan)
         if not current:
             role_map.write_role_swap((first.change(now), second.change(now)), resolve_legacy_group_source=_legacy_group_source)
     return True
@@ -5228,16 +5227,18 @@ def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[Clau
         batch_id = leg.batch.id
         startup = moves.HandMoveWait(leg.group, leg.target, initiator, batch_id)
         try:
-            if not _role_swap_current(plan, role_map.read_authoritative_role_map().groups):
-                raise moves.GroupAdmissionClosed("The group selection changed before the stop.")
             if group_batch_stop_requested(leg.group, batch_id, leg.selection):
                 raise moves.GroupAdmissionClosed(moves.USER_STOP_REASON)
+            groups = role_map.read_authoritative_role_map().groups
+            if moves.selection_id(groups, leg.group) != leg.selection:
+                raise moves.GroupAdmissionClosed("The group selection changed before the stop.")
             checked = notices[leg.group] if leg.group in notices else _swap_target(leg, now, False, account_config).notices
             intent = moves.SelectedGroupMove(leg.group, leg.selection, batch_id)
             pending = tuple(map(staff.StaffId, leg.state.members)) if isinstance(leg.state, SwapMembersPending) else None
 
             def remember(rows: tuple[staff.StaffId, ...], incomplete_discovery: bool) -> None:
-                state = SwapMembersPending(rows) if rows and not incomplete_discovery else SwapDiscoveryPending()
+                state = (SwapMembersPending(rows) if rows and (pending is not None or not incomplete_discovery)
+                         else SwapDiscoveryPending())
                 progress[index] = replace(leg, state=state)
                 _save_role_swap(path, (progress[0], progress[1]))
 
@@ -5245,7 +5246,7 @@ def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[Clau
                                      pending=pending, before_move=remember)
             assert isinstance(result, GroupMoveExecution)
             _finish_group_startup(startup)
-            if result.discovery_pending:
+            if result.discovery_pending and pending is None:
                 state = SwapDiscoveryPending()
             else:
                 state = SwapMembersPending(result.unfinished) if result.unfinished else SwapLegComplete()
@@ -5255,7 +5256,7 @@ def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[Clau
             if result.handed_off:
                 handed_off = True
                 _ = sys.stdout.write(result.result.stdout)
-                if not result.discovery_pending and set(result.unfinished) <= set(result.handed_off):
+                if not isinstance(state, SwapDiscoveryPending) and set(result.unfinished) <= set(result.handed_off):
                     active.add(leg.group)
             for notice in (*checked, *result.notices):
                 print(notice, file=sys.stderr)
@@ -5265,30 +5266,36 @@ def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[Clau
         except (AccountsError, OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"{leg.group}: {error}", file=sys.stderr)
 
+    incomplete = {leg.group for leg in progress if not isinstance(leg.state, SwapLegComplete)}
+    try:
+        final_groups = role_map.read_authoritative_role_map().groups
+    except role_map.RoleMapUnavailable as error:
+        final_groups = None
+        if incomplete - active:
+            print(error, file=sys.stderr)
     for leg in progress:
-        if isinstance(leg.state, SwapLegComplete):
+        if final_groups is not None and moves.selection_id(final_groups, leg.group) != leg.selection:
+            selected = group_label(_group_accounts(final_groups), leg.group)
+            selection = f"selected {selected}" if isinstance(selected, str) else "no account selected"
+            print(f"{leg.group}: {selection}. The swap target was {leg.target}.", file=sys.stderr)
+            incomplete.add(leg.group)
+            active.discard(leg.group)
+        elif isinstance(leg.state, SwapLegComplete):
             print(f"{leg.group}: moved from {leg.source} to {leg.target}.", flush=True)
         elif leg.group in active:
             print(f"{leg.group}: selected {leg.target}. The move is active.", flush=True)
         else:
             print(f"{leg.group}: selected {leg.target}. The move is incomplete.", file=sys.stderr)
-    incomplete = {leg.group for leg in progress if not isinstance(leg.state, SwapLegComplete)}
-    if incomplete:
-        if not incomplete - active:
-            return 0
-        try:
-            current = _role_swap_current(plan, role_map.read_authoritative_role_map().groups)
-        except role_map.RoleMapUnavailable as error:
-            print(error, file=sys.stderr)
-        else:
-            if current:
-                retry = f"Run agents move {plan[0].group} {plan[1].group} to retry."
-                if handed_off:
-                    print("Wait for the active move to finish. " + retry, file=sys.stderr)
-                else:
-                    print("Both selections remain. " + retry, file=sys.stderr)
+    if incomplete - active:
+        if final_groups is not None and _role_swap_current(plan, final_groups):
+            retry = f"Run agents move {plan[0].group} {plan[1].group} to retry."
+            if handed_off:
+                print("Wait for the active move to finish. " + retry, file=sys.stderr)
+            else:
+                print("Both selections remain. " + retry, file=sys.stderr)
         return 1
-    path.unlink(missing_ok=True)
+    if not incomplete:
+        path.unlink(missing_ok=True)
     return 0
 
 

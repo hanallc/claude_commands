@@ -492,6 +492,7 @@ The same command also accepts `producers` as either role.
 Both accounts must pass the normal group move checks.
 The command saves both selections before it moves any member.
 Use `agents stop-move ROLE` to stop either role as soon as the host saves the swap.
+The other role can continue if its own selection and move batch remain current.
 It prints the source and target account for each completed role.
 If the command hands a member move to a background process, it reports the move as active.
 If a member move fails or the member list is incomplete, both selections stay in place.

@@ -4259,10 +4259,13 @@ class AccountsTests(unittest.TestCase):
         delayed = fixture_member("showrunner", name="swap-delayed")
         unit = fixture_member("unit", name="swap-unit", parent=runner.id)
         attempted: list[tuple[tuple[str, ...], str, str]] = []
+        staff_unreadable = False
 
         def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
             if group == "units":
                 return accounts.GroupMoveMembers((), (unit,), False, frozenset())
+            if staff_unreadable:
+                return accounts.GroupMoveMembers((), (), False, frozenset(), staff_unreadable=True)
             if len(attempted) < 2:
                 return accounts.GroupMoveMembers((), (runner, delayed), False, frozenset())
             return accounts.GroupMoveMembers((), (runner,), False, frozenset(), inactive=(delayed,))
@@ -4285,6 +4288,15 @@ class AccountsTests(unittest.TestCase):
             saved = path.read_bytes()
             history = accounts.roles_history_file().read_bytes()
             self.assertEqual(stored_group_labels(path), {"units": "claude3", "showrunners": "claude1", "producers": "claude2"})
+            staff_unreadable = True
+            code, output, error = self.run_cli("move", "showrunners", "units")
+            self.assertEqual(code, 1)
+            self.assertIn("the staff record is unreadable", error)
+            self.assertEqual(len(attempted), 2)
+            retry = accounts._read_role_swap(moves.store_file().parent / "swap-showrunners-units.json")  # pyright: ignore[reportPrivateUsage]
+            assert retry is not None
+            self.assertEqual(retry[1].state, accounts.SwapMembersPending((delayed.id,)))
+            staff_unreadable = False
             code, output, error = self.run_cli("move", "showrunners", "units")
         self.assertEqual((code, error), (0, ""))
         self.assertIn("showrunners: moved from claude3 to claude1.", output)
@@ -4416,18 +4428,46 @@ class AccountsTests(unittest.TestCase):
         runner = fixture_member("showrunner", name="swap-runner")
         unit = fixture_member("unit", name="swap-assignee", parent=runner.id)
 
-        def move(ids: tuple[str, ...], target: str, **_kwargs: object) -> tuple[stop_results.ClaudeUp, ...]:
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_kwargs: object
+                 ) -> tuple[stop_results.ClaudeUp, ...]:
             self.assertEqual(ids, (unit.id,))
             with patch.object(accounts, "_drain_stopped_batches", return_value=[]):
                 _ = accounts.stop_group_move("showrunners")
             self.assertEqual(stored_group_labels(path)["showrunners"], "claude3")
+            with accounts.group_member_admission(intent, intent.initial_batch):
+                pass
             return (stop_results.ClaudeUp(ids[0], "w1:p1", target),)
 
         with (patch.object(accounts, "group_move_members", return_value=accounts.GroupMoveMembers((), (unit,), False, frozenset())),
               patch.object(accounts, "move_sessions", new=move)):
             code, output, error = self.run_cli("move", "units", "showrunners")
         self.assertEqual((code, output), (1, "units: moved from claude1 to claude3.\n"))
-        self.assertIn("showrunners: selected claude1. The move is incomplete.", error)
+        self.assertIn("showrunners: selected claude3. The swap target was claude1.", error)
+
+    def test_role_swap_still_runs_the_second_role_after_the_first_selection_is_restored(self) -> None:
+        _ = self.swap_accounts()
+        runner = fixture_member("showrunner", name="swap-runner")
+        unit = fixture_member("unit", name="swap-unit", parent=runner.id)
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            return accounts.GroupMoveMembers((), (unit if group == "units" else runner,), False, frozenset())
+
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_kwargs: object
+                 ) -> tuple[stop_results.ClaudeUp | accounts.SessionMoveRefused, ...]:
+            if intent.group == "units":
+                with patch.object(accounts, "_drain_stopped_batches", return_value=[]):
+                    _ = accounts.stop_group_move("units")
+                return (accounts.SessionMoveRefused(ids[0], moves.USER_STOP_REASON),)
+            with accounts.group_member_admission(intent, intent.initial_batch):
+                return (stop_results.ClaudeUp(ids[0], "w1:p1", target),)
+
+        with (patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", new=move),
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual((code, output), (1, "showrunners: moved from claude3 to claude1.\n"))
+        self.assertIn("units: selected claude1. The swap target was claude3.", error)
+        self.assertNotIn("Run agents move", error)
 
     def test_role_swap_keeps_discovery_pending_when_the_staff_record_is_unreadable(self) -> None:
         _ = self.swap_accounts()
@@ -4503,13 +4543,19 @@ class AccountsTests(unittest.TestCase):
         _ = self.swap_accounts()
         runner = fixture_member("showrunner", name="swap-runner")
         unit = fixture_member("unit", name="swap-unit", parent=runner.id)
+        batches: list[str] = []
 
         def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
             return accounts.GroupMoveMembers((), (unit if group == "units" else runner,), False, frozenset())
 
-        def move(ids: tuple[str, ...], target: str, **_: object
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_: object
                  ) -> tuple[stop_results.ClaudeUp | stop_results.MoveHandedOff, ...]:
             if ids == (unit.id,):
+                batch = moves.read_tracked_move(intent.initial_batch)
+                member = moves.MoveMemberProgress(moves.MoveMember(unit.id, unit.name), moves.MoveQueued(),
+                                                  moves.MoveMemberKind.STAFF)
+                moves.write_move_progress(replace(batch, progress=replace(batch.progress, members=(member,))))
+                batches.append(intent.initial_batch)
                 return (stop_results.MoveHandedOff(unit.id),)
             return (stop_results.ClaudeUp(runner.id, "w1:p1", target),)
 
@@ -4525,6 +4571,12 @@ class AccountsTests(unittest.TestCase):
         self.assertIn("units: selected claude3. The move is active.", output)
         self.assertIn("showrunners: moved from claude3 to claude1.", output)
         self.assertTrue((moves.store_file().parent / "swap-showrunners-units.json").is_file())
+        with self.assertRaises(accounts.GroupMoveBusy), accounts.claim_group_selection("showrunners"):
+            pass
+        batch = moves.read_tracked_move(batches[0])
+        moves.write_move_progress(replace(batch, ended=datetime.now(timezone.utc)))
+        with accounts.claim_group_selection("showrunners"):
+            pass
 
     def test_role_swap_explains_when_to_retry_a_failure_with_an_active_move(self) -> None:
         _ = self.swap_accounts()
