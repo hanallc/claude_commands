@@ -31,7 +31,7 @@
     "cap.claude-aws.claude_commands": 49,
     "cap.hana-gpu.hana": 75,
     "cap.hana-gpu.hana.gpu_tests": 75,
-    "enabled.claude-aws": 122,
+    "enabled.claude-aws": 124,
     "enabled.hana-gpu": 3,
     "enabled.mac": 113,
     "enabled.mac-linux": 117,
