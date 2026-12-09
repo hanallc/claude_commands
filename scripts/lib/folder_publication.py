@@ -674,6 +674,63 @@ def check_publication_roots(state: Path, names: Collection[VerifiedPublicationNa
 
 
 @dataclass(frozen=True)
+class PrunedRoot:
+    """A root record that prune_missing_roots drops or keeps, and why."""
+
+    root: str
+    dropped: bool
+    reason: str
+
+
+def prune_missing_roots(state: Path, *, apply: bool) -> list[PrunedRoot]:
+    """Drop the record of each missing root that has no held name. A dry run writes nothing (List 2635)."""
+    path = state / "roots.json"
+    with publication_lock(state, state / "roots", exclusive=True, wait=True,
+                          busy=BlockingIOError("the staff publication root record is held")):
+        try:
+            fields = cast(dict[str, _RootRecord], json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return []
+        verdicts = [_prune_verdict(state, Path(root)) for root in sorted(fields)]
+        dropped = [verdict.root for verdict in verdicts if verdict.dropped]
+        if apply and dropped:
+            for root in dropped:
+                del fields[root]
+            atomic_file.write_locked_atomic(path, json.dumps(fields, sort_keys=True), mode=0o600)
+    return verdicts
+
+
+def _prune_verdict(state: Path, root: Path) -> PrunedRoot:
+    try:
+        _ = os.lstat(root)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        return PrunedRoot(str(root), False, f"unreadable ({error.strerror})")
+    else:
+        return PrunedRoot(str(root), False, "present")
+    if _root_name_held(state, root):
+        return PrunedRoot(str(root), False, "missing; a name under it is held")
+    return PrunedRoot(str(root), True, "missing; no held name")
+
+
+def _root_name_held(state: Path, root: Path) -> bool:
+    """Each hold takes its root lock shared, so a free exclusive test proves that no name is held."""
+    try:
+        lock = publication_lock_path(state, PublicationKey(root, ()))
+        descriptor = os.open(lock.with_name(lock.name + ".lock"), os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(descriptor)
+    return False
+
+
+@dataclass(frozen=True)
 class EmptyPublicationHold:
     """A publication request without protected names."""
 
@@ -759,11 +816,16 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
         return
     assert state is not None
     retained = outer if borrow and isinstance(outer, LockedPublicationHold) else None
-    check_publication_roots(state, verified.values(), bind=True)
     prefixes = {PublicationKey(key.root, key.components[:length]) for key in keys
                 for length in range(1, len(key.components) + 1)}
+    # Each hold takes its root lock shared before it binds the root, so prune_missing_roots sees a held name.
+    roots = sorted({PublicationKey(key.root, ()) for key in keys}, key=lambda root: root.root)
     with ExitStack() as held:
         descriptors = list(retained.descriptors) if retained is not None else []
+        for key in roots:
+            descriptors.append(held.enter_context(publication_lock(
+                state, publication_lock_path(state, key), exclusive=False, wait=wait, busy=PublicationNameHeld(key))))
+        check_publication_roots(state, verified.values(), bind=True)
         for key in sorted(prefixes, key=lambda prefix: (prefix.root, len(prefix.components), prefix.components)):
             lock = publication_lock_path(state, key)
             descriptors.append(held.enter_context(publication_lock(
