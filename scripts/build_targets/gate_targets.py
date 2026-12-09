@@ -1,4 +1,5 @@
 """Select the default build targets for an unassigned gate."""
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -66,6 +67,17 @@ def configured_scaler_gate(registry: conf.ConfigRead, name: str) -> placement.Pl
     raise conf.Unusable(f"The scaler {name} is absent from the target registry")
 
 
+def aws_first_holds(registry: conf.ConfigRead, targets: placement.GateTargets, scalers: Sequence[str]) -> bool:
+    """A Claude gate waits for AWS while one of its AWS targets is on (List 2521); a caller's own targets are kept."""
+    if targets.caller_supplied:
+        return False
+    try:
+        return any(isinstance(configured_scaler_gate(registry, name).eligibility, placement.AllowedHost)
+                   for name in scalers)
+    except conf.Unusable:
+        return False
+
+
 def natedev_only_flag(command: tuple[str, ...]) -> str | None:
     program = parse_command_program(command)
     return None if isinstance(program, OtherCommand) else gate_natedev_only_flag(program[1])
@@ -95,12 +107,10 @@ def is_claude_gate_source(repo_root: Path) -> bool:
         return False
 
 
-def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
-                          aws_first: bool = True) -> placement.GateTargets | NoEnabledTarget:
+def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placement.GateTargets | NoEnabledTarget:
     """Select the enabled targets that can run a Claude gate.
 
-    With aws_first, a gate goes to AWS while AWS is on, and to natedev or Mac Linux only while AWS is off (List 2521).
-    A gate that cannot take AWS passes aws_first=False and keeps the local targets.
+    The queue applies the AWS-first rule (List 2521) at each pass from the live switch, so a request keeps every target.
     """
     if (flag := natedev_only_flag(command)) is not None:
         return placement.GateTargets((), tuple((machine, home_only_reason(flag))
@@ -153,9 +163,5 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
             reasons[kind] = candidate.eligibility.reason
     if not names:
         return NoEnabledTarget(". ".join(configuration_errors)) if configuration_errors else NoEnabledTarget()
-    if aws_first and "aws" in eligible:
-        names = [name for name in names if gate_target_kind(name) is None]
-        reasons.update((kind, AWS_FIRST_REASON) for kind in eligible - {"aws"})
-        eligible = {"aws"}
     return placement.GateTargets(tuple(names), tuple((machine, reason)
         for machine, reason in reasons.items() if machine not in eligible))
