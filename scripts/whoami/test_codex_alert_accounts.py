@@ -368,6 +368,22 @@ always=director
                          ("by hand", "nate", "claude4", "codex2"))
         self.assertNotIn("request_id", request)
 
+    def test_unusable_codex_credits_setting_propagates_without_a_move_failure(self) -> None:
+        _ = self.account(2)
+        reset_registry(APPROVED_WORKER_REGISTRY.replace(
+            "worker=codex:gpt-6-sol:high, claude:opus:high", "worker=claude:opus:high, codex:gpt-6-sol:high"))
+        error = conf.Unusable("codex_credit_accounts has no usable value")
+
+        with (patch.object(agent_accounts, "codex_credit_accounts", side_effect=error),
+              self.assertRaises(conf.Unusable) as caught):
+            quota_alert.move_workers_now("codex2", "nate")
+
+        self.assertIs(caught.exception, error)
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+        self.assertEqual([row["kind"] for row in moves.read_moves()], ["requested"])
+        with quota_alert.state_file() as state:
+            self.assertFalse(state.get("pending_move_failures"))
+
     def test_approved_quota_reads_the_worker_default_and_role_exceptions(self) -> None:
         reset_registry(APPROVED_WORKER_REGISTRY)
 

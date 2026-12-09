@@ -1659,7 +1659,7 @@ def _move_workers_now(target: WorkersMoveTarget, initiator: str | ScheduledWorke
         role_map.write_role_map(role_map.WorkersClaudeRouteChange(
             role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, why, now.isoformat()))
         raise
-    except (OSError, ValueError) as error:
+    except (accounts.AccountsError, OSError) as error:
         with state_file() as state:
             state.setdefault("pending_move_failures", []).append(moves.FailedMove(
                 kind="failed", at=now.isoformat(), tool="codex", subject="workers",
