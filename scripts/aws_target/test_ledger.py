@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+from shutil import copytree
 import sqlite3
 import subprocess
 from threading import Barrier, Event
@@ -260,13 +261,99 @@ class LedgerTests(CostFixture):
         with self.book.transaction() as state:
             state.gate_reservations.append(closed)
         self.assertTrue(self.book.migrate_history(config.read_settings(self.settings), now))
-        with mock.patch.object(self.book, 'price_gates', wraps=self.book.price_gates) as price:
-            self.assertEqual(self.book.reserve_gate(self.settings, booking), ledger.GateCapReached('monthly_limit'))
-            price.assert_called_once()
-            priced = cast(ledger.LedgerEvidence, price.call_args.args[0])
-            self.assertEqual([row.attempt for row in priced.gate_reservations], [booking.attempt])
+        for attempt in ('first', 'second'):
+            with self.subTest(attempt=attempt):
+                store.append_line(self.book.launch_history_path, {'attempt': attempt, 'time': now,
+                    'result': 'launched', 'instance_type': booking.instance_type})
+                with mock.patch.object(self.book, 'price_gates', wraps=self.book.price_gates) as price:
+                    self.assertEqual(self.book.reserve_gate(self.settings, booking), ledger.GateCapReached('monthly_limit'))
+                    price.assert_called_once()
+                    priced = cast(ledger.LedgerEvidence, price.call_args.args[0])
+                    self.assertEqual([row.attempt for row in priced.gate_reservations], [booking.attempt])
         _ = (self.state / ledger.LEDGER_MONTH_PATTERN).write_text('{}')
         self.assertEqual(self.book.reserve_gate(self.settings, booking), ledger.GateCapReached('monthly_limit'))
+
+    def test_split_gate_cap_reloads_spot_rates_that_change_during_the_read(self) -> None:
+        now = self.start + 86400 + 120
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '100', 'monthly_limit_usd': '5'})
+        booking = ledger.GateReservation('next', now, now + 648, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        closed = replace(booking, attempt='old', at=self.start, expires=self.start + 3600,
+                         state=ledger.GateTerminated(self.start + 3600, 'i-old'))
+        with self.book.transaction() as state:
+            state.gate_reservations.append(closed)
+
+        def write_rate(rate: str) -> None:
+            ledger.write_spot_prices(self.state, [ledger.RegionalSpotPrice(
+                closed.region, closed.region + 'a', closed.instance_type, Decimal(rate), now)])
+
+        write_rate('1')
+        self.assertTrue(self.book.migrate_history(config.read_settings(self.settings), now))
+        raw = ledger.mapping(cast(object, json.loads(self.book.path.read_bytes())))
+        cache = ledger.mapping(ledger.mapping(raw['closed_month'])['data'])
+        self.assertEqual(Decimal(ledger.text(cache, 'usd')), Decimal(1))
+        read_prices = ledger.read_spot_prices
+        changed = False
+
+        def refresh(directory: Path) -> tuple[ledger.RegionalSpotPrice, ...]:
+            nonlocal changed
+            prices = read_prices(directory)
+            if not changed:
+                changed = True
+                write_rate('10')
+            return prices
+
+        with mock.patch.object(ledger, 'read_spot_prices', side_effect=refresh):
+            self.assertEqual(self.book.reserve_gate(self.settings, booking), ledger.GateCapReached('monthly_limit'))
+        self.assertTrue(changed)
+        saved = self.book.read_snapshot()
+        self.assertEqual(saved.gate_reservations, [closed])
+        self.assertEqual(saved.events[-1].estimate_usd, Decimal('10.18'))
+
+    def test_split_cached_cap_persists_the_same_floor_correction_as_a_fresh_check(self) -> None:
+        day_end = self.start + 86400
+        now = day_end + 120
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '100', 'monthly_limit_usd': '100'})
+        booking = ledger.GateReservation('next', now, now + 600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        closed = replace(booking, attempt='old', at=self.start, expires=self.start + 3600,
+                         state=ledger.GateTerminated(self.start + 3600, 'i-old'))
+        with self.book.transaction() as state:
+            state.gate_reservations.append(closed)
+            state.reconciliations.append(ledger.CostReconciliation(now, self.start, day_end, Decimal(10), 'Cost Explorer',
+                established_days=(ledger.EstablishedDayCost('2026-01-15', Decimal(21)),)))
+        store.append_line(self.book.launch_history_path, {'attempt': closed.attempt, 'time': closed.at,
+            'result': 'launched', 'instance_type': closed.instance_type})
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', now, self.start, day_end,
+            Decimal(10), Decimal(0), Decimal(0), (ledger.UsageTypeCost('Requests-Tier1', Decimal(10)),)))
+
+        legacy = ledger.CostLedger(self.root / 'legacy')
+        fresh = ledger.CostLedger(self.root / 'fresh')
+        _ = copytree(self.state, legacy.directory)
+        self.assertTrue(self.book.migrate_history(config.read_settings(self.settings), now))
+        _ = copytree(self.state, fresh.directory)
+        (fresh.directory / ledger.LEDGER_MONTH_PATTERN).unlink()
+        document = ledger.mapping(cast(object, json.loads(fresh.path.read_bytes())))
+        del document['closed_month']
+        write_text_atomic(fresh.path, json.dumps(document))
+
+        with mock.patch.object(self.book, 'price_gates', wraps=self.book.price_gates) as price:
+            cached_result = self.book.reserve_gate(self.settings, booking)
+        self.assertIsInstance(cached_result, ledger.GateReserved)
+        price.assert_called_once()
+        repriced = cast(ledger.LedgerEvidence, price.call_args.args[0])
+        self.assertEqual([row.attempt for row in repriced.gate_reservations], [booking.attempt])
+        self.assertEqual(fresh.reserve_gate(self.settings, booking), cached_result)
+        self.assertIsInstance(legacy.reserve_gate(self.settings, booking), ledger.GateReserved)
+        self.assertEqual(self.book.read_snapshot(), fresh.read_snapshot())
+        for book in (self.book, fresh, legacy):
+            self.assertEqual(book.read_snapshot().reconciliations[0].established_days, ())
 
     def test_history_refresh_keeps_two_archives_and_skips_unchanged_records(self) -> None:
         now = self.start + 120
