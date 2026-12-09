@@ -1956,15 +1956,16 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 </script>'''.replace('WAITING_KEY', json.dumps(waiting_key)).replace('CONFLICT_CHECK', REVIEW_CARD_CONFLICT_CHECK).replace(
             'REVIEW_TITLE', json.dumps(title)).replace('TALL_TITLE', json.dumps("\n".join(tall_title)))
         standalone_probe = '<script>' + REVIEW_CARD_CONFLICT_CHECK + r'''
-(async()=>{
+document.addEventListener('DOMContentLoaded',async()=>{
  const failures=[];
  try{
+  if(!document.querySelector('.review-box [data-review-form]')) throw new Error('The checked Review card has no form.');
   await checkReviewCardConflict(document,'standalone',(ok,text)=>{if(!ok) failures.push(text);},async()=>{
    if(!(await fetch('/advance-overlay',{method:'POST'})).ok) throw new Error('The source change could not be updated.');
   });
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();
+},{once:true});
 </script>'''
         shell = shell.replace('</body>', probe + '</body>')
         proof = os.environ.get("LIST_OVERLAY_SCREENSHOT")
@@ -1992,20 +1993,16 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                     def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                               headers: dict[str, str], prepared: bytes, *,
                                               cache_gzip: bool = False) -> None:
-                        if content_type.startswith("text/html") and self.path in (
-                                studio_page.PAGE_PATH + "?direct=1", studio_page.PAGE_PATH + "?direct=1&short=1"):
-                            content = content.replace(b'</body>', probe.encode() + b'</body>')
-                            prepared = b""
+                        if status == 200 and content_type.startswith("text/html"):
+                            if self.path in (studio_page.PAGE_PATH + "?direct=1",
+                                             studio_page.PAGE_PATH + "?direct=1&short=1"):
+                                content = content.replace(b'</body>', probe.encode() + b'</body>', 1)
+                                prepared = b""
+                            elif self.path.endswith("&standalone-proof=1"):
+                                content = content.replace(b'</body>', standalone_probe.encode() + b'</body>', 1)
+                                prepared = b""
                         super().send_encoded_response(status, content, content_type, headers, prepared,
                                                       cache_gzip=cache_gzip)
-
-                    @override
-                    def review_response(self, content: bytes, content_type: str, prepared: bytes = b"", *,
-                                        version: str = "", status: int = 200) -> None:
-                        if self.path.endswith("&standalone-proof=1") and status == 200:
-                            content = content.replace(b'</body>', standalone_probe.encode() + b'</body>')
-                            prepared = b""
-                        super().review_response(content, content_type, prepared, version=version, status=status)
 
                     @override
                     def send_head(self) -> BinaryIO | None:
