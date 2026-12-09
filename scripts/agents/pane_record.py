@@ -485,6 +485,15 @@ def forget_unit(unit_id: str) -> list[str]:
     return dropped
 
 
+def forget_retired_producer(row: staff.StaffRow) -> None:
+    """Remove the stopped producer's pane records after staff retirement."""
+    references = (row.id, row.current_session)
+    for path in sorted(record_directory().glob("*.json")):
+        for pane, entry in pane_launch.read_strict(path).items():
+            if pane_launch.reference_id(entry) in references:
+                pane_launch.retire_launch(path, pane, entry)
+
+
 def _needed(name: str) -> bool:
     """An environment name a record reads; the value of any other name is dropped as it is read."""
     return name in {"CLAUDE_CONFIG_DIR", "CODEX_HOME"} or name in KEPT_NAMES

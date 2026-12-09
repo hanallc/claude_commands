@@ -1749,6 +1749,31 @@ def _row_lock(key: str) -> tuple[Path, str]:
     return _file().parent / "rows" / f"{key}.lock", "STAFF_ROW_FD_" + key
 
 
+def _current_slot_file(path: Path, descriptor: int) -> bool:
+    try:
+        return os.path.samestat(path.stat(), os.fstat(descriptor))
+    except FileNotFoundError:
+        return False
+
+
+def _prune_slot_file(key: str) -> None:
+    path, variable = _row_lock(key)
+    if _joined_operation(path, variable):
+        path.unlink(missing_ok=True)
+        return
+    try:
+        lock = path.open("rb")
+    except FileNotFoundError:
+        return
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if _current_slot_file(path, lock.fileno()):
+            path.unlink()
+
+
 _row_in_operation: ContextVar[StaffRow] = ContextVar("_row_in_operation")
 
 
@@ -1935,22 +1960,27 @@ def _slot_operation(key: str, name: str, *, join: bool = True,
         yield
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b", buffering=0) as lock:
-        if isinstance(reviewer_wait, ReviewerRowWait):
-            _wait_for_reviewer_row(lock, path, name, reviewer_wait.deadline, slot_key=key)
-        else:
-            _acquire_slot(lock, name, wait_deadline=wait_deadline, slot_key=key)
-        previous = os.environ.get(variable)
-        _write_slot_holder(lock)
-        try:
-            os.environ[variable] = str(lock.fileno())
-            yield
-        finally:
-            _clear_slot_holder(lock)
-            if previous is None:
-                _ = os.environ.pop(variable, None)
+    while True:
+        with path.open("a+b", buffering=0) as lock:
+            if isinstance(reviewer_wait, ReviewerRowWait):
+                _wait_for_reviewer_row(lock, path, name, reviewer_wait.deadline, slot_key=key)
             else:
-                os.environ[variable] = previous
+                _acquire_slot(lock, name, wait_deadline=wait_deadline, slot_key=key)
+            # Retirement can unlink the file while an opener waits for the lock.
+            if not _current_slot_file(path, lock.fileno()):
+                continue
+            previous = os.environ.get(variable)
+            _write_slot_holder(lock)
+            try:
+                os.environ[variable] = str(lock.fileno())
+                yield
+            finally:
+                _clear_slot_holder(lock)
+                if previous is None:
+                    _ = os.environ.pop(variable, None)
+                else:
+                    os.environ[variable] = previous
+            return
 
 
 @contextmanager
@@ -6337,6 +6367,18 @@ def settle_priority_request(key: PriorityRequestKey,
     return _staff_transaction(edit)
 
 
+def forget_retired_producer_state(row: StaffRow) -> None:
+    """Remove the retired producer's render cache and idle locks."""
+    from scripts.statusline import assignment
+
+    cache = assignment.state_directory() / "counts" / "statusline-render-v2"
+    for identity in dict.fromkeys((row.id, row.current_session)):
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identity):
+            (cache / f"s-{identity}").unlink(missing_ok=True)
+    for key in (row.id, "producer-first-" + row.name, "producer-marker-" + row.name.casefold()):
+        _prune_slot_file(key)
+
+
 def retire(staff_id: StaffId) -> StaffRow | None:
     if not is_owner():
         value = _remote(["retire", staff_id])
@@ -6346,6 +6388,9 @@ def retire(staff_id: StaffId) -> StaffRow | None:
         removed = _transaction(lambda rows: _retire_row(rows, staff_id))
     if removed is not None:
         _forget_restart([staff_id])
+        # A caller with the row lock removes this state after local cleanup.
+        if removed.kind == "producer" and not _joined_operation(*_row_lock(staff_id)):
+            forget_retired_producer_state(removed)
     return removed
 
 

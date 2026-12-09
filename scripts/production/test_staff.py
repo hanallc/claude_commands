@@ -23,7 +23,7 @@ from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Barrier
 from pathlib import Path
-from typing import cast, override
+from typing import IO, cast, override
 from unittest import mock
 from uuid import UUID, uuid4
 
@@ -4122,6 +4122,26 @@ class StaffTests(StaffCommandTestCase):
         output, errors = seed.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(seed.returncode, 0, output + errors)
         self.assertEqual({row.name for row in staff.snapshot().rows}, {"outer", "child", "after"})
+
+    def test_slot_operation_reopens_a_lock_removed_after_open(self) -> None:
+        key = "producer-first-dwight"
+        path = self.staff_file.parent / "rows" / f"{key}.lock"
+        flock = fcntl.flock
+        removed: list[os.stat_result] = []
+
+        def remove_before_acquire(lock: int | IO[bytes], flags: int) -> None:
+            descriptor = lock if isinstance(lock, int) else lock.fileno()
+            if not removed and os.path.samestat(path.stat(), os.fstat(descriptor)):
+                with path.open("rb") as retiring:
+                    flock(retiring.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    removed.append(os.fstat(retiring.fileno()))
+                    path.unlink()
+            flock(descriptor, flags)
+
+        with mock.patch.object(fcntl, "flock", side_effect=remove_before_acquire), staff.slot_operation(key, "dwight"):
+            descriptor, = staff.operation_fds()
+            self.assertTrue(os.path.samestat(path.stat(), os.fstat(descriptor)))
+            self.assertFalse(os.path.samestat(path.stat(), removed[0]))
 
     def test_operation_joins_a_valid_inherited_lock_after_its_owner_exits(self) -> None:
         path = self.staff_file.parent / "operation.lock"

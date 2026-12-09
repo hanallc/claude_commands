@@ -173,6 +173,14 @@ def add(name: str, *, job: str = "") -> int:
         return 0
 
 
+def _forget_producer_creation(row: staff.StaffRow) -> None:
+    for name in dict.fromkeys((row.name, _document_folder(row).name)):
+        path = producer_creation.record_path(name)
+        saved = producer_creation.read_record(path)
+        if saved.get("staff", saved.get("opening_confirmed")) == row.id:
+            path.unlink(missing_ok=True)
+
+
 def _protect_morty(row: staff.StaffRow) -> None:
     if row.name.casefold() == "morty":
         raise ValueError("morty: keep the List producer")
@@ -284,6 +292,15 @@ def _clear_retirement_state(identity: staff.StaffId) -> None:
         _path(operation, identity).unlink(missing_ok=True)
 
 
+def _complete_retirement_cleanup(row: staff.StaffRow, receipt: Path) -> None:
+    pane_record.forget_retired_producer(row)
+    _forget_producer_creation(row)
+    staff.forget_retired_producer_state(row)
+    _clear_retirement_state(row.id)
+    receipt.unlink(missing_ok=True)
+    print(f"{row.name}: retired")
+
+
 def _retirement_completion_path(row: staff.StaffRow) -> Path:
     references = "@".join(sha256(value.encode()).hexdigest() for value in (row.name, row.current_session, row.id))
     return pane_record.record_directory() / f".producer-retired-{references}"
@@ -309,9 +326,7 @@ def finish_removed(reference: str, record: staff.StaffSnapshot) -> bool:
     if not matches:
         return False
     row, receipt = next(iter(matches.values()))
-    _clear_retirement_state(row.id)
-    receipt.unlink(missing_ok=True)
-    print(f"{row.name}: retired")
+    _complete_retirement_cleanup(row, receipt)
     return True
 
 
@@ -372,7 +387,7 @@ def retire(reference: str, *, to: str | None) -> int:
 
 def requires_handoff(row: staff.StaffRow) -> bool:
     """Check if retirement must transfer the producer's List items."""
-    return not row.awaits_legacy_removal
+    return not row.awaits_legacy_removal and not isinstance(row.clone_of, staff.ProducerClone)
 
 
 def _finish_retirement(row: staff.StaffRow) -> int:
@@ -381,9 +396,7 @@ def _finish_retirement(row: staff.StaffRow) -> int:
     completion = _retirement_completion_path(row)
     _write(completion, {"completed_row": row.to_json()})
     _ = staff.retire(row.id)
-    _clear_retirement_state(row.id)
-    completion.unlink(missing_ok=True)
-    print(f"{row.name}: retired")
+    _complete_retirement_cleanup(row, completion)
     return 0
 
 
