@@ -6942,6 +6942,70 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_clears_a_hidden_source_review_failure_after_recovery_or_close(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", the_list.ItemState.NEW, number=1)
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        _ = self.add("Keep Working available", the_list.ItemState.WORKING, number=2)
+        send = serve.ReviewLinksHandler.send_encoded_response
+        cut = True
+
+        def cut_card(handler: serve.ReviewLinksHandler, status: int, body: bytes, media: str,
+                     headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+            if cut and urlsplit(handler.path).path == list_page.STUDIO_CARD_PATH and status == 200:
+                body = body[:-1]
+            send(handler, status, body, media, headers, prepared, cache_gzip=cache_gzip)
+
+        controls = r"""
+ const notice=document.querySelector('[data-review-refresh-error]');
+ const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ const error='The item could not load. Close and open it to try again.';
+ const failed=()=>!notice.hidden && notice.textContent===error;
+ async function failWithHiddenSource(){
+  link().click();
+  const frame=dialog.querySelector('iframe');
+  frame.dispatchEvent(new Event('review-card-sending'));
+  show('working');
+  check(row(1).hidden && !recordIsOpen(row(1)),'The filter hides and closes the source before Review loads.');
+  await until(()=>!frame.isConnected || frame.style.visibility!=='hidden');
+  check(!frame.isConnected && failed(),'The page reports the cut Review card.');
+ }
+"""
+        with (patch.object(serve.ReviewLinksHandler, "send_encoded_response", cut_card),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(controls + r"""
+ await until(link);
+ await failWithHiddenSource();
+""")
+            _ = self.add("A row from the refreshed Studio page", number=3)
+            self.studio_review_check(controls + r"""
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await until(()=>row(3));
+ check(failed(),'A Studio refresh keeps the failure when the Review card remains unavailable.');
+ show('all');
+ await failWithHiddenSource();
+ show('all');
+ await openRow(row(1));
+ check(failed(),'Opening the source keeps the failure while the Review card still cannot load.');
+ row(1).querySelector('.list-toggle').click();
+ check(!recordIsOpen(row(1)) && notice.hidden,'Closing the source item clears its Review load failure.');
+""")
+            self.studio_review_check(controls + r"""
+ await failWithHiddenSource();
+ show('all');
+""")
+            cut = False
+            self.studio_review_check(controls + r"""
+ const loading=open(link());
+ check(failed(),'The prior failure stays visible until the Review response completes.');
+ const card=await loading;
+ check(card.querySelector('.review-box') && notice.hidden,'A complete Review load clears the failure.');
+ close();
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_shows_the_review_card_while_its_image_loads(self) -> None:
         review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)

@@ -7602,6 +7602,7 @@ const tableView=createRecordTable({content:()=>content,
  ownsFocus:listOwnsFocus,
  keepItemOnMissingLink:true,
  rememberItem:item=>{
+  if(!tableView.opened.has(item.dataset.key)) clearReviewReadFailure(item.dataset.key);
   resetTitleEditor(item.querySelector('[data-title-editor]'));
   if(!recordIsOpen(item)){
    unmountTitleControls(item);
@@ -9369,7 +9370,7 @@ function finishListRefresh(){
  void loadListCounts();
  loadClosedRowsWhenShown();
  activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
- if(reviewRefreshError.textContent!==studioDetailFailure) showActionFailure(reviewRefreshError);
+ if(!reviewReadFailure || reviewRefreshError.textContent!==studioDetailFailure) showActionFailure(reviewRefreshError);
 }
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const signal=listRequestSignal();
@@ -9609,6 +9610,13 @@ const linkedReviewSaveReports=createReviewSaveReports(linkedReviewDrafts,listReq
 });
 addEventListener('online',()=>void linkedReviewSaveReports.flush());
 const reviewRefreshError=document.querySelector('[data-review-refresh-error]');
+let reviewReadFailure;
+function clearReviewReadFailure(key,href){
+ if(!reviewReadFailure || resolveListKey(content,reviewReadFailure.key)!==resolveListKey(content,key) ||
+    (href && reviewReadFailure.href!==href)) return;
+ reviewReadFailure=undefined;
+ if(reviewRefreshError.textContent===studioDetailFailure) showActionFailure(reviewRefreshError);
+}
 const syncReviewOpen=trackDialogRoot(reviewDialog,'data-list-review-open');
 const syncReviewFullscreen=trackDialogRoot(reviewDialog,'data-list-review-fullscreen',
  '[open][data-fullscreen]',['open','data-fullscreen']);
@@ -9764,6 +9772,7 @@ function clearListOverlay(){
 function closeListCard({resume=true}={}){
  const card=activeListCard();
  if(!card) return;
+ clearReviewReadFailure(card.item?.dataset.key);
  clearListOverlay();
  finishDialogCard(card);
  if(resume && !activeDialogCard){
@@ -10645,7 +10654,6 @@ document.addEventListener('click',event=>{
  if(!href) return;
  event.preventDefault();
  if(activeReview() || [...reviewDialog.querySelectorAll('iframe[data-saving]')].some(frame=>frame.src===href)) return;
- if(reviewRefreshError.textContent===studioDetailFailure) showActionFailure(reviewRefreshError);
  tableView.itemLinkError('');
  const listCard=activeListCard();
  const returnFocus=listCard?.returnFocus ?? reviewLinkFocus(link);
@@ -10683,12 +10691,17 @@ document.addEventListener('click',event=>{
    const source=tableView.openItem;
    if(editorNotice?.isConnected) showActionFailure(editorNotice,studioDetailFailure);
    else if(source?.dataset.key===sourceKey && !source.hidden){
+    clearReviewReadFailure(sourceKey,href);
     tableView.itemLinkError(studioDetailFailure);
     if(wasActive) source.querySelector('[data-record-link-notice]:not([hidden])')?.scrollIntoView({block:'nearest',behavior:'instant'});
    }
-   else showActionFailure(reviewRefreshError,studioDetailFailure);
+   else{
+    reviewReadFailure={key:sourceKey,href};
+    showActionFailure(reviewRefreshError,studioDetailFailure);
+   }
    return;
   }
+  clearReviewReadFailure(sourceKey,href);
   frame.style.removeProperty('visibility');
   doc.addEventListener('keydown',event=>{
    if(event.key==='Escape' && !event.defaultPrevented && activeDialogCard===card){
