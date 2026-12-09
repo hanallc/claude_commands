@@ -9,23 +9,23 @@ A failed write raises, and the caller stops before the push.
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import subprocess
 import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import cast
 
-from scripts.lib import unit_runs
-from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import change_review
-
-FOLDER = "merge_records"
-NO_VISIBLE_CHANGE = "No visible change"
+from scripts.production.delivery_store import NO_VISIBLE_CHANGE as NO_VISIBLE_CHANGE
+from scripts.production.delivery_store import DeliveryKind as DeliveryKind
+from scripts.production.delivery_store import DeliveryRecord as DeliveryRecord
+from scripts.production.delivery_store import MergeRecordRefused as MergeRecordRefused
+from scripts.production.delivery_store import NoVisibleChange as NoVisibleChange
+from scripts.production.delivery_store import load, record_path, save
+from scripts.production.delivery_store import records as records
 _PHASE_ITEM = re.compile(r"^l([1-9][0-9]*)(?![0-9])", re.IGNORECASE)
 _HASH = re.compile(r"^[0-9a-f]{40}$")
 _UNIT_MERGE = re.compile(r"^Merge \S+ (?:phase )?\S+(?: shrink| as-built)? \([0-9a-f]{7,40}\) into \S+$")
@@ -33,74 +33,6 @@ _REVERT = re.compile(r"^Revert\b")
 _FAST_TRACK = re.compile(r"^fast-track\(")
 # A config tune carries its own approval record from tune.py, so it is no delivery here.
 _TUNE = re.compile(r"^tune\(")
-
-
-class DeliveryKind(StrEnum):
-    MERGE = "merge"
-    FAST_TRACK = "fast-track"
-    JOIN = "join"
-    REVERT = "revert"
-    DIRECT = "direct"
-
-
-class MergeRecordRefused(Exception):
-    """The delivery names no List item, or its record cannot be written; main must not move."""
-
-
-class _SavedCommit(TypedDict):
-    sha: str
-    subject: str
-
-
-class _SavedNoVisible(TypedDict):
-    reason: str
-    reviewer: str
-
-
-class _SavedRecord(TypedDict):
-    source: str
-    item: str
-    kind: str
-    merge: str
-    branch: str
-    commits: list[_SavedCommit]
-    review_lines: list[str]
-    no_visible_change: _SavedNoVisible | None
-    made_at: str
-
-
-@dataclass(frozen=True)
-class NoVisibleChange:
-    """The one legal state for work nate cannot see; the phase reviewer confirms it and is named."""
-
-    reason: str
-    reviewer: str = ""
-
-
-@dataclass(frozen=True)
-class DeliveryRecord:
-    source: str
-    item: str
-    kind: DeliveryKind
-    merge: str
-    branch: str
-    commits: tuple[tuple[str, str], ...]
-    review_lines: tuple[str, ...]
-    no_visible_change: NoVisibleChange | None
-    made_at: str
-
-    def words(self) -> str:
-        """The merged commits in plain words, with the merge hash."""
-        subjects = "; ".join(subject for _, subject in self.commits) or "no commits"
-        return f"{subjects} (merge {self.merge[:10]})"
-
-
-def folder() -> Path:
-    return unit_runs.history_root() / FOLDER
-
-
-def record_path(source: str, item: str) -> Path:
-    return folder() / f"{item}-{source}.json"
 
 
 def _git(repo: Path, *arguments: str) -> str:
@@ -190,36 +122,6 @@ def record_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merg
     for record in records:
         save(record)
     return records
-
-
-def save(record: DeliveryRecord) -> None:
-    saved: _SavedRecord = {
-        "source": record.source, "item": record.item, "kind": str(record.kind), "merge": record.merge,
-        "branch": record.branch, "commits": [{"sha": sha, "subject": subject} for sha, subject in record.commits],
-        "review_lines": list(record.review_lines),
-        "no_visible_change": (None if record.no_visible_change is None else
-                              {"reason": record.no_visible_change.reason, "reviewer": record.no_visible_change.reviewer}),
-        "made_at": record.made_at}
-    path = record_path(record.source, record.item)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(path, json.dumps(saved, indent=1) + "\n")
-    except OSError as error:
-        raise MergeRecordRefused(f"{path}: the delivery record was not written ({error}); nothing was pushed") from error
-
-
-def load(path: Path) -> DeliveryRecord:
-    saved = cast(_SavedRecord, json.loads(path.read_text(encoding="utf-8")))
-    hidden = saved["no_visible_change"]
-    return DeliveryRecord(saved["source"], saved["item"], DeliveryKind(saved["kind"]), saved["merge"], saved["branch"],
-                          tuple((row["sha"], row["subject"]) for row in saved["commits"]), tuple(saved["review_lines"]),
-                          None if hidden is None else NoVisibleChange(hidden["reason"], hidden["reviewer"]),
-                          saved["made_at"])
-
-
-def records() -> list[DeliveryRecord]:
-    root = folder()
-    return [load(path) for path in sorted(root.glob("*.json"))] if root.is_dir() else []
 
 
 def confirm_no_visible_change(source: str, item: str, reason: str, reviewer: str) -> DeliveryRecord:

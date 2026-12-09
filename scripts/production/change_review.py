@@ -2923,6 +2923,36 @@ def _named_list_items(text: str) -> Iterable[str]:
             yield f"L{number[0]}"
 
 
+def _record_cell(text: str) -> str:
+    return " ".join(text.replace(SEPARATOR.strip(), "/").split())
+
+
+def record_commits(merge: str, commits: Sequence[Commit]) -> list[Commit]:
+    """List 2607: a merge whose commits give no visible line still gets an entry from its delivery record.
+
+    The entry lists the merged commits in plain words. A record marked No visible change gives that entry instead.
+    """
+    from scripts.production import delivery_store
+
+    found: list[Commit] = []
+    for saved in delivery_store.records_for_merge(merge):
+        carrier = next((commit for commit in reversed(commits) if commit.sha in {sha for sha, _ in saved.commits}),
+                       commits[-1] if commits else None)
+        if carrier is None:
+            continue
+        hidden = saved.no_visible_change
+        change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.words())
+        try:
+            image = delivery_store.record_image(saved)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"{merge[:SHORT]}: {saved.item}: the record picture was not made: {error}", file=sys.stderr)
+            continue
+        check, see = delivery_store.entry_words(saved)
+        line = SEPARATOR.join((_record_cell(change), check, see, f"item {saved.item}", f"image {image}"))
+        found.append(replace(carrier, message=f"{carrier.message.rstrip()}\n{TRAILER}: {line}\n"))
+    return found
+
+
 def named_work_items(messages: Iterable[str], subjects: Iterable[str]) -> frozenset[str]:
     """Items named by trailers or review lines, else by List N in the subjects (List 2607)."""
     named = _checkpoint_explicit_items(messages)
@@ -5623,6 +5653,8 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                                 for _, item in _checkpoint_entries(commits))
         valid_commits = [commit for commit in review_commits(write_commits)
                          if not problem(commit.subject, commit.message, commit.files, timestamp=commit.timestamp)]
+        if not any(isinstance(entry, Visible) for commit in valid_commits for entry in entries(commit.message)):
+            valid_commits.extend(record_commits(merge, write_commits))
         commits_by_sha = {commit.sha: commit for commit in commits}
         routed: dict[tuple[Path, Path], list[PublicationChange]] = {}
         merge_changes: dict[Path, list[PublicationChange]] = {}
