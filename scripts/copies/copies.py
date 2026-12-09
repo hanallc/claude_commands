@@ -4485,8 +4485,11 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 targets = first_step.gate_targets(source_arguments, source, args.targets)
                 if targets.names and not launches_copy_gate(command):
                     # Only the copy's own gate script takes the prepared handoff, so another gate cannot take AWS.
+                    from scripts.build_targets.gate_targets import aws_first_holds
+
                     direct = first_step.direct_gate_targets(targets.names)
-                    if not direct:
+                    scalers = [name for name in targets.names if name not in direct]
+                    if not direct or (scalers and aws_first_holds(conf.read("build_targets"), targets, scalers)):
                         raise CopyError(OUTSIDE_GATE_TARGETS_ONLY.capitalize())
                     targets = targets.restrict(direct, OUTSIDE_GATE_TARGETS_ONLY)
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
