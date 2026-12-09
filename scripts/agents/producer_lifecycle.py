@@ -5,6 +5,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -19,6 +20,7 @@ from scripts.lib import atomic_file, build_folders, models_registry
 from scripts.maintenance.vault_save import install_producer_media_rules
 from scripts.message import roster
 from scripts.production import staff
+from scripts.production.development_roles import is_test_role
 
 if TYPE_CHECKING:
     from scripts.production import the_list
@@ -66,6 +68,20 @@ def lookup(name: str, record: staff.StaffSnapshot) -> staff.StaffRow | None:
 
 def pending_rename(old: str) -> bool:
     return _path("rename", old).exists()
+
+
+def pending_test_rename_reference(old: str, new: str, record: staff.StaffSnapshot) -> staff.StaffId | None:
+    """Find the journal when a retry uses the original test producer name."""
+    if not (is_test_role(old) and is_test_role(new)):
+        return None
+    row = lookup(new, record)
+    if row is None or row.name != new:
+        return None
+    for reference in dict.fromkeys((row.id, row.current_session)):
+        saved = _read(_path("rename", reference))
+        if (saved.get("staff"), saved.get("old"), saved.get("name")) == (row.id, old, new):
+            return reference
+    return None
 
 
 def require_free_name(name: str, record: staff.StaffSnapshot, *,
@@ -134,7 +150,7 @@ def add(name: str, *, job: str = "") -> int:
             require_free_name(name, record, own=own, pane=_text(reservation, "pane") if reservation else "")
         else:
             require_free_name(name, record)
-            _ = models_registry.producer_launch_settings()
+            _ = models_registry.producer_launch_settings(name=name)
             template = TEMPLATE.read_text(encoding="utf-8")
             values = {"name": name, "job": job}
             readme = re.sub(r"\{(name|job)\}", lambda match: values[match[1]], template)
@@ -185,13 +201,15 @@ def _require_no_admission(name: str) -> None:
         raise ValueError(f"{name}: producer admission is pending. Run agents resume {name} first.")
 
 
-def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow], bool]) -> int:
+def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], bool], *, journal_reference: str) -> int:
     """Rename the row and repair displays without moving the document."""
     producer_creation.check_name(new)
-    path = _path("rename", old)
-    with staff.slot_operation("producer-lifecycle", old):
+    path = _path("rename", journal_reference)
+    with staff.slot_operation("producer-lifecycle", journal_reference):
         record = staff.initial_snapshot()
         saved = _read(path)
+        if journal_reference != old and (not saved or _text(saved, "old") != old):
+            raise ValueError(f"{old}: the saved producer rename changed")
         row = record.by_id(staff.StaffId(_text(saved, "staff"))) if saved else lookup(old, record)
         if row is None:
             _require_no_admission(old)
@@ -202,7 +220,8 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow], bool]
         if saved:
             if _text(saved, "name") != new:
                 raise ValueError(f"{old}: retry the rename to {_text(saved, 'name')}")
-            if row.kind != "producer" or row.name not in (previous, new):
+            if (row.kind != "producer" or row.name not in (previous, new)
+                    or journal_reference != old and journal_reference not in (row.id, row.current_session)):
                 raise ValueError(f"{path}: the saved rename no longer matches its producer")
         if row.kind != "producer" or row.awaits_legacy_removal:
             raise ValueError(f"{old}: no active producer")
@@ -227,12 +246,12 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow], bool]
                 require_free_name(new, record, own=row)
                 _write(path, {"staff": row.id, "name": new, "old": row.name, "folder": str(folder)})
             else:
-                _ = repair_displays(row)
+                _ = repair_displays(row, previous)
                 print(f"{row.name}: the document folder remains {folder}")
                 return 0
             if row.name != new:
                 row = staff.rename(row.id, new)
-            _ = repair_displays(row)
+            _ = repair_displays(row, previous)
             path.unlink(missing_ok=True)
         print(f"{new}: the document folder remains {folder}")
         return 0
@@ -324,7 +343,7 @@ def _machinery_stop(row: staff.StaffRow) -> None:
     shutdown_record.remove_started([row.id])
 
 
-def retire(reference: str, *, to: str | None) -> int:
+def retire(reference: str, *, to: str | None, duty_to: str | None = None) -> int:
     """Record each required handoff before removing the producer."""
     with staff.slot_operation("producer-lifecycle", reference):
         record = staff.initial_snapshot()
@@ -346,6 +365,9 @@ def retire(reference: str, *, to: str | None) -> int:
             if row is None or row.kind != "producer" or row.name != name or row.worktree != expected_worktree:
                 raise ValueError(f"{reference}: the producer changed before retirement")
             _require_local(row)
+            if staff.hand_over_retirement_duties(record, row, duty_to, list_to=to):
+                row = replace(row, duties=())
+                record = staff.authority_snapshot()
             if not requires_handoff(row):
                 _machinery_stop(row)
                 return _finish_retirement(row)

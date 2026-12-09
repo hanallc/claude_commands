@@ -7,13 +7,14 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,8 +32,9 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 staff, the_list, update_registration)
+from scripts.review_links import list_question_delivery
 from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_cache, studio_page
-from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, page_question,
+from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox
@@ -69,7 +71,7 @@ def without_scripts(markup: str) -> str:
 
 class FixtureCardFields(TypedDict):
     parked: bool
-    visibility: the_list.WaitingForAnswer | the_list.QuestionAttention
+    visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention
     replies: list_page.UnreadItemReplies
     schedule: list_page.DisplayedSchedule
     mark: list_page.TopPriorityMark
@@ -1512,13 +1514,29 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
               started_review_server(("127.0.0.1", 0), root, initialize_review=True) as server):
+            # Request threads are daemons, and shutdown() does not wait for them. A thread that
+            # outlives the test reads the next test's state folder from the shared environment.
+            requests: list[tuple[threading.Thread, socket.socket]] = []
+            serve_request = server.process_request_thread
+
+            def tracked(request: socket.socket, client_address: tuple[str, int]) -> None:
+                requests.append((threading.current_thread(), request))
+                serve_request(request, client_address)
+
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-            worker.start()
-            try:
-                yield f"http://127.0.0.1:{server.server_port}"
-            finally:
-                server.shutdown()
-                worker.join(5)
+            with patch.object(server, "process_request_thread", tracked):
+                worker.start()
+                try:
+                    yield f"http://127.0.0.1:{server.server_port}"
+                finally:
+                    server.shutdown()
+                    worker.join(5)
+                    for thread, request in requests:
+                        # An idle keep-alive connection reads the end and stops; a running request finishes.
+                        with suppress(OSError):
+                            request.shutdown(socket.SHUT_RD)
+                        thread.join(TEST_HANG_GUARD_SECS)
+                        self.assertFalse(thread.is_alive(), f"{thread.name} still runs after the server stopped")
 
     def open_studio_review_fixture(self, origin: str, fragment: str = "") -> None:
         browser = self.chrome()
@@ -1867,7 +1885,7 @@ window.fixtureRefreshList=async()=>{
         moment = NOW - timedelta(minutes=minutes_ago)
         clock = Mock(wraps=datetime)
         clock.configure_mock(**{"now.return_value": moment})
-        with (patch.object(page_question, "datetime", clock), patch.object(the_list, "now", return_value=moment),
+        with (patch.object(question_answers, "datetime", clock), patch.object(the_list, "now", return_value=moment),
               patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
             self.assertEqual(the_list.main(["answer", item.id, "--question", question_id, "--text", words]), 0)
 
@@ -2698,18 +2716,18 @@ window.fixtureRefreshList=async()=>{
                                include_detail=include_detail, accepted_hold=accepted_hold, top_priority=top_priority)
 
         def send(recipient: staff.StaffId, _sender: str, message: str, *,
-                 key: str, **_options: bool) -> Literal["pending", "skipped"] | None:
+                 key: str, **_options: bool) -> change_page.DeliveryOutcome:
             if tell_after_failure and message.endswith(tell_words):
                 self.assertEqual(recipient, DWIGHT.id)
                 tells.append(message)
-                return None
+                return change_page.DeliveryConfirmed()
             self.assertTrue(message.endswith(words))
             if recipient == OWNER.id and len(posted) == 1:
-                return "pending"
+                return change_page.DeliveryUnconfirmed()
             if (recipient, key) in accepted:
-                return "skipped"
+                return change_page.DeliveryConfirmed(already_accepted=True)
             accepted.add((recipient, key))
-            return None
+            return change_page.DeliveryConfirmed()
 
         script = r"""
 (async()=>{

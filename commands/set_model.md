@@ -1,15 +1,20 @@
 ---
-description: Set or preview a role's default model profile.
-argument-hint: 'ROLE MODEL [EFFORT] [--request-id ID] [--preview-id ID] [--dry-run [--account ACCOUNT]]'
+description: Set or preview a role's model profile.
+argument-hint: 'ROLE [MODEL [EFFORT]] [--member MEMBER] [--remove-override] [--account ACCOUNT] [--request-id ID] [--preview-id ID] [--dry-run]'
 ---
 
 Run `agents set-model $ARGUMENTS`. Relay its output.
 
-`/set_model producers fable high` saves the producer default and updates its live sessions.
+`/set_model producers fable high` saves the producer default and updates each live producer that inherits it.
 Use a model name from `models.conf`.
+In `[roles]`, the command writes `role.model` or `role.instance.model` as `family:model:effort`.
 `/set_model astra-designer astra xhigh` saves the design default and updates live design sessions.
 `astra-reviewer` saves the review default and updates live review sessions.
 The command reports each session that it cannot update.
+
+Use `--member NAME` for a test role or a named test profile for design or review.
+Select a namesake test unit by staff ID or `SHOWRUNNER/UNIT`.
+Use `agents set-model units --member STAFF_ID --remove-override` to remove an override and show the inherited profile.
 
 Add `--dry-run` to preview a change without saving it.
 Use `--account` with `--dry-run` to check the selected numbered account in a group preview.

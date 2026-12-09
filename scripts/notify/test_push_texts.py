@@ -20,7 +20,7 @@ from unittest import mock
 from scripts.message import send, session_send
 from scripts.notify import gpu_xid, push_texts, pushover
 from scripts.notify.push_texts import ActionTemplate, PushExample, PushText, SessionTemplate
-from scripts.notify.user_action import ActionRequired, NO_SESSION_LINE, SessionLine
+from scripts.notify.user_action import ActionRequired, NO_SESSION_LINE, NoActionRequired, SessionLine
 from scripts.production import nightly_schedule
 
 
@@ -207,6 +207,38 @@ class PushTextTests(unittest.TestCase):
         entries = push_texts.catalog()
         self.assertTrue(entries, "push_catalog.ENTRIES must include script and nixos pushes")
         self.assertEqual(missing_approvals(entries, push_texts.REVIEWED_FILE), [])
+
+    def test_manual_quota_examples_report_the_observed_work_state(self) -> None:
+        entries = {entry.id: entry for entry in push_texts.catalog()}
+        forecast = entries["quota.codex_credits_forecast"]
+        example = next(row for row in forecast.examples if row.name == "waiting")
+        push = push_texts.render_entry(forecast, example.values)
+        self.assertEqual(push.title, "codex2 is running on paid credits")
+        self.assertEqual(push.body, "2,114 credits left; the run-out time is unknown.")
+        self.assertEqual(push.action, NoActionRequired())
+        self.assertEqual(push.values["destination"], "When credits run out, workers wait for Codex capacity.")
+
+        refusal = entries["quota.codex_refused"]
+        for case, account, outcome in (("waiting", "codex1", "The affected work is waiting."),
+                                       ("manual_no_workers", "codex2", "Codex workers are paused.")):
+            with self.subTest(case=case):
+                values = next(row.values for row in refusal.examples if row.name == case)
+                push = push_texts.render_entry(refusal, values)
+                self.assertEqual(push.title, "Codex work stopped for lack of usage")
+                self.assertEqual(push.action, ActionRequired(
+                    f"At chatgpt.com/codex/settings/usage, add credits for account {account}."))
+                self.assertEqual(push.body,
+                    f"Codex hit its usage limit on account {account} and stopped accepting coding jobs. "
+                    + f"{outcome} Adding credits lets Codex accept jobs again.")
+        stay = entries["quota.codex_workers_stay"]
+        for case, outcome in (("waiting", "workers wait for Codex capacity"),
+                              ("manual_no_workers", "Codex workers are paused.")):
+            with self.subTest(case=case):
+                values = next(row.values for row in stay.examples if row.name == case)
+                push = push_texts.render_entry(stay, values)
+                self.assertEqual(push.title, f"codex1 is empty; {outcome}")
+                self.assertEqual(push.body, "")
+                self.assertEqual(push.action, NoActionRequired())
 
     def test_aws_snapshot_examples_show_the_approved_title_action_and_body(self) -> None:
         entry = next(entry for entry in push_texts.catalog() if entry.id == "aws.snapshot_failed")

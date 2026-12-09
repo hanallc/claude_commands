@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Literal, NotRequired, ParamSpec, TypeVar, TypedDict, cast
 
 from scripts.accounts import worker_names
-from scripts.lib import conf
+from scripts.lib import conf, limit_stops
 from scripts.lib.user_zone import user_zone
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
@@ -413,7 +413,6 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
             result = subprocess.run((*ssh, machine, command), capture_output=True, text=True, timeout=timeout, **stdin)
         except subprocess.TimeoutExpired:
             if record_timeout and timeout == configured:
-                from scripts.lib import limit_stops
                 limit_stops.record(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), configured,
                                    f"accounts {arguments[0] if arguments else 'command'} on {machine}")
             raise
