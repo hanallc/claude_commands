@@ -2091,6 +2091,8 @@ class WorkerPaneTests(StaffTestCase):
                 _ = scope.enter_context(patch.object(self.world, "run", side_effect=transport))
                 _ = scope.enter_context(patch.object(herdr, "launch_prepared_agent", side_effect=started))
                 _ = scope.enter_context(patch.object(herdr, "native_process", side_effect=process))
+                start = herdr._ForegroundStart(1, 0)  # pyright: ignore[reportPrivateUsage]
+                _ = scope.enter_context(patch.object(herdr, "_foreground_start", return_value=start))
                 _ = scope.enter_context(patch.object(time, "monotonic", return_value=100.0))
                 _ = scope.enter_context(patch.object(time, "sleep", side_effect=AssertionError("worker start must not sleep")))
                 _ = scope.enter_context(patch.object(Event, "wait", side_effect=AssertionError("worker start must not wait")))
@@ -4589,7 +4591,10 @@ class WorkerPaneTests(StaffTestCase):
         pid = self.world.foreground[pane][0]
         process = self.world.processes[pid]
         self.world.processes[pid] = replace(process, identity=herdr.LaunchArgument(row.current_session))
-        with redirect_stderr(io.StringIO()) as errors:
+        start = herdr._ForegroundStart(1, 0)  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(herdr, "_foreground_start", return_value=start),
+              patch.object(herdr, "_pane_agent_start_limit", return_value=90),
+              redirect_stderr(io.StringIO()) as errors):
             state = self.observation(row)
             self.assertIsInstance(state, worker_panes.UncertainWorker)
             self.assertEqual(errors.getvalue(), "")

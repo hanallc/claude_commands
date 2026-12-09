@@ -1187,12 +1187,13 @@ It does not wait for the detached counts fetch.
 Local session counts still use current local registry evidence.
 The [console Accounts page](review-links.md#accounts-page) defines the display and refresh behavior.
 
-Accounts distinguishes four pane launch warnings in status diagnostics.
+Pane scans keep proved startup quiet within the configured start limit.
+Worker panes use `direct.pane_agent_start_seconds`.
+Other panes use `shutdown.start_seconds`.
+When Codex still has no session identity at the limit, the scan reports unknown pane evidence and retains placement.
 
-- A row pane is starting.
-- A Codex pane is starting.
-- The row pane evidence is unknown.
-- The worker pane evidence is incomplete.
+Accounts records unknown row pane evidence and incomplete worker pane evidence from status diagnostics.
+It also recognizes the earlier row startup message.
 
 These warnings do not appear in Accounts Problems.
 `~/.local/state/accounts/launch_warnings.json` records the first example, first and last capture times, and read count for each warning kind.

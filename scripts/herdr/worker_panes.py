@@ -2216,7 +2216,9 @@ def _interrupted_pane(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
                     return StartRefused(StartRefusal.PANE_NOT_AT_SHELL, "recovery pane holds another live staff session")
                 try:
                     identities = pane_launch.native_sessions(client, pane)
-                except (herdr.CodexPaneStarting, herdr.CodexSessionPending):
+                except herdr.CodexPaneStarting as error:
+                    return StartRefused(StartRefusal.PANE_NOT_AT_SHELL, error.reason)
+                except herdr.CodexSessionPending:
                     identities = set[str]()
                 except (herdr_types.HerdrFailure, OSError, ValueError) as error:
                     return ProcessUnknownWorker(parent, _text(pane, "pane_id"), _text(pane, "terminal_id"), str(error))

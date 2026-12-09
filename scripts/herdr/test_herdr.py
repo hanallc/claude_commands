@@ -631,13 +631,17 @@ class NativePaneSessionTests(StaffTestCase):
 
     def test_pending_session_exception_refuses_the_opening_prompt(self) -> None:
         client = herdr.Herdr("agents")
-        for pending, warning in (
-            (herdr.CodexSessionPending("session is pending"), "herdr worker:w1:p1: pane is starting; pane retained\n"),
-            (herdr.CodexPaneStarting(herdr.StartingCodexPane(998070)), ""),
+        starting = herdr.CodexPaneStarting(herdr.StartingCodexPane(998070))
+        for pending, within_limit, warning in (
+            (herdr.CodexSessionPending("session is pending"), False,
+             "herdr worker:w1:p1: pane is starting; pane retained\n"),
+            (starting, True, ""),
+            (starting, False, f"herdr worker:w1:p1: {starting.reason}; pane retained\n"),
         ):
-            with (self.subTest(pending=type(pending)),
+            with (self.subTest(pending=type(pending), within_limit=within_limit),
                   patch.object(client, "start_command", return_value=subprocess.CompletedProcess[str]([], 0, "", "")),
                   patch.object(client, "codex_launch", side_effect=pending),
+                  patch.object(client, "codex_pane_starting", return_value=within_limit),
                   patch.object(client, "submit_opening_prompt") as submit,
                   patch.object(pane_launch, "write") as publish,
                   redirect_stderr(io.StringIO()) as notes):
@@ -931,7 +935,9 @@ class NativePaneSessionTests(StaffTestCase):
             (["codex", "--model", "--no-alt-screen"], False, "missing or invalid option value"),
         )
         for arguments, starting, cause in pending_launches:
+            start = herdr._ForegroundStart(1, 0)  # pyright: ignore[reportPrivateUsage]
             with (self.subTest(arguments=arguments), codex_launch_evidence(self.root, arguments) as evidence,
+                  patch.object(herdr, "_foreground_start", return_value=start),
                   patch.object(time, "sleep", side_effect=AssertionError("pane readers must not wait"))):
                 pane = herdr.json_object(evidence["pane"], "fixture pane")
                 pane.update(session_id=None, tab_id="w1:t1", terminal_id="starting-terminal")
@@ -971,24 +977,47 @@ class NativePaneSessionTests(StaffTestCase):
                     self.assertNotIn("starting", notes.getvalue())
 
 
-    def test_cached_starting_pane_stays_quiet_in_each_run(self) -> None:
+    def test_codex_pane_warns_at_the_start_limit_during_the_same_scan(self) -> None:
         _ = self.enterContext(patch.object(herdr, "_PLATFORM", "linux"))
-        with codex_launch_evidence(self.root, ["codex"]) as evidence:
+        start = herdr._ForegroundStart  # pyright: ignore[reportPrivateUsage]
+        with (codex_launch_evidence(self.root, ["codex"]) as evidence,
+              patch.object(herdr, "_foreground_start", side_effect=[start(1, 19), start(1, 20)]),
+              patch.object(herdr, "_pane_agent_start_limit", return_value=20)):
             pane = herdr.json_object(evidence["pane"], "fixture pane")
             pane.update(session_id=None, tab_id="w1:t1", terminal_id="starting-terminal")
             info = herdr.json_object(evidence["process_info"], "fixture process info")
             info.update(shell_pid=998069, foreground_process_group_id=998070)
             client = herdr.Herdr("agents")
-            with patch.object(client, "result", wraps=client.result) as reads:
-                for run in range(2):
-                    with self.subTest(run=run), herdr.pane_evidence_run(), redirect_stderr(io.StringIO()) as notes:
-                        first = client.scan_row_panes(staff.initial_snapshot(), [pane])
-                        second = client.scan_row_panes(staff.initial_snapshot(), [pane])
-                        self.assertEqual(first.found, {})
-                        self.assertEqual(first.unknown, [herdr.UnknownPane("w1:p1", "w1:t1", "starting", starting=True)])
-                        self.assertEqual(second, first)
-                        self.assertEqual(notes.getvalue(), "")
-                        self.assertEqual(reads.call_count, run + 1)
+            record = staff.initial_snapshot()
+            with herdr.pane_evidence_run(), redirect_stderr(io.StringIO()) as notes:
+                first = client.scan_row_panes(record, [pane])
+                self.assertEqual(first.unknown, [herdr.UnknownPane("w1:p1", "w1:t1", "starting", starting=True)])
+                self.assertEqual(notes.getvalue(), "")
+                second = client.scan_row_panes(record, [pane])
+                reason = "pid 998070: Codex launch identity is unavailable"
+                self.assertEqual(second, herdr.RowPaneScan({}, [herdr.UnknownPane("w1:p1", "w1:t1", reason)]))
+                self.assertIn(reason, notes.getvalue())
+            with (patch.object(herdr, "_foreground_start", return_value=start(1, 20)),
+                  patch.object(codex_daemon, "read_daemons", return_value=[]),
+                  patch.object(herdr, "herdr_places", return_value={998070: herdr.HerdrPlace("agents", "w1:p1")}),
+                  patch.object(herdr, "_process_display_name", return_value="worker")):
+                self.assertEqual(herdr.codex_conversations().unknown,
+                                 ("worker (Codex launch identity is unavailable)",))
+
+    def test_worker_start_marker_is_removed_after_the_launcher_dies(self) -> None:
+        from scripts.lib import process_start
+
+        record_start = herdr._record_worker_start  # pyright: ignore[reportPrivateUsage]
+        active_start = herdr._active_worker_start  # pyright: ignore[reportPrivateUsage]
+        records = self.root / "worker-start-records"
+        with (patch.dict(os.environ, {"HERDR_PANE_RECORD_DIR": str(records)}),
+              patch.object(process_start, "process_start", return_value=process_start.Started("123")) as owner,
+              record_start("agents", "terminal", "codex", 60_000)):
+            marker, = (records / "starting").iterdir()
+            self.assertTrue(active_start("agents", "terminal", "codex"))
+            owner.return_value = process_start.Gone()
+            self.assertFalse(active_start("agents", "terminal", "codex"))
+            self.assertFalse(marker.exists())
 
     def test_launch_argument_cannot_prove_the_current_pane_session(self) -> None:
         launch = fixture_runtime_id("native-fallback-launch")
@@ -7151,13 +7180,15 @@ class HerdrTests(unittest.TestCase):
 
         for index, opening in enumerate((herdr.NoOpeningPrompt(), herdr.OpeningPrompt("Explain this repository"))):
             root = self.root / f"starting-{index}"
+            client = self.herdr
             with self.subTest(opening=opening):
                 with (codex_launch_evidence(root, ["codex"], pane_id="pane-1") as evidence,
+                      patch.object(client, "codex_pane_starting", return_value=True),
                       redirect_stderr(io.StringIO()) as notes):
                     herdr.json_object(evidence["pane"], "fixture pane")["session_id"] = None
                     self.configure_herdr(["pane", "process-info", "--pane", "pane-1"],
                                          json.dumps({"result": evidence}))
-                    outcome = self.herdr.start_agent("worker", "pane-1", "codex", [], opening, 10_000)
+                    outcome = client.start_agent("worker", "pane-1", "codex", [], opening, 10_000)
                 self.assertEqual(notes.getvalue(), "")
                 if isinstance(opening, herdr.NoOpeningPrompt):
                     self.assertIsInstance(outcome, herdr.PromptSubmissionNotRequired)

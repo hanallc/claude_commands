@@ -58,6 +58,7 @@ from scripts.lib import claude_flags, conf, installed_tools, models_registry, op
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
 from scripts.lib.agent_scope import agents_slice, agent_scope_prefix
 from scripts.lib import legacy_identity
+from scripts.lib import process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import claude_transcript_candidates
@@ -2557,6 +2558,24 @@ class Herdr:
         limit = _pane_agent_start_limit(pid, self.session, pane.get("terminal_id"), kind)
         return 0 <= start.age_seconds < limit
 
+    def _codex_within_pane_start(self, pane: Mapping[str, object], pid: int, shell: int, foreground: int) -> bool:
+        start = _foreground_start(pid, shell, foreground)
+        return isinstance(start, _ForegroundStart) and self._within_pane_start(pane, "codex", pid, start)
+
+    def codex_pane_starting(self, pane: str, pid: int) -> bool:
+        """Check the configured start limit for the foreground Codex process."""
+        try:
+            row = self.pane_row(pane)
+            if isinstance(row, NoPane):
+                return False
+            info = json_object(self.result("pane", "process-info", "--pane", pane).get("process_info"),
+                               "Codex pane process info")
+            shell, foreground = _pane_process_ids(info, "Codex pane process info")
+            return (any(process.get("pid") == pid for process in _foreground_processes(info))
+                    and self._codex_within_pane_start(row, pid, shell, foreground))
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+            return False
+
     def _row_pane_sessions(self, pane: dict[str, object], run: PaneEvidenceRun) -> PaneSessions:
         key = self._pane_evidence_key(pane)
         with run.lock:
@@ -2571,8 +2590,12 @@ class Herdr:
                     try:
                         observed = _pane_session(info, pane)
                     except _PaneArgvUnavailable as error:
-                        reader = info if isinstance(info, _PaneProcessInfo) else self._pane_process_info(info, identity, math.inf)
+                        reader = self._pane_process_info(info, identity, math.inf)
                         observed = self._retry_row_pane_session(pane, reader, error)
+                except CodexPaneStarting as error:
+                    if not self._codex_within_pane_start(pane, error.state.pid, shell, foreground):
+                        raise HerdrFailure(error.reason) from error
+                    observed = PaneSessionsStarting.CODEX_IDENTITY
                 except HerdrFailure as error:
                     missing = error if isinstance(error, _ClaudeEnvironmentUnavailable) else error.__cause__
                     if not isinstance(missing, (_NativeRegistryMissing, _ClaudeEnvironmentUnavailable)):
@@ -2591,8 +2614,6 @@ class Herdr:
                                           else frozenset({observed.session_id}))
                 if not sessions and foreground == shell:
                     run.shell_processes[key] = shell
-            except CodexPaneStarting:
-                sessions = PaneSessionsStarting.CODEX_IDENTITY
             except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                 if isinstance(error, HerdrFailure) and error.code == "pane_not_found":
                     sessions = _PaneProcessNotFound(str(error))
@@ -3161,9 +3182,13 @@ class Herdr:
                 directory = pane_launch.record_directory()
                 pane_launch.write(directory / f"{self.session}.json", entry, sources=tuple(directory.glob("*.json")))
             except (CodexPaneStarting, CodexSessionPending) as error:
-                if isinstance(error, CodexSessionPending) and isinstance(opening, OpeningPrompt):
+                reason = "pane is starting"
+                if isinstance(error, CodexPaneStarting) and not self.codex_pane_starting(pane, error.state.pid):
+                    reason = error.reason
+                    print(f"herdr {name}:{pane}: {reason}; pane retained", file=sys.stderr)
+                elif isinstance(error, CodexSessionPending) and isinstance(opening, OpeningPrompt):
                     print(f"herdr {name}:{pane}: pane is starting; pane retained", file=sys.stderr)
-                return (_without_prompt_transport(opening, launched_at, PromptNotSubmitted("pane is starting; prompt retained"))
+                return (_without_prompt_transport(opening, launched_at, PromptNotSubmitted(f"{reason}; prompt retained"))
                         if isinstance(opening, OpeningPrompt) else PromptSubmissionNotRequired())
             except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"anomaly: herdr {name}:{pane}: legacy launch publication is unavailable: {error}; launch continues", file=sys.stderr)
@@ -4425,12 +4450,17 @@ def _record_worker_start(session: str, terminal: str, kind: str, timeout_ms: int
     """Publish the active worker launch for scans in other processes."""
     prefix = _worker_start_marker(session, terminal, kind)
     marker: Path | None = None
+    pid = os.getpid()
+    owner = process_start.process_start(pid)
     try:
-        prefix.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=prefix.parent, prefix=prefix.name + ".", delete=False) as output:
-            marker = Path(output.name)
-            started = time.time()
-            _ = output.write(f"{started} {started + operation_deadline.remaining(timeout_ms / 1000)}".encode())
+        if isinstance(owner, process_start.Started):
+            prefix.parent.mkdir(parents=True, exist_ok=True)
+            _ = _active_worker_start(session, terminal, kind)
+            with tempfile.NamedTemporaryFile(dir=prefix.parent, prefix=f"{prefix.name}.{pid}.", delete=False) as output:
+                marker = Path(output.name)
+                started = time.time()
+                deadline = started + operation_deadline.remaining(timeout_ms / 1000)
+                _ = output.write(f"{started} {deadline} {owner.start}".encode())
     except OSError:
         pass
     try:
@@ -4446,21 +4476,32 @@ def _active_worker_start(session: str, terminal: object, kind: str) -> bool:
         return False
     prefix = _worker_start_marker(session, terminal, kind)
     now = time.time()
+    active = False
     for marker in prefix.parent.glob(prefix.name + ".*"):
         try:
-            started, deadline = map(float, marker.read_text().split())
+            launcher, separator, _ = marker.name.removeprefix(prefix.name + ".").partition(".")
+            owner = (process_start.process_start(int(launcher))
+                     if separator and launcher.isascii() and launcher.isdecimal() else None)
+            if isinstance(owner, (process_start.Gone, process_start.Zombie)):
+                marker.unlink(missing_ok=True)
+                continue
+            start_text, deadline_text, *birth = marker.read_text().split(maxsplit=2)
+            started, deadline = float(start_text), float(deadline_text)
+            if now >= deadline or (isinstance(owner, process_start.Started) and birth and owner.start != birth[0]):
+                marker.unlink(missing_ok=True)
+            elif isinstance(owner, process_start.Started) and birth and started <= now < deadline:
+                active = True
         except (OSError, ValueError):
             continue
-        if started <= now < deadline:
-            return True
-    return False
+    return active
 
 
 def _pane_agent_start_limit(pid: int, session: str, terminal: object, kind: str) -> float:
+    active_start = _active_worker_start(session, terminal, kind)
     try:
         environment = process_environment(pid)
     except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
-        worker = _active_worker_start(session, terminal, kind)
+        worker = active_start
     else:
         worker = bool(environment.get("HERDR_AGENT_PANE") == "1" and environment.get("UNIT_TEAM_ROLE"))
     if worker:
@@ -5405,7 +5446,8 @@ class CodexPaneStarting(BlockingIOError):
     """A caller needs a conversation while a proved fresh Codex pane starts."""
 
     def __init__(self, state: StartingCodexPane) -> None:
-        super().__init__(f"pid {state.pid}: Codex launch identity is unavailable; pane is starting")
+        self.reason: str = f"pid {state.pid}: Codex launch identity is unavailable"
+        super().__init__(f"{self.reason}; pane is starting")
         self.state: StartingCodexPane = state
 
 
@@ -5902,8 +5944,10 @@ def codex_conversations(*, wanted: str = "") -> CodexConversations:
             continue
         except (HerdrFailure, OSError, ValueError) as error:
             observations = _pane_observations.get()
-            if (isinstance(error, CodexPaneStarting) and observations is not None
-                    and isinstance(observations.process_places.get(pid), HerdrPlace)):
+            place = observations.process_places.get(pid) if observations is not None else None
+            if isinstance(error, CodexPaneStarting) and isinstance(place, HerdrPlace):
+                if not Herdr(place.session).codex_pane_starting(place.pane, pid):
+                    unknown.append((pid, "Codex launch identity is unavailable"))
                 continue
             if environment is not None:
                 if "--no-daemon" not in arguments:
