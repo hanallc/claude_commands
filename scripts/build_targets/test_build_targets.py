@@ -1062,7 +1062,8 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
             build_targets.cleanup_refused_claims(target, args, session=WAITING_SESSION)
 
         saved = offload.fixed_folder_record(claim_state.claim_identity(record), "mac", "hana")
-        cleanup.assert_called_once_with(connection, "test-mac", offload.ALL_MIRRORS, "mac", 1, saved_folder=saved)
+        cleanup.assert_called_once_with(connection, "test-mac", offload.ALL_MIRRORS, "mac", 1, saved_folder=saved,
+                                        identity=claim_state.claim_identity(record))
         release.assert_not_called()
 
     def test_refused_target_cleanup_keeps_relative_legacy_claim(self) -> None:

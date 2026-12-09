@@ -647,7 +647,8 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 
   The stopped-work check includes processes with the exact start fence file open on descriptor 8 in the leftover count.
   The fence check supplies PIDs only to the count.
-  The mirror command and working-directory selectors supply PIDs to TERM and KILL.
+  On the Mac, the mirror command and working-directory selectors supply PIDs only to the count.
+  On a Linux target, they also supply PIDs to TERM and KILL.
   Release and the watcher keep the claim while the fence is held.
   They report each holder's PID and command.
   If the holder check gives no answer, they report that result.
@@ -655,6 +656,23 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   `extended_regex_literal` escapes the repository name.
   Thus a lost hana run does not stop a cargo-liner run or a run under `mirror/hana_other`.
   Cleanup sends TERM, then KILL, then counts again.
+
+  On the Mac, only the run token selects a process for a signal (`run_token.py`).
+  Each Mac run with a claim exports `MAC_RUN_TOKEN=<episode>/<attempt>` before its lint and test commands.
+  So each process of the run carries the token, pipe peers included.
+  The runner refuses a request that forwards `MAC_RUN_TOKEN`, and a token part that holds `/`, `=`, NUL or white space.
+  The run PATH puts `scripts/mac_test/run_token_bin` after the cargo gate.
+  Its `sccache` runs `$HOME/.cargo/bin/sccache` with the token removed, so a server that a run starts belongs to no run.
+  The cleanup reads the start environment of each process of the user with `KERN_PROCARGS2`.
+  It signals a process only when that environment holds the claim's exact token.
+  A process whose record cannot be read, is cut, or has an empty `argv[0]` gets no signal.
+  The kernel reader refuses a reply that fills its buffer.
+  The signal uses the kernel PID version, so a reused PID gets no signal.
+  A command of the user that names a mirror path or runs in a mirror gets no signal.
+  It stays in the count, so the claim stays until that command ends.
+  A cleanup with no claim identity sends no signal.
+  The cleanup prints `leftover_killed pid=<pid> command=<first 200 characters>` for each process that ended after a signal.
+  The runner copies each such line to its error output with the `mac_test:` prefix.
   The cleanup SSH call uses `leftover_timeout_s` from `OffloadConfig`.
   The runner closes descriptor 8 and settles the fence in the command's SSH session.
   Each routed Mac command uses that limit from the time it receives the verdict.

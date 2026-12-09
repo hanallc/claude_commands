@@ -1,0 +1,3 @@
+#!/bin/sh
+# Start sccache with no run token, so a run's cleanup never ends the shared server.
+exec /usr/bin/env -u MAC_RUN_TOKEN "$HOME/.cargo/bin/sccache" "$@"

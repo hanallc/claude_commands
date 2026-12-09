@@ -139,7 +139,12 @@ def install_saved_folder_recovery(home: Path) -> None:
     shim = home / ".claude/scripts/lib/py"
     shim.parent.mkdir(parents=True, exist_ok=True)
     runtime = shlex.quote(str(SOURCE / "scripts/lib/py"))
-    _ = shim.write_text(f'#!/bin/sh\nexec {runtime} "$@"\n')
+    # The fixture has no Mac process table, so the run token kill finds no process.
+    # A test can put a response in run-token.sh.
+    token_kill = ('if [ "$1" = -c ]; then case "$2" in *scripts.mac_test.run_token*)\n'
+                  '    if [ -f "${MAC_TEST_STUB_DIR:-}/run-token.sh" ]; then . "$MAC_TEST_STUB_DIR/run-token.sh"; fi\n'
+                  '    exit 0 ;;\nesac; fi\n')
+    _ = shim.write_text(f'#!/bin/sh\n{token_kill}exec {runtime} "$@"\n')
     shim.chmod(0o755)
 
 

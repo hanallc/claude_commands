@@ -1,0 +1,205 @@
+"""Test the Mac run token: its reader, its signals and its use in the Mac run and cleanup scripts."""
+from __future__ import annotations
+
+from contextlib import ExitStack
+import ctypes
+from io import StringIO
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+from typing import cast, override
+import unittest
+from unittest import mock
+
+from scripts.mac_test import claim_state, eligibility, offload, run_token
+from scripts.message.darwin_test_processes import ProcessIdentityInfo, ProcessStateInfo
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.whoami import account
+
+
+IDENTITY = claim_state.ClaimIdentity("claim", "episode", "attempt")
+TOKEN = run_token.token(IDENTITY)
+
+
+def process(pid: int, *, token: str = "", command: str = "fixture") -> run_token.Process:
+    return run_token.Process(run_token.ProcessIdentity(pid, pid + 1000, 1),
+                             frozenset({token}) if token else frozenset(), command)
+
+
+class EndRunTests(unittest.TestCase):
+    def test_kill_leaves_a_path_argument_and_mirror_cwd_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as resources:
+            mirror = Path(temp) / "mirror/hana"
+            mirror.mkdir(parents=True)
+            environment = os.environ.copy()
+            _ = environment.pop(run_token.TOKEN_NAME, None)
+            user_command = resources.enter_context(subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdin.buffer.read()", str(mirror / "target/log")],
+                stdin=subprocess.PIPE, env=environment))
+            user_shell = resources.enter_context(subprocess.Popen(
+                ["/bin/sh", "-c", "read -r answer"], cwd=mirror, stdin=subprocess.PIPE, env=environment))
+            argv_entry = process(user_command.pid, command=f"tail {mirror}/target/log")
+            cwd_entry = process(user_shell.pid, command="sh")
+            different = process(14, token=TOKEN + "-later")
+            owned = process(15, token=TOKEN, command="cargo test")
+            live = {item.identity: item for item in (argv_entry, cwd_entry, different, owned)}
+            output: list[str] = []
+
+            def send(identity: run_token.ProcessIdentity, signum: int) -> bool:
+                self.assertEqual((identity, signum), (owned.identity, signal.SIGTERM))
+                del live[identity]
+                return True
+
+            run_token.end_run(TOKEN, read=lambda: run_token.ProcessTable(tuple(live.values())), send=send,
+                              pause=lambda _seconds: None, write=output.append)
+            self.assertEqual(list(live.values()), [argv_entry, cwd_entry, different])
+            self.assertIsNone(user_command.poll())
+            self.assertIsNone(user_shell.poll())
+            self.assertEqual(output, ["leftover_killed pid=15 command=cargo test"])
+
+    def test_term_then_kill_and_no_signal_to_an_unreadable_process(self) -> None:
+        stubborn = process(20, token=TOKEN, command="rustc")
+        unreadable = frozenset({21})
+        scans = iter((run_token.ProcessTable((stubborn,), unreadable), run_token.ProcessTable((stubborn,), unreadable),
+                      run_token.ProcessTable((), unreadable)))
+        signals: list[tuple[int, int]] = []
+        output: list[str] = []
+
+        def send(identity: run_token.ProcessIdentity, signum: int) -> bool:
+            signals.append((identity.pid, signum))
+            return True
+
+        run_token.end_run(TOKEN, read=lambda: next(scans), send=send, pause=lambda _seconds: None,
+                          write=output.append)
+        self.assertEqual(signals, [(20, signal.SIGTERM), (20, signal.SIGKILL)])
+        self.assertEqual(output, ["leftover_killed pid=20 command=rustc"])
+
+    def test_a_failed_scan_fails_the_check(self) -> None:
+        errors = StringIO()
+        with (mock.patch.object(run_token, "mac_processes", side_effect=OSError("fixture scan failed")),
+              mock.patch.object(sys, "argv", ["run_token", TOKEN]), mock.patch.object(sys, "stderr", errors)):
+            self.assertEqual(run_token.main(), 1)
+        self.assertIn("fixture scan failed", errors.getvalue())
+
+    def test_kernel_scan_finds_only_exact_tokens(self) -> None:
+        marker = f"MAC_RUN_TOKEN={TOKEN}".encode()
+        record_bytes = (2).to_bytes(4, sys.byteorder) + b"/bin/tail\0" + bytes(6) + b"tail\0" + marker + b"\0"
+
+        def info(pid: int, _kind: int, value: ctypes.Structure) -> bool:
+            if isinstance(value, ProcessStateInfo):
+                value.flags = run_token.PROC_FLAG_LP64
+                value.status = run_token.SZOMB if pid == 16 else 1
+                value.real_uid = os.getuid() + 1 if pid == 13 else os.getuid()
+                value.uid = os.geteuid()
+            else:
+                assert isinstance(value, ProcessIdentityInfo)
+                value.unique_id, value.version = pid + 1000, 1
+            return True
+
+        def read_args(pid: int) -> bytes:
+            if pid == 14:
+                raise PermissionError("fixture denies the environment")
+            entries = b"pfz=fixture\0" + marker + b"\0MAC_RUN_TOKEN=other/run\0" if pid == 15 else b""
+            return record_bytes + entries + b"pfz=0x0\0stack_guard=0x0\0"
+
+        with (mock.patch.object(run_token, "_user_pids", return_value=[12, 13, 14, 15, 16]),
+              mock.patch.object(run_token, "_process_info", side_effect=info),
+              mock.patch.object(account, "kern_procargs2", side_effect=read_args) as read):
+            observed = run_token.mac_processes()
+        self.assertEqual(read.call_args_list, [mock.call(12), mock.call(14), mock.call(15)])
+        self.assertEqual(observed.unreadable_pids, frozenset({14}))
+        self.assertEqual([item.identity.pid for item in observed.select(TOKEN)], [15])
+        self.assertEqual([item.identity.pid for item in observed.select("other/run")], [15])
+
+    def test_an_empty_argv_zero_or_a_full_reply_is_unreadable(self) -> None:
+        argv = (2).to_bytes(4, sys.byteorder) + b"/bin/cargo\0" + bytes(5) + b"\0nextest\0"
+        empty_argv = argv + f"MAC_RUN_TOKEN={TOKEN}\0".encode()
+
+        def fill_reply(_query: object, _length: int, buffer: ctypes.Array[ctypes.c_char],
+                       _size: object, _new: object, _new_length: int) -> int:
+            _ = ctypes.memmove(buffer, b"x" * ctypes.sizeof(buffer), ctypes.sizeof(buffer))
+            return 0
+
+        def info(_pid: int, _kind: int, value: ctypes.Structure) -> bool:
+            if isinstance(value, ProcessStateInfo):
+                value.flags = run_token.PROC_FLAG_LP64
+                value.status, value.real_uid, value.uid = 1, os.getuid(), os.geteuid()
+            return True
+
+        for name, patch in (("empty argv zero", mock.patch.object(account, "kern_procargs2", return_value=empty_argv)),
+                            ("full reply", mock.patch.object(ctypes, "CDLL",
+                                                             return_value=SimpleNamespace(sysctl=fill_reply)))):
+            with (self.subTest(name), patch, mock.patch.object(run_token, "_user_pids", return_value=[20]),
+                  mock.patch.object(run_token, "_process_info", side_effect=info)):
+                table = run_token.mac_processes()
+                self.assertEqual((table.processes, table.unreadable_pids), ((), frozenset({20})))
+
+    def test_token_refuses_ambiguous_components(self) -> None:
+        for character in ("/", "=", "\0", " ", "\t", "\n"):
+            for identity in (claim_state.ClaimIdentity("claim", character, "attempt"),
+                             claim_state.ClaimIdentity("claim", "episode", character)):
+                with self.subTest(character=character), self.assertRaises(run_token.InvalidRunToken):
+                    _ = run_token.token(identity)
+
+
+class RunTokenScriptTests(unittest.TestCase):
+    root: Path = Path()
+    repository: eligibility.KnownRepository = eligibility.KnownRepository("hana")
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(self.root))))
+        _ = write_config_fixture(self.root / "mac_test.conf")
+        _ = write_config_fixture(self.root / "build_targets.conf", "platform.mac=macos\n")
+
+    def request(self) -> offload.OffloadRequest:
+        return offload.OffloadRequest(self.root, "hana", "call", offload.NO_RESULT_FILE, (),
+                                      owner="verify", holder_session="session", verb="check")
+
+    def test_the_mac_run_exports_the_token_and_puts_the_token_free_sccache_first(self) -> None:
+        config = eligibility.read_config(self.root / "mac_test.conf")
+        held = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(self.root / "mirror/hana-1"))
+        self.addCleanup(offload.offload_fixed_folder.reset, held)
+        with mock.patch.object(offload, "remote_cleanup_command", return_value=":"):
+            command = offload.remote_test_command(config, self.request(), self.repository, identity=IDENTITY)
+            plain = offload.remote_test_command(config, self.request(), self.repository)
+        self.assertIn(f"export MAC_RUN_TOKEN={TOKEN} && ", command)
+        self.assertIn(f'PATH="{offload.MAC_CARGO_GATE_BIN}:{offload.MAC_RUN_TOKEN_BIN}:$HOME/.cargo/bin:', command)
+        self.assertNotIn("MAC_RUN_TOKEN", plain)
+        forwarded = offload.OffloadRequest(self.root, "hana", "call", offload.NO_RESULT_FILE, (), owner="verify",
+                                           holder_session="session", environment=((run_token.TOKEN_NAME, "x/y"),))
+        with self.assertRaisesRegex(ValueError, "sets MAC_RUN_TOKEN from the claim"):
+            _ = offload.remote_test_command(config, forwarded, self.repository, identity=IDENTITY)
+
+    def test_the_sccache_wrapper_removes_the_token(self) -> None:
+        sccache = self.root / ".cargo/bin/sccache"
+        sccache.parent.mkdir(parents=True)
+        _ = sccache.write_text('#!/bin/sh\nprintf "%s %s\\n" "${MAC_RUN_TOKEN-none}" "$*"\n')
+        sccache.chmod(0o700)
+        wrapper = Path(__file__).with_name("run_token_bin") / "sccache"
+        result = subprocess.run([str(wrapper), "rustc", "-V"], env={**os.environ, "HOME": str(self.root),
+                                "MAC_RUN_TOKEN": TOKEN}, capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "none rustc -V\n", ""))
+
+    def test_a_mac_signal_goes_only_through_the_run_token(self) -> None:
+        signal_mode = offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
+        script = offload.leftover_check_script(self.repository, "mac", mode=signal_mode, identity=IDENTITY)
+        self.assertIn(run_token.kill_command(TOKEN), script)
+        self.assertNotIn("kill ", script.replace(run_token.kill_command(TOKEN), ""))
+        unknown = offload.leftover_check_script(self.repository, "mac", mode=signal_mode)
+        self.assertNotIn("kill", unknown)
+        self.assertIn("leftovers=", unknown)
+        ambiguous = claim_state.ClaimIdentity("claim", "a/b", "c")
+        refused = offload.leftover_check_script(self.repository, "mac", mode=signal_mode, identity=ambiguous)
+        result = subprocess.run(["/bin/sh", "-c", refused], capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("Mac run token episode cannot contain", result.stderr)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

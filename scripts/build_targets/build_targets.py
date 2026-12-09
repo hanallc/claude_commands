@@ -1289,7 +1289,7 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
                         continue
                     return_claim = True
                 checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name, mirror_number,
-                    saved_folder=saved_folder)
+                    saved_folder=saved_folder, identity=claim_state.claim_identity(record))
                 if isinstance(checked, offload.LeftoversEnded):
                     return_claim = mac_test.command_release(release, paths) != 0
             except copies.BusyRemoteMirror:
