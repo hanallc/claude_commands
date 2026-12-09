@@ -23,7 +23,7 @@ from uuid import uuid4
 
 from scripts.agents.remote import local_machine
 from scripts.build_hold import cargo_folder
-from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
+from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard, folder_publication
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
@@ -480,7 +480,7 @@ class FinishedFolderTests(unittest.TestCase):
             return staff.set_worktree(row.id, location, expected=row.worktree)
 
         with (ThreadPoolExecutor(1) as tasks,
-              mock.patch.object(build_folders, "_probe_timing", return_value=build_folder_lock.NO_WAIT)):
+              mock.patch.object(folder_publication, "probe_timing", return_value=build_folder_lock.NO_WAIT)):
             def after_staff_check(_path: Path, _guard: removal_guard.RemovalGuard) -> str:
                 lose_git_directory()
                 with self.assertRaisesRegex(staff.StaffRefused, "is missing"):
@@ -800,7 +800,7 @@ class FinishedWorktreeTests(unittest.TestCase):
             _ = staff.set_worktree(row.id, staff.PresentWorktree(local_machine(), path), expected=row.worktree)
 
         with (ThreadPoolExecutor(1) as tasks,
-              mock.patch.object(build_folders, "_probe_timing", return_value=build_folder_lock.NO_WAIT)):
+              mock.patch.object(folder_publication, "probe_timing", return_value=build_folder_lock.NO_WAIT)):
             def call_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
                 nonlocal observed
                 if args == ("worktree", "remove", str(path)):
@@ -899,7 +899,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
 
         _ = write_config_fixture(self.settings, "removal.mode=remove\n")
         with (ThreadPoolExecutor(1) as tasks,
-              mock.patch.object(build_folders, "_probe_timing", return_value=build_folder_lock.NO_WAIT)):
+              mock.patch.object(folder_publication, "probe_timing", return_value=build_folder_lock.NO_WAIT)):
             def adopt_after_scan(*args: object, **kwargs: object) -> build_folders.RemovalLockHeld:
                 _ = cast(Callable[..., object], scan)(*args, **kwargs)
                 with self.assertRaises(build_folders.PublicationNameHeld):
@@ -924,7 +924,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
             _ = staff.set_worktree(row.id, staff.PresentWorktree(local_machine(), path), expected=row.worktree)
 
         with (ThreadPoolExecutor(1) as tasks,
-              mock.patch.object(build_folders, "_probe_timing", return_value=build_folder_lock.NO_WAIT)):
+              mock.patch.object(folder_publication, "probe_timing", return_value=build_folder_lock.NO_WAIT)):
             def read_staff() -> staff.StaffSnapshot:
                 current = snapshot()
                 with self.assertRaises(build_folders.PublicationNameHeld):

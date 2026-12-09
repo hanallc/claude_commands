@@ -234,11 +234,11 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "A direct test run outside the queue runs one test function (List 286).",
     ),
     InternalLiteral(
-        "scripts/lib/python_startup/sitecustomize.py", "_GATE_ANCESTOR_LIMIT",
+        "scripts/lib/python_startup/runtime_test_proof.py", "_GATE_ANCESTOR_LIMIT",
         "Bound the gate ancestor scan during Python startup.",
     ),
     InternalLiteral(
-        "scripts/lib/python_startup/sitecustomize.py", "_GATE_ENVIRONMENT_LIMIT",
+        "scripts/lib/python_startup/runtime_test_proof.py", "_GATE_ENVIRONMENT_LIMIT",
         "Bound environment reads during Python startup.",
     ),
     InternalLiteral(
