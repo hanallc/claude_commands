@@ -20,6 +20,7 @@ import json
 import math
 import os
 import shlex
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -185,14 +186,21 @@ class QueuedProfileWatchTests(unittest.TestCase):
                 moves.finish_profile_submission(receipt, "{}")
             return subprocess.CompletedProcess([], 0, "", "")
 
-        with (patch.object(subprocess, "Popen") as child,
+        with (patch.object(shutil, "which", return_value=None) as which,
+              patch.object(subprocess, "run") as run,
+              patch.object(subprocess, "Popen") as child,
               patch.object(accounts, "_run_queued_profile_move", side_effect=publish) as controller):
             self.assertIn("unit: would run profile move to codex2", self.watch(settings, dry_run=True))
             child.assert_not_called()
             controller.assert_not_called()
             self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
             self.assertEqual(self.watch(settings), ["Account pass."])
-            child.assert_called_once()
+            which.assert_called_once_with("systemd-run")
+            run.assert_not_called()
+            child.assert_called_once_with(
+                [sys.executable, str(accounts.SCRIPTS / "accounts/accounts.py"), "run-queued-profiles", profile.id],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
             command = cast(list[str], child.call_args.args[0])
             self.assertEqual(accounts.main(command[2:]), 0)
             controller.assert_called_once_with(profile)
@@ -210,17 +218,22 @@ class QueuedProfileWatchTests(unittest.TestCase):
             self.assertEqual(accounts.main(["run-queued-profiles", profile.id]), 0)
             return subprocess.CompletedProcess([], 1, "", "")
 
-        wait = Mock(side_effect=AssertionError("The watcher waited for the profile child."))
-        process = Mock(spec=subprocess.Popen, wait=wait)
-        with (patch.object(subprocess, "Popen", return_value=process) as child, redirect_stdout(io.StringIO()),
+        unit = "accounts-queued-profile-moves"
+        status = call(["systemctl", "--user", "is-active", "--quiet", unit], check=False)
+        command = [sys.executable, str(accounts.SCRIPTS / "accounts/accounts.py"), "run-queued-profiles", profile.id]
+        start = call(["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}", *command],
+                     capture_output=True, text=True, check=False)
+        with (patch.object(shutil, "which", return_value="/fixture/systemd-run"),
+              patch.object(subprocess, "run", side_effect=[subprocess.CompletedProcess([], code) for code in (3, 0, 0)])
+              as run,
+              patch.object(subprocess, "Popen") as child, redirect_stdout(io.StringIO()),
               patch.object(accounts, "_run_queued_profile_move", side_effect=pending) as controller):
             self.assertEqual(self.watch(settings), ["Account pass."])
-            child.assert_called_once_with(ANY, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                          stderr=subprocess.DEVNULL, start_new_session=True)
-            wait.assert_not_called()
+            self.assertEqual(run.call_args_list, [status, start])
             controller.assert_not_called()
-            command = cast(list[str], child.call_args.args[0])
             self.assertEqual(accounts.main(command[2:]), 0)
+            self.assertEqual(run.call_args_list, [status, start, status])
+            child.assert_not_called()
             controller.assert_called_once_with(profile)
         self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
 

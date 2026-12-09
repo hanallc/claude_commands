@@ -2244,6 +2244,21 @@ def _complete_queued_profiles(entries: tuple[next_moves.ProfileNextMove, ...]) -
     return lines
 
 
+def _launch_queued_profile_moves(identities: tuple[str, ...]) -> None:
+    command = [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "run-queued-profiles", *identities]
+    if shutil.which("systemd-run") is None:
+        _ = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        return
+    unit = "accounts-queued-profile-moves"
+    if subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], check=False).returncode == 0:
+        return
+    started = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}", *command],
+                             capture_output=True, text=True, check=False)
+    if started.returncode:
+        raise OSError(started.stderr.strip() or f"systemd-run exited with status {started.returncode}")
+
+
 def run_queued_profile_moves(now: datetime, *, dry_run: bool = False, detached: bool = False,
                              account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS
                              ) -> list[str]:
@@ -2270,9 +2285,7 @@ def run_queued_profile_moves(now: datetime, *, dry_run: bool = False, detached: 
         return lines
     if detached:
         try:
-            _ = subprocess.Popen([sys.executable, str(SCRIPTS / "accounts/accounts.py"), "run-queued-profiles", *due],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 start_new_session=True)
+            _launch_queued_profile_moves(due)
         except OSError as error:
             lines.append(f"Profile move queue: {error}")
         return lines

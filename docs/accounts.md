@@ -99,7 +99,10 @@ Fable timing is available only when the source account is Claude.
 The queue can store a profile move to a Codex account for any pilot group.
 The queue host saves the registry host and path with the request.
 The registry host runs the **Now** controller with that registry when the move is due.
-The refusal watcher starts a separate process for due profile moves.
+The refusal watcher starts a separate systemd user service for due profile moves.
+The service continues after the watcher job ends.
+The watcher skips the start if the service is active.
+If `systemd-run` is absent, the watcher starts a detached process.
 The next watcher pass reads the receipt and marks the move complete.
 Open **Queued profile moves** to see pending requests and terminal refusals after a restart.
 Select **Cancel move** before the controller accepts the request.
