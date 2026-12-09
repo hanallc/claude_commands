@@ -15,7 +15,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, redirect_stderr
+from contextlib import ExitStack, contextmanager, redirect_stderr
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time
 from enum import IntEnum, StrEnum
@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from scripts.agents import staff_record
 from scripts.lib import atomic_file, conf, main_publish
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
@@ -537,9 +538,10 @@ def filing_author(value: object, members: staff.StaffSnapshot) -> staff.StaffRow
 def current_filing_caller(session: str, members: staff.StaffSnapshot
                           ) -> staff.StaffOwner | staff.LegacyOwner | LegacyFilingCaller:
     """Resolve the exported session to the caller's staff row."""
-    row = members.by_current_session(session) if session else None
-    if row is None:
-        return LegacyFilingCaller()
+    if not session:
+        return LEGACY_FILING_CALLER
+    if members.by_current_session(session) is None:
+        raise StaleFilingCaller("The New item session has no staff row. Use --for-nate only to relay nate's request.")
     owner = staff.resolve_native_owner(members, session)
     if isinstance(owner, staff.LegacyOwner):
         return owner
@@ -659,11 +661,10 @@ def _legacy_draft(address: for_you.ConsoleAddress, session: str, item_type: Item
         path = exact
         if isinstance(member, staff.StaffRow) and member.id == reference:
             assignee = member.id
+        elif staff_record.valid_staff_id(reference):
+            assignee = staff.StaffId(reference)
         else:
-            try:
-                assignee = staff.native_id(reference)
-            except staff.StaffRefused:
-                raise LegacyDraftAssigneeUnproven(reference) from None
+            raise LegacyDraftAssigneeUnproven(reference)
     else:
         if typed_reference != reference and existing_path(typed_reference).is_file():
             raise LegacyDraftAssigneeUnproven(reference)
@@ -1060,7 +1061,7 @@ def test_filing_caller(session: str) -> bool:
 def forward_filing(arguments: list[str], session: str, ssh_program: str) -> int:
     """Carry the Mac hook identity to the natedev filing process."""
     variables = ["env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}"]
-    if test_filing_caller(session):
+    if "--for-nate" not in arguments and test_filing_caller(session):
         try:
             owner = current_filing_caller(session, staff.snapshot())
         except (OSError, record_store.SubmissionConflict) as error:
@@ -1125,6 +1126,7 @@ def main(arguments: list[str] | None = None) -> int:
                 raise StaleFilingCaller("The forwarded New item caller does not match this session.")
         else:
             caller = current_filing_caller(session, members)
+        previous_scope = args.session
         if isinstance(caller, staff.StaffOwner):
             args.session = caller.staff_id
         elif isinstance(caller, staff.LegacyOwner):
@@ -1161,30 +1163,27 @@ def main(arguments: list[str] | None = None) -> int:
                 print(producer_question(member, mapped, members))
                 return Outcome.NO_PRODUCER
             raise
-        scope = draft_scope(address, args.session, item_type, words)
         reference = args.assignee if "/" in args.assignee else args.assignee.casefold()
-
-        def find_draft(assignee: staff.StaffRow | producer_map.UnknownMember
-                       ) -> tuple[Path, PendingListDraft | NoPendingListDraft]:
-            path, draft = _draft_for_reference(scope, reference, assignee)
-            if isinstance(draft, NoPendingListDraft):
-                return _legacy_draft(address, args.session, item_type, words, args.assignee, reference, assignee)
-            return path, draft
-
-        title_refusal: the_list.ListError | None = None
-        try:
-            require_submitted_title(words, FILED_KINDS[item_type])
-        except the_list.ListError as error:
-            if isinstance(find_draft(member)[1], NoPendingListDraft):
-                raise
-            title_refusal = error
+        sessions = (args.session, session, previous_scope) if isinstance(caller, staff.LegacyOwner) else (args.session,)
+        scopes = {identity: draft_scope(address, identity, item_type, words) for identity in sessions}
+        scope = scopes[args.session]
         scope.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         producer_note = ""
-        with exclusive(scope.with_suffix(".lock")):
-            path, draft = find_draft(member)
+        with ExitStack() as locks:
+            for folder in sorted(scopes.values()):
+                _ = locks.enter_context(exclusive(folder.with_suffix(".lock")))
+            draft: PendingListDraft | NoPendingListDraft = NoPendingListDraft()
+            path = scope
+            draft_session = args.session
+            for draft_session, folder in scopes.items():
+                path, draft = _draft_for_reference(folder, reference, member)
+                if isinstance(draft, NoPendingListDraft):
+                    path, draft = _legacy_draft(address, draft_session, item_type, words, args.assignee, reference, member)
+                if isinstance(draft, PendingListDraft):
+                    break
             if isinstance(draft, NoPendingListDraft):
-                if title_refusal is not None:
-                    raise title_refusal
+                require_submitted_title(words, FILED_KINDS[item_type])
+                draft_session = args.session
                 if isinstance(member, producer_map.UnknownMember):
                     print(unknown_name(member, members))
                     return Outcome.UNKNOWN_NAME
@@ -1218,10 +1217,11 @@ def main(arguments: list[str] | None = None) -> int:
                                               and reply.fields.get("code") != "already_filed")
             if reply.status == 200 or refused:
                 path.unlink()
-                if path.parent == scope and not any(scope.iterdir()):
-                    scope.rmdir()
+                folder = scopes[draft_session]
+                if path.parent == folder and not any(folder.iterdir()):
+                    folder.rmdir()
             if reply.status == 200:
-                key = console_text.draft_key("new-item", args.session, draft.assignee, item_type)
+                key = console_text.draft_key("new-item", draft_session, draft.assignee, item_type)
                 console_text.clear_refusal(key)
         if reply.status != 200:
             print(f"new_item: {_server_error(reply)}", file=sys.stderr)

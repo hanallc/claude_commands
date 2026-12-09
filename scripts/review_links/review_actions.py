@@ -833,14 +833,16 @@ def _read_question_filing_fields(path: Path) -> dict[str, object]:
 def _question_filing_retry(saved: review_submissions.SavedSubmission, fields: dict[str, object],
                            members: staff.StaffSnapshot) -> review_submissions.ListFilingUnavailable:
     reason = "The saved question needs a current List keeper."
+    author_field = fields.get("author")
+    author = (staff.StaffId(author_field) if isinstance(author_field, str)
+              else review_submissions.NewItemAuthor.DECIDING_USER)
     match fields:
         case {"owner": str(owner), "producer": str(producer), "unit": str(unit), "source": str(source)}:
-            author = fields.get("author")
             return review_submissions.ListFilingUnavailable(reason, review_submissions.PendingProducerFiling(
-                staff.StaffId(owner), staff.StaffId(producer), unit, source,
-                staff.StaffId(author) if isinstance(author, str) else review_submissions.NewItemAuthor.DECIDING_USER))
+                staff.StaffId(owner), staff.StaffId(producer), unit, source, author))
         case {"assignee": str(assignee)}:
-            return review_submissions.ListFilingUnavailable(reason, review_submissions.list_command_assignee(assignee))
+            return review_submissions.ListFilingUnavailable(reason, review_submissions.PendingSelectedFiling(
+                review_submissions.list_command_assignee(assignee), author))
         case _:
             pass
     # Older fallback records saved only the reason. Read the assignment from the native question.
@@ -855,8 +857,8 @@ def _question_filing_retry(saved: review_submissions.SavedSubmission, fields: di
                   else "nate via New item")
         unit = assignee_row.name if assignee_row.kind == "unit" else ""
         return review_submissions.ListFilingUnavailable(reason, review_submissions.PendingProducerFiling(
-            assignee_row.id, recipient.id, unit, source))
-    return review_submissions.ListFilingUnavailable(reason)
+            assignee_row.id, recipient.id, unit, source, author))
+    return review_submissions.ListFilingUnavailable(reason, review_submissions.PendingSelectedFiling(author=author))
 
 
 def _refresh_studio_question_route(saved: review_submissions.SavedSubmission, reservation: Path,

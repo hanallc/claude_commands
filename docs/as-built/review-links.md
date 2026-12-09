@@ -1241,6 +1241,8 @@ With **Mockup first**, the hint says **You get a picture on the Mockups page bef
 The window files for nate and adds the mockup choice to the filed words and notices.
 `/new_item` adds **Mockup first** to nate's Bug or Enhancement unless his words say "no mockup".
 The command records a staff requester's name on the List. It adds no **Mockup first** line for that requester.
+An agent session with no staff row must use an explicit nate relay to file for nate.
+The command checks the previous draft scope and the native session before it creates a draft under the fixed staff ID.
 The text box has room for at least three lines.
 When the window shows **Mockup**, the text box stays below it.
 In a short window, the body scrolls as one area.

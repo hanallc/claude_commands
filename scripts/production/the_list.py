@@ -43,7 +43,7 @@ if __name__ == "__main__":
     # The CLI and decision recorder must use the same List classes.
     sys.modules["scripts.production.the_list"] = sys.modules[__name__]
 
-from scripts.agents import remote, worker_lifecycle
+from scripts.agents import remote, staff_record, worker_lifecycle
 from scripts.console_text import check as console_text
 from scripts.lib import conf, operation_deadline, process_group
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
@@ -2128,10 +2128,9 @@ def _record_marks(item: ListItem, marks: frozenset[ItemMark], moment: datetime, 
 def _requester(value: str) -> ListRequester:
     if value in RequestedBy:
         return RequestedBy(value)
-    try:
-        return staff.native_id(value)
-    except staff.StaffRefused:
-        raise ListError("invalid requester") from None
+    if staff_record.valid_staff_id(value):
+        return staff.StaffId(value)
+    raise ListError("invalid requester")
 
 
 def filing_requester(author: staff.StaffId, members: staff.StaffSnapshot) -> ListRequester:
@@ -4143,18 +4142,22 @@ def _new_item(number: int, title: str, owner: ItemOwner, keeper: staff.StaffId, 
 
 
 def _change_item(number: int, title: str, owner: staff.StaffId, review_key: str, source: str,
-                 kind: ItemType, route: ReportRoute) -> ListItem:
+                 kind: ItemType, route: ReportRoute, *, requested_by: ListRequester) -> ListItem:
     return _new_item(number, title, owner, route.keeper, source,
-                     {"producer": route.producer, "unit": route.unit, "item_type": kind}, reviews=(review_key,))
+                     {"producer": route.producer, "unit": route.unit, "item_type": kind},
+                     requested_by=requested_by, reviews=(review_key,))
 
 
 def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source: str,
+                    requester: staff.StaffId | list_exchange.Nate = list_exchange.Nate.USER,
                     kind: ItemType = ItemType.TASK) -> str:
     """Create the item and its change review link in one List write. A new change to check is a Task."""
-    route = report_route(owner, staff.authority_snapshot())
+    members = staff.authority_snapshot()
+    route = report_route(owner, members)
+    requested_by = RequestedBy.NATE if requester is list_exchange.Nate.USER else filing_requester(requester, members)
     store = _store(route.keeper)
     with _list_allocation(store):
-        item = _change_item(store.next_number(), title, owner, review_key, source, kind, route)
+        item = _change_item(store.next_number(), title, owner, review_key, source, kind, route, requested_by=requested_by)
         _require_active_producers((item.producer,), staff.authority_snapshot())
         with _assign_review_keys(store, item.id, item.reviews):
             store.reserve_number(item.number)
@@ -5161,7 +5164,7 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
         item = _save_linked_exchanges(store, row.item, changed.item)
     else:
         item = _save_new_exchanges(store, destination.number, title, owner, report_route(owner, members),
-                                   candidate, question_filing, closing_source=closing_source)
+                                   candidate, question_filing, members, closing_source=closing_source)
     saved = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
     confirmed = confirmed_exchanges(key, destination, saved)
     receipted = tuple(exchange for exchange in saved if exchange.exchange_id not in conflicts or exchange in confirmed)
@@ -5216,12 +5219,17 @@ def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem, 
 
 
 def _save_new_exchanges(store: record_store.NumberedRecords, number: int, title: str, owner: staff.StaffId,
-                        route: ReportRoute, exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling, *,
+                        route: ReportRoute, exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling,
+                        members: staff.StaffSnapshot, *,
                         closing_source: str) -> ListItem:
-    item = _new_item(number, title, owner, store.owner, PAGE_SOURCE, {"producer": route.producer, "unit": route.unit})
-    _require_active_producers((item.producer,), staff.authority_snapshot())
     first = exchanges[0]
     kind = native_question_kind(first)
+    requested_by: ListRequester = RequestedBy.NATE
+    if kind is QuestionItemKind.TO_NATE and (asker := _native_prompt(exchanges).asker) is not list_exchange.Nate.USER:
+        requested_by = filing_requester(asker, members)
+    item = _new_item(number, title, owner, store.owner, PAGE_SOURCE,
+                     {"producer": route.producer, "unit": route.unit}, requested_by=requested_by)
+    _require_active_producers((item.producer,), staff.authority_snapshot())
     origin = NativeQuestionItem(kind, first.source_key) if isinstance(kind, QuestionItemKind) else kind
     item = _with_filed_exchanges(replace(item, unread_since=NoTimestamp.UNSET), exchanges, filing, origin,
                                  closing_source=closing_source)
@@ -5378,58 +5386,6 @@ def finish_cli_investigation(path: Path, members: staff.StaffSnapshot) -> None:
     _ = investigation.file_on_list(path, lambda current: file_investigation_report(
         current, ReportKind.INVESTIGATION, members, route=review_submissions.NoListFiling(),
         reservation=NextNumber.AVAILABLE, source=f"{name} via investigation file"))
-
-
-_L2633_REQUESTER_REPAIR = {
-    "L2617": ("builds", "I479"), "L2618": ("builds", "I480"), "L2620": ("builds", "I481"),
-    "L2621": ("builds", "I482"), "L2622": ("builds", "I483"), "L2631": ("bob", ""), "L2633": ("bob", ""),
-}
-
-
-def repair_l2633_requesters(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: bool) -> None:
-    """Correct the seven List 2633 records and their native copies."""
-    store = _store(keeper)
-    bob = members.resolve_member_reference("bob")
-    builds = members.resolve_member_reference("builds")
-    if not isinstance(bob, staff.StaffRow) or not isinstance(builds, staff.StaffRow):
-        raise ListError("The repair needs one staff row each for bob and builds.")
-    requesters = {bob.name: bob.id, builds.name: builds.id}
-    suffix = "\n\n" + new_item_dialog.MOCKUP_FIRST
-    with investigation.recipient_locks(bob.id), store.locked():
-        planned: list[tuple[ListItem, str]] = []
-        for identity, (name, native) in _L2633_REQUESTER_REPAIR.items():
-            item = load(keeper, identity)
-            requester = requesters[name]
-            if not item.log:
-                raise ListError(f"{identity}: the Add log is missing")
-            added = item.log[0]
-            expected_source = {"nate via /new_item", "builds via /new_item"} if native else {"bob"}
-            if (item.requested_by not in (RequestedBy.NATE, requester) or added.source not in expected_source
-                    or not isinstance(added.what, FieldChange) or added.what.action != "Added"):
-                raise ListError(f"{identity}: the recorded filer changed")
-            report = item.report
-            if native:
-                if not isinstance(report, ListReport) or report.evidence_key != f"investigation/{bob.id}/{native}":
-                    raise ListError(f"{identity}: the investigation source changed")
-                _ = investigation.repair_list_source_mockup(bob.id, native,
-                    investigation.ListDestination(keeper, item.number), write=False)
-                report = replace(report, words=report.words.removesuffix(suffix))
-            elif isinstance(report, ListReport):
-                raise ListError(f"{identity}: the report changed")
-            fields = {**added.what.fields, "requested_by": requester}
-            added = replace(added, source=f"{name} via /new_item" if native else name,
-                            what=replace(added.what, fields=fields))
-            planned.append((replace(item, requested_by=requester, report=report,
-                                    latest_status=item.latest_status.removesuffix(suffix), log=(added, *item.log[1:])), native))
-        for item, native in planned:
-            if write:
-                with record_store.keep_file_on_error(store.path(item.id)):
-                    _save(store, item)
-                    if native:
-                        _ = investigation.repair_list_source_mockup(bob.id, native,
-                            investigation.ListDestination(keeper, item.number), write=True)
-            action = "Set" if write else "Would set"
-            print(f"{item.id}: {action} requester to {members.page_name(item.requested_by)}.")
 
 
 def move_review_bugs(members: staff.StaffSnapshot) -> list[investigation.ListDestination]:
@@ -8368,7 +8324,8 @@ def _require_separate_change_item(row: ScannedListRow, key: str) -> Path:
     path = change_backfill_item_path(row.keeper, item.id)
     if not isinstance(item.owner, UnassignedOwner) and isinstance(item.opened, datetime):
         route = ReportRoute(row.keeper, item.producer, item.unit)
-        initial = _change_item(item.number, item.title, item.owner, key, "change review", ItemType.TASK, route)
+        initial = _change_item(item.number, item.title, item.owner, key, "change review", ItemType.TASK, route,
+                               requested_by=item.requested_by)
         initial = replace(initial, opened=item.opened, updated=item.opened, unread_since=item.opened,
                           log=tuple(replace(entry, time=item.opened) for entry in initial.log))
         if item.log[:2] == initial.log:
@@ -8526,7 +8483,8 @@ def change_backfill_item_builders(owners: Iterable[staff.StaffId], keeper: staff
 
 def _prepare_change_backfill_item(number: int, title: str, key: str, kind: str, source: str, *,
                                   owner: staff.StaffId, route: ReportRoute) -> _PreparedChangeBackfillItem:
-    item = replace(_change_item(number, title, owner, key, source, ItemType(kind), route), unread_since=NoTimestamp.UNSET)
+    item = replace(_change_item(number, title, owner, key, source, ItemType(kind), route,
+                                requested_by=RequestedBy.NATE), unread_since=NoTimestamp.UNSET)
     return {"identity": item.id, "created": _time_text(item.opened), "text": change_backfill_item_text(item)}
 
 
@@ -11813,8 +11771,6 @@ def _parser(prog: str) -> argparse.ArgumentParser:
             _ = go.add_argument("--result", required=True, help="the result or refusal on one line")
     _ = commands.add_parser("move-review-bugs", help="move open Review bugs to the List")
     _ = commands.add_parser("move-review-waits", help="move Waiting and Validating Review records to the List")
-    requester_repair = commands.add_parser("repair-l2633-requesters", help="correct the seven List 2633 requester records")
-    _ = requester_repair.add_argument("--write", action="store_true", help="save the corrections")
     _ = commands.add_parser("model-move", help="dry run: say what the item model move changes; write nothing")
     type_move_command = commands.add_parser("type-move", help="give each item with no type its most likely type")
     _ = type_move_command.add_argument("--write", action="store_true", help="save the types; without it, write nothing")
@@ -12136,11 +12092,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         # Only morty updates every field of every item, in each keeper's folder.
         assigned_to = AllItems.INCLUDED if caller.id == morty else caller.id
-        if name == "repair-l2633-requesters":
-            if caller.id != morty:
-                raise ListError(f"only morty can run {name}")
-            repair_l2633_requesters(keeper, record, write=cast(bool, args.write))
-            return 0
         if name == "model-move":
             if caller.id != morty:
                 raise ListError(f"only morty can run {name}")

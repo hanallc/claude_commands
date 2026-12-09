@@ -198,7 +198,9 @@ An interrupted command with the same words resumes the filing until it prints th
 The owner or a parent in the staff chain can remove it. A parent supplies `--owner <staff ID>`.
 
 The List stores `nate`, `dwight`, or the fixed staff ID of the requester.
-Studio shows the name for a fixed staff ID. The Added log records the same requester.
+Studio shows the staff name as plain text. The Added log records the same requester.
+New change rows from a merge use the routed change owner. A manual change uses the staff caller when known.
+New staff question rows use the asker from the question record.
 The New item window files for nate. The New item command files for the current staff session unless it uses `--for-nate`.
 
 Run `the_list.py model-move` from the Morty session to see what the item model move (item 941) changes.

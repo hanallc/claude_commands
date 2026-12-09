@@ -18,7 +18,7 @@ from unittest.mock import patch
 from scripts.console_text.test_support import accepting_console_text, real_review_question, rewriting_reader
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
-from scripts.production import investigation, list_exchange, staff, the_list
+from scripts.production import investigation, list_exchange, repair_l2633_requesters, staff, the_list
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.review_links import change_page, new_item_dialog, reply_tokens, review_page, test_review_page
 
@@ -87,7 +87,8 @@ class InvestigationTests(unittest.TestCase):
     def test_requester_repair_removes_the_false_mockup_from_both_records(self) -> None:
         bob = replace(LIST_KEEPER, name="bob")
         builds = replace(RUNNER, name="builds")
-        members = staff.StaffSnapshot((bob, builds, OWNER))
+        morty = replace(OTHER, kind="producer", name="morty")
+        members = staff.StaffSnapshot((bob, builds, morty, OWNER))
         words = "Check the build result."
         wrong_words = f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"
         native = investigation.file(bob.id, "Check the build result", wrong_words, waiting_why="The build must finish.")
@@ -97,18 +98,23 @@ class InvestigationTests(unittest.TestCase):
             bob.id, report, native.title, owner=OWNER.id, producer=bob.id, unit=OWNER.name, source="nate via /new_item"))
         assert isinstance(saved.list_destination, investigation.ListDestination)
         identity = f"L{saved.list_destination.number}"
-        with (patch.object(the_list, "_L2633_REQUESTER_REPAIR", {identity: ("builds", native.id)}),
+        with (patch.object(repair_l2633_requesters, "RECORDS", {identity: ("builds", native.id)}),
+              patch.object(staff, "snapshot", return_value=members),
+              patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": morty.current_session}),
               redirect_stdout(io.StringIO())):
-            the_list.repair_l2633_requesters(bob.id, members, write=False)
+            self.assertEqual(repair_l2633_requesters.main([]), 0)
             self.assertEqual(the_list.load(bob.id, identity).requested_by, the_list.RequestedBy.NATE)
             self.assertEqual(investigation.load(bob.id, native.id).question, wrong_words)
-            the_list.repair_l2633_requesters(bob.id, members, write=True)
+            self.assertEqual(repair_l2633_requesters.main(["--write"]), 0)
             changed = the_list.load(bob.id, identity)
             self.assertEqual(changed.requested_by, builds.id)
             assert isinstance(changed.report, the_list.ListReport)
             self.assertEqual(changed.report.words, words)
             self.assertEqual(investigation.load(bob.id, native.id).question, words)
-            the_list.repair_l2633_requesters(bob.id, members, write=True)
+            list_path = the_list.folder(bob.id) / f"{identity}.md"
+            saved_times = (list_path.stat().st_mtime_ns, path.stat().st_mtime_ns)
+            self.assertEqual(repair_l2633_requesters.main(["--write"]), 0)
+            self.assertEqual((list_path.stat().st_mtime_ns, path.stat().st_mtime_ns), saved_times)
             self.assertEqual(the_list.load(bob.id, identity), changed)
 
     def test_answer_saves_a_refused_draft_in_its_simple_form(self) -> None:

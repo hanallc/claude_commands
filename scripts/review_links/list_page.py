@@ -654,7 +654,7 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
         requester = cast(the_list.ListRequester, value)
         if isinstance(requester, the_list.RequestedBy):
             return html.escape(requester)
-        return names.html(requester, owner_name(names.members, requester))
+        return html.escape(owner_name(names.members, requester))
     if field == "state":
         return html.escape(cast(str, value)) or "Not recorded"
     if field == "start_delay_hours":

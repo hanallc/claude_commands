@@ -1437,11 +1437,19 @@ class PendingProducerFiling:
 
 
 @dataclass(frozen=True)
+class PendingSelectedFiling:
+    """Keep the assignee and requester until the List route is available."""
+
+    assignee: ListCommandAssignee | ListWindowAssignee = ListWindowAssignee.RECIPIENT
+    author: staff.StaffId | NewItemAuthor = NewItemAuthor.DECIDING_USER
+
+
+@dataclass(frozen=True)
 class ListFilingUnavailable:
     """The List row has no producer that can take it."""
 
     reason: str
-    retry: ListCommandAssignee | ListWindowAssignee | PendingProducerFiling = ListWindowAssignee.RECIPIENT
+    retry: PendingSelectedFiling | PendingProducerFiling = PendingSelectedFiling()
 
 
 def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
@@ -1481,13 +1489,14 @@ def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
     return ListFilingUnavailable(f"{member.name} has no producer yet.")
 
 
-def _plan_list_filing(assignee: ListCommandAssignee | ListWindowAssignee, recipient: staff.StaffRow,
+def _plan_list_filing(filing: PendingSelectedFiling, recipient: staff.StaffRow,
                       members: staff.StaffSnapshot) -> ListFilingRoute | ListFilingUnavailable:
     from scripts.production import producer_map
 
     keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
     if keeper is None:
-        return ListFilingUnavailable("The List has no active producer.", assignee)
+        return ListFilingUnavailable("The List has no active producer.", filing)
+    assignee, author = filing.assignee, filing.author
     member = recipient
     source = "nate via New item"
     if isinstance(assignee, ListCommandAssignee):
@@ -1495,11 +1504,14 @@ def _plan_list_filing(assignee: ListCommandAssignee | ListWindowAssignee, recipi
         if (isinstance(member, producer_map.UnknownMember) or member.id != assignee.id
                 or recipient.id not in investigation.owner_chain(member.id, members)):
             raise SubmissionConflict("The List assignee or recipient changed. Run /new_item again.")
-        source = "nate via /new_item"
+        name = members.page_name(author, unavailable=author) if isinstance(author, str) else author.value
+        source = f"{name} via /new_item"
     producer = _list_filing_producer(member, members)
     if isinstance(producer, ListFilingUnavailable):
-        return replace(producer, retry=assignee)
+        return replace(producer, retry=filing)
     route = ListFilingRoute(keeper=keeper.id, owner=recipient.id, producer=producer.id, unit="", source=source)
+    if isinstance(author, str):
+        route["author"] = author
     if member.kind == "unit":
         route["unit_id"] = member.id
     return route
@@ -1564,7 +1576,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
                 staff.StaffId(owner), staff.StaffId(producer), unit, source, author))
         assignee = (list_command_assignee(values["assignee"]) if "assignee" in values
                     else ListWindowAssignee.RECIPIENT)
-        return ListFilingUnavailable(reason, assignee)
+        return ListFilingUnavailable(reason, PendingSelectedFiling(assignee, author))
     keeper, owner, producer = values.get("keeper"), values.get("owner"), values.get("producer")
     unit, source = values.get("unit"), values.get("source")
     if not (isinstance(keeper, str) and isinstance(owner, str) and isinstance(producer, str)
@@ -2904,7 +2916,10 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                     route = _plan_producer_filing(PendingProducerFiling(
                         member.id, recipient.id, unit, source, author.id if isinstance(author, staff.StaffRow) else author), current)
             elif list_page_request and isinstance(initial_delivery, InitialDelivery):
-                route = _plan_list_filing(initial_delivery.list_assignee, recipient, current)
+                author = initial_delivery.author
+                route = _plan_list_filing(PendingSelectedFiling(
+                    initial_delivery.list_assignee, author.id if isinstance(author, staff.StaffRow) else author),
+                    recipient, current)
             pending_file = folder / "pending.json"
             images = tuple(upload.reference for upload in uploads)
             proof = reply_tokens.mint()
@@ -2951,12 +2966,13 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                 elif isinstance(route, ListFilingUnavailable):
                     fields = {"unavailable": route.reason}
                     retry = route.retry
-                    if isinstance(retry, ListCommandAssignee):
-                        fields["assignee"] = retry.id
-                    elif isinstance(retry, PendingProducerFiling):
+                    if isinstance(retry, PendingSelectedFiling):
+                        if isinstance(retry.assignee, ListCommandAssignee):
+                            fields["assignee"] = retry.assignee.id
+                    else:
                         fields.update(owner=retry.owner, producer=retry.producer, unit=retry.unit, source=retry.source)
-                        if isinstance(retry.author, str):
-                            fields["author"] = retry.author
+                    if isinstance(retry.author, str):
+                        fields["author"] = retry.author
                     _write_request_file(folder / "list-filing.json", fields)
                 if isinstance(list_preview, RequestedListPreview) and isinstance(screenshot, new_item_dialog.PageScreenshot):
                     _write_request_file(folder / "list-preview.json",

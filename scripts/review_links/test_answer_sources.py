@@ -2816,6 +2816,9 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual((items[open_key].state, items[open_key].marks),
                          (the_list.ItemState.NEW, {the_list.ItemMark.NEEDS_ME}))
         self.assertIs(closed.question_kind, the_list.QuestionItemKind.TO_NATE)
+        for item in (closed, items[open_key]):
+            self.assertEqual(item.requested_by, ASKER.id)
+            self.assertEqual(next(the_list.log_field_changes(item))["requested_by"], ASKER.id)
         self.assertIs(closed.state, the_list.ItemState.CLOSED)
         self.assertEqual(closed.log[-1].what, the_list.FieldChange(
             "Closed", {"closing_words": "Closed when questions became items"}))
