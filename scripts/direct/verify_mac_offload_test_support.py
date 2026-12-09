@@ -1109,7 +1109,8 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             self.build_fixture()
         self.addCleanup(self.assert_nothing_outlives)
         admission = caller_admission(self, self.root, self.environment)
-        admission.configure(waiting_pass_seconds=0.25)
+        # A loaded gate host can hold one queue answer past the live 0.5 s; a slow answer is not this fixture's subject (List 2628).
+        admission.configure(waiting_pass_seconds=0.25, query_timeout_seconds=5)
 
         def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
             self.provider_observations.append(key)

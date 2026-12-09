@@ -1096,7 +1096,8 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
         try:
             if (publication.is_main_branch(production.merge_branch)
                     and isinstance(production.enrolled_main, production_doc.LegacyProduction)):
-                published = publication.publish_legacy_main(production.checkout, tip, publish_destinations)
+                published = publication.publish_legacy_main(production.checkout, tip, publish_destinations,
+                                                                 production.doc)
             else:
                 published = publication.publish(approval, production.checkout, production.merge_branch, tip, publish_destinations)
         except land_main.LandError as error:

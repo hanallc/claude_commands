@@ -40,6 +40,7 @@ from scripts.lint import memory_admit, sweep
 from scripts.lint.memory_test_support import config_environment, fake_memory_readings, write_config_fixture
 from scripts.production import change_review, gate, showrunners, staff, unit_lookup
 from scripts.production.checkpoint_gate import PromotionCiPolicy
+from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.staff_test_support import build_fixture_sessions, fixture_member, isolated_staff_file
 from scripts.production.cli_fixture import invoke_cli
 from scripts.test_times.gate_record import GateRunRecord
@@ -1057,6 +1058,8 @@ class MergeGateFixture(unittest.TestCase):
         self.write(doc, f"# p\n\n## Production Context\n\n- **Change review:** `{review}`\n")
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
             _ = fixture_member("showrunner", name="fixture-showrunner", doc=staff.LiveDoc(remote.local_machine(), doc))
+            # The fixture unit runs phase l2, so its change goes on List item L2.
+            _ = fixture_list_items(self.environment, 2)
         return review, doc
 
     def save_ci_receipt(self, tip: str, *, production: str = "quiet",

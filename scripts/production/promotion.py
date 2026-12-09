@@ -183,9 +183,19 @@ def push_checkpoint(production: production_doc.ProductionDocument, tip: str, *, 
     source, branch = production.checkout, production.merge_branch
     if is_main_branch(branch) and isinstance(production.enrolled_main, production_doc.LegacyProduction):
         with main_push_lock.main_push_lock(source):
+            add_before_direct_main(production, tip)
             _push_exact(source, tip, "refs/heads/main", run_push)
     else:
         push_integration(source, tip, branch, run_push=run_push)
+
+
+def add_before_direct_main(production: production_doc.ProductionDocument, tip: str) -> None:
+    """List 2607 (Opus read point 2): a legacy production that pushes main itself adds its changes first.
+
+    Call it inside the main push lock, before the push. Other productions push no main here.
+    """
+    if not integration_push_script(production):
+        add_changes(production.checkout, production.doc, "main", tip)
 
 
 def publish_waiting_rows(source: Path) -> None:
@@ -198,22 +208,41 @@ def publish_waiting_rows(source: Path) -> None:
         checkpoint_gate.report("settings", "warning" if published.failed else "ok", "; ".join(published.lines))
 
 
+def add_changes(source: Path, document: Path, branch: str, tip: str,
+                record: staff.StaffSnapshot | None = None) -> None:
+    """List 2607: add each change to its item before main moves; a change not added stops the push."""
+    from scripts.production import change_review
+
+    try:
+        added = change_review.add_changes(source, document, branch, tip, record)
+    except (change_review.ChangeReviewError, OSError, UnicodeError) as error:
+        raise checkpoint_gate.Stop("promote", "failed", str(error),
+                                   "repair the change list, then rerun this checkpoint; main did not move") from error
+    if added:
+        checkpoint_gate.report("changes", "ok", f"{len(added)} change(s) added to their items before main moved")
+
+
 def publish(approval: PromotionApproval, source: Path, branch: str, tip: str,
-                    destinations: Callable[[ApprovedPromotion], None]) -> PublishedMain:
+                    destinations: Callable[[ApprovedPromotion], None], *,
+                    record: staff.StaffSnapshot | None = None) -> PublishedMain:
     """Return the approved SHA after the destinations publish it."""
     with main_push_lock.main_push_lock(source):
         require_exact_commit(source, tip)
         require_approval(source, branch, tip, approval)
+        if not isinstance(approval, FastTrackInstall):
+            add_changes(source, approval.document, branch, tip, record)
         destinations(ApprovedPromotion(tip))
         publish_waiting_rows(source)
         return PublishedMain(tip)
 
 
 def publish_legacy_main(source: Path, tip: str,
-                                destinations: Callable[[ApprovedPromotion], None]) -> PublishedMain:
+                                destinations: Callable[[ApprovedPromotion], None], document: Path, *,
+                                record: staff.StaffSnapshot | None = None) -> PublishedMain:
     """Complete publication for the legacy direct-main production."""
     with main_push_lock.main_push_lock(source):
         require_exact_commit(source, tip)
+        add_changes(source, document, "main", tip, record)
         destinations(ApprovedPromotion(tip))
         publish_waiting_rows(source)
         return PublishedMain(tip)
