@@ -12,8 +12,11 @@ import json
 import io
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 from types import SimpleNamespace
 from typing import cast, final, override
 from zoneinfo import ZoneInfo
@@ -133,6 +136,29 @@ class ProductionPublicationBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(checkpoint_gate.Stop, "main did not move"):
                 promotion.push_checkpoint(legacy, "a" * 40, run_push=mock.Mock())
             exact.assert_not_called()
+
+
+@final
+class AddChangesTimeLimitTests(unittest.TestCase):
+    def test_an_add_that_waits_past_the_limit_stops_the_push_and_restores_the_alarm(self) -> None:
+        previous = signal.getsignal(signal.SIGALRM)
+        with tempfile.TemporaryDirectory() as folder:
+            _ = (Path(folder) / "merge_checkpoint.conf").write_text("# whole: 1..\nreview_publication_timeout_seconds=1\n")
+
+            def blocked(*_arguments: object) -> list[str]:
+                time.sleep(TEST_HANG_GUARD_SECS)
+                return []
+
+            started = time.monotonic()
+            with (mock.patch.dict(os.environ, {"CONF_DIR": folder}),
+                  mock.patch.object(change_review, "add_changes", side_effect=blocked),
+                  self.assertRaises(checkpoint_gate.Stop) as stopped):
+                promotion.add_changes(Path(folder), Path(folder) / "doc.md", "main", "0" * 40)
+        self.assertLess(time.monotonic() - started, TEST_HANG_GUARD_SECS)
+        self.assertIn("more than 1 seconds", stopped.exception.detail)
+        self.assertIn("main did not move", stopped.exception.message)
+        self.assertIs(signal.getsignal(signal.SIGALRM), previous)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
 
 
 @final
