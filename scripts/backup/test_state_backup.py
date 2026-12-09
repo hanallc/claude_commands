@@ -25,6 +25,7 @@ from unittest.mock import patch
 from scripts.accounts import accounts, moves, pane_moves, role_map, unit_watchdog
 from scripts.agents import catch_up, pane_record, remote, restart, stop_resume
 from scripts.agents.stop_results import ClaudeUp, shutdown_state_root
+from scripts.aws_target import ledger
 from scripts.backup import state_backup, state_backup_peer
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
 from scripts.direct import pass_record, phase_reservation, progress_history
@@ -328,6 +329,53 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
             self.assertTrue(evidence_stage.is_file())
             self.assertEqual(set(self.backup()["manifest"]["files"]), {"paired-trials/a/b/result.json"})
         self.assertFalse(self.send_log.exists())
+
+    def put_split_ledger(self) -> tuple[str, bytes]:
+        content = b'{"version": 2}\n'
+        digest = sha256(content).hexdigest()
+        name = f'cost-ledger-history-{digest}.json'
+        self.put(name, content)
+        positions: dict[str, list[int]] = {key: [] for key in ('gate_reservations', 'compute_requests', 'hana_compute',
+                                                               'hana_storage', 'hana_attempts', 'gpu_closure_copies')}
+        document = {'version': 2, 'closed_history': {'sha256': digest, 'active_positions': positions}}
+        self.put('cost-ledger.json', json.dumps(document).encode())
+        return name, content
+
+    def allow_split_ledger(self) -> None:
+        self.replace_setting('state_backup.conf', 'include.patterns = cost-ledger.json',
+            f'include.patterns = cost-ledger.json {ledger.LEDGER_HISTORY_PATTERN} {ledger.LEDGER_MONTH_PATTERN}')
+
+    def test_backup_requires_patterns_and_copies_the_referenced_history(self) -> None:
+        name, content = self.put_split_ledger()
+        self.put(ledger.LEDGER_MONTH_PATTERN, b'{}\n')
+        self.put(f'cost-ledger-history-{"0" * 64}.json', b'unreferenced')
+        result = self.command('run')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('outside the backup patterns', result.stderr)
+        self.allow_split_ledger()
+
+        last = self.backup()
+        self.assertEqual(set(last['manifest']['files']), {'cost-ledger.json', name, ledger.LEDGER_MONTH_PATTERN})
+        destination = self.root / 'restore'
+        result = self.command('restore', str(self.mac_folder / last['archive']), '--into', str(destination))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((destination / name).read_bytes(), content)
+
+    def test_restore_rejects_an_incomplete_or_mismatched_ledger(self) -> None:
+        name, _ = self.put_split_ledger()
+        for include_history in (False, True):
+            with self.subTest(include_history=include_history):
+                archive = self.root / 'split.tar.gz'
+                with tarfile.open(archive, 'w:gz') as bundle:
+                    bundle.add(self.source / 'cost-ledger.json', arcname='cost-ledger.json')
+                    if include_history:
+                        bundle.addfile(tarfile.TarInfo(name), BytesIO())
+                self.write_checksum(archive)
+                destination = self.root / 'restore'
+                result = self.command('restore', str(archive), '--into', str(destination))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('cost ledger history', result.stderr)
+                self.assertFalse(destination.exists())
 
     def test_second_run_is_unchanged_and_status_lists_last_copy(self) -> None:
         # The empty status starts the script itself, so the command line start keeps its test.

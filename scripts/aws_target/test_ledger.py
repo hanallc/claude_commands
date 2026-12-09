@@ -137,12 +137,91 @@ class LedgerTests(CostFixture):
         settings = config.read_settings(self.settings)
         self.assertTrue(self.book.migrate_history(settings, now))
         self.assertEqual(self.book.recheck_gate_booking(self.settings, booking.attempt, now), '')
+        history, = self.state.glob(ledger.LEDGER_HISTORY_PATTERN)
+        history_version = history.stat().st_ino
+        month = self.state / ledger.LEDGER_MONTH_PATTERN
+        previous = month.read_bytes()
 
         self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', now, self.start, day_end,
             Decimal(10), Decimal(0), Decimal(0), (ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge',
                 Decimal(10), Decimal(24)),)))
 
+        _ = self.book.saved_charges(self.settings)
+        self.assertNotEqual(month.read_bytes(), previous)
+        data = ledger.mapping(ledger.mapping(cast(object, json.loads(month.read_bytes())))['data'])
+        self.assertGreaterEqual(Decimal(ledger.text(data, 'usd')), Decimal(10))
         self.assertEqual(self.book.recheck_gate_booking(self.settings, booking.attempt, now), 'monthly_limit')
+        self.assertEqual(list(self.state.glob(ledger.LEDGER_HISTORY_PATTERN)), [history])
+        self.assertEqual(history.stat().st_ino, history_version)
+
+    def test_split_launch_preserves_history_when_it_closes_a_booking(self) -> None:
+        day_end = self.start + 86400
+        now = day_end + 120
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '1', 'monthly_limit_usd': '5'})
+        booking = ledger.GateReservation('open', day_end - 60, now + 3600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(booking)
+        settings = config.read_settings(self.settings)
+        self.assertTrue(self.book.migrate_history(settings, now))
+        history, = self.state.glob(ledger.LEDGER_HISTORY_PATTERN)
+        original = history.stat().st_ino
+        with self.book.gate_launch_transaction(booking.attempt, booking.region) as launch:
+            launch.close_gate(booking.attempt, now)
+        self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateAttemptEnded)
+        self.assertEqual(self.book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent(now))
+        self.assertEqual(list(self.state.glob(ledger.LEDGER_HISTORY_PATTERN)), [history])
+        self.assertEqual(history.stat().st_ino, original)
+
+    def test_split_ledger_updates_cached_cost_when_a_box_ends(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        now = self.start + 86400
+        booking = ledger.GateReservation('ending', self.start, now + 60, Decimal(1), Decimal(0),
+                                         ledger.GateRunning('i-ending'), 'm7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(booking)
+        self.assertTrue(self.book.migrate_history(config.read_settings(self.settings), now))
+        path = self.state / ledger.LEDGER_MONTH_PATTERN
+        before = path.read_bytes()
+        self.book.resolve_gate(booking.attempt, ledger.GateTerminated(now, 'i-ending'))
+        self.assertNotEqual(path.read_bytes(), before)
+        self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateAttemptEnded)
+
+    def test_account_refresh_keeps_live_migration_disabled(self) -> None:
+        self.inventory(self.start)
+        now = self.start + 120
+        _ = self.book.refresh_charges(self.settings, now, lambda _first, _last: ())
+        self.assertEqual(list(self.state.glob(ledger.LEDGER_HISTORY_PATTERN)), [])
+        with mock.patch.object(ledger, 'ENABLE_LIVE_LEDGER_HISTORY', True):
+            _ = self.book.refresh_charges(self.settings, now, lambda _first, _last: ())
+        self.assertEqual(len(list(self.state.glob(ledger.LEDGER_HISTORY_PATTERN))), 1)
+
+    def test_closed_month_preserves_cap_after_a_gate_crosses_midnight(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'America/New_York')
+        self.costs({'daily_limit_usd': '100', 'monthly_limit_usd': '.5'})
+        day_end = self.start + 86400
+        now = day_end + 120
+        open_gate = ledger.GateReservation('open', day_end - 1800, now + 3600, Decimal('.25'), Decimal(0),
+                                           instance_type='m7a.4xlarge', region='us-east-2')
+        closed = replace(open_gate, attempt='closed', at=self.start, state=ledger.GateTerminated(day_end - 1, 'i-closed'),
+                         usd_per_hour=Decimal('.1'))
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((open_gate, closed))
+        before = self.book.recheck_gate_booking(self.settings, open_gate.attempt, now)
+        settings = config.read_settings(self.settings)
+        self.assertTrue(self.book.migrate_history(settings, now))
+        self.assertEqual(before, 'monthly_limit')
+        self.assertEqual(self.book.recheck_gate_booking(self.settings, open_gate.attempt, now), before)
+        cache = self.state / ledger.LEDGER_MONTH_PATTERN
+        _ = cache.write_text('{}')
+        self.assertEqual(self.book.recheck_gate_booking(self.settings, open_gate.attempt, now), before)
 
     def test_gate_lock_times_measure_wait_and_hold_through_a_failed_step(self) -> None:
         samples: list[ledger.GateCostLedgerLock] = []

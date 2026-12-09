@@ -30,6 +30,7 @@ from typing import BinaryIO, Literal, NotRequired, TypedDict, cast
 import zlib
 
 from scripts.alerts import switch
+from scripts.aws_target import ledger
 from scripts.build_targets import target_config
 from scripts.lib import conf, file_lock
 from scripts.lib.atomic_file import sync_folder, temporary_target
@@ -203,6 +204,49 @@ def stage_file(source: BinaryIO, output: BinaryIO, relative: PurePosixPath) -> s
     return digest.hexdigest()
 
 
+def ledger_asset(folder: Path) -> tuple[str, str] | None:
+    try:
+        document = cast(object, json.loads((folder / 'cost-ledger.json').read_bytes()))
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    try:
+        return ledger.ledger_history_asset(cast(dict[str, object], document))
+    except (ValueError, KeyError, TypeError) as error:
+        raise BackupRefused('The cost ledger has an invalid history reference') from error
+
+
+def stage_named_file(staged_files: Path, directory: int, relative: PurePosixPath) -> str:
+    descriptor = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(descriptor, 'rb') as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise BackupRefused(f'{str(relative)!r} changed file type during the copy')
+        staged = staged_files / relative
+        staged.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with private_file(staged) as output:
+            return stage_file(file, output, relative)
+
+
+def stage_ledger_assets(settings: BackupSettings, source: int, staged: Path, manifest: BackupManifest) -> None:
+    history = ledger_asset(staged)
+    if history is None:
+        return
+    name, digest = history
+    for asset in (name, ledger.LEDGER_MONTH_PATTERN):
+        relative = PurePosixPath(asset)
+        if (not any(matches(relative.parts, pattern) for pattern in settings.include)
+                or any(matches(relative.parts, pattern) for pattern in settings.exclude)):
+            raise BackupRefused(f'{asset} is required by the cost ledger but is outside the backup patterns')
+        try:
+            manifest['files'][asset] = stage_named_file(staged, source, relative)
+        except FileNotFoundError as error:
+            if asset == name:
+                raise BackupRefused('The cost ledger history is missing') from error
+    if manifest['files'][name] != digest:
+        raise BackupRefused('The cost ledger history does not match its manifest')
+
+
 def snapshot(settings: BackupSettings, staged_files: Path) -> BackupManifest:
     """Check and hash the same bytes that the archive will contain."""
     manifest: BackupManifest = {"files": {}}
@@ -218,20 +262,17 @@ def snapshot(settings: BackupSettings, staged_files: Path) -> BackupManifest:
             ]
             for name in names:
                 relative = PurePosixPath(folder, name)
+                if len(relative.parts) == 1 and (fnmatchcase(name, ledger.LEDGER_HISTORY_PATTERN)
+                                                or name == ledger.LEDGER_MONTH_PATTERN):
+                    continue
                 if (temporary_target(name) is not None
                         or not any(matches(relative.parts, pattern) for pattern in settings.include)
                         or any(matches(relative.parts, pattern) for pattern in settings.exclude)):
                     continue
                 if not stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
                     continue
-                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-                with os.fdopen(descriptor, "rb") as file:
-                    if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                        raise BackupRefused(f"{str(relative)!r} changed file type during the copy")
-                    staged = staged_files / relative
-                    staged.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    with private_file(staged) as output:
-                        manifest["files"][relative.as_posix()] = stage_file(file, output, relative)
+                manifest['files'][relative.as_posix()] = stage_named_file(staged_files, directory, relative)
+        stage_ledger_assets(settings, source, staged_files, manifest)
     finally:
         os.close(source)
     return manifest
@@ -404,6 +445,15 @@ def restore(archive: Path, destination: Path, source: Path) -> None:
             stage = Path(temporary) / "files"
             stage.mkdir(mode=0o700)
             extract_archive(data, stage)
+            history = ledger_asset(stage)
+            if history is not None:
+                name, digest = history
+                try:
+                    with (stage / name).open('rb') as file:
+                        if file_digest(file, 'sha256').hexdigest() != digest:
+                            raise BackupRefused('The cost ledger history does not match its manifest')
+                except FileNotFoundError as error:
+                    raise BackupRefused('The cost ledger history is missing') from error
             os.rename(stage, destination)
 
 
