@@ -256,6 +256,22 @@ The refusal names the fix: the `- **Change review:**` line and a root showrunner
 A repeated call adds nothing.
 Push again after it.
 
+## Backfill delivery records
+
+A merge to main from before the delivery records has no record, so it gets no entry.
+Rehearse the backfill first. It lists each record it would save and saves nothing:
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/merge_records.py backfill --since <date> --repo <checkout>
+```
+
+Each line gives the kind, the commit, its subject, the items and the commit count.
+`foreign:` names a commit whose own item trailer names another item.
+`fast-track:` names a fast-track commit inside another delivery; the fast track is also its own delivery.
+`refused:` names a delivery that names no List item, or an item that is not on the List.
+Read the flagged lines, then run the same command with `--write` to save the records.
+A delivery that already has a record is not listed.
+
 ## edit
 
 To rewrite a row still to review, such as one that lacks where to try it or

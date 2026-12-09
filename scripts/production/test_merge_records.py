@@ -135,6 +135,38 @@ class MergeRecordTests(unittest.TestCase):
         self.assertEqual((found.deliveries, found.tunes, found.tools), (4, 2, 1))
         self.assertEqual([row.commit for row in found.missing], [fast])
 
+    def test_the_backfill_rehearsal_lists_foreign_and_fast_track_commits_and_saves_nothing(self) -> None:
+        """List 2607 tip 3: merges from before the records get theirs; the rehearsal shows each one first."""
+        _ = self.git("checkout", "-q", "-b", "unit-l12")
+        own = self.commit("own.txt", "own work")
+        foreign = self.commit("foreign.txt", "other work\n\nChange-Review-Item: L14")
+        fast = self.commit("fast.txt", "fast-track(beta): List 13 fix")
+        _ = self.git("checkout", "-q", "main")
+        _ = self.git("merge", "-q", "--no-ff", "-m", f"Merge alpha phase l12 ({fast[:7]}) into main", fast)
+        merge = self.git("rev-parse", "HEAD")
+        plain = self.commit("plain.txt", "plain work")
+        rehearsal = merge_records.backfill(self.repo, "2000-01-01", write=False, branch="main")
+        self.assertEqual(merge_records.records(), [])
+        by_commit = {row.delivery.commit: row for row in rehearsal}
+        # A fast track on a unit branch is its own delivery too, so the rehearsal shows it twice.
+        self.assertEqual(set(by_commit), {merge, fast, plain})
+        self.assertEqual(([record.item for record in by_commit[fast].records], by_commit[fast].fast_tracks), (["L13"], ()))
+        planned = by_commit[merge]
+        self.assertEqual([record.item for record in planned.records], ["L12"])
+        self.assertEqual([sha for sha, _ in planned.records[0].commits], [own, foreign, fast])
+        # The fast track names List 13, so it is foreign to L12 too.
+        self.assertEqual((planned.foreign, planned.fast_tracks), ((foreign, fast), (fast,)))
+        self.assertIn("names no List item", by_commit[plain].refused)
+        report = merge_records.backfill_report(rehearsal, write=False)
+        self.assertIn(f"foreign: {foreign[:10]} {fast[:10]}\tfast-track: {fast[:10]}", report[[row.delivery.commit for row in rehearsal].index(merge)])
+        self.assertEqual(report[-1], "3 delivery(s) with no record: would save 2 record(s); 1 refused; "
+                         + "1 with foreign or fast-track commits")
+        written = merge_records.backfill(self.repo, "2000-01-01", write=True, branch="main")
+        self.assertEqual(sorted((record.item, record.merge) for record in merge_records.records()), [("L12", merge), ("L13", fast)])
+        self.assertEqual(written, rehearsal)
+        self.assertEqual([row.delivery.commit for row in merge_records.backfill(self.repo, "2000-01-01", write=False,
+                                                                               branch="main")], [plain])
+
     def test_a_tool_subject_is_a_tool_commit_only_on_the_files_of_its_tool(self) -> None:
         _ = self.commit("docs/plans/example.md", "production(example): record the phase")
         code = self.commit("scripts/example.py", "production(example): fix the gate")
