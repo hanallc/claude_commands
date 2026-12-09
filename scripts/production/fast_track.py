@@ -723,12 +723,14 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
     # Only a push loads the copy, gate and land code; --pending and --mark-reviewed start without it.
     from scripts.copies import copies
     from scripts.lib import land_main, main_push_lock
-    from scripts.production import change_review, checkpoint_gate
+    from scripts.production import change_review, checkpoint_gate, merge_records
 
     message = f"fast-track({unit}): {why}\n\nFast-Track: {unit}"
     work_item = change_review.fast_track_work_item(why)
     if isinstance(work_item, change_review.WorkListItem):
         message += f"\n{change_review.WORK_ITEM_TRAILER}: {work_item.identity}"
+    elif not change_review.named_work_items((), (why,)):
+        raise Refused(merge_records.refusal(merge_records.DeliveryKind.FAST_TRACK, "this patch"))
     patch = selection.patch
     digest = hashlib.sha256(patch).hexdigest()
     with build_folders.tool_folder("fast-track") as temporary:
@@ -749,6 +751,11 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
                 fast_check(copy, paths, config)
                 _ = runner.git(copy, *identity, "commit", "-m", message)
                 commit = runner.git(copy, "rev-parse", "HEAD").strip()
+                try:
+                    _ = merge_records.record_delivery(copy, merge_records.DeliveryKind.FAST_TRACK, commit, base, commit,
+                                                      "main", subject=message)
+                except merge_records.MergeRecordRefused as error:
+                    raise Refused(str(error)) from error
                 row = PushRecord(patch_sha256=digest, unit=unit, commit=commit, why=why,
                                  time=datetime.now(UTC).isoformat(), review="pending", repo=str(repo),
                                  paths=paths, review_pass="")

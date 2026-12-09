@@ -55,10 +55,30 @@ from scripts.production.development_roles import is_test_role
 if TYPE_CHECKING:
     from scripts.lib import lock_holder
     import argparse
-    from scripts.accounts import role_map
 
 StaffId = NewType("StaffId", str)
 PAUSE_MESSAGE_KINDS: tuple[Kind, ...] = ("unit", "showrunner", "producer")
+
+
+class Duty(StrEnum):
+    SCRATCH_FOLDER_CLEANER = "scratch-folder-cleaner"
+    SIMPLIFY_REPORTS = "simplify-reports"
+    AWS_COST_CHANGES = "aws-cost-changes"
+    AWS_NOTICES = "aws-notices"
+    BACKUP_ALERTS = "backup-alerts"
+    PROMPT_LEDGER_ALERTS = "prompt-ledger-alerts"
+    UNROUTED_ALERTS = "unrouted-alerts"
+    MESSAGE_OWNER_NOTICES = "message-owner-notices"
+    UNIT_ANOMALIES = "unit-anomalies"
+    SHOWRUNNER_FAULTS = "showrunner-faults"
+    SETTINGS_KEY_NOTICES = "settings-key-notices"
+    AWS_SPENDING_GUARD_ALERTS = "aws-spending-guard-alerts"
+    VAULT_SAVE_ALERTS = "vault-save-alerts"
+
+
+@dataclass(frozen=True)
+class NoDutyHolder:
+    """No current staff row holds the duty."""
 
 
 @dataclass(frozen=True)
@@ -908,6 +928,8 @@ class StaffRow:
     clone_of: ProducerClone | NotAClone = field(default_factory=NotAClone, kw_only=True)
     design_claim: DesignWorkerClaim | NoDesignWorkerClaim = field(default=NO_DESIGN_WORKER_CLAIM, kw_only=True)
     code_mode: CodeMode | NoCodeMode = field(default_factory=NoCodeMode, kw_only=True)
+    duties: tuple[Duty, ...] = field(default=(), kw_only=True)
+    unknown_duties: tuple[str, ...] = field(default=(), kw_only=True)
     former_names: tuple[str, ...] = field(default=(), kw_only=True)
     ownership: RecordedOwnership | LegacyOwnership = field(default_factory=LegacyOwnership, kw_only=True)
     owner_receipts: tuple[OwnerReceipt, ...] = field(default=(), kw_only=True)
@@ -981,6 +1003,8 @@ class StaffRow:
             if self.kind not in {"unit", "showrunner"}:
                 raise StaffRefused(f"{self.kind} cannot hold code_mode")
             value["code_mode"] = True
+        if self.duties or self.unknown_duties:
+            value["duties"] = [*(duty.value for duty in self.duties), *self.unknown_duties]
         if self.former_names:
             value["former_names"] = list(self.former_names)
         if isinstance(self.ownership, RecordedOwnership):
@@ -1017,6 +1041,19 @@ class StaffRow:
         parsed_home = SessionHome(Path(home)) if isinstance(home, str) and Path(home).is_absolute() else HomeUnknown()
         known_fields = {"id", "kind", "name", "parent", "current_session", "worktree", "doc", "paused", "exited", "run", "unit_type"}
         known_fields.update(("top_item", "top_item_revision", "priority_generation", "resume_pending", "former_names"))
+        known_fields.add("duties")
+        raw_duties = fields.get("duties", [])
+        if not isinstance(raw_duties, list):
+            raise StaffUnreadable(f"{name}: duties must be a list")
+        duties: list[Duty] = []
+        unknown_duties: list[str] = []
+        for duty_name in cast(list[object], raw_duties):
+            if not isinstance(duty_name, str):
+                raise StaffUnreadable(f"{name}: duties must be a list of strings")
+            try:
+                duties.append(Duty(duty_name))
+            except ValueError:
+                unknown_duties.append(duty_name)
         design_claim: DesignWorkerClaim | NoDesignWorkerClaim = NO_DESIGN_WORKER_CLAIM
         if "design_claim" in fields:
             design_claim = DesignWorkerClaim.parse(cast(str, fields["design_claim"]))
@@ -1090,6 +1127,7 @@ class StaffRow:
                    resume_pending=ResumePending.from_json(fields["resume_pending"])
                    if "resume_pending" in fields else NoPendingResume(),
                    clone_of=clone_of, design_claim=design_claim, showrunner_log=showrunner_log, code_mode=code_mode,
+                   duties=tuple(duties), unknown_duties=tuple(unknown_duties),
                    ownership=ownership, owner_receipts=receipts, job_binding=binding, delivery_receipts=deliveries,
                    delivery_settlements=settlements, pending_deliveries=pending_deliveries,
                    former_names=tuple(checked.get("former_names", ())), unknown_fields=_unknown_fields(fields, known_fields))
@@ -1498,12 +1536,39 @@ class StaffSnapshot:
                 and (parent is None or row.parent == ReportsTo(parent))]
 
 
+def _current_staff_row(row: StaffRow) -> bool:
+    return (not row.awaits_legacy_removal and not isinstance(row.worktree, RemovedWorktree)
+            and not isinstance(row.doc, WrappedDoc))
+
+
 def active(record: StaffSnapshot, kind: Kind) -> tuple[StaffRow, ...]:
     """Current members; raw identity and history readers keep using the snapshot."""
-    return tuple(row for row in record.rows if row.kind == kind
-                 and not row.awaits_legacy_removal
-                 and not isinstance(row.worktree, RemovedWorktree)
-                 and not isinstance(row.doc, WrappedDoc))
+    return tuple(row for row in record.rows if row.kind == kind and _current_staff_row(row))
+
+
+def duty_holder(record: StaffSnapshot, duty: Duty) -> StaffRow | NoDutyHolder:
+    """Find the current holder and refuse a record with two holders."""
+    holders = [row for row in record.rows if duty in row.duties and _current_staff_row(row)]
+    if len(holders) > 1:
+        raise StaffRefused(f"{duty}: several current staff rows hold the duty: {', '.join(row.name for row in holders)}")
+    return holders[0] if holders else NoDutyHolder()
+
+
+def require_duty_holder(record: StaffSnapshot, duty: Duty) -> StaffRow:
+    """Require a current holder for the duty."""
+    holder = duty_holder(record, duty)
+    if isinstance(holder, NoDutyHolder):
+        raise StaffRefused(f"No staff row holds {duty}.")
+    return holder
+
+
+def showrunner_owner(reference: str, record: StaffSnapshot | None = None) -> StaffRow:
+    """Find the showrunner row for a staff ID or production name."""
+    record = record if record is not None else snapshot()
+    for row in record.find(kind="showrunner"):
+        if row.id == reference or row.name == reference:
+            return row
+    raise ValueError(f"{reference}: no showrunner staff row")
 
 
 @dataclass
@@ -2214,6 +2279,10 @@ def _require_available_current_name(name: str, other_rows: Iterable[StaffRow]) -
 
 def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = ()) -> None:
     """Check the complete proposed graph before any bytes are replaced."""
+    if any(row.duties for row in rows):
+        record = StaffSnapshot(tuple(rows))
+        for duty in Duty:
+            _ = duty_holder(record, duty)
     indexed: dict[StaffId, StaffRow] = {}
     unknown = {cast(str, row["id"]) for row in unknown_rows}
     sessions = {cast(str, row.get("current_session", row["id"])) for row in unknown_rows}
@@ -2782,70 +2851,18 @@ def _authority_snapshot_over_ssh() -> StaffSnapshot:
     return replace(_snapshot_value({"completeness": StaffCompleteness.INCOMPLETE, **fields}), production=True)
 
 
-@dataclass(frozen=True)
-class PeerStatusAuthority:
-    membership: StaffSnapshot
-    accounts: role_map.RoleMap
-
-    def encode(self) -> str:
-        from scripts.accounts import role_map
-
-        return json.dumps({
-            "staff": self.membership.encode(),
-            "role_map": role_map.encode_role_map(self.accounts),
-        })
+def provides_peer_authority() -> bool:
+    """Return whether this process owns the production staff record."""
+    return not _file_override() and is_owner()
 
 
-@dataclass(frozen=True)
-class ReadStatusAuthority:
-    """Read staff and roles from their authorities during status."""
-
-
-def peer_status_authority() -> PeerStatusAuthority | ReadStatusAuthority:
-    """Supply staff and roles from the production staff owner."""
-    from scripts.accounts import role_map
-
-    if _file_override() or not is_owner():
-        return ReadStatusAuthority()
-    try:
-        roles = role_map.read_role_map()
-    except role_map.RoleMapUnavailable:
-        return ReadStatusAuthority()
-    return PeerStatusAuthority(authority_snapshot(), roles)
-
-
-def decode_peer_status_authority(text: str) -> PeerStatusAuthority | ReadStatusAuthority:
-    """Decode the peer's staff and roles together."""
-    from scripts.accounts import role_map
-
-    try:
-        value = _decode(text)
-        if not isinstance(value, dict):
-            return ReadStatusAuthority()
-        document = cast(dict[str, object], value)
-        membership, roles = document.get("staff"), document.get("role_map")
-        if not isinstance(membership, str) or not isinstance(roles, str):
-            return ReadStatusAuthority()
-        accounts = role_map.decode_role_map_strict(roles)
-        fields = _record_fields(membership)
-        record = _snapshot_value(fields)
-    except (OSError, ValueError, RecursionError):
-        return ReadStatusAuthority()
+def decode_authority_snapshot(text: str) -> StaffSnapshot:
+    """Read a peer snapshot and reject records with parse anomalies."""
+    fields = _record_fields(text)
+    record = _snapshot_value(fields)
     if not _clean_parse(fields, record):
-        return ReadStatusAuthority()
-    return PeerStatusAuthority(replace(record, production=True), accounts)
-
-
-@contextmanager
-def status_authority(reading: PeerStatusAuthority | ReadStatusAuthority) -> Generator[None]:
-    """Use the supplied staff and roles for this status command."""
-    from scripts.accounts import role_map
-
-    with ExitStack() as scope:
-        if isinstance(reading, PeerStatusAuthority):
-            _ = scope.enter_context(supplied_snapshot(reading.membership))
-            _ = scope.enter_context(role_map.supplied_role_map(reading.accounts))
-        yield
+        raise StaffUnreadable("peer staff snapshot contains unreadable rows")
+    return replace(record, production=True)
 
 
 def local_snapshot() -> StaffSnapshot:
@@ -3138,6 +3155,16 @@ def _staff_transaction(
                 if prior_publication != receipt:
                     raise StaffRefused(f"{publication.operation}: staff publication was {prior_publication.outcome}")
             result = edit(proposed, pending, cleanup, proofs)
+            for row in original.all_rows:
+                if not (row.duties or row.unknown_duties):
+                    continue
+                current = _row_by_id(proposed, row.id)
+                was_current = _current_staff_row(row)
+                if current is None or (was_current and not _current_staff_row(current)):
+                    _require_known_retirement_duties(row)
+                if row.duties and was_current:
+                    if current is None or (current.duties and not _current_staff_row(current)):
+                        raise StaffRefused(f"{row.name}: move its duties before retirement. Run agents retire {row.id} --duty-to <staff>.")
             if isinstance(publication, StaffPublication):
                 if publication.operation in original.publication_receipts:
                     if proposed != list(original.all_rows):
@@ -4379,6 +4406,11 @@ def fence_switch_owner(expected: StaffRow) -> StaffRow:
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
 
 
+def switch_native_conflicts(rows: Iterable[StaffRow], member: StaffId, native_session: str) -> bool:
+    """Check if another staff row reserves a native ID for a family switch."""
+    return any(native_session in (row.id, row.current_session) for row in rows if row.id != member)
+
+
 def publish_switch_owner(expected: StaffRow, native_session: StaffId, proof: NativeOwnerStart, *,
                          home: SessionHome) -> StaffRow:
     """Publish a verified successor and its account as one conditional staff write."""
@@ -4402,7 +4434,7 @@ def publish_switch_owner(expected: StaffRow, native_session: StaffId, proof: Nat
             _check_switch_version(row, successor)
             return row
         _check_switch_version(row, expected)
-        if any(native_session in (other.id, other.current_session) for other in rows if other.id != row.id):
+        if switch_native_conflicts(rows, row.id, native_session):
             raise StaffRefused(f"{native_session}: runtime identity already belongs to another member")
         changed = replace(row, current_session=native_session, home=home, exited=Active(),
                           ownership=successor.ownership)
@@ -6376,6 +6408,79 @@ def settle_priority_request(key: PriorityRequestKey,
     return _staff_transaction(edit)
 
 
+class DutyMove(NamedTuple):
+    previous: str
+    destination: str
+
+
+def _can_take_duty(row: StaffRow) -> bool:
+    return (row.kind in ("unit", "showrunner", "producer") and _current_staff_row(row)
+            and not isinstance(row.exited, Exited))
+
+
+def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) -> DutyMove:
+    """Move the duty in one write to the staff authority."""
+    if not is_owner():
+        arguments = ["move-duty", duty.value, f"--to={to}"]
+        if expected_holder is not None:
+            arguments.append(f"--from={expected_holder}")
+        result = _remote(arguments)
+        if isinstance(result, list):
+            match cast(list[object], result):
+                case [str() as previous, str() as destination]:
+                    return DutyMove(previous, destination)
+                case _:
+                    pass
+        raise StaffUnreadable("invalid staff duty move result")
+
+    def edit(rows: list[StaffRow], _pending: set[StaffId], _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> DutyMove:
+        record = StaffSnapshot(tuple(rows))
+        old = duty_holder(record, duty)
+        new = record.resolve_member_reference(to)
+        if not isinstance(new, StaffRow) or to not in (new.id, new.name) or not _can_take_duty(new):
+            raise StaffRefused(f"{to}: choose an active unit, showrunner, or producer by staff ID or unique name")
+        if expected_holder is not None:
+            if not isinstance(old, StaffRow) or old.id != expected_holder:
+                raise StaffRefused(f"{duty}: the holder changed. Run the retirement again.")
+            if new.id == old.id:
+                raise StaffRefused(f"{to}: choose another staff member to take the duty")
+        if old != new:
+            if isinstance(old, StaffRow):
+                rows[rows.index(old)] = replace(old, duties=tuple(value for value in old.duties if value != duty))
+            rows[rows.index(new)] = replace(new, duties=(*new.duties, duty))
+        return DutyMove(old.name if isinstance(old, StaffRow) else "none", new.name)
+
+    return _record_transaction(edit, report_unchanged=False)
+
+
+def _require_known_retirement_duties(row: StaffRow) -> None:
+    if row.unknown_duties:
+        names = ", ".join(repr(name) for name in row.unknown_duties)
+        raise StaffRefused(f"{row.name} holds duties unknown to this copy: {names}. Run retirement from a current copy.")
+
+
+def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: str | None, *,
+                               list_to: str | None = None) -> bool:
+    """Require a recipient for the duties before retirement continues."""
+    _require_known_retirement_duties(row)
+    if not row.duties or not _current_staff_row(row):
+        return False
+    duties = tuple(dict.fromkeys(row.duties))
+    if to is None:
+        candidates = sorted((member for member in record.rows if member.id != row.id and _can_take_duty(member)),
+                            key=lambda member: (member.kind, record.qualified_name(member), member.id))
+        names = ", ".join(f"{member.kind} {record.qualified_name(member)} ({member.id})" for member in candidates)
+        command = ["agents", "retire", row.id]
+        if list_to is not None:
+            command.extend(("--to", list_to))
+        command.extend(("--duty-to", candidates[0].id if candidates else "<staff>"))
+        recipients = f"Eligible staff are {names}." if names else "No active staff can receive duties."
+        raise StaffRefused(f"{row.name} holds {', '.join(duties)}. {recipients} Run {shlex.join(command)}.")
+    for duty in duties:
+        _ = move_duty(duty, to, expected_holder=row.id)
+    return True
+
+
 def retire(staff_id: StaffId) -> StaffRow | None:
     if not is_owner():
         value = _remote(["retire", staff_id])
@@ -6894,6 +6999,7 @@ def _retire_absent_unit(rows: list[StaffRow], pending: set[StaffId], row: StaffR
         print(f"staff: keeping {row.id}: waiting on worktree host {location.machine}", file=sys.stderr)
         return False
     try:
+        _require_known_retirement_duties(row)
         expected = locked.get(row.id)
         if expected is None or expected.to_json() != row.to_json():
             raise StaffRefused("the unit or its workers changed before the retirement check")
@@ -6924,6 +7030,11 @@ def _wrap_pending_showrunner(rows: list[StaffRow], row: StaffRow) -> bool:
         return False
     if isinstance(row.doc, DocUnfilled):
         print(f"staff: keeping {row.id}: doc is unfilled", file=sys.stderr)
+        return False
+    try:
+        _require_known_retirement_duties(row)
+    except StaffRefused as error:
+        print(f"staff: keeping {row.id}: {error}", file=sys.stderr)
         return False
     destination = WrappedDoc(row.doc.machine, row.doc.path)
     _require_document_change(row, destination)
@@ -7097,6 +7208,8 @@ class _Arguments:
     marker: str = ""
     number: str = ""
     clear: str | None = None
+    duty_recipient: str = ""
+    duty_holder: StaffId | None = None
     producer: str = ""
     hold_record: str = ""
     started_at: str = ""
@@ -7273,6 +7386,11 @@ def _parser() -> argparse.ArgumentParser:
     _ = priority_request.add_argument("--producer", default="")
     _ = priority_request.add_argument("--number", default="")
     _ = priority_request.add_argument("--json", action="store_true")
+    duty = verbs.add_parser("move-duty", help=argparse.SUPPRESS)
+    _ = duty.add_argument("target", metavar="DUTY", choices=tuple(Duty))
+    _ = duty.add_argument("--to", required=True, dest="duty_recipient")
+    _ = duty.add_argument("--from", dest="duty_holder", type=StaffId)
+    _ = duty.add_argument("--json", action="store_true")
     creation = verbs.add_parser("producer-creation", help=argparse.SUPPRESS)
     _ = creation.add_argument("creation_action", choices=("read", "claim", "finish", "read-named"))
     _ = creation.add_argument("--name", required=True)
@@ -7727,6 +7845,12 @@ def _main(arguments: _Arguments) -> int:
             finish_unit_retirement(StaffId(arguments.target), arguments.cleanup_token,
                                    restart_members=[StaffId(member) for member in arguments.restart_member or ()])
         print("null")
+        return 0
+    if arguments.verb == "move-duty":
+        if not is_owner():
+            raise StaffRefused("the staff authority must move the duty")
+        print(json.dumps(move_duty(Duty(arguments.target), arguments.duty_recipient,
+                                  expected_holder=arguments.duty_holder)))
         return 0
     if arguments.verb == "settle-priority-request":
         key = PriorityRequestKey.read(sys.stdin.read())

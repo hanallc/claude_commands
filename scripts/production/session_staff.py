@@ -419,11 +419,10 @@ def _checkout_git(folder: Path) -> CheckoutGit:
 
 def local_showrunner_document(name: str) -> Path:
     """Find the live production document for a named local showrunner."""
-    from scripts.production import showrunners
     from scripts.production.production_doc import Refusal
 
     try:
-        row = showrunners.owner_for(name, staff.local_snapshot())
+        row = staff.showrunner_owner(name, staff.local_snapshot())
     except (OSError, ValueError) as error:
         raise Refusal(str(error)) from error
     if not isinstance(row.doc, staff.LiveDoc) or row.doc.machine != remote.local_machine():

@@ -136,13 +136,15 @@ TRIAL = ("review trial: ux 2 findings, code 3 findings, review-worker minutes 14
 SIMPLE_MERGE_TESTS = "- **Merge tests:** `checkpoint-test`"
 REAL_MERGE_TESTS = ("- **Merge tests:** `python3 -m unittest discover -s scripts/buildlog -p 'test_*.py'` "
                     "and `basedpyright scripts/buildlog` (status zero and a clean summary), run in the showrunner checkout")
-DELIVERS = "Delivers checkpoint merge behavior."
+DELIVERS = "Delivers checkpoint merge behavior (List 1)."
+# A shrink or as-built merge has no --delivers text, so its List item comes from this merge trailer (List 2607).
+ITEM_TRAILER = "Delivery: List 1"
 
 
 def fixture_review_message(message: str) -> str:
     if "Change-Review:" in message:
         return message
-    return message + "\n\nChange-Review: none — fixture"
+    return message + "\n\nChange-Review: none — fixture\nChange-Review-Item: L1"
 
 
 STUB = '''#!/usr/bin/env python3
@@ -591,6 +593,8 @@ class MergeCheckpointFixture(unittest.TestCase):
         arguments = ["--production", "example", "alpha", phase, sha,
                      "--started", STARTED, "--scratch", str(self.root / "scratch"),
                      "--trailer", "Co-authored-by: Test <test@example.invalid>"]
+        if "--shrink" in extra or "--as-built" in extra:
+            arguments.extend(("--trailer", ITEM_TRAILER))
         if review:
             arguments.extend(("--review-trial", trial))
         if delivers is not None and "--shrink" not in extra and "--as-built" not in extra:
