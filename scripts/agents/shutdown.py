@@ -868,9 +868,10 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("new")
     _ = command.add_argument("--to-doc")
     _ = command.add_argument("--to-branch")
-    command = commands.add_parser("move", description="Move Claude sessions to an account or swap two Claude roles.")
+    command = commands.add_parser("move", description="Move Claude sessions to <claudeN>.",
+                                  epilog="Use agents move ROLE ROLE to swap the accounts of two Claude roles.")
     _ = command.add_argument("session", metavar="SESSION_OR_GROUP")
-    _ = command.add_argument("target", metavar="ACCOUNT_OR_GROUP")
+    _ = command.add_argument("target", metavar="ACCOUNT")
     _ = command.add_argument("--dry-run", action="store_true")
     _ = command.add_argument("--why", default="")
     command = commands.add_parser("stop-move", description="Stop a running group move.")
