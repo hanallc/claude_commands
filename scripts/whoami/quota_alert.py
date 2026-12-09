@@ -1081,7 +1081,7 @@ def _claude_move_groups(roles: tuple[str, ...]) -> tuple[role_map.ClaudeGroup, .
 
 
 def _claude_roles_on_account(label: str, roles: tuple[str, ...]) -> tuple[str, ...]:
-    """Keep note roles unless the current selection puts them on another account."""
+    """Keep note roles with the same account selection or with no selection."""
     selections: Mapping[str, object] = role_map.read_authoritative_role_map().groups
     current: list[str] = []
     for role in roles:
@@ -1090,9 +1090,7 @@ def _claude_roles_on_account(label: str, roles: tuple[str, ...]) -> tuple[str, .
             effective = role_map.effective_claude_group(selections, group)
             selected = cast(role_map.StoredGroupSelection | str | None, selections.get(effective))
             target = selected["label"] if isinstance(selected, dict) else selected
-            if (isinstance(target, str)
-                    and isinstance(account := note_file.parse_account_label(target), note_file.NumberedAccountLabel)
-                    and account.tool == "claude" and account.label != label):
+            if target is not None and note_file.canonical_label(target) != label:
                 continue
         current.append(role)
     return tuple(current)

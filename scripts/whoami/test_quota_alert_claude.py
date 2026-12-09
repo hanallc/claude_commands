@@ -585,6 +585,17 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertEqual(len(self.noted), 2)
         self.assertEqual(self.sent, [])
 
+    def test_claude_reminder_stays_silent_after_a_role_selects_codex(self) -> None:
+        note = self.note("claude2.md", "active", "1")
+        selections = role_map.StoredGroupSelections(units=role_map.StoredGroupSelection(
+            label="codex2", move_id="fixture", cause="by hand", window="unknown"))
+        routes = role_map.RoleMap(groups=selections, workers="codex1")
+
+        with mock.patch.object(role_map, "read_authoritative_role_map", return_value=routes):
+            _ = self.alert([note], self.now)
+
+        self.assertEqual(self.noted, [])
+
     def test_claude_reminder_keeps_the_full_label_and_formats_whole_percent(self) -> None:
         label = "claude123456789012345678"
         for left, expected in (
