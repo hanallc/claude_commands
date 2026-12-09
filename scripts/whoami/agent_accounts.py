@@ -554,25 +554,28 @@ def _weekly_history_path(store: UsageReadStore, tool: str, login: str) -> Path:
 def _read_weekly_history(path: Path) -> dict[datetime, WeeklyUsageObservation]:
     try:
         document = cast(object, json.loads(path.read_text(encoding="utf-8")))
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         return {}
     if not isinstance(document, list):
-        raise ValueError(f"{path}: invalid weekly history")
+        return {}
     observations: dict[datetime, WeeklyUsageObservation] = {}
     for item in cast(list[object], document):
         if not isinstance(item, list):
-            raise ValueError(f"{path}: invalid weekly observation")
+            continue
         fields = cast(list[object], item)
         if len(fields) != 3:
-            raise ValueError(f"{path}: invalid weekly observation")
+            continue
         stamp, left, boundary = fields
         if (not isinstance(stamp, str) or not isinstance(left, (float, int)) or isinstance(left, bool)
                 or not 0 <= left <= 100 or not (boundary is None or isinstance(boundary, str))):
-            raise ValueError(f"{path}: invalid weekly observation")
-        at = datetime.fromisoformat(stamp)
-        reset = datetime.fromisoformat(boundary) if isinstance(boundary, str) else None
+            continue
+        try:
+            at = datetime.fromisoformat(stamp)
+            reset = datetime.fromisoformat(boundary) if isinstance(boundary, str) else None
+        except ValueError:
+            continue
         if at.tzinfo is None or (reset is not None and reset.tzinfo is None):
-            raise ValueError(f"{path}: weekly observation needs an offset")
+            continue
         observations[at] = WeeklyUsageObservation(at, left, reset)
     return observations
 
@@ -593,15 +596,18 @@ def _retain_weekly_usage(store: UsageReadStore, reports: list[Report], checked_a
         observed_at = report.usage_observed_at(checked_at).astimezone(timezone.utc)
         observation = WeeklyUsageObservation(observed_at, left, report.weekly_reset)
         path = _weekly_history_path(store, report.tool, report.email)
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with file_lock.exclusive(path.with_suffix(".lock")):
-            history = _read_weekly_history(path)
-            if history.get(observed_at) == observation:
-                continue
-            history[observed_at] = observation
-            rows = [(item.at.isoformat(), item.left, item.reset.isoformat() if item.reset is not None else None)
-                    for item in history.values() if item.at >= cutoff]
-            atomic_file.write_locked_atomic(path, json.dumps(rows, separators=(",", ":")) + "\n", mode=0o600)
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with file_lock.exclusive(path.with_suffix(".lock")):
+                history = _read_weekly_history(path)
+                if history.get(observed_at) == observation:
+                    continue
+                history[observed_at] = observation
+                rows = [(item.at.isoformat(), item.left, item.reset.isoformat() if item.reset is not None else None)
+                        for item in history.values() if item.at >= cutoff]
+                atomic_file.write_locked_atomic(path, json.dumps(rows, separators=(",", ":")) + "\n", mode=0o600)
+        except OSError as error:
+            print(f"weekly usage history: {error}", file=sys.stderr)
 
 
 def save_usage(reports: list[Report], checked_at: datetime, logins: dict[str, str] | None = None) -> None:

@@ -714,6 +714,26 @@ with (patch.object(agent_accounts, 'command_json', return_value={
             self.assertEqual(errors.getvalue().splitlines(),
                 [f"usage store: could not save the read; {error}; keep the live report"])
 
+    def test_invalid_weekly_history_preserves_the_claim_and_other_usage_saves(self) -> None:
+        login = "shared@example.invalid"
+        history = agent_accounts._weekly_history_path(usage_store, "Claude", login)  # pyright: ignore[reportPrivateUsage]
+        history.parent.mkdir(parents=True)
+        _ = history.write_text("[", encoding="utf-8")
+        with patch.object(urllib.request, "urlopen", side_effect=self.response):
+            report = self.read()
+        self.assertEqual(report.store_warnings, ())
+        saved = usage_store.load()[login]
+        self.assertEqual(saved.get("attempt_outcome"), agent_accounts.UsageReadOutcome.OK)
+        self.assertEqual(saved.get("weekly", {}).get("left"), 75)
+        observed, = agent_accounts.read_weekly_history("Claude", login)
+        self.assertEqual((observed.at, observed.left), (self.now, 75))
+
+        _ = history.write_text('[null, ["invalid", 40, null]]', encoding="utf-8")
+        other = agent_accounts.Report("Codex", email=login, quotas=[agent_accounts.Quota("Weekly", 50, None)])
+        agent_accounts.save_usage([report, other], self.now)
+        self.assertEqual(agent_accounts.read_weekly_history("Claude", login), (observed,))
+        self.assertEqual(usage_store.load()[usage_store.key("Codex", login)].get("weekly", {}).get("left"), 50)
+
     def test_stale_token_makes_no_attempt(self) -> None:
         with (patch.object(agent_accounts, "claude_credentials", return_value={
                 "claudeAiOauth": {"accessToken": "fixture", "expiresAt": 1}}),

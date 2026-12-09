@@ -62,14 +62,15 @@ An unavailable value is `null`.
 
 The usage save paths retain weekly observations before they replace the latest stored value.
 The history keeps the read claim time and the reset time. It uses a hashed login key and contains no login text.
-Each notes pass processes new observations in read order. The notes history also preserves the read claim time.
+An invalid history entry does not prevent a usage save or a claim result.
+Each notes pass reconciles late observations in read order. The notes history also preserves the read claim time.
 
 1. `empty` marks the first weekly reading at zero in an episode. It uses the time of that reading.
 2. `reset` marks a later reset boundary or a refill of at least one percentage point. It uses the prior boundary or the refill read time.
 3. `roles` records effective assignments using the role fallback rules. It uses the journal move time or the confirmed restoration time.
 
 `~/.local/state/accounts/forecast_log.jsonl` keeps 35 days of rows in UTC.
-Its final `state` row keeps the last observations, the explicit assignments, and the journal entries that the recorder processed.
+Its final `state` row keeps the weekly observations, the explicit assignments from the role map, and the processed journal entries.
 The recorder stores account labels and role names. It makes no new account request.
 A file or data error prints one diagnostic. It leaves the result of the notes part unchanged.
 

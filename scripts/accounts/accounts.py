@@ -6128,6 +6128,7 @@ class StatusReading:
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
     # The notes that ask nate for a step by hand, such as a login. Other notes are faults.
     hand_steps: tuple[str, ...] = ()
+    explicit_role_assignments: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -7707,9 +7708,15 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         for problem in _read_failure_problem(row, zone, status.startup if isinstance(status, CodexStatus) else NO_STARTUP_FAILURE, now=now, account_config=account_config):
             _observe_status_problem(_usage_problem_identity(problem, row, status))
     workers_claude_label = ""
+    explicit_role_assignments: dict[str, str] | None = None
     try:
         groups = group_accounts()
-        workers_claude = read_role_map().workers_claude
+        routes = read_role_map()
+        explicit_role_assignments = {role: selected for role in CLAUDE_GROUPS
+                                     if isinstance(selected := groups.get(role), str)}
+        if routes.workers:
+            explicit_role_assignments["workers"] = routes.workers
+        workers_claude = routes.workers_claude
         if (isinstance(workers_claude, role_map.NamedWorkersClaudeAccount) and now < workers_claude.until
                 and any(status.label == workers_claude.label for status in statuses)):
             workers_claude_label = workers_claude.label
@@ -7793,7 +7800,8 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
             *_move_status_lines(moves.account_moves(journal), zone, account_config=account_config), *_routing_status_lines(journal, zone))
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
                          claude_registry_unreadable=counts.claude_registry_unreadable,
-                         live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps)
+                         live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps,
+                         explicit_role_assignments=explicit_role_assignments)
 
 
 @dataclass

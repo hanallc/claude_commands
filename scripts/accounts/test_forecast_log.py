@@ -45,8 +45,10 @@ class ForecastLogTests(unittest.TestCase):
         self.history = home / "readings.jsonl"
         _ = self.enterContext(patch.object(run_out, "READINGS_LOG", self.history))
 
-    def sample(self, at: datetime, *rows: accounts.StatusRow) -> None:
-        forecast_log.sample(accounts.StatusReading(rows, (), (), timezone.utc, at))
+    def sample(self, at: datetime, *rows: accounts.StatusRow, assignments: dict[str, str] | None = None) -> None:
+        if assignments is None:
+            assignments = {role: row.label for row in rows for role in row.selected_roles if role not in row.inherited_roles}
+        forecast_log.sample(accounts.StatusReading(rows, (), (), timezone.utc, at, explicit_role_assignments=assignments))
 
     def append_role(self, at: datetime, source: str, target: str, role: str = "units", *, move_id: str = "",
                     cause: str = "", why: str = "") -> None:
@@ -143,6 +145,18 @@ class ForecastLogTests(unittest.TestCase):
             {"kind": "roles", "at": moved.isoformat(), "account": "claude2", "roles": ["producers", "showrunners"]},
         ])
 
+    def test_showrunners_move_keeps_the_explicit_producers_account_when_unavailable(self) -> None:
+        self.sample(NOW, _row("claude1", None, roles=("showrunners",)),
+                    assignments={"showrunners": "claude1", "producers": "claude3"})
+        moved = NOW + timedelta(minutes=1)
+        self.append_role(moved, "claude1", "claude2", "showrunners")
+        self.sample(moved, _row("claude2", None, roles=("showrunners",)),
+                    assignments={"showrunners": "claude2", "producers": "claude3"})
+        self.assertEqual(self.lines("roles"), [
+            {"kind": "roles", "at": moved.isoformat(), "account": "claude1", "roles": []},
+            {"kind": "roles", "at": moved.isoformat(), "account": "claude2", "roles": ["showrunners"]},
+        ])
+
     def test_role_replay_uses_the_source_from_the_move_reason(self) -> None:
         self.append_role(NOW, "", "claude2", cause="refusal", why="claude1 refused: weekly quota")
         self.sample(NOW, _row("claude2", None, roles=("units",)))
@@ -161,7 +175,7 @@ class ForecastLogTests(unittest.TestCase):
         restore = moves.PendingGroupRestore("move", moves.PreviousExplicitSelection("claude1", "claude1"), "prior")
         moves.request_group_stop("units", set(), {"move"}, restore=restore, now=requested)
         accounts._mark_stopped_group_history("units", {"move"})  # pyright: ignore[reportPrivateUsage]
-        self.sample(requested, target)
+        self.sample(requested, original)
         self.assertEqual([line["at"] for line in self.lines("roles")], [moved.isoformat()] * 2)
         with patch.object(moves, "datetime", Mock(wraps=datetime, now=Mock(return_value=restored))):
             moves.finish_group_restore("units", "prior", "claude1")
@@ -185,6 +199,32 @@ class ForecastLogTests(unittest.TestCase):
         self.sample(refill + timedelta(minutes=2), latest)
         self.assertEqual([line["at"] for line in self.lines("empty")], [empty.isoformat()])
         self.assertEqual([line["at"] for line in self.lines("reset")], [reset.isoformat()])
+
+    def test_late_empty_reading_reconciles_events_after_a_refill(self) -> None:
+        empty = NOW + timedelta(minutes=2, microseconds=123456)
+        refill = NOW + timedelta(minutes=3)
+        self.sample(NOW, _row("codex1", 0))
+        next_reset = RESET + timedelta(days=7)
+        latest = _row("codex1", 100, read_at=refill, reset=next_reset)
+        self.sample(refill, latest)
+        self.assertEqual([line["at"] for line in self.lines("reset")], [refill.isoformat()])
+        late = agent_accounts.Report("Codex", email=LOGIN, quotas=[agent_accounts.Quota("Weekly", 100, next_reset)])
+        agent_accounts.save_usage([late], empty)
+        for minutes in (4, 5):
+            self.sample(NOW + timedelta(minutes=minutes), latest)
+        self.assertEqual([line["at"] for line in self.lines("empty")], [NOW.isoformat(), empty.isoformat()])
+        self.assertEqual([line["at"] for line in self.lines("reset")], [empty.isoformat(), refill.isoformat()])
+
+    def test_late_reading_removes_a_reset_without_a_full_point_refill(self) -> None:
+        self.sample(NOW, _row("codex1", 0))
+        later = NOW + timedelta(minutes=2)
+        latest = _row("codex1", 1.5, read_at=later)
+        self.sample(later, latest)
+        self.assertEqual([line["at"] for line in self.lines("reset")], [later.isoformat()])
+        late = agent_accounts.Report("Codex", email=LOGIN, quotas=[agent_accounts.Quota("Weekly", 99.25, RESET)])
+        agent_accounts.save_usage([late], NOW + timedelta(minutes=1))
+        self.sample(later + timedelta(minutes=1), latest)
+        self.assertEqual(self.lines("reset"), [])
 
     def test_weekly_events_use_the_weekly_window_time(self) -> None:
         weekly_at = NOW + timedelta(seconds=10, microseconds=123456)
