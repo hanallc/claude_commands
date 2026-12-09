@@ -108,25 +108,24 @@ class LedgerTests(CostFixture):
             state.gate_reservations.append(closed)
         old = self.book.path.read_bytes()
         settings = config.read_settings(self.settings)
-        for failure_at in range(3):
-            with self.subTest(failure_at=failure_at):
+        for stage in ('archive', 'manifest', 'sync'):
+            with self.subTest(stage=stage):
                 _ = self.book.path.write_bytes(old)
-                publications = 0
 
                 def interrupt(path: Path, content: str, *, new_file_mode: int | None = None) -> None:
-                    nonlocal publications
-                    if publications == failure_at:
+                    if stage == ('manifest' if path == self.book.path else 'archive'):
                         raise OSError('fixture interruption')
                     write_text_atomic(path, content, new_file_mode=new_file_mode)
-                    publications += 1
-                    if publications == failure_at == 2:
+                    if stage == 'sync' and path == self.book.path:
                         raise AtomicDurabilityUnconfirmed('fixture interruption')
 
-                with mock.patch.object(ledger, 'write_text_atomic', side_effect=interrupt):
+                with mock.patch.object(ledger, 'write_text_atomic', side_effect=interrupt) as save:
                     with self.assertRaisesRegex(OSError, 'fixture interruption'):
                         _ = self.book.migrate_history(settings, now)
+                    if stage == 'sync':
+                        save.assert_called_once()
                 self.assertEqual(self.book.read_snapshot().gate_reservations, [closed])
-                self.assertEqual(self.book.path.read_bytes() == old, failure_at < 2)
+                self.assertEqual(self.book.path.read_bytes() == old, stage != 'sync')
 
     def test_split_ledger_monthly_cap_follows_a_late_bill(self) -> None:
         day_end = self.start + 86400
@@ -366,7 +365,7 @@ class LedgerTests(CostFixture):
                 with self.book.transaction() as state:
                     state.gate_reservations = [booking]
                     state.gpu_closure_copies = [copy]
-                with (mock.patch.object(Path, 'read_text', autospec=True, side_effect=Path.read_text) as read,
+                with (mock.patch.object(Path, 'read_bytes', autospec=True, side_effect=Path.read_bytes) as read,
                       mock.patch.object(ledger, 'write_text_atomic', wraps=write_text_atomic) as save):
                     with self.book.gate_launch_transaction(booking.attempt, 'us-east-2') as launch:
                         self.assertEqual(launch.check_launch_booking(self.settings, booking.attempt, self.start), reason)
