@@ -2040,6 +2040,18 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual(worker.rank_variants(variants, 'gate')[0].instance_type, 'm7a.4xlarge')
         self.assertNotIn('places this run', output.getvalue())
 
+    def test_a_type_with_an_expired_run_stays_in_the_order_at_the_median_limit(self) -> None:
+        worker, variants = self.steering_fixture()
+        self.variant_prices(variants, {})
+        variant = variants[0]
+        cap = conf.read(self.root / 'cloud_gate.conf').whole('max_gate_minutes') * 60
+        launch: dict[str, object] = {'attempt': 'expired-run', 'instance_type': variant.instance_type,
+                                     'region': variant.region, 'mode': 'gate', 'time': self.now - cap - 1,
+                                     'result': 'launched'}
+        expiry = {**launch, 'time': self.now - 1, 'result': run_cost.EXPIRED_RESULT}
+        _ = self.book.launch_history_path.write_text(''.join(json.dumps(row) + '\n' for row in (launch, expiry)))
+        self.assertCountEqual(worker.rank_variants(variants, 'gate'), variants)
+
     def test_a_type_and_region_above_max_gate_minutes_is_not_tried(self) -> None:
         worker, variants = self.steering_fixture()
         first, second, third = machines.listed('cpu', conf.read(self.root / 'cloud_gate.conf'))

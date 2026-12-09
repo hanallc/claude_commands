@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -108,13 +108,6 @@ class FinishedGateRun:
 @dataclass(frozen=True)
 class NoBoxTimeMeasurement:
     """The run evidence has no box time for this choice."""
-
-
-@dataclass(frozen=True)
-class ExpiredGateRun:
-    """A run that reached expiry without a final result."""
-    ended_at: Decimal
-    box_s: Decimal | NoBoxTimeMeasurement
 
 
 @dataclass(frozen=True)
@@ -361,8 +354,6 @@ class RunEvidence:
     launched: dict[tuple[str, str, str], int]
     # Median seconds from a refused launch request to the next request of the same attempt.
     refusal_wait_s: Decimal
-    # The latest outcome for this type, region, and mode was an expiry.
-    latest_expiries: dict[tuple[str, str, str], ExpiredGateRun] = field(default_factory=dict)
 
     def box_seconds(self, size: str, region: str, modes: tuple[str, ...]) -> tuple[list[Decimal], BoxTimeSource]:
         """Own region box times, else the type's times in all regions, else times of types with its vCPU count."""
@@ -607,7 +598,6 @@ def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
 class GateVariantEligibility:
     variants: tuple[GateLaunchVariant, ...]
     slow_box_seconds: dict[tuple[str, str], Decimal]
-    expired_types: frozenset[tuple[str, str]]
 
 
 def slow_gate_types(
@@ -623,13 +613,10 @@ def slow_gate_types(
 def gate_variant_eligibility(
     deployed: Sequence[GateLaunchVariant], evidence: RunEvidence, mode: str, *, max_gate_minutes: int,
 ) -> GateVariantEligibility:
-    """Exclude recent expiries and median box times above the limit."""
-    expired = frozenset((variant.instance_type, variant.region) for variant in deployed
-                        if (variant.instance_type, variant.region, mode) in evidence.latest_expiries)
-    candidates = tuple(variant for variant in deployed if (variant.instance_type, variant.region) not in expired)
-    slow = slow_gate_types(candidates, evidence, (mode,), max_gate_minutes)
-    variants = tuple(variant for variant in candidates if (variant.instance_type, variant.region) not in slow)
-    return GateVariantEligibility(variants, slow, expired)
+    """Exclude variants with median box times above the limit."""
+    slow = slow_gate_types(deployed, evidence, (mode,), max_gate_minutes)
+    variants = tuple(variant for variant in deployed if (variant.instance_type, variant.region) not in slow)
+    return GateVariantEligibility(variants, slow)
 
 
 def gate_comparisons(directory: Path, now: int, values: conf.ConfigRead,
@@ -703,8 +690,6 @@ def _gate_history(rows: Iterable[tuple[float, Mapping[str, object]]],
     refused: dict[tuple[str, str, str], int] = defaultdict(int)
     launched: dict[tuple[str, str, str], int] = defaultdict(int)
     attempts: dict[str, list[tuple[Decimal, str]]] = defaultdict(list)
-    last_finished: dict[tuple[str, str, str], Decimal] = {}
-    last_expired: dict[tuple[str, str, str], ExpiredGateRun] = {}
     low, high = start.timestamp(), end.timestamp()
     for seconds, row in rows:
         if not low <= seconds < high:
@@ -730,7 +715,6 @@ def _gate_history(rows: Iterable[tuple[float, Mapping[str, object]]],
             outcome_key = str(size), region, mode
             box = at - number(launch['time']) if launch is not None else NoBoxTimeMeasurement()
             if result == 'finished':
-                last_finished[outcome_key] = max(at, last_finished.get(outcome_key, at))
                 if 'mode' not in row:
                     continue
                 if (launch is None or 'mode' not in launch or not isinstance(box, Decimal)
@@ -739,10 +723,6 @@ def _gate_history(rows: Iterable[tuple[float, Mapping[str, object]]],
                     continue
                 day = datetime.fromtimestamp(seconds, UTC).date().isoformat()
                 runs.append(FinishedGateRun(size, region, mode, day, number(row['gate_s']), box))
-            else:
-                expiry = ExpiredGateRun(at, box)
-                if outcome_key not in last_expired or last_expired[outcome_key].ended_at < at:
-                    last_expired[outcome_key] = expiry
             if isinstance(box, Decimal):
                 by_region[outcome_key].append(box)
                 by_type[str(size), mode].append(box)
@@ -753,8 +733,6 @@ def _gate_history(rows: Iterable[tuple[float, Mapping[str, object]]],
     for events in attempts.values():
         ordered = sorted(events)
         waits.extend(after[0] - before[0] for before, after in zip(ordered, ordered[1:]) if before[1] == 'refused')
-    latest_expiries = {key: expiry for key, expiry in last_expired.items()
-                       if last_finished.get(key, expiry.ended_at) <= expiry.ended_at}
     evidence = RunEvidence(dict(by_region), dict(by_type), dict(by_mode), dict(refused), dict(launched),
-                           Decimal(median(waits)) if waits else Decimal(0), latest_expiries)
+                           Decimal(median(waits)) if waits else Decimal(0))
     return GateRunHistory(GateRuns(runs, omitted, fallbacks), evidence)
