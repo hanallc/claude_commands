@@ -218,7 +218,7 @@ invoke_mend() {
 }
 # natedev compiles the Linux-only code that fails; the Mac does not compile it.
 invoke_clippy() {
-    if [[ "${LOCAL_ONLY:-0}" == 1 || ( "${STEP_FORCE_MAC:-0}" == 0 && ! -e "$PACKAGE_ROOT/held-calls-clippy" ) ]]; then
+    if [[ "${NEEDS_THIS_HOST:-0}" == 1 || ( "${LINT_NEEDS_MACOS:-0}" == 0 && ! -e "$PACKAGE_ROOT/held-calls-clippy" ) ]]; then
         BUILDLOG_TARGET=natedev
     else
         BUILDLOG_TARGET=mac

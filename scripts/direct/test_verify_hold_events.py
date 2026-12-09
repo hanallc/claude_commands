@@ -142,7 +142,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
 
         with mock.patch.object(inotify, "add_watch", side_effect=remove_before_watch), \
              release_registered_call(self.cycle_file):
-            result = self.fixture.verify("test", "sample", "--local", "directory removal", "--filter", "smoke")
+            result = self.fixture.verify("test", "sample", "--this-host", "directory removal", "--filter", "smoke")
         self.assertTrue(removed.is_set(), "The directory must disappear before the watch.")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(self.fixture.local_runs()), 1)

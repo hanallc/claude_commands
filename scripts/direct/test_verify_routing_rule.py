@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+from itertools import pairwise
 from pathlib import Path
 import subprocess
 import tempfile
@@ -13,7 +14,7 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.lib.helper_tree_test_support import verify_test_environment
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_service as service, placement
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_service as service, named_machines, placement
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.build_targets import build_targets, targets
 from scripts.mac_test import eligibility, offload
@@ -31,13 +32,65 @@ from scripts.direct.step_selection import Pinned, ROUTED
 
 
 class RoutingRuleTests(unittest.TestCase):
+    def test_retired_routing_flags_name_the_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for retired, replacement in (("--mac", "--macos"), ("--local", "--this-host")):
+                with self.subTest(retired=retired):
+                    result = subprocess.run(
+                        ["bash", str(VERIFY), "test", "sample", retired, "fixture"],
+                        cwd=directory, env=verify_test_environment(), capture_output=True, text=True,
+                        check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(result.stderr, f"verify.sh: use {replacement} in place of {retired}.\n")
+
+    def test_placement_names_step_facts_without_a_target(self) -> None:
+        script = shell_functions(VERIFY, "verify_option_takes_value", "read_gpu_test_options",
+                                 "parse_routing_arguments", "placement_once") + r'''
+set -eu
+CMD=$1
+read_gpu_test_options "$@"
+shift
+parse_routing_arguments "$@"
+DOC_REPO_TOP=$PWD PKG=sample
+PLACEMENT_EPISODE=fixture PLACEMENT_SINCE=1 PLACEMENT_SOURCE_KEY=tree PLACEMENT_SESSION=fixture
+PLACEMENT_ASSIGNMENT_FILE=assignment PLACEMENT_GRANT_FILE=grant BUILDLOG_PEAK=''
+BUILDLOG_MEM_ADMIT_SCRIPT=admission_client.py BUILDLOG_FIRST_STEP_REQUEST=request
+PLACEMENT_COMMAND=(cargo nextest run)
+verify_helper() { printf '%s\n' "$@"; }
+placement_once
+'''
+        cases = (
+            (("test", "--macos", "uses AppKit"), ("macos",)),
+            (("test", "--this-host", "needs a local file"), ("this-host",)),
+            (("test", "--gpu-tests", "only"), ("gpu",)),
+            (("test", "--macos", "uses AppKit", "--gpu-tests", "only"), ("gpu", "macos")),
+            (("final", "--gpu-tests", "only"), ("gpu",)),
+            (("final",), ()),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for words, facts in cases:
+                with self.subTest(words=words):
+                    result = subprocess.run(["bash", "-c", script, "verify-placement", *words],
+                        env=verify_test_environment(), cwd=directory, capture_output=True, text=True,
+                        check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    arguments = result.stdout.splitlines()
+                    self.assertEqual(arguments[:2], ["admission_client.py", "place-step"])
+                    self.assertEqual(tuple(value for flag, value in pairwise(arguments) if flag == "--needs"),
+                                     facts)
+                    self.assertNotIn("--target", arguments)
+                    self.assertNotIn("--local-only", arguments)
+                    self.assertNotIn("--mac-only", arguments)
+                    self.assertNotIn("--gpu-test-targets", arguments)
+
     def test_routing_flag_errors_describe_commands_and_configured_targets(self) -> None:
         parser = shell_functions(Path(__file__).with_name("verify.sh"),
                                  "verify_option_takes_value", "parse_routing_arguments")
         cases = (
             ("--target", "--target needs one configured target, including natedev."),
-            ("--mac", '--mac needs a reason: --mac "<why this command must run on macOS>".'),
-            ("--local", '--local needs a reason: --local "<why this command must run on natedev>".'),
+            ("--macos", '--macos needs a reason. Explain why the command needs macOS.'),
+            ("--this-host", '--this-host needs a reason. Explain why the command needs this host.'),
         )
         with tempfile.TemporaryDirectory() as directory:
             for flag, message in cases:
@@ -94,12 +147,12 @@ printf '%s\n' "${ARGS[@]}"
     def test_each_command_uses_the_same_rule_and_accepts_each_pin(self) -> None:
         commands: tuple[build_targets.StepKind, ...] = ("check", "test", "doc", "lint", "example", "build", "final")
         for command in commands:
-            for pin in ("", "--target", "--mac", "--local"):
+            for pin in ("", "--target", "--macos", "--this-host"):
                 with self.subTest(command=command, pin=pin):
-                    routing = targets.LocalRequired("local files") if pin == "--local" else targets.ANY_ELIGIBLE_TARGET
-                    selection = Pinned("mac" if pin == "--mac" else "linux") if pin in ("--mac", "--target") else ROUTED
+                    routing = targets.LocalRequired("local files") if pin == "--this-host" else targets.ANY_ELIGIBLE_TARGET
+                    selection = Pinned("mac" if pin == "--macos" else "linux") if pin in ("--macos", "--target") else ROUTED
                     answer = build_targets.step_routing_rule(command, routing, selection)
-                    local = pin == "--local" or command == "final" and not pin
+                    local = pin == "--this-host" or command == "final" and not pin
                     self.assertIsInstance(answer, build_targets.NatedevOnly if local else build_targets.AnyTarget)
                     writing = build_targets.step_routing_rule(command, routing, selection, writes_tree=True)
                     self.assertIsInstance(writing, build_targets.NatedevOnly)
@@ -108,12 +161,12 @@ printf '%s\n' "${ARGS[@]}"
                                  "verify_option_takes_value", "parse_routing_arguments") + r'''
 VERIFY_CALL_ENVIRONMENT=()
 for CMD in check test doc lint example build final; do
-    for flag in --target --mac --local; do
+    for flag in --target --macos --this-host; do
         value=linux
-        [[ "$flag" != --mac ]] || value='macOS API'
-        [[ "$flag" != --local ]] || value='local files'
+        [[ "$flag" != --macos ]] || value='macOS API'
+        [[ "$flag" != --this-host ]] || value='local files'
         parse_routing_arguments sample "$flag" "$value"
-        printf '%s %s %s %s %s\n' "$CMD" "$flag" "$PINNED_TARGET" "$MAC_ONLY" "$LOCAL_ONLY"
+        printf '%s %s %s %s %s\n' "$CMD" "$flag" "$PINNED_TARGET" "$NEEDS_MACOS" "$NEEDS_THIS_HOST"
     done
 done
 '''
@@ -125,11 +178,22 @@ done
         self.assertEqual(result.stdout.splitlines(), [
             f"{command} {flag} {target} {mac} {local}"
             for command in commands
-            for flag, target, mac, local in (("--target", "linux", 0, 0), ("--mac", "", 1, 0), ("--local", "", 0, 1))
+            for flag, target, mac, local in (("--target", "linux", 0, 0), ("--macos", "", 1, 0), ("--this-host", "", 0, 1))
         ])
 
 
 class RemoteCommandTests(VerifySshTargetsFixture):
+    def test_named_target_refusal_explains_the_producer_permission(self) -> None:
+        self.configure("natedev,mac")
+        self.enable_mac()
+        self.admission.caller_role = lambda pid: named_machines.NotProducer("a test worker")
+        result = self.verify("check", "sample", "--target", "mac")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('admission_client.py allow-machines <member> <machines> "<reason>"', result.stderr)
+        self.assertIn("A producer can give the next run permission", result.stderr)
+        self.assertEqual(self.ssh_events(), [])
+        self.assertEqual(self.local_runs(), [])
+
     @override
     def setUp(self) -> None:
         super().setUp()
@@ -216,6 +280,20 @@ class RemoteCommandTests(VerifySshTargetsFixture):
         self.assertEqual(refused.stdout, "")
         self.assertEqual(refused.stderr.splitlines(),
             ["verify.sh: --gpu-tests only requires a GPU target. linux is outside gpu_test_targets."])
+
+    def test_final_gpu_tests_use_an_eligible_gpu_after_the_check(self) -> None:
+        self.configure("mac,natedev")
+        self.enable_mac()
+        with (self.root / "build_targets.conf").open("a") as settings:
+            _ = settings.write("gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=mac\n")
+
+        result = self.verify("final", "sample", "--gpu-tests", "only")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len([event for event in self.cargo_events() if event["args"][:1] == ["check"]]), 1)
+        nextest, = self.received_arguments()
+        self.assertEqual(nextest[nextest.index("--kind") + 1], "test")
+        self.assertEqual(nextest[nextest.index("-E") + 1], "package(sample) & (group(=gpu) | group(/^gpu-/))")
 
     def test_pinned_build_reports_the_remote_binary(self) -> None:
         self.configure("mac,natedev")
@@ -446,16 +524,16 @@ class PinnedLintTests(VerifyStepRoutesFixture):
         runner = Path(self.fixture.environment["VERIFY_MAC_RUNNER"])
         _ = runner.write_text(runner.read_text().replace(
             'mac=passed\\nseconds=0\\n', 'mac=declined\\nreason=unreachable\\nseconds=0\\n'))
-        result = self.run_verify("lint", "sample", "--mac", "macOS API")
+        result = self.run_verify("lint", "sample", "--macos", "macOS API")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertTrue(any("mend" in event["args"] and "--fix" in event["args"]
                             for event in self.fixture.cargo_events()))
-        self.assertIn("lint --mac refused", result.stderr)
+        self.assertIn("lint requires macOS.", result.stderr)
         self.assertNotIn("nothing ran on natedev", result.stderr)
 
     def test_mac_pin_keeps_repairs_on_natedev_and_judges_on_the_mac(self) -> None:
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
-        result = self.run_verify("lint", "sample", "--mac", "macOS API")
+        result = self.run_verify("lint", "sample", "--macos", "macOS API")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         local = [event["args"] for event in self.fixture.cargo_events()]
         self.assertTrue(any("mend" in words and "--fix" in words for words in local), local)

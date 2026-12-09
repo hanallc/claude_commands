@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -21,7 +22,8 @@ from scripts.direct.verify_ssh_targets_test_support import VerifySshTargetsFixtu
 from scripts.mac_test import claim_state, mac_test
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 from scripts.lib import process_start
-from scripts.lib.helper_tree_test_support import copy_helpers
+from scripts.lib.helper_tree_test_support import copy_helpers, verify_test_environment
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 class VerifySshRoutingTests(VerifySshTargetsFixture):
@@ -354,6 +356,9 @@ raise SystemExit(15)
                 self.assertEqual(self.local_runs(), [])
 
     def configure_hana_gpu(self) -> None:
+        # The queue uses real Git when it refreshes the repository identity.
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], env=verify_test_environment(),
+            check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
         _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
             + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
@@ -368,6 +373,10 @@ raise SystemExit(15)
         account.mkdir(parents=True, exist_ok=True)
         _ = (account / "gate-deployment.json").write_text(
             '{"gpu_instance_types":["g6.2xlarge"],"instance_types":["c7a.4xlarge"]}')
+        # The queue and Verify share the private deployment record.
+        state = str(account.parent)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": state})))
+        self.environment["BUILD_TARGETS_STATE_DIR"] = state
 
     def test_pinned_gpu_omits_workspace_dev_features_only_for_test(self) -> None:
         self.configure_hana_gpu()
@@ -599,10 +608,6 @@ raise SystemExit(build_targets_status())
     def gpu_lint_fixture(self) -> tuple[Path, Path]:
         self.configure_hana_gpu()
         self.add_hana_binary()
-        # The fixture service and Verify use different home directories.
-        state = str(self.target_state("hana-gpu").parent)
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": state})))
-        self.environment["BUILD_TARGETS_STATE_DIR"] = state
         self.admission.configure(**{"waiting_pass_seconds": 1, "running_pass_seconds": 0.25,
                                     "program_first_peak_gib.test-affected": 4})
         _ = copy_helpers(self.home, "scripts/for_you", "scripts/style")

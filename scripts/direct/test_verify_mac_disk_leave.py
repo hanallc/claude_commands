@@ -216,12 +216,14 @@ class StepRetryPermissionTests(unittest.TestCase):
                         configuration += "kind.natedev=local\nplatform.natedev=linux\n"
                         _ = write_config_fixture(fixture.root / "build_targets.conf", configuration + UNREACHABLE_WAIT_FIXTURE)
                         request = placement_request(fixture)
+                        route = target_config.step_route(local=local_only == "1", mac_only=False, target="",
+                            writes_tree=writes_tree == "1", local_reason="requires local files" if local_only == "1" else "")
                         constraints = build_targets.fixed_placement_constraints(repository, "hana", kind,
                             ("cargo", kind), request.constraints.session, "fixed-source",
                             routing=target_config.LocalRequired("requires local files") if local_only == "1"
                                     else target_config.ANY_ELIGIBLE_TARGET,
                             writes_tree=writes_tree == "1")
-                        request = replace(request, constraints=constraints)
+                        request = replace(request, constraints=constraints, route=route)
                         reasons = dict(ordered)
                         for candidate in constraints.candidates:
                             if candidate.destination.provider == "local":

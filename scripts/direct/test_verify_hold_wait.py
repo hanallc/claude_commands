@@ -43,7 +43,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
             CARGO_STUB.replace('if arguments[:2] == ["nextest", "run"]:\n', failing_step),
         )
         with release_registered_call(self.cycle_file):
-            result = self.fixture.verify("test", "sample", "--local", "step failure", "--filter", "smoke")
+            result = self.fixture.verify("test", "sample", "--this-host", "step failure", "--filter", "smoke")
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 9, output)
         self.assertIn("this run was stopped", output)
@@ -61,7 +61,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
     def test_call_with_an_empty_holder_directory_starts_no_hold_check(self) -> None:
         Path(self.fixture.environment["BUILD_HOLD_DIR"]).mkdir()
         starts = self.count_python_starts()
-        for arguments in (("check", "sample"), ("test", "sample", "--local", "local admission test", "--filter", "smoke")):
+        for arguments in (("check", "sample"), ("test", "sample", "--this-host", "local admission test", "--filter", "smoke")):
             with self.subTest(arguments=arguments):
                 starts.unlink(missing_ok=True)
                 result = self.run_unblocked_step(arguments[0])
@@ -73,7 +73,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         self.hold()
         starts = self.count_python_starts()
         observation = self.observe_waits()
-        process = self.start("test", "sample", "--local", "local admission test", "--filter", "smoke")
+        process = self.start("test", "sample", "--this-host", "local admission test", "--filter", "smoke")
         _ = self.wait_for_call(process)
         self.assertEqual(self.fixture.local_runs(), [])
         grant_call(self.cycle_file)
@@ -94,7 +94,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         history = self.record_phase()
         self.hold()
         self.fixture.environment["BUILD_TARGETS_POLL_S"] = "3600"
-        process = self.start("test", "sample", "--local", "local admission test", "--filter", "smoke")
+        process = self.start("test", "sample", "--this-host", "local admission test", "--filter", "smoke")
         _ = self.wait_for_call(process)
         self.assertEqual(self.fixture.local_runs(), [])
         grant_call(self.cycle_file)

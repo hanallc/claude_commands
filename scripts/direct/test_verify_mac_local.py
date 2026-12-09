@@ -13,7 +13,7 @@ class VerifyMacLocalTests(VerifyMacOffloadFixture):
         first = self.verify(
             "test",
             "sample",
-            "--local",
+            "--this-host",
             first_reason,
             extra={"TEST_RUNNER_MAC": "failed", "TEST_RUNNER_STATUS": "42"},
         )
@@ -41,7 +41,7 @@ class VerifyMacLocalTests(VerifyMacOffloadFixture):
 
         self.clear_observations()
         second_reason = "requires Linux-only process behavior"
-        with_flag = self.verify("test", "sample", "--local", second_reason)
+        with_flag = self.verify("test", "sample", "--this-host", second_reason)
         self.assertEqual(with_flag.returncode, 0, with_flag.stdout + with_flag.stderr)
         self.assertIn("PASS (recorded)", with_flag.stdout)
         self.assertEqual(self.runner_events(), [])

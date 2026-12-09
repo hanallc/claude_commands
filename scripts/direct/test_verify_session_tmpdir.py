@@ -70,7 +70,7 @@ if arguments[:2] == ["nextest", "run"]:
     (temporary / "fixture-output").write_text("test output")
     observed.write_text(str(temporary))
 """)
-        result = self.run_verify("--session-dir", str(run), "test", "sample", "--local", "test runs locally", "--no-cache")
+        result = self.run_verify("--session-dir", str(run), "test", "sample", "--this-host", "test runs locally", "--no-cache")
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         output = (self.fixture.root / "target").resolve(strict=True)
         self.assert_temp_released(Path(observed.read_text()), output / "test-runs")
@@ -100,7 +100,7 @@ testing_folders.prepare_test_runs_parent = prepare_test_runs_parent
 {entry}""", 1))
         with lock.open("a") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
-            process = self.fixture.start_verify("--session-dir", str(run), "test", "sample", "--local", "test runs locally")
+            process = self.fixture.start_verify("--session-dir", str(run), "test", "sample", "--this-host", "test runs locally")
             self.addCleanup(self.fixture.stop_verify, process)
             self.fixture.wait_for_path(ready, (process,))
             process.terminate()
@@ -166,7 +166,7 @@ wait() {
 
     def check_term_step(self, run: Path, observed: Path, release_step: BinaryIO) -> None:
         # Skip the board token so the signal reaches the step's own group.
-        process = self.fixture.start_verify("--session-dir", str(run), "test", "sample", "--local", "test runs locally",
+        process = self.fixture.start_verify("--session-dir", str(run), "test", "sample", "--this-host", "test runs locally",
                                             extra={"UNIT_TEAM_ROLE": "fixture"})
         self.addCleanup(self.fixture.stop_verify, process)
         self.fixture.wait_for_path(observed, (process,))
@@ -202,7 +202,7 @@ wait() {
             self.assertFalse(verify_temp.restore_output(checkout))
             worktrees.write_record(record)
         self.instrument_cargo("    observed.write_text(str(temporary))\n")
-        result = self.run_verify("--session-dir", str(run), "test", "sample", "--local", "test runs locally", "--no-cache")
+        result = self.run_verify("--session-dir", str(run), "test", "sample", "--this-host", "test runs locally", "--no-cache")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"verify.sh: made the removed build folder again for {checkout}", result.stderr)
         self.assertNotIn("verify.sh: using TMPDIR", result.stderr)
@@ -212,7 +212,7 @@ wait() {
     def test_unassigned_checkout_uses_run_temp_and_a_cache_hit_needs_no_folder(self) -> None:
         run, observed = self.prepare_session_test(assigned=False)
         self.instrument_cargo("    observed.write_text(str(temporary))\n")
-        words = ("--session-dir", str(run), "test", "sample", "--local", "test runs locally")
+        words = ("--session-dir", str(run), "test", "sample", "--this-host", "test runs locally")
         result = self.run_verify(*words)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         fallback = [line for line in result.stderr.splitlines() if "verify.sh: using TMPDIR" in line]
@@ -228,7 +228,7 @@ wait() {
 
     def test_mac_only_session_does_not_request_a_local_folder(self) -> None:
         run, _ = self.prepare_session_test(assigned=False, local=False)
-        result = self.run_verify("--session-dir", str(run), "test", "sample", "--mac", "test runs on macOS", "--no-cache")
+        result = self.run_verify("--session-dir", str(run), "test", "sample", "--macos", "test runs on macOS", "--no-cache")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(self.mac_rows()), 1)
         self.assertEqual(self.fixture.local_runs(), [])

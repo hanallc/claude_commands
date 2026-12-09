@@ -58,7 +58,7 @@ Path(os.environ["TEST_RUNNER_STATE"], "remote-command").write_text(command)
             'arguments = sys.argv[1:]', observe + '\narguments = sys.argv[1:]', 1))
 
     def test_result_values_distinguish_unset_empty_and_changed_values_in_saved_passes(self) -> None:
-        arguments = ("test", "sample", "--filter", "result_values", "--local", "Linux test")
+        arguments = ("test", "sample", "--filter", "result_values", "--this-host", "Linux test")
         values = {"NO_COLOR": "1", "CLICOLOR": "1"}
         first = self.verify(*arguments, extra=values)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -83,18 +83,18 @@ Path(os.environ["TEST_RUNNER_STATE"], "remote-command").write_text(command)
     def test_empty_environment_policy_reaches_cargo_and_passes(self) -> None:
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "direct.conf",
             "verify_result_env_names=\nverify_result_env_prefixes=\nverify_test_fixed_env=\n")
-        result = self.verify("test", "sample", "--local", "Linux test")
+        result = self.verify("test", "sample", "--this-host", "Linux test")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(self.local_runs()), 1)
 
     def test_terminal_values_are_fixed_at_local_cargo_and_do_not_invalidate_a_pass(self) -> None:
         first_values = {name: "caller-one" for name in FIXED_ENVIRONMENT}
-        first = self.verify("test", "sample", "--local", "Linux test", extra=first_values)
+        first = self.verify("test", "sample", "--this-host", "Linux test", extra=first_values)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         observed = cast(dict[str, str], json.loads((self.runner_state / "test-environment.json").read_text()))
         self.assertEqual({name: observed[name] for name in FIXED_ENVIRONMENT}, FIXED_ENVIRONMENT)
         self.clear_observations()
-        second = self.verify("test", "sample", "--local", "Linux test",
+        second = self.verify("test", "sample", "--this-host", "Linux test",
                              extra={name: "caller-two" for name in FIXED_ENVIRONMENT})
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertIn("PASS (recorded)", second.stdout)
@@ -104,7 +104,7 @@ Path(os.environ["TEST_RUNNER_STATE"], "remote-command").write_text(command)
         for value in ("one", "two"):
             with self.subTest(value=value):
                 self.clear_observations()
-                result = self.verify("test", "sample", "--mac", "Mac test", "--env", "SNAPSHOT_MODE", extra={
+                result = self.verify("test", "sample", "--macos", "Mac test", "--env", "SNAPSHOT_MODE", extra={
                     "SNAPSHOT_MODE": value, "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0",
                 })
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -114,7 +114,7 @@ Path(os.environ["TEST_RUNNER_STATE"], "remote-command").write_text(command)
 
     def test_mac_routes_carry_result_values_and_fixed_terminal_values(self) -> None:
         # verify.sh sets the forwarded values before it picks a route, and each Mac route starts the runner in
-        # try_mac_test. The --mac route has its own value check in test_changed_forwarded_value_reaches_the_mac.
+        # try_mac_test. The --macos route has its own value check in test_changed_forwarded_value_reaches_the_mac.
         result = self.verify("test", "sample", "--no-cache", extra={
             "NO_COLOR": "1", "RUST_LOG": "sample=trace",
             **{name: "caller" for name in FIXED_ENVIRONMENT},

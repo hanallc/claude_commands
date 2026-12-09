@@ -58,7 +58,7 @@ class OffloadCommandTests(SeededCleanupFixture):
         self.assertIn("nextest failed\n", result.stdout)
         self.assertIn("this ran on the Mac (macOS)", result.stdout)
         self.assertIn(
-            "only a test that must run on Linux may rerun with --local",
+            "Rerun with --this-host only if the test requires Linux on this host.",
             result.stdout,
         )
         self.assertNotIn("unrelated to your change", result.stdout)

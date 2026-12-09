@@ -481,7 +481,7 @@ exit "$status"
             self.assertEqual(result.returncode, 0, result.stderr)
         self.fixture.environment["CODEX_THREAD_ID"] = runner
         self.hold()
-        process = self.start("test", "sample", "--local", "worker attribution", "--filter", "smoke")
+        process = self.start("test", "sample", "--this-host", "worker attribution", "--filter", "smoke")
         self.wait_for_call(process)
         grant_call(self.cycle_file)
         code, output = self.finish(process)

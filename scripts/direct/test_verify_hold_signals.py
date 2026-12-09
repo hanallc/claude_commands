@@ -193,7 +193,7 @@ if [[ "$1" == check ]]; then
 fi
 exec "${0%/*}/cargo-original" "$@"
 """)
-        process = self.start("check", "sample", "--local", "needs the local test fixture")
+        process = self.start("check", "sample", "--this-host", "needs the local test fixture")
         release_fd = os.open(release, os.O_RDWR)
         try:
             pid = wait_for_pid(started, processes=(process,))
@@ -267,7 +267,7 @@ read -r command
     def test_interrupted_verification_removes_its_registered_call(self) -> None:
         self.hold()
         observation = self.observe_waits()
-        process = self.start("test", "sample", "--local", "local admission test", "--filter", "smoke")
+        process = self.start("test", "sample", "--this-host", "local admission test", "--filter", "smoke")
         _ = self.wait_for_call(process)
         send_process_group(process.pid, signal.SIGTERM)
         code, output = self.finish(process)

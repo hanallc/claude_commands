@@ -223,7 +223,7 @@ print(hardware, boot.strip())
         if command.target == "mac-linux":
             environment["BUILDLOG_GATE_TARGETS"] = command.target
         else:
-            argv = (*argv, "--mac", f"Mac restart proof {uuid4().hex}")
+            argv = (*argv, "--macos", f"Mac restart proof {uuid4().hex}")
         process = subprocess.Popen(argv, cwd=command.repo, env=environment, start_new_session=True,
                                    stdin=subprocess.DEVNULL)
         _ = cleanup.callback(process_group.stop_process_group, process)

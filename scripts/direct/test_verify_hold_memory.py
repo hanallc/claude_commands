@@ -107,7 +107,7 @@ run_once cargo check
         self.fixture.environment.update({
             "BUILDLOG_OFF": "0", "BUILDLOG_SYNC": "1",
         })
-        process = self.start("test", "sample", "--local", "memory admission test", "--filter", "smoke")
+        process = self.start("test", "sample", "--this-host", "memory admission test", "--filter", "smoke")
         _ = self.wait_for_call(process)
         self.assertEqual(self.fixture.local_runs(), [])
         grant_call(self.cycle_file)

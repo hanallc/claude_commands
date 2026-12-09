@@ -1431,7 +1431,7 @@ route_test
 
     def test_verify_refuses_the_mirror_descriptor_environment_variable(self) -> None:
         name = "COPIES_MIRROR_LEASE_FDS"
-        result = self.verify("test", "sample", "--mac", "fixture", "--env", name, extra={name: ""})
+        result = self.verify("test", "sample", "--macos", "fixture", "--env", name, extra={name: ""})
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(result.stderr, f"verify.sh: --env {name}: the runner sets it, "
                          + "or it changes what Cargo builds; it is not forwarded.\n")
@@ -1455,14 +1455,13 @@ route_test
         self.install_remote_origin()
         holder = "mirror processes: pid 314 cargo (cwd, mapped file); pid 315 rustc (written file)"
         self.environment["TEST_FREE_NOW_FREE"] = "1"
-        process = self.start_routing(arguments=("--mac", "fixture"), holder=holder)
+        process = self.start_routing(arguments=("--macos", "fixture"), holder=holder)
 
         _ = (self.runner_state / "mac-free").write_text("free\n")
         _ = (self.runner_state / "continue-sleep").write_text("continue\n")
         result = self.finish_verify(process)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("verify.sh: the Mac is busy.", result.stderr)
-        self.assertEqual(result.stderr.count(f"verify.sh: Mac holder: {holder}.\n"), 1)
+        self.assertEqual(result.stderr.count(f"verify.sh: The macOS target is busy. Holder: {holder}.\n"), 1)
         self.assertEqual(len(self.runner_events()), 2)
         self.assertEqual(self.local_runs(), [])
 
@@ -1499,7 +1498,7 @@ os.execv(sys.executable, [sys.executable, entry, *sys.argv[1:]])
 ''')
         state = Path(self.environment["MAC_TEST_STATE_DIR"])
         self.environment["TEST_FREE_NOW_FREE"] = "1"
-        process = self.start_routing(arguments=("--mac", "fixture"))
+        process = self.start_routing(arguments=("--macos", "fixture"))
         paths = claim_state.StatePaths(state, "mac", platform="macos")
         kept, = claim_state.read_claims(paths)
         pending = claim_state.claim_pending_start(paths, kept.path, kept.record)
@@ -1507,8 +1506,7 @@ os.execv(sys.executable, [sys.executable, entry, *sys.argv[1:]])
         process.send_signal(signal.SIGTERM)
         result = self.finish_verify(process)
         self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
-        self.assertIn("verify.sh: the Mac is busy.", result.stderr)
-        self.assertIn(f"verify.sh: Mac holder: mirror processes: {detail}.\n", result.stderr)
+        self.assertIn(f"verify.sh: The macOS target is busy. Holder: mirror processes: {detail}.\n", result.stderr)
         self.assertTrue(kept.path.exists())
         self.assertTrue(pending.exists())
 
@@ -4448,8 +4446,8 @@ select.select([], [], [], 2)
                     self.assert_wire("declined", "no_tests")
                 else:
                     self.assertEqual(status, 4, output)
-                    self.assertIn("fix the finding in the local worktree", output)
-                    self.assertNotIn("only a test", output)
+                    self.assertIn("Fix the finding in the local worktree.", output)
+                    self.assertNotIn("--this-host", output)
                     self.assert_wire("failed", "")
 
     def test_non_test_verbs_never_apply_nextest_skip_words_or_start_a_copy(self) -> None:

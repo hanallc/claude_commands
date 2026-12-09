@@ -61,11 +61,11 @@ class VerifyStepListTests(VerifyStepRoutesFixture):
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
         with self.capture_placement_requests() as requests:
             result = self.run_verify(
-                "check", "sample", "--local", "requires Linux kernel", "--features", "extra", "+",
+                "check", "sample", "--this-host", "requires Linux kernel", "--features", "extra", "+",
                 "lint", "--check", "+",
                 "test", "sample", "--target", "natedev", "--filter", "exact", "+",
-                "test", "other", "--local", "requires Linux kernel", "--features", "extra", "+",
-                "doc", "--mac", "Mac-only docs + Swift", "--features", "extra",
+                "test", "other", "--this-host", "requires Linux kernel", "--features", "extra", "+",
+                "doc", "--macos", "Mac-only docs + Swift", "--features", "extra",
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rows = cast(list[dict[str, object]], self.fixture.call_records())
@@ -99,7 +99,7 @@ class VerifyStepListTests(VerifyStepRoutesFixture):
         doc = remote_verbs[-1]
         self.assertEqual(doc[doc.index("--verb") + 1], "doc")
         self.assertIn("extra", doc)
-        self.assertIn("Mac only (Mac-only docs + Swift)", result.stderr)
+        self.assertIn("macOS required (Mac-only docs + Swift)", result.stderr)
         self.assert_removed()
 
     def test_comma_steps_keep_one_run_identity_in_a_numbered_copy(self) -> None:
@@ -228,7 +228,7 @@ else:
 
         with mock.patch.object(admission.server, "handle_request", side_effect=handle):
             result = self.run_verify("lint", "sample", "+", "test", "sample", "+",
-                                     "doc", "sample", "--mac", "Mac-only docs")
+                                     "doc", "sample", "--macos", "Mac-only docs")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(canceled)
         self.assertTrue(after_format)
@@ -336,7 +336,7 @@ fi
             return previous(request, connection)
 
         with mock.patch.object(admission.server, "handle_request", side_effect=handle):
-            result = self.run_verify("check", "sample", "--local", "requires Linux")
+            result = self.run_verify("check", "sample", "--this-host", "requires Linux")
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
         episode, = canceled
         self.assertEqual(episodes, [episode, episode])
@@ -371,7 +371,7 @@ fi
             return [wire.PlacementWait(request.episode, request.since, 1, candidates, wait)]
 
         with mock.patch.object(admission.server, "handle_request", side_effect=handle):
-            result = self.run_verify("check", "sample", "--local", "requires Linux")
+            result = self.run_verify("check", "sample", "--this-host", "requires Linux")
         self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
         self.assertEqual(requests, 2)
         row, = cast(list[dict[str, object]], self.fixture.call_records())
@@ -441,7 +441,7 @@ fi
             return [wire.PlacementWait(request.episode, request.since, 1, candidates, wait)]
 
         with mock.patch.object(admission.server, "handle_request", side_effect=handle):
-            result = self.run_verify("check", "sample", "--local", "requires Linux")
+            result = self.run_verify("check", "sample", "--this-host", "requires Linux")
         self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
         self.assertGreaterEqual(int((root / "poll-sample").read_text()), 0)
         row, = cast(list[dict[str, object]], self.fixture.call_records())
@@ -455,9 +455,9 @@ fi
         self.prepare_repository()
         self.fixture.environment["BUILDLOG_OFF"] = "0"
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
-        result = self.run_verify("check", "+", "doc", "--mac", "+")
+        result = self.run_verify("check", "+", "doc", "--macos", "+")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Mac only (+)", result.stderr)
+        self.assertIn("macOS required (+)", result.stderr)
         rows = cast(list[dict[str, object]], self.fixture.call_records())
         self.assertEqual([row["verb"] for row in rows], ["check", "doc"])
         doc = cast(list[str], self.mac_rows()[-1]["args"])
@@ -492,7 +492,7 @@ fi
             (("check", "--features"), "Usage:"),
             (("doc", "--features", "--bad"), "Usage:"),
             (("lint", "--keep-going"), "Usage:"),
-            (("doc", "--mac", "--features", "extra"), "--mac needs a reason"),
+            (("doc", "--macos", "--features", "extra"), "--macos needs a reason"),
             (("doc", "--target", "missing"), "missing"),
         )
         for later, message in cases:
@@ -508,7 +508,7 @@ fi
 
     def test_each_step_checks_its_package_when_it_runs(self) -> None:
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
-        result = self.run_verify("check", "sample", "--local", "requires Linux", "+", "doc", "missing")
+        result = self.run_verify("check", "sample", "--this-host", "requires Linux", "+", "doc", "missing")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("package missing not found", result.stderr)
         calls = [event["args"][0] for event in self.fixture.cargo_events()]

@@ -27,7 +27,7 @@ class VerifySshTargetsTests(VerifySshTargetsFixture):
     def test_local_only_request_never_reserves_or_runs_mac_work(self) -> None:
         self.configure("mac,natedev")
         self.enable_mac()
-        result = self.verify("test", "sample", "--local", "requires local files", "--no-cache")
+        result = self.verify("test", "sample", "--this-host", "requires local files", "--no-cache")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.ssh_events(), [])
         self.assertEqual(self.attempts(), [])

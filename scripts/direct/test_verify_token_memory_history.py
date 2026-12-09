@@ -75,7 +75,7 @@ class VerifyTokenMemoryHistoryTests(VerifyTokenWaitFixture):
         _ = self.enterContext(mock.patch.object(admission.server, "handle_request", side_effect=interrupt_first_placement))
         errors = self.root / "connection.err"
         with errors.open("wb") as stream:
-            process = self.enterContext(launch(["bash", str(VERIFY), "check", "sample", "--local", "connection wait fixture", "--no-cache"], cwd=self.root,
+            process = self.enterContext(launch(["bash", str(VERIFY), "check", "sample", "--this-host", "connection wait fixture", "--no-cache"], cwd=self.root,
                 env={**self.environment, "UNIT_RUN_DIR": str(board), "UNIT_TEAM_ROLE": "impl"},
                 stdout=stream, stderr=subprocess.STDOUT))
         try:

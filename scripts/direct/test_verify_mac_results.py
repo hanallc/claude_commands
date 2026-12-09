@@ -59,9 +59,9 @@ class VerifyMacResultsTests(VerifyMacOffloadFixture):
         self.assertIn("PASS (recorded)", again.stdout)
         self.assertEqual(self.runner_events(), [])
 
-        # --local asks for Linux, so the Mac's pass does not answer it.
+        # --this-host asks for Linux, so the Mac's pass does not answer it.
         self.clear_observations()
-        local = self.verify("test", "sample", "--local", "needs Linux process behavior")
+        local = self.verify("test", "sample", "--this-host", "needs Linux process behavior")
         self.assertEqual(local.returncode, 0, local.stdout + local.stderr)
         self.assertNotIn("PASS (recorded)", local.stdout)
         self.assertEqual(len(self.local_runs()), 1)

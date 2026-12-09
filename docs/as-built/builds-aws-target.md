@@ -1749,7 +1749,8 @@ The Hana route reads the kind and cap from `needs.hana-gpu.*` and `cap.hana-gpu.
 If the live file lacks either key, the route uses the tested checkout's value.
 Each route chooses the cheapest live Spot offer within the cap of its lane.
 
-Run `verify.sh` with `--target hana-gpu` from the Hana checkout.
+Only a producer session can run `verify.sh` with `--target hana-gpu`.
+A unit asks its producer to run the command from the Hana checkout.
 
 ```sh
 ~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants --target hana-gpu
@@ -1815,7 +1816,7 @@ The GPU guest uses the G and VT Spot quota.
 The worker uses the selected nextest profile.
 The test step also accepts features and `--run-ignored only`.
 The command selects the tests that the box runs.
-`verify.sh test --target hana-gpu` omits the implicit workspace dev features.
+A producer's `verify.sh test --target hana-gpu` run omits the implicit workspace dev features.
 The box checks that nextest reports a pass for each selected test across all test binaries.
 Plain test calls can pass with a warning if nextest selects no tests.
 The request carries the configured test environment to the nextest command on the box.

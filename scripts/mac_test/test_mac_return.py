@@ -833,7 +833,7 @@ sys.exit(offload.main())
             return replies
 
         with ExitStack() as run, mock.patch.object(admission.server, "handle_request", side_effect=observe):
-            process = self.start_verify("test", "sample", "--mac", "needs macOS", "--no-cache")
+            process = self.start_verify("test", "sample", "--macos", "needs macOS", "--no-cache")
             _ = run.callback(self.stop_verify, process)
             self.wait_until(lambda: bool(reports), "the first Mac attempt report", (process,))
             first = reports[0]
@@ -869,7 +869,7 @@ sys.exit(offload.main())
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.local_runs(), [])
-        self.assertNotIn("verify.sh: test --mac refused:", result.stderr)
+        self.assertNotIn("verify.sh: test requires macOS.", result.stderr)
         self.assertEqual({assignment.episode for assignment in authorizations}, {first.assignment.episode})
         self.assertNotEqual(authorizations[-1].attempt, first.assignment.attempt)
         self.assertEqual(reports[-1].outcome, placement.AttemptCompleted(0))
@@ -907,11 +907,11 @@ fi
             return handle(request, connection)
 
         with mock.patch.object(admission.server, "handle_request", side_effect=record_report):
-            result = self.verify("test", "sample", "--mac", "needs macOS", "--no-cache")
+            result = self.verify("test", "sample", "--macos", "needs macOS", "--no-cache")
 
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("mac_test: nextest setup failed\n", result.stderr)
-        self.assertIn("verify.sh: test --mac refused: the Mac claim state cannot be read;", result.stderr)
+        self.assertIn("verify.sh: test requires macOS. cannot read the macOS claim state.", result.stderr)
         self.assertNotIn("the Mac does not answer; stop and submit again", result.stderr)
         report, = reports
         self.assertEqual(report.outcome, placement.PrelaunchRefused("state"))
@@ -968,7 +968,7 @@ elif attempt == 2:
             'fixture_outcome = placement.AttemptLost(placement.MacOutage.MAC_STATUS_MISSING, time.time())', 1))
         with (mock.patch.object(admission.server, "host_probe", side_effect=read_host),
               mock.patch.object(admission.server, "handle_request", side_effect=record_refusal)):
-            process = self.start_verify("test", "sample", "--mac", "needs macOS", "--no-cache",
+            process = self.start_verify("test", "sample", "--macos", "needs macOS", "--no-cache",
                                         extra={"TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0",
                                                "TEST_PROVIDER_ALLOW_RUNNER_REFUSALS": "1"})
             self.wait_until(lambda: bool(refusals), "the unreachable Mac queue reply", (process,))

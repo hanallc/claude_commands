@@ -649,7 +649,7 @@ class StepRecoveryTests(VerifyLintScopeFixture):
         # A held recovery lock keeps the mark while the real local steps run.
         with (state / "recovery-probe.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            result = self.verify("lint", "sample", "--local", "local fixture tools")
+            result = self.verify("lint", "sample", "--this-host", "local fixture tools")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         episodes = {request.episode: request.constraints.command for request in requests}
         local_steps = [row for row in self.cargo_calls()

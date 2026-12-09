@@ -2318,15 +2318,15 @@ def write_result(
         reason = ""
         status = result.status
         advice = (
-            "only a test that must run on Linux may rerun with --local to run it on natedev."
-            if verb == "nextest" else "fix the finding in the local worktree; the mirror sends no edits back."
+            "Rerun with --this-host only if the test requires Linux on this host."
+            if verb == "nextest" else "Fix the finding in the local worktree. The mirror sends no edits back."
         )
         if verb == "mend-fix":
             print("mac_test: the Mac fix pass did not pass; natedev repairs the tree")
         elif target:
             print(f"mac_test: this ran on {label}. Treat the failure as real. Fix it in the local worktree.")
         else:
-            print("mac_test: this ran on the Mac (macOS). Treat the failure as real and fix it; " + advice)
+            print("mac_test: this ran on the Mac (macOS). Treat the failure as real and fix it. " + advice)
     elif isinstance(result, LostMacRun):
         mac = "lost"
         reason = result.detail if target else ""

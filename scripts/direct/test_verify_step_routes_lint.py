@@ -31,7 +31,7 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         self.assertFalse(any("mend" in words or "clippy" in words for words in local), local)
         self.assert_removed()
 
-    def test_refused_internal_mac_pin_returns_to_lint(self) -> None:
+    def test_refused_internal_macos_requirement_returns_to_lint(self) -> None:
         holder = Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other"
         holder.unlink()
         reader = Path(self.fixture.environment["LINT_CONFIG_READER"])
@@ -64,13 +64,13 @@ lint_config_enabled() {
             result = self.run_verify("lint", "sample", "--no-cache")
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
-        self.assertEqual(refused, [placement.PinnedHost("mac")])
+        self.assertEqual(refused, [placement.MacOnlyHost()])
         self.assertNotIn(reason, output)
         local = [event["args"] for event in self.fixture.cargo_events()]
         self.assertTrue(any(args[:1] == ["mend"] and "--fix" in args for args in local), local)
         self.assert_removed()
 
-    def test_refused_internal_mac_pin_accepts_an_unset_caller_pin(self) -> None:
+    def test_refused_internal_macos_requirement_accepts_an_unset_caller_pin(self) -> None:
         verify = Path(__file__).with_name("verify.sh")
         script = shell_functions(verify, "placement_once") + r'''
 set -eu
@@ -81,7 +81,7 @@ PKG=sample CMD=lint PLACEMENT_SOURCE_KEY=source PLACEMENT_SESSION=session
 PLACEMENT_EPISODE=lint-episode PLACEMENT_SINCE=123
 PLACEMENT_ASSIGNMENT_FILE=$PWD/assignment PLACEMENT_GRANT_FILE=$PWD/grant
 PLACEMENT_COMMAND=(cargo clippy)
-STEP_FORCE_MAC=1 LINT_MAC_FIX=1 LINT_LEFT_QUEUE_STATUS=79
+LINT_NEEDS_MACOS=1 LINT_MAC_FIX=1 LINT_LEFT_QUEUE_STATUS=79
 verify_helper() { printf 'refused\tThe fixture refused lint\n'; }
 placement_failed() { :; }
 status=0
