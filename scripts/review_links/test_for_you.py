@@ -603,7 +603,7 @@ class ForYouTests(unittest.TestCase):
                          ["Apply the oldest open request.", "Apply new settings."])
         self.assertEqual(row.requested_by, "Alice")
         self.assertEqual(row.created_at, oldest)
-        self.assertEqual(review_items.for_you_item(row, staff.snapshot()).times.filed,
+        self.assertEqual(for_you.review_item(row, staff.snapshot()).times.filed,
                          datetime.fromisoformat(oldest))
 
     def test_rebuild_card_shows_why_and_a_legacy_request_without_a_reason(self) -> None:
@@ -617,7 +617,7 @@ class ForYouTests(unittest.TestCase):
         members = staff.snapshot()
         inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), members, 4,
                                               {}, ZoneInfo("America/Los_Angeles"), staff_names.StaffNames(members))
-        markup = review_page.details(review_items.for_you_item(row, members), inputs)
+        markup = review_page.details(for_you.review_item(row, members), inputs)
         self.assertIn("<h3>Why</h3>", markup)
         self.assertIn('<span class="rebuild-secondary">No reason given</span>', markup)
         self.assertIn("Let you see when the &lt;toolchain&gt; test fails.", markup)
@@ -854,7 +854,7 @@ class ForYouTests(unittest.TestCase):
         names = staff.snapshot()
         inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), names, 4,
                                               {}, ZoneInfo("America/Los_Angeles"), staff_names.StaffNames(names))
-        markup = review_page.details(review_items.for_you_item(row, names), inputs)
+        markup = review_page.details(for_you.review_item(row, names), inputs)
         self.assertIn("The running revision is unknown.", markup)
 
     def test_a_damaged_observation_keeps_the_other_machines_running_revision(self) -> None:

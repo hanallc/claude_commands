@@ -33,6 +33,8 @@ from scripts.lib.showrunner_state import state_root
 
 from scripts.production.store_owner import showrunner_id
 from scripts.production import showrunners
+from scripts.lib.showrunner_state import Showrunner
+from scripts.message import roster
 from scripts.production import showrunner_tree
 from scripts.production import unit_lookup
 from scripts.production.production_doc import Production, Refusal, production_field, read_production, staged_notes_directory
@@ -1156,6 +1158,33 @@ def retire_reservations(worktree: Path) -> None:
             report("retire", "ok", f"released reservation {reservation.reservation_id} for {worktree}")
 
 
+def _running_for_wrap(child: Showrunner, membership: staff.StaffSnapshot) -> bool:
+    """Check current native liveness for a registered child."""
+    if child["socket"]:
+        return True
+    address = child.get("address", "")
+    if not address.startswith("staff:"):
+        return False
+    owner = staff.resolve_owner(membership, staff.StaffId(address.removeprefix("staff:")))
+    if not isinstance(owner, staff.StaffOwner):
+        return False
+    if staff.worktree_host(owner.host) != staff.worktree_host(local_machine()):
+        peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
+        if any(staff.worktree_host(entry.machine) == staff.worktree_host(owner.host)
+               and (entry.thread == roster.CodexThread(owner.native_session) if owner.family == "codex"
+                    else entry.session == roster.ClaudeSession(owner.native_session)) for entry in peer.entries):
+            return True
+        if peer.problems:
+            raise OSError(peer.problems[0])
+        return False
+    if owner.family == "claude":
+        return False
+    observed = herdr.read_conversation(owner.native_session, "codex")
+    if isinstance(observed, herdr.UnknownConversation):
+        raise OSError(observed.reason)
+    return isinstance(observed, herdr.LiveConversation)
+
+
 def refuse_running_children(production_name: str, record: staff.StaffSnapshot) -> None:
     """Hold a wrap for running product children; keep style children attached until retirement."""
     try:
@@ -1166,7 +1195,7 @@ def refuse_running_children(production_name: str, record: staff.StaffSnapshot) -
         if failures:
             raise OSError("; ".join(failures))
         for child in discovered:
-            if child["name"] not in children or not showrunners.running_for_wrap(child, record):
+            if child["name"] not in children or not _running_for_wrap(child, record):
                 continue
             lines = Path(child["doc"]).read_text(encoding="utf-8").splitlines()
             try:
