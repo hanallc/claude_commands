@@ -163,7 +163,10 @@ with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.e
         showrunner = self.showrunner_state()
         with patch.object(merge_checkpoint, stop, side_effect=Killed), self.assertRaises(Killed):
             _ = self.run_checkpoint(checkpoint)
-        self.assertFalse(review.exists())
+        if stop == "tests":
+            self.assertFalse(review.exists())
+        else:
+            self.assert_entries_added(review, merge)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), merge)
         if stop == "tests":
             self.assertEqual(self.showrunner_state(), showrunner)
@@ -413,6 +416,7 @@ raise SystemExit(1)
         self.assert_staff_refusal(refused, review, baseline, origin)
 
     def test_a_production_without_a_review_list_pushes_with_an_unreadable_staff_record(self) -> None:
+        self.production_doc(with_change_review=False)
         checkpoint = self.dated_checkpoint(
             "checkpoint(alpha): change\n\nChange-Review: A change | Open it | Result | image 012345abcdef")
         with self.after_input(Path.unlink):
@@ -455,7 +459,7 @@ with patch.object(change_review, "publication_changes", side_effect=staff.StaffU
         self.assertIn("retry after the repair", result.stdout)
         self.assertEqual(self.git("rev-parse", "HEAD"), merge)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), merge)
-        self.assertFalse(review.exists())
+        self.assert_entries_added(review, merge)
 
     def test_handoff_reports_the_review_list_when_publication_fails(self) -> None:
         review, checkpoint = self.review_checkpoint("A change | Open it | Result")

@@ -240,6 +240,21 @@ A step with no matching line gives an error.
 A repeated call adds nothing.
 A hash outside `origin/main` takes the same refusal as `add --merged`.
 
+## add-changes
+
+The git pre-push hook adds the entries of a main push for the calling showrunner's production.
+With no calling showrunner, the hook refuses the push and names this command:
+
+```sh
+… add-changes --repo <checkout> --production <showrunner> --merged <tip>
+```
+
+It fetches `origin main`, then adds an entry for each recorded merge in `origin/main..<tip>` that has none.
+A merge with a change for an item stops the push when the production has no change list.
+The refusal names the fix: the `- **Change review:**` line and a root showrunner on staff.
+A repeated call adds nothing.
+Push again after it.
+
 ## edit
 
 To rewrite a row still to review, such as one that lacks where to try it or

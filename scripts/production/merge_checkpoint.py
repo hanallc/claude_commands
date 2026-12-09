@@ -1423,7 +1423,11 @@ def undo_unpushed_merge(production: ProductionDocument, merge_head: str, before_
         raise checkpoint_gate.Stop("red", "failed", "merge is already pushed; cannot reset it",
                    "the showrunner will inspect the merge branch")
     _ = require_tested_tip(production, merge_head)
-    _ = good(git(checkout, "reset", "--keep", before_merge_tip or f"{merge_head}^1"), "red")
+    base = before_merge_tip or f"{merge_head}^1"
+    undone = good(git(checkout, "rev-list", "--first-parent", merge_head, f"^{base}", "--"), "red").split()
+    _ = good(git(checkout, "reset", "--keep", base), "red")
+    for line in change_review.take_back_changes(undone, production.doc):
+        print(line, flush=True)
 
 
 def _merge_job_item(list_item: str | None, checkout: Path, commit: str, owner: staff.StaffId, *,
@@ -1951,6 +1955,8 @@ def push_validate(production: ProductionDocument, fix_commit: str, log: Path, ca
     push = ["bash", str(Path(script).resolve().with_name("push_direct.sh"))]
     environment.update(PUSH_TARGET_BRANCH=production.merge_branch, CI_VALIDATED_BASE=base,
                        CANCEL_PRIOR=str(cancel_prior).lower())
+    # A legacy main production pushes main in push_direct.sh, so its changes go on their items first.
+    promotion.add_before_direct_main(production, tip)
     try:
         _ = CHECKPOINT_PUSH_STARTED.set(True)
         publication = run_validation_push([*push, "--publish-only", tip], production.checkout, log, environment,
@@ -2129,7 +2135,7 @@ def promote(request: MergeRequest | ChildHandoffRequest, tip: str, *, local_only
     return promote_targets(checkpoint_destinations(request), request.production.merge_branch, tip,
                            source=source, approval=promotion.CollectedCi(request.production.doc),
                            label=promotion_label(request), local_only=local_only,
-                           enrolled_main=main if isinstance(main, Path) else None)
+                           enrolled_main=main if isinstance(main, Path) else None, record=request.staff_record)
 
 
 def checkpoint_destinations(request: MergeRequest | ChildHandoffRequest) -> production_doc.NoPromotion | production_doc.PromoteTo:
@@ -2150,7 +2156,7 @@ def finish_promotion(request: MergeRequest | ChildHandoffRequest, result: Checkp
 def promote_targets(destinations: production_doc.NoPromotion | production_doc.PromoteTo,
                     branch: str, tip: str, *, source: Path, approval: promotion.PromotionApproval,
                     label: str, local_only: bool = False,
-                    enrolled_main: Path | None = None) -> CheckpointPublication:
+                    enrolled_main: Path | None = None, record: staff.StaffSnapshot | None = None) -> CheckpointPublication:
     """Publish an approved commit at the production's destinations."""
     if isinstance(destinations, production_doc.NoPromotion):
         checkpoint_gate.report("promote", "ok", "no promotion configured")
@@ -2180,9 +2186,9 @@ def promote_targets(destinations: production_doc.NoPromotion | production_doc.Pr
             checkpoint_gate.report("promote", "ok", detail)
 
     if promotion.is_main_branch(branch) and enrolled_main is None and isinstance(approval, promotion.CollectedCi):
-        published = promotion.publish_legacy_main(source, tip, install)
+        published = promotion.publish_legacy_main(source, tip, install, approval.document, record=record)
     else:
-        published = promotion.publish(approval, source, branch, tip, install)
+        published = promotion.publish(approval, source, branch, tip, install, record=record)
     # The merge gate run of this exact commit counts for main red results only now that the push succeeded.
     gate.record_pushed_main(source, published.sha)
     if not local_only:
@@ -2837,8 +2843,9 @@ def retained_green_tip(production: GateProduction, source: str, published: str, 
 
 def fetch_gate_base(production: ProductionDocument, step: str) -> str:
     upstream = f"refs/remotes/origin/{production.merge_branch}"
-    _ = good(git(production.checkout, "fetch", "--no-prune", "--no-write-fetch-head", "origin",
-                 f"+refs/heads/{production.merge_branch}:{upstream}"), step)
+    # List 2607: the delivery record cut reads origin/main, so main is fetched with the merge branch.
+    refspecs = dict.fromkeys((f"+refs/heads/{production.merge_branch}:{upstream}", "+refs/heads/main:refs/remotes/origin/main"))
+    _ = good(git(production.checkout, "fetch", "--no-prune", "--no-write-fetch-head", "origin", *refspecs), step)
     return good(git(production.checkout, "rev-parse", upstream), step)
 
 

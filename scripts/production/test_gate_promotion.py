@@ -5,6 +5,8 @@ from __future__ import annotations
 from scripts.production.staff_test_support import foreign_hostname
 
 import ast
+import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 
 import json
@@ -13,16 +15,20 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import time
 from types import SimpleNamespace
 from typing import cast, final, override
+from zoneinfo import ZoneInfo
 from contextlib import redirect_stdout
 from unittest import mock
 from scripts.agents import remote
-from scripts.production import behavior_check, change_review, gate, promotion, showrunners, staff
+from scripts.production import (behavior_check, change_review, checkpoint_gate, gate, production_doc, promotion,
+                                showrunners, staff)
 from scripts.production.staff_test_support import isolated_staff_file, recorded_showrunner
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_test_support import MergeGateFixture, wait_for_file
-from scripts.lib import land_main, waiting_rows
+from scripts.lib import file_lock, land_main, main_push_lock, waiting_rows
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.main_push_lock_test_support import publish_after_contender
@@ -100,6 +106,69 @@ class ProductionPublicationBoundaryTests(unittest.TestCase):
                 self.assertIn("promotion.integration_push_script(production)", source)
 
 
+    def test_a_legacy_main_push_adds_the_changes_first_and_a_failed_add_pushes_nothing(self) -> None:
+        """Opus read point 2: push_checkpoint and push_validate push main themselves, so the add comes first."""
+        legacy = production_doc.ProductionDocument(Path("/fixture/doc.md"), "legacy", "main", Path("/fixture/repo"),
+                                                   Path("/fixture/log"), ZoneInfo("UTC"))
+        enrolled = production_doc.ProductionDocument(Path("/fixture/doc.md"), "enrolled", "main", Path("/fixture/repo"),
+                                                     Path("/fixture/log"), ZoneInfo("UTC"), enrolled_main=Path("/fixture/main"))
+        steps: list[str] = []
+
+        def add(*_arguments: object) -> list[str]:
+            steps.append("add")
+            return []
+
+        def push(*_arguments: object) -> None:
+            steps.append("push")
+
+        failure = change_review.ChangeReviewError("the change is not added to its item: L1 abcdef12; main did not move")
+        with mock.patch.object(change_review, "add_changes", side_effect=add), \
+                mock.patch.object(promotion, "_push_exact", side_effect=push), \
+                mock.patch.object(main_push_lock, "main_push_lock", return_value=contextlib.nullcontext()):
+            promotion.push_checkpoint(legacy, "a" * 40, run_push=mock.Mock())
+            self.assertEqual(steps, ["add", "push"])
+            steps.clear()
+            promotion.add_before_direct_main(enrolled, "a" * 40)
+            self.assertEqual(steps, [], "an enrolled production pushes no main here")
+        with mock.patch.object(change_review, "add_changes", side_effect=failure), \
+                mock.patch.object(promotion, "_push_exact") as exact, \
+                mock.patch.object(main_push_lock, "main_push_lock", return_value=contextlib.nullcontext()):
+            with self.assertRaisesRegex(checkpoint_gate.Stop, "main did not move"):
+                promotion.push_checkpoint(legacy, "a" * 40, run_push=mock.Mock())
+            exact.assert_not_called()
+
+
+@final
+class AddChangesTimeLimitTests(unittest.TestCase):
+    def test_a_lock_held_past_the_limit_stops_the_push_before_a_write_in_any_thread(self) -> None:
+        """Opus read tip 2c, point 3: the limit is on the lock waits, so no write stops halfway."""
+        with tempfile.TemporaryDirectory() as folder:
+            _ = (Path(folder) / "merge_checkpoint.conf").write_text("# whole: 1..\nreview_publication_timeout_seconds=1\n")
+            lock = Path(folder) / "list.lock"
+            writes: list[str] = []
+
+            def blocked(*_arguments: object) -> list[str]:
+                with file_lock.exclusive(lock):
+                    writes.append("row")
+                return []
+
+            def add() -> None:
+                with (mock.patch.dict(os.environ, {"CONF_DIR": folder}),
+                      mock.patch.object(change_review, "add_changes", side_effect=blocked),
+                      self.assertRaises(checkpoint_gate.Stop) as stopped):
+                    promotion.add_changes(Path(folder), Path(folder) / "doc.md", "main", "0" * 40)
+                self.assertIn("past 1 seconds", stopped.exception.detail)
+                self.assertIn("main did not move", stopped.exception.message)
+
+            started = time.monotonic()
+            with file_lock.exclusive(lock):
+                add()
+                with ThreadPoolExecutor(1) as pool:
+                    pool.submit(add).result(timeout=TEST_HANG_GUARD_SECS)
+        self.assertLess(time.monotonic() - started, TEST_HANG_GUARD_SECS)
+        self.assertEqual(writes, [])
+
+
 @final
 class MergeGatePromotionTests(MergeGateFixture):
     @override
@@ -118,7 +187,19 @@ class MergeGatePromotionTests(MergeGateFixture):
         _ = self.enterContext(mock.patch.object(
             showrunners, "SHOWRUNNER_STATE_DIR", Path(self.environment["SHOWRUNNER_STATE_DIR"])))
 
-    def test_failed_main_push_leaves_rows_unlisted_until_promote_only_succeeds(self) -> None:
+    def test_a_failed_legacy_push_takes_back_only_what_origin_main_does_not_hold(self) -> None:
+        """Opus read round 2, point 2: a push that origin took keeps its entries; an unread origin keeps them too."""
+        self.write(self.checkout / "legacy.txt", "legacy\n")
+        _ = self.git(self.checkout, "add", "legacy.txt")
+        _ = self.git(self.checkout, "commit", "-m", "legacy push")
+        merged = self.git(self.checkout, "rev-parse", "HEAD")
+        self.assertFalse(gate.reached_origin_main(self.checkout, merged))
+        _ = self.git(self.checkout, "push", "origin", f"{merged}:refs/heads/main")
+        self.assertTrue(gate.reached_origin_main(self.checkout, merged))
+        _ = self.git(self.checkout, "remote", "set-url", "origin", str(self.root / "missing-origin"))
+        self.assertTrue(gate.reached_origin_main(self.checkout, "0" * 40))
+
+    def test_failed_main_push_keeps_the_entry_not_on_main_until_promote_only_succeeds(self) -> None:
         review, _ = self.review_list()
         before = review.read_bytes()
         checkpoint = self.checkpoint_commit("checkpoint(fixture): ready\n\nChange-Review: Published | Read | Ready | image 012345abcdef")
@@ -128,9 +209,9 @@ class MergeGatePromotionTests(MergeGateFixture):
         hook.chmod(0o755)
         failed = self.run_gate("--promote", "--production", "fixture-showrunner", checkpoint=checkpoint)
         self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-        self.assertEqual(review.read_bytes(), before)
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
         published = self.git(self.origin, "rev-parse", "integration")
+        self.assert_only_the_entry(review, before, published)
         hook.unlink()
         retried = self.run_promote_only("--production", "fixture-showrunner")
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
@@ -141,16 +222,24 @@ class MergeGatePromotionTests(MergeGateFixture):
         self.assertEqual(self.run_promote_only("--production", "fixture-showrunner").returncode, 0)
         self.assertEqual(review.read_bytes(), written)
 
-    def test_failed_mac_pull_leaves_rows_unlisted_until_the_next_good_promotion(self) -> None:
+    def assert_only_the_entry(self, review: Path, before: bytes, published: str) -> None:
+        """List 2607: the merge added its change to its item before main moved; nothing else changed."""
+        self.assertNotEqual(review.read_bytes(), before)
+        old, entry = change_review.pending(review)
+        self.assertEqual(old["Change"], "old")
+        self.assertTrue(change_review.record_entry(entry[change_review.CHECK]), entry)
+        self.assertEqual(entry["Merged"].split(" · ")[1], published[:8])
+
+    def test_failed_mac_pull_keeps_the_entry_until_the_next_good_promotion(self) -> None:
         review, _ = self.review_list()
         before = review.read_bytes()
         checkpoint = self.checkpoint_commit("checkpoint(fixture): live\n\nChange-Review: Installed | Read | Live | image 012345abcdef")
         self.write(self.state / "mac-answer", "ff_rc=1\nfixture-head\n")
         failed = self.run_gate("--promote", "--production", "fixture-showrunner", checkpoint=checkpoint)
         self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-        self.assertEqual(review.read_bytes(), before)
         published = self.git(self.origin, "rev-parse", "integration")
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), published)
+        self.assert_only_the_entry(review, before, published)
         self.write(self.state / "mac-answer", "ff_rc=0\nfixture-head\n")
         retried = self.run_promote_only("--production", "fixture-showrunner")
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
@@ -340,7 +429,8 @@ sys.meta_path.insert(0, NoRepositoryModules())
     def test_a_legacy_gate_retries_a_merge_with_a_local_production_doc_commit(self) -> None:
         _ = self.git(self.main, "switch", "--detach", "main")
         _ = self.git(self.checkout, "switch", "main")
-        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `main`\n")
+        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `main`\n"
+                   + "- **Change review:**\n")
         self.write(self.checkout / "production-note.md", "Retire alpha.\n")
         local = self.commit(self.checkout, "production(fixture): retire alpha")
         hook = self.origin / "hooks/pre-receive"
@@ -374,7 +464,8 @@ sys.meta_path.insert(0, NoRepositoryModules())
     def test_a_legacy_main_gate_refuses_a_checkpoint_without_behavior_review(self) -> None:
         _ = self.git(self.main, "switch", "--detach", "main")
         _ = self.git(self.checkout, "switch", "main")
-        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `main`\n")
+        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `main`\n"
+                   + "- **Change review:**\n")
         test_path = Path("scripts/lib/test_fixture_behavior.py")
         original = "def test_fixture_behavior():\n    assert 1\n"
         self.write(self.checkout / test_path, original)

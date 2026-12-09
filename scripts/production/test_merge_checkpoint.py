@@ -1077,7 +1077,8 @@ if "-E" not in args:
                 showrunner = self.showrunner_state()
                 if failure in ("gate-base-fetch", "gate-base-ref"):
                     arguments = (("fetch", "--no-prune", "--no-write-fetch-head", "origin",
-                                  "+refs/heads/production:refs/remotes/origin/production")
+                                  "+refs/heads/production:refs/remotes/origin/production",
+                                  "+refs/heads/main:refs/remotes/origin/main")
                                  if failure == "gate-base-fetch" else ("rev-parse", "refs/remotes/origin/production"))
                     original_git = merge_checkpoint.git
 

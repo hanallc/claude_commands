@@ -2614,6 +2614,8 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         return ''
     rows: list[str] = []
     closed = 0
+    # One reader for the item reads each repo's main tip once (Opus read point 6).
+    main = change_review.MainReader()
     for change, target in changes.items:
         result = linked_validation_result(item, change)
         key = html.escape(change.key, quote=True)
@@ -2626,7 +2628,8 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         actions = review_page.linked_change_actions(change) if browser is not None else ()
         source = change.source
         assert isinstance(source, review_items.ChangeSource)
-        on_main = ('<span class="link-main">on main</span>' if source.row.get('Merged', '').strip()
+        # List 2607: read from main; a change added before its push shows not yet until main has the merge.
+        on_main = ('<span class="link-main">on main</span>' if main.on_main(source.row.get('Merged', ''))
                    else NOT_ON_MAIN) + NO_ETA
         fault_receiver = change_browser.receiver_field(change_browser.receiver_names(members, target.fault_recipients))
         fault_route = f' data-send-receiver="{html.escape(fault_receiver, quote=True)}"' if fault_receiver else ''
