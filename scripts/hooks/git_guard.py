@@ -4,7 +4,8 @@
    whole command text, so in a compound command its `*` reaches the words of other
    commands: rca 261114-1 matched the -f of an `rm -f`. The rule then asks the user.
    This hook runs before the ask rules, so the session gets a deny and no prompt.
-2. A new branch has a name that is free on origin, or continues the origin
+2. A git push keeps its pre-push hook: no --no-verify and no core.hooksPath (List 2607).
+3. A new branch has a name that is free on origin, or continues the origin
    branch (rca 261129-3). See scripts/lib/origin_branches.py.
 """
 from __future__ import annotations
@@ -22,10 +23,13 @@ from scripts.hooks.checkpoint_gate import (
 )
 
 PUSH_REASON = "run git push alone in its own Bash call"
+HOOK_REASON = ("a git push keeps its pre-push hook: it checks that each delivery to main has its record (List 2607). "
+               + "Record the delivery with merge_records.py record, then push without --no-verify or core.hooksPath")
 KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!", "{", "}"})
 # git options that take their value as the next word.
 GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path"})
 PUSH_TEXT = re.compile(r"\bgit\b.*\bpush\b", re.DOTALL)
+HOOKS_CONFIG = re.compile(r"\bgit\b.*\bconfig\b.*hookspath", re.IGNORECASE | re.DOTALL)
 BRANCH_TEXT = re.compile(r"\bgit\b.*\b(?:checkout|switch|branch|worktree)\b", re.DOTALL)
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z_0-9]*)\}|([A-Za-z_][A-Za-z_0-9]*))")
 # git branch modes that make no branch.
@@ -100,6 +104,33 @@ def push_with_others(command: str) -> bool:
     except ValueError:
         # An unreadable command that names git and push and has a separator could hide a push.
         return re.search(r"[;&|\n`]|\$\(", command) is not None
+
+
+def push_skips_hooks(command: str) -> bool:
+    """Whether a command turns off the pre-push hook that checks the delivery records (List 2607).
+
+    git takes a unique prefix of --no-verify, and a hook path can come from -c, --config-env,
+    GIT_CONFIG_* variables or an earlier git config call, so each form is refused.
+    """
+    lowered = command.lower()
+    if HOOKS_CONFIG.search(command):
+        return True
+    if not PUSH_TEXT.search(command):
+        return False
+    if "hookspath" in lowered or "git_config" in lowered:
+        return True
+    try:
+        segments = [without_redirections(segment.words) for segment in shell_commands(command) if segment.words]
+    except ValueError:
+        return "--no-v" in command
+    for words in segments:
+        if is_git_push(words) and any(_no_verify(shell_text(word)) for word in words):
+            return True
+    return False
+
+
+def _no_verify(word: str) -> bool:
+    return len(word) >= len("--no-v") and "--no-verify".startswith(word)
 
 
 def expanded(raw: str, names: dict[str, str]) -> str | None:
@@ -296,6 +327,8 @@ def deny_reason(raw: str) -> str:
         return ""
     if not isinstance(command, str):
         return ""
+    if push_skips_hooks(command):
+        return f"Refused: {HOOK_REASON}."
     if push_with_others(command):
         return f"Refused: {PUSH_REASON}. Put each other command in an earlier or later call."
     refusal = branch_refusal(command, Path(cwd) if isinstance(cwd, str) and cwd else Path.cwd())

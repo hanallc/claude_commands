@@ -7602,6 +7602,9 @@ def _command(argv: Sequence[str]) -> int:
     _ = run_temp.add_argument("run", type=Path)
     per_unit = commands.add_parser("require-per-unit")
     _ = per_unit.add_argument("machine")
+    prune_locks = commands.add_parser("prune-locks", help="count the unheld publication lock files; --apply removes them")
+    _ = prune_locks.add_argument("--apply", action="store_true")
+    _ = prune_locks.add_argument("--limit", type=int, help="stop after this many unheld files in each state")
     run = commands.add_parser("run")
     _ = run.add_argument("--owner", default="")
     _ = run.add_argument("--showrunner", default="")
@@ -7680,6 +7683,12 @@ def _command(argv: Sequence[str]) -> int:
             if removal is not FolderRemovalResult.REMOVED:
                 print(f"build folders: {path}: {removal.value}", file=sys.stderr)
                 return 1
+            return 0
+        if command == "prune-locks":
+            for pruned in folder_publication.prune_account_locks(apply=cast(bool, args.apply),
+                                                                  limit=cast(int | None, args.limit)):
+                verb = "removed" if cast(bool, args.apply) else "unheld"
+                print(f"{pruned.state}: {verb} {pruned.unheld}, held {pruned.held}")
             return 0
         if command == "run-temp-path":
             from scripts.lib import unit_runs

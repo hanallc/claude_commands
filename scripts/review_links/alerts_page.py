@@ -345,7 +345,7 @@ def render(now: float | None = None) -> bytes:
             + page_frame.action_failure("alert-action-failure")
             + f'<div data-alerts data-refresh-seconds="{seconds}" data-request-timeout-seconds="{request_timeout}">'
             + content(now) + '</div><script>' + SCRIPT + '</script>')
-    return page_frame.rendered(change_page.document(body, "Alerts", wide=True), started, read_at)
+    return page_frame.complete_detail(page_frame.rendered(change_page.document(body, "Alerts", wide=True), started, read_at))
 
 
 def _icon(paths: str) -> str:
@@ -458,7 +458,7 @@ col.c-rep{width:9%}col.c-clear{width:11%}col.c-prog{width:18%}col.c-on{width:7%}
                             "--receiver-tip-bg:#e4eaf4;--receiver-tip-ink:#10151e",
                             "--receiver-tip-bg:#fff;--receiver-tip-ink:#000") + setting_controls.SWITCH_STYLE + '</style>'
 
-SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
+SCRIPT = page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
 const ICONS=''' + "{none:" + repr(UPDOWN) + ",ascending:" + repr(ARROW_UP) + ",descending:" + repr(ARROW_DOWN) + "}" + r''';
 const FOLD={expand:''' + repr(EXPAND_ALL + "Expand all") + ",collapse:" + repr(COLLAPSE_ALL + "Collapse all") + r'''};
 let content=document.querySelector('[data-alerts]'),active=false,generation=0,saving=0;
@@ -648,7 +648,7 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}){
  try{
   const response=await fetch(location.pathname,{cache:'no-store'});
   if(!response.ok) throw new Error('HTTP '+response.status);
-  const markup=await response.text();
+  const markup=await readCompleteDetail(response,'The page has no alert list.');
   const pause=pauseForTyping();if(pause) await pause;
   if(!current()) return;
   const page=new DOMParser().parseFromString(markup,'text/html');

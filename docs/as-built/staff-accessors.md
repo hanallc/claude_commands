@@ -20,11 +20,14 @@ The fixed `id` identifies a member across session changes.
 `set_run` stores the open run path.
 `clear_run` clears pointers that match the supplied run path.
 
-`StaffRow.duties` stores a set of duties as a tuple of `Duty` values.
-The JSON row stores the duty names in `duties`. The writer omits the key for an empty set.
-The reader refuses an unknown duty name.
-The staff writer permits one current row per duty. `staff.duty_holder` finds that row or returns `NoDutyHolder`.
+`StaffRow.duties` stores the known duties as a tuple of `Duty` values.
+`StaffRow.unknown_duties` stores the unknown names.
+The writer saves both in the JSON `duties` list: the known names first, then the unknown names.
+The writer omits the key when the row has no duties.
+The staff writer permits one current row per known duty. `staff.duty_holder` finds that row or returns `NoDutyHolder`.
 `agents duty list` uses this lookup for each `Duty` value.
+It lists each unknown duty and its holder after the known duties.
+Retirement of a row with unknown duties requires a copy that recognizes those duties.
 An exit keeps the duties on their current row. An exited row cannot receive duties.
 
 Alert settings name duties. An unknown name causes a refusal that names the key and value.
@@ -397,6 +400,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/broadcast.py` | read | initial_snapshot supplies producer membership. StaffUnreadable reports a failure to read it. |
 | `scripts/production/census.py` | read | StaffId |
 | `scripts/production/change_review.py` | read | snapshot |
+| `scripts/production/change_review_test_support.py` | write | StaffId; fixture_member calls ensure for the List keeper |
 | `scripts/production/change_routing.py` | read | duty_holder and resolve_member_reference select the document fallback. authority_snapshot checks if an alert is necessary. |
 | `scripts/production/codex_hard_stop.py` | read | runtime_id identifies a Mac Claude process's session to protect it during a move. |
 | `scripts/production/completion_receipt.py` | read | native_id |
@@ -404,6 +408,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/demote_showrunner.py` | write | by_id, change_director, cli_result, move, operation, snapshot |
 | `scripts/production/document_job.py` | read and write | snapshot, resolve_owner, resolve_document_job, publish_document_job, publish_document_job_reply, retire_document_job, delivery_recorded |
 | `scripts/production/duty_alert.py` | read | Duty, snapshot, duty_holder, resolve_member_reference, active |
+| `scripts/production/exclusions_check.py` | read | snapshot, find |
 | `scripts/production/fake_showrunner.py` | write | native_id, update_current_session |
 | `scripts/production/fake_ssh.py` | read | staff.py command path; the fake ssh checks that a remote call runs the staff script |
 | `scripts/production/fake_unit_host.py` | read | by_path |

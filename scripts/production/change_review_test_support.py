@@ -7,9 +7,25 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from scripts.production import change_review, change_routing
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import change_review, change_routing, staff, the_list
 from scripts.production.change_review import Visible
+from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import image_store
+
+
+def fixture_list_items(environment: dict[str, str], *numbers: int) -> staff.StaffId:
+    """List 2607: a merge adds its change to a real List item, so the fixture puts its items on a List.
+
+    Call it with the fixture's staff file in place. The List goes under the fixture's state folder.
+    """
+    keeper = fixture_member("producer", name="list-keeper")
+    with mock.patch.dict(os.environ, {key: environment[key] for key in ("CONF_DIR", "SHOWRUNNER_STATE_DIR")}):
+        _ = write_config_fixture(Path(environment["CONF_DIR"]) / "console.conf", f"page.list.owner={keeper.id}\n")
+        for number in numbers:
+            _ = the_list.add(keeper.id, f"Fixture item {number}", owner=keeper.id, source="nate",
+                             changes={"producer": keeper.id}, number=number)
+    return keeper.id
 
 
 def registered_fixture_image(root: Path, identity: str = "") -> str:

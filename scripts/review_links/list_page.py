@@ -40,6 +40,7 @@ from scripts.statusline import rebuild_row
 
 PAGE_PATH = page_frame.LIST_PAGE_PATH
 STUDIO_CARD_PATH = review_actions.STUDIO_CARD_PATH
+STUDIO_DETAIL_END = page_frame.STUDIO_DETAIL_END
 COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
@@ -2614,6 +2615,8 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         return ''
     rows: list[str] = []
     closed = 0
+    # One reader for the item reads each repo's main tip once (Opus read point 6).
+    main = change_review.MainReader()
     for change, target in changes.items:
         result = linked_validation_result(item, change)
         key = html.escape(change.key, quote=True)
@@ -2626,7 +2629,8 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         actions = review_page.linked_change_actions(change) if browser is not None else ()
         source = change.source
         assert isinstance(source, review_items.ChangeSource)
-        on_main = ('<span class="link-main">on main</span>' if source.row.get('Merged', '').strip()
+        # List 2607: read from main; a change added before its push shows not yet until main has the merge.
+        on_main = ('<span class="link-main">on main</span>' if main.on_main(source.row.get('Merged', ''))
                    else NOT_ON_MAIN) + NO_ETA
         fault_receiver = change_browser.receiver_field(change_browser.receiver_names(members, target.fault_recipients))
         fault_route = f' data-send-receiver="{html.escape(fault_receiver, quote=True)}"' if fault_receiver else ''
@@ -3176,7 +3180,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                                                      frozenset(reply.change.key for reply in replies.linked), names.members)
                                  if item.state is not the_list.ItemState.CLOSED else ''),
                    change_keys=changes.keys)
-    return (f'<div data-list-card-detail>{body}</div>').encode()
+    return page_frame.complete_detail(f'<div data-list-card-detail>{body}</div>'.encode())
 
 
 # A pasted file path: in quotes, bare with plain spaces up to a file name, or bare with backslash spaces.
@@ -4928,10 +4932,11 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     pictures = PictureLinkStore(root)
     closed = [entry for entry in snapshot if entry.item.state is the_list.ItemState.CLOSED]
     changes = list_changes(root, closed, members, zone)
-    return ''.join(closed_row(entry, index, names=names, today=today, secret=secret,
+    body = ''.join(closed_row(entry, index, names=names, today=today, secret=secret,
                               pictures=pictures, owner_display=owner_display,
                               links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS))
                    for index, entry in enumerate(closed_entries(closed, changes))).encode()
+    return page_frame.complete_detail(body)
 
 
 TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
@@ -5179,7 +5184,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<thead><tr>' + linked_headers + '</tr></thead>' + linked_row + '</table></div></section>'
                + counts + '</div>' + studio_page.LIST_END + studio_page.ORG_VIEW
                + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
-    return page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
+    page = page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
+    return page_frame.complete_detail(page)
 
 
 DIALOGS = (VALUE_PICKER_TEMPLATE + OPEN_TAG_EDITOR_TEMPLATE
@@ -6469,8 +6475,7 @@ function firstContentfulPaint(){
 }
 async function readClosedRows(list){
  try{
-  const response=await fetch(list.dataset.closedRowsUrl,{cache:'no-store',signal:listRequestSignal()});
-  if(response.ok) return await response.text();
+  return await readStudioDetail(list.dataset.closedRowsUrl);
  }catch(_){}
  return undefined;
 }
@@ -7016,11 +7021,16 @@ function installListDetail(item,view=tableView){
 
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
-async function readLinkedChange(item,card){
+''' + page_frame.DETAIL_END_SCRIPT + r'''
+const studioDetailFailure='The item could not load. Close and open it to try again.';
+async function readStudioDetail(url,unavailable='The item is unavailable.'){
+ const response=await fetch(url,{cache:'no-store',signal:listRequestSignal()});
+ if(!response.ok) throw new Error(unavailable);
+ return await readCompleteDetail(response,unavailable);
+}
+function readLinkedChange(item,card){
  const query=new URLSearchParams({'change-card':card.dataset.studioChange,item:item.dataset.key});
- const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
- if(!response.ok) throw new Error('The change could not load.');
- return response.text();
+ return readStudioDetail(actionPath+'?'+query,'The change could not load.');
 }
 function bindLinkedChange(card,view){
  const bound=linkedChangeLoads.get(card);
@@ -7394,10 +7404,9 @@ async function loadStudioQuestion(item,card,view){
  const notice=card.querySelector('[data-send-status]');
  card.dataset.loaded='loading';
  try{
-  const response=await fetch(studioCardPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
-  if(!response.ok) throw new Error('The item is unavailable.');
+  const text=await readStudioDetail(studioCardPath+'?'+query);
   const template=document.createElement('template');
-  template.innerHTML=await response.text();
+  template.innerHTML=text;
   const form=template.content.querySelector('[data-review-form]');
   if(!form) throw new Error('The item is unavailable.');
   if(!current()) return;
@@ -7497,10 +7506,9 @@ function readListDetail(key,version){
   pending.result.catch(()=>{}).then(()=>readListDetail(key,version));
  const query=new URLSearchParams({item:key,detail:'1'});
  const result=Promise.resolve().then(async()=>{
-  const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
-  if(!response.ok) throw new Error('The item is unavailable.');
+  const text=await readStudioDetail(actionPath+'?'+query);
   const template=document.createElement('template');
-  template.innerHTML=await response.text();
+  template.innerHTML=text;
   const body=template.content.querySelector('[data-list-card-detail]');
   if(!body?.firstElementChild) throw new Error('The item is unavailable.');
   return body.innerHTML;
@@ -7526,7 +7534,8 @@ async function loadListDetail(item,view){
  }catch(_){
   if(current()){
    loading.className='record-row-status';
-   showActionFailure(loading,'The item could not load. Close and open it to try again.');
+   showActionFailure(loading,studioDetailFailure);
+   if(view===tableView) view.itemError(studioDetailFailure);
   }
  }
 }
@@ -7596,6 +7605,7 @@ const tableView=createRecordTable({content:()=>content,
  ownsFocus:listOwnsFocus,
  keepItemOnMissingLink:true,
  rememberItem:item=>{
+  if(!tableView.opened.has(item.dataset.key)) clearReviewReadFailure(item.dataset.key);
   resetTitleEditor(item.querySelector('[data-title-editor]'));
   if(!recordIsOpen(item)){
    unmountTitleControls(item);
@@ -9256,8 +9266,7 @@ function loadListCounts(){
 }
 async function readListCounts(source){
  try{
-  const response=await fetch(source.dataset.listCountsUrl,{cache:'no-store',signal:listRequestSignal()});
-  if(response.ok) return await response.text();
+  return await readStudioDetail(source.dataset.listCountsUrl);
  }catch(_){}
  return undefined;
 }
@@ -9364,8 +9373,7 @@ function finishListRefresh(){
  void loadListCounts();
  loadClosedRowsWhenShown();
  activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
- reviewRefreshError.textContent='';
- reviewRefreshError.hidden=true;
+ if(!reviewReadFailure || reviewRefreshError.textContent!==studioDetailFailure) showActionFailure(reviewRefreshError);
 }
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const signal=listRequestSignal();
@@ -9386,7 +9394,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  void linkedReviewSaveReports.flush();
  const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
  const delta=partial ? await response.json() : null;
- const markup=unchanged ? '' : delta ? delta.shell : await response.text();
+ const markup=unchanged ? '' : delta ? delta.shell : await readCompleteDetail(response,'The Studio page is not available.');
  const beforeParse=pauseForTyping();
  if(beforeParse) await beforeParse;
  if(!current()) return;
@@ -9605,6 +9613,13 @@ const linkedReviewSaveReports=createReviewSaveReports(linkedReviewDrafts,listReq
 });
 addEventListener('online',()=>void linkedReviewSaveReports.flush());
 const reviewRefreshError=document.querySelector('[data-review-refresh-error]');
+let reviewReadFailure;
+function clearReviewReadFailure(key,href){
+ if(!reviewReadFailure || resolveListKey(content,reviewReadFailure.key)!==resolveListKey(content,key) ||
+    (href && reviewReadFailure.href!==href)) return;
+ reviewReadFailure=undefined;
+ if(reviewRefreshError.textContent===studioDetailFailure) showActionFailure(reviewRefreshError);
+}
 const syncReviewOpen=trackDialogRoot(reviewDialog,'data-list-review-open');
 const syncReviewFullscreen=trackDialogRoot(reviewDialog,'data-list-review-fullscreen',
  '[open][data-fullscreen]',['open','data-fullscreen']);
@@ -9737,7 +9752,8 @@ async function refreshSavedReview(){
 }
 if(listHost) new MutationObserver(()=>{
  if(!listHost.hidden) return;
- if(!activeReview()?.frame.reviewDraft?.hasDraft()) closeReviewCard();
+ const review=activeReview();
+ if(review && !review.frame.reviewDraft?.hasDraft()) closeReviewCard();
 }).observe(listHost,{attributes:true,attributeFilter:['hidden']});
 function closeActiveDialogCard(options){
  if(activeDialogCard?.kind==='list') closeListCard(options);
@@ -9759,6 +9775,7 @@ function clearListOverlay(){
 function closeListCard({resume=true}={}){
  const card=activeListCard();
  if(!card) return;
+ clearReviewReadFailure(card.item?.dataset.key);
  clearListOverlay();
  finishDialogCard(card);
  if(resume && !activeDialogCard){
@@ -9879,7 +9896,8 @@ async function readListRow(key,signal=listRequestSignal()){
  const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal});
  if(response.status===404) return null;
  if(!response.ok) throw new Error('The List item is unavailable.');
- const page=new DOMParser().parseFromString(await response.text(),'text/html');
+ const text=await readCompleteDetail(response,'The List item is unavailable.');
+ const page=new DOMParser().parseFromString(text,'text/html');
  const list=page.querySelector('[data-list]');
  if(!list) throw new Error('The page has no list.');
  decodeListKeys(list);
@@ -10639,15 +10657,20 @@ document.addEventListener('click',event=>{
  if(!href) return;
  event.preventDefault();
  if(activeReview() || [...reviewDialog.querySelectorAll('iframe[data-saving]')].some(frame=>frame.src===href)) return;
+ tableView.itemLinkError('');
  const listCard=activeListCard();
  const returnFocus=listCard?.returnFocus ?? reviewLinkFocus(link);
  const returnEditor=dialogEditorToRestore(listCard);
+ const editorNotice=returnEditor?.editor.closest('[data-description]')?.querySelector('[data-description-error]');
+ if(editorNotice?.textContent===studioDetailFailure) showActionFailure(editorNotice);
  if(listCard) clearListOverlay();
  const frame=document.createElement('iframe');
  frame.title='Review card';
+ frame.style.visibility='hidden';
  frame.linkedReviewDrafts=linkedReviewDrafts;
  frame.linkedReviewSaveReports=linkedReviewSaveReports;
  frame.src=href;
+ const sourceKey=row.dataset.key;
  const card={kind:'review',frame,returnFocus,returnEditor,
   title:'Item '+row.dataset.number+' · '+row.querySelector('[data-label="Item"] strong').textContent};
  if(!listCard && !recordIsOpen(row)){
@@ -10655,14 +10678,42 @@ document.addEventListener('click',event=>{
   tableView.openCard(row.dataset.key);tableView.apply();
   scrollBy({top:row.getBoundingClientRect().top-top,behavior:'instant'});
  }
- frame.addEventListener('load',()=>{
+ let parsed;
+ const showParsedCard=()=>{
+  if(!frame.isConnected) return;
   const doc=frame.contentDocument;
-  doc?.addEventListener('keydown',event=>{
+  if(doc===parsed || doc?.URL==='about:blank') return;
+  parsed=doc;
+  if(!hasDetailEnd(doc?.body?.lastElementChild?.outerHTML ?? '')){
+   savedReviews.delete(card);
+   const queued=returnedReviews.indexOf(card);
+   if(queued!==-1) returnedReviews.splice(queued,1);
+   removeReviewFrame(card);
+   const wasActive=activeDialogCard===card;
+   if(wasActive) finishDialogCard(card);
+   const source=tableView.openItem;
+   if(editorNotice?.isConnected) showActionFailure(editorNotice,studioDetailFailure);
+   else if(source?.dataset.key===sourceKey && !source.hidden){
+    clearReviewReadFailure(sourceKey,href);
+    tableView.itemLinkError(studioDetailFailure);
+    if(wasActive) source.querySelector('[data-record-link-notice]:not([hidden])')?.scrollIntoView({block:'nearest',behavior:'instant'});
+   }
+   else{
+    reviewReadFailure={key:sourceKey,href};
+    showActionFailure(reviewRefreshError,studioDetailFailure);
+   }
+   return;
+  }
+  clearReviewReadFailure(sourceKey,href);
+  frame.style.removeProperty('visibility');
+  doc.addEventListener('keydown',event=>{
    if(event.key==='Escape' && !event.defaultPrevented && activeDialogCard===card){
     event.preventDefault();closeActiveDialogCard();
    }
   });
- });
+ };
+ frame.addEventListener('review-card-parsed',showParsedCard);
+ frame.addEventListener('load',showParsedCard);
  frame.addEventListener('review-card-sending',()=>{
   hideReviewCard(card);
   reopenReturnedReview();
