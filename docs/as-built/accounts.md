@@ -1341,7 +1341,8 @@ The card expires after `accounts_moves_shown_after_end_minutes`, which defaults 
 
 The pilot view at `?view=move-form` uses the same dialog for profile changes and account moves.
 The Role profiles card lists the configured role defaults and test members.
-Each role or member line opens the move dialog.
+The Accounts table and the matching Role profiles line open the same form for a pilot group.
+Each test member has its own Move control.
 The listener enables role default changes when `ACCOUNTS_PROFILE_PILOT_REGISTRY` names its active registry.
 The installed registry cannot serve as the pilot registry.
 A role change applies the new default to test members that inherit it.
@@ -1351,6 +1352,7 @@ Named designer and reviewer changes supply the profile for the next job.
 
 The family, model, and effort identify the destination profile.
 The Accounts picker lists account capacity for the chosen model and selects the destination.
+An editable role default can list account capacity when the test roster is empty.
 The list includes the picker's fallback when it selects one without fresh readings.
 Fable rows show the percent left in the Fable weekly window.
 The profile preview binds the member IDs, registry revision and destination.
@@ -1359,10 +1361,13 @@ The publication record lets another listener recover the original request.
 The setting `profile_publication.peer_timeout_seconds` limits that read to 5 seconds by default.
 Move results show pending status until the controller can prove the destination or save a terminal result.
 
-Group lines send the existing account move request.
-Pilot lines send only the changes for the selected role or member.
-Save can start a move now, schedule it at a percent or reset, or clear the first scheduled move.
-For workers, Save can start a move now, schedule it at a percent, or clear the next choice.
+When the group profile stays the same, Save sends the existing account move request.
+Save can move now, schedule a move at a percent or reset, or clear the first scheduled move.
+A family, model, or effort change shows only Now and sends a profile move request.
+Member moves and worker role moves keep their exact scope and use Now.
+For a scoped account move, the controller selects test members in the destination family, including members with profile overrides.
+The form uses that preview to check for account changes. Save uses the same preview.
+The aggregate workers line uses the existing account controls.
 
 ## Token end dates
 

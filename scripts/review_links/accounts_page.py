@@ -2264,7 +2264,9 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     retryable = _retryable_members(history, reading)
     profiles = _role_profiles(snapshot.text, profile_revision) if private_move else ""
     move_dialog = MOVE_DIALOG.format(profile_fields=MOVE_PROFILE_FIELDS if private_move else "",
-                                     preview=MOVE_PREVIEW if private_move else "")
+                                     preview=MOVE_PREVIEW if private_move else "",
+                                     timing_note=('<p class="move-reason" data-profile-timing hidden>'
+                                                  + 'A profile change moves now.</p>' if private_move else ""))
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
             + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
@@ -2657,6 +2659,7 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 <div data-move-choices></div><p class="move-reason" data-move-capacity-note hidden></p></fieldset>
 <fieldset class="move-group" data-move-when><legend>When</legend>
 <label class="move-choice"><input type="radio" name="when" value="now">now</label>
+{timing_note}
 <label class="move-choice"><input type="radio" name="when" value="reset" data-move-reset>
 <span>when <span class="move-name" data-move-reset-name></span> resets</span><span class="move-left" data-move-reset-time></span></label>
 <p class="move-reason" hidden data-move-reset-reason></p>
@@ -2892,6 +2895,7 @@ const moveError=moveForm.querySelector('[data-move-error]'), moveReset=moveForm.
 const moveHint=moveForm.querySelector('[data-move-hint]');
 const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveForm.querySelector('[data-move-cancel]');
 const movePercent=moveForm.elements.namedItem('percent');
+const profileTiming=moveWhen.querySelector('[data-profile-timing]');
 const servedMoveForm=view.hasAttribute('data-accounts-move-endpoint');
 async function requestMove(action,fields){
  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
@@ -2923,7 +2927,8 @@ const moveReceipts=new Map();
 let moveDraft=null, movePreviewRequest=0;
 let moveDataRequest=0;
 // The open dialog's targets and the group's saved choice.
-let moveButton=null, moveSaving=false, moveTargets=[], moveSaved={target:'',reset:'',resetText:'',percent:''};
+let moveButton=null, moveAccountButton=null, moveSaving=false, moveTargets=[];
+let moveSaved={target:'',reset:'',resetText:'',percent:''};
 const pendingMoves=new Set();
 const pendingCreditChanges=new Set();
 let loginReading=false, loginReadError='';
@@ -3279,7 +3284,8 @@ addEventListener('resize',position);addEventListener('scroll',position,{passive:
 function closeMoveDialog(){
  if(!moveButton || moveSaving) return;
  const button=moveButton;
- moveButton=null;moveDraft=null;movePreviewRequest++;moveDialog.close();button.setAttribute('aria-expanded','false');
+ moveButton=null;moveAccountButton=null;moveDraft=null;movePreviewRequest++;
+ moveDialog.close();button.setAttribute('aria-expanded','false');
  if(pilotEntry) closeModelOptions();
  const focus=button.isConnected ? button : findProfileEntry(button.dataset) ??
   (pilotEntry?.member ? [...view.querySelectorAll('[data-move-profile-entry=change]')].find(({dataset})=>
@@ -3294,7 +3300,7 @@ function moveAccountName(label,color){
  return name;
 }
 function moveClearLabel(){
- return moveButton.hasAttribute('data-move-auto') ? 'auto' : 'No next move';
+ return moveAccountButton?.hasAttribute('data-move-auto') ? 'auto' : 'No next move';
 }
 function moveChoice([label,left,color,tone,fable,fableTone],target){
  const choice=document.createElement('label'), radio=document.createElement('input');
@@ -3321,7 +3327,7 @@ function updateMoveWhen(){
  const name=moveWhen.querySelector('[data-move-reset-name]');
  name.textContent=label;name.style.color=target?.[2] ?? '';
  moveWhen.querySelector('[data-move-reset-time]').textContent=resetText;
- const workers=moveButton.dataset.moveGroup==='workers';
+ const workers=moveAccountButton.dataset.moveGroup==='workers';
  moveReset.closest('label').hidden=workers;
  moveReset.dataset.reset=reset;moveReset.disabled=workers || !reset;
  const reason=moveWhen.querySelector('[data-move-reset-reason]');
@@ -3334,7 +3340,7 @@ function updateMoveHint(){
  const label=moveChoices.querySelector(':checked')?.value;
  if(label===undefined){moveHint.replaceChildren('Choose an account or '+moveClearLabel()+'.');return;}
  if(!label){
-  moveHint.replaceChildren(moveButton.hasAttribute('data-move-auto')
+  moveHint.replaceChildren(moveAccountButton.hasAttribute('data-move-auto')
    ? 'Save returns the workers to automatic Codex turns.' : 'Save removes the next move.');
   return;
  }
@@ -3342,7 +3348,7 @@ function updateMoveHint(){
  const when=moveWhen.querySelector('input[name=when]:checked')?.value;
  const source=moveWhen.querySelector('[data-move-source]');
  const measure=moveForm.elements.namedItem('measure').value==='fable' ? 'Fable' : 'all models';
- moveHint.replaceChildren('Save moves the '+moveButton.dataset.moveGroup+' to ',name(label),
+ moveHint.replaceChildren('Save moves the '+moveAccountButton.dataset.moveGroup+' to ',name(label),
   ...(when==='now' ? [' now.'] : when==='reset' ? [' when ',name(label),' resets.']
    : [' when ',moveAccountName(source.textContent,source.style.color),' has '+movePercent.value+'% left of '+measure+'.']));
 }
@@ -3466,31 +3472,27 @@ function memberMoveMark(id,state){
  mark.textContent=state[0].toUpperCase()+state.slice(1);
  return mark;
 }
-function configurePilotMove(button){
- const {moveProfileEntry:entry,moveGroup:group,moveSelectedMember:id,moveProfileKey:key}=button.dataset;
+function configurePilotMove(button,accountRole){
+ const {moveProfileEntry,moveGroup:group,moveSelectedMember:id,moveProfileKey:key}=button.dataset;
+ const entry=accountRole ? 'role' : moveProfileEntry;
  const member=moveEndpoint.members.find(member=>key ? member.profile_key===key : member.id===id);
- const role=moveEndpoint.roles.find(role=>role.role===(member?.role ?? group));
+ const role=accountRole ?? moveEndpoint.roles.find(role=>role.role===(member?.role ?? group));
  const profile=member?.profile ?? role.profile;
  const [family]=profile.split(':');
- const members=member ? [member] : moveEndpoint.members.filter(member=>member.role===role.role && !member.override);
+ const profileMembers=member ? [member] :
+  moveEndpoint.members.filter(member=>member.role===role.role && !member.override);
  const scope=key ? {profile_key:key} : member ? {group:member.group,member:member.id} : {role:role.role};
  const pending=[...moveRequests.values()].reverse().find(request=>
   JSON.stringify(request.scope)===JSON.stringify(scope) &&
   Boolean(request.target.remove_override)===(entry==='remove'));
- pilotEntry={entry,member,role,profile,family,members,scope,account:pending?.target.account,retry:pending};
+ pilotEntry={entry,member,role,profile,family,profileMembers,scope,account:pending?.target.account,
+  retry:pending,accountOnly:false};
  moveDialog.setAttribute('data-profile-mode','');
  moveForm.querySelector('#move-title').textContent=key ? 'Next '+(member?.name ?? key)+' job' :
   'Move '+(member?.name ?? role.name);
  const current=moveForm.querySelector('[data-move-current]');
  current.hidden=false;
  current.textContent='Current · '+profileDisplay(profile).join(' · ');
- moveWhen.hidden=Boolean(key);
- moveWhen.disabled=false;
- moveWhenChoice('now').checked=true;
- moveWhenChoice('percent').disabled=true;
- movePercent.disabled=true;
- moveWhen.querySelector('[data-move-source]').textContent=member?.account || members[0]?.account || 'Current account';
- moveForm.querySelector('[data-move-instructions]').hidden=false;
  pilotFields.hidden=entry==='remove';pilotFields.disabled=pilotFields.hidden;
  pilotFamily.replaceChildren(...['claude','codex'].map(family=>
   moveOption(profileParts(family)[0],family)));
@@ -3561,27 +3563,43 @@ function chooseModelOption(index){
  pilotEntry.retry=null;
  refreshPilotMove();
 }
+function selectedPilotProfile(){
+ return pilotModelKey && pilotEffort.value ? [pilotFamily.value,pilotModelKey,pilotEffort.value].join(':') : '';
+}
+function keepsPilotProfile(profile){
+ return Boolean(profile) && profileDisplay(profile).join(':')===profileDisplay(pilotEntry.profile).join(':');
+}
+function roleAccountMove({scope,target}){
+ return scope.role && target.account && !target.profile;
+}
+function unchangedRoleAccount(preview){
+ return roleAccountMove(preview) && !pilotEntry.retry && preview.members.length>0 &&
+  preview.members.every(member=>member.eligible && member.actual_account===preview.target.account);
+}
 function pilotSelection(){
  if(pilotEntry.retry) return {...pilotEntry.retry,ready:true};
- const {entry,scope,profile,members}=pilotEntry;
+ const {entry,scope,profileMembers,role}=pilotEntry;
  const target={};
  if(entry==='remove') target.remove_override=true;
  else{
   const account=moveChoices.querySelector(':checked')?.value ?? '';
-  const selected=[pilotFamily.value,pilotModelKey,pilotEffort.value].join(':');
-  const changed=profileDisplay(selected).join(':')!==profileDisplay(profile).join(':');
-  if(pilotModelKey && pilotEffort.value && changed) target.profile=selected;
-  if(!scope.profile_key && account && members.some(member=>member.account!==account)) target.account=account;
+  const selected=selectedPilotProfile();
+  if(selected && !keepsPilotProfile(selected)) target.profile=selected;
+  // The controller selects the account-only role members from their live profiles.
+  const roleAccountOnly=scope.role && role.group && !target.profile;
+  if(!scope.profile_key && account &&
+     (roleAccountOnly || profileMembers.some(member=>member.account!==account))) target.account=account;
  }
  const validProfile=Boolean(pilotModelKey && pilotEffort.value);
- const needAccount=!scope.profile_key && members.some(member=>member.family!==pilotFamily.value);
+ const needAccount=target.profile && !scope.profile_key &&
+  profileMembers.some(member=>member.family!==pilotFamily.value);
  return {scope,target,key:JSON.stringify([scope,target]),
   ready:entry==='remove' || (validProfile && (!needAccount || Boolean(target.account))),
   unchanged:!Object.keys(target).length && validProfile};
 }
 function renderPilotMembers(){
- const {members,scope}=pilotEntry;
- const rows=scope.profile_key ? [] : members;
+ const {profileMembers,scope}=pilotEntry;
+ const rows=scope.profile_key ? [] : profileMembers;
  movePreview.querySelector('[data-move-preview-count]').textContent=
   rows.length+' '+(rows.length===1 ? 'member moves' : 'members move');
  movePreviewRows.replaceChildren(...rows.map(member=>{
@@ -3592,25 +3610,35 @@ function renderPilotMembers(){
  movePreview.hidden=Boolean(scope.profile_key);
  updateMoveScrollCue();
 }
-function updatePilotTiming(){
- const selected=moveChoices.querySelector(':checked')?.value ?? '';
- const target=moveTargets.find(([name])=>name===selected);
- const resetName=moveWhen.querySelector('[data-move-reset-name]');
- resetName.textContent=selected || 'the selected account';
- resetName.style.color=target?.[2] ?? '';
- moveWhen.querySelector('[data-move-reset-time]').textContent=target?.[7] ?? '';
- moveReset.closest('label').hidden=false;
- moveReset.disabled=true;
- const reason=moveWhen.querySelector('[data-move-reset-reason]');
- reason.textContent='Use the group’s next move to set a reset or percent.';
- reason.hidden=false;
- for(const measure of moveWhen.querySelectorAll('input[name=measure]')){
-  measure.disabled=true;measure.closest('label').hidden=false;
- }
+function showMoveCapacityNote(message=''){
+ const note=moveForm.querySelector('[data-move-capacity-note]');
+ note.textContent=message;note.hidden=!message;
 }
 function refreshPilotMove(){
  if(!pilotEntry || moveSaving) return;
  const {entry,scope,family,account,member}=pilotEntry;
+ const profile=selectedPilotProfile(), unchanged=keepsPilotProfile(profile);
+ const accountOnly=Boolean(moveAccountButton && unchanged && !pilotEntry.retry);
+ if(accountOnly){
+  if(!pilotEntry.accountOnly){
+   movePreviewRequest++;moveDraft=null;movePreview.hidden=true;
+   showAccountMove();
+  }
+  pilotEntry.accountOnly=true;
+  return;
+ }
+ pilotEntry.accountOnly=false;
+ const card=view.querySelector('[data-move-targets]');
+ moveTargets=[...JSON.parse(card.dataset.moveTargets),...JSON.parse(card.dataset.workersTargets)];
+ moveForm.querySelector('[data-move-unavailable]').hidden=true;
+ moveForm.querySelector('[data-move-instructions]').hidden=false;
+ moveWhen.hidden=Boolean(scope.profile_key);
+ moveWhen.disabled=false;
+ moveWhenChoice('now').checked=true;
+ profileTiming.hidden=!profile || unchanged || entry==='remove';
+ moveReset.closest('label').hidden=true;
+ moveWhen.querySelector('[data-move-reset-reason]').hidden=true;
+ moveWhenChoice('percent').closest('.move-percent').hidden=true;
  const changed=pilotFamily.value!==family, key=pilotFamily.value+':'+pilotModelKey;
  const choices=entry==='remove' || scope.profile_key ? [] : moveEndpoint.capacity[key] ?? [];
  const selected=choices.some(choice=>choice.label===account) ? account :
@@ -3628,11 +3656,8 @@ function refreshPilotMove(){
   const keep=moveChoice(['','','','default'],selected);
   keep.lastChild.textContent='Keep current account';moveChoices.append(keep);
  }
- moveWhen.querySelector('input[name=measure][value='+ (fable ? 'fable' : 'all-models') +']').checked=true;
- updatePilotTiming();
- const note=field.querySelector('[data-move-capacity-note]');
- note.textContent=moveEndpoint.capacity_error || (choices.length ? '' : 'No account has capacity for this model.');
- note.hidden=field.hidden || !pilotModelKey || !note.textContent;
+ showMoveCapacityNote(field.hidden || !pilotModelKey ? '' :
+  moveEndpoint.capacity_error || (choices.length ? '' : 'No account has capacity for this model.'));
  void previewMove();
 }
 function moveProfileSource(source){
@@ -3687,8 +3712,8 @@ async function previewMove(){
  if(!pilotEntry || moveSaving) return;
  const sequence=++movePreviewRequest;
  moveDraft=null;movePreview.hidden=true;moveError.hidden=true;
- renderPilotMembers();
  const selection=pilotSelection();
+ if(!roleAccountMove(selection)) renderPilotMembers();
  moveHint.textContent=pilotEntry.entry==='remove' ? 'Save removes the override.' : pilotModelKey ? '' : 'Choose a model.';
  moveSubmit.disabled=true;
  if(selection.unchanged){
@@ -3706,9 +3731,13 @@ async function previewMove(){
    preview={key,scope,target,request_id,preview_id:result.preview_id,members:result.members};
   }
   if(sequence!==movePreviewRequest) return;
+  moveDraft=preview;
+  if(unchangedRoleAccount(preview)){
+   moveHint.textContent='There are no changes to save.';
+   moveSubmit.disabled=false;positionMoveDialog();return;
+  }
   const {members}=preview;
   const eligible=members.filter(member=>member.eligible).length;
-  moveDraft=preview;
   const count=movePreview.querySelector('[data-move-preview-count]');
   const rows=members.filter(member=>!member.member_id.startsWith('role:') && !member.next_job);
   const name=pilotEntry.member?.name ?? pilotEntry.role.name;
@@ -3841,45 +3870,41 @@ function positionMoveDialog(){
  const top=below<=bottomEdge ? below : above>=8 ? above : Math.max(8,bottomEdge);
  moveDialog.style.top=top+'px';
 }
-function openMoveDialog(button){
- if(selected) close(true);
- closeQuota(false);
+function pilotRoleForGroup(group){
+ if(!moveEndpoint?.ready || !group) return;
+ const roles=moveEndpoint.roles.filter(role=>role.group===group);
+ if(roles.length!==1) return;
+ const [role]=roles;
+ if(role.editable && moveEndpoint.members.some(member=>member.role===role.role)) return role;
+}
+function showAccountMove(){
  const card=view.querySelector('[data-move-targets]');
- const {moveAccount:account,moveGroup:group,nextTarget:target,moveProfileEntry:entry}=button.dataset;
+ const {moveAccount:account,moveGroup:group,nextTarget:target}=moveAccountButton.dataset;
  const settings=JSON.parse(card.dataset.nextSettings), unavailable=settings===null;
- const targets=JSON.parse(group==='workers' && !entry ? card.dataset.workersTargets : card.dataset.moveTargets);
+ const targets=JSON.parse(group==='workers' ? card.dataset.workersTargets : card.dataset.moveTargets);
  const [percent,measure,reset,resetText,defaultTarget]=settings?.[group] ?? [card.dataset.movePercent,'all-models','',''];
  const legacy=group==='workers' && target==='claude';
  const selectedTarget=legacy ? defaultTarget || undefined : target ?? '';
  const color=targets.find(([label])=>label===account)?.[2];
  const choices=targets.filter(([label])=>label!==account || (legacy && label===selectedTarget));
  if(group!=='workers' && target && !choices.some(([label])=>label===target)) choices.push([target,'','','default','','default','','']);
- moveButton=button;button.setAttribute('aria-expanded','true');
- moveDialog.removeAttribute('data-profile-mode');
- if(movePreview) movePreview.hidden=true;
- moveDialog.removeAttribute('data-profile-fable');
+ if(pilotEntry){
+  profileTiming.hidden=true;
+  moveDialog.setAttribute('data-profile-fable','');
+ }
+ moveWhenChoice('percent').closest('.move-percent').hidden=false;
  moveWhenChoice('percent').disabled=false;
  movePercent.disabled=false;
- if(pilotFields){pilotFields.hidden=true;pilotFields.disabled=true;}
- if(moveEndpoint && entry){
-  moveTargets=JSON.parse(card.dataset.workersTargets);
-  movePercent.value=percent;
-  moveChoices.replaceChildren();
-  moveForm.querySelector('[data-move-unavailable]').hidden=true;
-  configurePilotMove(button);
-  refreshPilotMove();
-  moveDialog.showModal();positionMoveDialog();
-  (pilotFields.hidden ? moveCancel : pilotFamily).focus({preventScroll:true});
-  updates.abandon();
-  return;
+ if(!pilotEntry){
+  moveDialog.querySelector('#move-title').textContent='Next move of '+group;
+  const current=moveForm.querySelector('[data-move-current]');
+  current.hidden=false;
+  current.replaceChildren('The '+group+' run on ',moveAccountName(account,color),' now.');
  }
- moveDialog.querySelector('#move-title').textContent='Next move of '+group;
- const current=moveForm.querySelector('[data-move-current]');
- current.hidden=false;
- current.replaceChildren('The '+group+' run on ',moveAccountName(account,color),' now.');
  const source=moveForm.querySelector('[data-move-source]');
  source.textContent=account;source.style.color=color ?? '';
  moveChoices.replaceChildren();
+ showMoveCapacityNote();
  for(const field of moveForm.querySelectorAll('fieldset:not([data-pilot-fields])')){
   field.hidden=unavailable;field.disabled=field.hidden;
  }
@@ -3890,7 +3915,14 @@ function openMoveDialog(button){
  fable.closest('label').hidden=fable.disabled=group==='workers';
  moveSubmit.disabled=unavailable;
  if(!unavailable){
-  moveChoices.append(...choices.map(choice=>moveChoice(choice,selectedTarget)),moveChoice(['','','','default'],selectedTarget));
+  const rows=choices.map(choice=>moveChoice(choice,selectedTarget));
+  const current=pilotEntry && targets.find(([label])=>label===account);
+  if(current && !choices.some(([label])=>label===account)){
+   const row=moveChoice(current,selectedTarget);
+   row.querySelector('input').disabled=true;
+   rows.unshift(row);
+  }
+  moveChoices.append(...rows,moveChoice(['','','','default'],selectedTarget));
   movePercent.value=percent;
   moveForm.elements.namedItem('measure').value=measure;
   moveTargets=targets;moveSaved={target:selectedTarget ?? '',reset,resetText,percent};
@@ -3900,8 +3932,34 @@ function openMoveDialog(button){
  updateMoveWhen();
  if(moveSaved.reset && moveReset.dataset.reset===moveSaved.reset) moveReset.checked=true;
  updateMoveHint();
+}
+function openMoveDialog(button){
+ if(selected) close(true);
+ closeQuota(false);
+ const {moveGroup:group,moveProfileEntry:entry}=button.dataset;
+ const accountRole=button.hasAttribute('data-next-button') ? pilotRoleForGroup(group) : undefined;
+ moveAccountButton=entry ? null : button;
+ if(entry==='role'){
+  const role=moveEndpoint.roles.find(role=>role.role===group);
+  if(role && pilotRoleForGroup(role.group)===role){
+   moveAccountButton=[...view.querySelectorAll('[data-next-button]')]
+    .find(next=>next.dataset.moveGroup===role.group) ?? null;
+  }
+ }
+ moveButton=button;button.setAttribute('aria-expanded','true');
+ moveDialog.removeAttribute('data-profile-mode');
+ moveDialog.removeAttribute('data-profile-fable');
+ if(movePreview) movePreview.hidden=true;
+ if(profileTiming) profileTiming.hidden=true;
+ showMoveCapacityNote();
+ if(pilotFields){pilotFields.hidden=true;pilotFields.disabled=true;}
+ if(moveEndpoint && (entry || accountRole)){
+  configurePilotMove(button,accountRole);
+  refreshPilotMove();
+ }else showAccountMove();
  moveDialog.showModal();positionMoveDialog();
- (moveChoices.querySelector(':checked') ?? moveCancel).focus({preventScroll:true});
+ const focus=pilotEntry ? (pilotFields.hidden ? moveCancel : pilotFamily) : moveChoices.querySelector(':checked') ?? moveCancel;
+ focus.focus({preventScroll:true});
  updates.abandon();
 }
 function keepMoveFocus(){
@@ -4040,9 +4098,7 @@ moveChoices.addEventListener('change',()=>{
  if(pilotEntry){
   pilotEntry.retry=null;
   pilotEntry.account=moveChoices.querySelector(':checked')?.value ?? '';
-  updatePilotTiming();
-  void previewMove();
-  return;
+  if(!pilotEntry.accountOnly){void previewMove();return;}
  }
  updateMoveWhen();
 });
@@ -4080,7 +4136,7 @@ modelOptions?.addEventListener('click',event=>{
 });
 for(const kind of ['input','change','click']){
  moveWhen.addEventListener(kind,event=>{
-  if(pilotEntry) return;
+  if(pilotEntry && !pilotEntry.accountOnly) return;
   if(event.target.closest('[data-move-percent-body]')) moveWhenChoice('percent').checked=true;
   updateMoveHint();
  });
@@ -4156,14 +4212,16 @@ async function submitSharedMove(){
 }
 async function submitMoveDialog(){
  if(!moveButton || moveSaving || moveSubmit.disabled) return;
- if(pilotEntry){
+ if(pilotEntry && !pilotEntry.accountOnly){
   const selection=pilotSelection();
-  if(selection.unchanged){closeMoveDialog();return;}
+  if(selection.unchanged || selection.key===moveDraft?.key && unchangedRoleAccount(moveDraft)){
+   closeMoveDialog();return;
+  }
   if(selection.key===moveDraft?.key) await submitSharedMove();
   else void previewMove();
   return;
  }
- const {moveGroup:group,nextTarget:savedTarget}=moveButton.dataset;
+ const {moveGroup:group,nextTarget:savedTarget}=moveAccountButton.dataset;
  const {target,when,percent,measure}=Object.fromEntries(new FormData(moveForm));
  const now=Boolean(target) && when==='now';
  if(target===undefined || (!target && !savedTarget)){closeMoveDialog();return;}

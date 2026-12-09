@@ -425,6 +425,7 @@ def accounts_move_data() -> dict[str, object]:
     members: list[dict[str, object]] = []
     role_defaults: list[dict[str, object]] = []
     pilot_registry = moves.is_profile_pilot_registry(snapshot.path)
+    needs_capacity = False
     for role, group, member_role, title in moves.PROFILE_ROLES:
         owner = models_registry.resolve_profile_owner(role, "", record)
         try:
@@ -445,8 +446,10 @@ def accounts_move_data() -> dict[str, object]:
                                 role=role, role_label=member_role, source=profile.key, override=override, revision=revision,
                                 family=row.ownership.family if isinstance(row.ownership, staff.RecordedOwnership)
                                 else profile.settings.kind))
-        role_defaults.append(dict(role=role, name=title, profile=value,
-                                  editable=pilot_registry and bool(value)))
+        editable = pilot_registry and bool(value)
+        needs_capacity |= bool(group) and editable
+        role_defaults.append(dict(role=role, group=group, name=title, profile=value, editable=editable))
+    needs_capacity |= bool(members)
     model_keys = {key for row in snapshot.rows if row.section == "roles" and row.key
                   if (key := registry_rows.parse_role_key(row.key)).setting == "model"}
     receipts = _move_receipts()
@@ -466,7 +469,7 @@ def accounts_move_data() -> dict[str, object]:
     labels = _profile_model_labels(snapshot)
     capacity_error = ""
     try:
-        capacity = _profile_capacity(profiles, labels, snapshot) if any(not member.get("profile_key") for member in members) else {}
+        capacity = _profile_capacity(profiles, labels, snapshot) if needs_capacity else {}
     except (accounts.AccountsError, conf.Unusable, OSError):
         capacity = {}
         capacity_error = "The account capacity could not be read."

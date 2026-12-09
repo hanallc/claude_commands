@@ -420,7 +420,12 @@ class ReviewLinksServerTests(unittest.TestCase):
             self.test_accounts_http_retries_one_account_move_and_reloads_native_proof.__name__,
             self.test_accounts_http_waits_for_combined_worker_move_authority.__name__,
         )
-        if worker_move or self._testMethodName in (
+        accounts_browser = self._testMethodName in (
+            self.test_served_accounts_form_submits_a_named_profile.__name__,
+            self.test_served_accounts_form_retries_named_removal_after_failed_receipt_write.__name__,
+            self.test_served_accounts_form_retries_pending_removal_after_reload.__name__,
+        )
+        if worker_move or accounts_browser or self._testMethodName in (
             self.test_accounts_post_saves_and_clears_a_producers_next_move.__name__,
             self.test_accounts_http_profile_actions_use_current_registry_after_reload.__name__,
             self.test_accounts_http_recovers_the_published_family_switch_on_a_second_listener.__name__,
@@ -434,8 +439,9 @@ class ReviewLinksServerTests(unittest.TestCase):
                 "HOME": str(temporary / "home"),
                 "XDG_CONFIG_HOME": str(temporary / "home" / ".config"),
             })))
-            if worker_move:
+            if worker_move or accounts_browser:
                 self.accounts_form_config(configuration)
+            if worker_move:
                 with (configuration / "accounts.conf").open("a", encoding="utf-8") as settings:
                     _ = settings.write("# whole: 1..\nremote_group_registration_expiry_seconds=600\n"
                                        + "# range: 0..\nrole_map_busy_retry_seconds=0\n"
@@ -19230,7 +19236,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         name = f"i1716-{uuid4().hex[:12]}-5-review"
         key = f"reviewer.{name}"
         config = Path(os.environ["CONF_DIR"])
-        self.accounts_form_config(config)
         registry = config / "models.conf"
         _ = write_registry(registry, {"roles": {f"{key}.model": "codex:astra:xhigh"}},
                            base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
@@ -19494,7 +19499,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
         key = f"reviewer.i1716-{uuid4().hex[:12]}-5-remove"
         config = Path(os.environ["CONF_DIR"])
-        self.accounts_form_config(config)
         registry = config / "models.conf"
         _ = write_registry(registry, {"roles": {"reviewer.model": "codex:astra:medium", f"{key}.model": "codex:astra:xhigh"}},
                            base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
@@ -19547,7 +19551,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.review_links.test_accounts_page import status_row
 
         config = Path(os.environ["CONF_DIR"])
-        self.accounts_form_config(config)
         registry = config / "models.conf"
         name = f"i1716-{uuid4().hex[:12]}-5-remove"
         key = f"unit.{name}.model"
@@ -19625,7 +19628,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             with patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)}):
                 valid = self.accounts_move_preview({"role": "unit"}, {"profile": "claude:opus:medium"})
                 roles = cast(list[dict[str, object]], self.accounts_move_data(self.port)["roles"])
-                self.assertTrue(next(row["editable"] for row in roles if row["role"] == "unit"))
+                unit = next(row for row in roles if row["role"] == "unit")
+                self.assertTrue(unit["editable"])
+                self.assertEqual(unit["group"], "units")
             original = registry.read_bytes()
             for opt_in, installed in (("", registry.with_name("installed.conf")),
                                       (str(registry.with_name("other.conf")), registry.with_name("installed.conf")),
@@ -19661,19 +19666,29 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         reasons = tuple(accounts.PickReason(label, accounts.NoWindow(), accounts.NoWindow(), "no fresh reading")
                         for label in ("codex1", "codex2"))
         fallback = accounts.PickedAccount("codex2", self.root / ".codex2", 0, accounts.NoResetKnown(), reasons)
-        parent = fixture_member("showrunner", name="i1716-fixture-5-fallback-parent")
-        _ = fixture_member("unit", name="i1716-fixture-5-fallback-unit", parent=parent.id)
 
         def pick(tool: str, _now: datetime, **_options: object) -> accounts.PickedAccount | accounts.NoAccountWithRoom:
             return fallback if tool == "codex" else accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())
 
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts, "read_status", return_value=reading),
-              patch.object(accounts, "pick", side_effect=pick),
+              patch.object(accounts, "pick", side_effect=pick) as picker,
               patch.dict(os.environ, {"HOME": str(self.root), "MODELS_CONFIG_FILE": str(registry),
+                                      moves.PROFILE_PILOT_REGISTRY_ENV: "",
                                       "MODELS_LAUNCH_CONFIGURATION": "", "MODELS_CONFIG_TIER_ONLY": "1"})):
+            self.assertEqual(self.accounts_move_data(self.port)["capacity"], {})
+            picker.assert_not_called()
+            expected = [{"label": "codex2", "left": "", "fable": "", "picked": True}]
+            with patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)}):
+                data = self.accounts_move_data(self.port)
+                rows = cast(list[dict[str, object]], data["members"])
+                self.assertTrue(all("profile_key" in row for row in rows))
+                choices = cast(dict[str, list[dict[str, object]]], data["capacity"])
+                self.assertEqual(choices["codex:sol"], expected)
+            parent = fixture_member("showrunner", name="i1716-fixture-5-fallback-parent")
+            _ = fixture_member("unit", name="i1716-fixture-5-fallback-unit", parent=parent.id)
             choices = cast(dict[str, list[dict[str, object]]], self.accounts_move_data(self.port)["capacity"])
-            self.assertEqual(choices["codex:sol"], [{"label": "codex2", "left": "", "fable": "", "picked": True}])
+            self.assertEqual(choices["codex:sol"], expected)
             with patch.object(accounts, "pick", side_effect=OSError("The fixture cannot read capacity.")):
                 unavailable = self.accounts_move_data(self.port)
             self.assertEqual(unavailable["capacity"], {})

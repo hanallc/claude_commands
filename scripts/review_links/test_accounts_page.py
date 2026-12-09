@@ -5278,7 +5278,8 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.write_login_notes("claude2", "codex1", "codex2")
             codex1 = replace(codex1, roles=("workers",), selected_roles=("workers",))
             entries += (next_moves.WorkersMove("workers-fixture", 2.5, next_moves.WorkersToClaude(), AT),)
-        rows = (replace(status_row("claude1"), selected_roles=("units",)), status_row("claude2"), status_row("claude3"),
+        rows = (replace(status_row("claude1"), selected_roles=("units",), fable_left_percent=65),
+                replace(status_row("claude2"), fable_left_percent=68), status_row("claude3"),
                 codex1, replace(status_row("codex2"), tool="codex", weekly_left_percent=42),
                 replace(status_row("codex3"), tool="codex"))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(*entries))
@@ -5286,7 +5287,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
               patch.object(accounts, "account_for_unscoped_launch",
                            return_value=accounts.NamedAccount("claude2", self.review_root.parent / "fixture-home/.claude2"))):
             html = accounts_page.AccountsRender(accounts_page.page(serve_move_form=True), 0.5, 200).with_recent_times((0.5,)).decode()
-        roles = [dict(role=role, name=name, editable=True,
+        roles = [dict(role=role, group=group, name=name, editable=True,
                      profile="claude:opus:high" if group in ("units", "showrunners", "producers") else "codex:sol:high")
                  for role, group, _, name in moves.PROFILE_ROLES]
         script = r"""<script>
@@ -5297,7 +5298,8 @@ const roles=ROLES, members=Array.from({length:14},(_,i)=>({
 }));
 members.push({id:'test-worker',name:'test worker',role:'impl',group:'workers',role_label:'implementation worker',
  profile:'codex:sol:high',family:'codex',account:'codex1',override:false});
-const profiles=['claude:opus:high','claude:sonnet:xhigh','claude:fable:medium','codex:sol:high','codex:astra:xhigh'];
+const profiles=['claude:opus:high','claude:opus:medium','claude:sonnet:xhigh','claude:fable:medium',
+ 'codex:sol:high','codex:astra:xhigh'];
 const labels={'claude:opus':'claude-opus-5-5','claude:sonnet':'claude-sonnet-4-6','claude:fable':'claude-fable-5-1',
  'codex:sol':'gpt-6.2-sol','codex:astra':'gpt-6.2-astra'};
 const codexCapacity=[{label:'codex1',left:'74.0%',picked:true},{label:'codex2',left:'42.0%',picked:false}];
@@ -5308,10 +5310,13 @@ const capacity={'claude:opus':claudeCapacity,'claude:sonnet':claudeCapacity,'cod
 const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
 function getRows({scope,target}){
- return (scope.role ? members.filter(member=>member.role===scope.role && !member.override) :
+ const family=target.account?.startsWith('codex') ? 'codex' : 'claude';
+ return (scope.role ? members.filter(member=>member.role===scope.role &&
+   (target.profile ? !member.override : member.family===family)) :
   members.filter(member=>member.id===scope.member)).map(member=>({
    member_id:member.id,name:member.name,actual_profile:member.profile,
-   desired_profile:target.profile || roles.find(role=>role.role===member.role).profile,
+   desired_profile:target.profile || (target.remove_override ?
+    roles.find(role=>role.role===member.role).profile : member.profile),
    actual_account:member.account,desired_account:target.account || member.account,
    eligible:true,reason:'',revision:'fixture-revision',
   }));
@@ -5363,49 +5368,83 @@ window.fetch=async(path,options)=>{
  const key=(input,key)=>input.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
  const search=query=>{model.focus();model.value=query;model.dispatchEvent(new Event('input',{bubbles:true}));};
  const choose=query=>{search(query);key(model,'ArrowDown');key(model,'Enter');};
- const capacity=()=>[...dialog.querySelectorAll('[name=target]')].map(row=>row.value);
+ const accountChoices=()=>[...dialog.querySelectorAll('[name=target]')].map(row=>row.value);
  const openRole=()=>find('[data-pilot-role=unit] button');
+ const openNext=()=>find('[data-next-button][data-move-group=units]');
  const when=value=>field('[name=when][value='+value+']');
+ const form=dialog.querySelector('form');
+ const percent=field('[name=percent]');
+ const measure=value=>field('[name=measure][value='+value+']');
+ const timingNote=field('[data-profile-timing]');
+ const luminance=color=>{
+  const channels=color.match(/[\d.]+/g).slice(0,3).map(value=>Number(value)/255)
+   .map(value=>value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4);
+  return 0.2126*channels[0]+0.7152*channels[1]+0.0722*channels[2];
+ };
+ const nowOnly=()=>when('now').checked && visible(when('now')) &&
+  !visible(when('reset')) && !visible(when('percent')) && !visible(percent) &&
+  !visible(measure('all-models')) && !visible(measure('fable')) &&
+  visible(timingNote) && timingNote.textContent==='A profile change moves now.';
  try{
   await flush();
-  const accounts=find('[data-next-button][data-move-group=units]');
-  const baseline=accounts.outerHTML;
-  for(const [timing,fields] of [
-   ['now',{group:'units',move_now:'claude2'}],
-   ['percent',{group:'units',to:'claude2',percent:'7',measure:'all-models'}],
-   ['reset',{group:'units',to:'claude2',reset:RESET}],
-   ['clear',{group:'units',clear:'first'}],
+  const baseline=openNext().outerHTML;
+  for(const [launch,timing,fields] of [
+   [openNext,'now',{group:'units',move_now:'claude2'}],
+   [openRole,'percent',{group:'units',to:'claude2',percent:'7',measure:'all-models'}],
+   [openNext,'percent',{group:'units',to:'claude2',percent:'7',measure:'fable'}],
+   [openRole,'reset',{group:'units',to:'claude2',reset:RESET}],
+   [openNext,'clear',{group:'units',clear:'first'}],
   ]){
-   find('[data-next-button][data-move-group=units]').click();
-   check(dialog.open && !dialog.hasAttribute('data-profile-mode') && submit.textContent==='Save' &&
-    title.textContent==='Next move of units' && visible(field('[data-move-when]')) &&
-    !visible(family),'The account form uses its existing controls.');
+   launch().click();
+   check(dialog.open && dialog.querySelector('form')===form && dialog.hasAttribute('data-profile-mode') &&
+    submit.textContent==='Save' && title.textContent==='Move units' && visible(family) &&
+    family.value==='claude' && model.value==='claude-opus-5-5' &&
+    field('[data-pilot-effort]').value==='high','Next and Move open the same form.');
+   check([when('now'),when('reset'),when('percent'),percent,measure('all-models'),measure('fable')]
+    .every(input=>visible(input) && !input.matches(':disabled')) && !visible(timingNote),
+    'An unchanged profile keeps every timing choice available.');
    if(timing==='clear') field('[name=target][value=""]').click();
    else {
     field('[name=target][value=claude2]').click();
-    field('[name=percent]').value='7';
+    percent.value='7';
+    if(fields.measure) measure(fields.measure).click();
     when(timing).click();
    }
    submit.click();await flush();
    check(JSON.stringify(accountPosts.at(-1))===JSON.stringify(fields),'The '+timing+' fields match the account form.');
    if(dialog.open) cancel.click();
   }
-  check(find('[data-next-button][data-move-group=units]').outerHTML===baseline && !requests.length,
+  check(openNext().outerHTML===baseline && !requests.length,
    'The account form uses no profile requests.');
   const open=openRole();open.focus();open.click();
   check(dialog.open && title.textContent==='Move units' && family.value==='claude' &&
    model.value==='claude-opus-5-5' && visible(field('[data-move-accounts]')) &&
-   visible(field('[data-move-when]')) && when('now').checked && field('[name=target]:checked').value==='claude1',
-   'Role Move opens the same dialog with its configured profile, account and timing.');
-  check(capacity().join(',')==='claude1,claude2,claude3',
-   'Role Move lists the current account with the other accounts.');
-  submit.click();
-  check(!dialog.open && !requests.length,'Save sends no request for unchanged fields.');
+   visible(field('[data-move-when]')) && when('percent').checked && field('[name=target]:checked').value==='claude2',
+   'Role Move opens the form with the saved account and timing.');
+  check(accountChoices().join(',')==='claude1,claude2,claude3,' &&
+   field('[name=target][value=""]').closest('label').textContent.trim()==='No next move',
+   'Role Move lists the current account and can clear the next move.');
+  const priorTheme=document.documentElement.dataset.theme;
+  cancel.focus({preventScroll:true});
+  for(const name of ['light','dark','contrast']){
+   document.documentElement.dataset.theme=name;
+   const card=luminance(getComputedStyle(dialog).backgroundColor);
+   const style=getComputedStyle(submit), edge=luminance(style.borderTopColor);
+   check(document.activeElement!==submit && parseFloat(style.borderTopWidth)>0 &&
+    (Math.max(edge,card)+0.05)/(Math.min(edge,card)+0.05)>=3,
+    'The unfocused Save border meets 3:1 contrast in the '+name+' theme.');
+  }
+  if(priorTheme===undefined) delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme=priorTheme;
+  key(dialog,'Escape');await flush();
+  check(!dialog.open && !requests.length && document.activeElement===openRole(),
+   'Cancel restores the Move button without a profile request.');
   openRole().click();
   delayPreview=true;
   choose('snt46');choose('op55');choose('sont');
   check(model.value==='claude-sonnet-4-6' && submit.disabled,'Fuzzy search accepts partial model names on the keyboard.');
   previews[1]();await flush();previews[0]();await flush();delayPreview=false;
+  check(nowOnly(),'A model change shows only Now and its note.');
   check(!submit.disabled && !preview.hidden && field('[data-move-preview-count]').textContent==='14 members move',
    'A late preview has no effect on the selected profile.');
   check(field('[data-move-preview-rows]').scrollHeight>field('[data-move-preview-rows]').clientHeight &&
@@ -5415,8 +5454,9 @@ window.fetch=async(path,options)=>{
   check(visible(field('[data-move-accounts]')) && !requests.at(-1).target.account,
    'A model change keeps the capacity list and omits the unchanged account.');
   change(family,'codex');choose('g62sl');await flush();
+  check(nowOnly(),'A family change shows only Now and its note.');
   const quotas=[...dialog.querySelectorAll('[data-move-choices] .move-all')].map(row=>row.textContent);
-  check(capacity().join(',')==='codex1,codex2' && quotas.join(',')==='74.0%,42.0%' &&
+  check(accountChoices().join(',')==='codex1,codex2' && quotas.join(',')==='74.0%,42.0%' &&
    field('[name=target]:checked')?.value==='codex1' && !submit.disabled &&
    requests.at(-1).target.account==='codex1',
    'The form lists eligible Codex accounts and previews the picker choice.');
@@ -5429,6 +5469,14 @@ window.fetch=async(path,options)=>{
   check(field('[name=target]:checked')?.value==='codex2','An eligible manual choice stays selected.');
   key(dialog,'Escape');await flush();
   check(!submits.length && !dialog.open && document.activeElement===openRole(),'Cancel restores focus without a submit.');
+  openNext().click();
+  change(field('[data-pilot-effort]'),'medium');await flush();
+  check(nowOnly() && requests.at(-1).target.profile==='claude:opus:medium',
+   'An effort change from Next shows only Now and its note.');
+  change(field('[data-pilot-effort]'),'high');await flush();
+  check(visible(when('reset')) && visible(when('percent')) && !visible(timingNote),
+   'Restoring the profile restores the timing choices.');
+  cancel.click();
 
   const memberMove=id=>find('[data-move-selected-member="'+id+'"][data-move-profile-entry=change]');
   check(find('[data-profile-member=test-unit-0] th').textContent===find('[data-profile-member=test-unit-1] th').textContent &&
@@ -5436,9 +5484,12 @@ window.fetch=async(path,options)=>{
    'Member lines distinguish equal names by member ID.');
   check(!find('[data-move-override-picker],[data-move-add-override],[data-move-member],[data-move-profile]'),
    'The form has no separate override controls.');
+  const beforeMember=requests.length;
+  memberMove('test-unit-1').click();submit.click();
+  check(!dialog.open && requests.length===beforeMember,'Save sends no request for an unchanged member.');
   memberMove('test-unit-1').click();
   const keepAccount=field('[name=target][value=""]');
-  check(capacity().join(',')==='claude1,claude2,claude3,' &&
+  check(accountChoices().join(',')==='claude1,claude2,claude3,' &&
    keepAccount?.closest('label').textContent.trim()==='Keep current account',
    'Member Move offers Keep current account.');
   keepAccount?.click();choose('sonnt');await flush();
@@ -5449,7 +5500,7 @@ window.fetch=async(path,options)=>{
   delaySubmit=true;submit.click();submit.click();
   check(submits.length===2 && JSON.stringify(submits[0])===JSON.stringify(submits[1]),
    'A retry sends the original request once.');
-  respondSubmit();await flush();await flush();
+  respondSubmit();delaySubmit=false;await flush();await flush();
   const override=find('[data-profile-override]');
   check(!dialog.open && override?.dataset.profileMember==='test-unit-1' &&
    override.textContent.includes('claude-sonnet-4-6') && document.activeElement===memberMove('test-unit-1'),
@@ -5459,7 +5510,7 @@ window.fetch=async(path,options)=>{
 
   memberMove('test-worker').click();
   change(family,'claude');choose('fbl51');await flush();
-  check(capacity().join(',')==='claude2' && field('[name=target]:checked')?.value==='claude2' &&
+  check(accountChoices().join(',')==='claude2' && field('[name=target]:checked')?.value==='claude2' &&
    field('[data-move-accounts]').innerText.includes('68%') &&
    field('[data-move-accounts]').innerText.includes('Fable'),'Fable lists only Fable capacity with its percent.');
   cancel.click();
@@ -5469,7 +5520,7 @@ window.fetch=async(path,options)=>{
   workers.click();
   check(dialog.open && !dialog.hasAttribute('data-shared-move') && !dialog.hasAttribute('data-profile-mode') &&
    !visible(family) && title.textContent==='Next move of workers','The workers line uses its next-choice controls.');
-  check(capacity().join(',')==='claude2,codex2,' && field('[name=target]:checked')?.value==='claude2',
+  check(accountChoices().join(',')==='claude2,codex2,' && field('[name=target]:checked')?.value==='claude2',
    'The workers line offers both families and selects the legacy Claude account.');
   submit.click();
   check(!dialog.open && accountPosts.length===posts,'Save preserves the unchanged legacy choice.');
@@ -5479,6 +5530,39 @@ window.fetch=async(path,options)=>{
   check(accountPosts.length===posts+1 && accountPosts.at(-1).group==='workers' &&
    accountPosts.at(-1).move_now==='codex2' && requests.length===profileRequests,
    'Move now sends the workers account request.');
+
+  const note=field('[data-move-capacity-note]');
+  delete capacity['claude:sonnet'];
+  openRole().click();choose('sonnt');await flush();
+  check(visible(note) && note.textContent==='No account has capacity for this model.',
+   'A profile change shows its capacity notice.');
+  cancel.click();openNext().click();
+  check(!visible(note) && !note.textContent,'Next clears the previous capacity notice.');
+  cancel.click();
+
+  const worker=members.find(member=>member.id==='test-worker');
+  const overridden={...worker,id:'codex-override',name:'Codex override',account:'codex2',
+   profile:'codex:astra:xhigh',override:true};
+  const otherFamily={...worker,id:'claude-override',name:'Claude override',account:'claude2',
+   family:'claude',profile:'claude:opus:high',override:true};
+  members.push(overridden,otherFamily);
+  const openWorkerRole=()=>find('[data-pilot-role=impl] button').click();
+  openWorkerRole();await flush();
+  const workerPreview=requests.at(-1);
+  const workerRows=[...preview.querySelectorAll('[data-move-member-id]')].map(row=>row.dataset.moveMemberId);
+  check(workerPreview.scope.role==='impl' && Object.keys(workerPreview.target).join(',')==='account' &&
+   workerPreview.target.account==='codex1' && workerRows.join(',')==='test-worker,codex-override' &&
+   !submit.disabled,'The account preview includes the same-family override.');
+  submit.click();await flush();await flush();
+  check(!dialog.open && submits.at(-1).request_id===workerPreview.request_id &&
+   overridden.account==='codex1' && overridden.profile==='codex:astra:xhigh' && otherFamily.account==='claude2',
+   'Save applies the preview and keeps each override profile.');
+  const beforeNoChange=submits.length;
+  openWorkerRole();await flush();
+  check(requests.at(-1).action==='preview' && field('[data-move-hint]').textContent==='There are no changes to save.',
+   'The controller preview detects an unchanged account for the role.');
+  submit.click();
+  check(!dialog.open && submits.length===beforeNoChange,'An unchanged account sends no move.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -5533,9 +5617,9 @@ const designer={
  account:'',profile:'codex:astra:xhigh',source:FIXTURE_SOURCE,editable:true
 };
 const roles=[
- {role:'unit',name:'units',profile:actual,editable:true},
- {role:'producer',name:'producers',profile:actual,editable:true},
- {role:'review',name:'workers · review',profile:worker.profile,editable:true},
+ {role:'unit',group:'units',name:'units',profile:actual,editable:true},
+ {role:'producer',group:'producers',name:'producers',profile:actual,editable:true},
+ {role:'review',group:'workers',name:'workers · review',profile:worker.profile,editable:true},
 ];
 const claudeCapacity=[
  {label:'claude1',left:'33.0%',fable:'35%',picked:true},
@@ -5615,14 +5699,15 @@ window.fetch=async(path,options)=>{
    jobSetting().title===designer.source && !receipt(designer,'saved'),'A refresh reads a job profile without a receipt.');
   freshPage=initialPage;await refresh();
 
-  previewRows=unitMembers.map(unit=>row(unit,actual,'claude2','unit','account-rev'));
+  previewRows=unitMembers.map(unit=>row(unit,desired,'claude2','unit','account-rev'));
   const first=previewRows[0], failed=previewRows[3];
   Object.assign(previewRows[1],{eligible:false,reason:'The peer is stale.'});
   Object.assign(previewRows[2],{eligible:false,reason:'The unit is stopped.'});
   frameElement.style.width='390px';frameElement.style.height='580px';await flush();
-  openRole();target('claude2').click();await flush();
-  check(same(previews.at(-1).scope,{role:'unit'}) && same(previews.at(-1).target,{account:'claude2'}),
-   'The role preview omits the unchanged profile.');
+  openRole();selectModel('fable');target('claude2').click();await flush();
+  check(same(previews.at(-1).scope,{role:'unit'}) &&
+   same(previews.at(-1).target,{profile:desired,account:'claude2'}),
+   'The role preview binds the changed profile and account.');
   check(preview.textContent.includes('16 of 18 eligible') && preview.textContent.includes('The peer is stale.') &&
    preview.textContent.includes('The unit is stopped.') && submit.disabled,'The preview shows refusals.');
   const scroller=field('[data-move-preview-rows]');
@@ -5664,7 +5749,7 @@ window.fetch=async(path,options)=>{
   resultRows=[producerPending];await send(addPreview);
   check(addPreview.request_id!==accountPreview.request_id && results().includes(failure.name) &&
    results().includes(producer.name),'A profile save keeps earlier results.');
-  for(const [key,value] of [['profile',desired],['account','claude1'],['revision','earlier-rev']]){
+  for(const [key,value] of [['profile',actual],['account','claude1'],['revision','earlier-rev']]){
    publications.set(pending.operation_id,{...publications.get(pending.operation_id),state:'proved',
     proof:{...proof(pending),[key]:value}});
    await refresh();
