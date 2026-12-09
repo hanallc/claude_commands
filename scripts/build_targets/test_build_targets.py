@@ -1302,6 +1302,15 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                          placement.AllowedHost())
         self.assertEqual(build_targets.current_fixed_eligibility(replace(constraints, repository="hana"),
                                                                  target_config.ANY_ELIGIBLE_TARGET), {})
+        # The client made the route local because the configuration excluded the Mac at the ask: read it again.
+        configured_local = target_config.LocalRequired("offload_exclude")
+        self.assertEqual(build_targets.current_fixed_eligibility(
+            constraints, configured_local, local_from_configuration=True)["mac"], placement.AllowedHost())
+        # The caller chose natedev (--local): the Mac stays excluded, even when the reasons read the same.
+        for route in (target_config.LOCAL_CALLER, configured_local):
+            with self.subTest(route=route):
+                self.assertEqual(build_targets.current_fixed_eligibility(constraints, route)["mac"],
+                                 placement.FixedExclusion(route.reason))
 
     def test_copy_folder_names_keep_the_repository_linux_only_policy(self) -> None:
         # A prepared or merged copy is a shared clone in a folder that is not named for the repository.

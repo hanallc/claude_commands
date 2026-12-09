@@ -45,9 +45,13 @@ class ProducerCaller:
 
 @dataclass(frozen=True)
 class NotProducer:
-    """No producer session is proved for the request."""
+    """No producer session is proved for the request.
+
+    member_id names the caller's staff row when the chain proves one; a producer permission can be held by it (List 2602).
+    """
 
     reason: str
+    member_id: str = ""
 
 
 type CallerRole = ProducerCaller | NotProducer
@@ -74,8 +78,8 @@ def requested_machines(request: wire.Request) -> tuple[str, ...]:
 
 
 def refusal(machines: tuple[str, ...], role: NotProducer) -> str:
-    return (f"{wire.NAMED_MACHINES_RULE} This run names {', '.join(machines)}, and the caller is {role.reason}. "
-            + "Drop the machine names to use the configured machines, or ask your producer for this run.")
+    return (f"{wire.NAMED_MACHINES_RULE} Only a producer can authorize a named machine; ask your producer. "
+            + f"This run names {', '.join(machines)}, and the caller is {role.reason}.")
 
 
 def _process_stat(proc: Path, pid: int) -> _ProcessStat | None:
@@ -108,7 +112,7 @@ def _role(row: staff.StaffRow | None, missing: str) -> CallerRole:
     if row is None:
         return NotProducer(missing)
     if row.kind != "producer":
-        return NotProducer(f"the {row.kind} {row.name}")
+        return NotProducer(f"the {row.kind} {row.name}", str(row.id))
     return ProducerCaller(row.name)
 
 

@@ -1750,6 +1750,28 @@ def _print_reload(words: str | wire.WordsNotGiven) -> int:
     return 0
 
 
+def allow_machines(member: str, machines: tuple[str, ...], words: str) -> wire.MachinePermissionGranted | wire.Refused:
+    """Ask the service to let the next run of one staff member name machines; only a producer can (List 2602)."""
+    return cast(wire.MachinePermissionGranted | wire.Refused,
+                _call(wire.MachinePermissionRequest(uuid.uuid4().hex, member, machines, words),
+                      lambda waiting: None, report_refusal=False))
+
+
+def _print_machine_permission(member: str, machines: str, words: str | wire.WordsNotGiven) -> int:
+    """Give the permission, then say who may name which machines and when an unused permission ends."""
+    from scripts.lib import user_zone
+
+    answer = allow_machines(member, tuple(name.strip() for name in machines.split(",")),
+                            "" if isinstance(words, wire.WordsNotGiven) else words)
+    if isinstance(answer, wire.Refused):
+        print(f"Refused: {answer.reason}.", file=sys.stderr)
+        return 2
+    ends = datetime.fromtimestamp(answer.ends_at, UTC).astimezone(user_zone.user_zone()).strftime("%H:%M %Z")
+    print(f"Allowed: the next run of {answer.member} may name {', '.join(answer.machines)}. "
+          + f"The permission ends at {ends} if no run uses it.")
+    return 0
+
+
 def priority_set(unit: str, why: str | wire.WordsNotGiven, actor: str) -> wire.Ok | wire.Refused:
     return _mutation(wire.PrioritySetRequest(uuid.uuid4().hex, unit, why, actor))
 
@@ -2369,6 +2391,8 @@ class ClientArguments(argparse.Namespace):
     value: int = 0
     words: str | wire.WordsNotGiven = wire.WORDS_NOT_GIVEN
     unit: str = ""
+    member: str = ""
+    machines: str = ""
     pid: int = 0
     since: float = 0.0
     sidecar: str = ""
@@ -2550,6 +2574,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                         if args.token in TOKEN_REQUIRED_CHOICES and args.once and not already_queued else
                         token_prerequisite(args.token) if args.token in TOKEN_REQUIRED_CHOICES else
                         placement.TokenHeld() if args.token == "held" else placement.TokenNotRequired())
+        asked_route = target_config.step_route(local=args.local_only, mac_only=mac_only, target=args.target,
+            writes_tree=args.writes_tree, local_reason=local_reason, mac_queue=args.mac_queue)
         request = wire.PlacementRequest(episode, owner, args.since, local.profile, constraints,
             identity=identity, run=local.run, plan=local.plan if not args.parent_episode else records.NoStepPlan(),
             local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
@@ -2557,9 +2583,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                 memory_kill_retry=args.memory_kill_retry), prerequisite=prerequisite,
             purpose=placement.SpeculativeCopy(args.parent_episode, args.call_started)
                 if args.parent_episode else placement.NormalStep(),
-            route=constrained_step_route(target_config.step_route(
-                local=args.local_only, mac_only=mac_only, target=args.target,
-                writes_tree=args.writes_tree, local_reason=local_reason, mac_queue=args.mac_queue), constraints))
+            route=(route := constrained_step_route(asked_route, constraints)),
+            local_from_configuration=route != asked_route)
         if _PLACEMENT_STARTUP_LOCK is not None:
             # Load the dependencies of cancellation, socket lookup, and estimate refresh.
             for module in ("scripts.build_queue.admission_protocol", "scripts.build_hold.override_guard",
@@ -2740,6 +2765,11 @@ def main(argv: list[str] | None = None) -> int:
     reload_parser = subcommands.add_parser("reload", help="reload the service in place (a producer or a showrunner)")
     for words_parser in (priority_parser, clear_parser, reload_parser):
         _ = words_parser.add_argument("--words", default=wire.WORDS_NOT_GIVEN, help="the user's words")
+    allow_parser = subcommands.add_parser(
+        "allow-machines", help="a producer lets the next run of one staff member name machines (List 2602)")
+    _ = allow_parser.add_argument("member", help="the staff member whose next run may name the machines")
+    _ = allow_parser.add_argument("machines", help="the machine names, separated by commas")
+    _ = allow_parser.add_argument("words", help="the reason in words")
     args = parser.parse_args(argv, namespace=ClientArguments())
     if args.command in ("check-nested", "place-step"):
         reason = nested_reservation_reason()
@@ -2794,6 +2824,8 @@ def main(argv: list[str] | None = None) -> int:
             return _place_step(args, output)
         if args.command == "reload":
             return _print_reload(args.words)
+        if args.command == "allow-machines":
+            return _print_machine_permission(args.member, args.machines, args.words)
         def command_actor() -> str:
             from scripts.build_queue import admission_records as records
             return records.queue_command_actor()
