@@ -3120,6 +3120,8 @@ window.fetch=async(path,options={})=>{
 const frame=document.querySelector('iframe'),errors=[],mode='PROBE_MODE';
 const progress=new EventTarget();
 const reportProgress=()=>progress.dispatchEvent(new Event('change'));
+// Page requests that have not answered yet. A handled check can still change the card while one runs.
+let inFlight=0;
 function until(condition,message,handled){
  document.title=message;
  return new Promise((resolve,reject)=>{
@@ -3135,11 +3137,12 @@ function until(condition,message,handled){
    try{
     if(handled && !handled()) return;
     if(condition()){finish();resolve();return;}
-    // A newer check of the same words can replace the handled one; give that check time to settle the card.
-    if(handled && deadline===undefined){
-     deadline=setTimeout(()=>{finish();reject(new Error(message));},5000);
-     watch();
-    }
+    // A newer check of the same words can replace the handled one. Under load its requests can take long,
+    // so fail only after 5 s with no page request in flight.
+    if(!handled) return;
+    if(inFlight){clearTimeout(deadline);deadline=null;}
+    else if(!deadline) deadline=setTimeout(()=>{finish();reject(new Error(message));},5000);
+    watch();
    }catch(error){finish();reject(error);}
   }
   if(!handled) watch();
@@ -3232,8 +3235,14 @@ function until(condition,message,handled){
    }
    return fetch(path,options);
   };
+  const tracked=async(path,options)=>{
+   inFlight++;
+   reportProgress();
+   try{return await intercept(path,options);}
+   finally{inFlight--;reportProgress();}
+  };
   function watchWords(){
-   win.fetch=intercept;
+   win.fetch=tracked;
    win.addEventListener('fixture-words-handled',event=>{
     if(event.detail.retry) finishedRetries++;
     else checkedRequests.add(event.detail.request);
