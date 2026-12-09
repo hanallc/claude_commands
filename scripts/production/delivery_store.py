@@ -7,6 +7,7 @@ This module imports neither, so both can use it.
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -113,8 +114,15 @@ def load(path: Path) -> DeliveryRecord:
 
 
 def records() -> list[DeliveryRecord]:
+    """Every readable record. A bad file is named on stderr and skipped, so one file cannot stop a scan."""
     root = folder()
-    return [load(path) for path in sorted(root.glob("*.json"))] if root.is_dir() else []
+    found: list[DeliveryRecord] = []
+    for path in sorted(root.glob("*.json")) if root.is_dir() else ():
+        try:
+            found.append(load(path))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"delivery record {path}: unreadable ({error}); skipped", file=sys.stderr)
+    return found
 
 
 def records_for_merge(merge: str) -> list[DeliveryRecord]:

@@ -1385,6 +1385,25 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     return head
 
 
+def record_resumed_merge(request: MergeRequest, merge_head: str) -> None:
+    """A resumed merge writes its record again before any push: the run that merged may have died before it (List 2607).
+
+    The record is keyed by source and item, so a second write replaces the first.
+    """
+    from scripts.production import merge_records
+
+    checkout = request.production.checkout
+    message = good(git(checkout, "log", "-1", "--format=%B", merge_head), "merge")
+    try:
+        saved = merge_records.record_delivery(checkout, merge_records.DeliveryKind.MERGE, request.commit,
+                                              f"{merge_head}^1", merge_head, request.production.merge_branch,
+                                              phase=request.phase, subject=message)
+    except merge_records.MergeRecordRefused as error:
+        raise checkpoint_gate.Stop("merge", "failed", str(error),
+                                   "repair the record store, then send the checkpoint again") from error
+    checkpoint_gate.report("record", "ok", f"delivery record {', '.join(row.item for row in saved)} for {merge_head[:10]}")
+
+
 def undo_unpushed_merge(production: ProductionDocument, merge_head: str, before_merge_tip: str = "") -> None:
     checkout = production.checkout
     if git(checkout, "merge-base", "--is-ancestor", merge_head,
@@ -2580,6 +2599,7 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
             commits, checkpoint_paths, own_paths, merge_head = merge_checked_checkpoint(request, batch_checkout=batch_checkout)
         else:
             merge_head = merged_checkpoint(request)
+            record_resumed_merge(request, merge_head)
             # The merge branch already contains this checkpoint. Its merge
             # parents retain the original incoming commits even after later merges.
             commits = change_review.merge_commits(request.production.checkout, merge_head)

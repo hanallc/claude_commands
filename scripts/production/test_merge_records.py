@@ -79,13 +79,49 @@ class MergeRecordTests(unittest.TestCase):
         revert = self.commit("revert.txt", "Revert the alpha merge (List 12)")
         _ = self.commit("tune.txt", "tune(build): lanes 1 -> 0")
         first = merge_records.count(self.repo, "2000-01-01", branch="main")
-        self.assertEqual((first.deliveries, first.tunes), (5, 2))
+        self.assertEqual((first.deliveries, first.tunes, first.tools), (5, 2, 0))
         self.assertEqual({row.commit for row in first.missing}, {merge, fast, revert})
         _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
         _ = merge_records.record_delivery(self.repo, DeliveryKind.FAST_TRACK, fast, f"{fast}^1", fast, "main")
         _ = merge_records.record_delivery(self.repo, DeliveryKind.REVERT, revert, f"{revert}^1", revert, "main")
         second = merge_records.count(self.repo, "2000-01-01", branch="main")
         self.assertEqual((second.deliveries, second.entries, second.no_visible, second.tunes, second.bad()), (5, 3, 0, 2, 0))
+
+    def test_the_count_walks_sync_merges_and_names_tool_commits(self) -> None:
+        """Fast tracks and tunes reach the merge line as second parents of a sync merge."""
+        _ = self.git("checkout", "-q", "-b", "linus")
+        _ = self.git("checkout", "-q", "main")
+        fast = self.commit("fast.txt", "fast-track(alpha): List 13 fix")
+        _ = self.commit("tune.txt", "tune(build): lanes 1 -> 0")
+        _ = self.git("checkout", "-q", "linus")
+        _ = self.commit("production.txt", "production(example): record the phase")
+        _ = self.git("merge", "-q", "--no-ff", "-m", "Merge origin/main into linus", "main")
+        found = merge_records.count(self.repo, "2000-01-01", branch="linus")
+        self.assertEqual((found.deliveries, found.tunes, found.tools), (4, 2, 1))
+        self.assertEqual([row.commit for row in found.missing], [fast])
+
+    def test_a_unit_branch_that_merged_a_newer_main_records_only_its_own_commits(self) -> None:
+        _ = self.git("checkout", "-q", "-b", "unit")
+        _ = self.git("checkout", "-q", "main")
+        _ = self.commit("fast.txt", "fast-track(alpha): fix\n\nChange-Review-Item: L13")
+        _ = self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        _ = self.git("reset", "-q", "--hard", "HEAD^")
+        _ = self.git("checkout", "-q", "unit")
+        own = self.commit("unit.txt", "unit work for List 12")
+        _ = self.git("merge", "-q", "--no-ff", "-m", "Merge origin/main into unit", "origin/main")
+        source = self.git("rev-parse", "HEAD")
+        _ = self.git("checkout", "-q", "main")
+        _ = self.git("merge", "-q", "--no-ff", "-m", f"Merge alpha phase 2 ({source[:7]}) into main", source)
+        merge = self.git("rev-parse", "HEAD")
+        saved, = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+        self.assertEqual((saved.item, [sha for sha, _ in saved.commits]), ("L12", [own]))
+
+    def test_a_retry_keeps_the_confirmed_reviewer(self) -> None:
+        source, merge = self.unit_merge("tooling for List 14\n\nChange-Review: none — test runner only")
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+        _ = merge_records.confirm_no_visible_change(source, "L14", "test runner only", "astra")
+        again, = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+        self.assertEqual(again.no_visible_change, merge_records.NoVisibleChange("test runner only", "astra"))
 
     def test_no_visible_change_waits_for_its_reviewer(self) -> None:
         source, merge = self.unit_merge("tooling for List 14\n\nChange-Review: none — test runner only")
