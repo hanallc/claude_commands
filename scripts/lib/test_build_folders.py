@@ -250,8 +250,9 @@ class FolderFormTests(unittest.TestCase):
                     self.assertEqual(folder_publication.paths_are_live_test_runs((path,)), expected)
 
     def test_affected_gate_can_publish_modules_only_in_its_own_suite(self) -> None:
-        _ = write_config_fixture(self.config, "roots.build.natedev=~/disk\n")
-        live = folders.build_root().resolve()
+        _ = write_config_fixture(self.config)
+        write_private_build_roots(self.config, self.root, "natedev")
+        live = self.root / "build"
         parent = live / folders.TEST_RUNS_NAME / "claude" / "verify" / "2"
         outer_run = parent / "r-affected"
         outer_run.mkdir(parents=True)
