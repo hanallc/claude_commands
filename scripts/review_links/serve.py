@@ -1991,7 +1991,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         self.review_response(html.escape(str(error)).encode(), 'text/html; charset=utf-8',
                                              version=snapshot.version, status=404)
                     else:
-                        self.review_response(content, 'text/html; charset=utf-8', version=version)
+                        self.review_response(content + list_page.STUDIO_DETAIL_END.encode(),
+                                             'text/html; charset=utf-8', version=version)
                     return None
                 if 'filed' in fields:
                     key = fields['filed'][0]
@@ -3486,6 +3487,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             version = snapshot.version
             if "item" in fields:
                 body, version = server.review_cache.studio_inline_body(snapshot, key, fields["item"][0])
+                body += list_page.STUDIO_DETAIL_END.encode()
             else:
                 body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
                                             allow_shown_id="item-kind" in fields)
@@ -3518,7 +3520,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError as error:
                 self.browser_failure(503, "The change cannot be read. Try again.", error)
             else:
-                self.html_response(200, body.encode())
+                self.html_response(200, (body + list_page.STUDIO_DETAIL_END).encode())
             return
         if "item-state" in fields:
             self.list_action_state(fields)
@@ -3533,11 +3535,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.list_tag_fields(fields)
             return
         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
+        if fields.get("detail") == ["1"]:
+            self.studio_item_detail(fields.get("item", [""])[0], delivery)
+            return
         try:
             with server.list_store_access(), server.staff_read_scope():
-                if fields.get("detail") == ["1"]:
-                    self.studio_item_detail(fields.get("item", [""])[0], delivery)
-                    return
                 page = (server.studio_cache.read(query) if server.mode is ServerMode.LIVE
                         else server.studio_document(query))
         except (OSError, ValueError) as error:
@@ -3627,15 +3629,31 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.send_error(404)
             return
         keeper = staff.StaffId(keeper_id)
+        started = time.monotonic()
         try:
-            entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
-        except (FileNotFoundError, the_list.ListError):
+            with server.list_store_access(), server.staff_read_scope():
+                try:
+                    item = the_list.load(keeper, identity)
+                except (FileNotFoundError, the_list.ListError):
+                    content = None
+                else:
+                    content = list_page.render_item_detail(
+                        server.root, list_page.ListRecord(keeper, item), status=server.delivery_status,
+                        review_records=server.list_review_records(), held_unlinks=server.send_holds.sequence_unlinks())
+        except (OSError, ValueError) as error:
+            self.log_error("Studio detail build failed for %s: %s", key, error)
+            self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
+            return
+        if content is None:
             self.send_error(404)
             return
-        reviews = server.list_review_records()
-        content = list_page.render_item_detail(server.root, entry, status=server.delivery_status,
-                                               review_records=reviews, held_unlinks=server.send_holds.sequence_unlinks())
-        self.html_response(200, content, delivery_pending=delivery)
+        render_seconds = time.monotonic() - started
+        try:
+            self.html_response(200, content, delivery_pending=delivery)
+        except OSError as error:
+            self.close_connection = True
+            self.log_error("Studio detail write failed for %s: render %.3f s, body %d bytes: %s",
+                           key, render_seconds, len(content), error)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:
         """Serve one Studio picture from the avatar root."""
@@ -4582,6 +4600,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 except (OSError, ValueError, change_review.ChangeReviewError) as error:
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
+                content += list_page.STUDIO_DETAIL_END
             self.html_response(200, content.encode())
 
     def list_closed_rows(self) -> None:

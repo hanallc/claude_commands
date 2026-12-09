@@ -18,7 +18,7 @@ from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
-from http.client import HTTPConnection
+from http.client import HTTPConnection, IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import product
 from pathlib import Path
@@ -1404,6 +1404,88 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
                  .replace("FRESH", json.dumps(fresh).replace("</", "<\\/"))
                  .replace("CLOSED", json.dumps(closed_body).replace("</", "<\\/")))
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial, open_number=4)
+
+    def test_studio_detail_build_failure_returns_unavailable(self) -> None:
+        item = self.add("Report a detail build failure")
+        query = urlencode({"item": f"{MORTY.id}/{item.id}", "detail": "1"})
+        with (self.studio_review_server() as origin,
+              patch.object(list_page, "render_item_detail", side_effect=OSError("The fixture could not render.")),
+              closing(HTTPConnection(urlsplit(origin).netloc, timeout=TEST_HANG_GUARD_SECS)) as connection):
+            connection.request("GET", f"{studio_page.PAGE_PATH}?{query}")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 503)
+            self.assertNotIn(list_page.STUDIO_DETAIL_END.encode(), response.read())
+
+    def test_studio_detail_write_failure_logs_the_started_response(self) -> None:
+        item = self.add("Report a detail write failure")
+        key = f"{MORTY.id}/{item.id}"
+        query = urlencode({"item": key, "detail": "1"})
+        sizes: list[int] = []
+
+        class DisconnectDuringBody(serve.ReviewLinksHandler):
+            @override
+            def send_encoded_response(self, status: int, content: bytes, content_type: str,
+                                      headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+                write = self.wfile.write
+
+                def disconnect(data: bytes) -> int:
+                    if data.startswith(b"HTTP/"):
+                        return write(data)
+                    sizes.append(len(data))
+                    raise BrokenPipeError("The fixture disconnected.")
+
+                with patch.object(self.wfile, "write", disconnect):
+                    super().send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
+
+        errors = io.StringIO()
+        with (patch.object(serve, "ReviewLinksHandler", DisconnectDuringBody), redirect_stderr(errors),
+              self.studio_review_server() as origin,
+              closing(HTTPConnection(urlsplit(origin).netloc, timeout=TEST_HANG_GUARD_SECS)) as connection):
+            connection.request("GET", f"{studio_page.PAGE_PATH}?{query}")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            with self.assertRaises(IncompleteRead) as failure:
+                _ = response.read()
+            self.assertEqual(failure.exception.partial, b"")
+        self.assertEqual(len(sizes), 1)
+        self.assertRegex(errors.getvalue(), re.escape(f"Studio detail write failed for {key}: render ")
+                         + r"\d+\.\d{3}" + re.escape(f" s, body {sizes[0]} bytes: The fixture disconnected."))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_rejects_a_cut_detail_and_installs_a_complete_detail(self) -> None:
+        _ = self.add("Check the complete item", number=1, evidence="https://example.invalid/failure")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const read=window.fetch.bind(window);
+ let cut=true,reads=0;
+ window.fetch=async(url,options)=>{
+  const response=await read(url,options);
+  if(new URL(url,location.href).searchParams.get('detail')!=='1') return response;
+  reads++;
+  if(!cut || !response.ok) return response;
+  const text=await response.text();
+  const end=text.indexOf('<div class="list-item-fields">');
+  if(end<0) throw new Error('The fixture has no item fields.');
+  return new Response(text.slice(0,end),{status:200});
+ };
+ const item=row(1),toggle=item.querySelector('.list-toggle');
+ const detail=()=>recordDetails(item);
+ const notice=()=>detail().querySelector('[data-list-loading][data-record-error]');
+ toggle.click();
+ await until(()=>notice() || detail().querySelector('.list-panel'));
+ check(notice()?.getClientRects().length &&
+   notice().textContent==='The item could not load. Close and open it to try again.' &&
+   !detail().querySelector('.list-panel') && reads===1,
+   'A cut 200 response shows the existing error and installs no detail.');
+ cut=false;
+ toggle.click();
+ toggle.click();
+ await readyDetail(item);
+ check(!notice() && detail().querySelector('.item-links a')?.href==='https://example.invalid/failure' &&
+   detail().querySelector('[data-feedback-form]') && reads===2,
+   'A complete response installs the evidence and the form.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_reads_detail_on_open_and_retains_the_draft(self) -> None:
@@ -8946,6 +9028,8 @@ document.body.append(result);
         ):
             with self.subTest(query=query, expected=expected), patch.object(list_page, "counts_strip",
                     side_effect=AssertionError("The List read the counts.")):
+                if query == list_page.COUNTS_AND_LINKS_QUERY:
+                    response += list_page.STUDIO_DETAIL_END
                 markup = self.render_card_fixture(self.root / "reviews", defer_counts=True, review_records=lookup).decode()
                 self.assertIn("Show this row first", markup)
                 self.assertEqual("Checking linked reviews…" in markup, bool(expected))

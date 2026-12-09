@@ -40,6 +40,7 @@ from scripts.statusline import rebuild_row
 
 PAGE_PATH = page_frame.LIST_PAGE_PATH
 STUDIO_CARD_PATH = review_actions.STUDIO_CARD_PATH
+STUDIO_DETAIL_END = "<!-- studio-detail-complete -->"
 COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
@@ -3176,7 +3177,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                                                      frozenset(reply.change.key for reply in replies.linked), names.members)
                                  if item.state is not the_list.ItemState.CLOSED else ''),
                    change_keys=changes.keys)
-    return (f'<div data-list-card-detail>{body}</div>').encode()
+    return (f'<div data-list-card-detail>{body}</div>' + STUDIO_DETAIL_END).encode()
 
 
 # A pasted file path: in quotes, bare with plain spaces up to a file name, or bare with backslash spaces.
@@ -7016,11 +7017,17 @@ function installListDetail(item,view=tableView){
 
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
-async function readLinkedChange(item,card){
+const studioDetailEnd=''' + json.dumps(STUDIO_DETAIL_END) + r''';
+async function readStudioDetail(url,unavailable='The item is unavailable.'){
+ const response=await fetch(url,{cache:'no-store',signal:listRequestSignal()});
+ if(!response.ok) throw new Error(unavailable);
+ const text=await response.text();
+ if(!text.endsWith(studioDetailEnd)) throw new Error(unavailable);
+ return text.slice(0,-studioDetailEnd.length);
+}
+function readLinkedChange(item,card){
  const query=new URLSearchParams({'change-card':card.dataset.studioChange,item:item.dataset.key});
- const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
- if(!response.ok) throw new Error('The change could not load.');
- return response.text();
+ return readStudioDetail(actionPath+'?'+query,'The change could not load.');
 }
 function bindLinkedChange(card,view){
  const bound=linkedChangeLoads.get(card);
@@ -7394,10 +7401,9 @@ async function loadStudioQuestion(item,card,view){
  const notice=card.querySelector('[data-send-status]');
  card.dataset.loaded='loading';
  try{
-  const response=await fetch(studioCardPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
-  if(!response.ok) throw new Error('The item is unavailable.');
+  const text=await readStudioDetail(studioCardPath+'?'+query);
   const template=document.createElement('template');
-  template.innerHTML=await response.text();
+  template.innerHTML=text;
   const form=template.content.querySelector('[data-review-form]');
   if(!form) throw new Error('The item is unavailable.');
   if(!current()) return;
@@ -7497,10 +7503,9 @@ function readListDetail(key,version){
   pending.result.catch(()=>{}).then(()=>readListDetail(key,version));
  const query=new URLSearchParams({item:key,detail:'1'});
  const result=Promise.resolve().then(async()=>{
-  const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
-  if(!response.ok) throw new Error('The item is unavailable.');
+  const text=await readStudioDetail(actionPath+'?'+query);
   const template=document.createElement('template');
-  template.innerHTML=await response.text();
+  template.innerHTML=text;
   const body=template.content.querySelector('[data-list-card-detail]');
   if(!body?.firstElementChild) throw new Error('The item is unavailable.');
   return body.innerHTML;
@@ -7525,7 +7530,7 @@ async function loadListDetail(item,view){
   view.preserveRecordRowTop(()=>view.presentItemRevision(item,version,renderListDetail(version,text,{view}),{initial:true}));
  }catch(_){
   if(current()){
-   loading.className='record-row-status';
+   loading.dataset.recordError='';
    showActionFailure(loading,'The item could not load. Close and open it to try again.');
   }
  }
@@ -9255,8 +9260,10 @@ function loadListCounts(){
  return listCounts;
 }
 async function readListCounts(source){
+ const url=source.dataset.listCountsUrl;
  try{
-  const response=await fetch(source.dataset.listCountsUrl,{cache:'no-store',signal:listRequestSignal()});
+  if(new URL(url,location.href).searchParams.get('linked-reviews')==='1') return await readStudioDetail(url);
+  const response=await fetch(url,{cache:'no-store',signal:listRequestSignal()});
   if(response.ok) return await response.text();
  }catch(_){}
  return undefined;
