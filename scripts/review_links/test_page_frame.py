@@ -188,6 +188,10 @@ class PageStatusTests(unittest.TestCase):
   frameElement.style.height='800px';
   await painted();
   const frozen=document.querySelector('.page-top');
+  // Under load the resize observer can measure the new frame width a few frames late.
+  const measured=()=>Math.abs(parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)-
+   frozen.getBoundingClientRect().height)<1;
+  for(const end=performance.now()+5000;!measured() && performance.now()<end;) await painted();
   const parts=[frozen,...frozen.querySelectorAll('h1,.page-owner,[data-page-status]')];
   const boxes=()=>parts.map(element=>element.getBoundingClientRect());
   const content=document.querySelector('#jump-link');

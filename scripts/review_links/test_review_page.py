@@ -5491,9 +5491,11 @@ STEPS
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_defers_refresh_until_the_later_picker_closes(self) -> None:
         self.studio_card_refresh_probe(r"""
- const reply=Promise.withResolvers();
+ const reply=Promise.withResolvers(),url=win.location.href,realFetch=win.fetch.bind(win);
  let reads=0;
- win.fetch=()=>++reads===1 ? reply.promise : Promise.resolve(fresh());
+ // Count only card reads. The page can send other requests while the replacement shows.
+ win.fetch=(target,options)=>target!==url ? realFetch(target,options)
+  : ++reads===1 ? reply.promise : Promise.resolve(fresh());
  refresh();
  const toggle=original.querySelector('[data-later-toggle]');
  toggle.click();
@@ -5502,7 +5504,11 @@ STEPS
  const time=picker.querySelector('[data-later-time]');
  time.value='14:';
  time.dispatchEvent(new win.Event('input',{bubbles:true}));
- reply.resolve(fresh());
+ // The first read must end while the picker is open. Under load the body read can take more than two frames.
+ const first=fresh(),body=first.text.bind(first),bodyRead=Promise.withResolvers();
+ first.text=async()=>{const text=await body();bodyRead.resolve();return text;};
+ reply.resolve(first);
+ await bodyRead.promise;
  await frames();
  if(form()!==original || picker.hidden || time.value!=='14:')
   throw new Error('The refresh replaced the open picker or changed its partial time.');
