@@ -43,6 +43,7 @@ from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
+from scripts.lib import folder_publication
 from scripts.lib import (build_folders, conf, conf_fixture, output_sweep_request, process_group, removal_guard, scratch,
                          session_folder, testing_folders, waiting_rows)
 from scripts.lib.build_copies import CopyQueuePosition
@@ -209,7 +210,7 @@ class GateFolderGuardTests(unittest.TestCase):
         _ = os.environ.pop("GUEST_REMOVAL_ROOT", None)
         _ = os.environ.pop("GUEST_REMOVAL_IDENTITY", None)
         guest_root = ContextVar("guest_removal_root", default=build_folders.NoGuestRemovalRoot.UNSET)
-        _ = self.enterContext(mock.patch.object(build_folders, "_guest_removal_root", guest_root))
+        _ = self.enterContext(mock.patch.object(folder_publication, "guest_removal_root", guest_root))
         build = root / "build"
         cases = (
             (root / "unmodeled", root / "gate-test-runs", root / "test-runs"),
@@ -281,7 +282,7 @@ class GateFolderGuardTests(unittest.TestCase):
         move_worker = {
             ("config/build_folders.conf", f"{gate_key}={memory}"),
             ("scripts/lib/build_folders.py", f"def {root_reader}() -> Path:"),
-            ("scripts/lib/build_folders.py", f'return Path(_settings().text("{gate_key}"))'),
+            ("scripts/lib/build_folders.py", f'return Path(folder_publication.folder_settings().text("{gate_key}"))'),
             ("scripts/disks/cleanup_old_folders.py",
              f"gate = build_folders.{root_reader}() if mode is CleanupMode.MOVE_GATE_GIT else gate_protection_root()"),
             ("scripts/disks/cleanup_old_folders.py",
@@ -365,7 +366,7 @@ class GateFolderGuardTests(unittest.TestCase):
         }
         # Standalone gate operations use the configured root for publication locks.
         gate_publication = {
-            ("scripts/lib/build_folders.py", f'if "{gate_key}" in _settings().keys():'),
+            ("scripts/lib/build_folders.py", f'if "{gate_key}" in folder_publication.folder_settings().keys():'),
             ("scripts/lib/build_folders.py", f"root = {root_reader}().resolve()"),
             ("scripts/lib/test_build_folders.py", '_ = write_config_fixture(config, f"' + gate_key + r'={gate}\n")'),
         }

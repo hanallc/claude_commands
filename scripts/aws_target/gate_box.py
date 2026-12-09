@@ -18,7 +18,7 @@ import re
 import subprocess
 
 from scripts.lib.process_group import process_group_signal_source
-from scripts.lib.python_startup import sitecustomize as python_startup
+from scripts.lib.python_startup import runtime_test_proof, sitecustomize as python_startup
 from scripts.production.gate_routes import GateJobKind, GateJobResult, GateRun, SuiteMode
 
 if TYPE_CHECKING:
@@ -740,6 +740,8 @@ for metadata_path in ('/etc/ec2-metadata/instance-identity-document', '/run/clou
     break
 ''' + GUEST_TRANSFERS + CURRENT_FILES_GUEST_SOURCE + '\n' + _SOURCE_COPY_GUEST + r'''links['boot'] = 'warm' if (root / 'prepared').exists() else 'cold'
 result = {**timestamps, 'verdict': 'ready', 'tests': 0, 'skips': 0, 'failed_modules': [], 'memory_peak_bytes': None}
+if links.get('production') and links['step'] == 'size' and gate_request.get('task') != 'paired':
+    result.update({key: links[key] for key in ('attempt', 'commit', 'tree')})
 log = root / 'gate.log'
 boot_rejection = False
 timing_transfer = ExitStack()
@@ -810,10 +812,16 @@ try:
         (home / 'config').symlink_to(repo / 'config', target_is_directory=True)
         os.chdir(repo)
         from types import ModuleType
-        startup = ModuleType('_devtools_python_startup')
-        startup.__file__ = __GATE_STARTUP_FILENAME__
-        sys.modules[startup.__name__] = startup
-        exec(__GATE_STARTUP_SOURCE__, startup.__dict__)
+        # Load the verified startup sources for older candidate checkouts too.
+        package = ModuleType('_devtools_guest_startup')
+        package.__path__ = []
+        sys.modules[package.__name__] = package
+        for name, source in __GATE_STARTUP_SOURCES__:
+            startup = ModuleType(package.__name__ + '.' + name)
+            startup.__package__ = package.__name__
+            startup.__file__ = str(repo / 'scripts/lib/python_startup' / (name + '.py'))
+            sys.modules[startup.__name__] = startup
+            exec(compile(source, startup.__file__, 'exec'), startup.__dict__)
         startup.select_checkout(sys.argv)
         candidate_path = repo / 'scripts/aws_target/gate_box.py'
         if not candidate_path.is_file():
@@ -879,8 +887,10 @@ finally:
                  content=payload)
         if links['step'] == 'start' and result['verdict'] == 'ready':
             (root / 'prepared').touch()
-'''.replace('__GATE_STARTUP_SOURCE__', repr(inspect.getsource(python_startup)))
-    .replace('__GATE_STARTUP_FILENAME__', repr(python_startup.__file__)))
+'''.replace('__GATE_STARTUP_SOURCES__', repr((
+    ('runtime_test_proof', inspect.getsource(runtime_test_proof)),
+    ('sitecustomize', inspect.getsource(python_startup)),
+))))
 
 
 SHELL_CURL = r'''gate_curl() {

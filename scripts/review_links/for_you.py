@@ -10,129 +10,35 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone, tzinfo
+from datetime import datetime, timezone
 from enum import StrEnum
 from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, cast
+from zoneinfo import ZoneInfo
 
 from scripts.for_you.action import (
-    PRICE_READ_REQUESTER, ActionClearCheck, ActionListItem, ActionStore, ActionStoreError,
-    NoActionListItem, UserAction, WordDecision, action_id,
+    PRICE_READ_REQUESTER, SERVICE_REQUESTER_KEYS, ActionClearCheck, ActionStore, ActionStoreError,
+    UserAction, action_id,
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
+from scripts.lib.user_zone import user_zone
 from scripts.production import list_exchange, record_store, refused_actions, staff, update_registration
 from scripts.rebuild import need
-from scripts.review_links import page_frame
+from scripts.review_links import page_frame, review_items
+from scripts.review_links.for_you_rows import (
+    AWS_PRICE_CARD, GITHUB_ACCESS_CARD as GITHUB_ACCESS_CARD, MANUAL_CARD, REBUILD_CARD,
+    ActionRequesterName as ActionRequesterName, CardKind as CardKind,
+    ForYouRow as ForYouRow, RebuildRequest as RebuildRequest, machine_location as machine_location,
+)
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
 
 if TYPE_CHECKING:
     from scripts.production.producer_map import ProducerMapSnapshot
-
-
-@dataclass(frozen=True)
-class RebuildRequest:
-    """One open rebuild request with its requester and reason."""
-
-    machine: str
-    reason: str
-    requested_by: str
-    concerns: str
-    created_at: str
-    waits: str
-    requester_reference: str
-
-
-@dataclass(frozen=True)
-class CardKind:
-    """Define how one kind of card closes and where the user acts."""
-
-    check: str = ""
-    direction: str = ""
-
-    def close_line(self, machine: str) -> str:
-        if not self.check:
-            return "You clear this card when it is done."
-        return "Closes by itself when " + self.check.format(where=machine_location(machine)) + "."
-
-
-MANUAL_CARD = CardKind()
-GITHUB_ACCESS_CARD = CardKind("GitHub access works {where}")
-AWS_PRICE_CARD = CardKind("AWS price reads work {where}")
-REBUILD_CARD = CardKind("the new build runs {where}")
-
-
-def machine_location(machine: str) -> str:
-    return "on the Mac" if machine == "mac" else f"on {machine}"
-
-
-@dataclass(frozen=True)
-class ActionRequesterName:
-    """Keep the staff name and role shown on the action card."""
-
-    id: staff.StaffId
-    kind: staff.Kind
-    name: str
-
-
-@dataclass(frozen=True)
-class ForYouRow:
-    """One action card or one machine card with its open rebuild requests."""
-
-    key: str
-    kind: Literal["rebuild", "action"]
-    title: str
-    command: str
-    machine: str
-    cwd: str
-    requested_by: str
-    reason: str
-    waits: str
-    created_at: str
-    status: Literal["open", "done", "withdrawn", "unknown"]
-    completion: Literal["manual", "automatic"]
-    evidence: str
-    requests: tuple[RebuildRequest, ...] = ()
-    updated_at: str = ""
-    requester_reference: str = ""
-    running_revision: str = ""
-    card_kind: CardKind = MANUAL_CARD
-    occurrence: str = ""
-    decision: WordDecision | None = None
-    tab: str = ""
-    item: ActionListItem | NoActionListItem = NoActionListItem.ABSENT
-    requester_chain: tuple[ActionRequesterName, ...] = ()
-    question_href: str = ""
-    refusal_episode: str = ""
-    filing_failures: int = 0
-
-    @property
-    def is_question_card(self) -> bool:
-        return bool(self.question_href) or self.key.startswith(("question/", "list-go/"))
-
-    def request_time(self, zone: tzinfo) -> datetime | None:
-        """Read the request time. Legacy refusal times use the user's zone."""
-        if not self.created_at:
-            return None
-        try:
-            if self.key.startswith("question/"):
-                moment = datetime.fromisoformat(self.created_at)
-                return moment if moment.tzinfo is not None else moment.replace(tzinfo=zone)
-            return need.request_time(self.created_at)
-        except ValueError:
-            return None
-
-    @property
-    def clear_id(self) -> str:
-        return self.occurrence or self.key
-
-    @property
-    def refusal_close_id(self) -> str:
-        return f"close-refusal/{self.key.removeprefix('question/')}/{self.refusal_episode}" if self.refusal_episode else ""
 
 
 @dataclass(frozen=True)
@@ -370,6 +276,46 @@ def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot, *,
             if isinstance(producer, producer_map.MappedProducer):
                 chain.append(producer.producer)
     return tuple(ActionRequesterName(member.id, member.kind, member.name) for member in chain)
+
+
+def review_item(row: ForYouRow, members: staff.StaffSnapshot, *, zone: ZoneInfo | None = None) -> review_items.ReviewItem:
+    """Place one action in the shared Review table."""
+    requester = row.requester_reference or row.requested_by
+    owner = staff.StaffId(row.requested_by or 'Not recorded')
+    if requester in SERVICE_REQUESTER_KEYS:
+        owner = staff.StaffId(requester)
+    elif row.kind == 'action':
+        member = members.resolve_member_reference(requester)
+        if isinstance(member, staff.StaffRow):
+            owner = member.id
+            row = replace(row, requester_chain=requester_chain(member, members))
+    elif row.requester_reference:
+        member = members.by_member_reference(row.requester_reference)
+        if member is not None:
+            owner = member.id
+    state = {'open': review_items.ReviewState.OPEN, 'done': review_items.ReviewState.DONE,
+             'withdrawn': review_items.ReviewState.DONE, 'unknown': review_items.ReviewState.WAITING}[row.status]
+    zone = zone or user_zone()
+    filed = review_items.moment(row.created_at, zone) if row.created_at else datetime.fromtimestamp(0, zone)
+    updated = review_items.moment(row.updated_at, zone) if row.updated_at else filed
+    actions = ('done',) if row.status == 'open' and row.completion == 'manual' else ()
+    identity = row.key[:15] if row.kind == 'action' else row.key
+    return review_items.ReviewItem(
+        row.key, identity, review_items.ReviewType.FOR_YOU, owner, owner, row.title, state,
+        review_items.ReviewTimes(filed, updated), (), actions, review_items.ForYouSource(row, _read_review_item),
+    )
+
+
+def _read_review_item(key: str, previous: ForYouRow, members: staff.StaffSnapshot) -> review_items.ReviewItem:
+    if previous.kind == 'action':
+        record = ActionStore().get(key)
+        requester = next((member.name for member in members.rows
+                          if record.requested_by in (member.id, member.current_session)), record.requested_by)
+        return review_item(action_row(record, requester), members)
+    for row in read(members=members).rows:
+        if row.key == key:
+            return review_item(row, members)
+    raise review_items.ReviewRecordMissing('This item is no longer on the list.')
 
 
 def action_card_kind(record: UserAction) -> CardKind:
