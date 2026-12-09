@@ -910,6 +910,54 @@ window.fetch=(path,options)=>{
         self.assertIn('data-url="/builds/memory_live.html" data-title="Builds"', console.render(pages, console.UnavailablePage()).decode())
         self.assertEqual(page.read_text(), "<!doctype html><title>Builds</title><h1>Builds</h1>")
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check Rebuilds.")
+    def test_rebuilds_keeps_the_frame_and_count_after_a_cut_read(self) -> None:
+        setup = br"""<script>
+const realFetch=window.fetch.bind(window);
+let cut=true,checkedRead;
+window.fetch=async(url,options)=>{
+ if(url!=='/rebuilds') return realFetch(url,options);
+ const done=checkedRead;
+ checkedRead=null;
+ const response=await realFetch(cut ? '/short' : '/complete-rebuilds',options);
+ return {ok:response.ok,text:async()=>{
+  const text=await response.text();
+  if(done) requestAnimationFrame(()=>requestAnimationFrame(done));
+  return text;
+ }};
+};
+</script>"""
+        probe = br"""<script>
+addEventListener('load',async()=>{
+ const failures=[];
+ try{
+  const frame=document.querySelector('[data-console-page="rebuilds"]');
+  const label=document.querySelector('#rebuild-count');
+  const view=()=>frame.contentDocument.querySelector('[data-rebuilds]');
+  const refresh=async()=>{
+   const ready=new Promise(resolve=>{checkedRead=resolve;});
+   dispatchEvent(new Event('focus'));
+   await ready;
+  };
+  const old=view(),count=label.textContent;
+  await refresh();
+  if(view()!==old || label.textContent!==count) failures.push('The cut read changed Rebuilds.');
+  cut=false;
+  await refresh();
+  if(view()?.textContent!=='New rebuild list' || label.textContent!=='2')
+   failures.push('The complete read showed '+JSON.stringify([view()?.textContent,label.textContent,frame.src])+'.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+        initial = b'<div data-rebuilds data-count="1" data-label="One rebuild">Old rebuild list</div>'
+        fresh = page_frame.complete_detail(
+            b'<div data-rebuilds data-count="2" data-label="Two rebuilds">New rebuild list</div>')
+        shell = console.render((), console.AvailablePage("/rebuilds")).replace(b'<head>', b'<head>' + setup, 1)
+        shell = shell.replace(b'</body>', probe + b'</body>', 1)
+        self.assertEqual(window_probe_results({"/console/": shell, "/rebuilds": initial, "/short": fresh[:-1],
+                                               "/complete-rebuilds": fresh}, "/console/?page=rebuilds", "firefox"), [[]])
+
     def test_config_order_and_unavailable_pages_remain_visible(self) -> None:
         source = (self.configuration / "console.conf").read_text()
         blocks = source.split("\n\n")

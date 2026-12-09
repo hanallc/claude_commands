@@ -40,7 +40,7 @@ from scripts.statusline import rebuild_row
 
 PAGE_PATH = page_frame.LIST_PAGE_PATH
 STUDIO_CARD_PATH = review_actions.STUDIO_CARD_PATH
-STUDIO_DETAIL_END = review_page.STUDIO_DETAIL_END
+STUDIO_DETAIL_END = page_frame.STUDIO_DETAIL_END
 COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
@@ -3177,7 +3177,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                                                      frozenset(reply.change.key for reply in replies.linked), names.members)
                                  if item.state is not the_list.ItemState.CLOSED else ''),
                    change_keys=changes.keys)
-    return review_page.complete_detail(f'<div data-list-card-detail>{body}</div>'.encode())
+    return page_frame.complete_detail(f'<div data-list-card-detail>{body}</div>'.encode())
 
 
 # A pasted file path: in quotes, bare with plain spaces up to a file name, or bare with backslash spaces.
@@ -4933,7 +4933,7 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
                               pictures=pictures, owner_display=owner_display,
                               links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS))
                    for index, entry in enumerate(closed_entries(closed, changes))).encode()
-    return review_page.complete_detail(body)
+    return page_frame.complete_detail(body)
 
 
 TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
@@ -5182,7 +5182,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + counts + '</div>' + studio_page.LIST_END + studio_page.ORG_VIEW
                + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
     page = page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
-    return review_page.complete_detail(page)
+    return page_frame.complete_detail(page)
 
 
 DIALOGS = (VALUE_PICKER_TEMPLATE + OPEN_TAG_EDITOR_TEMPLATE
@@ -7018,7 +7018,7 @@ function installListDetail(item,view=tableView){
 
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
-''' + review_page.DETAIL_END_SCRIPT + r'''
+''' + page_frame.DETAIL_END_SCRIPT + r'''
 const studioDetailFailure='The item could not load. Close and open it to try again.';
 async function readStudioDetail(url,unavailable='The item is unavailable.'){
  const response=await fetch(url,{cache:'no-store',signal:listRequestSignal()});
@@ -10646,9 +10646,12 @@ document.addEventListener('click',event=>{
  event.preventDefault();
  if(activeReview() || [...reviewDialog.querySelectorAll('iframe[data-saving]')].some(frame=>frame.src===href)) return;
  if(reviewRefreshError.textContent===studioDetailFailure) showActionFailure(reviewRefreshError);
+ tableView.itemLinkError('');
  const listCard=activeListCard();
  const returnFocus=listCard?.returnFocus ?? reviewLinkFocus(link);
  const returnEditor=dialogEditorToRestore(listCard);
+ const editorNotice=returnEditor?.editor.closest('[data-description]')?.querySelector('[data-description-error]');
+ if(editorNotice?.textContent===studioDetailFailure) showActionFailure(editorNotice);
  if(listCard) clearListOverlay();
  const frame=document.createElement('iframe');
  frame.title='Review card';
@@ -10656,6 +10659,7 @@ document.addEventListener('click',event=>{
  frame.linkedReviewDrafts=linkedReviewDrafts;
  frame.linkedReviewSaveReports=linkedReviewSaveReports;
  frame.src=href;
+ const sourceKey=row.dataset.key;
  const card={kind:'review',frame,returnFocus,returnEditor,
   title:'Item '+row.dataset.number+' · '+row.querySelector('[data-label="Item"] strong').textContent};
  if(!listCard && !recordIsOpen(row)){
@@ -10674,8 +10678,15 @@ document.addEventListener('click',event=>{
    const queued=returnedReviews.indexOf(card);
    if(queued!==-1) returnedReviews.splice(queued,1);
    removeReviewFrame(card);
-   if(activeDialogCard===card) finishDialogCard(card);
-   showActionFailure(reviewRefreshError,studioDetailFailure);
+   const wasActive=activeDialogCard===card;
+   if(wasActive) finishDialogCard(card);
+   const source=tableView.openItem;
+   if(editorNotice?.isConnected) showActionFailure(editorNotice,studioDetailFailure);
+   else if(source?.dataset.key===sourceKey && !source.hidden){
+    tableView.itemLinkError(studioDetailFailure);
+    if(wasActive) source.querySelector('[data-record-link-notice]:not([hidden])')?.scrollIntoView({block:'nearest',behavior:'instant'});
+   }
+   else showActionFailure(reviewRefreshError,studioDetailFailure);
    return;
   }
   frame.style.removeProperty('visibility');

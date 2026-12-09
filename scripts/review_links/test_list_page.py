@@ -993,12 +993,13 @@ if(example.filterOn){
         item = self.add("Check the Studio view", number=41)
         root = self.root / "reviews"
         markup = self.render_card_fixture(root, include_counts=False).decode()
-        org_markup = org_chart.fragment(root, OWNER.id)
+        org_markup = page_frame.complete_detail(org_chart.fragment(root, OWNER.id).encode()).decode()
         setup = '''<script>
 localStorage.setItem('studio-view','org-chart');
 const studioTestFetch=window.fetch.bind(window);
+let cutChart=false;
 window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-chart')
- ? Promise.resolve({ok:true,text:async()=>ORG_MARKUP})
+ ? Promise.resolve({ok:true,text:async()=>cutChart ? ORG_MARKUP.slice(0,-1) : ORG_MARKUP})
  : studioTestFetch(path,options);
 </script>'''.replace('ORG_MARKUP', json.dumps(org_markup).replace('<', r'\u003c'))
         probe = r'''<script>
@@ -1020,8 +1021,16 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
   check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') && !shown('org-chart'),
    'List restores the rows and controls.');
   checkActiveView('list');
+  const oldChart=chart.firstElementChild;
+  cutChart=true;
   button('org-chart').click();
   await new Promise(resolve=>setTimeout(resolve,0));
+  check(oldChart && chart.firstElementChild===oldChart,'A cut read keeps the displayed chart and queue.');
+  cutChart=false;
+  button('list').click();
+  button('org-chart').click();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  check(chart.firstElementChild!==oldChart,'A complete read installs the chart.');
   check(parts.every(hidden) && !hidden(chart) && localStorage.getItem('studio-view')==='org-chart',
    'Org chart hides the rows and saves the view.');
   checkActiveView('org-chart');
@@ -6827,6 +6836,8 @@ window.fetch=()=>new Promise(resolve=>{
         key = review_items.investigation_record_key(review)
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+        for number in range(2, 34):
+            _ = self.add(f"Earlier item {number}", number=number)
         respond = serve.ReviewLinksHandler.send_encoded_response
 
         def cut_card(handler: serve.ReviewLinksHandler, status: int, body: bytes, media: str,
@@ -6840,24 +6851,30 @@ window.fetch=()=>new Promise(resolve=>{
             with patch.object(serve.ReviewLinksHandler, "send_encoded_response", cut_card):
                 self.studio_review_check(r"""
  const link=()=>row(1)?.querySelector('a[data-list-review-card]');
- const notice=()=>document.querySelector('[data-review-refresh-error]:not([hidden])');
+ const notice=()=>row(1).querySelector('[data-record-link-notice]:not([hidden])');
  await until(link);
+ const sort=document.querySelector('#list-sort-0');
+ if(sort.closest('th').getAttribute('aria-sort')!=='descending') sort.click();
+ if(sort.closest('th').getAttribute('aria-sort')!=='descending') sort.click();
+ await paint();
+ link().scrollIntoView({block:'center',behavior:'instant'});
+ check(scrollY>document.querySelector('.page-top').getBoundingClientRect().height,'The source row is below the top of Studio.');
  link().click();
  const frame=dialog.querySelector('iframe');
  check(frame && getComputedStyle(frame).visibility==='hidden','The Review card stays hidden during the load.');
  await until(()=>notice() || getComputedStyle(frame).visibility==='visible');
+ const bounds=notice()?.getBoundingClientRect();
  check(!dialog.open && notice()?.textContent==='The item could not load. Close and open it to try again.' &&
-   notice().getClientRects().length && !dialog.contains(notice()) && !dialog.querySelector('iframe'),
-   'A cut Review card shows the existing load error.');
+   bounds.top>=0 && bounds.bottom<=innerHeight && !dialog.querySelector('iframe'),
+   'A cut Review card shows the existing load error near the source row.');
  check(document.activeElement===link(),'The load failure returns focus to the Review link.');
  Object.defineProperty(frame,'contentWindow',{get(){throw new Error('The failed iframe still has a reference.');}});
 """)
-                _ = self.add("Item from the next Studio refresh", number=2)
+                _ = self.add("Item from the next Studio refresh", number=34)
                 self.studio_review_check(r"""
- const link=()=>row(1)?.querySelector('a[data-list-review-card]');
- const notice=()=>document.querySelector('[data-review-refresh-error]:not([hidden])');
+ const notice=()=>row(1).querySelector('[data-record-link-notice]:not([hidden])');
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- await until(()=>row(2));
+ await until(()=>row(34));
  await paint();
  check(!dialog.open && notice() && document.querySelector('[data-page-status]').dataset.state!=='Failed',
   'Studio refresh preserves the load error and leaves the removed iframe alone.');
@@ -6868,7 +6885,7 @@ window.fetch=()=>new Promise(resolve=>{
  const frame=dialog.querySelector('iframe');
  check(card.querySelector('.review-box')?.dataset.key===KEY && getComputedStyle(frame).visibility==='visible',
   'The complete Review card is visible after the next open.');
- check(document.querySelector('[data-review-refresh-error]').hidden,'Opening the card clears the load error.');
+ check(row(1).querySelector('[data-record-link-notice]').hidden,'Opening the card clears the load error.');
  close();
 """.replace("KEY", json.dumps(key)))
 
@@ -6912,15 +6929,15 @@ window.fetch=()=>new Promise(resolve=>{
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const link=()=>row(1)?.querySelector('a[data-list-review-card]');
- const notice=document.querySelector('[data-review-refresh-error]');
+ const notice=()=>row(1).querySelector('[data-record-link-notice]:not([hidden])');
  await until(link);
  link().click();
  const frame=dialog.querySelector('iframe');
  frame.dispatchEvent(new Event('review-card-sending'));
  check(!dialog.open && frame.hidden && frame.isConnected,'The frame hides before the response completes.');
- await until(()=>!notice.hidden || frame.style.visibility!=='hidden');
- check(!dialog.open && !frame.isConnected && notice.getClientRects().length &&
-   notice.textContent==='The item could not load. Close and open it to try again.',
+ await until(()=>notice() || frame.style.visibility!=='hidden');
+ check(!dialog.open && !frame.isConnected && notice()?.getClientRects().length &&
+   notice()?.textContent==='The item could not load. Close and open it to try again.',
    'The page reports the failed load of the hidden frame.');
 """)
 

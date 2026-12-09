@@ -1394,7 +1394,7 @@ class DetailResponseTests(unittest.TestCase):
     @unittest.skipUnless(WINDOW_BROWSERS, "Firefox or Chrome is required for browser checks")
     def test_browsers_reject_short_detail_responses(self) -> None:
         body = b'<p>A complete detail.</p>'
-        complete = review_page.complete_detail(body)
+        complete = page_frame.complete_detail(body)
         compressed = gzip.compress(complete)
         wire_headers = {
             '/short-plain': {'Content-Length': str(len(complete))},
@@ -1402,7 +1402,7 @@ class DetailResponseTests(unittest.TestCase):
             '/short-text': {'Content-Encoding': 'gzip'},
             '/complete-text': {'Content-Encoding': 'gzip'},
         }
-        probe = ('<script>' + review_page.DETAIL_END_SCRIPT + r'''
+        probe = ('<script>' + page_frame.DETAIL_END_SCRIPT + r'''
 (async()=>{
  const failures=[];
  for(const [path,expected] of [['/short-plain',SHORT_WIRE],['/short-gzip',SHORT_WIRE],['/short-text','text']]){

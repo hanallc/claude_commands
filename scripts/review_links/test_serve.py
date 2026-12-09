@@ -11806,6 +11806,11 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
         self.assertEqual(self.request(fragment).status, 404)
 
+    def test_studio_card_bad_query_marks_the_complete_error(self) -> None:
+        reply = self.request(list_page.STUDIO_CARD_PATH + "?body=one&unknown=two")
+        self.assertEqual(reply.status, 400)
+        self.assertEqual(reply.body, page_frame.complete_detail(b"Open the card from Studio."))
+
     def test_detail_write_failures_log_each_started_response_once(self) -> None:
         case, question, row = self.filed_studio_team_question(changes=1)
         change = "page-owner/C1"
@@ -11827,7 +11832,13 @@ addEventListener('DOMContentLoaded', async () => {
         )
         attempts: list[tuple[int, int]] = []
         send = serve.ReviewLinksHandler.send_encoded_response
-        value_error_route = review_page.card_url(change) + "&write-error=value"
+        value_errors = (
+            (review_page.card_url(change) + "&write-error=value", change),
+            (review_page.PAGE_PATH + "?version=1", review_page.PAGE_PATH + "?version"),
+            (review_page.PAGE_PATH + "?index=1", review_page.PAGE_PATH + "?index"),
+            (review_page.PAGE_PATH, review_page.PAGE_PATH),
+        )
+        value_error_paths = {path for path, _ in value_errors}
 
         def disconnect(handler: serve.ReviewLinksHandler, status: int, content: bytes, media: str,
                        headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
@@ -11837,7 +11848,7 @@ addEventListener('DOMContentLoaded', async () => {
             def write_headers(data: bytes) -> int:
                 if data.startswith(b"HTTP/"):
                     return write(data)
-                if handler.path == value_error_route:
+                if handler.path in value_error_paths:
                     raise ValueError("The fixture disconnected.")
                 raise BrokenPipeError("The fixture disconnected.")
 
@@ -11846,7 +11857,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         with (patch.object(self.server, "root", case.root),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
-            for path, key in (*routes, (value_error_route, change)):
+            for path, key in (*routes, *value_errors):
                 with self.subTest(path=path):
                     attempts.clear()
                     errors = io.StringIO()
@@ -16233,7 +16244,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                                         headers=encoding)
             self.assertEqual(response.status, 200)
             self.assertEqual(response.headers.get("content-encoding"), "gzip")
-            self.assertEqual(gzip.decompress(response.body), review_page.complete_detail(footer.encode()))
+            self.assertEqual(gzip.decompress(response.body), page_frame.complete_detail(footer.encode()))
             counts.assert_called_once()
 
     def add_list_filter_items(self) -> staff.StaffId:
