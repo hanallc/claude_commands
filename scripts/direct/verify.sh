@@ -35,8 +35,9 @@
 #   --no-cache           test, lint: ignore saved results
 #   --attached           build: stay in the foreground; never detach
 #   --target <name>      select one configured target with producer permission
-#                       A producer uses this command to give the next run permission.
-#                       admission_client.py allow-machines <member> <machines> "<reason>"
+#                       A producer gives the next run permission with
+#                       admission_client.py allow-machines
+#                       <member> <machines> "<reason>".
 #   --macos "<reason>"   require macOS for movable steps
 #   --this-host "<reason>"  require this host
 #   --session-dir <dir>  use a worker session; put this before the command
