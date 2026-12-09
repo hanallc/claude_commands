@@ -528,7 +528,7 @@ def director_agent(request: UnitLaunchConfiguration, *,
                    member_launch.NO_UNIT_LAUNCH_INTENT) -> DirectorAgent:
     """Resolve the unit director in this script's checkout before any writes."""
     if isinstance(intent, member_launch.UnitLaunchIntent):
-        return verify_unit_profile(request, intent)
+        return verify_unit_profile(request, intent, check_capacity=True)
     try:
         with chdir(request.production.checkout):
             configuration = models_registry.current_launch_snapshot()
@@ -835,9 +835,9 @@ def has_unit_launch_profile(production: Production, unit: str, record: staff.Sta
         return False
     name = registry_rows.encode_component(unit)
     parent = registry_rows.encode_component(production.name)
-    bare = f"unit.{name}"
+    bare = f"unit.{name}.model"
     role_keys = {row.key for row in snapshot.rows if row.section == "roles"}
-    if f"unit.{parent}/{name}" in role_keys:
+    if f"unit.{parent}/{name}.model" in role_keys:
         return True
     namesakes = [row for row in staff.active(record, "unit") if row.name == unit]
     own = any(row.parent == staff.ReportsTo(production.owner.id) for row in namesakes)
@@ -845,9 +845,8 @@ def has_unit_launch_profile(production: Production, unit: str, record: staff.Sta
         return True
     if namesakes and not own:
         # A fresh namesake inherits while the existing unit keeps its override.
-        return (bare in role_keys
-                or any(row.section == "role_service_tiers" and row.key == bare for row in snapshot.rows)
-                or any(f"unit.{registry_rows.encode_component(owner.name)}/{name}" in role_keys
+        return (any(key in role_keys for key in registry_rows.parse_role_key(bare).settings())
+                or any(f"unit.{registry_rows.encode_component(owner.name)}/{name}.model" in role_keys
                        for row in namesakes if (owner := record.parent_of(row)) is not None))
     return len(namesakes) <= 1 and bare in role_keys
 
@@ -857,8 +856,9 @@ def unit_profile_snapshot() -> models_registry.ReadOnlyProfileSnapshot:
     return models_registry.preview_snapshot(environment)
 
 
-def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.UnitLaunchIntent) -> DirectorAgent:
-    """Check the account and published profile before staff admission."""
+def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.UnitLaunchIntent, *,
+                        check_capacity: bool) -> DirectorAgent:
+    """Check the account and profile. Check capacity only before launch."""
     from scripts.accounts import accounts
 
     pilot = read_pilot_approval(launch_intent_path(request))
@@ -888,6 +888,8 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
         raise Refusal(f"{request.unit_id}: the published profile differs from the launch intent")
     if not isinstance(pilot, NoPilotLaunch):
         accounts.validate_unit_launch_account(intent)
+        if check_capacity and intent.account.tool == "codex":
+            _check_pilot_codex_capacity(intent.account.label)
     return DirectorAgent(profile.settings.model, Effort(profile.settings.effort),
                          models_registry.LaunchModelConfiguration(*snapshot))
 
@@ -901,15 +903,19 @@ def installed_pilot_commit(path: Path, intent: member_launch.UnitLaunchIntent,
         raise Refusal(f"{intent.name}: profile publication is pending: {error}") from error
 
 
-def check_pilot_codex_account(account: SelectableCodexAccount, settings: models_registry.LaunchSettings) -> None:
-    """Apply workers admission and check model support in the local cache."""
+def _check_pilot_codex_capacity(label: str) -> None:
     from scripts.herdr import worker_panes
     from scripts.whoami import quota_state
 
     if quota_state.no_worker_mode():
         raise Refusal(f"pilot start deferred: {quota_state.NO_WORKER_START}")
-    if held := worker_panes.start_hold(lambda: "codex", worker_panes.DestinationWorkerAccount(account.label)):
+    if held := worker_panes.start_hold(lambda: "codex", worker_panes.DestinationWorkerAccount(label)):
         raise Refusal(f"pilot start deferred: {held.refusal()}")
+
+
+def check_pilot_codex_account(account: SelectableCodexAccount, settings: models_registry.LaunchSettings) -> None:
+    """Check capacity and model support for the selected account."""
+    _check_pilot_codex_capacity(account.label)
     try:
         catalog = codex_models_cache.read_models_cache(account.home / "models_cache.json")
     except codex_models_cache.ModelsCacheUnreadable as error:
@@ -1317,6 +1323,10 @@ class UnitAdmissionOptions(TypedDict, total=False):
     allow_namesakes: bool
 
 
+class UnitResumeOptions(TypedDict, total=False):
+    retained_owner: staff.StaffRow
+
+
 def verify_codex_director(place: herdr.HerdrPlace, home: Path, folder: Path,
                           settings: models_registry.LaunchSettings) -> VerifiedDirectorPane:
     """Read the exact foreground process before publishing its staff owner."""
@@ -1376,7 +1386,7 @@ def publish_unit_director(request: UnitLaunch, transcript: herdr.SessionTranscri
                           at: datetime, intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent,
                           ) -> None:
     if isinstance(intent, member_launch.UnitLaunchIntent):
-        _ = verify_unit_profile(request, intent)
+        _ = verify_unit_profile(request, intent, check_capacity=False)
         if intent.account.tool == "claude":
             require_claude_director(request, transcript, intent.profile.settings)
     namesake_options: UnitAdmissionOptions = {"allow_namesakes": True} if request.allow_namesakes else {}
@@ -1410,16 +1420,11 @@ def launch_codex_director(space: str, name: str, agent: str, folder: Path, promp
     if isinstance(launched, herdr.nix_env.Refused):
         raise Refusal(launched.reason)
     place = herdr.HerdrPlace(host, launched.pane)
+    if remember_pending is not None and not isinstance(launched.outcome, herdr.AgentNotStarted):
+        remember_pending(place, at)
     if isinstance(launched.outcome, herdr.PromptNotSubmitted):
-        if remember_pending is not None and not isinstance(launched.outcome, herdr.AgentNotStarted):
-            remember_pending(place, at)
         return launched.outcome
-    try:
-        pane = verify_codex_director(place, home, folder, settings)
-    except (Refusal, OSError, ValueError, herdr_types.HerdrFailure):
-        if remember_pending is not None:
-            remember_pending(place, at)
-        raise
+    pane = verify_codex_director(place, home, folder, settings)
     if resume and pane.transcript.session_id != resume:
         raise Refusal(f"{resume}: the Codex pane resumed another session")
     _ = publish(pane.transcript)
@@ -1472,6 +1477,7 @@ def launch_session(
     model: str = "",
     autocompact_window: str = "",
     intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent = member_launch.NO_UNIT_LAUNCH_INTENT,
+    retained_owner: staff.StaffRow | None = None,
 ) -> herdr.PromptSubmitOutcome:
     """Start the selected director in a tab of the shared Herdr session."""
     from scripts.accounts import accounts
@@ -1483,10 +1489,16 @@ def launch_session(
                      if isinstance(director.configuration, models_registry.FreshLaunchConfiguration)
                      else director.configuration)
     environment = configuration.environment(environment)
+    owner = (retained_owner if isinstance(request.session, ResumedSession) and retained_owner is not None
+             and retained_owner.current_session == request.session.session_id else None)
+    if owner is not None:
+        from scripts.direct import phase_reservation
+
+        environment.update(phase_reservation.retained_phase_environment(owner))
     launched_at = None
     if isinstance(intent, member_launch.UnitLaunchIntent):
         launched_at = datetime.now(UTC)
-        _ = verify_unit_profile(request, intent)
+        _ = verify_unit_profile(request, intent, check_capacity=True)
         environment[member_launch.UNIT_LAUNCH_INTENT_ENV] = str(launch_intent_path(request))
 
     if isinstance(selected, accounts.CodexWorkersAccount):
@@ -1506,7 +1518,8 @@ def launch_session(
             _ = environment.pop(key, None)
     else:
         environment.update(named_account_environment(selected.dir))
-    owner = staff.initial_snapshot().by_id(staff.StaffId(request.unit_id))
+    if owner is None:
+        owner = staff.initial_snapshot().by_id(staff.StaffId(request.unit_id))
     configured = (intent.launch() if isinstance(intent, member_launch.UnitLaunchIntent) else
                   member_launch.configured_launch(owner.id) if owner is not None and owner.kind == "unit"
                   else member_launch.director_launch("unit"))
@@ -2284,6 +2297,13 @@ def _main(argv: list[str]) -> int:
                 registry = snapshot.path if snapshot is not None else models_registry.registry_path()
                 intent = save_director_intent(request, registry, preparation, intent_id, unit_account, prior_intent, login, pilot)
             request = ready.launch
+            resume_options: UnitResumeOptions = {}
+            if test_role and isinstance(request.session, ResumedSession):
+                owner = identity_record.by_current_session(request.session.session_id)
+                if (owner is not None and owner.kind == "unit" and owner.name == request.unit_id
+                        and owner.parent == staff.ReportsTo(request.production.owner.id)
+                        and isinstance(owner.run, staff.OpenRun)):
+                    resume_options["retained_owner"] = owner
             if isinstance(intent, member_launch.UnitLaunchIntent):
                 ready = ready._replace(director=director_agent(request, intent=intent))
             if isinstance(unit_account, accounts.CodexWorkersAccount):
@@ -2291,7 +2311,8 @@ def _main(argv: list[str]) -> int:
                 reservation = reserve_admission(request, identity_record, publication_scope)
                 _ = publish_unit(ready, record=identity_record)
                 recovered_codex = recover_codex_unit(request, intent)
-                outcome = (launch_session(request, ready.director, prompt_for(request), unit_account, intent=intent)
+                outcome = (launch_session(request, ready.director, prompt_for(request), unit_account, intent=intent,
+                                          **resume_options)
                            if isinstance(recovered_codex, NoPendingOpening) else recovered_codex)
                 if isinstance(outcome, herdr.PromptNotSubmitted):
                     raise Refusal(f"{request.unit_id}: {outcome.publication_error or outcome.reason}")
@@ -2346,10 +2367,10 @@ def _main(argv: list[str]) -> int:
                 target = unit_account.label if isinstance(request.session, ResumedSession) else ""
                 if isinstance(intent, member_launch.UnitLaunchIntent):
                     outcome = launch_session(request, ready.director, prompt, unit_account, target=target,
-                        model=explicit_model, autocompact_window=resume_autocompact, intent=intent)
+                        model=explicit_model, autocompact_window=resume_autocompact, intent=intent, **resume_options)
                 else:
                     outcome = launch_session(request, ready.director, prompt, unit_account, target=target,
-                        model=explicit_model, autocompact_window=resume_autocompact)
+                        model=explicit_model, autocompact_window=resume_autocompact, **resume_options)
             elif opening_record(request.production, request.unit_id).exists():
                 recovered = finish_opening(request, labeled_session, intent=intent)
                 if not isinstance(recovered, NoPendingOpening):

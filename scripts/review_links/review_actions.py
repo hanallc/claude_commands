@@ -641,7 +641,7 @@ def save_action_feedback(item: review_items.ReviewItem, action: str, label: str,
     if not words or not item.owner:
         return change_page.NoMessageDelivery(), save(NoReviewActionWordsDelivery())
     page = action_feedback_page(status, item.key, action, words, revision, until)
-    message = new_item_dialog.append_feedback(f'Review {item.id}: {label}\n{item.title}', words)
+    message = new_item_dialog.append_feedback(f'Review: {label}\n{item.title}', words)
     feedback: change_page.ReviewActionFeedback = {'answer': '', 'delivered': False}
     source = item.source
     if action == 'read' and isinstance(source, review_items.InvestigationSource):
@@ -1234,7 +1234,7 @@ def save_delivery(page: change_page.ReviewMessagePage | change_page.UserQuestion
 
 def message_text(item: review_items.ReviewItem, action: str, words: str) -> str:
     heading = {'question':'Ask question','feedback':'feedback sent','approve':'Approve','decline':'Decline'}[action]
-    message = f'Review {item.id}: {heading}\n{item.title}'+('\n'+words if words else '')
+    message = f'Review: {heading}\n{item.title}'+('\n'+words if words else '')
     if action == 'question':
         message += '\nAnswer with this command:\n'+change_page.reply_command(item.key)
     return message
@@ -1298,7 +1298,7 @@ def investigation_action(item: review_items.ReviewItem, action: str, words: str,
                 clear_wait(item, status)
             return 'marked read'
         return save_action_feedback(item, 'read', 'Mark read', words, mark_read, status, revision=feedback_revision)
-    message = f'Review {item.id}: '+('Ask question' if action == 'question' else 'feedback sent')+'\n'+words
+    message = 'Review: '+('Ask question' if action == 'question' else 'feedback sent')+'\n'+words
     if action == 'question':
         message += '\nAnswer with this command:\n'+change_page.reply_command(item.key)
     path = source.path

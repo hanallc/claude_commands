@@ -38,15 +38,16 @@ def display_time(instant: datetime, now: datetime) -> str:
 
 def typed_hold_words(source: Path, quote: str, now: datetime) -> HoldWords:
     from scripts.lib import conf, transcripts
-    from scripts.production import behavior_request
+    from scripts.production import transcript_quotes
 
     if transcripts.uncompressed_path(source).suffix != ".jsonl":
         raise HoldWordsRefused("A hold needs Nate's typed words. To verify them, give the session record as --source.")
     quotes = {quote}
-    verified = behavior_request.verified_times(source, quotes, refresh_queued=False).get(quote)
+    turns = transcript_quotes.transcript_words(source, refresh_queued=False)
+    verified = transcript_quotes.verified_times(turns, quotes).get(quote)
     if verified is None:
-        if quote in behavior_request.unrecorded_quotes(source, quotes, refresh_queued=False):
-            raise HoldWordsRefused(behavior_request.UNRECORDED_QUOTE)
+        if quote in transcript_quotes.unrecorded_quotes(source, quotes, refresh_queued=False):
+            raise HoldWordsRefused(transcript_quotes.UNRECORDED_QUOTE)
         raise HoldWordsRefused("the source does not verify Nate's quote")
     said_at = verified.astimezone(timezone.utc)
     limit = conf.read("holds").whole("quote_max_age_hours")

@@ -26,14 +26,14 @@ from scripts.buildlog import record, store
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
-from scripts.build_queue import admission_client, first_step, placement, queue_wait
+from scripts.build_queue import admission_client, admission_records as records, first_step, placement, queue_wait
 from scripts.build_queue.admission_wire import RunIdentity
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.test_remote_copies import expected_remote_lease_columns
 from scripts.accounts import accounts
-from scripts.lib import build_folders, conf, copy_record, git_files, nix_env, process_start, scratch, session_call, session_folder
+from scripts.lib import build_folders, conf, copy_record, git_files, nix_env, process_start, scratch, session_call, session_folder, folder_publication
 from scripts.lib.build_copies_test_support import fixture_live_build_root, private_copy_config
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint import folder_audit, tmp_sweep
@@ -786,7 +786,7 @@ class GoneUnitLockTests(unittest.TestCase):
         def mount_id(descriptor: int) -> str:
             return "bound repository" if os.path.samestat(identity, os.fstat(descriptor)) else read_mount(descriptor)
 
-        with (mock.patch.object(build_folders, "_linux_mount_points", return_value={Path("/"), bound}),
+        with (mock.patch.object(folder_publication, "linux_mount_points", return_value={Path("/"), bound}),
               mock.patch.object(removal_guard, "mount_id", side_effect=mount_id)):
             status, _, errors = self.remove(self.showrunner_session)
         self.assertNotEqual(status, 0)
@@ -1098,6 +1098,22 @@ class TypeCheckVerbTests(unittest.TestCase):
         self.assertIs(merge, copies.NO_MERGE)
         self.assertEqual(args.owner, copies.fallback_owner("nightly"))
         self.notice().assert_not_called()
+
+    def test_the_queue_steps_name_the_nightly_owner(self) -> None:
+        # A timer job sets no owner variable; the queue refuses a step that does not say who started it.
+        named: list[records.QueueCaller | records.OwnerNotGiven] = []
+
+        def run_copy(*_: object) -> int:
+            named.append(records.request_owner(str(self.source)))
+            return 0
+
+        with (mock.patch.object(copies, "run_copy", side_effect=run_copy),
+              mock.patch.dict(os.environ, dict.fromkeys(records.OWNER_VARIABLES, "")),
+              mock.patch.object(records, "family_owner",
+                                return_value=records.OwnerNotGiven("systemd · claude-nightly.service"))):
+            self.assertEqual(self.type_check(), 0)
+            self.assertEqual(os.environ["CLAUDE_SESSION_NAME"], "")
+        self.assertEqual(named, [records.QueueCaller("", copies.fallback_owner("nightly"), "")])
 
     def test_a_red_result_sends_no_second_notice(self) -> None:
         with mock.patch.object(copies, "run_copy", return_value=1):
@@ -1588,7 +1604,7 @@ class StandingTests(unittest.TestCase):
     def test_copy_retries_its_own_busy_name_on_a_case_insensitive_volume(self) -> None:
         _ = staff.rename(staff.StaffId(self.owner_id), "MixedCase")
         first = self.gates.parent / "MixedCase" / "1"
-        with (mock.patch.object(build_folders, "publication_case_sensitive", return_value=False),
+        with (mock.patch.object(folder_publication, "publication_case_sensitive", return_value=False),
               build_folders.independent_publications(), build_folders.hold_path_changes((first,)),
               build_folders.independent_publications()):
             with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:

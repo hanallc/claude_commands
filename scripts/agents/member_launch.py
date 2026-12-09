@@ -384,10 +384,10 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
                         owner, configuration):
                     return models_registry.resolve_owned_profile(owner, configuration).settings
         if row.kind in ("unit", "showrunner"):
-            if is_test_role(row.name) and any(row_value.section == "roles" and row_value.key == row.kind
-                                              for row_value in configuration.rows):
+            if is_test_role(row.name) and isinstance(
+                    models_registry.role_setting(configuration, row.kind, "", "model"), models_registry.RoleSettingValue):
                 return models_registry.resolve_owned_profile(
-                    models_registry.RoleDefaultOwner(row.kind, ""), configuration).settings
+                    models_registry.RoleDefaultOwner(f"{row.kind}.model", ""), configuration).settings
             return _director_settings(row.kind, configuration)
         if isinstance(row.role, staff.KnownWorkerRole):
             return models_registry.worker_launch_settings(row.role.value, worker_family, configuration=configuration)
@@ -423,6 +423,11 @@ def worker_launch(role: staff.WorkerRole, family: Family, *,
         return _launch_settings(settings, role_map.read_role_map(), "showrunners", claude_worker=True)
     except (OSError, ValueError) as error:
         raise LaunchConfigurationRefused(f"{role}: {' '.join(str(error).splitlines())}") from error
+
+
+def document_job_account(settings: models_registry.LaunchSettings) -> ConfiguredLaunch:
+    """Select the worker account for the document job's saved profile."""
+    return _launch_settings(settings, role_map.read_role_map(), "showrunners", claude_worker=True)
 
 
 def producer_launch(name: str, *,

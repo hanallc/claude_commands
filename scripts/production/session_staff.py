@@ -419,11 +419,10 @@ def _checkout_git(folder: Path) -> CheckoutGit:
 
 def local_showrunner_document(name: str) -> Path:
     """Find the live production document for a named local showrunner."""
-    from scripts.production import showrunners
     from scripts.production.production_doc import Refusal
 
     try:
-        row = showrunners.owner_for(name, staff.local_snapshot())
+        row = staff.showrunner_owner(name, staff.local_snapshot())
     except (OSError, ValueError) as error:
         raise Refusal(str(error)) from error
     if not isinstance(row.doc, staff.LiveDoc) or row.doc.machine != remote.local_machine():
@@ -1530,15 +1529,6 @@ def main(arguments: list[str] | None = None) -> int:
 
 def inbox_path(identity: staff.StaffId) -> Path:
     return staff.record_path().parent / "inbox" / f"{identity}.pending.json"
-
-
-def worker_inbox_path(session_dir: str | Path, name: str) -> Path:
-    """Select the fixed staff inbox or the unpublished admission inbox."""
-    folder = Path(session_dir)
-    find_member = cast(Callable[[Path, str], staff.StaffRow | None],
-                       import_module("scripts.production.worker_admission").member)
-    member = find_member(folder, name)
-    return inbox_path(member.id) if member is not None else folder / f"{name}.pending.json"
 
 
 if __name__ == "__main__":

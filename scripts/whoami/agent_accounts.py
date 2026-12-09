@@ -32,7 +32,7 @@ import sys
 import time
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime, timezone, tzinfo
+from datetime import datetime, timezone
 from decimal import Decimal, DecimalException
 from enum import Enum, StrEnum
 from functools import lru_cache
@@ -43,7 +43,6 @@ from threading import Lock
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from zoneinfo import ZoneInfo
 
-from scripts.lib.user_zone import user_zone as setting_zone  # noqa: E402
 from scripts.lib import conf
 from scripts.lib.agent_program import resolve_program
 from scripts.maintenance.schedule import IntervalHistory
@@ -320,17 +319,6 @@ FIVE_HOUR_MINUTES = 5 * 60
 EASTERN = ZoneInfo("America/New_York")
 
 
-def user_zone() -> tzinfo:
-    """Use a running production's zone, or the user's zone setting when none runs."""
-    try:
-        from scripts.production import showrunners
-
-        zone = next((runner["zone"] for runner in showrunners.registered_showrunners()), "")
-    except (ImportError, OSError):
-        zone = ""
-    return ZoneInfo(zone) if zone else setting_zone()
-
-
 @dataclass(frozen=True)
 class Quota:
     label: str
@@ -472,6 +460,19 @@ class NoFableQuota:
     """The usage response has no readable Fable window."""
 
 
+class ClaudeResetCountUnavailable(Enum):
+    UNAVAILABLE = "unavailable"
+
+
+ClaudeResetCount = int | ClaudeResetCountUnavailable
+
+
+@dataclass(frozen=True, kw_only=True)
+class ClaudeResetCounts:
+    weekly: ClaudeResetCount = ClaudeResetCountUnavailable.UNAVAILABLE
+    fable: ClaudeResetCount = ClaudeResetCountUnavailable.UNAVAILABLE
+
+
 def usage_store_warning_line(warning: UsageStoreWarning) -> str:
     if isinstance(warning, UsageClaimFailed):
         return f"usage store: could not claim the read; {warning.reason}; read without a hold"
@@ -489,6 +490,8 @@ class Report:
     weekly_fable: Quota | NoFableQuota = field(default_factory=NoFableQuota, kw_only=True)
     problem: str | None = None
     quota_problem: str | None = None
+    claude_reset_counts: ClaudeResetCounts = field(default_factory=ClaudeResetCounts, kw_only=True)
+    # Codex reset credits.
     limit_reset_count: int | None = None
     limit_reset_expirations: list[datetime] = field(default_factory=list)
     # The 5-hour window, kept out of `quotas`, which hold the weekly ones.
@@ -1021,18 +1024,27 @@ def claude_credit_usage(usage: Mapping[str, object]) -> ClaudeCreditUsage:
                              credits_can_pay=ClaudeCreditsCanPay.decode(extra.get("credits_can_pay")))
 
 
-def _claude_fable_reset_count(usage: Mapping[str, object]) -> int | None:
+def decode_claude_reset_count(value: object) -> ClaudeResetCount:
+    return value if type(value) is int and value >= 0 else ClaudeResetCountUnavailable.UNAVAILABLE
+
+
+def claude_reset_counts(usage: Mapping[str, object]) -> ClaudeResetCounts:
+    """Read the normal and Fable reset counts from the grant types."""
     program = _claude_fields(usage.get("cedar_ember"))
     grants = program.get("grants")
     if not isinstance(grants, list):
-        return None
-    total = 0
+        return ClaudeResetCounts()
+    unavailable = ClaudeResetCountUnavailable.UNAVAILABLE
+    counts: dict[str, ClaudeResetCount] = {"weekly": 0, "full": 0}
     for grant in cast(list[object], grants):
         fields = _claude_fields(grant)
-        count = fields.get("resets_left")
-        if fields.get("gives_back_weekly") is True and type(count) is int:
-            total += count
-    return total
+        kind = fields.get("type")
+        if not isinstance(kind, str) or kind not in counts:
+            return ClaudeResetCounts()
+        total = counts[kind]
+        count = decode_claude_reset_count(fields.get("resets_left"))
+        counts[kind] = total + count if isinstance(total, int) and isinstance(count, int) else unavailable
+    return ClaudeResetCounts(weekly=counts["weekly"], fable=counts["full"])
 
 
 def _checked_claude_usage_reset(value: object) -> datetime | None:
@@ -1196,7 +1208,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
         report.five_hour = five_hour
         report.weekly_fable = weekly_fable
         report.claude_credits = claude_credit_usage(usage)
-        report.limit_reset_count = _claude_fable_reset_count(usage)
+        report.claude_reset_counts = claude_reset_counts(usage)
         if any(quota.label == "Weekly" and quota.remaining_percent is not None for quota in report.quotas):
             report.usage_read_outcome = UsageReadOutcome.OK
         if not any(quota.label == "Weekly" for quota in report.quotas):
