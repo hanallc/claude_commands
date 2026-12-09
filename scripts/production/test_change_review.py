@@ -1991,6 +1991,21 @@ class ReadyListTests(ProducerFixture):
         self.assertIn(entry, lines[0])
         self.assertNotIn(entry, [pending["#"] for pending in change_review.pending(self.listing)])
 
+    def test_a_rerun_after_a_take_back_adds_the_entry_again(self) -> None:
+        """Opus read tip 2b round 2: a withdrawn entry links nothing, so the rerun of the same merge adds a new one."""
+        item, merged = self.recorded_merge("Work taken back, then pushed again")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        short = merged[:change_review.SHORT]
+        first = change_review.pending(self.listing)[-1]["#"]
+        self.assertEqual(len(change_review.take_back_changes([merged], self.doc)), 1)
+        self.assertNotIn((item, short), change_review.entry_keys())
+        written = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.assertEqual(len(written), 1, written)
+        entry = change_review.pending(self.listing)[-1]
+        self.assertNotEqual(entry["#"], first)
+        self.assertEqual((entry[change_review.ITEM], entry["Merged"].split(" · ")[-1][:change_review.SHORT]), (item, short))
+        self.assertIn((item, short), change_review.entry_keys())
+
     def test_a_failed_item_link_stops_the_push(self) -> None:
         """Opus read point 1: a row with an empty Item cell is not on its item, so main does not move."""
         item, merged = self.recorded_merge("Work whose item link fails")
@@ -2001,6 +2016,9 @@ class ReadyListTests(ProducerFixture):
         rows = [row for row in change_review.pending(self.listing) if short in row["Merged"]]
         self.assertEqual([change_review.ITEM in row and row[change_review.ITEM] for row in rows], [""])
         self.assertNotIn(("", short), change_review.entry_keys())
+        # The rerun after the repair links the change on its item, and then main can move.
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.assertIn((item, short), change_review.entry_keys())
 
     def test_add_list_ready_and_live_fill_optional_cells_in_the_pending_table(self) -> None:
         _ = self.listing.write_text("""## To review

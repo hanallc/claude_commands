@@ -2193,6 +2193,8 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
     """
     covered: list[PublicationChange] = []
     used: set[int] = set()
+    # An entry that was taken back covers nothing, so the rerun of its merge adds the entry again.
+    rows = [row for row in rows if not (_withdrawn(row) and record_entry(row.get(CHECK, "")))]
     for change in changes:
         if change.item.from_record and _entry_row(rows, change.item, merged):
             # The entry may already carry the unit's own words; it stays the one row of its item.
@@ -2230,7 +2232,13 @@ def _entry_row(rows: Iterable[dict[str, str]], item: Visible, merged: str) -> bo
     named = item.work_item.identity if isinstance(item.work_item, WorkListItem) else ""
     if not named:
         return False
-    return any(_of_merge(row.get("Merged", ""), merged) and _plain(row.get(ITEM, "")) == named for row in rows)
+    return any(_of_merge(row.get("Merged", ""), merged) and _plain(row.get(ITEM, "")) == named and not _withdrawn(row)
+               for row in rows)
+
+
+def _withdrawn(row: Mapping[str, str]) -> bool:
+    """Whether a row was withdrawn; a withdrawn entry no longer links its change on the item."""
+    return _plain(row.get("Verdict", "")) == WITHDRAWN
 
 
 def _of_merge(cell: str, merged: str) -> bool:
@@ -2267,7 +2275,7 @@ def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> s
             continue
         found = [(index, cells) for index in range(first, end)
                  if _of_merge((cells := dict(zip(columns, _table_cells(lines[index], columns)))).get("Merged", ""), merged)
-                 and record_entry(cells.get(CHECK, ""), hidden=False)
+                 and record_entry(cells.get(CHECK, ""), hidden=False) and not _withdrawn(cells)
                  and (not named or _plain(cells.get(ITEM, "")) == named)]
         if len(found) != 1:
             continue
@@ -3158,7 +3166,7 @@ def _covered_items(commits: Sequence[Commit], checkpoint_items: Mapping[str, Che
 
 
 def entry_keys(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
-    """Each (item, merge hash) that has an entry on a change list, in To review or Reviewed."""
+    """Each (item, merge hash) that has an entry on a change list, in To review or Reviewed, and is not withdrawn."""
     if paths is None:
         folder = lists_directory()
         paths = sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []
@@ -3167,7 +3175,8 @@ def entry_keys(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
         for row in review_rows(path):
             found = _HASH.search(row.get("Merged", ""))
             # A row with an empty Item cell is not linked to an item, so it is no entry (Opus read point 1).
-            if found is not None and (item := _plain(row.get(ITEM, ""))):
+            # A withdrawn row, such as an entry taken back, links nothing, so a rerun adds the entry again.
+            if found is not None and (item := _plain(row.get(ITEM, ""))) and not _withdrawn(row):
                 keys.add((item, found[0][:SHORT]))
     return keys
 

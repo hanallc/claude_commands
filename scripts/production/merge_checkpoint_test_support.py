@@ -820,6 +820,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         with mock.patch.dict(os.environ, self.env):
             expected = [(record.item, merge) for merge in merges for record in delivery_store.records_for_merge(merge)]
             keys = change_review.entry_keys()
+        self.assertTrue(expected, "each merge has a delivery record")
         rows = change_review.pending(review) if review.exists() else []
         self.assertEqual(len(rows), len(expected), rows)
         self.assertTrue(all(change_review.record_entry(row.get(change_review.CHECK, "")) for row in rows), rows)

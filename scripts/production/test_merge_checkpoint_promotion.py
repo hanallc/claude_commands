@@ -450,7 +450,11 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             receipt, = self.receipts()
             self.assertEqual(receipt["source_checkpoint"], checkpoint)
             self.assertEqual(receipt["merge_commit"], merge_head)
-            self.assert_entries_added(review, merge_head)
+            if handoff:
+                # A hand-off merge has no delivery record, so it adds no entry.
+                self.assertFalse(review.exists() and change_review.pending(review))
+            else:
+                self.assert_entries_added(review, merge_head)
             notices = self.events("style_sync.py")
             self.assertEqual(len(notices), 1, "promotion retries must not duplicate the publication notice")
             self.assertIn(merge_head, notices[0])
