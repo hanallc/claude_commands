@@ -6924,6 +6924,32 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_review_frame_keeps_a_static_snapshot(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the snapshot.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", number=1)
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        with self.studio_review_server() as origin:
+            _ = (self.root / "reviews" / "snapshot.html").write_bytes(
+                b'<!doctype html><title>Snapshot</title><main><h1>Review snapshot</h1></main>')
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ await until(link);
+ await open(link());
+ const frame=dialog.querySelector('iframe');
+ const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ frame.contentWindow.location.href='/snapshot.html';
+ await loaded;
+ const title=frame.contentDocument?.querySelector('h1');
+ check(dialog.open && frame.isConnected && getComputedStyle(frame).visibility==='visible' &&
+   title?.textContent==='Review snapshot' && title.getClientRects().length,
+   'The static snapshot stays visible in the Review frame.');
+ check(row(1).querySelector('[data-record-link-notice]').hidden &&
+   document.querySelector('[data-review-refresh-error]').hidden,
+   'Studio shows no load failure for the static snapshot.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_shows_the_missing_review_card(self) -> None:
         review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
