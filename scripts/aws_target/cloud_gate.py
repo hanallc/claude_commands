@@ -350,7 +350,7 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyL
             return Unavailable('No gate variant has current Spot quota room')
         if all((variant.region, variant.instance_type, variant.zone) in history.capacity_pauses
                or (variant.region, variant.zone) in history.interrupted_zones for variant in ready):
-            return Unavailable('All gate variants with Spot quota room are in a zone cooldown')
+            return Unavailable('All gate variants with Spot quota room are in a zone pause')
         proposed = replace(ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60),
                            daily_limit=daily_limit)
         try:
@@ -1404,7 +1404,7 @@ class GateWorker:
             self.append_launch_event(request, row)
         except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
             with suppress(OSError):
-                print(f'Cloud gate could not record the Spot cooldown for {attempt}: {error}', file=sys.stderr, flush=True)
+                print(f'Cloud gate could not record the Spot pause for {attempt}: {error}', file=sys.stderr, flush=True)
 
     def append_launch_event(self, request: dict[str, object], row: dict[str, object]) -> None:
         if isinstance(self._cli_timing, _GateAttemptCliTimings) and self._cli_timing.attempt == request.get('attempt'):

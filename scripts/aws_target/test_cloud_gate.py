@@ -768,9 +768,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 cloud_gate.append_launch(directory, {'time': self.now, 'result': result, 'region': region,
                     'instance_type': 'm7a.4xlarge', 'availability_zone': zone, 'error_code': code},
                     gate_job=GATE_JOB_NOT_RECORDED)
-            self.assertIn('zone cooldown', self.unavailable_reason())
+            self.assertIn('zone pause', self.unavailable_reason())
             self.advance(29)
-            self.assertIn('zone cooldown', self.unavailable_reason())
+            self.assertIn('zone pause', self.unavailable_reason())
             self.advance(1)
             self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
 
@@ -850,7 +850,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
               mock.patch.object(cloud_gate, 'account_settings_path', return_value=self.settings),
               mock.patch.object(time, 'time', side_effect=lambda: self.now),
               mock.patch.object(cloud_gate, 'AwsCli', side_effect=AssertionError('Availability uses local files'))):
-            self.assertIn('zone cooldown', self.unavailable_reason())
+            self.assertIn('zone pause', self.unavailable_reason())
             self.assertIsInstance(cloud_gate.availability(gate.SuiteMode.TARGETED), cloud_gate.Available)
             self.advance(31)
             self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
