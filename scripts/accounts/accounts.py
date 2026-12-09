@@ -4570,7 +4570,7 @@ def _move_target_login_end(directory: Path) -> agent_accounts.LoginEndKnown | ag
         return agent_accounts.LoginEndUnknown()
 
 
-def read_move_target_login(destination: NamedAccount) -> MoveTargetLogin | MoveRefused:
+def _read_move_target_login(destination: NamedAccount) -> MoveTargetLogin | MoveRefused:
     """Read the local identity and the available token's expiry."""
     checked = _check_move_target_directory(destination)
     if isinstance(checked, MoveRefused):
@@ -4587,7 +4587,7 @@ def read_move_target_login(destination: NamedAccount) -> MoveTargetLogin | MoveR
 
 def move_target_sign_in(destination: NamedAccount, now: datetime) -> agent_accounts.NumberedAccount | MoveRefused:
     """Check whether the local login can start a move."""
-    login = read_move_target_login(destination)
+    login = _read_move_target_login(destination)
     if isinstance(login, MoveRefused):
         return login
     if isinstance(login.end, agent_accounts.LoginEndKnown) and login.end.at > now:

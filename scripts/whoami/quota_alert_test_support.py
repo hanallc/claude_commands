@@ -546,14 +546,14 @@ always=natedev
         }, update=True)
 
     def save_reminder_target(self, label: str, left: float, at: datetime, *, fable: float | None = None,
-                             reset: datetime | None = None) -> None:
+                             reset: datetime | None = None, login_ends_at: datetime | None = None) -> None:
         login = f"{label}@example.invalid"
         directory = accounts.account_dir(label)
         if not directory.is_dir():
             create_claude_account(label, login)
         write_claude_move_credentials(directory, expires_at=at + timedelta(days=2))
         window = usage_store.StoredWindow(left=left, at=at.isoformat(), resets=(reset or at + timedelta(days=1)).isoformat())
-        usage = usage_store.StoredUsage(weekly=window)
+        usage = usage_store.StoredUsage(weekly=window, login_ends_at=(login_ends_at or at + timedelta(days=2)).isoformat())
         if fable is not None:
             usage["weekly_fable"] = {**window, "left": fable}
         store_usage("Claude", login, usage)

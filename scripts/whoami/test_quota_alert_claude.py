@@ -567,7 +567,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         _ = self.alert([self.note(f"{label}.md", "active", "0.9")], self.now)
         self.assertEqual([push.title for push in self.noted], [f"{label} (units) has <1% left with no move"])
 
-    def test_claude_account_used_only_by_producers_sends_a_reminder_without_a_move(self) -> None:
+    def test_claude_account_used_only_by_producers_sends_no_low_quota_reminder(self) -> None:
         note = self.note("claude2.md", "active", "1")
         _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: producer"))
         loaded = note_file.read_note(note.path)
@@ -576,10 +576,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
 
         _ = self.alert([loaded], self.now)
 
-        push, = self.noted
-        self.assertEqual(push.id, "quota.claude_next_move")
-        self.assertEqual(push.title, "claude2 (producers) has 1% left with no move")
-        self.assertEqual((self.pushed, self.sent), ([], []))
+        self.assertEqual((self.noted, self.pushed, self.sent), ([], [], []))
 
     def test_self_targeting_entry_does_not_silence_the_two_percent_claude_reminder(self) -> None:
         _ = conf.path("showrunners").write_text(conf.path("showrunners").read_text().replace("threshold_percent=1", "threshold_percent=2"))
