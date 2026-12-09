@@ -41,7 +41,7 @@
     "lanes.mac.bevy_brp": 111,
     "lanes.natedev.claude_commands": 123,
     "lanes.natedev.hana": 51,
-    "lanes.natedev.hana.gpu_tests": 75,
+    "lanes.natedev.hana.gpu_tests": 129,
     "needs.claude-aws.claude_commands": 49,
     "needs.hana-gpu.hana": 75,
     "needs.hana-gpu.hana.gpu_tests": 75
