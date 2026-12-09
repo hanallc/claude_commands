@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 
@@ -1314,7 +1315,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         config = self.root / "build_targets.conf"
         _ = write_config_fixture(config, "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\n"
             + f"settings.mac={settings.name}\nkind.natedev=local\nplatform.natedev=linux\n"
-            + f"lanes.mac.{self.root.name.lower()}=1\nlanes.natedev.{self.root.name.lower()}=unlimited\n"
+            + f"lanes.mac.{self.root.name.lower()}=1\nlanes.natedev.{self.root.name.lower()}=99\n"
             + UNREACHABLE_WAIT_FIXTURE)
         metadata: CargoMetadata = {
             "workspace_root": str(self.root),
@@ -1652,7 +1653,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
                                  "TEST_REAL_TARGETS": str(VERIFY.parent.parent / "build_targets" / "build_targets.py")})
         with self.hold_environment():
             holders = Path(self.environment["BUILD_HOLD_DIR"])
-            _ = build_hold.start_hold(holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone())
+            _ = build_hold.start_hold(holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone(), words=fixture_hold_words())
             cycle = build_hold.read_cycle()
             assert not isinstance(cycle, build_hold.NoCycle)
             return self.root / "release" / cycle["id"] / "cycle.json"
@@ -1961,7 +1962,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             with self.hold_environment():
                 _ = build_hold.start_hold(Path(self.environment["BUILD_HOLD_DIR"]),
                     build_hold.HolderIdentity("hana", "hana"), "render checks",
-                    build_hold.NoReleaseEta(), datetime.now().astimezone())
+                    build_hold.NoReleaseEta(), datetime.now().astimezone(), words=fixture_hold_words())
             _ = meminfo.write_text("MemAvailable: 67108864 kB\n")
         episode = self.runner_episode()
         if wait_kind in ("hold", "first_hold"):
@@ -2007,7 +2008,6 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
     def start_copy_call(self, *words: str, copy: dict[str, str]) -> tuple[ManagedProcess[str], int]:
         """Start a call the busy Mac sends to natedev, where its step compiles
         until cargo-release; return it with the pid of the Mac copy it starts."""
-        from scripts.build_queue import admission_protocol as wire, admission_service as service
         from scripts.build_queue.admission_test_support import caller_admission
         from scripts.mac_test import claim_state
 
@@ -2035,23 +2035,14 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             busy_released = True
 
         self.addCleanup(release_busy)
-        previous = admission.server.handle_request
-
-        def release_after_local_grant(request: wire.Request,
-                connection: service.Connection | service.NoConnection = service.NO_CONNECTION) -> list[wire.Reply]:
-            replies = previous(request, connection)
-            if any(isinstance(reply, wire.LocalPlacementGranted) for reply in replies):
-                release_busy()
-                _ = (self.runner_state / "mac-free").write_text("free\n")
-            return replies
-
-        _ = self.enterContext(mock.patch.object(admission.server, "handle_request", side_effect=release_after_local_grant))
         process = self.start_verify("test", "sample", *words, "--no-cache", extra={
             "TEST_RUNNER_BUSY_UNTIL": str(self.runner_state / "mac-free"),
             "TEST_CARGO_HOLD": "1", **copy})
         self.addCleanup(self.stop_verify, process)
         started = self.runner_state / "copy-started"
-        self.wait_for_path(self.runner_state / "cargo-compiling", (process,))
+        cargo_started = self.runner_state / "cargo-compiling"
+        self.wait_until(lambda: cargo_started.exists() and cargo_started.stat().st_size > 0,
+                        "the natedev Cargo start record", (process,), directory=self.runner_state)
         release_busy()
         _ = (self.runner_state / "mac-free").write_text("free\n")
         self.wait_for_path(started, (process,))

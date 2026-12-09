@@ -31,14 +31,6 @@ from scripts.review_links import (
 from scripts.review_links.review_events import ReviewLog, is_staff_reply as _answer_event
 
 
-def _staff_question_exchange_id(fields: update_registration.OutstandingItem) -> str:
-    return _staff_question_episode_id(fields.get("permission_refusal_reopened_by", ""))
-
-
-def _staff_question_episode_id(refusal_id: str) -> str:
-    return "refusal:" + hashlib.sha256(refusal_id.encode()).hexdigest() if refusal_id else "initial"
-
-
 @dataclass(frozen=True)
 class LegacyListLink:
     """The link names a number without a unique List keeper."""
@@ -215,7 +207,7 @@ def _terminal_boundary(event: ReviewLog) -> bool:
     return (words.partition(": ")[0] in ("approve", "decline", "answer", "superseded followup")
             or words.startswith("approved, assigned to ")
             or (words.startswith("user chose ") and words.endswith("; superseded the previous wait."))
-            or (words.startswith("review ") and " superseded the " in words
+            or (words.startswith(("review ", "change review")) and " superseded the " in words
                 and words.endswith(" before the answer arrived.")))
 
 
@@ -838,10 +830,10 @@ class ExchangeVerifier:
         closed = record.status == "closed"
         if source is Source.STAFF_QUESTION:
             episode = fields.get("permission_refusal_reopened_by", "")
-            identity = _staff_question_exchange_id(fields)
+            identity = update_registration.staff_question_exchange_id(fields)
             refusal = "permission_refusals" in fields
             answers = {
-                _staff_question_episode_id(event.feedback_request_id) if refusal else "initial":
+                update_registration.staff_question_episode_id(event.feedback_request_id) if refusal else "initial":
                     ExchangeAnswer(event.words.removeprefix("answer: "), event.time, AnswerRead.NOT_TRACKED)
                 for event in log if event.who == Nate.USER and event.words.startswith("answer: ")
             }
@@ -1314,7 +1306,8 @@ class ExchangeVerifier:
             if ("review_submission" not in record.item and
                     (record.status != "closed" or any(event.who == Nate.USER and event.words.startswith("answer: ")
                                                       for event in self.log))
-                    and not any(row.exchange_id == _staff_question_exchange_id(record.item) for row in saved)):
+                    and not any(row.exchange_id == update_registration.staff_question_exchange_id(record.item)
+                                for row in saved)):
                 return False
             words = {value.exchange_id: (value.question, value.answer.text)
                      for value in saved if isinstance(value.answer, ExchangeAnswer)}
@@ -1736,9 +1729,7 @@ def _picture_links(record: image_store.ImageRecord, keepers: dict[int, list[staf
 
 def _picture_exchanges(root: Path, keepers: dict[int, list[staff.StaffId]], zone: ZoneInfo,
                        records: Iterable[image_store.ImageRecord]) -> Iterator[Exchange]:
-    from scripts.review_links import images
-
-    directory = images.images_root(root)
+    directory = image_store.images_root(root)
     for record in records:
         answers = [stored for stored in record.get("questions", []) if stored["answer"] is not None]
         if not answers:
@@ -1778,10 +1769,8 @@ def _reload_list(keeper: staff.StaffId, identity: str, members: staff.StaffSnaps
 
 
 def _reload_picture(root: Path, identity: str, zone: ZoneInfo) -> Iterator[Exchange]:
-    from scripts.review_links import images
-
     try:
-        current = image_store.read_record(images.images_root(root) / identity)
+        current = image_store.read_record(image_store.images_root(root) / identity)
     except FileNotFoundError:
         return
     keepers: dict[int, list[staff.StaffId]] = defaultdict(list)
@@ -1800,8 +1789,6 @@ def read_exchanges(root: Path, *, members: staff.StaffSnapshot) -> ExchangeInven
 
 def _read_exchanges(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
                     reviews: Iterable[review_items.ReviewItem]) -> ExchangeInventory:
-    from scripts.review_links import images
-
     entries, links = _migration_list_records()
     list_items: set[investigation.ListDestination] = set()
     keepers: dict[int, list[staff.StaffId]] = defaultdict(list)
@@ -1845,7 +1832,7 @@ def _read_exchanges(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
         if candidates:
             reload[candidates[0].source_key] = partial(_reload_list, entry.keeper, entry.item.id, members, zone)
             exchanges.extend(candidates)
-    for record in images.records(root):
+    for record in image_store.records(root):
         candidates = tuple(_picture_exchanges(root, keepers, zone, (record,)))
         if candidates:
             reload[candidates[0].source_key] = partial(_reload_picture, root, record["id"], zone)

@@ -18,7 +18,7 @@ import re
 import subprocess
 
 from scripts.lib.process_group import process_group_signal_source
-from scripts.lib.python_startup import sitecustomize as python_startup
+from scripts.lib.python_startup import runtime_test_proof, sitecustomize as python_startup
 from scripts.production.gate_routes import GateJobKind, GateJobResult, GateRun, SuiteMode
 
 if TYPE_CHECKING:
@@ -94,7 +94,9 @@ def paired_trial():
     adopt_descendants()
     log = root / 'gate.log'
     def upload():
-        put('log', b''.join(path.read_bytes() for path in (root / 'boot.log', log, root / 'timeline.log') if path.exists()))
+        with tempfile.TemporaryFile(dir=root) as filtered:
+            collect_gate_log(filtered)
+            put('log', source=filtered)
     try:
         trees = {variant: root / variant for variant in ('base', 'changed')}
         (root / 'measure').touch()
@@ -210,37 +212,64 @@ result.update(paired_trial())
 
 
 BOX_CURL_RETRY = ('--retry', '2', '--retry-all-errors', '--retry-delay', '1')
-GATE_RECORD_FILTER = r'''function remember(secret, i) {
-    if (!length(secret) || seen[secret]++) return
-    i = ++count
-    while (i > 1 && length(secrets[i - 1]) < length(secret)) {
-        secrets[i] = secrets[i - 1]
-        i--
+# A file path lets curl get the content length and rewind the body for retries.
+BOX_LOG_UPLOAD = ('--header', 'Content-Type: application/x-www-form-urlencoded', '--upload-file', '/proc/self/fd/0')
+# The NixOS system profile has Perl before the gate prepares its tools.
+GATE_RECORD_FILTER = r'''use strict;
+use warnings;
+binmode STDIN;
+binmode STDOUT;
+open my $secret_file, '<:raw', shift @ARGV or die "Cannot open the transfer secrets: $!\n";
+my (%seen, @secrets);
+while (my $url = <$secret_file>) {
+    chomp $url;
+    next unless length $url;
+    my $query = $url;
+    $query =~ s/^[^?]*\?//;
+    $query =~ s/#.*//;
+    for my $secret ($url, $query) {
+        push @secrets, $secret if length($secret) && !$seen{$secret}++;
     }
-    secrets[i] = secret
 }
-FILENAME == ARGV[1] {
-    if (length($0)) {
-        remember($0)
-        query = substr($0, index($0, "?") + 1)
-        fragment = index(query, "#")
-        if (fragment) query = substr(query, 1, fragment - 1)
-        remember(query)
+@secrets = sort { length($b) <=> length($a) } @secrets;
+my @patterns = map { qr/\Q$_\E/ } @secrets;
+my @tails = map { '' } @secrets;
+
+sub redact {
+    my ($block, $end) = @_;
+    for my $i (0 .. $#patterns) {
+        my $pattern = $patterns[$i];
+        my @parts = split $pattern, $tails[$i] . $block, -1;
+        my $tail = pop(@parts) // '';
+        # Keep only bytes that can start a match in the next block.
+        my $emit = $end ? length($tail) : length($tail) - length($secrets[$i]) + 1;
+        $emit = 0 if $emit < 0;
+        push @parts, substr($tail, 0, $emit, '');
+        $tails[$i] = $tail;
+        $block = join '[URL removed]', @parts;
     }
-    next
+    print $block or die "Cannot write the filtered record: $!\n";
 }
-{
-    record = $0
-    for (i = 1; i <= count; i++) {
-        prefix = ""
-        while ((offset = index(record, secrets[i])) > 0) {
-            prefix = prefix substr(record, 1, offset - 1) "[URL removed]"
-            record = substr(record, offset + length(secrets[i]))
-        }
-        record = prefix record
+
+my $last = '';
+for my $path (@ARGV) {
+    my $input;
+    if ($path eq '-') {
+        $input = \*STDIN;
+    } else {
+        open $input, '<:raw', $path or die "Cannot open the gate log: $!\n";
     }
-    print record
-}'''
+    while (1) {
+        my $size = read $input, my $block, 65536;
+        die "Cannot read the gate log: $!\n" unless defined $size;
+        last unless $size;
+        $last = substr($block, -1);
+        redact($block, 0);
+    }
+}
+redact(length($last) && $last ne "\n" ? "\n" : '', 1);
+close STDOUT or die "Cannot close the filtered record: $!\n";
+'''
 
 
 def signed_urls(links: Mapping[str, object]) -> tuple[str, ...]:
@@ -260,6 +289,7 @@ from contextlib import contextmanager
 gate_record_filter = {GATE_RECORD_FILTER!r}
 # The controller validates the suite mode before it sends the request.
 transfer_retries = {BOX_CURL_RETRY!r} if gate_request.get('task') != 'paired' and 'mode' in gate_request else ()
+log_upload_arguments = {BOX_LOG_UPLOAD!r}
 ''' + r'''secret_file = root / 'transfer-secrets'
 try:
     descriptor = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -269,9 +299,13 @@ else:
     with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
         for secret in signed_urls(links):
             output.write(secret + '\n')
-def safe_gate_record(content):
-    return subprocess.run(['awk', gate_record_filter, str(secret_file), '-'],
-                          input=content, stdout=subprocess.PIPE, check=True).stdout
+def safe_gate_record(content, *, files=(), output=subprocess.PIPE):
+    return subprocess.run(['perl', '-e', gate_record_filter, str(secret_file), *files, '-'],
+                          input=content, stdout=output, check=True).stdout
+def collect_gate_log(output, footer=b''):
+    files = tuple(path for path in (root / 'boot.log', root / 'gate.log', root / 'timeline.log') if path.exists())
+    safe_gate_record(footer, files=files, output=output)
+    output.seek(0)
 def stage(name):
     try:
         with (root / 'boot.log').open('a') as output:
@@ -296,10 +330,10 @@ def check_transfer(stage, name, returncode, status):
     if returncode:
         http = status.decode() if len(status) == 3 and status.isdigit() else '000'
         raise GuestTransferFailed(f'{stage} {name} failed (curl exit {returncode}, HTTP {http})')
-def transfer(stage, name, arguments, *, content=None):
+def transfer(stage, name, arguments, *, content=None, source=None):
     try:
         with transfer_command(name, arguments) as command:
-            answer = subprocess.run(command, input=content, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            answer = subprocess.run(command, input=content, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         raise GuestTransferFailed(f'{stage} {name} failed (curl could not run)') from None
     check_transfer(stage, name, answer.returncode, answer.stdout)
@@ -307,9 +341,10 @@ def get_arguments(destination):
     return ['--max-time', '60', '-o', str(destination)]
 def get(name, destination):
     transfer('GET', name, get_arguments(destination))
-def put(name, content):
-    transfer('PUT', name, ['--max-time', '30', '-X', 'PUT', '--data-binary', '@-', '-o', '/dev/null'],
-             content=safe_gate_record(content))
+def put(name, content=None, *, source=None):
+    body_arguments = log_upload_arguments if source is not None else ('--data-binary', '@-')
+    transfer('PUT', name, ['--max-time', '30', '-X', 'PUT', *body_arguments, '-o', '/dev/null'],
+             content=safe_gate_record(content) if content is not None else None, source=source)
 '''
 
 
@@ -705,6 +740,8 @@ for metadata_path in ('/etc/ec2-metadata/instance-identity-document', '/run/clou
     break
 ''' + GUEST_TRANSFERS + CURRENT_FILES_GUEST_SOURCE + '\n' + _SOURCE_COPY_GUEST + r'''links['boot'] = 'warm' if (root / 'prepared').exists() else 'cold'
 result = {**timestamps, 'verdict': 'ready', 'tests': 0, 'skips': 0, 'failed_modules': [], 'memory_peak_bytes': None}
+if links.get('production') and links['step'] == 'size' and gate_request.get('task') != 'paired':
+    result.update({key: links[key] for key in ('attempt', 'commit', 'tree')})
 log = root / 'gate.log'
 boot_rejection = False
 timing_transfer = ExitStack()
@@ -775,10 +812,16 @@ try:
         (home / 'config').symlink_to(repo / 'config', target_is_directory=True)
         os.chdir(repo)
         from types import ModuleType
-        startup = ModuleType('_devtools_python_startup')
-        startup.__file__ = __GATE_STARTUP_FILENAME__
-        sys.modules[startup.__name__] = startup
-        exec(__GATE_STARTUP_SOURCE__, startup.__dict__)
+        # Load the verified startup sources for older candidate checkouts too.
+        package = ModuleType('_devtools_guest_startup')
+        package.__path__ = []
+        sys.modules[package.__name__] = package
+        for name, source in __GATE_STARTUP_SOURCES__:
+            startup = ModuleType(package.__name__ + '.' + name)
+            startup.__package__ = package.__name__
+            startup.__file__ = str(repo / 'scripts/lib/python_startup' / (name + '.py'))
+            sys.modules[startup.__name__] = startup
+            exec(compile(source, startup.__file__, 'exec'), startup.__dict__)
         startup.select_checkout(sys.argv)
         candidate_path = repo / 'scripts/aws_target/gate_box.py'
         if not candidate_path.is_file():
@@ -813,22 +856,24 @@ finally:
     timing_transfer.close()
     if not (links.get('production') and gate_request.get('task') == 'paired'):
         try:
-            with timed(result, 'log_collection'):
-                if links.get('production'):
-                    with log.open('a') as output:
-                        output.write('Cloud gate: uploading\n')
-                content = b''.join(path.read_bytes() for path in (root / 'boot.log', log, root / 'timeline.log') if path.exists())
-                try:
-                    snapshot = subprocess.run(['ps', '--ppid', '2', '-p', '2', '--deselect', '-o', 'etimes,pcpu,rss,args', '--sort=-etimes'],
-                                              capture_output=True, text=True)
-                    rows = safe_gate_record(snapshot.stdout.encode()).decode().splitlines()
-                    lines = [line[:200] for line in rows if 'curl' not in line][:60]
-                    content += ('\n' + '\n'.join(lines) + '\n').encode()
-                except (OSError, subprocess.SubprocessError):
-                    pass
-                content += time.strftime('\nUTC: %Y-%m-%dT%H:%M:%SZ\n', time.gmtime()).encode()
-            with timed(result, 'log_put'):
-                put('log', content)
+            with tempfile.TemporaryFile(dir=root) as filtered:
+                with timed(result, 'log_collection'):
+                    if links.get('production'):
+                        with log.open('a') as output:
+                            output.write('Cloud gate: uploading\n')
+                    footer = b''
+                    try:
+                        snapshot = subprocess.run(['ps', '--ppid', '2', '-p', '2', '--deselect', '-o', 'etimes,pcpu,rss,args', '--sort=-etimes'],
+                                                  capture_output=True, text=True)
+                        rows = safe_gate_record(snapshot.stdout.encode()).decode().splitlines()
+                        lines = [line[:200] for line in rows if 'curl' not in line][:60]
+                        footer = ('\n' + '\n'.join(lines) + '\n').encode()
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    footer += time.strftime('\nUTC: %Y-%m-%dT%H:%M:%SZ\n', time.gmtime()).encode()
+                    collect_gate_log(filtered, footer)
+                with timed(result, 'log_put'):
+                    put('log', source=filtered)
         except Exception as error:
             result['log_error'] = str(error)
     if not boot_rejection:
@@ -842,8 +887,10 @@ finally:
                  content=payload)
         if links['step'] == 'start' and result['verdict'] == 'ready':
             (root / 'prepared').touch()
-'''.replace('__GATE_STARTUP_SOURCE__', repr(inspect.getsource(python_startup)))
-    .replace('__GATE_STARTUP_FILENAME__', repr(python_startup.__file__)))
+'''.replace('__GATE_STARTUP_SOURCES__', repr((
+    ('runtime_test_proof', inspect.getsource(runtime_test_proof)),
+    ('sitecustomize', inspect.getsource(python_startup)),
+))))
 
 
 SHELL_CURL = r'''gate_curl() {
@@ -865,12 +912,17 @@ SHELL_CURL = r'''gate_curl() {
 
 def log_upload(*, retry: bool = True) -> str:
     retries = shlex.join(BOX_CURL_RETRY) + ' ' if retry else ''
-    return f'''{{ cat "${{box_dir:-/var/lib/gate-trial}}/boot.log" "${{box_dir:-/var/lib/gate-trial}}/gate.log" "${{box_dir:-/var/lib/gate-trial}}/timeline.log" 2>/dev/null || :
-    ps --ppid 2 -p 2 --deselect -o etimes,pcpu,rss,args --sort=-etimes 2>/dev/null | safe_gate_record |
-        awk '!/curl/ {{print substr($0,1,200); if (++n==60) exit}}' || :
-    printf '\\n'
-    date -u '+UTC: %Y-%m-%dT%H:%M:%SZ'
-}} | safe_gate_record | gate_curl 'PUT log' --config "$box_dir/log.curl" {retries}--max-time 30 -X PUT --data-binary @- -o /dev/null || :'''
+    return f'''(
+    filtered_log=$(mktemp "$box_dir/log.XXXXXX") || exit
+    trap 'rm -f "$filtered_log"' EXIT
+    {{ cat "${{box_dir:-/var/lib/gate-trial}}/boot.log" "${{box_dir:-/var/lib/gate-trial}}/gate.log" "${{box_dir:-/var/lib/gate-trial}}/timeline.log" 2>/dev/null || :
+        ps --ppid 2 -p 2 --deselect -o etimes,pcpu,rss,args --sort=-etimes 2>/dev/null | safe_gate_record |
+            awk '!/curl/ {{print substr($0,1,200); if (++n==60) exit}}' || :
+        printf '\\n'
+        date --utc '+UTC: %Y-%m-%dT%H:%M:%SZ'
+    }} | safe_gate_record > "$filtered_log" &&
+        gate_curl 'PUT log' --config "$box_dir/log.curl" {retries}--max-time 30 -X PUT {shlex.join(BOX_LOG_UPLOAD)} -o /dev/null < "$filtered_log"
+) || :'''
 
 
 # The box memory use in bytes, as the guest measures it: MemTotal minus MemAvailable.
@@ -915,7 +967,7 @@ def log_push_loop(links: dict[str, str], interval_s: float) -> str:
         {lock_start}        set -- $(cpu_ticks)
         busy=$(awk -v total="$(($1-previous_total))" -v idle="$(($2-previous_idle))" 'BEGIN {{printf "%.2f", (total>0 ? 100*(total-idle)/total : 0)}}')
         previous_total=$1 previous_idle=$2
-        printf '%s loadavg=%s %s processes=%s io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$(awk {shlex.quote(IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
+        printf '%s loadavg=%s %s processes=%s io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$(awk {shlex.quote(IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
         {'read_spot_notice' + chr(10) + '        ' if notice else ''}{upload}
         {lock_end}
     done
@@ -1021,7 +1073,7 @@ fi
     # The boot script's 077 protects its files; tests expect the normal umask.
     session = '''set +x +v
 umask 022
-''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
 ''' + downloads
     profile_tools = '''cp -af /etc/gate-tools/profile/bin/. "$box_dir/tool-profile/"
 tool_folders=
@@ -1074,17 +1126,17 @@ unset __NIXOS_SET_ENVIRONMENT_DONE __ETC_PROFILE_SOURCED
 export PATH="/run/current-system/sw/bin:$tool_path:$PATH"
 export FONTCONFIG_FILE="$box_dir/fonts.conf"
 if ! bwrap --ro-bind / / true; then
-    printf "%s stage={BWRAP_UNAVAILABLE_STAGE}\\n" "$(date -u +%FT%TZ)" >&2
+    printf "%s stage={BWRAP_UNAVAILABLE_STAGE}\\n" "$(date --utc +%FT%TZ)" >&2
     exit 1
 fi
-printf "%s stage=bwrap ready\\n" "$(date -u +%FT%TZ)" >&2
+printf "%s stage=bwrap ready\\n" "$(date --utc +%FT%TZ)" >&2
 exec python3 "$box_dir/guest.py"'
 '''
     deadline = (f'systemd-run --unit=cloud-gate-expiry --on-calendar=@{int(links["expires"])} /run/current-system/sw/bin/shutdown -h now'
                 if production else f'shutdown -h +{lifetime_minutes}')
     boot = f'''#!/bin/sh
 set +x +v
-GATE_USER_DATA_STARTED_AT=$(date -u +%s)
+GATE_USER_DATA_STARTED_AT=$(date --utc +%s)
 export GATE_USER_DATA_STARTED_AT
 {deadline}
 set -eu
@@ -1118,20 +1170,20 @@ done <<'GATE_LINKS'
 GATE_LINKS
 printf '\\n}}\\n' >> "$box_dir/links.json"
 safe_gate_record() {{
-    awk {shlex.quote(GATE_RECORD_FILTER)} "$box_dir/transfer-secrets" -
+    perl -e {shlex.quote(GATE_RECORD_FILTER)} "$box_dir/transfer-secrets" -
 }}
-{SHELL_CURL}{boot_trap(cold, warm, production=production, private_tools=bool(tool_paths))}printf '%s stage=boot\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+{SHELL_CURL}{boot_trap(cold, warm, production=production, private_tools=bool(tool_paths))}printf '%s stage=boot\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
 {log_upload()}
 {log_push_loop(links, log_push_s)}touch "$box_dir/timeline.log"
 id -u gate-trial >/dev/null 2>&1 || useradd -m -g users gate-trial
 loginctl enable-linger gate-trial
 export PYTHONUNBUFFERED=1
-printf '%s stage=tool preparation\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+printf '%s stage=tool preparation\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
 {prepare_tools}{shell} -ec '''
     suffix = ' gate-tools "$@"\n'
     serial = boot + shlex.quote(session + profile) + suffix
     if not overlap_source:
-        return serial
+        return _pack_boot(serial)
 
     # Check all guest code before the copy can run during root setup.
     guest_program = GUEST.encode()
@@ -1153,11 +1205,15 @@ export -nf gate_profile
 export -f gate_profile
 exec python3 -I -c {shlex.quote(launch)} bash -ec 'gate_profile "$@"' gate-profile "$@"
 '''
-    parallel = boot + shlex.quote(parallel_session) + suffix
-    if len(parallel.encode()) <= 16384:
-        return parallel
+    return _pack_boot(boot + shlex.quote(parallel_session) + suffix)
+
+
+def _pack_boot(boot: str) -> str:
+    raw = boot.encode()
+    if len(raw) <= 16384:
+        return boot
     # Repeated package references and signing fields compress to fit EC2 user data.
-    packed = b64encode(compress(parallel.encode(), mtime=0)).decode()
+    packed = b64encode(compress(raw, mtime=0)).decode()
     script = f'''#!/bin/sh
 set +x +v
 export PATH=$PATH:/run/current-system/sw/bin

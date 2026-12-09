@@ -29,7 +29,7 @@ import sys
 import tempfile
 from uuid import uuid4
 
-from scripts.lib import build_folders, finished_output, main_push_lock, public_items
+from scripts.lib import build_folders, main_push_lock, output_sweep_request, public_items
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import behavior_check
 
@@ -166,7 +166,7 @@ def push_to_origin(checkout: Path, refspec: str, run_push: Callable[[Path, str, 
     output = run_push(checkout, "push", "origin", refspec)
     source, separator, destination = refspec.removeprefix("+").partition(":")
     if source and (destination if separator else source) in ("main", "refs/heads/main"):
-        finished_output.submit_unused_folder_sweep(checkout)
+        output_sweep_request.submit_unused_folder_sweep(checkout)
     return output
 
 

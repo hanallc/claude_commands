@@ -60,6 +60,11 @@ from types import FrameType
 from typing import TYPE_CHECKING, Literal, NoReturn, TypeGuard, cast
 
 from scripts.alerts import switch
+from scripts.buildlog import filesystem
+from scripts.buildlog.filesystem import (
+    FilesystemFloor as FilesystemFloor, InodeKey as InodeKey, directory_blocks as directory_blocks,
+    floor_bytes as floor_bytes, output_device as output_device,
+)
 from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
@@ -80,7 +85,7 @@ from scripts.lib.finished_output import (
     LeasedCargoGroup as LeasedCargoGroup, PendingUnlink as PendingUnlink,
     TargetLockBusy as TargetLockBusy, TargetLocksAcquired as TargetLocksAcquired, TargetOwner as TargetOwner,
     TargetOwnerIndex as TargetOwnerIndex, TargetUse as TargetUse, UnconfirmedReclaim as UnconfirmedReclaim,
-    UnobservedHolderStart, finite_number, folder_file_blocks, form_last_used, has_cargo_tag, lock_trees as lock_trees,
+    UnobservedHolderStart, finite_number, folder_file_blocks, form_last_used, lock_trees as lock_trees,
     mac_build_process_use as mac_build_process_use, mac_process_table_use, NoBuildProcessUse as NoBuildProcessUse,
     read_mac_process_table, read_target_deletes as read_target_deletes, record_sweep_removal,
     release as release, remove_checked_entry as remove_checked_entry, removed_entry_account,
@@ -110,11 +115,11 @@ else:
                                               TargetFolderOverride, recorded_output_roots)
 
 from scripts.lib.conf import UseConfiguredValue
-from scripts.lib import copy_record
+from scripts.lib import cargo_output, copy_record
 from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable, read_cargo_output_roots
 from scripts.mac_test import floor_claims
 from scripts.mac_test.mirror_root import MacMirrorRoot
-from scripts.lib.sizes import GIB, MIB, gib, mib
+from scripts.lib.sizes import GIB, MIB, gib, mib, size_bytes
 
 DAY_SECONDS = 86_400
 BUDGET_ENV = "LINT_SWEEP_BUDGET_GIB"
@@ -136,8 +141,6 @@ COPY_DIRS = {"deps": "", "examples": "examples"}
 DEP_INFO_SUFFIX = ".d"
 # A dep-info file's first line starts with the output it describes.
 # target/debug, target/<triple>/debug, target/<custom>/<triple>/debug.
-FLOOR_KEY = "sweep_free_floor_gib"
-BUILD_FLOOR_KEY = "sweep_build_floor_gib"
 RECENT_KEY = "recent_minutes"
 FLOOR_LOCK_ALERT_KEY = "floor_lock_alert_minutes"
 FLOOR_ONLY_FLAG = "--floor-only"
@@ -165,7 +168,6 @@ CARGO_TAG_LINE = scratch.CARGO_TAG_LINE
 HASH_LENGTH = 16
 HEX_DIGITS = frozenset("0123456789abcdef")
 
-InodeKey = tuple[int, int]
 GroupKind = Literal["unit", "incremental", "orphan"]
 
 
@@ -248,24 +250,6 @@ def spread_over_pairs[Use](found: Mapping[str, Use], roots: Collection[str]) -> 
     return spread
 
 
-@dataclass(frozen=True)
-class FilesystemFloor:
-    device: int
-    probe_path: str
-    floor_bytes: int
-    targets: tuple[str, ...]
-    root_device: bool
-    legacy_history_safe: bool = True
-
-    @property
-    def key(self) -> str:
-        return f"{os.major(self.device)}-{os.minor(self.device)}"
-
-    @property
-    def record_stem(self) -> str:
-        return "floor" if self.root_device else f"floor-{self.key}"
-
-
 FLOOR_FILESYSTEM: ContextVar[FilesystemFloor | UseConfiguredValue] = ContextVar(
     "floor_filesystem", default=UseConfiguredValue.CURRENT)
 
@@ -282,21 +266,7 @@ def on_floor_filesystem(path: str) -> bool:
 def cargo_output_cache_path() -> Path:
     from scripts.lint import tmp_sweep
 
-    return tmp_sweep.state_dir() / "cargo-output-roots.json"
-
-
-def _cargo_mapping_rows(rows: object) -> tuple[CargoOutputRoots, ...]:
-    if not isinstance(rows, list):
-        return ()
-    mappings: list[CargoOutputRoots] = []
-    for value in cast(list[object], rows):
-        if not isinstance(value, dict):
-            continue
-        row = cast(dict[str, object], value)
-        paths = [row.get(key) for key in ("workspace_root", "target_directory", "build_directory")]
-        if all(isinstance(path, str) and os.path.isabs(path) for path in paths):
-            mappings.append(CargoOutputRoots(*(Path(cast(str, path)) for path in paths)))
-    return tuple(mappings)
+    return cargo_output.cargo_output_cache_path(tmp_sweep.state_dir())
 
 
 def _recorded_mapping_rows(rows: Iterable[RecordedStepOutput]) -> tuple[CargoOutputRoots, ...]:
@@ -318,45 +288,12 @@ def _recorded_mapping_rows(rows: Iterable[RecordedStepOutput]) -> tuple[CargoOut
 
 
 def saved_cargo_output_roots() -> CargoOutputIndex:
-    try:
-        rows = cast(object, json.loads(cargo_output_cache_path().read_text()))
-        if isinstance(rows, list):
-            return CargoOutputIndex(_cargo_mapping_rows(cast(list[object], rows)))
-        if isinstance(rows, dict):
-            fields = cast(dict[str, object], rows)
-            return CargoOutputIndex(_cargo_mapping_rows(fields.get("workspaces")),
-                                    history=_cargo_mapping_rows(fields.get("history")))
-    except (OSError, ValueError):
-        pass
-    return CargoOutputIndex()
+    saved = cargo_output.read_saved_output_roots(cargo_output_cache_path())
+    return CargoOutputIndex(saved.workspaces, saved.history)
 
 
 def save_cargo_output_roots(index: CargoOutputIndex) -> None:
-    path = cargo_output_cache_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix(".lock").open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        saved = saved_cargo_output_roots()
-        merged = {item.workspace_root: item for item in saved.workspaces}
-        history = set(saved.history) | set(index.history)
-        current: set[Path] = set()
-        for item in index.workspaces:
-            if item.workspace_root in current:
-                history.add(item)
-                continue
-            current.add(item.workspace_root)
-            old = merged.get(item.workspace_root)
-            if old is not None and old != item:
-                history.add(old)
-            merged[item.workspace_root] = item
-        def rows(mappings: Sequence[CargoOutputRoots]) -> list[dict[str, str]]:
-            return [{"workspace_root": str(item.workspace_root), "target_directory": str(item.target_directory),
-                     "build_directory": str(item.build_directory)} for item in mappings]
-        write_text_atomic(path, json.dumps({
-            "workspaces": rows([item for _, item in sorted(merged.items())]),
-            "history": rows(sorted(history, key=lambda item: (str(item.workspace_root), str(item.build_directory),
-                                                               str(item.target_directory)))),
-        }) + "\n")
+    cargo_output.write_saved_output_roots(cargo_output_cache_path(), index.workspaces, index.history)
 
 
 def discover_cargo_outputs(roots: Sequence[str], *,
@@ -2081,6 +2018,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
                          ) -> removal_guard.Removed | removal_guard.Kept:
     on_failure = SWEEP_NOTICES.get().record_failure
     try:
+        # The guard checks the path template before the removal opens any folder.
+        _ = guard.checked_location(row.path)
         with build_folders.authorized_removal_parent(row.path, root=guard.root) as parent:
             return finished_output.remove_listed_output(
                 row, guard, parent=parent, check_use=form_folder_use, on_failure=on_failure,
@@ -2089,17 +2028,6 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
     except removal_guard.Refused as error:
         on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.GUARD_REFUSAL, str(error)))
         raise
-
-
-def directory_blocks(directory: str, seen: set[InodeKey] | None = None,
-                     excluded: Collection[str] = ()) -> int:
-    """Return disk blocks without counting an inode twice."""
-    walk = CacheFolderWalk()
-    counted: Collection[InodeKey] = () if seen is None else seen
-    measurement = measure_directory(directory, walk, excluded, counted_inodes=counted)
-    if seen is not None:
-        seen.update(walk.first_folder)
-    return measurement.unique_bytes
 
 
 def measure_directory(directory: str, walk: CacheFolderWalk,
@@ -2328,20 +2256,6 @@ def shrink(
     return left, failures, taken
 
 
-@dataclass
-class TargetRootSearch:
-    """One directory branch, with its targets and Cargo build-tree exclusions."""
-
-    frontier: list[tuple[str, int]]
-    owned_trees: set[str] = field(default_factory=set)
-    targets: set[str] = field(default_factory=set)
-    checkouts: list[str] = field(default_factory=list)
-    known_trees: dict[str, list[str]] = field(default_factory=dict)
-
-
-DISCOVERY_BRANCH_LEVELS = 3
-
-
 @dataclass(frozen=True)
 class MacFloorSession:
     """The Mac supervisor keeps this pipe open until the offload sweep ends."""
@@ -2432,92 +2346,8 @@ def target_dirs(roots: Sequence[str], *,
     checkouts: list[str] | UseConfiguredValue = UseConfiguredValue.CURRENT,
     known_trees: dict[str, list[str]] | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> list[str]:
-    """Every cargo target directory under roots."""
-    if isinstance(lint_settings, UseConfiguredValue):
-        lint_settings = conf.read("lint")
-    found: set[str] = set()
-    owned_trees: set[str] = set()
-    search_depth = lint_settings.whole("sweep_floor_search_depth")
-    tree_depth = lint_settings.whole("sweep_max_tree_depth")
-    skipped = frozenset(lint_settings.words("sweep_floor_skip"))
-    marker_names = frozenset(("Cargo.toml", RUSTC_INFO, CACHE_TAG))
-    session = MAC_FLOOR_SESSION.get()
-
-    def visit(search: TargetRootSearch, directory: str, depth: int) -> None:
-        check_mac_floor_reader()
-        if directory in search.owned_trees:
-            return
-        children: list[os.DirEntry[str]] = []
-        markers: set[str] = set()
-        try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    name = entry.name
-                    if entry.is_dir(follow_symlinks=False):
-                        if name == GIT_DIR:
-                            markers.add(GIT_DIR)
-                        if name not in skipped:
-                            children.append(entry)
-                    elif name in marker_names and entry.is_file():
-                        markers.add(name)
-        except OSError:
-            # Marker reads can still succeed when the directory cannot be listed.
-            markers.update(name for name in marker_names if os.path.isfile(os.path.join(directory, name)))
-            git_directory = os.path.join(directory, GIT_DIR)
-            if os.path.isdir(git_directory) and not os.path.islink(git_directory):
-                markers.add(GIT_DIR)
-        if "Cargo.toml" in markers:
-            search.checkouts.append(directory)
-        if RUSTC_INFO in markers or (CACHE_TAG in markers and has_cargo_tag(directory)):
-            trees = _build_trees(directory, tree_depth, lint_settings=lint_settings)
-            if RUSTC_INFO in markers or trees:
-                target = os.path.realpath(directory)
-                search.targets.add(target)
-                search.known_trees[target] = trees
-                # Exclude Cargo build trees when searching for nested targets.
-                depth = 0
-                search.owned_trees.update(trees)
-                if directory in search.owned_trees:
-                    return
-        if depth < search_depth:
-            # Style keeps its cache under .git. Do not search Git objects.
-            retained = os.path.join(directory, GIT_DIR, scratch.STYLE_TARGET_NAME)
-            if (GIT_DIR in markers
-                    and not os.path.islink(retained) and is_cargo_target(retained, lint_settings=lint_settings)):
-                search.targets.add(os.path.realpath(retained))
-            search.frontier.extend((entry.path, depth + 1) for entry in children if entry.path not in search.owned_trees)
-
-    def search_branch(search: TargetRootSearch) -> TargetRootSearch:
-        token = MAC_FLOOR_SESSION.set(session)
-        try:
-            while search.frontier:
-                directory, depth = search.frontier.pop()
-                visit(search, directory, depth)
-            return search
-        finally:
-            MAC_FLOOR_SESSION.reset(token)
-
-    def collect(search: TargetRootSearch) -> None:
-        found.update(search.targets)
-        owned_trees.update(search.owned_trees)
-        if isinstance(known_trees, dict):
-            known_trees.update(search.known_trees)
-        if isinstance(checkouts, list):
-            checkouts.extend(search.checkouts)
-
-    # Branches share no directory traversal state. Preserve the depth from each configured root.
-    with ThreadPoolExecutor(max_workers=lint_settings.whole("sweep_discovery_workers")) as workers:
-        for root in roots:
-            search = TargetRootSearch([(os.path.expanduser(root), 0)], set(owned_trees))
-            for _ in range(DISCOVERY_BRANCH_LEVELS):
-                frontier, search.frontier = search.frontier, []
-                for directory, depth in frontier:
-                    visit(search, directory, depth)
-            collect(search)
-            branches = (TargetRootSearch([branch], set(search.owned_trees)) for branch in search.frontier)
-            for result in workers.map(search_branch, branches):
-                collect(result)
-    return sorted(found)
+    return cargo_output.target_dirs(roots, lint_settings=lint_settings, checkouts=checkouts,
+                                    known_trees=known_trees, check_cancelled=check_mac_floor_reader)
 
 
 def physical_root(path: str) -> str:
@@ -2716,20 +2546,6 @@ def target_last_use(root: str, groups: list[Group], discovered: Sequence[str] = 
                 continue
         return newest
     return max(stamp_used, max((group.last_used for group in groups), default=0.0))
-
-
-def floor_setting_key(keys: Collection[str], base: str, host: str) -> str:
-    override_key = f"{base}.{conf.host_key_name(host)}"
-    return override_key if override_key in keys else base
-
-
-def floor_bytes(values: dict[str, str], host: str) -> tuple[int | None, str | None]:
-    """The free-space floor and the key it came from: (None, None) when none is
-    set, (None, key) when its value is malformed."""
-    key = floor_setting_key({key for key, value in values.items() if value}, FLOOR_KEY, host)
-    if value := values.get(key):
-        return size_bytes(value, GIB), key
-    return None, None
 
 
 def floor_record_path() -> Path:
@@ -3457,6 +3273,13 @@ def send_floor_holder_messages(holders: Sequence[FloorHolder], free: int, floor:
         if send_holder_message(session, message, repeat=key, lint_settings=lint_settings).accepted:
             told.update(paths)
     return frozenset(told)
+
+
+def mac_switched_off() -> bool:
+    """The machine switch enabled.mac=off stops the Mac disk floor push (List 2531)."""
+    from scripts.mac_test import mac_test
+
+    return mac_test.machine_switched_off("mac")
 
 
 def disk_floor_channels() -> FloorAlertChannels:
@@ -4827,50 +4650,8 @@ def hold_floor(floor: int, dry_run: bool, roots: Sequence[str] = (), lock: str =
     return result.status
 
 
-def output_device(path: str) -> int:
-    return os.stat(path).st_dev
-
-
 def filesystem_floors(floor: int, targets: Sequence[str], *, lint_settings: conf.ConfigRead) -> list[FilesystemFloor]:
-    settings = lint_settings.settings
-    live_keys = settings.keys() if isinstance(settings, dict) else ()
-    build_key = floor_setting_key(live_keys, BUILD_FLOOR_KEY, socket.gethostname())
-    fixed_floor = build_key in live_keys
-    key = build_key if fixed_floor else "sweep_free_floor_percent"
-    origin = lint_settings.origin(key, float)
-    upper = sys.float_info.max / GIB if fixed_floor else 100
-    if not isinstance(origin, conf.UsableLiveValue) or not 0 <= origin.value <= upper:
-        requirement = "a live non-negative number of GiB" if fixed_floor else "a live number from 0 to 100"
-        raise conf.Unusable(f"lint.conf: {key} must be {requirement}")
-    home = os.path.expanduser("~")
-    root_device = output_device(home)
-    devices: dict[int, list[str]] = {root_device: []}
-    probes = {root_device: home}
-    for path in (*targets, *lint_settings.words("sweep_ci_targets")):
-        path = os.path.realpath(os.path.expanduser(path))
-        if not os.path.isdir(path):
-            continue
-        try:
-            device = output_device(path)
-        except FileNotFoundError:
-            continue
-        _ = devices.setdefault(device, [])
-        _ = probes.setdefault(device, path)
-        if path in targets:
-            devices[device].append(path)
-    floors: list[FilesystemFloor] = []
-    for device, device_targets in devices.items():
-        probe = probes[device]
-        if device == root_device:
-            threshold = floor
-        elif fixed_floor:
-            threshold = int(origin.value * GIB)
-        else:
-            usage = os.statvfs(probe)
-            threshold = int(usage.f_blocks * usage.f_frsize * origin.value / 100)
-        floors.append(FilesystemFloor(device, probe, threshold, tuple(device_targets), device == root_device,
-                                      len(devices) == 1))
-    return floors
+    return filesystem.filesystem_floors(floor, targets, lint_settings=lint_settings, device_for=output_device)
 
 
 def _hold_floor(floor: int, dry_run: bool, *,
@@ -5069,7 +4850,7 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
             save_delivery(FloorAlertDelivery(delivery, FloorChannelOutcome.NOT_ATTEMPTED))
         if phone_pending and identity_saved and isinstance(crossing, OpenPhoneCrossing):
             phone = fit_disk_floor_push(free, phone_floor, choices, lint_settings=lint_settings, machine=machine)
-            if not switch.allowed(DISK_FLOOR_ALERT):
+            if not switch.allowed(DISK_FLOOR_ALERT) or machine is FloorMachine.MAC and mac_switched_off():
                 save_delivery(FloorAlertDelivery(FloorChannelOutcome.NOT_ATTEMPTED, FloorChannelOutcome.SWITCHED_OFF))
             elif not isinstance(phone, NoPhoneAlert):
                 result = send_phone_push(phone,
@@ -5436,15 +5217,6 @@ def _hold_floor_pass(floor: int, dry_run: bool, *,
                     os.close(guard)
             finally:
                 mirror_leases.close()
-
-
-def size_bytes(raw: str, unit: int) -> int | None:
-    """raw as a non-negative number of units, in bytes; None for anything else."""
-    try:
-        value = float(raw)
-    except ValueError:
-        return None
-    return int(value * unit) if math.isfinite(value) and value >= 0 else None
 
 
 def budget_bytes(environ: dict[str, str], config: str | conf.ConfigRead, repo: str | None) -> tuple[int | None, str]:
@@ -5912,7 +5684,12 @@ def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.Sta
         return 0
     size = directory_blocks(str(row.path))
     try:
-        result = worktrees.git(row.source, "worktree", "remove", str(row.path), check=False)
+        # A process that takes the checkout lock after the check above makes this removal stop.
+        with finished_worktrees.hold_checkout_lock(row.path):
+            result = worktrees.git(row.source, "worktree", "remove", str(row.path), check=False)
+    except BlockingIOError:
+        print(f"kept {str(row.path)!r}: {finished_worktrees.WorktreeKeepReason.LOCK_HELD.value}")
+        return 0
     except (OSError, subprocess.SubprocessError) as error:
         detail = removal_guard.single_line(error)
     else:
@@ -5936,6 +5713,9 @@ def worktree_locked(path: Path) -> bool:
         return False
 
 
+UNUSED_FOLDER_SWEEP_LOCK = "unused-folders.lock"
+
+
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead,
                          scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> int:
     """List expired build folders, finished worktree output and finished worktrees for review.
@@ -5943,16 +5723,29 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     Output is finished at once when its worktree is removed. Other folders expire by their use stamp.
     With removal.mode=remove, remove free finished output, finished worktrees, and idle numbered copies.
     """
+    from scripts.lint import tmp_sweep
+
     _ = lint_settings
-    notices = SweepNotices()
-    token = SWEEP_NOTICES.set(NoSweepNotices() if dry_run else notices)
-    try:
-        status = assess_unused_folders(dry_run, now, scope, notices)
+    with ExitStack() as held:
         if not dry_run:
-            notices.publish()
-        return status
-    finally:
-        SWEEP_NOTICES.reset(token)
+            lock_path = tmp_sweep.state_dir() / UNUSED_FOLDER_SWEEP_LOCK
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock = held.enter_context(lock_path.open("a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # Two sweeps judge the same folders at one time; the second stops before its first check.
+                print("lint sweep: another unused-folder sweep runs; this sweep stops")
+                return 0
+        notices = SweepNotices()
+        token = SWEEP_NOTICES.set(NoSweepNotices() if dry_run else notices)
+        try:
+            status = assess_unused_folders(dry_run, now, scope, notices)
+            if not dry_run:
+                notices.publish()
+            return status
+        finally:
+            SWEEP_NOTICES.reset(token)
 
 
 def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.SweepScope,
@@ -5961,8 +5754,10 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     settings = conf.read_or_repository("build_folders")
     cutoff = now - settings.whole("folders.unused_days") * 86400
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
+    remove_copies = not dry_run and settings.text("removal.mode") == "remove"
     finished = (finished_output.finished_build_folders(
-        root, plan, cutoff, scope=scope, on_assess=notices.observed.add, on_failure=notices.record_failure)
+        root, plan, cutoff, scope=scope, on_assess=notices.observed.add, on_failure=notices.record_failure,
+        remove_copies=remove_copies)
                 if removal_guard.is_real_directory(root)
                 else finished_output.FinishedBuildFolders())
     worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)
@@ -6038,6 +5833,13 @@ def _sweep_mac_unused_folders() -> None:
         subprocess.CompletedProcess(argv, process.returncode, stdout, stderr).check_returncode()
 
 
+def _mac_switched_off() -> bool:
+    """A Mac that is off by its switch is not a sweep failure."""
+    from scripts.mac_test import mac_test
+
+    return mac_test.machine_switched_off("mac")
+
+
 def sweep_unused_folders_all_machines() -> int:
     """Sweep unused build folders on natedev and the Mac."""
     status = 0
@@ -6046,6 +5848,8 @@ def sweep_unused_folders_all_machines() -> int:
             if machine == "natedev":
                 if main(["--unused-folders"]):
                     raise RuntimeError("the build folder sweep failed")
+            elif _mac_switched_off():
+                print("Nightly build folder sweep on Mac skipped: the Mac is off by its switch (enabled.mac=off).")
             else:
                 _sweep_mac_unused_folders()
         except (Exception, KeyboardInterrupt) as error:

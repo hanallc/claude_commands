@@ -2363,7 +2363,7 @@ def hana_cpu_request(request: wire.PlacementRequest) -> bool:
     return isinstance(cargo, GpuCargoCommand) and cargo.standard_spot
 
 
-def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int | None,
+def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int,
                       evidence: placement.HostEvidence | placement.EvidenceNeeded, *,
                       earlier_grant_ids: Iterable[str] = (), test_slots: int | None = None,
                       cpu_grants: Collection[str] = ()) -> placement.HostEligibility:
@@ -2382,7 +2382,7 @@ def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: i
     jobs = dict(evidence.claim_jobs) if isinstance(evidence, HanaGpuLaneEvidence) else {}
     for claim_id in jobs:
         _ = claims.setdefault(claim_id, UNPINNED)
-    if slots is not None and len(claims) >= slots:
+    if len(claims) >= slots:
         return placement.TemporaryExclusion(placement.HANA_GPU_RUN_LIMIT_WAIT)
     if test_slots is not None:
         test_claims = count_hana_gpu_test_claims(jobs.values())
@@ -3457,7 +3457,8 @@ class AdmissionServer:
                     self.lifecycle_outbox = (*self.lifecycle_outbox, pending)
             self.caller_versions = state.caller_versions
             self.placement_requests = {
-                key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
+                key: self._current_gate_targets(replace(request,
+                    identity=self._named_identity(self._placement_identity(request), members=members)))
                 for key, request in state.placement_requests.items()}
             # Restored requests require evidence from this service load.
             self.placement_received_at = dict.fromkeys(self.placement_requests, self.clock.now())
@@ -3848,7 +3849,7 @@ class AdmissionServer:
             lineage = build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
             blocking = build_targets.blocking_hold(holds, own_keys[session], lineage)
             if isinstance(blocking, build_hold.Holder):
-                reasons[episode] = records.HomeHeld(blocking.name, blocking.purpose)
+                reasons[episode] = records.HomeHeld(blocking.name, blocking.purpose, blocking.words)
         return reasons
 
     def _ordered_waiters(self) -> list[tuple[Path, records.RankedWaiter]]:
@@ -5492,7 +5493,7 @@ class AdmissionServer:
         configuration = self.configuration
         if isinstance(configuration, gate.UsableAdmissionConfiguration):
             limit = configuration.cloud_gate_lane_count
-            if limit is not None and slots_used >= limit:
+            if slots_used >= limit:
                 return records.AwsGateLimitReached(slots_used, limit)
         return records.NoAwsGateRefusal()
 
@@ -5539,7 +5540,7 @@ class AdmissionServer:
             size = group.size if isinstance(group, status_wire.CloudGroup) else 1
             if not blocked:
                 if ((disconnected is None or order < disconnected) and len(members) == size
-                        and (slots is None or used + size <= slots)):
+                        and used + size <= slots):
                     self._admit(members, config, configuration.peak_history_share_percent,
                                 cargo_folder=placement.NoCargoFolder(), verify_slots={}, slots_used=used)
                     used += size
@@ -5958,7 +5959,8 @@ class AdmissionServer:
             targets = tuple(dict.fromkeys(item.destination.target for item in candidates
                 if item.destination.provider != "local" and not isinstance(item.eligibility, placement.FixedExclusion)))
             reason = held_reasons.get(owner, records.ReadyForAdmission())
-            if request is not None and self._local_placement_eligibility(request) == placement.TemporaryExclusion("blocked"):
+            if (request is not None and not isinstance(reason, records.HomeHeld)
+                    and self._local_placement_eligibility(request) == placement.TemporaryExclusion("blocked")):
                 holder = self.local_hold_holders.get(request.episode)
                 reason = records.HomeHeld(holder.unit if isinstance(holder, placement.ResourceHolderUnit) else "", "")
             visible.append(records.WaitingStep(row["pid"], row.get("session_id", ""), row.get("session_name", ""),
@@ -7800,7 +7802,32 @@ done
                 else:
                     _ = self.mac_linux_read_deadlines.pop(pair, None)
             result.append(placement.CandidateEligibility(destination, permitted))
-        return tuple(result), local_holder, provider_holders
+        return self._aws_first(request, tuple(result)), local_holder, provider_holders
+
+    @staticmethod
+    def _current_gate_targets(request: wire.PlacementRequest) -> wire.PlacementRequest:
+        from scripts.build_targets.gate_targets import with_current_gate_targets
+
+        return with_current_gate_targets(request)
+
+    @staticmethod
+    def _aws_first(request: wire.PlacementRequest, candidates: tuple[placement.CandidateEligibility, ...]
+                   ) -> tuple[placement.CandidateEligibility, ...]:
+        """A Claude gate goes to AWS while AWS is on, and to natedev or Mac Linux only while AWS is off (List 2521).
+
+        The queue reads the live switch at each pass, so a waiting gate moves at the next pass after a switch change.
+        """
+        from scripts.build_targets.gate_targets import AWS_FIRST_REASON, aws_first_holds
+
+        targets = request.identity.gate_targets
+        scalers = [candidate.destination.target for candidate in candidates if candidate.destination.provider == "scaler"]
+        if (targets is None or not scalers or len(scalers) == len(candidates)
+                or not aws_first_holds(conf.read("build_targets"), targets, scalers)):
+            return candidates
+        waits = placement.TemporaryExclusion(AWS_FIRST_REASON)
+        return tuple(candidate if candidate.destination.provider == "scaler"
+                     or isinstance(candidate.eligibility, placement.FixedExclusion)
+                     else replace(candidate, eligibility=waits) for candidate in candidates)
 
     def _local_placement_eligibility(self, request: wire.PlacementRequest) -> placement.HostEligibility:
         if isinstance(request.local, wire.LocalAdmissionContext) and isinstance(request.purpose, placement.NormalStep):
@@ -9646,6 +9673,7 @@ done
                 except ValueError as error:
                     return [wire.Refused(str(error))]
                 request = replace(request, constraints=replace(request.constraints, cargo_folder=canonical))
+            request = self._current_gate_targets(request)
             if previous is None:
                 self._retire_previous_verify_wait(request)
             self._recover_abandoned_attempt(request)

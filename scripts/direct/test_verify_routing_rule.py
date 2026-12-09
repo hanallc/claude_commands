@@ -49,17 +49,16 @@ class RoutingRuleTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(message, result.stderr)
 
-    def test_gpu_box_flags_need_a_value_and_the_hana_gpu_target(self) -> None:
+    def test_outside_daily_limit_needs_a_value_and_the_hana_gpu_target(self) -> None:
         parser = shell_functions(Path(__file__).with_name("verify.sh"),
                                  "verify_option_takes_value", "parse_routing_arguments")
         script = parser + '\nCMD=test\nparse_routing_arguments "$@"\nprintf "%s|" "${GPU_RUN_FLAGS[@]}" "${ARGS[@]}"'
         cases = (
-            (("--region",), 2, "--region needs a value."),
-            (("--box-type", "g6.2xlarge", "--target", "mac"), 2,
-             "--box-type, --region and --outside-daily-limit need --target hana-gpu."),
-            (("pkg", "--target", "hana-gpu", "--box-type", "g6.2xlarge", "--region", "eu-west-3",
-              "--outside-daily-limit", "nate allows it"), 0,
-             "--box-type|g6.2xlarge|--region|eu-west-3|--outside-daily-limit|nate allows it|pkg|"),
+            (("--outside-daily-limit",), 2, "--outside-daily-limit needs a value."),
+            (("--outside-daily-limit", "nate allows it", "--target", "mac"), 2,
+             "--outside-daily-limit needs --target hana-gpu."),
+            (("pkg", "--target", "hana-gpu", "--outside-daily-limit", "nate allows it"), 0,
+             "--outside-daily-limit|nate allows it|pkg|"),
         )
         with tempfile.TemporaryDirectory() as directory:
             for words, status, text in cases:

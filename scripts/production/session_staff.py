@@ -165,8 +165,12 @@ def worker_row(entry: Mapping[str, object], record: staff.StaffSnapshot | None =
 
 
 def worker_session(entry: Mapping[str, object], record: staff.StaffSnapshot | None = None) -> str:
+    record = record if record is not None else staff.local_snapshot()
     member = worker_row(entry, record)
-    return member.current_session if member is not None else ""
+    if member is None:
+        return ""
+    owner = staff.resolve_owner(record, member.id)
+    return member.current_session if isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)) else ""
 
 
 class WorkerRunEvidence(NamedTuple):
@@ -415,11 +419,10 @@ def _checkout_git(folder: Path) -> CheckoutGit:
 
 def local_showrunner_document(name: str) -> Path:
     """Find the live production document for a named local showrunner."""
-    from scripts.production import showrunners
     from scripts.production.production_doc import Refusal
 
     try:
-        row = showrunners.owner_for(name, staff.local_snapshot())
+        row = staff.showrunner_owner(name, staff.local_snapshot())
     except (OSError, ValueError) as error:
         raise Refusal(str(error)) from error
     if not isinstance(row.doc, staff.LiveDoc) or row.doc.machine != remote.local_machine():
@@ -1070,6 +1073,13 @@ class ProvedAbsentUnit:
     pane: LabeledSession | NoUnitPane = NoUnitPane()
 
 
+@dataclass(frozen=True, kw_only=True)
+class ProvedAbsentOwner(ProvedAbsentUnit):
+    """The staff owner is known and the pane scan proves absence."""
+
+    owner: staff.StaffOwner
+
+
 @dataclass(frozen=True)
 class UnknownUnit:
     reason: str
@@ -1146,6 +1156,7 @@ class LabeledProductions:
     unreadable_pane_lists: tuple[UnreadablePaneList, ...] = ()
     registry_failures: tuple[str, ...] = ()
     registry_owners: dict[str, dict[str, ProvedLiveUnit | UnknownUnit]] = field(default_factory=dict)
+    staff_owners: dict[str, dict[str, staff.OwnerResolution]] = field(default_factory=dict, compare=False)
 
     @property
     def failures(self) -> tuple[str, ...]:
@@ -1157,11 +1168,29 @@ class LabeledProductions:
         return (*self.failures, *(item.reason for item in self.unassigned_panes))
 
     def checked_unit(self, production_name: str, name: str) -> UnitOwner:
+        staff_owner = self.staff_owners.get(production_name, {}).get(name)
+        if isinstance(staff_owner, (staff.OwnerFenced, staff.OwnerUnproved)):
+            return UnknownUnit(staff_owner.reason)
+        if isinstance(staff_owner, staff.OwnerStopped):
+            return ProvedAbsentUnit()
+        if isinstance(staff_owner, staff.StaffOwner):
+            if staff.worktree_host(staff_owner.host) != staff.worktree_host(remote.local_machine()):
+                return UnknownUnit(f"{name}: owner reach must be checked on {staff_owner.host}")
         owner = checked_unit_owner(self.units.get(production_name, {}).get(name), self.failures)
-        if isinstance(owner, ProvedLiveUnit):
-            return owner
-        registered = self.registry_owners.get(production_name, {}).get(name)
-        return registered if registered is not None else owner
+        if not isinstance(owner, ProvedLiveUnit):
+            owner = self.registry_owners.get(production_name, {}).get(name, owner)
+        if isinstance(staff_owner, staff.StaffOwner):
+            if isinstance(owner, ProvedLiveUnit):
+                observed = owner.owner
+                if isinstance(observed, LiveClaude):
+                    if staff_owner.family != "claude" or observed.session_id != staff_owner.native_session:
+                        return UnknownUnit(f"{name}: the observed owner differs from the staff owner")
+                elif (observed.identity != LiveSession(staff_owner.native_session)
+                      or (staff_owner.family == "codex") != isinstance(observed.process, ProvedCodexPaneProcess)):
+                    return UnknownUnit(f"{name}: the observed owner differs from the staff owner")
+            elif isinstance(owner, ProvedAbsentUnit):
+                return ProvedAbsentOwner(pane=owner.pane, owner=staff_owner)
+        return owner
 
     def reported_unit(self, production_name: str, name: str) -> UnitOwner:
         """Keep failed pane observations visible in the report."""
@@ -1321,9 +1350,11 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
         name: {row.name: registry_owners[row.current_session] for row in rows if row.current_session in registry_owners}
         for name, rows in membership.items() if any(row.current_session in registry_owners for row in rows)
     }
+    staff_owners = {name: {row.name: staff.resolve_owner(record, row.id) for row in rows}
+                    for name, rows in membership.items()}
     return LabeledProductions(units, {production_name: tuple(row.name for row in rows)
                                      for production_name, rows in membership.items()}, tuple(unassigned), unreadable,
-                              registry_failures, owners_by_production)
+                              registry_failures, owners_by_production, staff_owners)
 
 
 def session_staff_and_directors(
@@ -1498,15 +1529,6 @@ def main(arguments: list[str] | None = None) -> int:
 
 def inbox_path(identity: staff.StaffId) -> Path:
     return staff.record_path().parent / "inbox" / f"{identity}.pending.json"
-
-
-def worker_inbox_path(session_dir: str | Path, name: str) -> Path:
-    """Select the fixed staff inbox or the unpublished admission inbox."""
-    folder = Path(session_dir)
-    find_member = cast(Callable[[Path, str], staff.StaffRow | None],
-                       import_module("scripts.production.worker_admission").member)
-    member = find_member(folder, name)
-    return inbox_path(member.id) if member is not None else folder / f"{name}.pending.json"
 
 
 if __name__ == "__main__":

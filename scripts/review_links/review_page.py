@@ -45,8 +45,9 @@ DELIVERY_RESULT_HEADER = 'X-Review-Delivery-Result'
 SAVE_FAILURE_PATH = '/console/review-save-failure'
 DELIVERY_RETRY_PATH = '/console/review-delivery-retry'
 SAVE_ATTEMPT_HEADER = 'X-Review-Save-Attempt'
-NEW_ITEM_PATH = '/console/review/new-item'
+NEW_ITEM_PATH = new_item_dialog.STUDIO_NEW_ITEM_PATH
 ATTACHMENT_PATH = '/console/review/attachment'
+SAVED_ATTACHMENT_PATH = '/console/attachment'
 ASK_FOLLOW_UP_LABEL = 'Ask a follow-up'
 HEADERS = ('Id', 'Type', 'Owner', 'Item', 'State', 'Age')
 CARD_COLUMNS = ('<colgroup><col style="width:17%"><col style="width:13%"><col style="width:14%">'
@@ -55,7 +56,7 @@ TYPES = tuple(ReviewType)
 WIRE_TYPES = tuple(kind for kind in TYPES if kind != ReviewType.RESPONSE)
 TYPE_CHIPS = (ReviewType.FOR_YOU,
               *(kind for kind in TYPES
-                if kind not in (*review_items.QUESTION_TYPES, ReviewType.FOR_YOU, ReviewType.BUG)))
+                if kind not in (*review_items.QUESTION_TYPES, ReviewType.FOR_YOU, ReviewType.BUG, ReviewType.CHANGE)))
 ICONS = {ReviewType.QUESTION: 'circle-help', ReviewType.CHANGE: 'diff', ReviewType.INVESTIGATION: 'microscope',
          ReviewType.PROPOSAL: 'lamp', ReviewType.EFFICIENCY: 'zap', ReviewType.BUG: 'bug', ReviewType.RESPONSE: 'inbox',
          ReviewType.FOR_YOU: 'inbox'}
@@ -178,12 +179,16 @@ def _matches_feedback_retry(item: ReviewItem, assets: Mapping[str, str], revisio
     return record_revision(replace(item, source=replace(source, row=row)), assets, members) == revision
 
 
+def listed_in_review(item: ReviewItem) -> bool:
+    return item.type != ReviewType.CHANGE and not review_items.on_list(item)
+
+
 def filter_index(records: list[ReviewItem], members: staff.StaffSnapshot) -> list[ReviewIndexEntry]:
     """Build the index for the filters and columns."""
     names = staff_names.StaffNames(members)
     zone = user_zone()
     return [card_entry(item, members, names, zone) for item in records
-            if item.state != ReviewState.DONE]
+            if item.state != ReviewState.DONE and listed_in_review(item)]
 
 
 def index_json(entries: list[ReviewIndexEntry]) -> str:
@@ -389,16 +394,23 @@ class ReviewSnapshot:
                 item = found[0]
         if item is not None and isinstance(handoff := item.exchange_handoff, review_items.FiledReviewExchange):
             if handoff.hides_card:
-                return report_url(handoff.destination)
+                return filed_item_target(handoff.destination, self.item_targets).studio_url()
         return ""
 
     def linked_card(self, root: Path, key: str, *, view: ReviewBodyView = ReviewBodyView.CARD,
-                    legacy: str = '') -> bytes:
+                    legacy: str = '', allow_shown_id: bool = False) -> bytes:
         """Serve an active or completed card."""
         item = self.records.get(key)
+        if item is None and allow_shown_id:
+            found = records_with_shown_id(self.records.values(), key)
+            if len(found) > 1:
+                raise LookupError('This item is not in the current snapshot.')
+            if found:
+                item = found[0]
+                key = item.key
         assets: dict[str, str] = {}
         if item is None:
-            item = completed_item(root, key, self.members, legacy=legacy)
+            item = completed_item(root, key, self.members, legacy=legacy, allow_shown_id=allow_shown_id)
             if item is None:
                 raise LookupError('This item is not in the current snapshot.')
             item = review_items.normalize_times(item, self.zone)
@@ -441,8 +453,49 @@ def list_destination(item: ReviewItem) -> investigation.ListDestination | invest
     return item.moved_report
 
 
+def refresh_card_owner(root: Path, snapshot: ReviewSnapshot, key: str) -> ReviewSnapshot:
+    """Reload a test card and its owner when the user opens it."""
+    from scripts.production.development_roles import is_test_role
+
+    item = snapshot.records.get(key)
+    if item is None or not any(is_test_role(row.name) for row in snapshot.members.rows):
+        return snapshot
+    recipients = review_action_recipients(item, snapshot.members)
+    identities = {item.owner, *(identity for route in recipients.values() for identity in route)}
+    test_ids = {identity for identity in identities
+                if (row := snapshot.members.by_id(identity)) is not None and is_test_role(row.name)}
+    if not test_ids:
+        return snapshot
+    members = staff.authority_snapshot()
+    try:
+        current = review_items.read_current(root, item, members)
+    except (FileNotFoundError, review_items.ReviewRecordMissing) as error:
+        raise LookupError("This item is no longer on the list.") from error
+    current = review_items.normalize_times(current, snapshot.zone)
+    if current == item and all(page_frame.console_owner(members, identity) == page_frame.console_owner(snapshot.members, identity)
+                               for identity in test_ids):
+        return snapshot
+    item = current
+    records = {**snapshot.records, key: item}
+    names = staff_names.StaffNames(members)
+    assets = dict(snapshot.assets)
+    retain_asset(item, assets)
+    entry = card_entry(item, members, names, snapshot.zone)
+    entries = [entry if saved["key"] == key else saved for saved in snapshot.entries]
+    return replace(snapshot, records=records, entries=entries, members=members, names=names, assets=assets)
+
+
 def report_url(destination: investigation.ListDestination) -> str:
     return page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
+
+
+def filed_item_target(destination: investigation.ListDestination,
+                      targets: Mapping[int, item_links.ItemLinkTarget]) -> item_links.ItemLinkTarget:
+    """Keep the filed keeper even when another List has the same number."""
+    keeper, number = destination.keeper, destination.number
+    shown = targets.get(number)
+    closed = shown is None or shown.keeper != keeper or shown.closed
+    return item_links.ItemLinkTarget(keeper, number, '', closed)
 
 
 def list_report_details(report: the_list.ListReport, *, words: bool = True) -> str:
@@ -577,7 +630,7 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission) -> str
 
 
 def attachment_url(key: str, image: new_item_dialog.ImageReference) -> str:
-    return html.escape(ATTACHMENT_PATH+'?'+urlencode({'key': key, 'id': image.id}), quote=True)
+    return html.escape(SAVED_ATTACHMENT_PATH+'?'+urlencode({'key': key, 'id': image.id}), quote=True)
 
 
 def submission_screenshot(key: str, title: str) -> str:
@@ -739,6 +792,12 @@ def linked_review_keys(item: the_list.ListItem) -> tuple[str, ...]:
 
 def review_detail_keys(item: the_list.ListItem, *, change_keys: frozenset[str] = NO_LINKED_CHANGE_KEYS) -> tuple[str, ...]:
     keys = tuple(key for key in linked_review_keys(item) if key not in change_keys)
+    native = item.native_question
+    if isinstance(native, the_list.NativeQuestionItem):
+        question_key = (native.source_key if native.kind is the_list.QuestionItemKind.TO_NATE
+                        else the_list.original_question_link(item))
+        if question_key and question_key not in change_keys and question_key not in keys:
+            keys = (*keys, question_key)
     report = item.report
     if isinstance(report, the_list.ListReport) and report.evidence_key not in change_keys and report.evidence_key not in keys:
         return (*keys, report.evidence_key)
@@ -875,7 +934,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     for row in actions.rows:
         if not row.is_question_card and row.key not in native_keys and row.status not in ('done', 'withdrawn'):
             with guard_source(action_folder, sources, entry=row.key):
-                items.append(review_items.for_you_item(row, members, zone=zone))
+                items.append(for_you.review_item(row, members, zone=zone))
     for item in items:
         path = review_items.source_path(item)
         with guard_source(path, sources, entry=item.id):
@@ -894,7 +953,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
                 origin = review_items.submission_origin(item)
                 if isinstance(origin, new_item_dialog.ReviewSubmission):
                     submission_keys[origin.request_id] = item.key
-            if not review_items.on_list(item):
+            if listed_in_review(item):
                 entries.append(summary)
             records[item.key] = item
     browser = change_page.ReviewBrowser(token, initial)
@@ -987,7 +1046,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
                 else pack_complete_snapshot(replace(fresh, read_at=read_at), started))
     entries = {entry['key']: entry for entry in snapshot.entries}
     for key, item in updated.items():
-        if review_items.on_list(item):
+        if not listed_in_review(item):
             _ = entries.pop(key, None)
         elif key not in snapshot.unavailable_cards:
             entries[key] = card_entry(item, snapshot.members, snapshot.names, snapshot.zone)
@@ -1415,7 +1474,7 @@ class ReviewSnapshotCache:
             if isinstance(origin, new_item_dialog.ReviewSubmission):
                 submission_keys[origin.request_id] = key
             validate_body_inputs(item, record_assets)
-            if not review_items.on_list(item):
+            if listed_in_review(item):
                 updated_entry = card_entry(item, members, names, current.zone)
                 entries = [updated_entry if entry['key'] == previous_key else entry for entry in current.entries
                            if entry['key'] != key or key == previous_key]
@@ -1532,7 +1591,7 @@ def waiting_items(request: console.NewsRequest, *, snapshot: ReviewSnapshot | No
         now = datetime.now(snapshot.zone)
         records = (item for item in snapshot.records.values() if item.for_you(now))
     return frozenset(item.key+'/'+item.times.updated.isoformat() for item in records
-                     if item.type != ReviewType.FOR_YOU and not review_items.on_list(item))
+                     if item.type != ReviewType.FOR_YOU and listed_in_review(item))
 
 
 def legacy_url(path: str, query: str) -> str:
@@ -1541,10 +1600,11 @@ def legacy_url(path: str, query: str) -> str:
                        'question' if path.endswith('questions.html') or filters.get('type') == 'questions' else 'change')
     if filters['type'] == 'investigation':
         filters['legacy'] = 'investigation'
-    elif filters['type'] == 'change' and any(filters.get(name) for name in ('item', 'row', 'jump')):
-        # An older Change link that names an item keeps its kind for the card read.
-        filters['legacy'] = 'change'
-    return PAGE_PATH + '?' + urlencode(filters)
+    elif filters['type'] == 'change':
+        del filters['type']
+        if any(filters.get(name) for name in ('item', 'row', 'jump')):
+            filters['legacy'] = 'change'
+    return PAGE_PATH + ('?' + urlencode(filters) if filters else '')
 
 
 def legacy_completed_item(root: Path, path: str, query: str, members: staff.StaffSnapshot) -> str:
@@ -1564,13 +1624,24 @@ def legacy_completed_item(root: Path, path: str, query: str, members: staff.Staf
     return card_url(item.key) if item is not None else ''
 
 
-def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, legacy: str) -> ReviewItem | None:
+def records_with_shown_id(items: Iterable[ReviewItem], reference: str) -> list[ReviewItem]:
+    shown_id = reference.casefold()
+    return [item for item in items if item.id.casefold() == shown_id]
+
+
+def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, legacy: str,
+                   allow_shown_id: bool = False) -> ReviewItem | None:
     kinds = {'change': (ReviewType.CHANGE,), 'investigation': review_items.INVESTIGATION_TYPES}.get(legacy, TYPES)
     items = review_items.read(root, members=members, kinds=kinds, show=ReviewState.DONE)
     exact = next((item for item in items if item.key == reference), None)
-    if exact is not None or not legacy:
+    if exact is not None:
         return exact
-    matches = [item for item in items if reference in (item.id, item.id.rsplit('/', 1)[-1])]
+    if allow_shown_id:
+        matches = records_with_shown_id(items, reference)
+    elif legacy:
+        matches = [item for item in items if reference in (item.id, item.id.rsplit('/', 1)[-1])]
+    else:
+        return None
     return matches[0] if len(matches) == 1 else None
 
 
@@ -2222,7 +2293,8 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
             body += ('<section class="response-answer"><h3>Answer from '
                      +names.html(item.owner, owner)+'</h3>'+timestamp+change_browser.answer_html(response.answer)+'</section>')
     elif isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
-        body = question_body(source.record.item, filed_followups, targets=inputs.item_targets, location=link_location)
+        question_location = link_location if studio_card else item_links.ItemLinkLocation.REVIEW_DIALOG
+        body = question_body(source.record.item, filed_followups, targets=inputs.item_targets, location=question_location)
         if isinstance(source, review_items.UnownedQuestionSource):
             body += '<p>No showrunner owns this question.</p>'
     elif isinstance(source, review_items.ChangeSource):
@@ -2309,23 +2381,27 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         age_label = f'{age // 1440} d' if age >= 1440 else f'{age // 60} h' if age >= 60 else f'{age} min'
         state = linked_change_state(item)
         tone = ' change-open' if state is ReviewState.OPEN else ''
-        meta = (f'<div class="review-box-meta"><span>{html.escape(item.id)}</span><span>Change</span>'
+        waiting = waiting_reason_html(item.waiting_why) if state is ReviewState.WAITING else ''
+        meta = ('<div class="review-box-meta"><span>Change</span>'
                 + names.html(item.owner, owner) + f'<span class="list-state{tone}">{state}</span>'
-                + f'<time datetime="{item.times.filed.isoformat()}">{age_label}</time></div>')
+                + f'<time datetime="{item.times.filed.isoformat()}">{age_label}</time>' + waiting + '</div>')
         log = record_table.log_panel(log_id, log_html(item, inputs, owner))
         return ('<div class="studio-change-card">' + meta + '<div data-review-body>' + body + '</div>'
                 + log + footer + exchange + actions + '</div>')
     if isinstance(filed, review_items.FiledReviewExchange):
         label = 'Open question' if studio_question else 'Open answer'
-        body += f'<p><a href="{report_url(filed.destination)}">{label} on List item {filed.destination.number}</a></p>'
+        target = filed_item_target(filed.destination, inputs.item_targets)
+        body += '<p>' + target.review_dialog(f'{label} on List item {target.number}', only_item=False) + '</p>'
     return ('<div class="list-panel review-panel '+item.type+'"><div>'+fallback+handoff+'<div data-review-body>'+body+'</div></div>'
             +'<div class="review-log-column">'+record_table.log_panel(log_id, log_html(item, inputs, owner))+exchange+'</div>'
             +actions+footer+'</div>')
 
 
 def owner_name(item: ReviewItem, members: staff.StaffSnapshot) -> str:
-    return (review_items.OWNER_UNAVAILABLE if isinstance(item.source, review_items.UnownedQuestionSource)
-            else review_items.owner_name(item.owner, members))
+    if isinstance(item.source, review_items.UnownedQuestionSource):
+        return review_items.OWNER_UNAVAILABLE
+    row = page_frame.owner_row(members, item.owner)
+    return row.name if row is not None else review_items.owner_name(item.owner, members)
 
 
 def render(root: Path, *, show: str = 'open') -> bytes:
@@ -2347,11 +2423,12 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                + '<div class="review-card-status" data-review-card-updates>'
                + '<span role="status" data-review-card-notice></span>'
                + '<button type="button" data-show-record-updates hidden>Show updates</button></div></div>'
-               + '<template data-card-body>' + body + '</template>'
+               + '<template data-card-body>' + body + '</template>' + page_frame.LIST_ITEM_DIALOG
                + '<div data-card-settings hidden>' + html.escape(settings) + '</div>'
                + '<script>' + page_frame.ACTION_STATUS_SCRIPT + record_table.DATE_TIME_SCRIPT + page_frame.MOTION_SCRIPT
                + page_frame.CARD_SUBMIT_SCRIPT + page_frame.SAVE_TIMEOUT_SCRIPT + page_frame.TYPING_QUIET_SCRIPT
-               + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT + '</script>')
+               + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT
+               + page_frame.LIST_ITEM_DIALOG_SCRIPT + '</script>')
     return change_page.document(content, 'Review card')
 
 
@@ -2543,7 +2620,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                 pass
             else:
                 if action.status == 'done':
-                    item = review_items.for_you_item(for_you.action_row(action, action.requested_by), snapshot.members)
+                    item = for_you.review_item(for_you.action_row(action, action.requested_by), snapshot.members)
                     return ReviewActionSave(change_page.NoMessageDelivery(), 'Done', words_saved=False,
                                             completed_action=item)
         raise review_items.ReviewRecordMissing('This item is no longer on the list.')
@@ -2834,7 +2911,16 @@ color:var(--ink);border:1px solid var(--line);border-radius:8px;resize:vertical}
 background:var(--card);color:var(--ink)}.review-actions .primary{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:600}
 '''
 
-STYLE = '<style>' + QUESTION_COLOR_RULE + SUBMISSION_EVIDENCE_STYLE + REVIEW_FORM_STYLE + item_links.NUMBER_STYLE + '''
+WAITING_REASON_START = '<span class="review-waiting-why">Waiting reason: '
+WAITING_REASON_END = '</span>'
+WAITING_REASON_STYLE = '.review-waiting-why{display:block;color:var(--ink-3);font-size:.85em}'
+
+
+def waiting_reason_html(reason: str) -> str:
+    return WAITING_REASON_START + html.escape(reason) + WAITING_REASON_END if reason else ''
+
+
+STYLE = '<style>' + QUESTION_COLOR_RULE + SUBMISSION_EVIDENCE_STYLE + REVIEW_FORM_STYLE + item_links.NUMBER_STYLE + WAITING_REASON_STYLE + '''
 main:has(>[data-review]){max-width:1124px}
 [data-review]{display:flex;flex-wrap:wrap;align-items:center}
 [data-review]>:is(.page-title,.page-heading,.review-queue){flex:0 0 100%;min-width:0}
@@ -2842,7 +2928,6 @@ main:has(>[data-review]){max-width:1124px}
 [data-review]>.page-top>.page-status{margin:0;min-width:0}
 [data-review]>.page-top>.record-filter-words{margin:0}
 .review-title{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.review-waiting-why{display:block;color:var(--ink-3);font-size:.85em}
 [data-review] .record-filter-row{margin-bottom:12px}
 [data-review] .list-filters:has(>[data-clear-linked-reviews][hidden]){display:none}
 [data-review] .record-filter-row>div{gap:8px}
@@ -3100,7 +3185,8 @@ function updateHandoffAges(root=document){
 const reviewUrgency=entry=>({user:'Important',blocks:'Blocks work',soon:'Due soon',later:'Later'})[entry.urgency] || '';
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + r''';
 const reviewWaiting=entry=>entry.state==='Waiting' && entry.waitingWhy
- ? '<span class="review-waiting-why">'+escapeText(entry.waitingWhy)+'</span>' : '';
+ ? ''' + json.dumps(WAITING_REASON_START) + r'''+escapeText(entry.waitingWhy)
+  +''' + json.dumps(WAITING_REASON_END) + r''' : '';
 function reviewCardSummary(entry,titleLimit,icon){
  const node=document.createElement('tbody'),panel=detailId(entry.key);
  node.tabIndex=-1;
@@ -3981,7 +4067,9 @@ function savedEntry(key,result){
  if(result.type) entry.type=result.type;
 }
 function snapshotPrecedesSave(entry,result){
- return entry?.state===result.previousState && entry.updated===result.updated &&
+ if(!entry) return false;
+ if(Date.parse(entry.updated)<Date.parse(result.updated)) return true;
+ return entry.state===result.previousState && entry.updated===result.updated &&
   (result.previousUnreadAnswer===undefined || entry.unreadAnswer===result.previousUnreadAnswer);
 }
 function storeSavedVerdicts(){
@@ -4820,14 +4908,14 @@ function followItemLink(options){
  const linked = recordPlaceParams(reviewPlaceOptions);
  legacyReviewPlace(linked);
  const linkedItem = linked.get('jump') || linked.get('item');
- if(linkedItem && !index.has(recordItemLink(linked,reviewRecordLinks).key)){
-  const current=location.href;
+ const linkedKey=recordItemLink(linked,reviewRecordLinks).key;
+ if(linkedItem && !index.has(linkedKey)){
   const query=new URLSearchParams({filed:linkedItem});
   if(recordItemKind(linked,reviewRecordLinks)==='id') query.set('item-kind','id');
   void fetch(location.pathname+'?'+query,{cache:'no-store',signal:reviewRequestSignal()})
     .then(response=>response.ok ? response.json() : null)
     .then(filed=>{
-      if(filed?.url && location.href===current) location.replace(filed.url);
+      if(filed?.url && view.itemLinkKey()===linkedKey && !index.has(linkedKey)) location.replace(filed.url);
     }).catch(()=>{});
  }
  const applyLink=unappliedOnly=>view.followItemLink({...options,unappliedOnly,beforeJump:key=>{
