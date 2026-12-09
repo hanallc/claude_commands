@@ -571,10 +571,6 @@ class PublicationNameHeld(BlockingIOError):
         self.key = key
 
 
-# A release can remove the lock file between the open and the lock of another process.
-_PUBLICATION_LOCK_ATTEMPTS = 8
-
-
 @contextmanager
 def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
                       busy: BlockingIOError) -> Generator[int]:
@@ -582,7 +578,8 @@ def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
     with build_folder_lock.open_folder_parent(path, state, create=True) as directory:
         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
         timing = probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
-        for _attempt in range(_PUBLICATION_LOCK_ATTEMPTS):
+        # A release can remove the lock file between this open and this lock. Each removal ends a hold, so the loop ends.
+        while True:
             descriptor = build_folder_lock.open_lock(path, directory, create=True)
             try:
                 if not build_folder_lock.take_lock(descriptor, mode, timing):
@@ -593,8 +590,6 @@ def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
                 os.close(descriptor)
                 raise
             os.close(descriptor)
-        else:
-            raise ValueError("a staff publication lock changed")
         try:
             yield descriptor
         finally:
