@@ -136,6 +136,8 @@ from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
 from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, merge_bisect, production_log, promotion
 from scripts.production.development_roles import is_test_role
 from scripts.production.gate_modules import GateRefused
+from scripts.production.investigation import ListDestination
+from scripts.production.land_queue import BlockingCause as BlockingCause, FiledBlockingItem
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, process_group, scratch, waiting_rows
 from scripts.lib.main_push_lock import merge_lock
@@ -2995,6 +2997,131 @@ def batch_stopped() -> checkpoint_gate.Stop:
 class MainRed(NamedTuple):
     """The red modules also fail on main, so no batch row can make them pass."""
     modules: frozenset[str]
+
+
+def _blocking_run(module: str, output: str, tested_tip: str) -> tuple[str, str]:
+    """Find the tested tip and log section for the failure."""
+    _, *runs = re.split(r"^Base [0-9a-f]{40}\nTip ([0-9a-f]{40})\nTree [0-9a-f]{40}$", output, flags=re.MULTILINE)
+    if not runs:
+        return tested_tip, output
+
+    matching = [
+        (tip, run)
+        for tip, run in zip(runs[::2], runs[1::2], strict=True)
+        if (not tested_tip or tip == tested_tip)
+        and (module in checkpoint_gate.GATE_GREEN_ALONE.findall(run)
+             or any(match[1] == module and match[2] != "0" for match in checkpoint_gate.GATE_RED.finditer(run))
+             or (module.startswith("select:")
+                 and f"Selection failed for {module.removeprefix('select:')}" in run.splitlines()))
+    ]
+    if len(matching) == 1:
+        return matching[0]
+    tips = {tip for tip, _ in matching}
+    if not tested_tip and len(tips) == 1:
+        tested_tip, = tips
+    return tested_tip, ""
+
+
+def _blocking_owner(module: str, tip: str, group_id: str, members: staff.StaffSnapshot) -> staff.StaffId:
+    from scripts.production import merge_group_record
+
+    group = merge_group_record.load(group_id)
+    showrunner = owner_for(group.pinned.production, members)
+    path = PurePosixPath(module.removeprefix("select:"))
+    if not tip or not path.parts or path.is_absolute() or ".." in path.parts:
+        return showrunner.id
+    if path.suffix != ".py" and not module.startswith("select:"):
+        return showrunner.id
+    if path.suffix == ".py" and not module.startswith(("scripts/", "select:")):
+        path = PurePosixPath("scripts") / path
+    checkout = read_production(showrunner).checkout
+    blob = local_git(checkout, "cat-file", "-t", f"{tip}:{path}")
+    if blob.returncode or blob.stdout.strip() != "blob":
+        return showrunner.id
+    history = local_git(checkout, "--literal-pathspecs", "log", "-1", "--first-parent", "--format=%H %P",
+                        tip, "--", str(path))
+    if history.returncode or not history.stdout.strip():
+        return showrunner.id
+    merge, *parents = history.stdout.split()
+    units = staff.active(members, "unit")
+    producer = change_review.merge_producer(merge)
+    if isinstance(producer, str) and any(unit.id == producer for unit in units):
+        return producer
+
+    sources = {merge, *parents[1:]}
+    names = {member.row.unit for member in group.members if member.row.commit in sources}
+    if len(names) == 1:
+        matches = [unit for unit in units if unit.name in names]
+        local = [unit for unit in matches if unit.reports_to(showrunner.id)]
+        owners = local or matches
+        if len(owners) == 1:
+            return owners[0].id
+    return showrunner.id
+
+
+def _blocking_under_load(module: str, output: str) -> bool:
+    if (checkpoint_gate.GATE_GREEN_ALONE.findall(output) != [module]
+            or any(match[2] != "0" and (match[1] != module or " rerun alone " in match[0])
+                   for match in checkpoint_gate.GATE_RED.finditer(output))
+            or re.search(r"^\w+_EXIT=[1-9-]", output, re.MULTILINE)):
+        return False
+    for run in re.split(r"(?=^Runner: )|^\w+_EXIT=\d+$", output, flags=re.MULTILINE):
+        if checkpoint_gate.GATE_GREEN_ALONE.search(run):
+            capacity = re.match(r"Runner: \d+ modules, whole machine, ([1-9]\d*) CPUs$", run, re.MULTILINE)
+            load = re.search(r"^One-minute load: start=\d+\.\d+ max=(\d+\.\d+) end=\d+\.\d+$", run, re.MULTILINE)
+            return capacity is not None and load is not None and float(load[1]) > int(capacity[1])
+    return False
+
+
+def file_blocking(module: str, log: Path, group_id: str, cause: BlockingCause, *,
+                  tested_tip: str = "") -> FiledBlockingItem:
+    """File a blocking Bug or add the log to the open Bug for this failure.
+
+    Supply the tested tip when different tips in the log report the same failure.
+    """
+    from scripts.production import record_store, the_list
+
+    source = f"merge blocking {cause}"
+    description = f"Test {module} failed in a merge group."
+    evidence = f"Group {group_id}. Test log {log}."
+    with record_store.list_destination_lock():
+        for row in the_list.scan_list_records():
+            item = row.item
+            if item.state is the_list.ItemState.CLOSED or not item.log:
+                continue
+            added = item.log[0]
+            if (added.source != source or not isinstance(added.what, the_list.FieldChange)
+                    or added.what.fields.get("description") != description):
+                continue
+            if evidence not in item.evidence.splitlines():
+                try:
+                    # Append under the List edit lock to keep any other evidence.
+                    _ = the_list._update(row.keeper, item.id, {}, source=source, schedule_edits={},  # pyright: ignore[reportPrivateUsage]
+                                         add_evidence=evidence)
+                except the_list.ListError:
+                    if the_list.load(row.keeper, item.id).state is not the_list.ItemState.CLOSED:
+                        raise
+                    continue
+            return FiledBlockingItem(row.destination)
+
+        try:
+            output = log.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            output = ""
+        tip, run = _blocking_run(module, output, tested_tip)
+        members = staff.snapshot()
+        owner = _blocking_owner(module, tip, group_id, members)
+        route = the_list.report_route(owner, members)
+        if cause is BlockingCause.MAIN_RED:
+            title = f"Main fails {module}"
+        else:
+            failure = "under load" if _blocking_under_load(module, run) else "intermittently"
+            title = f"Test {module} fails {failure}"
+        item = the_list.add(route.keeper, title, owner=owner, source=source, changes={
+            "item_type": the_list.ItemType.BUG, "tags": (the_list.Tag("merge blocking"),),
+            "producer": route.producer, "unit": route.unit, "description": description, "evidence": evidence,
+        })
+        return FiledBlockingItem(ListDestination(route.keeper, item.number))
 
 
 def main_red(command: Sequence[str], probe: subprocess.CompletedProcess[str], modules: frozenset[str]) -> MainRed | None:

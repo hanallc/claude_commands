@@ -1,17 +1,23 @@
 """Check how checkpoint merges handle reds that also occur on the base."""
 from __future__ import annotations
 
+import io
 import json
+import os
 import subprocess
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
-from typing import final
+from typing import final, override
 from unittest.mock import patch
 
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
-from scripts.production import checkpoint_gate, merge_checkpoint, staff
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import checkpoint_gate, land_queue, merge_bisect, merge_checkpoint, merge_group_record, showrunners, staff, the_list
+from scripts.production.investigation import ListDestination
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, configure_test_environment
 from scripts.production.production_doc import ProductionDocument
+from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import new_item
 
 MERGE_TEST = "- **Merge tests:** `verify.sh test cargo-tile`"
@@ -39,6 +45,197 @@ class RedNameTests(unittest.TestCase):
     def test_a_gate_command_narrows_with_module_options(self) -> None:
         self.assertEqual(checkpoint_gate.only_tests(GATE, frozenset({"lib/test_b.py", "hooks/test_a.py"})),
                          [*GATE, "--module", "hooks/test_a.py", "--module", "lib/test_b.py"])
+
+
+@final
+class BlockingItemTests(MergeCheckpointFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, {
+            "GATE_STATE_DIR": str(self.state),
+            "HOME": str(self.root / "list-home"),
+            "REVIEW_LINKS_ROOT": str(self.root / "links"),
+            "UNIT_HISTORY_DIR": str(self.root / "history"),
+        }))
+        keeper = fixture_member("producer", name="list-keeper")
+        _ = write_config_fixture(self.root / "console.conf", f"page.list.owner={keeper.id}\n")
+
+    def _group(self, commit: str) -> merge_group_record.GroupRecord:
+        main = self.git("rev-parse", "main")
+        row = land_queue.BatchCommit("alpha", "phase", commit)
+        member = merge_group_record.Member(row, f"alpha phase {commit}", "L100", "Change", "producer", commit)
+        return merge_group_record.create((member,), merge_group_record.Pinned("production", "example", {}, main, main))
+
+    def test_main_red_files_one_item_and_reuses_it_for_a_second_group(self) -> None:
+        module = "lib/test_main.py"
+        first_group = self._group("a" * 40)
+        second_group = self._group("b" * 40)
+        first_log = self.root / "first.log"
+        second_log = self.root / "second.log"
+        for log in (first_log, second_log):
+            _ = log.write_text(f"--- {module} exit=1 ---\n", encoding="utf-8")
+        cause = merge_checkpoint.BlockingCause.MAIN_RED
+        first = merge_checkpoint.file_blocking(module, first_log, first_group.group_id, cause)
+        row, = the_list.scan_list_records()
+        self.assertEqual(first, land_queue.FiledBlockingItem(row.destination))
+        self.assertEqual(row.item.title, f"Main fails {module}")
+        self.assertIs(row.item.item_type, the_list.ItemType.BUG)
+        self.assertIn(the_list.Tag("merge blocking"), row.item.tags)
+        self.assertEqual(row.item.owner, showrunners.owner_for("example").id)
+
+        second = merge_checkpoint.file_blocking(module, second_log, second_group.group_id, cause)
+        updated, = the_list.scan_list_records()
+        self.assertEqual(second, first)
+        self.assertEqual(updated.destination, first.destination)
+        self.assertIn(str(first_log), updated.item.evidence)
+        self.assertIn(str(second_log), updated.item.evidence)
+
+    def test_main_red_filing_retry_keeps_the_main_red_title(self) -> None:
+        module = "lib/test_main.py"
+        commit = "a" * 40
+        group = self._group(commit)
+        log = self.root / "main.log"
+        _ = log.write_text(f"--- {module} exit=1 ---\n", encoding="utf-8")
+        label = "builds main-red"
+        land_queue.add(label, batch="", commits=[commit], first=False, before=None)
+        with redirect_stdout(io.StringIO()):
+            land_queue.hold_filing_failure([label], module, "merge", cause=land_queue.BlockingCause.MAIN_RED,
+                                          group_id=group.group_id, log=log)
+
+        self.assertEqual(land_queue.take_next(retry_filing=merge_checkpoint.file_blocking), "")
+        row, = the_list.scan_list_records()
+        self.assertEqual(row.item.title, f"Main fails {module}")
+
+    def test_filing_retries_for_two_groups_add_both_logs_to_one_item(self) -> None:
+        module = "lib/test_shared.py"
+        cause = land_queue.BlockingCause.INTERMITTENT
+        evidence: list[str] = []
+        for name, commit in (("first", "a" * 40), ("second", "b" * 40)):
+            group = self._group(commit)
+            log = self.root / f"{name}.log"
+            _ = log.write_text(f"--- {module} exit=1 ---\n", encoding="utf-8")
+            label = f"builds {name}"
+            land_queue.add(label, batch="", commits=[commit], first=False, before=None)
+            with redirect_stdout(io.StringIO()):
+                land_queue.hold_filing_failure([label], module, "merge", cause=cause, group_id=group.group_id, log=log)
+            evidence.append(f"Group {group.group_id}. Test log {log}.")
+
+        self.assertEqual(land_queue.take_next(retry_filing=merge_checkpoint.file_blocking), "")
+        filed, = the_list.scan_list_records()
+        self.assertEqual(filed.item.evidence.splitlines(), evidence)
+        rows = land_queue.read_items()
+        assert not isinstance(rows, land_queue.NoLine)
+        reference = f"{filed.keeper}/{filed.item.id}"
+        self.assertEqual([(row["label"], row.get("held_on")) for row in rows],
+                         [("builds first", [reference]), ("builds second", [reference])])
+
+    def test_reused_item_keeps_its_former_list_when_the_current_list_has_the_same_number(self) -> None:
+        module = "lib/test_main.py"
+        group = self._group("a" * 40)
+        log = self.root / "main.log"
+        _ = log.write_text(f"--- {module} exit=1 ---\n", encoding="utf-8")
+        cause = merge_checkpoint.BlockingCause.MAIN_RED
+        first = merge_checkpoint.file_blocking(module, log, group.group_id, cause)
+        current = first.destination.keeper
+        former = staff.StaffId("former-keeper")
+        number = first.destination.number
+        item_id = f"L{number}"
+        current_file = the_list.folder(current) / f"{item_id}.md"
+        open_item = current_file.read_bytes()
+        _ = the_list.close(current, item_id, "The test passes.", source="test")
+        former_folder = the_list.folder(former)
+        former_folder.mkdir(parents=True)
+        _ = (former_folder / current_file.name).write_bytes(open_item)
+
+        later_log = self.root / "later.log"
+        _ = later_log.write_text(f"--- {module} exit=1 ---\n", encoding="utf-8")
+        reused = merge_checkpoint.file_blocking(module, later_log, group.group_id, cause)
+        self.assertEqual(reused, land_queue.FiledBlockingItem(ListDestination(former, number)))
+        self.assertIn(str(later_log), the_list.load(former, item_id).evidence)
+        self.assertNotIn(str(later_log), the_list.load(current, item_id).evidence)
+
+    def test_an_unexplained_failure_files_an_intermittent_item(self) -> None:
+        module = "lib/test_unexplained.py"
+        commit = "a" * 40
+        group = self._group(commit)
+        main = group.pinned.main_commit
+        command = merge_bisect.CommandId(".", tuple(GATE))
+        entry = merge_bisect.LedgerEntry(f"{group.group_id}/s1", merge_bisect.Purpose.SUBSET, (commit,),
+                                       main, main, commit, "c" * 40, command, 1,
+                                       merge_bisect.Failed(frozenset({module})))
+        event = merge_bisect.EventResult(entry, module, merge_bisect.EventState.UNEXPLAINED)
+        log = self.root / "group.log"
+        _ = log.write_text(f"--- {module} exit=1 ---\n", encoding="utf-8")
+        filed = merge_checkpoint.file_blocking(event.name, log, group.group_id, merge_checkpoint.BlockingCause.INTERMITTENT)
+        row, = the_list.scan_list_records()
+        self.assertEqual(row.destination, filed.destination)
+        self.assertEqual(row.item.title, f"Test {module} fails intermittently")
+        self.assertIn(str(log), row.item.evidence)
+
+    def test_only_measured_load_labels_a_retry_as_under_load(self) -> None:
+        group = self._group("a" * 40)
+        for name, peak, failure in (("idle", "0.31", "intermittently"), ("busy", "12.90", "under load")):
+            with self.subTest(name=name):
+                module = f"lib/test_{name}.py"
+                log = self.root / f"{name}.log"
+                _ = log.write_text("Runner: 1 modules, whole machine, 8 CPUs\n"
+                                   + f"--- {module} exit=1 ---\n--- end module failure ---\n"
+                                   + f"--- {module} passed on rerun alone; first run exit=1 ---\n"
+                                   + "Gate tests: 1.00s; at most 8 modules at once; peak memory: 0.100 GiB\n"
+                                   + f"One-minute load: start=0.10 max={peak} end=0.20\nmerge_test_1_EXIT=0\n",
+                                   encoding="utf-8")
+                filed = merge_checkpoint.file_blocking(module, log, group.group_id, merge_checkpoint.BlockingCause.INTERMITTENT)
+                row = next(row for row in the_list.scan_list_records() if row.destination == filed.destination)
+                self.assertEqual(row.item.title, f"Test {module} fails {failure}")
+
+    def test_a_test_added_by_a_pending_row_uses_that_rows_unit(self) -> None:
+        module = "lib/test_added.py"
+        path = f"scripts/{module}"
+        commit = self.checkpoint(path, "# New test.\n", push=False)
+        group = self._group(commit)
+        gate_checkout = self.root / "private-gate"
+        base = group.pinned.start_tip
+        _ = self.git("worktree", "add", "--detach", str(gate_checkout), base)
+        log = self.root / "group.log"
+        run = merge_bisect.Run(merge_bisect.Purpose.SUBSET, base, (commit,))
+        command_result = subprocess.CompletedProcess(GATE, 0, f"--- {module} passed on rerun alone; first run exit=1 ---\n", "")
+        with patch.object(checkpoint_gate, "run_test_command", return_value=command_result):
+            result = merge_checkpoint.run_tree(run, frozenset({path}), gate_checkout, merge_tests=(tuple(GATE),), log=log)
+        assert isinstance(result, merge_bisect.GateResult)
+        self.assertIn(module, {name for _, name in result.retried}, log.read_text(encoding="utf-8"))
+        filed = merge_checkpoint.file_blocking(module, log, group.group_id, merge_checkpoint.BlockingCause.INTERMITTENT)
+        row, = the_list.scan_list_records()
+        showrunner = showrunners.owner_for("example")
+        unit, = (unit for unit in staff.snapshot().find(kind="unit", parent=showrunner.id) if unit.name == "alpha")
+        self.assertEqual((row.destination, row.item.owner, row.item.unit), (filed.destination, unit.id, unit.name))
+
+    def test_an_earlier_failure_in_a_shared_log_uses_its_tested_tip(self) -> None:
+        module = "lib/test_earlier.py"
+        path = f"scripts/{module}"
+        commit = self.checkpoint(path, "# New test.\n", push=False)
+        group = self._group(commit)
+        base = group.pinned.start_tip
+        gate_checkout = self.root / "private-gate"
+        _ = self.git("worktree", "add", "--detach", str(gate_checkout), base)
+        log = self.root / "group.log"
+        subset = merge_bisect.Run(merge_bisect.Purpose.SUBSET, base, (commit,))
+        main = merge_bisect.Run(merge_bisect.Purpose.MAIN, base, ())
+        red = subprocess.CompletedProcess(GATE, 1, f"--- {module} exit=1 ---\n", "")
+        green = subprocess.CompletedProcess(GATE, 0, "", "")
+        with patch.object(checkpoint_gate, "run_test_command", side_effect=(red, green)):
+            failed = merge_checkpoint.run_tree(subset, frozenset({path}), gate_checkout, merge_tests=(tuple(GATE),), log=log)
+            later = merge_checkpoint.run_tree(main, frozenset({path}), gate_checkout, merge_tests=(tuple(GATE),), log=log)
+        assert isinstance(failed, merge_bisect.GateResult) and isinstance(later, merge_bisect.GateResult)
+        self.assertIn(merge_bisect.Failed(frozenset({module})), failed.results.values())
+        self.assertTrue(later.green)
+        self.assertNotEqual(failed.commit, later.commit)
+
+        filed = merge_checkpoint.file_blocking(module, log, group.group_id, merge_checkpoint.BlockingCause.INTERMITTENT)
+        item = the_list.load(filed.destination.keeper, f"L{filed.destination.number}")
+        showrunner = showrunners.owner_for("example")
+        unit, = (unit for unit in staff.snapshot().find(kind="unit", parent=showrunner.id) if unit.name == "alpha")
+        self.assertEqual((item.owner, item.unit), (unit.id, unit.name))
 
 
 @final

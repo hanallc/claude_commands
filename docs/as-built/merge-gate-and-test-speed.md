@@ -1412,6 +1412,26 @@ Concurrent refill tests release on observed lock contention and check committed 
 The gate's main promotion takes the [shared main push lock](repair-rounds.md#shared-main-push-lock) after its hold and release waits.
 It releases the lock after the local main push and before the Mac pull.
 
+#### Blocking List items
+
+`file_blocking` files a Bug for an intermittent failure or a red test on main.
+It records the failed test, the group, and the gate log.
+It reuses an open Bug for the same test and cause and adds the new log.
+It assigns the Bug to the unit that last changed the module file when the merge record identifies an active unit.
+The merge showrunner owns the Bug when the module has no known owner.
+The title uses `under load` when the gate log shows a parallel run with one failure that passed its internal retry.
+The `merge blocking` List tag identifies these Bugs.
+
+The merge group rules require a Bug for every intermittent failure, even when the rerun passes and the change can merge.
+Keep the test in the gate.
+A failure that does not reproduce by itself leaves other merges eligible.
+A test that fails on main holds every pending row in the group.
+Release a held row only after every blocking item closes.
+A fix for an open blocking item goes ahead of ordinary rows, after fixes already in the line.
+If filing fails, hold the row and notify the merge unit.
+Retry filing on the next claim.
+Phase 5 connects filing and holds to the batch gate.
+
 ### Small fixes on main
 
 `commands/unit/fast_track.md` defines the fast-track exception for small fixes.
