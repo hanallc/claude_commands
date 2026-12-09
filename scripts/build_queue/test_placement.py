@@ -683,7 +683,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                 assert isinstance(reply, wire.LocalPlacementGranted), reply
                 self.assertEqual(reply.assignment.destination, local.destination)
 
-    def test_an_aws_grant_records_the_natedev_memory_wait(self) -> None:
+    def test_an_aws_grant_records_aws_first_when_natedev_is_low_on_memory(self) -> None:
         with (PlacementFixture() as fixture,
               mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
             _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
@@ -702,9 +702,9 @@ class AwsGatePlacementTests(unittest.TestCase):
             saved = fixture.server.assignments[fixture.server.current_assignments[request.episode]]
             reasons = memory_feed.gate_target_reasons(targets, saved.placement_candidates, targets.names,
                                                       running=assignment.destination.target)
-            self.assertIn("natedev: free memory", reasons)
+            self.assertIn("natedev: Claude gates go to AWS first", reasons)
 
-    def test_an_aws_grant_records_the_guest_taken_in_the_same_pass(self) -> None:
+    def test_an_aws_grant_records_aws_first_when_the_guest_is_busy(self) -> None:
         with (PlacementFixture() as fixture,
               mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
             _ = mac_linux_fixture(fixture)
@@ -730,9 +730,9 @@ class AwsGatePlacementTests(unittest.TestCase):
             self.assertEqual(saved.assignment.destination.target, "claude-aws")
             reasons = memory_feed.gate_target_reasons(targets, saved.placement_candidates, targets.names,
                                                        running=saved.assignment.destination.target)
-            self.assertIn("mac-linux: the target is busy", reasons)
+            self.assertIn("mac-linux: Claude gates go to AWS first", reasons)
 
-    def test_a_natedev_grant_records_the_aws_daily_limit(self) -> None:
+    def test_the_aws_daily_limit_keeps_a_default_gate_waiting(self) -> None:
         with (PlacementFixture() as fixture,
               mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
             request = aws_gate_request(fixture, daily_room=False)
@@ -742,10 +742,10 @@ class AwsGatePlacementTests(unittest.TestCase):
                 identity=replace(request.identity, gate_targets=targets),
                 constraints=replace(request.constraints, candidates=(local_candidate(fixture), *request.constraints.candidates)))
             reply, = fixture.server.handle_request(request)
-            assert isinstance(reply, wire.LocalPlacementGranted), reply
-            saved = fixture.server.assignments[fixture.server.current_assignments[request.episode]]
-            reasons = memory_feed.gate_target_reasons(targets, saved.placement_candidates, targets.names, running="natedev")
+            assert isinstance(reply, wire.PlacementWait), reply
+            reasons = memory_feed.gate_target_reasons(targets, reply.eligibility, targets.names)
             self.assertIn("aws: the daily spending limit is reached", reasons)
+            self.assertIn("natedev: Claude gates go to AWS first", reasons)
 
     def test_a_cost_file_change_waits_for_a_new_check_and_never_excludes_aws(self) -> None:
         """A changed cost file gives no answer. The queue starts one new check each waiting pass."""
@@ -1084,7 +1084,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                 assert isinstance(again, wire.DispatchStatus), again
                 self.assertEqual(again.retry, placement.DoNotRetry(reason))
 
-    def test_aws_declines_keep_the_place_until_a_backup_opens(self) -> None:
+    def test_aws_declines_keep_the_place_until_aws_is_off_and_a_lane_opens(self) -> None:
         cases: tuple[tuple[placement.DeclineKind, str], ...] = (
             ("aws_closed", "The AWS scaler is off"),
             ("aws_closed", "The Spot interruption retry limit is reached"),
@@ -1117,8 +1117,8 @@ class AwsGatePlacementTests(unittest.TestCase):
                 row = next(row for row in view.reading.view.waiting if row.pid == request.owner.pid)
                 reasons = memory_feed.waiting_candidate_reasons(row)
                 self.assertIn(reason, reasons)
-                self.assertIn("mac-linux: the guest is off", reasons)
-                self.assertIn("natedev: repository lane is closed", reasons)
+                self.assertIn("mac-linux: Claude gates go to AWS first", reasons)
+                self.assertIn("natedev: Claude gates go to AWS first", reasons)
 
                 with self.subTest(scaler_switch="off"):
                     _ = write_config_fixture(registry, "enabled.claude-aws=off\n")
@@ -1129,9 +1129,16 @@ class AwsGatePlacementTests(unittest.TestCase):
                     row = next(row for row in view.reading.view.waiting if row.pid == request.owner.pid)
                     reasons = memory_feed.waiting_candidate_reasons(row)
                     self.assertIn("claude-aws: the target is off", reasons)
+                    self.assertIn("mac-linux: the guest is off", reasons)
+                    self.assertIn("natedev: repository lane is closed", reasons)
                     self.assertNotIn(reason, reasons)
                 _ = write_config_fixture(registry, "enabled.claude-aws=on\n")
                 _ = write_config_fixture(registry, "lanes.natedev.claude_commands=1\n")
+                waiting, = fixture.server.handle_request(request)
+                assert isinstance(waiting, wire.PlacementWait), waiting
+                self.assertEqual(waiting.since, request.since)
+
+                _ = write_config_fixture(registry, "enabled.claude-aws=off\n")
                 reply, = fixture.server.handle_request(request)
                 assert isinstance(reply, wire.LocalPlacementGranted), reply
                 self.assertEqual(reply.assignment.destination, local_candidate(fixture).destination)
@@ -1140,7 +1147,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                 saved = fixture.server.assignments[fixture.server.current_assignments[request.episode]]
                 scaler = next(candidate for candidate in saved.placement_candidates
                               if candidate.destination == assignment.destination)
-                self.assertEqual(scaler.eligibility, placement.TemporaryExclusion(reason))
+                self.assertEqual(scaler.eligibility, placement.TemporaryExclusion("the target is off"))
 
     def test_the_gate_process_sends_the_decline_kind(self) -> None:
         kinds: tuple[placement.DeclineKind, ...] = ("temporary", "aws_closed", "run_ends")
