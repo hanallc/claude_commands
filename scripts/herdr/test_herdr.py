@@ -626,25 +626,27 @@ class NativePaneSessionTests(StaffTestCase):
                     self.assertIn("legacy launch publication is unavailable:", errors.getvalue())
                     self.assertIn(failure, errors.getvalue())
                     self.assertIn("; launch continues\n", errors.getvalue())
-                elif source in {"fresh", "fresh-worker"} and not report:
-                    self.assertEqual(errors.getvalue(), "herdr codex-worker:w1:p1: pane is starting; pane retained\n")
-                    self.assertNotIn("anomaly", errors.getvalue())
                 else:
                     self.assertEqual(errors.getvalue(), "")
 
     def test_pending_session_exception_refuses_the_opening_prompt(self) -> None:
         client = herdr.Herdr("agents")
-        with (patch.object(client, "start_command", return_value=subprocess.CompletedProcess[str]([], 0, "", "")),
-              patch.object(client, "codex_launch", side_effect=herdr.CodexSessionPending("session is pending")),
-              patch.object(client, "submit_opening_prompt") as submit,
-              patch.object(pane_launch, "write") as publish,
-              redirect_stderr(io.StringIO()) as notes):
-            outcome = client.start_agent("worker", "w1:p1", "codex", [], herdr.OpeningPrompt("continue"), 1_000)
-        self.assertIsInstance(outcome, herdr.PromptNotSubmitted)
-        self.assertEqual(cast(herdr.PromptNotSubmitted, outcome).state, "not_sent")
-        self.assertEqual(notes.getvalue(), "herdr worker:w1:p1: pane is starting; pane retained\n")
-        submit.assert_not_called()
-        publish.assert_not_called()
+        for pending, warning in (
+            (herdr.CodexSessionPending("session is pending"), "herdr worker:w1:p1: pane is starting; pane retained\n"),
+            (herdr.CodexPaneStarting(herdr.StartingCodexPane(998070)), ""),
+        ):
+            with (self.subTest(pending=type(pending)),
+                  patch.object(client, "start_command", return_value=subprocess.CompletedProcess[str]([], 0, "", "")),
+                  patch.object(client, "codex_launch", side_effect=pending),
+                  patch.object(client, "submit_opening_prompt") as submit,
+                  patch.object(pane_launch, "write") as publish,
+                  redirect_stderr(io.StringIO()) as notes):
+                outcome = client.start_agent("worker", "w1:p1", "codex", [], herdr.OpeningPrompt("continue"), 1_000)
+                self.assertIsInstance(outcome, herdr.PromptNotSubmitted)
+                self.assertEqual(cast(herdr.PromptNotSubmitted, outcome).state, "not_sent")
+                self.assertEqual(notes.getvalue(), warning)
+                submit.assert_not_called()
+                publish.assert_not_called()
 
     def test_codex_launch_removes_retired_identity_before_retaining_the_launch(self) -> None:
         identity = fixture_runtime_id("clean-codex-launch")
@@ -5198,6 +5200,44 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(scan.unknown, [herdr.UnknownPane("w1:p1", "w1:t1", reason)])
         self.assertIn(reason, errors.getvalue())
 
+    def test_mac_layout_scan_warns_after_the_worker_start_limit_if_ps_cannot_read_argv(self) -> None:
+        configuration = self.root / "configuration"
+        _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\n")
+        _ = write_config_fixture(configuration / "direct.conf", "pane_agent_start_seconds=90\n")
+        pid = 992001
+        client = self.herdr
+        pane: dict[str, object] = {"pane_id": "p2", "tab_id": "t1", "terminal_id": "terminal-2"}
+        reply = {"process_info": {"shell_pid": 992000, "foreground_process_group_id": pid,
+                                 "foreground_processes": [{"pid": pid, "argv": ["claude"]}]}}
+        info = DARWIN_BSD_INFO()
+        info.pbi_pgid = pid
+        info.pbi_start_tvsec = 100
+
+        def run(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            if argv[1:] == ["-o", "lstart=,tty=", "-p", str(pid)]:
+                return subprocess.CompletedProcess(argv, 0, NATIVE_PROCESS_START + " ttys001\n", "")
+            self.assertEqual(argv[1:], ["-o", "command=", "-p", str(pid)])
+            return subprocess.CompletedProcess(argv, 0, "(claude)\n", "")
+
+        with (patch.dict(os.environ, {**config_environment(configuration), "HERDR_PLATFORM": "darwin",
+                                     "HERDR_PANE_RECORD_DIR": str(self.root / "launch-records")}),
+              patch.object(herdr, "_darwin_process_bsd_info", return_value=info),
+              patch.object(herdr, "run_program", side_effect=run),
+              patch.object(client, "result", return_value=reply),
+              patch.object(time, "time", return_value=100) as clock,
+              herdr._record_worker_start(client.session, "terminal-2", "claude", 90_000),  # pyright: ignore[reportPrivateUsage]
+              herdr.pane_evidence_run(), redirect_stderr(io.StringIO()) as errors):
+            record = staff.StaffSnapshot(())
+            clock.return_value = 130
+            scan = client.scan_row_panes(record, [pane])
+            self.assertEqual(scan, herdr.RowPaneScan({}, [herdr.UnknownPane("p2", "t1", "starting", starting=True)]))
+            self.assertEqual(errors.getvalue(), "")
+            clock.return_value = 190
+            scan = client.scan_row_panes(record, [pane])
+        reason = f"process {pid}: arguments are unreadable"
+        self.assertEqual(scan, herdr.RowPaneScan({}, [herdr.UnknownPane("p2", "t1", reason)]))
+        self.assertIn(reason, errors.getvalue())
+
     def test_process_birth_names_an_exited_process_as_changing(self) -> None:
         for case, present, expected in (("exited", False, herdr.NativeRegistryChanging),
                                         ("unreadable", True, ValueError)):
@@ -9073,11 +9113,17 @@ class RowTabTests(StaffTestCase):
                     read_native.assert_not_called()
 
     def test_codex_row_retries_the_pid_without_arguments_and_checks_its_generation(self) -> None:
+        self.assert_codex_row_retry("codex", "another foreground Codex process has no arguments")
+
+    def test_codex_row_retries_the_node_descendant_without_arguments(self) -> None:
+        self.assert_codex_row_retry("node", "a foreground Node process has no arguments")
+
+    def assert_codex_row_retry(self, name: str, reason: str) -> None:
         pane: dict[str, object] = dict(self.client.tabs[2])
         current = self.rows["worker"].current_session
         native = herdr.NativeAgentProcess(herdr.PaneSessionReport(current), "fixture-start", {})
         leader, child, shell = 991002, 991003, 990002
-        first = {"pid": child, "name": "codex"}
+        first = {"pid": child, "name": name}
         second = {"pid": child, "name": "tool", "argv": ["tool"]}
         owner = {"pid": leader, "name": "codex", "argv": ["codex"]}
         proc = self.root / "proc"
@@ -9089,10 +9135,10 @@ class RowTabTests(StaffTestCase):
             return {"process_info": {"shell_pid": shell, "foreground_process_group_id": leader,
                                     "foreground_processes": [owner, process]}}
 
+        ticks = os.sysconf("SC_CLK_TCK")
+        before = f"{child} ({name}) S {leader} {leader} {shell} 0 {leader} " + "0 " * 13
         for fresh, start in ((second, 100), (second, 101), (first, 100)):
             with self.subTest(fresh=fresh, start=start):
-                ticks = os.sysconf("SC_CLK_TCK")
-                before = f"{child} (codex) S {leader} {leader} {shell} 0 {leader} " + "0 " * 13
                 _ = state.write_text(before + str(100 * ticks))
                 def reads(*_arguments: str) -> dict[str, object]:
                     if queries.call_count == 1:
@@ -9111,7 +9157,7 @@ class RowTabTests(StaffTestCase):
                     read_native.assert_not_called()
                 elif fresh is first:
                     self.assertFalse(scan.found)
-                    self.assertIn("another foreground Codex process has no arguments", errors.getvalue())
+                    self.assertIn(reason, errors.getvalue())
                     read_native.assert_not_called()
                 else:
                     self.assertEqual(scan, herdr.RowPaneScan({self.rows["worker"].id: [pane]}, []))

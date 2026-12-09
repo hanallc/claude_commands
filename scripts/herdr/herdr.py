@@ -221,6 +221,14 @@ class _NativeRegistryMissing(NativeRegistryUnavailable):
         self.pid: int = pid
 
 
+class _ClaudeEnvironmentUnavailable(HerdrFailure):
+    """The Mac could not read the Claude process environment."""
+
+    def __init__(self, pid: int, error: Exception) -> None:
+        super().__init__(str(error), error.code if isinstance(error, HerdrFailure) else "")
+        self.pid: int = pid
+
+
 class _DarwinProcessGone(HerdrFailure):
     """An empty failed ps read was confirmed by the pid no longer existing."""
 
@@ -1689,6 +1697,7 @@ class PaneSessionsStarting(Enum):
     CODEX_IDENTITY = "Codex has no current session identity"
     AGENT_ARGUMENTS = "a new agent process has no readable arguments"
     CLAUDE_REGISTRY = "a new Claude process has no registry record"
+    CLAUDE_ENVIRONMENT = "a new Claude process has no readable environment"
 
 
 @dataclass(frozen=True)
@@ -2565,14 +2574,15 @@ class Herdr:
                         reader = info if isinstance(info, _PaneProcessInfo) else self._pane_process_info(info, identity, math.inf)
                         observed = self._retry_row_pane_session(pane, reader, error)
                 except HerdrFailure as error:
-                    missing = error.__cause__
-                    if not isinstance(missing, _NativeRegistryMissing):
+                    missing = error if isinstance(error, _ClaudeEnvironmentUnavailable) else error.__cause__
+                    if not isinstance(missing, (_NativeRegistryMissing, _ClaudeEnvironmentUnavailable)):
                         raise
                     start = _foreground_start(missing.pid, shell, foreground)
                     if not isinstance(start, _ForegroundStart) or not self._within_pane_start(
                             pane, "claude", missing.pid, start):
                         raise
-                    observed = PaneSessionsStarting.CLAUDE_REGISTRY
+                    observed = (PaneSessionsStarting.CLAUDE_REGISTRY if isinstance(missing, _NativeRegistryMissing)
+                                else PaneSessionsStarting.CLAUDE_ENVIRONMENT)
                 if isinstance(observed, (PaneSessionsStarting, PaneSessionsChanging)):
                     if (snapshot := _pane_observations.get()) is not None:
                         _ = snapshot.replies.pop((self.session, arguments), None)
@@ -3151,7 +3161,7 @@ class Herdr:
                 directory = pane_launch.record_directory()
                 pane_launch.write(directory / f"{self.session}.json", entry, sources=tuple(directory.glob("*.json")))
             except (CodexPaneStarting, CodexSessionPending) as error:
-                if isinstance(error, CodexPaneStarting) or isinstance(opening, OpeningPrompt):
+                if isinstance(error, CodexSessionPending) and isinstance(opening, OpeningPrompt):
                     print(f"herdr {name}:{pane}: pane is starting; pane retained", file=sys.stderr)
                 return (_without_prompt_transport(opening, launched_at, PromptNotSubmitted("pane is starting; prompt retained"))
                         if isinstance(opening, OpeningPrompt) else PromptSubmissionNotRequired())
@@ -4067,12 +4077,14 @@ def _linux_codex_fork_children(codex: Sequence[tuple[dict[str, object], list[str
 
 
 def _codex_foreground(foreground: list[dict[str, object]], process: dict[str, object],
-                      arguments: list[str], *, for_input: bool) -> ProvedCodexForeground:
+                      arguments: list[str], *, for_input: bool) -> ProvedCodexForeground | ForegroundWithoutArgv:
     pid = _foreground_pid(process)
     darwin = _platform() == "darwin"
     proved = {pid}
     states: dict[int, ForegroundProcessState] = {}
     descendants: list[CodexForegroundDescendant] = []
+    unreadable_node: int | None = None
+    unreadable_reason = "a foreground Node process has no arguments"
     for child in foreground:
         if child is process:
             continue
@@ -4105,8 +4117,14 @@ def _codex_foreground(foreground: list[dict[str, object]], process: dict[str, ob
         proved.update(path)
         exited = states[child_pid].exited
         if not exited and program in ("node", "nodejs") and not _foreground_arguments(child):
-            raise HerdrFailure("a foreground Node process has no arguments")
+            if unreadable_node is not None or sum(row.get("pid") == child_pid for row in foreground) != 1:
+                raise HerdrFailure(unreadable_reason)
+            unreadable_node = child_pid
         descendants.append(CodexForegroundDescendant(child_pid, program, exited))
+    if unreadable_node is not None:
+        programs = ", ".join(_foreground_program(row) for row in foreground)
+        return ForegroundWithoutArgv("codex", f"{unreadable_reason}. Foreground programs are {programs}",
+                                     unreadable_node, agent_named=False, owner_pid=pid)
     return ProvedCodexForeground(pid, arguments, process.get("cwd"), tuple(descendants))
 
 
@@ -4191,7 +4209,7 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
         except HerdrFailure as error:
             programs = ", ".join(_foreground_program(process) for process in foreground)
             return UnprovedForegroundOwner("codex", f"{error}. Foreground programs are {programs}")
-        if not for_input:
+        if not for_input or isinstance(owner, ForegroundWithoutArgv):
             return owner
         if owner.descendants:
             shell_pid, _ = _pane_process_ids(info, "target process info")
@@ -5565,7 +5583,12 @@ def native_process(pid: int, kind: str, reported: str | PaneNotRead = PANE_NOT_R
             raise ValueError(place.reason)
         reported = ""
     started = _process_birth(pid)
-    environment = process_environment(pid)
+    try:
+        environment = process_environment(pid)
+    except (HerdrFailure, OSError, subprocess.SubprocessError) as error:
+        if kind != "claude" or _platform() != "darwin" or isinstance(error, (_DarwinProcessGone, ProcessLookupError)):
+            raise
+        raise _ClaudeEnvironmentUnavailable(pid, error) from error
     if kind == "codex":
         identity = codex_launch_identity(pid, reported if isinstance(reported, str) else "")
     elif kind == "claude":
