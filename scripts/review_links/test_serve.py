@@ -40,7 +40,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import partial
-from http.client import HTTPConnection, RemoteDisconnected, parse_headers
+from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -8299,6 +8299,7 @@ addEventListener('DOMContentLoaded', async () => {
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             detail = self.request(f"{studio_page.PAGE_PATH}?{query}")
         self.assertEqual(detail.status, 200, detail.body)
+        self.assertTrue(detail.body.endswith(list_page.STUDIO_DETAIL_END.encode()), detail.body[-100:])
         return detail
 
     def studio_mark_read_fields(self, keeper: staff.StaffId, item: the_list.ListItem) -> dict[str, str]:
@@ -8989,7 +8990,7 @@ addEventListener('DOMContentLoaded', async () => {
                     review_page.ReviewSnapshot,'render',return_value=b'Review') as render:
                 reply = self.request('/console/review.html'+query)
                 self.assertEqual(reply.status, 200)
-                self.assertEqual(reply.body, b'Review')
+                self.assertEqual(reply.body, page_frame.complete_detail(b'Review'))
                 render.assert_called_once_with(show=show)
 
     def test_review_initial_html_falls_back_to_open_for_unavailable_show(self) -> None:
@@ -11750,8 +11751,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn("Use the wide layout.", exchange.answer.text)
 
 
-    def filed_studio_team_question(self) -> tuple[test_review_page.ReviewPageTests, str, list_page.ListRecord]:
-        case = self.review_fixture()
+    def filed_studio_team_question(self, *, changes: int = 0) -> tuple[test_review_page.ReviewPageTests, str, list_page.ListRecord]:
+        case = self.review_fixture(changes=changes)
         key = case.question()
         members = staff.snapshot()
         source = review_page.build_snapshot(case.root).records[key].source
@@ -11816,6 +11817,7 @@ addEventListener('DOMContentLoaded', async () => {
                     path, = parse_qs(saved.query)["at.studio"]
                     response = self.request(path)
                     self.assertEqual(response.status, 200, response.body[-1000:])
+                    self.assertTrue(response.body.endswith(list_page.STUDIO_DETAIL_END.encode()), response.body[-100:])
                     settings = re.search(rb'<div data-card-settings hidden>([^<]+)</div>', response.body)
                     assert settings is not None
                     self.assertEqual(json.loads(html.unescape(settings[1].decode()))["entry"]["key"], key)
@@ -11833,6 +11835,7 @@ addEventListener('DOMContentLoaded', async () => {
         response = self.request(fragment)
         self.assertEqual(self.request(legacy).body, response.body)
         self.assertEqual(response.status, 200, response.body)
+        self.assertTrue(response.body.endswith(list_page.STUDIO_DETAIL_END.encode()), response.body[-100:])
         for part in (b'Both layouts fit the list.', b'Use the compact layout.', b'Use the wide layout.',
                      b'so readers can see the controls.', b'Your words', b'>Answer</button>',
                      b'>Ask question</button>', b'data-later-toggle>Later'):
@@ -11856,6 +11859,77 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
         self.assertEqual(self.request(fragment).status, 404)
+
+    def test_studio_card_bad_query_marks_the_complete_error(self) -> None:
+        reply = self.request(list_page.STUDIO_CARD_PATH + "?body=one&unknown=two")
+        self.assertEqual(reply.status, 400)
+        self.assertEqual(reply.body, page_frame.complete_detail(b"Open the card from Studio."))
+
+    def test_detail_write_failures_log_each_started_response_once(self) -> None:
+        case, question, row = self.filed_studio_team_question(changes=1)
+        change = "page-owner/C1"
+        linked = the_list.add(row.keeper, "Check the linked change", owner=the_list.UnassignedOwner.NATE,
+                              source="nate", changes={})
+        change_review.save_item_link(case.fixture.review_list, "C1", linked.id, case.fixture.production)
+        _ = the_list.link(row.keeper, linked.id, (change,), source="nate")
+        linked_item = f"{row.keeper}/{linked.id}"
+        routes = (
+            (review_page.card_url(change), change),
+            (review_page.card_url(question, studio_question=True), question),
+            (review_page.PAGE_PATH + "?" + urlencode({"body": change, "version": "1"}), change),
+            (list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": change}), change),
+            (list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": question, "item": row.key}), question),
+            (review_page.PAGE_PATH + "?" + urlencode(
+                {"body": question, "view": "studio-inline", "item": row.key}), question),
+            (studio_page.PAGE_PATH + "?" + urlencode({"detail": "1", "item": row.key}), row.key),
+            (studio_page.PAGE_PATH + "?" + urlencode({"change-card": change, "item": linked_item}), change),
+        )
+        attempts: list[tuple[int, int]] = []
+        send = serve.ReviewLinksHandler.send_encoded_response
+        value_errors = (
+            (review_page.card_url(change) + "&write-error=value", change),
+            (review_page.PAGE_PATH + "?version=1", review_page.PAGE_PATH + "?version"),
+            (review_page.PAGE_PATH + "?index=1", review_page.PAGE_PATH + "?index"),
+            (review_page.PAGE_PATH, review_page.PAGE_PATH),
+        )
+        value_error_paths = {path for path, _ in value_errors}
+
+        def disconnect(handler: serve.ReviewLinksHandler, status: int, content: bytes, media: str,
+                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+            attempts.append((status, len(content)))
+            write = handler.wfile.write
+
+            def write_headers(data: bytes) -> int:
+                if data.startswith(b"HTTP/"):
+                    return write(data)
+                if handler.path in value_error_paths:
+                    raise ValueError("The fixture disconnected.")
+                raise BrokenPipeError("The fixture disconnected.")
+
+            with patch.object(handler.wfile, "write", write_headers):
+                send(handler, status, content, media, headers, prepared, cache_gzip=cache_gzip)
+
+        with (patch.object(self.server, "root", case.root),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
+            for path, key in (*routes, *value_errors):
+                with self.subTest(path=path):
+                    attempts.clear()
+                    errors = io.StringIO()
+                    with (patch.object(serve.ReviewLinksHandler, "send_encoded_response", disconnect),
+                          redirect_stderr(errors),
+                          closing(HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)) as connection):
+                        connection.request("GET", path)
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 200, errors.getvalue())
+                        size = int(response.getheader("Content-Length", "0"))
+                        self.assertGreater(size, 0)
+                        with self.assertRaises(IncompleteRead) as failure:
+                            _ = response.read()
+                        self.assertEqual(failure.exception.partial, b"")
+                    self.assertEqual(attempts, [(200, size)])
+                    self.assertEqual(errors.getvalue().count("The fixture disconnected."), 1)
+                    self.assertRegex(errors.getvalue(), re.escape(f"Detail write failed for {key}: render ")
+                                     + r"\d+\.\d{3}" + re.escape(f" s, body {size} bytes: The fixture disconnected."))
 
     def assert_studio_question_message(self, send: Mock, row: list_page.ListRecord, words: str) -> None:
         send.assert_called_once()
@@ -16224,7 +16298,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                                         headers=encoding)
             self.assertEqual(response.status, 200)
             self.assertEqual(response.headers.get("content-encoding"), "gzip")
-            self.assertEqual(gzip.decompress(response.body), footer.encode())
+            self.assertEqual(gzip.decompress(response.body), page_frame.complete_detail(footer.encode()))
             counts.assert_called_once()
 
     def add_list_filter_items(self) -> staff.StaffId:
@@ -16465,7 +16539,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual(fresh.status, 200)
             self.assertEqual(read.call_count, 2)
             self.assertNotEqual(fresh.body, cold.body)
-        self.assertEqual(fresh.body, list_page.render_review_updates(case.root, staff.snapshot(), disk).encode())
+        expected = list_page.render_review_updates(case.root, staff.snapshot(), disk).encode()
+        self.assertEqual(fresh.body, page_frame.complete_detail(expected))
 
     def test_studio_checks_published_review_sources_before_reusing_links(self) -> None:
         case = self.review_fixture(changes=1)

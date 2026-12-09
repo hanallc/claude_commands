@@ -522,6 +522,24 @@ SAVE_TIMEOUT_SCRIPT = r'''function saveTimeoutWords(error,seconds=pageRequestSec
  return error?.name==='TimeoutError' ? 'No answer in '+seconds+' s. The save can still finish.' : '';
 }
 '''
+# The HTML parser discards an incomplete marker start tag.
+STUDIO_DETAIL_END = '<meta data-studio-detail-complete="">'
+DETAIL_END_SCRIPT = '\nconst studioDetailEnd=' + json.dumps(STUDIO_DETAIL_END) + r''';
+function hasDetailEnd(text){return text.endsWith(studioDetailEnd);}
+async function readCompleteDetail(response,unavailable){
+ const text=await response.text();
+ if(!hasDetailEnd(text)) throw new Error(unavailable);
+ return text.slice(0,-studioDetailEnd.length);
+}
+'''
+
+
+def complete_detail(content: bytes) -> bytes:
+    """Mark the end of a complete HTML response."""
+    end = STUDIO_DETAIL_END.encode()
+    return content if content.endswith(end) else content + end
+
+
 TYPING_QUIET_SCRIPT = r'''function pageTypingPause(seconds){
  const quietTime=seconds*1000;
  const textField=field=>field?.isContentEditable ||
