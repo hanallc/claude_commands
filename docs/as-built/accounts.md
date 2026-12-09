@@ -1198,13 +1198,15 @@ These warnings do not appear in Accounts Problems.
 `~/.local/state/accounts/launch_warnings.json` records the first example, first and last capture times, and read count for each warning kind.
 An example includes the fixed warning text and a validated pane or process identifier when one is available.
 Each read counts each kind at most once.
-The first read of a new PST calendar day starts a new count and keeps pending reports.
+The first read of a new day in the user's configured zone starts a new count.
+Pending reports keep their original dates.
 The stream saves each warning under an fcntl lock as it captures it.
-A detached sender reports the first example of each kind to brain once per PST calendar day.
+A detached sender reports the first example of each kind to brain once per calendar day in that zone.
 Each report includes the kind's read count at send time.
 The report shows the first capture time in the user's configured zone with its zone label.
 Delivery or durable acceptance clears a pending report.
 The sender writes failures to `launch_warnings.log` next to the record.
+If a saved time cannot be formatted, the sender keeps that report pending and sends the other reports.
 A read moves a corrupt record to a file with a timestamp and a `.corrupt` suffix.
 
 Account notes use numbered filenames.

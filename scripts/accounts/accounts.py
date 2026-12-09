@@ -7934,7 +7934,7 @@ class LaunchWarningReport:
     text: str
 
 
-_LAUNCH_WARNING_ZONE = timezone(timedelta(hours=-8), "PST")
+_LEGACY_LAUNCH_WARNING_ZONE = timezone(timedelta(hours=-8))
 
 
 def _launch_warning_now() -> datetime:
@@ -7989,13 +7989,16 @@ def _stored_launch_warning_time(text: str, day: date) -> datetime:
     seen_at = _stored_time(text)
     if seen_at is None:
         raise ValueError("invalid launch warning time")
+    if seen_at.date() == day:
+        return seen_at
+    # Older records saved UTC times under a fixed PST date.
     try:
-        pst_day = seen_at.astimezone(_LAUNCH_WARNING_ZONE).date()
+        if (seen_at.utcoffset() == timedelta(0)
+                and seen_at.astimezone(_LEGACY_LAUNCH_WARNING_ZONE).date() == day):
+            return seen_at
     except OverflowError as error:
         raise ValueError("invalid launch warning time") from error
-    if pst_day != day:
-        raise ValueError("launch warning time does not match its PST day")
-    return seen_at
+    raise ValueError("launch warning time does not match its saved day")
 
 
 def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
@@ -8074,9 +8077,9 @@ def _send_launch_warning(report: LaunchWarningReport) -> None:
     raise OSError(failure_detail(result))
 
 
-def _launch_warning_report(key: LaunchWarningReportKey, item: DailyLaunchWarning) -> LaunchWarningReport:
+def _launch_warning_report(key: LaunchWarningReportKey, item: DailyLaunchWarning, zone: tzinfo) -> LaunchWarningReport:
     name = key.kind.name.lower().replace("_", " ")
-    stamp = item.first_seen.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
+    stamp = item.first_seen.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S %Z")
     reads = "read" if item.read_count == 1 else "reads"
     return LaunchWarningReport(key.kind, key.day,
         "accounts to brain: bug to track (Accounts page launch warning, item 483): "
@@ -8088,9 +8091,10 @@ def _launch_warning_report(key: LaunchWarningReportKey, item: DailyLaunchWarning
 def _deliver_launch_warnings(path: Path) -> int:
     """Send pending reports under the inherited sender lock."""
     lock = path.with_suffix(".lock")
-    day = _launch_warning_now().astimezone(_LAUNCH_WARNING_ZONE).date()
     failed = False
     try:
+        zone = user_zone()
+        day = _launch_warning_now().astimezone(zone).date()
         with file_lock.exclusive(lock):
             record = _load_launch_warning_record(path, day)
             pending = [key for key, item in record.warnings.items() if not item.reported]
@@ -8101,8 +8105,8 @@ def _deliver_launch_warnings(path: Path) -> int:
                 if item is None or item.reported:
                     continue
             try:
-                _send_launch_warning(_launch_warning_report(key, item))
-            except (OSError, subprocess.SubprocessError) as error:
+                _send_launch_warning(_launch_warning_report(key, item, zone))
+            except (OSError, OverflowError, subprocess.SubprocessError) as error:
                 _launch_warning_error("could not report to brain", error)
                 failed = True
                 continue
@@ -8148,7 +8152,12 @@ def _load_current_launch_warning_record(path: Path, day: date) -> tuple[LaunchWa
 
 def _record_launch_warning(path: Path, kind: LaunchWarningKind, example: str, seen_at: datetime,
                            counted: set[LaunchWarningReportKey]) -> None:
-    day = seen_at.astimezone(_LAUNCH_WARNING_ZONE).date()
+    local = seen_at.astimezone(user_zone())
+    day = local.date()
+    offset = local.utcoffset()
+    assert offset is not None
+    # Retain the capture day and compare instants across daylight saving changes.
+    seen_at = local.replace(tzinfo=timezone(offset))
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path.with_suffix(".lock")):
         record, _ = _load_current_launch_warning_record(path, day)
@@ -8165,7 +8174,7 @@ def _retry_launch_warning_reports(path: Path) -> None:
         if not path.exists():
             return
         with file_lock.exclusive(path.with_suffix(".lock")):
-            day = _launch_warning_now().astimezone(_LAUNCH_WARNING_ZONE).date()
+            day = _launch_warning_now().astimezone(user_zone()).date()
             record, changed = _load_current_launch_warning_record(path, day)
             if changed:
                 _save_launch_warning_record(path, record)
