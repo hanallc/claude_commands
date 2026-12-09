@@ -109,6 +109,25 @@ def refusal(kind: DeliveryKind, source: str) -> str:
     return f"{kind} {source[:10]} names no List item; nothing was pushed. Fix: {fix}, then send it again"
 
 
+def _require_listed(kind: DeliveryKind, source: str, items: tuple[str, ...]) -> tuple[str, ...]:
+    """Refuse before the merge when a named item is not on the List (Opus read round 2, point 3).
+
+    Without this check the change goes to a new separate item, its entry is not on the named item, and each
+    rerun stops again with no word about the cause.
+    """
+    from scripts.production import the_list
+
+    try:
+        listed = the_list.change_item_records()
+    except (the_list.ListError, OSError) as error:
+        raise MergeRecordRefused(f"{kind} {source[:10]}: the List cannot be read ({error}); nothing was pushed") from error
+    if missing := [item for item in items if item not in listed]:
+        raise MergeRecordRefused(
+            f"{kind} {source[:10]} names {', '.join(missing)}, which is not on the List; nothing was pushed. "
+            + "Fix: name an item that is on the List page, or file the item first, then send it again")
+    return items
+
+
 def _review_lines(messages: Iterable[str]) -> tuple[str, ...]:
     return tuple(line for message in messages for entry in change_review.entries(message)
                  if isinstance(entry, change_review.Visible) for line in (entry.change,))
@@ -152,7 +171,7 @@ def delivery_items(repo: Path, kind: DeliveryKind, source: str, base: str, *, ph
     items = resolve_items(phase, [message for _, _, message in incoming], [subject, *(row[1] for row in incoming)])
     if not items:
         raise MergeRecordRefused(refusal(kind, source))
-    return items
+    return _require_listed(kind, source, items)
 
 
 def record_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge: str, branch: str, *,
@@ -170,6 +189,7 @@ def record_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merg
     items = resolve_items(phase, messages, [subject, *(row[1] for row in incoming)])
     if not items:
         raise MergeRecordRefused(refusal(kind, source))
+    _ = _require_listed(kind, source, items)
     made = datetime.now(UTC).isoformat(timespec="seconds")
     hidden = _no_visible(messages)
     records = tuple(DeliveryRecord(source, item, kind, merge, branch, tuple((sha, line) for sha, line, _ in incoming),
