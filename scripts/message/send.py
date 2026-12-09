@@ -5565,16 +5565,16 @@ def _bound_relay(message: Message, timeout: float, command: list[str], env: dict
 
 
 def _relay_token_login(observed: RelayTransportResponse) -> mac_fallback_token.RelayLogin:
+    from scripts.accounts.accounts import claude_reports_login_expiry
     from scripts.whoami.mac_fallback_token import RelayLogin
 
     events = [as_dict(loads(line)) for line in observed.stdout.splitlines()]
     for event in events:
         if event.get("type") == "assistant" and event.get("error") == "authentication_failed":
             return RelayLogin.FAILED
-        if event.get("type") == "result" and event.get("is_error") is True:
-            message = as_str(event.get("result")).casefold()
-            if message.startswith(("login expired", "login reached its time limit", "api error: 401")):
-                return RelayLogin.FAILED
+        if (event.get("type") == "result" and event.get("is_error") is True
+                and claude_reports_login_expiry(as_str(event.get("result")))):
+            return RelayLogin.FAILED
     if any(event.get("type") == "assistant" and not event.get("error")
            and as_list(as_dict(event.get("message")).get("content")) for event in events):
         return RelayLogin.GOOD

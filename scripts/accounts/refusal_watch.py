@@ -45,6 +45,7 @@ from scripts.whoami.run_out import WEEK
 from scripts.whoami.quota_alert import (RefusedAt, _refusal_window, blocked_next_move_line, blocked_next_move_reason_key, notify_blocked_next_move,  # pyright: ignore[reportPrivateUsage]
                          BlockedHeadReason as BlockedHeadReason, NoTargetReading as NoTargetReading,
                          TargetReadingUnavailable as TargetReadingUnavailable,
+                         TargetLoginExpired,
                          TargetLoginRenewalFailed as TargetLoginRenewalFailed,
                          TargetAtOrBelowThreshold as TargetAtOrBelowThreshold,
                          TargetUnresolvedRefusal as TargetUnresolvedRefusal,
@@ -1774,6 +1775,13 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
             continue
         target_usage = usage_store.load().get(usage_store.key("Claude", sign_in.login), {})
         checked_at = max(checked_at, datetime.now(timezone.utc))
+        outcome = usage_store.latest_read_outcome(target_usage)
+        attempt = accounts.login_renewal_attempts().get(label) if outcome in accounts.CLAUDE_LOGIN_TOKEN_UNAVAILABLE else None
+        login_end = agent_accounts.login_end_from_iso(target_usage.get("login_ends_at"))
+        expiry = accounts.claude_login_expiry(sign_in.login, login_end, outcome, attempt, checked_at)
+        if expiry is not accounts.ClaudeLoginExpiry.UNPROVEN:
+            blocked.append((candidate, TargetLoginExpired()))
+            continue
         target = refusals.usage_reading_with_age("claude", target_usage, checked_at, stale_after)
         weekly = target.weekly if not isinstance(target, refusals.NoReading) else refusals.NoWindow()
         last_read = weekly.at if isinstance(weekly, refusals.ReadingWindow) else NoTargetReading()
@@ -1792,11 +1800,10 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
                 continue
             target, checked_at = refreshed.reading, refreshed.checked_at
         reason: BlockedHeadReason
-        if not passed_resets and usage_store.latest_read_outcome(target_usage) in (agent_accounts.UsageReadOutcome.STALE_TOKEN,
-                                                          agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN):
-            attempt = accounts.login_renewal_attempts().get(label)
+        if not passed_resets and outcome in accounts.CLAUDE_LOGIN_TOKEN_UNAVAILABLE:
             reason = (TargetLoginRenewalFailed(attempt.result.detail)
                       if attempt is not None and isinstance(attempt.result, accounts.LoginRenewalFailed)
+                      and not isinstance(attempt.result, accounts.LoginProbeExpired)
                       else TargetReadingUnavailable(last_read))
         elif not isinstance(target, refusals.FreshReading):
             reason = TargetReadingUnavailable(last_read)

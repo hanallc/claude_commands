@@ -496,15 +496,30 @@ class RefusalWatchTests(unittest.TestCase):
             later = refusal_watch.run(NOW + timedelta(minutes=59))
         probe.assert_called_once()
         self.assertIn("claude2 login renewal failed: probe exited with status 7", first)
-        blocked = ("units 1 → claude2 due, claude2's login expired, and a probe session on it failed "
-                   "(probe exited with status 7). Run claude2 login in a terminal.")
+        blocked = ("units 1 → claude2 due, claude2's login state is unknown. "
+                   "A probe session failed (probe exited with status 7).")
         self.assertIn(blocked, first)
+        self.assertNotIn("Run claude2 login", "\n".join(first))
         self.assertNotIn("login renewal failed:", "\n".join(later))
         self.assertEqual(stored_group_labels(path)["units"], "claude1")
         self.assertEqual(len(self.head_deliveries), 1)
         self.assertEqual(self.head_deliveries[0][0].text, blocked)
         self.assertEqual(accounts.login_renewal_attempts()["claude2"].result,
                          accounts.LoginRenewalFailed("probe exited with status 7"))
+
+    def test_move_blocked_by_an_explicit_expiry_offers_login_until_renewal(self) -> None:
+        _ = self.groups()
+        self.next_entries(self.low_rule())
+        self.expired_login()
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"Login expired", b"")):
+            lines = refusal_watch.run(NOW)
+        self.assertIn("units 1 → claude2 due, claude2's login expired. Run claude2 login in a terminal.", lines)
+        usage_store.save([agent_accounts.Report("Claude", email="main@example.invalid",
+            login_ends_at=agent_accounts.LoginEndKnown(NOW + timedelta(days=6)),
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], NOW + timedelta(minutes=1))
+        later = refusal_watch.run_auto_moves(NOW + timedelta(minutes=1))
+        self.assertIn("units 1 → claude2 due, claude2 has no fresh reading since 08:00", later)
+        self.assertNotIn("Run claude2 login", "\n".join(later))
 
     def test_a_probe_refused_by_the_credit_check_does_not_ask_for_a_login(self) -> None:
         _ = self.groups()

@@ -1210,6 +1210,11 @@ class TargetLoginRenewalFailed:
 
 
 @dataclass(frozen=True)
+class TargetLoginExpired:
+    """The available evidence confirms that the login ended."""
+
+
+@dataclass(frozen=True)
 class TargetAccountUnavailable:
     reason: str
 
@@ -1242,7 +1247,7 @@ class TargetIsCurrentAccount:
 
 BlockedHeadReason = (TargetReadingUnavailable | TargetAccountUnavailable | TargetAtOrBelowThreshold
                      | TargetUnresolvedRefusal | TargetPreparationRefused | TargetIsCurrentAccount
-                     | TargetLoginRenewalFailed | TargetHeldByShutdown | ClaudePaneMoveFailed)
+                     | TargetLoginRenewalFailed | TargetLoginExpired | TargetHeldByShutdown | ClaudePaneMoveFailed)
 
 
 def blocked_next_move_reason_key(reason: BlockedHeadReason) -> str:
@@ -1255,9 +1260,10 @@ def blocked_next_move_reason_key(reason: BlockedHeadReason) -> str:
 def blocked_next_move_line(group: str, target: str, _entry_id: str, reason: BlockedHeadReason) -> str:
     if isinstance(reason, TargetHeldByShutdown):
         return f"{group} 1 → {target} due, {reason.reason}"
+    if isinstance(reason, TargetLoginExpired):
+        return f"{group} 1 → {target} due, {target}'s login expired. {claude_login.step(target)}"
     if isinstance(reason, TargetLoginRenewalFailed):
-        return (f"{group} 1 → {target} due, {target}'s login expired, and a probe session on it failed "
-                f"({reason.detail}). {claude_login.step(target)}")
+        return f"{group} 1 → {target} due, {target}'s login state is unknown. A probe session failed ({reason.detail})."
     if isinstance(reason, TargetIsCurrentAccount):
         return f"{group} 1 → {target} due, {target} is already the current account"
     if isinstance(reason, ClaudePaneMoveFailed):

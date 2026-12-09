@@ -3532,6 +3532,21 @@ class AccountsTests(unittest.TestCase):
             accounts.check_claude_launch_credit(directory, reset - timedelta(microseconds=1))
         accounts.check_claude_launch_credit(directory, reset)
 
+    def test_shared_weekly_reading_keeps_fractional_seconds_after_reset(self) -> None:
+        login = "credit-check@example.invalid"
+        now, _ = self.seed_claude_credit_check(weekly=32, age_minutes=2)
+        last_reset = now.replace(second=35, microsecond=123000)
+        observed = last_reset.replace(microsecond=500000)
+        note = note_file.read_note(note_file.note_path("claude3"))
+        assert isinstance(note, note_file.Note)
+        report = agent_accounts.Report("Claude", email=login,
+            quotas=[agent_accounts.Quota("Weekly", 100, last_reset + timedelta(days=7))])
+        updates = agent_notes.apply([note], report, observed).updates["claude3"]
+        self.assertTrue(agent_notes.set_fields(note, updates, {}))
+        with self.assertRaisesRegex(accounts.AccountsError, "no weekly usage left"):
+            accounts.check_claude_launch_credit(accounts.account_dir("claude3"), observed)
+        self.assertEqual(note.get("weekly_usage_checked_at"), observed.isoformat())
+
     def test_launch_allows_fresh_weekly_zero_with_credit_use_on(self) -> None:
         _ = self.seed_claude_credit_check(setting="claude3")
         self.assertIsInstance(accounts.prepared_account("claude3", resume=False), accounts.PreparedAccount)
@@ -8618,6 +8633,44 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         reading = accounts.read_status(source=accounts.StoredUsageOnly())
         self.assertIn("* claude2: usage unavailable; the probe reports an expired login; "
                       + "Run claude2 login in a terminal.", reading.hand_steps)
+        self.live_reads.assert_not_called()
+
+    def test_probe_and_relay_recognize_only_explicit_login_expiry(self) -> None:
+        from scripts.message import send
+        from scripts.whoami.mac_fallback_token import RelayLogin
+
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        for message, expected_probe, expected_relay in (
+            ("Login reached its time limit. Please run /login.", accounts.LoginProbeExpired(login), RelayLogin.FAILED),
+            ("API Error: 401 Unauthorized", accounts.LoginRenewalFailed("probe exited with status 1"), RelayLogin.UNCONFIRMED),
+        ):
+            with self.subTest(message=message), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 1, b"", message.encode())):
+                self.assertEqual(accounts.renew_login("claude2"), expected_probe)
+                response = send.RelayTransportResponse(1, json.dumps({
+                    "type": "result", "is_error": True, "result": message}), "", "fixture", send.RelayRequestNotForwarded())
+                self.assertEqual(send._relay_token_login(response), expected_relay)  # pyright: ignore[reportPrivateUsage]
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_newer_future_login_end_supersedes_probe_expiry(self) -> None:
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        now = datetime.now(timezone.utc)
+        old_end = agent_accounts.LoginEndKnown(now + timedelta(days=1))
+        stale_report = agent_accounts.Report("Claude", email=login, login_ends_at=old_end,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
+        usage_store.save([stale_report], now - timedelta(days=1))
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"Login expired", b"")):
+            _ = refusal_watch.renew_expired_logins(now - timedelta(hours=1), False)
+        expired = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertTrue(any("Run claude2 login" in step for step in expired.hand_steps))
+        new_end = agent_accounts.LoginEndKnown(now + timedelta(days=7))
+        usage_store.save([replace(stale_report, login_ends_at=new_end)], now)
+        renewed = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertFalse(any("Run claude2 login" in step for step in renewed.hand_steps))
+        self.assertFalse(any("the probe reports an expired login" in note for note in renewed.notes))
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)

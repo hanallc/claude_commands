@@ -159,10 +159,11 @@ The difference gives the login lifetime from the observation time.
 The probe attempt file `login_renewals.json` tracks attempts to recover expired or missing logins.
 Each attempt is `renewed`, `failed`, `refused` or `login_expired`.
 The launch check records `refused` when credit use is off and no weekly usage is left.
-A `failed` or `login_expired` attempt adds `Run <label> login in a terminal.` to a move blocked by the expired or missing token.
-On the Accounts page, a generic probe failure leaves the login state unknown.
-The page gives a login step when the stored login end has passed or a check explicitly reports expiry.
-The page applies explicit probe expiry to the login that the probe checked.
+The Accounts page and move notices use the same evidence to decide if the login expired.
+A generic probe failure leaves the login state unknown.
+The page and move notices give a login step when the stored login end has passed or a check explicitly reports expiry.
+An explicit probe expiry applies to the login that the probe checked.
+The probe saves the previous login end so a later, future end can supersede the probe expiry.
 If the probe was refused and the stored login end has passed, the page still shows the login step.
 For other refused probes with an expired or missing token, status omits the problem line and the `*` and marks `read_ok` true.
 An observation removes a named record only when the same machine and account have a different known end date.
@@ -1122,6 +1123,7 @@ An accepted reading without a date removes the stored date.
 The Accounts board and the Claude launch credit check prefer a newer weekly observation from the shared account note.
 The observation must match the local login and describe an open weekly window.
 The notes writer records the exact reset in `weekly_usage_resets_at` beside the observation.
+The writer preserves fractional seconds in the observation time.
 If the shared note lacks an exact reset, both readers use the local reading.
 The shared observation supplies the weekly percent, reset, and read time.
 The local store and probe results supply login evidence.
@@ -1444,7 +1446,7 @@ Every other ended bug stays open until its producer closes it with the root caus
 A fault that comes back while its bug is open takes up its count again and rewrites the evidence line.
 A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
 A bug that cannot be read starts a new hold, and the new bug has no relation.
-An expired or missing login whose renewal probe failed has the cause kind `signed out`, so it is a hand step and not a fault.
+Proven login expiry has the cause kind `signed out`, so it is a hand step.
 Its step says `Run <label> login in a terminal.`
 A note that names the Mac makes no fault while `mac_test.machine_switched_off("mac")` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
