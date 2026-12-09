@@ -1201,7 +1201,7 @@ The reader uses the tested checkout's value if the live file lacks one of those 
 This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
 With `CONF_DIR` set, a missing key in the fixture file causes a refusal.
 An invalid live value causes a refusal.
-`read_pin_refusal()` in `gate_pin.py` refuses a `--box-type` that is off or outside that kind before the run waits.
+The AWS gate ranks eligible types and regions from the deployment.
 `deploy.py up` records the CPU and GPU grants in `gate-deployment.json`.
 The stack allows each saved type.
 A gate skips a configured type that this list does not name, and prints `Run deploy.py up`.
@@ -1785,7 +1785,8 @@ It releases the claim if the record is unchanged or if it confirms cleanup for t
 The dispatch remains pending if an error occurs when the adapter reads, checks, or releases the claim.
 The adapter includes the type and text of the release error in the pending report.
 The adapter propagates the original unexpected exception even if the release check fails.
-Before launch, the Machine cell uses the type from `online.json`, a single type in the trial's `request.json`, or the runner's `--box-type`.
+Before launch, the Machine cell uses the type from `online.json` or a single type in the trial's `request.json`.
+It can also show the box type from an older saved command.
 After launch, the feed uses the actual type from the selected box's `launch.json`.
 For older launch records, the feed uses the type from the online selection or the matching running booking.
 The box's `launch.json` supplies `launched_at` in epoch seconds and `spot_price` with `usd_per_hour` and `zone`.
@@ -1795,7 +1796,8 @@ For older journals, the feed finds the instance ID in the running booking.
 The feed caches successful ledger reads by file version.
 After a failed read, the feed tries again on the next reading.
 
-A CPU gate row shows the box type pin or the only eligible configured type before selection.
+A CPU gate row shows the only eligible configured type before selection when there is one.
+For an older saved gate command, the row can show its box type.
 The gate's `launch.json` supplies the selected type before launch and the launched type after launch.
 The Machine cell shows `—` when the type is unknown.
 
@@ -1830,10 +1832,11 @@ The lint repair check reads the box diagnostics and skips repairs after a compil
 The guest adds `--locked` and `--offline`. It sets `RUSTDOCFLAGS=-D warnings` for `doc`.
 The box refuses repair flags and path overrides such as `--manifest-path`, `--config` and `--target-dir`.
 
-- `--box-type <type>` selects a granted type of the kind the step needs.
-- `final` refuses `--box-type` before either step starts.
-- `--region <region>` limits the search to one region in `gate-deployment.json`.
-- `--outside-daily-limit "<nate's words>"` excludes the booking from `daily_limit_usd`. The month and trial caps still count the booking.
+The Hana GPU worker selects a box from the configured types and regions for the step.
+The Builds page can read `--box-type` and `--region` from older `run-hana-gpu` commands.
+`run-hana-gpu` ignores both options when it runs the assignment.
+`gpu_size_trial.py archive-run` uses the region in the archive receipt.
+`--outside-daily-limit "<nate's words>"` excludes the booking from `daily_limit_usd`. The month and trial caps still count the booking.
 
 `verify.sh` prints one cost line after each GPU step. The line gives the USD, the instance types and regions, and the total box time.
 The line uses `final` when the ledger confirms every box end. It uses `estimate` when it counts time to the ledger read.
