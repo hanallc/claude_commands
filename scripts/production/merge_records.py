@@ -380,19 +380,22 @@ _NO_COMMIT = "0" * 40
 _REMOTE_URL = re.compile(r"^[^/]+://|^[^/:]+:")
 
 
+def _main_pushes(url: str, updates: Iterable[str]) -> list[tuple[str, str]]:
+    """The (new, old) commits of each update to main. A push to a local path, such as a test origin, is free."""
+    if url.startswith("file://") or not _REMOTE_URL.match(url):
+        return []
+    return [(words[1], words[3]) for words in (update.split() for update in updates)
+            if len(words) == 4 and words[2] == MAIN_REF and words[1] != _NO_COMMIT]
+
+
 def unrecorded_pushes(repo: Path, url: str, updates: Iterable[str],
                       saved: Sequence[DeliveryRecord] | None = None) -> list[Delivery]:
     """The deliveries a push to main carries with no record. A push to a local path, such as a test origin, is free."""
-    if url.startswith("file://") or not _REMOTE_URL.match(url):
-        return []
     index: _Index | None = None
     missing: list[Delivery] = []
-    for update in updates:
-        words = update.split()
-        if len(words) != 4 or words[2] != MAIN_REF or words[1] == _NO_COMMIT:
-            continue
+    for tip, old in _main_pushes(url, updates):
         index = index or _Index(records() if saved is None else saved)
-        revisions = (words[1],) if words[3] == _NO_COMMIT else (f"{words[3]}..{words[1]}",)
+        revisions = (tip,) if old == _NO_COMMIT else (f"{old}..{tip}",)
         missing.extend(delivery for delivery in _deliveries(repo, revisions).deliveries if not index.find(delivery))
     return missing
 
@@ -418,6 +421,30 @@ def record_missing(repo: Path, missing: Sequence[Delivery]) -> list[Delivery]:
             print(f"pre-push: {delivery.commit[:10]}: {error}", file=sys.stderr)
             left.append(delivery)
     return left
+
+
+def add_pushed_changes(repo: Path, url: str, updates: Iterable[str]) -> list[str]:
+    """List 2607 (Opus read point 9): a main push adds the entries that its recorded merges do not have yet.
+
+    The calling showrunner's production gets the rows. With no calling showrunner, the push is refused with the
+    command that adds the rows. Return the refusal lines; none when main may move.
+    """
+    for tip, _old in _main_pushes(url, updates):
+        try:
+            pending = change_review.unadded_merges(repo, tip)
+            if not pending:
+                continue
+            try:
+                production = change_review.production_doc("")
+            except change_review.ChangeReviewError:
+                return [f"pre-push: main refused; {len(pending)} merge(s) have a record but no entry on their item (List 2607):",
+                        *(f"  {sha[:10]}" for sha in pending),
+                        f"Fix: run change_review.py add-changes --repo {repo} --production <name> --merged {tip}, "
+                        + "then push again."]
+            _ = change_review.add_changes(repo, production, "main", tip)
+        except (change_review.ChangeReviewError, OSError, UnicodeError) as error:
+            return [f"pre-push: main refused: {error}"]
+    return []
 
 
 def push_refusal(missing: Sequence[Delivery]) -> list[str]:
@@ -473,10 +500,11 @@ def main(argv: list[str]) -> int:
             print("\n".join(report(result)))
             return 1 if result.bad() else 0
         if command == "pre-push":
-            missing = record_missing(Path.cwd(), unrecorded_pushes(Path.cwd(), cast(str, options.url),
-                                                                   sys.stdin.read().splitlines()))
-            if missing:
-                print("\n".join(push_refusal(missing)), file=sys.stderr)
+            updates = sys.stdin.read().splitlines()
+            missing = record_missing(Path.cwd(), unrecorded_pushes(Path.cwd(), cast(str, options.url), updates))
+            refused = push_refusal(missing) if missing else add_pushed_changes(Path.cwd(), cast(str, options.url), updates)
+            if refused:
+                print("\n".join(refused), file=sys.stderr)
                 return 1
             return 0
         if command == "record":

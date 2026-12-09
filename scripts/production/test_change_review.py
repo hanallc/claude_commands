@@ -2035,6 +2035,14 @@ class ReadyListTests(ProducerFixture):
         with self.assertRaisesRegex(change_review.ChangeReviewError, "git fetch origin main failed: .*; main did not move"):
             _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
 
+    def test_the_add_changes_command_adds_the_entry_the_push_hook_names(self) -> None:
+        item, merged = self.recorded_merge("Work pushed by hand")
+        code, output, error = run("add-changes", "--repo", str(self.repo), "--production", "top", "--merged", merged)
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(len(output.splitlines()), 1, output)
+        self.assertIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+        self.assertEqual(run("add-changes", "--repo", str(self.repo), "--production", "top")[0], 1)
+
     def test_a_failed_item_link_stops_the_push(self) -> None:
         """Opus read point 1: a row with an empty Item cell is not on its item, so main does not move."""
         item, merged = self.recorded_merge("Work whose item link fails")

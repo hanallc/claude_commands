@@ -3193,6 +3193,32 @@ def entry_added(keys: Collection[tuple[str, str]], item: str, merge: str) -> boo
     return bool(item) and (item, merge[:SHORT]) in keys
 
 
+def unadded_merges(repo: Path, tip: str) -> list[str]:
+    """List 2607: the recorded merges in origin/main..tip with an item that has no entry yet, newest first.
+
+    Raise ChangeReviewError when origin main cannot be fetched.
+    """
+    from scripts.production import delivery_store
+
+    def recorded_merges() -> list[str]:
+        return [sha for sha in _git(repo, "rev-list", "--first-parent", tip, "^origin/main", "--").split()
+                if delivery_store.records_for_merge(sha)]
+
+    # A stale origin/main only adds merges to the range, so an empty range needs no fetch.
+    if not recorded_merges():
+        return []
+    # Opus read point 5: a stale origin/main would add entries for merges that main already has.
+    fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
+                             capture_output=True, text=True, check=False)
+    if fetched.returncode:
+        detail = " ".join((fetched.stderr or fetched.stdout).splitlines())
+        raise ChangeReviewError(f"git fetch origin main failed: {detail}; main did not move")
+    have = entry_keys()
+    # A merge whose items all have a row already (a rerun, or the unit's lines) adds nothing.
+    return [sha for sha in recorded_merges()
+            if any(not entry_added(have, saved.item, sha) for saved in delivery_store.records_for_merge(sha))]
+
+
 def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
                 record: staff.StaffSnapshot | None = None) -> list[str]:
     """List 2607: before main moves, add the change of each merge in origin/main..tip to its item.
@@ -3202,27 +3228,10 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
     """
     from scripts.production import delivery_store
 
-    def recorded_merges() -> list[str]:
-        return [sha for sha in _git(repo, "rev-list", "--first-parent", tip, "^origin/main", "--").split()
-                if delivery_store.records_for_merge(sha)]
-
-    # A stale origin/main only adds merges to the range, so an empty range needs no fetch.
-    recorded = recorded_merges()
-    if recorded and list_path(production, record=record) is not None:
-        # Opus read point 5: a stale origin/main would add entries for merges that main already has.
-        fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
-                                 capture_output=True, text=True, check=False)
-        if fetched.returncode:
-            detail = " ".join((fetched.stderr or fetched.stdout).splitlines())
-            raise ChangeReviewError(f"git fetch origin main failed: {detail}; main did not move")
-        recorded = recorded_merges()
-    if not recorded or list_path(production, record=record) is None:
+    if list_path(production, record=record) is None:
         # A production with no Change review line has no list for the change; the merge goes on as before.
         return []
-    have = entry_keys()
-    # A merge whose items all have a row already (a rerun, or the unit's lines) adds nothing.
-    pending = [sha for sha in recorded
-               if any(not entry_added(have, saved.item, sha) for saved in delivery_store.records_for_merge(sha))]
+    pending = unadded_merges(repo, tip)
     if not pending:
         return []
     written = list_ready_rows(repo, production, merge_branch, record=record,
@@ -6588,6 +6597,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
     "backfill-production": ("list", "write"),
     "backfill-items": ("list", "repo", "dry_run", "write", "owner", "matches", "production", "unsure", "plan", "backup", "restore", "trial", "slices"),
     "list-ready": ("repo", "production", "merge_branch", "list"),
+    "add-changes": ("repo", "production", "merged"),
     "live": ("repo", "production", "merge_branch", "list", "merged", "step"),
     "check": ("repo", "checkpoint", "previous", "merge_branch"),
 }
@@ -6768,6 +6778,12 @@ def _run(options: CommandLine) -> int:
                               selection=selection)
             if rows:
                 print("\n".join(rows))
+        case "add-changes":
+            # List 2607 (Opus read point 9): the pre-push hook names this command for a push with no showrunner.
+            if not options.merged:
+                raise ChangeReviewError("add-changes needs --merged <the tip that goes to main>")
+            for row in add_changes(Path(options.repo), production_doc(options.production), "main", options.merged):
+                print(row)
         case "check":
             commits = unit_commits(Path(options.repo).resolve(), options.checkpoint, options.previous,
                                    options.merge_branch)
@@ -6781,7 +6797,7 @@ def _run(options: CommandLine) -> int:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    _ = parser.add_argument("action", choices=("check", "list-ready", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",
+    _ = parser.add_argument("action", choices=("check", "list-ready", "add-changes", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",
                                                    "mark-important", "set-kind", "list-path", "showrunner",
                                                    "backfill-production", "backfill-items", "image", "batch", "join-lists",
                                                    "producer-move", "move-item", "clear-item"))

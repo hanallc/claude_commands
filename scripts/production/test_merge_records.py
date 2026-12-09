@@ -266,6 +266,26 @@ class MergeRecordTests(unittest.TestCase):
         record, = merge_records.records()
         self.assertEqual((record.kind, record.item, record.merge), (DeliveryKind.REVERT, "L12", revert))
 
+    def test_a_main_push_adds_the_missing_entries_for_the_calling_showrunner(self) -> None:
+        """Opus read point 9: the hook adds the rows; with no calling showrunner it refuses with the fix command."""
+        tip = "a" * 40
+        update = [f"refs/heads/main {tip} refs/heads/main {'b' * 40}"]
+        url = "git@example.invalid:o/r"
+        doc = self.root / "production.md"
+        with (mock.patch.object(change_review, "unadded_merges", return_value=[tip]),
+              mock.patch.object(change_review, "add_changes", return_value=[]) as add):
+            with mock.patch.object(change_review, "production_doc", return_value=doc):
+                self.assertEqual(merge_records.add_pushed_changes(self.repo, url, update), [])
+            add.assert_called_once_with(self.repo, doc, "main", tip)
+            with mock.patch.object(change_review, "production_doc", side_effect=change_review.ChangeReviewError("none")):
+                refused = merge_records.add_pushed_changes(self.repo, url, update)
+            self.assertEqual(add.call_count, 1)
+            self.assertIn(f"  {tip[:10]}", refused)
+            self.assertIn(f"change_review.py add-changes --repo {self.repo} --production <name> --merged {tip}", refused[-1])
+            self.assertEqual(merge_records.add_pushed_changes(self.repo, str(self.root / "origin"), update), [])
+        with mock.patch.object(change_review, "unadded_merges", side_effect=change_review.ChangeReviewError("fetch failed")):
+            self.assertEqual(merge_records.add_pushed_changes(self.repo, url, update), ["pre-push: main refused: fetch failed"])
+
     def test_the_merge_checkpoint_fetch_takes_main_with_the_merge_branch(self) -> None:
         from types import SimpleNamespace
 
