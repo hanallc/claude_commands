@@ -367,8 +367,13 @@ elif name == 'curl':
                     time.sleep(0.02)
                 assert ended.is_file()
                 time.sleep(4)
-            if archive_mode == 'test deadline' and record['line'] == 'Waiting for the test deadline':
-                time.sleep(6)
+            if record['line'] == 'Waiting for the test deadline':
+                if archive_mode == 'test deadline':
+                    with open(os.environ['FIXTURE_ARCHIVE_LIFELINE'], 'rb') as control:
+                        source.with_name('archive-progress-ready').touch()
+                        control.read(1)
+                else:
+                    source.with_name('archive-progress-ready').touch()
         elif source.name == 'hana-tests.tar.zst' and archive_mode == 'upload fails':
             sys.exit(22)
         elif source.name == 'hana-tests.tar.zst' and archive_mode == 'multipart':
@@ -385,8 +390,6 @@ elif name == 'curl':
         else:
             shutil.copyfile(source, args[-1])
             if source.name == 'finished.json':
-                if archive_mode and archive_mode.endswith(' deadline'):
-                    source.with_name('archive-result-published').write_text(str(time.time()))
                 if progress_mode == 'lingering stderr':
                     deadline = time.monotonic() + 2
                     while not child_ack.exists():
@@ -432,6 +435,7 @@ elif name == 'cargo':
                 def stop_test(signum, frame):
                     child.terminate()
                     signal.signal(signal.SIGTERM, kill_test)
+                    (target.parent / 'archive-first-term').touch()
 
                 signal.signal(signal.SIGTERM, stop_test)
             if archive_mode == 'discovery deadline':
@@ -441,10 +445,10 @@ elif name == 'cargo':
 
                 signal.signal(signal.SIGTERM, stop_discovery_parent)
             if archive_mode and archive_mode.endswith(' deadline'):
-                (target.parent / 'archive-nextest-pid').write_text(str(os.getpid()))
-                print('Waiting for the test deadline', file=sys.stderr, flush=True)
-                wait_for_progress('test start', 'Waiting for the test deadline')
-                time.sleep(4)
+                with open(os.environ['FIXTURE_ARCHIVE_LIFELINE'], 'rb') as control:
+                    (target.parent / 'archive-nextest-pid').write_text(str(os.getpid()))
+                    print('Waiting for the test deadline', file=sys.stderr, flush=True)
+                    control.read(1)
             print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr)
             if archive_mode == 'test counts':
                 retry, final = os.environ['FIXTURE_COUNT_LINES'].splitlines()
@@ -807,13 +811,61 @@ while time.monotonic() < deadline:
             step=trial.ArchiveRunStep(stored),
             test_environment=(('FIXTURE_TEST_SETTING', 'enabled'), ('CARGO_BUILD_JOBS', '3'))).fields()}
         trial.write_json(folder / 'manifest.json', run_manifest)
-        archive_guest = generated.replace(
-            f'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = {trial.ARCHIVE_RUN_RESULT_PREPARE_SECONDS}\n',
-            'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = 1\n', 1).replace(
-            f'ARCHIVE_RUN_SIGNAL_GRACE_SECONDS = {trial.ARCHIVE_RUN_SIGNAL_GRACE_SECONDS}\n',
-            'ARCHIVE_RUN_SIGNAL_GRACE_SECONDS = 0.2\n', 1)
+        deadline_driver = '''
+# Advance guest time after the fake subprocess reaches each test checkpoint.
+archive_mode = os.environ['FIXTURE_ARCHIVE_MODE']
+if archive_mode.endswith(' deadline'):
+    real_sleep = time.sleep
+    deadline_reached = Event()
+
+    class FixtureClock:
+        elapsed = 0
+
+        def monotonic(self):
+            return self.elapsed
+
+        time = monotonic
+
+    time = FixtureClock()
+
+    class FixtureProcess(subprocess.Popen):
+        wait_count = 0
+
+        def expire_after(self, marker, timeout):
+            while not (root / marker).exists():
+                assert self.poll() is None, f'The fixture exited before {marker}'
+                real_sleep(0.02)
+            time.elapsed += timeout
+            deadline_reached.set()
+            raise subprocess.TimeoutExpired(self.args, timeout)
+
+        def communicate(self, input=None, timeout=None):
+            if timeout is not None and archive_mode == 'checksum deadline' and self.args[:2] == [sys.executable, '-c']:
+                self.expire_after('archive-checksum-pid', timeout)
+            if timeout is not None and archive_mode == 'test deadline' and '-T' in self.args:
+                payload = Path(self.args[self.args.index('-T') + 1])
+                if payload.name == 'progress.json' and read_json(payload)['line'] == 'Waiting for the test deadline':
+                    deadline_reached.wait()
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+            result = super().communicate(input)
+            if '--max-filesize' in self.args:
+                time.elapsed += 1
+            return result
+
+        def wait(self, timeout=None):
+            if timeout is not None and self.args[1:3] == ['nextest', 'run']:
+                self.wait_count += 1
+                if self.wait_count == 1:
+                    self.expire_after('archive-progress-ready', timeout)
+                if self.wait_count == 2 and archive_mode == 'test group deadline':
+                    self.expire_after('archive-first-term', timeout)
+            return super().wait()
+
+    subprocess.Popen = FixtureProcess
+'''
+        archive_guest = generated.replace('\nos.chdir(root)\n', deadline_driver + '\nos.chdir(root)\n', 1)
         _ = guest.write_text(archive_guest)
-        _ = (tools / 'sitecustomize.py').write_text('''import hashlib, os, time
+        _ = (tools / 'sitecustomize.py').write_text('''import hashlib, os
 from pathlib import Path
 
 file_digest = hashlib.file_digest
@@ -821,8 +873,12 @@ file_digest = hashlib.file_digest
 def slow_archive_checksum(content, algorithm):
     archive = Path(os.environ['FIXTURE_ARCHIVE_PATH'])
     if archive.is_file() and os.path.samestat(archive.stat(), os.fstat(content.fileno())):
-        archive.with_name('archive-checksum-pid').write_text(str(os.getpid()))
-        time.sleep(6)
+        with open(os.environ['FIXTURE_ARCHIVE_LIFELINE'], 'rb') as control:
+            pid_file = archive.with_name('archive-checksum-pid')
+            pending = pid_file.with_suffix('.tmp')
+            pending.write_text(str(os.getpid()))
+            pending.rename(pid_file)
+            control.read(1)
     return file_digest(content, algorithm)
 
 hashlib.file_digest = slow_archive_checksum
@@ -842,6 +898,8 @@ hashlib.file_digest = slow_archive_checksum
                 _ = cleanup.callback(calls.unlink, missing_ok=True)
                 _ = cleanup.callback(shutil.rmtree, folder / 'source', ignore_errors=True)
                 _ = cleanup.callback(shutil.rmtree, folder / 'target', ignore_errors=True)
+                for marker in ('archive-progress-ready', 'archive-first-term'):
+                    _ = cleanup.callback((folder / marker).unlink, missing_ok=True)
                 lifeline = folder / f'archive-child-lifeline-{mode}'
                 cleanup.enter_context(fixture_process_lifeline(lifeline))
                 progress.unlink(missing_ok=True)
@@ -850,7 +908,7 @@ hashlib.file_digest = slow_archive_checksum
                 archive_path.unlink(missing_ok=True)
                 _ = upload.write_bytes(payload)
                 deadline_case = mode.endswith(' deadline')
-                stop_at = int(time.time()) + (4 if deadline_case else TEST_HANG_GUARD_SECS)
+                stop_at = 20 if deadline_case else int(time.time()) + TEST_HANG_GUARD_SECS
                 trial.write_json(folder / 'links.json', {**links, 'archive_get': str(upload),
                     'progress_seconds': '0.2' if mode == 'test counts' else links['progress_seconds'],
                     'archive_stop_at': str(stop_at), 'archive_storage_cost_usd': '0.0042'})
@@ -862,15 +920,18 @@ hashlib.file_digest = slow_archive_checksum
                         'FIXTURE_COUNT_LINES': '\n'.join((retry_pass, retry_fail)),
                         'FIXTURE_ARCHIVE_LIFELINE': str(lifeline)})
                 self.assertEqual(completed.returncode, 0, completed.stderr)
-                actual = trial.nextest_result(trial.read_json(finished), 'fixture-attempt', run_manifest)
+                document = trial.read_json(finished)
+                actual = trial.nextest_result(document, 'fixture-attempt', run_manifest)
                 assert isinstance(actual, trial.HanaArchiveRunResult)
-                self.assertEqual(actual.exit_code, code)
+                self.assertEqual(actual.exit_code, code, actual.stderr)
                 self.assertGreater(actual.download_minutes, 0)
                 self.assertEqual(actual.storage_cost_usd, 0.0042)
                 if reason:
                     self.assertIn(reason, actual.stderr)
                 if deadline_case:
-                    self.assertLess(float((folder / 'archive-result-published').read_text()), stop_at)
+                    self.assertEqual(document['finished'],
+                                     stop_at - trial.ARCHIVE_RUN_RESULT_PREPARE_SECONDS
+                                     + (trial.ARCHIVE_RUN_SIGNAL_GRACE_SECONDS if mode == 'test group deadline' else 0))
                 if mode == 'checksum deadline':
                     with self.assertRaises(ProcessLookupError):
                         os.kill(int((folder / 'archive-checksum-pid').read_text()), 0)
@@ -908,7 +969,7 @@ hashlib.file_digest = slow_archive_checksum
                         os.kill(pid, 0)
                 if mode == 'discovery deadline':
                     self.assertEqual((folder / 'archive-discovery-term').read_text(), 'SIGTERM\n')
-                    with exclusive_within(folder / 'archive-child.lock', 1) as status:
+                    with exclusive_within(folder / 'archive-child.lock', TEST_HANG_GUARD_SECS) as status:
                         self.assertIs(status, LockResult.ACQUIRED, 'The discovery child still holds its lock')
 
     def test_hana_nextest_uses_cargo_default_jobs(self) -> None:
