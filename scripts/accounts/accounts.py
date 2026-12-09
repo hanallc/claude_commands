@@ -7903,8 +7903,13 @@ class LaunchWarningKind(Enum):
 
 @dataclass(frozen=True)
 class LaunchWarningReportKey:
-    day: date
+    day: str
     kind: LaunchWarningKind
+    legacy: bool = False
+
+    def delivery_key(self) -> str:
+        prefix = "accounts-launch-warning" if self.legacy else "accounts-launch-warning-utc"
+        return f"{prefix}:{self.kind.name}:{self.day}"
 
 
 @dataclass(frozen=True)
@@ -7929,12 +7934,8 @@ class LaunchWarningRecord:
 
 @dataclass(frozen=True)
 class LaunchWarningReport:
-    kind: LaunchWarningKind
-    day: date
+    key: LaunchWarningReportKey
     text: str
-
-
-_LEGACY_LAUNCH_WARNING_ZONE = timezone(timedelta(hours=-8))
 
 
 def _launch_warning_now() -> datetime:
@@ -7985,21 +7986,6 @@ def _launch_warning_record() -> Path:
     return _accounts_state_dir() / "launch_warnings.json"
 
 
-def _stored_launch_warning_time(text: str, day: date, *, legacy: bool) -> datetime:
-    seen_at = _stored_time(text)
-    if seen_at is None:
-        raise ValueError("invalid launch warning time")
-    if legacy:
-        # Older records saved UTC times under a fixed PST date.
-        try:
-            seen_at = seen_at.astimezone(_LEGACY_LAUNCH_WARNING_ZONE)
-        except OverflowError as error:
-            raise ValueError("invalid launch warning time") from error
-    if seen_at.date() != day:
-        raise ValueError("launch warning time does not match its saved day")
-    return seen_at
-
-
 def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
     try:
         raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
@@ -8009,18 +7995,24 @@ def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
         raise ValueError("expected a launch warning record")
     fields = cast(dict[str, object], raw)
     schema = fields.get("schema", 1)
-    if type(schema) is not int or schema not in (1, 2):
+    if type(schema) is not int or schema not in (1, 2, 3):
         raise ValueError("unknown launch warning record schema")
     stored_day, past = fields.get("day"), fields.get("pending", {})
     if not isinstance(stored_day, str) or not isinstance(past, dict):
         raise ValueError("expected a day and pending launch warnings")
-    record = LaunchWarningRecord(date.fromisoformat(stored_day))
-    days = {date.fromisoformat(key): value for key, value in cast(dict[str, object], past).items()}
-    if any(key >= record.day for key in days):
-        raise ValueError("expected pending launch warnings from earlier days")
-    days[record.day] = fields.get("warnings")
+    legacy = schema < 3
+    record = LaunchWarningRecord(day if legacy else date.fromisoformat(stored_day))
+    days = {(key, legacy): value for key, value in cast(dict[str, object], past).items()}
+    if not legacy:
+        if any(date.fromisoformat(key) >= record.day for key, _ in days):
+            raise ValueError("expected pending launch warnings from earlier days")
+        legacy_days = fields.get("legacy", {})
+        if not isinstance(legacy_days, dict):
+            raise ValueError("expected legacy launch warnings")
+        days.update(((key, True), value) for key, value in cast(dict[str, object], legacy_days).items())
+    days[stored_day, legacy] = fields.get("warnings")
     sanitized = False
-    for observed_day, warnings in days.items():
+    for (observed_day, legacy_day), warnings in days.items():
         if not isinstance(warnings, dict):
             raise ValueError("expected launch warnings for the day")
         for name, value in cast(dict[str, object], warnings).items():
@@ -8033,13 +8025,16 @@ def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
             if not (isinstance(line, str) and isinstance(first, str) and isinstance(last, str)
                     and isinstance(count, int) and not isinstance(count, bool) and count > 0 and isinstance(reported, bool)):
                 raise ValueError("invalid launch warning observation")
-            first_seen = _stored_launch_warning_time(first, observed_day, legacy=schema == 1)
-            last_seen = _stored_launch_warning_time(last, observed_day, legacy=schema == 1)
-            if first_seen > last_seen:
+            first_seen = _stored_time(first)
+            last_seen = _stored_time(last)
+            if first_seen is None or last_seen is None or first_seen > last_seen:
                 raise ValueError("invalid launch warning times")
+            if not legacy_day and any(stamp.utcoffset() != timedelta(0) or stamp.date().isoformat() != observed_day
+                                      for stamp in (first_seen, last_seen)):
+                raise ValueError("launch warning time does not match its UTC day")
             example = kind.stored_example(line)
             sanitized |= example != line
-            record.warnings[LaunchWarningReportKey(observed_day, kind)] = DailyLaunchWarning(
+            record.warnings[LaunchWarningReportKey(observed_day, kind, legacy_day)] = DailyLaunchWarning(
                 example, first_seen, last_seen, count, reported)
     if sanitized:
         _save_launch_warning_record(path, record)
@@ -8048,16 +8043,20 @@ def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
 
 def _save_launch_warning_record(path: Path, record: LaunchWarningRecord) -> None:
     days: dict[str, dict[str, object]] = {}
+    legacy: dict[str, dict[str, object]] = {}
     for key, item in record.warnings.items():
-        days.setdefault(key.day.isoformat(), {})[key.kind.name] = {
+        group = legacy if key.legacy else days
+        group.setdefault(key.day, {})[key.kind.name] = {
             "first_line": item.first_line, "first_seen": item.first_seen.isoformat(), "last_seen": item.last_seen.isoformat(),
             "read_count": item.read_count, "reported": item.reported,
         }
     day = record.day.isoformat()
     current = days.pop(day, {})
-    data: dict[str, object] = {"schema": 2, "day": day, "warnings": current}
+    data: dict[str, object] = {"schema": 3, "day": day, "warnings": current}
     if days:
         data["pending"] = days
+    if legacy:
+        data["legacy"] = legacy
     atomic_file.write_text_atomic(path, json.dumps(data) + "\n", new_file_mode=0o600)
 
 
@@ -8066,9 +8065,8 @@ def _launch_warning_error(action: str, error: Exception) -> None:
 
 
 def _send_launch_warning(report: LaunchWarningReport) -> None:
-    key = f"accounts-launch-warning:{report.kind.name}:{report.day.isoformat()}"
     result = subprocess.run([sys.executable, str(SCRIPTS / "message/send.py"), "--to", "brain", "--from", "accounts",
-                             "--key", key, "--once-per-key", "--text", report.text],
+                             "--key", report.key.delivery_key(), "--once-per-key", "--text", report.text],
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
@@ -8079,11 +8077,11 @@ def _send_launch_warning(report: LaunchWarningReport) -> None:
     raise OSError(failure_detail(result))
 
 
-def _launch_warning_report(key: LaunchWarningReportKey, item: DailyLaunchWarning, zone: tzinfo) -> LaunchWarningReport:
+def _launch_warning_report(key: LaunchWarningReportKey, item: DailyLaunchWarning) -> LaunchWarningReport:
     name = key.kind.name.lower().replace("_", " ")
-    stamp = item.first_seen.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S %Z")
+    stamp = item.first_seen.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
     reads = "read" if item.read_count == 1 else "reads"
-    return LaunchWarningReport(key.kind, key.day,
+    return LaunchWarningReport(key,
         "accounts to brain: bug to track (Accounts page launch warning, item 483): "
         + f"{name} seen; example: {item.first_line}; first seen {stamp}. "
         + f"Observed in {item.read_count} status {reads}. The page shows no launch warning. "
@@ -8095,8 +8093,7 @@ def _deliver_launch_warnings(path: Path) -> int:
     lock = path.with_suffix(".lock")
     failed = False
     try:
-        zone = user_zone()
-        day = _launch_warning_now().astimezone(zone).date()
+        day = _launch_warning_now().astimezone(timezone.utc).date()
         with file_lock.exclusive(lock):
             record = _load_launch_warning_record(path, day)
             pending = [key for key, item in record.warnings.items() if not item.reported]
@@ -8107,7 +8104,7 @@ def _deliver_launch_warnings(path: Path) -> int:
                 if item is None or item.reported:
                     continue
             try:
-                _send_launch_warning(_launch_warning_report(key, item, zone))
+                _send_launch_warning(_launch_warning_report(key, item))
             except (OSError, OverflowError, subprocess.SubprocessError) as error:
                 _launch_warning_error("could not report to brain", error)
                 failed = True
@@ -8115,7 +8112,7 @@ def _deliver_launch_warnings(path: Path) -> int:
             with file_lock.exclusive(lock):
                 record = _load_launch_warning_record(path, day)
                 if (item := record.warnings.get(key)) is not None:
-                    if key.day == record.day:
+                    if key.legacy or key.day == record.day.isoformat():
                         record.warnings[key] = replace(item, reported=True)
                     else:
                         del record.warnings[key]
@@ -8148,22 +8145,18 @@ def _load_current_launch_warning_record(path: Path, day: date) -> tuple[LaunchWa
     if record.day >= day:
         return record, False
     record.day = day
-    record.warnings = {key: item for key, item in record.warnings.items() if not item.reported}
+    record.warnings = {key: item for key, item in record.warnings.items() if key.legacy or not item.reported}
     return record, True
 
 
 def _record_launch_warning(path: Path, kind: LaunchWarningKind, example: str, seen_at: datetime,
                            counted: set[LaunchWarningReportKey]) -> None:
-    local = seen_at.astimezone(user_zone())
-    day = local.date()
-    offset = local.utcoffset()
-    assert offset is not None
-    # Retain the capture day and compare instants across daylight saving changes.
-    seen_at = local.replace(tzinfo=timezone(offset))
+    seen_at = seen_at.astimezone(timezone.utc)
+    day = seen_at.date()
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path.with_suffix(".lock")):
         record, _ = _load_current_launch_warning_record(path, day)
-        key = LaunchWarningReportKey(day, kind)
+        key = LaunchWarningReportKey(day.isoformat(), kind)
         prior = record.warnings.get(key)
         record.warnings[key] = (DailyLaunchWarning(example, seen_at, seen_at, 1) if prior is None else
                                 prior.include_capture(example, seen_at, first_in_read=key not in counted))
@@ -8176,7 +8169,7 @@ def _retry_launch_warning_reports(path: Path) -> None:
         if not path.exists():
             return
         with file_lock.exclusive(path.with_suffix(".lock")):
-            day = _launch_warning_now().astimezone(user_zone()).date()
+            day = _launch_warning_now().astimezone(timezone.utc).date()
             record, changed = _load_current_launch_warning_record(path, day)
             if changed:
                 _save_launch_warning_record(path, record)

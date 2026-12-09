@@ -1198,10 +1198,10 @@ These warnings do not appear in Accounts Problems.
 `~/.local/state/accounts/launch_warnings.json` records the first example, first and last capture times, and read count for each warning kind.
 An example includes the fixed warning text and a validated pane or process identifier when one is available.
 Each read counts each kind at most once.
-The first read of a new day in the user's configured zone starts a new count.
-Pending reports keep their original dates.
+The first read of a new UTC day starts a new count.
+Existing reports keep their saved dates and delivery keys.
 The stream saves each warning under an fcntl lock as it captures it.
-A detached sender reports the first example of each kind to brain once per calendar day in that zone.
+A detached sender reports the first example of each kind to brain once per UTC day.
 Each report includes the kind's read count at send time.
 The report shows the first capture time in the user's configured zone with its zone label.
 Delivery or durable acceptance clears a pending report.
