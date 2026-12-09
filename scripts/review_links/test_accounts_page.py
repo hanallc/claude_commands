@@ -47,7 +47,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import (
     assert_shared_switches, copy_console_config_fixture, write_accounts_console_config,
 )
-from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_state, run_out, usage_store
+from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_alert, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
 
@@ -5152,7 +5152,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 with patch.object(stop_resume, "detach", return_value=home / "workers.log") as detach:
                     self.assertEqual(post({"group": "workers", "move_now": "claude4"})[0], 200)
                 detach.assert_called_once_with(["console-group-move", "workers", "claude4"], "move",
-                                               program=Path(accounts.__file__), initiator=moves.MoveInitiator.CONSOLE)
+                                               program=Path(quota_alert.__file__), initiator=moves.MoveInitiator.CONSOLE)
                 self.assertEqual(next_moves.read_next_moves(), before_hand_move)
             finally:
                 server.shutdown()

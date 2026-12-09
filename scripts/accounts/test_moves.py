@@ -44,7 +44,7 @@ from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_worker, fixture_runtime_id,
 )
 from scripts.agents import inventory, member_account, pane_record, remote, restart, stop_results, stop_resume, worker_lifecycle
-from scripts.whoami import account, agent_accounts, note_file
+from scripts.whoami import account, agent_accounts, note_file, quota_alert
 from scripts.whoami.account_test_support import create_claude_account, write_codex_auth
 
 
@@ -2037,8 +2037,8 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         log = home / "workers-move.log"
         with (scratch_account_home(home, {"XDG_STATE_HOME": str(home / "state")}),
-              patch("scripts.whoami.quota_alert.move_workers_now", autospec=True) as move_now):
-            code = accounts.main(["console-group-move", "--log", str(log), "--requester", "", "workers", target])
+              patch.object(quota_alert, "move_workers_now", autospec=True) as move_now):
+            code = quota_alert.main(["console-group-move", "--log", str(log), "--requester", "", "workers", target])
 
         self.assertEqual(code, 0, log.read_text(encoding="utf-8"))
         move_now.assert_called_once_with(target, initiator="nate: console page")
