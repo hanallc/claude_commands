@@ -2010,14 +2010,31 @@ class ReadyListTests(ProducerFixture):
         with mock.patch.object(build_folders, "verified_main_checkouts", return_value={"repo": self.repo}):
             self.assertTrue(change_review.merged_on_main(short), "a host main checkout holds the merge")
 
+    def test_a_recorded_row_is_on_main_only_for_its_full_merge_hash(self) -> None:
+        """Opus read tip 2c, point 6: another commit with the same short hash does not put a recorded row on main."""
+        _, merged = self.recorded_merge("Work whose short hash another commit shares", "shared-branch")
+        short = merged[:change_review.SHORT]
+        other = short + "0" * (len(merged) - len(short))
+        self.assertNotEqual(other, merged)
+        with mock.patch.object(change_review, "_main_commits", return_value=(other,)), \
+                mock.patch.object(change_review, "_host_main_checkouts", return_value=(str(self.repo),)):
+            self.assertFalse(change_review.merged_on_main(short))
+        with mock.patch.object(change_review, "_main_commits", return_value=(merged,)), \
+                mock.patch.object(change_review, "_host_main_checkouts", return_value=(str(self.repo),)):
+            self.assertTrue(change_review.merged_on_main(short))
+
     def test_a_rerun_after_a_take_back_adds_the_entry_again(self) -> None:
         """Opus read tip 2b round 2: a withdrawn entry links nothing, so the rerun of the same merge adds a new one."""
         item, merged = self.recorded_merge("Work taken back, then pushed again")
         _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
         short = merged[:change_review.SHORT]
         first = change_review.pending(self.listing)[-1]["#"]
+        links = [key for key in the_list.change_item_records()[item].item.reviews if key.endswith(f"/{first}")]
+        self.assertEqual(len(links), 1, links)
         self.assertEqual(len(change_review.take_back_changes([merged], self.doc)), 1)
         self.assertNotIn((item, short), change_review.entry_keys())
+        # List 2607 point 7: the withdrawn entry leaves its item too.
+        self.assertNotIn(links[0], the_list.change_item_records()[item].item.reviews)
         written = change_review.add_changes(self.repo, self.doc, "integration", merged)
         self.assertEqual(len(written), 1, written)
         entry = change_review.pending(self.listing)[-1]
@@ -2031,6 +2048,23 @@ class ReadyListTests(ProducerFixture):
         self.promote()
         self.assertEqual(change_review.add_changes(self.repo, self.doc, "integration", merged), [])
         self.assertNotIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+
+    def test_add_changes_fetches_origin_main_once(self) -> None:
+        """Opus read tip 2c, point 5: the main push lock holds one fetch, not one for the range and one for the rows."""
+        item, merged = self.recorded_merge("Work added with one fetch")
+        real = subprocess.run
+        fetches: list[list[str]] = []
+
+        def run(arguments: list[str], **options: object) -> object:
+            if "fetch" in arguments:
+                fetches.append(arguments)
+            return real(arguments, **options)  # pyright: ignore[reportCallIssue, reportArgumentType, reportUnknownVariableType]
+
+        with mock.patch("subprocess.run", side_effect=run):
+            written = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.assertEqual(len(written), 1, written)
+        self.assertEqual(len(fetches), 1, fetches)
+        self.assertIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
 
     def test_a_failed_fetch_of_origin_main_stops_the_push(self) -> None:
         _, merged = self.recorded_merge("Work whose fetch fails")

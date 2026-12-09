@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import cast
 
 from scripts.lib import conf
-from scripts.production import change_review
+from scripts.production import change_review, showrunners, staff
 from scripts.production.delivery_store import NO_VISIBLE_CHANGE as NO_VISIBLE_CHANGE
 from scripts.production.delivery_store import DeliveryKind as DeliveryKind
 from scripts.production.delivery_store import DeliveryRecord as DeliveryRecord
@@ -121,8 +121,8 @@ def _require_listed(kind: DeliveryKind, source: str, items: tuple[str, ...]) -> 
         listed = the_list.change_item_records()
     except (the_list.ListError, OSError) as error:
         raise MergeRecordRefused(f"{kind} {source[:10]}: the List cannot be read ({error}); nothing was pushed") from error
-    # A host with no List items has no List to link the change on; add_changes then writes no entry either.
-    if listed and (missing := [item for item in items if item not in listed]):
+    # Opus read tip 2c, point 8: a host with no List items refuses too; a skipped check made a stray item.
+    if missing := [item for item in items if item not in listed]:
         raise MergeRecordRefused(
             f"{kind} {source[:10]} names {', '.join(missing)}, which is not on the List; nothing was pushed. "
             + "Fix: name an item that is on the List page, or file the item first, then send it again")
@@ -431,12 +431,17 @@ def add_pushed_changes(repo: Path, url: str, updates: Iterable[str]) -> list[str
     """
     for tip, _old in _main_pushes(url, updates):
         try:
-            pending = change_review.unadded_merges(repo, tip)
-            if not pending:
+            # A push with no recorded merge reads no production and fetches nothing.
+            if not change_review.recorded_merges(repo, tip):
                 continue
-            try:
-                production = change_review.production_doc("")
-            except change_review.ChangeReviewError:
+            # Opus read tip 2c, point 4: only a Claude session proved by its registry pid names the production.
+            # An exported Codex thread id is no proof, so that caller runs add-changes with --production.
+            identity = staff.runtime_id(proved=True)
+            production = showrunners.production_of(identity) if identity else None
+            if production is None:
+                # Opus read tip 2c, point 5: one fetch of origin main for each push, in add_changes or here.
+                if not (pending := change_review.unadded_merges(repo, tip)):
+                    continue
                 return [f"pre-push: main refused; {len(pending)} merge(s) have a record but no entry on their item (List 2607):",
                         *(f"  {sha[:10]}" for sha in pending),
                         f"Fix: run change_review.py add-changes --repo {repo} --production <name> --merged {tip}, "

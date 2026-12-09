@@ -243,7 +243,8 @@ A hash outside `origin/main` takes the same refusal as `add --merged`.
 ## add-changes
 
 The git pre-push hook adds the entries of a main push for the calling showrunner's production.
-With no calling showrunner, the hook refuses the push and names this command:
+The hook knows the caller only from a Claude session found by its process.
+A Codex caller, or a caller that is no showrunner, gets a refusal that names this command:
 
 ```sh
 … add-changes --repo <checkout> --production <showrunner> --merged <tip>
@@ -512,7 +513,7 @@ refused; it still ends the row's scratch folders.
 Use this action when the user withdraws an open or reviewed change.
 
 ```sh
-… withdraw [--production <name>] --row <id> --reason "<the user's words>"
+… withdraw [--production <name>] --row <id> --reason "<the user's words>" [--off-item]
 ```
 
 Pass the displayed ID, such as `hana/C386`.
@@ -520,7 +521,13 @@ The row moves to Reviewed with the verdict `withdrawn`.
 The Review log keeps the user's words, the withdrawal time and any previous verdict.
 A repeat with the same words leaves the history unchanged.
 Like a verdict, it ends the row's scratch task and sends the row's try folder to removal.
+The row stays on its List item as withdrawn.
 Wait for any pending verdict message before you withdraw the row.
+
+An entry that a merge added from its delivery record can be on the wrong item.
+move-item refuses such an entry, so withdraw it with `--off-item` to repair it.
+`--off-item` also takes the row's link off its List item.
+The delivery record keeps its item, so add-changes for that merge adds the entry to the same item again.
 
 ## Validate
 

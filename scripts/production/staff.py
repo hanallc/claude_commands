@@ -181,13 +181,16 @@ def caller_identity() -> str:
     return os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
 
 
-def runtime_id(pid: int | None = None) -> str:
-    """Read the exact Claude registry pid, or the caller's Codex runtime identity."""
+def runtime_id(pid: int | None = None, *, proved: bool = False) -> str:
+    """Read the exact Claude registry pid, or the caller's Codex runtime identity.
+
+    With proved, read only the Claude registry: any process can export a Codex thread id.
+    """
     import subprocess
     from scripts.agents import worker_lifecycle
     from scripts.message import session_records as sessions
 
-    if pid is None and (thread := os.environ.get("CODEX_THREAD_ID", "")):
+    if pid is None and not proved and (thread := os.environ.get("CODEX_THREAD_ID", "")):
         try:
             return str(native_id(thread))
         except StaffRefused:

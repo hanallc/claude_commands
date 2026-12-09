@@ -468,9 +468,10 @@ def merged_on_main(merged_cell: str) -> bool:
 class MainReader:
     """List 2607: read "on main" from main for the row's own merge, never True by default (Opus read points 3, 6).
 
-    The delivery record of a merge names its repo, which is read first. A merge with no record is a row from
-    before the records, or a row whose record a re-merge replaced. When the named repos do not hold the merge,
-    the reader looks in each main checkout of this host, so one stale or unreadable repo never decides.
+    The delivery record of a merge names its repo and its full hash. The reader looks for the full hash in that
+    repo first, then in the main checkouts of this host, so one stale or unreadable repo never decides.
+    A merge with no record is a row from before the records, or a row whose record a re-merge replaced.
+    Its short hash is looked for in each main checkout of this host.
     A main tip is read again only when its ref files change (_main_tip); one reader reads each repo once.
     """
 
@@ -487,15 +488,20 @@ class MainReader:
         if found is None:
             return False
         short = found[0]
-        repos: list[str] = []
+        recorded: list[tuple[str, str]] = []
         for merge, repo in self._merges[bisect_left(self._merges, (short, "")):]:
             if not merge.startswith(short):
                 break
-            repos.append(repo)
-        # The record's repo comes first. A repo that cannot be read, or whose origin/main is behind, does not
-        # decide alone: the main checkouts of the host are read next (Opus read round 2, point 5).
-        return (any(self._has(repo, short) for repo in dict.fromkeys(repos))
-                or any(self._has(repo, short) for repo in self._all_checkouts() if repo not in repos))
+            recorded.append((merge, repo))
+        if not recorded:
+            # A row from before the records has only its short hash, so the host checkouts are read by prefix.
+            return any(self._has(repo, short) for repo in self._all_checkouts())
+        # Opus read tip 2c, point 6: a recorded row compares the full merge hash, so no other commit matches.
+        # A stale or unreadable record repo does not decide alone (round 2, point 5): the host checkouts answer.
+        repos = list(dict.fromkeys(repo for _, repo in recorded))
+        return any(self._has(repo, merge) for repo in [*repos, *(checkout for checkout in _host_main_checkouts()
+                                                                  if checkout not in repos)]
+                   for merge, _ in recorded)
 
     def _all_checkouts(self) -> tuple[str, ...]:
         if not self._checkouts:
@@ -503,11 +509,11 @@ class MainReader:
             self._checkouts = tuple(dict.fromkeys([*(repo for _, repo in self._merges), *_host_main_checkouts()]))
         return self._checkouts
 
-    def _has(self, repo: str, short: str) -> bool:
+    def _has(self, repo: str, prefix: str) -> bool:
         if repo not in self._commits:
             tip = _main_tip(repo)
             self._commits[repo] = _main_commits(repo, tip) if tip else ()
-        return _holds(self._commits[repo], short)
+        return _holds(self._commits[repo], prefix)
 
 
 def _holds(commits: tuple[str, ...], short: str) -> bool:
@@ -3266,7 +3272,7 @@ def remove_changes(merge: str, production: Path) -> list[str]:
                     or not record_entry(row.get(CHECK, ""))):
                 continue
             if withdraw_row(path, row["#"], "The change did not reach main, so it is taken off its item",
-                            datetime.now(UTC), production):
+                            datetime.now(UTC), production, off_item=True):
                 removed.append(f"{_owner(path)}/{row['#']}")
     return removed
 
@@ -3373,6 +3379,8 @@ class _ListItemsAPI(Protocol):
     def change_item_links(self) -> dict[str, tuple[str, ...]]: ...
 
     def link_published_change(self, destination: investigation.ListDestination, key: str) -> None: ...
+
+    def unlink_published_change(self, destination: investigation.ListDestination, key: str) -> None: ...
 
     def prepare_published_change_move(self, key: str, separate_id: str, work_id: str) -> _PublishedListMove: ...
 
@@ -4761,8 +4769,12 @@ def _caller_name() -> str:
     return (showrunners.session_name(identity) if identity else "") or "unknown"
 
 
-def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: Path) -> bool:
-    """Close a row as withdrawn and keep its earlier verdict in the log."""
+def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: Path, *, off_item: bool = False) -> bool:
+    """Close a row as withdrawn and keep its earlier verdict in the log.
+
+    A withdrawn row stays on its List item as withdrawn. off_item also takes the link off the item:
+    a take-back and the repair of an entry on the wrong item use it.
+    """
     reason = _words("reason", words)
     event = review_events.ReviewLog(stamp, _caller_name(), WITHDRAWAL_PREFIX + reason)
 
@@ -4788,6 +4800,9 @@ def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: 
                 raise ChangeReviewError(f"{row}: cannot read its verdict delivery record: {error}") from error
             if isinstance(slots.verdict, delivery_state.DeliveryIntent):
                 raise ChangeReviewError(f"{row} has a pending verdict message. Withdraw it after delivery.")
+            # List 2607 point 7: the item loses the link before the row closes, so a failed write can run again.
+            if off_item:
+                _unlink_item(_plain(cells.get(ITEM, "")), f"{_owner(path)}/{row}")
             if previous:
                 previous_date = _plain(cells.get("Date", ""))
                 try:
@@ -4816,6 +4831,16 @@ def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: 
     delivery = change_routing.delivery_path(root, path, row)
     with review_delivery_lock(root):
         return _edit(path, production, stamp.date(), write, lambda _: f"withdraw {row}")
+
+
+def _unlink_item(identity: str, key: str) -> None:
+    """Take the change link off its List item. A row with no item, or an item not on the List, has no link."""
+    if not identity:
+        return
+    items_api = _list_items_api()
+    listed = items_api.change_backfill_records().items.get(identity)
+    if listed is not None and key in listed.reviews:
+        items_api.unlink_published_change(listed.destination, key)
 
 
 def _row_locations(path: Path, lines: list[str], row: str,
@@ -5984,20 +6009,19 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                      record: staff.StaffSnapshot | None, selection: ReadinessScan | CompletedStep | AddBeforePush,
                      known_producer: KnownMergeProducer | UnknownProducer, commit_report: _ReadinessCommits) -> list[WrittenReviewRow]:
     repo = repo.expanduser().resolve()
-    try:
-        fetched = subprocess.run(["git", "-C", str(repo), "fetch", "origin", "main"],
-                                 capture_output=True, text=True, check=False)
-    except OSError as error:
-        if isinstance(selection, AddBeforePush):
-            raise ChangeReviewError(f"git fetch origin main failed: {str(error).splitlines()[0]}") from error
-        print(f"change review: git fetch origin main failed; no rows added: {str(error).splitlines()[0]}", file=sys.stderr)
-        return []
-    if fetched.returncode:
-        detail = " ".join((fetched.stderr or fetched.stdout).splitlines())
-        if isinstance(selection, AddBeforePush):
-            raise ChangeReviewError(f"git fetch origin main failed: {detail}")
-        print(f"change review: git fetch origin main failed; no rows added: {detail}", file=sys.stderr)
-        return []
+    # Opus read tip 2c, point 5: add_changes fetched origin main already, inside the main push lock.
+    if not isinstance(selection, AddBeforePush):
+        try:
+            fetched = subprocess.run(["git", "-C", str(repo), "fetch", "origin", "main"],
+                                     capture_output=True, text=True, check=False)
+        except OSError as error:
+            print(f"change review: git fetch origin main failed; no rows added: {str(error).splitlines()[0]}",
+                  file=sys.stderr)
+            return []
+        if fetched.returncode:
+            detail = " ".join((fetched.stderr or fetched.stdout).splitlines())
+            print(f"change review: git fetch origin main failed; no rows added: {detail}", file=sys.stderr)
+            return []
     if isinstance(selection, AddBeforePush):
         merges = [_git(repo, "log", "-1", "--format=%H%x09%s", merge, "--").strip() for merge in selection.merges]
     elif isinstance(selection, CompletedStep):
@@ -6191,6 +6215,7 @@ class CommandLine(argparse.Namespace):
     from_name: str = ""
     to_name: str = ""
     dry_run: bool = False
+    off_item: bool = False
     owner: list[str] | None = None
     matches: str = ""
     unsure: str = ""
@@ -6602,7 +6627,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
     "set-kind": ("list", "production", "row", "kind"),
     "clear-item": ("list", "row", "item"),
     "verdict": ("list", "production", "row", "verdict", "validation"),
-    "withdraw": ("list", "production", "row", "reason"),
+    "withdraw": ("list", "production", "row", "reason", "off_item"),
     "reopen": ("list", "production", "row", "reason"),
     "correct-withdraw-who": ("list", "production", "row", "at", "who"),
     "list-path": ("production",),
@@ -6618,7 +6643,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
 
 def _run(options: CommandLine) -> int:
     for name, value in cast(dict[str, object], vars(options)).items():
-        default = "." if name == "repo" else None if name in {"hold", "owner", "slices"} else False if name in {"write", "dry_run"} else ""
+        default = "." if name == "repo" else None if name in {"hold", "owner", "slices"} else False if name in {"write", "dry_run", "off_item"} else ""
         if name != "action" and value != default and name not in ACTION_OPTIONS[options.action]:
             raise ChangeReviewError(f"{options.action} does not accept --{name.replace('_', '-')}")
     if options.image and options.output:
@@ -6751,7 +6776,8 @@ def _run(options: CommandLine) -> int:
         case "withdraw":
             target = _row_option(options)
             shown = row_display_id(target.path, target.row)
-            written = withdraw_row(target.path, target.row, options.reason, now(), production_doc(options.production))
+            written = withdraw_row(target.path, target.row, options.reason, now(), production_doc(options.production),
+                                   off_item=options.off_item)
             print(f"{shown} withdrawn" if written else f"{shown} already withdrawn")
             for line in end_row_scratch(target.path, target.row):
                 print(line)
@@ -6824,6 +6850,7 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--from", dest="from_name", default="")
     _ = parser.add_argument("--to", dest="to_name", default="")
     _ = parser.add_argument("--dry-run", action="store_true")
+    _ = parser.add_argument("--off-item", action="store_true")
     _ = parser.add_argument("--hold", action="append")
     _ = parser.add_argument("--owner", action="append")
     for name in ("matches", "unsure", "plan", "backup", "restore"):
