@@ -157,12 +157,14 @@ It also holds the last observed end for each machine and account, plus the key a
 When an end moves later, it saves the observation time and the new end.
 The difference gives the login lifetime from the observation time.
 The probe attempt file `login_renewals.json` tracks attempts to recover expired or missing logins.
-Each attempt is `renewed`, `failed` or `refused`.
+Each attempt is `renewed`, `failed`, `refused` or `login_expired`.
 The launch check records `refused` when credit use is off and no weekly usage is left.
-Only a `failed` attempt adds the step `Run <label> login in a terminal.` to the blocked move line.
-On the Accounts page, a failed probe leaves the login state unknown.
-The page gives a login step when the stored login end has passed or the stored check explicitly reports expiry.
-With a `refused` attempt and an expired or missing token, `renewal_waits_for_reset` makes the row reading current: no problem line, no `*` on the read time, and `read_ok` true.
+A `failed` or `login_expired` attempt adds `Run <label> login in a terminal.` to a move blocked by the expired or missing token.
+On the Accounts page, a generic probe failure leaves the login state unknown.
+The page gives a login step when the stored login end has passed or a check explicitly reports expiry.
+The page applies explicit probe expiry to the login that the probe checked.
+If the probe was refused and the stored login end has passed, the page still shows the login step.
+For other refused probes with an expired or missing token, status omits the problem line and the `*` and marks `read_ok` true.
 An observation removes a named record only when the same machine and account have a different known end date.
 A missing date keeps the named record.
 Cached peer dates remain current evidence until the next successful peer read replaces them.
@@ -1119,7 +1121,10 @@ The usage store and the timer cache preserve the date without storing other cred
 An accepted reading without a date removes the stored date.
 The Accounts board and the Claude launch credit check prefer a newer weekly observation from the shared account note.
 The observation must match the local login and describe an open weekly window.
-The shared observation supplies the weekly percent, reset, and read time. The local store supplies login evidence.
+The notes writer records the exact reset in `weekly_usage_resets_at` beside the observation.
+If the shared note lacks an exact reset, both readers use the local reading.
+The shared observation supplies the weekly percent, reset, and read time.
+The local store and probe results supply login evidence.
 Both renderers use the same problem lines from `StatusReading.notes`, including shared-home repairs.
 JSON `problems` matches the text board's problem lines, with only the `* ` footnote prefix removed.
 Each account row exports `sessions` beside `role_counts`.

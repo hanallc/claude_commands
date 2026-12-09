@@ -122,28 +122,38 @@ def _reading_window(window: usage_store.StoredWindow) -> ReadingWindow:
     return ReadingWindow(window["left"], reset, at)
 
 
+@dataclass(frozen=True)
+class SharedClaudeWeeklyReading:
+    window: usage_store.StoredWindow
+
+
+@dataclass(frozen=True)
+class NoSharedClaudeWeeklyReading:
+    pass
+
+
 def newer_shared_claude_weekly(label: str, login: str, local: usage_store.StoredWindow | None,
-                              now: datetime) -> usage_store.StoredWindow | None:
+                              now: datetime) -> SharedClaudeWeeklyReading | NoSharedClaudeWeeklyReading:
     """Use a newer weekly observation for the same login from the shared account note."""
     parsed = note_file.parse_account_label(label)
     if not isinstance(parsed, note_file.NumberedAccountLabel) or parsed.tool != "claude" or not login:
-        return None
+        return NoSharedClaudeWeeklyReading()
     try:
         note = note_file.read_note(note_file.note_path(parsed.label))
     except conf.Unusable:
-        return None
+        return NoSharedClaudeWeeklyReading()
     if not isinstance(note, note_file.Note) or (note.get("login") or "").casefold() != login.casefold():
-        return None
+        return NoSharedClaudeWeeklyReading()
     left = note_file.remaining(note)
     observed = agent_accounts.parse_reset(note.get("weekly_usage_checked_at"))
-    reset = agent_accounts.parse_reset(note.get("resets"))
+    reset = agent_accounts.parse_reset(note.get("weekly_usage_resets_at"))
     if (left is None or not 0 <= left <= 100 or observed is None or observed.tzinfo is None
             or reset is None or reset.tzinfo is None or not reset - run_out.WEEK <= observed <= now < reset):
-        return None
+        return NoSharedClaudeWeeklyReading()
     local_at = agent_accounts.parse_reset(local["at"]) if local is not None else None
     if local_at is not None and local_at.tzinfo is not None and observed <= local_at:
-        return None
-    return usage_store.StoredWindow(left=left, resets=reset.isoformat(), at=observed.isoformat())
+        return NoSharedClaudeWeeklyReading()
+    return SharedClaudeWeeklyReading(usage_store.StoredWindow(left=left, resets=reset.isoformat(), at=observed.isoformat()))
 
 
 def stored_reading(tool: Literal["claude", "codex"], login: str, now: datetime, *,
@@ -152,8 +162,9 @@ def stored_reading(tool: Literal["claude", "codex"], login: str, now: datetime, 
     stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
     if tool == "claude" and claude_label:
         held = usage_store.load().get(usage_store.key("Claude", login), {})
-        if (shared := newer_shared_claude_weekly(claude_label, login, held.get("weekly"), now)) is not None:
-            return usage_reading_with_age(tool, {"weekly": shared}, now, stale_after)
+        shared = newer_shared_claude_weekly(claude_label, login, held.get("weekly"), now)
+        if isinstance(shared, SharedClaudeWeeklyReading):
+            return usage_reading_with_age(tool, {"weekly": shared.window}, now, stale_after)
         return usage_reading_with_age(tool, held, now, stale_after)
     return stored_reading_with_age(tool, login, now, stale_after)
 
