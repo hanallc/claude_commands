@@ -2783,6 +2783,11 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
     return result
 
 
+def local_memory_wait_text(need: float, free: float) -> str:
+    """Name the machine, the memory the step needs and the free memory (List 2603)."""
+    return f"{LOCAL_TARGET}: needs {need:.1f} GiB of memory; {free:.1f} GiB is free"
+
+
 def home_hold_reason(wait: admission_records.HomeHeld) -> str:
     return admission_records.held_text(wait) + " | " + hold_words.words_line(wait.words)
 
@@ -2793,6 +2798,9 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
     aws = admission_records.aws_gate_state_text(step.aws_gate_refusal)
     mac_assignment_wait = False
     local_cause = step.reason.cause if isinstance(step.reason, admission_records.HeadAdmissionStatus) else step.reason
+    # The row reason names the natedev memory wait (List 2603), so this line leaves it out.
+    named_in_reason = (isinstance(local_cause, admission_records.NeedsMemory)
+                       and not isinstance(local_cause.attempt, admission_records.RetryAfterMemoryStop))
     for candidate in step.placement_candidates:
         state = candidate.eligibility
         destination = candidate.destination
@@ -2803,6 +2811,8 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
         elif destination.provider == "local" and isinstance(local_cause, admission_records.BuildSpaceHold):
             reason = reason_phrase(local_cause, ())
         elif isinstance(state, placement.AllowedHost):
+            if destination.provider == "local" and named_in_reason:
+                continue
             reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
         else:
             reason = candidate_reason_words(state.reason)
@@ -2811,7 +2821,7 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
             if reason == placement.PLACEMENT_REASON_TEXT["busy"]:
                 reason = "busy"
         _ = reasons.setdefault(destination.target, route_reason(reason) or GATE_REASON_NOT_RECORDED)
-    if len(reasons) > 1 or mac_assignment_wait or aws:
+    if len(reasons) + named_in_reason > 1 or mac_assignment_wait or aws:
         parts = [f"{target}: {reason}" for target, reason in reasons.items()]
         if aws:
             parts.append(aws)
@@ -5183,6 +5193,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         floor_wait = numbered_place == 0
         check = checks.get(waiter.pid)
         need = check.need if check is not None else waiter.need
+        free = (gib(max(0, check.room)) if check is not None else
+                gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]))
         ci_label = recorded_ci_label(waiter, ci_runners)
         owner = step_page_owner(waiter, labels, ci_runners, members, machine, ci_label=ci_label)
         identity = owner.labels
@@ -5203,6 +5215,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 wait_reason_places.add(blocker.place)
             reason = admission_records.blocking_wait_phrase(waiter.reason, numbered_waiters, follower_place=numbered_place,
                                                             blocker_places=blocker_places)
+        elif isinstance(cause, admission_records.NeedsMemory) and not isinstance(cause.attempt, admission_records.RetryAfterMemoryStop):
+            reason = local_memory_wait_text(need, free)
         else:
             reason = reason_phrase(waiter.reason, numbered_waiters)
         job = NotGateStep() if ci_label else local_job(waiter)
@@ -5247,8 +5261,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                 and (check.passes if check is not None else need <= captured.signed_room),
                         "place": 0 if floor_wait else waiting_position,
                         "machine_waits": [],
-                        "free": gib(max(0, check.room)) if check is not None else
-                                gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]),
+                        "free": free,
                         "why": reason if floor_wait else
                                 "target" if targets and not isinstance(cause, admission_records.HomeHeld)
                                 else wait_why(waiter.reason),
