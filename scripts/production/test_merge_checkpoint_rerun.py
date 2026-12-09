@@ -4,10 +4,12 @@ from __future__ import annotations
 from scripts.production import checkpoint_gate
 
 import argparse
+import builtins
 import json
 from collections.abc import Callable
 from contextlib import AbstractContextManager, redirect_stdout
 from dataclasses import replace
+from datetime import datetime
 from io import StringIO
 from pathlib import Path
 import runpy
@@ -18,15 +20,18 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType
-from typing import cast, final
+from typing import TextIO, cast, final
 import unittest
 from unittest.mock import patch
 
 from scripts.production import merge_checkpoint
 from scripts.production import change_review
-from scripts.production import land_runs, staff, unit_lookup
+from scripts.production import delivery_store, land_queue, land_runs, merge_bisect, merge_group_record, merge_records, staff, unit_lookup
+from scripts.production import test_merge_checkpoint_batch as group_tests
 from scripts.lib import code_pin
+from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.cli_fixture import process_boundary
+from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, MergeCheckpointFixture, STARTED, STUB, TRIAL, configure_test_environment, invoke_checkpoint,
@@ -149,7 +154,9 @@ from scripts.production import change_review, merge_checkpoint, staff
     def assert_review_recovered(self, stop: str) -> None:
         review, checkpoint = self.review_checkpoint("First change | Open first | First result", "Second change | Open second | Second result")
         snapshot = self.save_case()
-        # Use the same review timestamp after the interruption.
+        # Use the same timestamp for the List add and the review publisher.
+        stamp = datetime.fromisoformat(self.env["GIT_COMMITTER_DATE"])
+        _ = self.enterContext(patch.object(change_review, "now", return_value=stamp))
         _ = self.enterContext(self.review_publisher("""\
 with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.environ["GIT_COMMITTER_DATE"])):
     raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
@@ -236,7 +243,9 @@ with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.e
                 self.push = "validate_and_push"
                 self.production_doc()
                 batch = self.root / "batch.txt"
-                _ = batch.write_text("".join(shlex.join(item) + "\n" for item in batch_items.values()))
+                lines = [shlex.join(item) for item in batch_items.values()]
+                _ = batch.write_text("\n".join(lines) + "\n")
+                group_tests.seed_legacy_batch(self, lines)
 
                 merged_marker = self.state / "rerun-merged-alpha"
                 merge_wrapper = ""
@@ -535,6 +544,538 @@ with patch.object(change_review, "publication_changes", side_effect=staff.StaffU
 
     def test_handoff_failed_promotion_retries_before_acknowledgment(self) -> None:
         self.assert_handoff_promotion_recovered(True)
+
+
+@final
+class MergeGroupRerunTests(group_tests.GroupBatchFixture):
+    def _three_rows(self) -> tuple[group_tests.GroupRow, group_tests.GroupRow, group_tests.GroupRow]:
+        return self.row("alpha", 1), self.row("beta", 2), self.row("delta", 3)
+
+    def _verdict(self, call: group_tests.GroupGateCall) -> tuple[int, str]:
+        return self.red(group_tests.GROUP_X) if "beta" in call.present else self.red()
+
+    def _check_completed(self, rows: tuple[group_tests.GroupRow, group_tests.GroupRow, group_tests.GroupRow]) -> None:
+        alpha, beta, delta = rows
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK,
+                      delta=merge_bisect.Outcome.MERGED)
+        self.assert_group_entries(alpha, delta)
+        group = self.group()
+        self.assertIs(group.step, merge_group_record.Step.DONE)
+        returned, = group.returns
+        self.assertEqual((returned.row.commit, returned.item), (beta.commit, beta.item))
+        with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            results = land_runs.last_results()
+        self.assertTrue(results[alpha.commit]["landed"])
+        self.assertTrue(results[delta.commit]["landed"])
+        self.assertEqual(results[beta.commit]["state"], "returned")
+
+    @staticmethod
+    def _stop_at(operation: Callable[..., object], *, after: bool) -> Callable[..., object]:
+        def run(*args: object, **kwargs: object) -> None:
+            if after:
+                _ = operation(*args, **kwargs)
+            raise Killed()
+
+        return run
+
+    def _advance_production(self, path: str) -> str:
+        folder = self.root / "production-writer"
+        _ = self.git("worktree", "add", "--detach", str(folder), self.start)
+        self.write(folder, path, "Production change.\n")
+        _ = self.git("add", "--", path, cwd=folder)
+        _ = self.git("commit", "-m", "Advance production", cwd=folder)
+        _ = self.git("push", "origin", "HEAD:production", cwd=folder)
+        return self.git("rev-parse", "HEAD", cwd=folder)
+
+    def test_resume_writes_the_missing_delivery_record_before_publication(self) -> None:
+        alpha = self.row("alpha", 1, additional_item=2)
+        save = delivery_store.save
+        saved: list[str] = []
+
+        def interrupt(record: delivery_store.DeliveryRecord) -> None:
+            if record.source == alpha.commit:
+                if saved:
+                    raise Killed()
+                saved.append(record.item)
+            save(record)
+
+        with self.gate(lambda _: self.red()):
+            with patch.object(merge_records, "save", side_effect=interrupt):
+                try:
+                    _ = self.batch(alpha)
+                except Killed:
+                    pass
+                else:
+                    self.fail(self.last_batch_output)
+            self.assertEqual(saved, ["L1"])
+            self.assertEqual(self.origin_tip("production"), self.start)
+            self.assertEqual(self.entries(), set())
+            result = self.batch(alpha)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        (member,) = self.group().members
+        keys = self.entries()
+        self.assertEqual(len(keys), 2)
+        for item in ("L1", "L2"):
+            self.assertTrue(change_review.entry_added(keys, item, member.completion_receipt), keys)
+        self.assertEqual(len(member.entry_receipts), 2)
+
+    def test_resend_with_changed_invocation_or_policy_runs_the_gate(self) -> None:
+        for change_policy in (False, True):
+            with self.subTest(change_policy=change_policy):
+                if change_policy:
+                    shutil.rmtree(self.root)
+                    self.setUp()
+                alpha = self.row("alpha", 1)
+                scratch = self.state
+                with self.gate(lambda _: self.red()):
+                    with patch.object(merge_checkpoint, "publish_checkpoint", side_effect=Killed), self.assertRaises(Killed):
+                        _ = self.batch(alpha)
+                    self.assertEqual(len(self.gates), 1)
+                    self.assertEqual(self.origin_tip("production"), self.start)
+                    if change_policy:
+                        self.production_doc(merge_tests_line="- **Merge tests:** `checkpoint-test`", change_review=self.review)
+                    else:
+                        scratch = self.root / "other-scratch"
+                        scratch.mkdir()
+                    result = self.batch(alpha, scratch=scratch)
+                self.assertEqual(result.returncode, 0, self.last_batch_output)
+                self.assertTrue(any("alpha" in call.present for call in self.gates[1:]), self.last_batch_output)
+                if change_policy:
+                    self.assertEqual(self.gates[-1].command, ("checkpoint-test",))
+
+    def test_resume_files_saved_retry_before_integrating_conflicting_main(self) -> None:
+        path = "src/integration-conflict.txt"
+        _ = self._advance_production(path)
+        alpha = self.row("alpha", 1)
+        self.production_doc(merge_tests_line="- **Merge tests:** `verify.sh test p`", change_review=self.review)
+        save = merge_checkpoint._save_group_failure_receipts  # pyright: ignore[reportPrivateUsage]
+
+        def interrupt(batch: merge_checkpoint._GroupBatch, group: merge_group_record.GroupRecord,  # pyright: ignore[reportPrivateUsage]
+                      *, final: bool = False) -> merge_group_record.GroupRecord:
+            if group.missing_failure_items:
+                raise Killed()
+            return save(batch, group, final=final)
+
+        retry = group_tests.GROUP_Y
+        with self.gate(lambda _: (0, f"killed for memory: {retry}; retrying once\n")):
+            with patch.object(merge_checkpoint, "_save_group_failure_receipts", side_effect=interrupt), self.assertRaises(Killed):
+                _ = self.batch(alpha)
+            interrupted = self.group()
+            self.assertEqual({key.name for key in interrupted.missing_failure_items}, {retry})
+            self.assertEqual(self.blocking_items(), ())
+            main = self.push_main_change(path, "Conflicting main change.\n")
+            result = self.batch(alpha)
+        self.assertNotEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual({item.key.name for item in self.group().failure_items}, {retry})
+        (filed,) = self.blocking_items()
+        self.assertIn(retry, filed.item.title)
+        self.assertEqual(self.origin_tip(), main)
+
+    def test_changed_inputs_file_a_partial_red_before_restarting(self) -> None:
+        alpha = self.row("alpha", 1)
+        gate_command = group_tests.GROUP_GATE
+        self.production_doc(merge_tests_line=f"- **Merge tests:** `{gate_command}` and `checkpoint-test`",
+                            change_review=self.review)
+
+        def partial(call: group_tests.GroupGateCall) -> tuple[int, str]:
+            if checkpoint_gate.runs_gate(call.command):
+                return self.red(group_tests.GROUP_X)
+            raise OSError("Fixture runner is unavailable")
+
+        def stop_before_plan(group: merge_group_record.GroupRecord, result: merge_bisect.GateResult,
+                             *, subset_run_limit: int) -> merge_bisect.Plan:
+            del subset_run_limit
+            gate = group.progress
+            assert isinstance(gate, merge_group_record.Gating)
+            evidence = merge_group_record.Evidence(gate.subset_id, gate.run.base_commit, gate.run.purpose, result)
+            _ = group.update(evidence=(evidence,))
+            raise Killed()
+
+        with (self.gate(partial),
+              patch.object(merge_group_record.GroupRecord, "start_plan", autospec=True, side_effect=stop_before_plan),
+              self.assertRaises(Killed)):
+            _ = self.batch(alpha)
+        interrupted = self.group()
+        saved, = interrupted.evidence
+        self.assertFalse(saved.result.complete)
+        self.assertEqual({name for verdict in saved.result.results.values() if isinstance(verdict, merge_bisect.Failed)
+                          for name in verdict.names}, {group_tests.GROUP_X})
+        self.assertEqual(interrupted.failure_items, ())
+        self.production_doc(merge_tests_line=f"- **Merge tests:** `{gate_command}`", change_review=self.review)
+
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha)
+
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        receipt, = self.group().failure_items
+        self.assertEqual((receipt.key.run_id, receipt.key.name), (saved.subset_id, group_tests.GROUP_X))
+        self.assert_group_entries(alpha)
+
+    def test_changed_scratch_keeps_both_attempts_for_the_same_tree_and_command(self) -> None:
+        alpha = self.row("alpha", 1)
+        scratch = self.root / "other-scratch"
+        scratch.mkdir()
+
+        def verdict(_: group_tests.GroupGateCall) -> tuple[int, str]:
+            return self.red(group_tests.GROUP_X) if len(self.gates) == 1 else self.red()
+
+        with self.gate(verdict):
+            with patch.object(merge_checkpoint, "publish_checkpoint", side_effect=Killed), self.assertRaises(Killed):
+                _ = self.batch(alpha)
+            target = self.gates[0]
+            attempts = [entry for entry in self.group().ledger if entry.tree == target.tree]
+            self.assertEqual([entry.attempt for entry in attempts], [1, 2])
+            self.assertEqual(self.origin_tip("production"), self.start)
+            _ = self.batch(alpha, scratch=scratch)
+
+        calls = [call for call in self.gates if (call.tree, call.command) == (target.tree, target.command)]
+        self.assertEqual(len(calls), 2, self.last_batch_output)
+        self.assertEqual([entry for entry in self.group().ledger if entry.tree == target.tree], attempts)
+
+    def test_changed_invocation_keeps_the_saved_pass_and_attempts(self) -> None:
+        def verdict(call: group_tests.GroupGateCall) -> tuple[int, str]:
+            attempts = sum((gate.tree, gate.command) == (call.tree, call.command) for gate in self.gates)
+            return self.red(group_tests.GROUP_X) if "alpha" in call.present and attempts != 2 else self.red()
+
+        for option in ("--holds 1", "--trailer 'Fixture: changed'"):
+            with self.subTest(option=option):
+                changes_commit = option.startswith("--trailer")
+                if changes_commit:
+                    shutil.rmtree(self.root)
+                    self.setUp()
+                alpha = self.row("alpha", 1)
+                with self.gate(verdict):
+                    with patch.object(merge_checkpoint, "publish_checkpoint", side_effect=Killed), self.assertRaises(Killed):
+                        _ = self.batch(alpha)
+                    saved = self.group()
+                    target = self.gates[0]
+                    attempts = tuple(entry for entry in saved.ledger if entry.tree == target.tree)
+                    self.assertEqual([type(entry.result) for entry in attempts], [merge_bisect.Failed, merge_bisect.Passed])
+                    batch = self.root / "changed-invocation.txt"
+                    _ = batch.write_text(f"{saved.members[0].line} {option}\n", encoding="utf-8")
+                    result = self.invoke(["--production", "example", "--batch", str(batch)])
+
+                self.assertEqual(result.returncode, int(changes_commit), result.stdout + result.stderr)
+                self.outcomes(alpha=merge_bisect.Outcome.PENDING if changes_commit else merge_bisect.Outcome.MERGED)
+                calls = [call for call in self.gates if (call.tree, call.command) == (target.tree, target.command)]
+                self.assertEqual(len(calls), 2)
+                plan = self.group().plan
+                assert plan is not None
+                self.assertEqual([entry.result for entry in plan.ledger if entry.tree == target.tree],
+                                 [entry.result for entry in attempts])
+
+    def test_rewound_merge_branch_runs_gate_without_removed_history(self) -> None:
+        path = "src/rewound.txt"
+        self.extra_markers.add(path)
+        removed = self._advance_production(path)
+        alpha = self.row("alpha", 1)
+        with self.gate(lambda _: self.red()):
+            with patch.object(merge_checkpoint, "push_git", side_effect=Killed), self.assertRaises(Killed):
+                _ = self.batch(alpha)
+            self.assertEqual(self.gates[-1].present, {"alpha", path})
+            _ = self.git("push", "--force", "origin", f"{self.start}:production")
+            before = len(self.gates)
+            result = self.batch(alpha)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertTrue(any(call.present == frozenset({"alpha"}) for call in self.gates[before:]), self.last_batch_output)
+        self.assertNotEqual(self.git("merge-base", removed, self.origin_tip("production")), removed)
+        self.assert_group_entries(alpha)
+
+    def test_return_rechecks_a_failure_that_new_main_fixes(self) -> None:
+        alpha = self.row("alpha", 1)
+        fixed = "src/fix-on-main.txt"
+        self.extra_markers.add(fixed)
+        fetch = merge_checkpoint.fetch_gate_base
+        moved: list[str] = []
+
+        def move_before_return(production: ProductionDocument, step: str) -> str:
+            if step == "return" and not moved:
+                moved.append(self.push_main_change(fixed, "Repair the failing test.\n"))
+            return fetch(production, step)
+
+        def gate(call: group_tests.GroupGateCall) -> tuple[int, str]:
+            return self.red(group_tests.GROUP_X) if "alpha" in call.present and fixed not in call.present else self.red()
+
+        with self.gate(gate), patch.object(merge_checkpoint, "fetch_gate_base", side_effect=move_before_return):
+            result = self.batch(alpha)
+        self.assertEqual(len(moved), 1, self.last_batch_output)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertTrue(any(call.present == frozenset({"alpha", fixed}) for call in self.gates))
+        self.assertEqual(self.group().returns, ())
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED)
+
+    def test_descendant_does_not_stay_held_after_its_ancestor_merges(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, ancestor=alpha)
+        self.queue_rows(alpha, beta)
+        fixed = "src/fix-ancestor.txt"
+        self.extra_markers.add(fixed)
+        blocker = f"ancestor:{alpha.commit}"
+
+        def stop_after_descendant_hold(_batch: merge_checkpoint._GroupBatch,  # pyright: ignore[reportPrivateUsage]
+                                       group: merge_group_record.GroupRecord) -> merge_group_record.GroupRecord:
+            plan = group.plan
+            assert plan is not None
+            decision, = (row for row in merge_bisect.results(plan).rows if plan.row_commits[row.row] == beta.commit)
+            self.assertIs(decision.outcome, merge_bisect.Outcome.HELD_WITH_ANCESTOR)
+            descendant = group.members[0].row
+            self.assertEqual(descendant.commit, beta.commit)
+            land_queue._add_holds(("beta 2",), (blocker,))  # pyright: ignore[reportPrivateUsage]
+            _ = group.set_outcome(descendant, decision.outcome)
+            raise Killed()
+
+        def verdict(call: group_tests.GroupGateCall) -> tuple[int, str]:
+            return self.red(group_tests.GROUP_X) if "alpha" in call.present and fixed not in call.present else self.red()
+
+        with self.gate(verdict):
+            with (patch.object(merge_checkpoint, "_return_group_decisions", side_effect=stop_after_descendant_hold),
+                  self.assertRaises(Killed)):
+                _ = self.batch(beta, alpha)
+            self.outcomes(alpha=merge_bisect.Outcome.PENDING, beta=merge_bisect.Outcome.HELD_WITH_ANCESTOR)
+            self.assertEqual(self.group().returns, ())
+            _ = self.push_main_change(fixed, "Repair the ancestor's failing test.\n")
+            result = self.batch(beta, alpha)
+
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
+        with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            queue = land_queue.read_items()
+        assert not isinstance(queue, land_queue.NoLine)
+        self.assertFalse(any(blocker in row.get("held_on", []) for row in queue))
+
+    def test_return_notice_uses_the_changed_list_item(self) -> None:
+        beta = self.row("beta", 1)
+        fixture_list_items(self.env, 2)
+        changed = beta._replace(item="L2")
+        run_gate = merge_checkpoint._run_group_gate  # pyright: ignore[reportPrivateUsage]
+
+        def stop_after_gate(batch: merge_checkpoint._GroupBatch, group: merge_group_record.GroupRecord  # pyright: ignore[reportPrivateUsage]
+                            ) -> merge_group_record.GroupRecord:
+            _ = run_gate(batch, group)
+            raise Killed()
+
+        with self.gate(self._verdict):
+            with patch.object(merge_checkpoint, "_run_group_gate", side_effect=stop_after_gate), self.assertRaises(Killed):
+                _ = self.batch(beta)
+            original = self.group()
+            self.assertEqual(original.returns, ())
+            _ = self.push_main_change("src/new-main.txt", "Independent change.\n")
+            result = self.batch(changed)
+
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.outcomes(beta=merge_bisect.Outcome.SENT_BACK)
+        group = self.group()
+        self.assertEqual(group.group_id, original.group_id)
+        returned, = group.returns
+        self.assertEqual(returned.item, "L2")
+        self.assertIn(f"send beta: phase 2 ({beta.commit[:12]}). List item L2.", result.stdout)
+
+    def test_return_removes_only_its_checkpoint_from_a_queue_entry(self) -> None:
+        beta = self.row("beta", 1)
+        delta = self.row("delta", 2)
+        batch = self.root / "queued-batch.txt"
+        _ = batch.write_text(f"beta 2 {beta.commit}\ndelta 2 {delta.commit}\n", encoding="utf-8")
+        with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            land_queue.add("direct batch", batch="", commits=[beta.commit[:12], delta.commit], first=False, before=None)
+            land_queue.add("queued batch", batch=str(batch), commits=[], first=False, before=None)
+        with self.gate(self._verdict):
+            result = self.batch(beta)
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.outcomes(beta=merge_bisect.Outcome.SENT_BACK)
+        with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            queue = land_queue.read_items()
+        assert not isinstance(queue, land_queue.NoLine)
+        direct, stored = queue
+        self.assertEqual((direct["label"], direct["commits"]), ("direct batch", [delta.commit]))
+        self.assertEqual(stored["label"], "queued batch")
+        self.assertEqual(land_queue.batch_commits(stored["batch"]), (land_queue.BatchCommit("delta", "2", delta.commit),))
+
+    def test_return_preserves_a_queued_row_with_a_branch_revision(self) -> None:
+        beta = self.row("beta", 1)
+        delta = self.row("delta", 2)
+        revision = "delta-branch^{commit}"
+        self.assertEqual(self.git("rev-parse", revision), delta.commit)
+        kept = f"--started {shlex.quote(STARTED)} delta 2 {revision} --list-item {delta.item}\n"
+        batch = self.root / "queued-batch.txt"
+        _ = batch.write_text(f"beta 2 {beta.commit}\n{kept}", encoding="utf-8")
+        with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            land_queue.add("queued batch", batch=str(batch), commits=[], first=False, before=None)
+        _ = batch.write_text(f"--started {shlex.quote(STARTED)} beta 2 {beta.commit}\n{kept}", encoding="utf-8")
+
+        with self.gate(self._verdict):
+            result = self.batch(beta)
+
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.outcomes(beta=merge_bisect.Outcome.SENT_BACK)
+        with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            queue = land_queue.read_items()
+        assert not isinstance(queue, land_queue.NoLine)
+        self.assertEqual(len(queue), 1, queue)
+        stored, = queue
+        self.assertEqual(stored["label"], "queued batch")
+        self.assertEqual(Path(stored["batch"]).read_text(encoding="utf-8"), kept)
+
+    def test_group_resumes_each_publication_step_before_and_after_its_effect(self) -> None:
+        steps: tuple[tuple[object, str, Callable[..., object]], ...] = (
+            (change_review, "add_changes", change_review.add_changes),
+            (merge_checkpoint, "push_git", merge_checkpoint.push_git),
+            (merge_checkpoint, "promote_local_checkout", merge_checkpoint.promote_local_checkout),
+            (merge_checkpoint, "finish_checkpoint", merge_checkpoint.finish_checkpoint),
+        )
+        for index, (module, name, action) in enumerate(steps):
+            for after in (False, True):
+                with self.subTest(action=name, after=after):
+                    if index or after:
+                        shutil.rmtree(self.root)
+                        self.setUp()
+                    rows = self._three_rows()
+                    with self.gate(self._verdict):
+                        with patch.object(module, name, side_effect=self._stop_at(action, after=after)), self.assertRaises(Killed):
+                            _ = self.batch(*rows)
+                        interrupted = self.group()
+                        entries = self.entries()
+                        production_tip = self.origin_tip("production")
+                        main_tip = self.origin_tip()
+                        result = self.batch(*rows)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(self.group().group_id, interrupted.group_id)
+                    self.assertTrue(entries <= self.entries())
+                    for tip in (production_tip, main_tip):
+                        self.assertEqual(self.git("merge-base", tip, self.origin_tip()), tip)
+                    self._check_completed(rows)
+
+    def test_recovery_sends_a_return_notice_after_a_stop_before_the_print(self) -> None:
+        beta = self.row("beta", 1)
+        self.queue_rows(beta)
+        old_print = builtins.print
+        prefix = f"send beta: phase 2 ({beta.commit[:12]}). List item {beta.item}."
+
+        def stop_before_notice(*words: object, sep: str | None = " ", end: str | None = "\n",
+                               file: TextIO | None = None, flush: bool = False) -> None:
+            if words and isinstance(words[0], str) and words[0].startswith(prefix):
+                raise Killed()
+            old_print(*words, sep=sep, end=end, file=file, flush=flush)
+
+        with self.gate(self._verdict):
+            with patch.object(builtins, "print", side_effect=stop_before_notice), self.assertRaises(Killed):
+                _ = self.batch(beta)
+            interrupted = self.group()
+            self.assertIs(interrupted.step, merge_group_record.Step.RETURNING)
+            with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                queued = land_queue.read_items()
+            assert not isinstance(queued, land_queue.NoLine)
+            self.assertEqual([row["commits"] for row in queued], [[beta.commit]])
+            result = self.batch(beta)
+
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.assertIn(f"{prefix} Red tests {group_tests.GROUP_X}.", result.stdout)
+        self.assertEqual(self.group().group_id, interrupted.group_id)
+        self.outcomes(beta=merge_bisect.Outcome.SENT_BACK)
+        with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_queue.read_items(), [])
+
+    def test_recovery_cancels_the_return_if_main_contains_the_checkpoint(self) -> None:
+        beta = self.row("beta", 1)
+        self.queue_rows(beta)
+        prefix = f"send beta: phase 2 ({beta.commit[:12]}). List item {beta.item}."
+        old_print = builtins.print
+
+        def stop_before_notice(*words: object, sep: str | None = " ", end: str | None = "\n",
+                               file: TextIO | None = None, flush: bool = False) -> None:
+            if words and isinstance(words[0], str) and words[0].startswith(prefix):
+                raise Killed()
+            old_print(*words, sep=sep, end=end, file=file, flush=flush)
+
+        with self.gate(self._verdict):
+            with patch.object(builtins, "print", side_effect=stop_before_notice), self.assertRaises(Killed):
+                _ = self.batch(beta)
+            interrupted = self.group()
+            self.assertIs(interrupted.step, merge_group_record.Step.RETURNING)
+            intent, = interrupted.returns
+            self.assertEqual(intent.receipt, "")
+            _ = self.git("push", "origin", f"{beta.commit}:main")
+            result = self.batch(beta)
+
+        self.assertNotIn(prefix, result.stdout)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        recovered = self.group()
+        self.assertEqual(recovered.returns, ())
+        member, = recovered.members
+        self.assertIs(member.outcome, merge_bisect.Outcome.MERGED)
+        self.assertEqual(member.entry_receipts, ())
+        self.assertEqual(self.origin_tip("production"), self.start)
+        with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertTrue(land_runs.last_results()[beta.commit]["landed"])
+            self.assertEqual(land_queue.read_items(), [])
+
+    def test_group_resumes_between_two_parts_without_republishing_the_first(self) -> None:
+        rows = self._three_rows()
+        first_tip: list[str] = []
+
+        def stop_between_parts(call: group_tests.GroupGateCall) -> tuple[int, str]:
+            if call.main != self.start and "delta" in call.present:
+                first_tip.append(call.main)
+                self.assertEqual(call.promoted, call.main)
+                raise Killed()
+            return self._verdict(call)
+
+        with self.gate(stop_between_parts), self.assertRaises(Killed):
+            _ = self.batch(*rows)
+        (published,) = first_tip
+        one_entry, = self.entries()
+        self.assertEqual(one_entry[0], rows[0].item)
+        interrupted = self.group()
+        with self.gate(self._verdict):
+            result = self.batch(*rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        group = self.group()
+        self.assertEqual(group.group_id, interrupted.group_id)
+        self.assertEqual(group.members[0].published_tip, published)
+        self._check_completed(rows)
+
+    def test_group_completes_after_the_push_succeeds_and_promotion_fails(self) -> None:
+        rows = self._three_rows()
+        problem = checkpoint_gate.Stop("promote", "failed", "Fixture promotion failed.", "Retry the promotion.")
+        with self.gate(self._verdict):
+            with patch.object(merge_checkpoint, "promote_local_checkout", side_effect=problem):
+                stopped = self.batch(*rows)
+            self.assertNotEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+            published = self.origin_tip("production")
+            self.assertNotEqual(published, self.start)
+            self.assertEqual(self.origin_tip(), self.start)
+            recorded = self.group()
+            result = self.batch(*rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.group().group_id, recorded.group_id)
+        self.assertEqual(self.group().members[0].published_tip, published)
+        self.assertEqual(sum(call.commit == published for call in self.gates), 1)
+        self._check_completed(rows)
+
+    def test_foreign_merge_tip_makes_the_part_run_again(self) -> None:
+        rows = self._three_rows()
+        with self.gate(self._verdict):
+            with patch.object(merge_checkpoint, "push_git", side_effect=Killed), self.assertRaises(Killed):
+                _ = self.batch(*rows)
+            interrupted = self.group()
+            self.assertIs(interrupted.step, merge_group_record.Step.PUSHING)
+            initial_tree = self.git("rev-parse", f"{interrupted.tip}^{{tree}}")
+            foreign = self.root / "foreign"
+            _ = self.git("worktree", "add", "--detach", str(foreign), self.start)
+            path = "src/foreign.txt"
+            self.write(foreign, path, "Independent change.\n")
+            _ = self.git("add", "--", path, cwd=foreign)
+            _ = self.git("commit", "-m", "Move the merge branch", cwd=foreign)
+            tip = self.git("rev-parse", "HEAD", cwd=foreign)
+            _ = self.git("push", "origin", "HEAD:production", cwd=foreign)
+            self.extra_markers.add(path)
+            previous_calls = len(self.gates)
+            result = self.batch(*rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.group().group_id, interrupted.group_id)
+        self.assertEqual(self.git("merge-base", tip, self.origin_tip()), tip)
+        self.assertTrue(any(call.tree != initial_tree and {"alpha", path} <= call.present
+                            for call in self.gates[previous_calls:]))
+        self._check_completed(rows)
 
 
 if __name__ == "__main__":

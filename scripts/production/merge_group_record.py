@@ -191,6 +191,7 @@ class _Update(TypedDict, total=False):
     active: tuple[Row, ...]
     main_commit: str
     base_commit: str
+    upstream_commit: str
 
 
 class _MemberUpdate(TypedDict, total=False):
@@ -298,6 +299,8 @@ class GroupRecord:
     scope: frozenset[str] = frozenset()
     returns: tuple[ReturnEntry, ...] = ()
     active: tuple[Row, ...] = ()
+    upstream_commit: str = ""
+    plan_offset: int = 0
 
     def __post_init__(self) -> None:
         progress = self.progress
@@ -335,11 +338,31 @@ class GroupRecord:
     @property
     def next_subset_id(self) -> str:
         if self.plan is not None:
-            return bisect.next_run_id(self._keep_pending_gate(self.plan))
+            return self.evidence_id(bisect.next_run_id(self._keep_pending_gate(self.plan)))
         last_id = f"{self.group_id}/s{self.run_count}"
-        if self.run_count and not self._has_saved_gate(last_id):
+        if self.run_count > self.plan_offset and not self._has_saved_gate(last_id):
             return last_id
         return f"{self.group_id}/s{self.run_count + 1}"
+
+    def evidence_id(self, planner_id: str) -> str:
+        """Give the saved evidence ID for a run in the current plan."""
+        return f"{self.group_id}/s{self.plan_offset + int(planner_id.rsplit('/s', 1)[1])}"
+
+    def _planner_ledger(self, plan: bisect.Plan, ledger: Sequence[bisect.LedgerEntry]
+                        ) -> tuple[bisect.LedgerEntry, ...]:
+        """Keep earlier attempts in the planner when its run numbers restart at one."""
+        observed = {gate.run_id for gate in plan.gates}
+        entries: list[bisect.LedgerEntry] = []
+        for entry in ledger:
+            number = int(entry.run_id.rsplit("/s", 1)[1]) - self.plan_offset
+            run_id = f"{self.group_id}/s{number}"
+            if number <= 0 or run_id in observed:
+                entries.append(replace(entry, run_id=run_id))
+        return tuple(entries)
+
+    def _event_key(self, event: bisect.EventResult) -> FailureKey:
+        key = FailureKey.from_event(event)
+        return replace(key, run_id=self.evidence_id(key.run_id))
 
     def _has_saved_gate(self, subset_id: str) -> bool:
         return (any(gate.subset_id == subset_id for gate in self.evidence)
@@ -363,32 +386,38 @@ class GroupRecord:
         required.update(FailureKey(run.subset_id, run.tree, command, name)
                         for run in self.evidence for command, name in run.result.retried)
         if self.plan is not None:
-            required.update(FailureKey.from_event(event) for event in self.plan.file_now)
+            required.update(self._event_key(event) for event in self.plan.file_now)
         else:
             passed = {(entry.tree, entry.command) for entry in self.ledger if isinstance(entry.result, bisect.Passed)}
             required.update(key for key in _ledger_failure_keys(self.ledger) if (key.tree, key.command) in passed)
         return frozenset(required.difference(item.key for item in self.failure_items if item.receipt))
 
     def _require_failure_items(self, *, final: bool) -> None:
-        missing = self.missing_failure_items
-        if final:
-            missing = missing.union(self._final_failure_keys().difference(item.key for item in self.failure_items
-                                                                          if item.receipt))
+        missing = self.missing_final_failure_items if final else self.missing_failure_items
         if missing:
             raise ValueError("Save the required failure receipts before continuing.")
 
+    @property
+    def missing_final_failure_items(self) -> frozenset[FailureKey]:
+        """Find all receipts required before the group closes or starts a new plan."""
+        filed = {item.key for item in self.failure_items if item.receipt}
+        return self.missing_failure_items.union(self._final_failure_keys() - filed)
+
     def _final_failure_keys(self) -> set[FailureKey]:
-        required = _ledger_failure_keys(self.ledger)
+        def current_run(run_id: str) -> bool:
+            return int(run_id.rsplit("/s", 1)[1]) > self.plan_offset
+
+        required = _ledger_failure_keys(tuple(entry for entry in self.ledger if current_run(entry.run_id)))
         required.update(FailureKey(run.subset_id, run.tree, command, name)
-                        for run in self.evidence for command, result in run.result.results.items()
+                        for run in self.evidence if current_run(run.subset_id) for command, result in run.result.results.items()
                         if isinstance(result, bisect.Failed) for name in result.names)
         if self.plan is None:
             return required
-        required.update(_ledger_failure_keys(self.plan.ledger))
+        required.update(replace(key, run_id=self.evidence_id(key.run_id)) for key in _ledger_failure_keys(self.plan.ledger))
         events = bisect.results(replace(self.plan, hold=None)).events
-        required.difference_update(FailureKey.from_event(event) for event in events
+        required.difference_update(self._event_key(event) for event in events
                                    if event.state is bisect.EventState.EXPLAINED)
-        required.update(FailureKey.from_event(event) for event in events if event.state is not bisect.EventState.EXPLAINED)
+        required.update(self._event_key(event) for event in events if event.state is not bisect.EventState.EXPLAINED)
         return required
 
     def begin(self, step: Step, *, subset_id: str = "", tip: str = "", row: Row | None = None,
@@ -403,10 +432,10 @@ class GroupRecord:
             plan = None if self.plan is None else self._keep_pending_gate(self.plan)
             if plan is not None and plan.hold is bisect.Hold.SEARCH_LIMIT:
                 raise ValueError("Resume the subset search before starting another gate.")
-            expected_id = self.next_subset_id if plan is None else bisect.next_run_id(plan)
+            expected_id = self.next_subset_id if plan is None else self.evidence_id(bisect.next_run_id(plan))
             if subset_id and subset_id != expected_id:
                 raise ValueError(f"The next subset ID is {expected_id}.")
-            run = (_initial_run(self.members, self.base_commit, self.contains or {}) if plan is None
+            run = (self._first_run() if plan is None
                    else bisect.next_action(plan))
             progress = _progress(step, expected_id, tip, row, run if isinstance(run, bisect.Run) else None)
             return replace(self, progress=progress, plan=plan, run_count=int(expected_id.rsplit("/s", 1)[1]))
@@ -416,12 +445,17 @@ class GroupRecord:
         """Save planner state and evidence together without changing the step."""
         return self._save(lambda current: current._with_changes(changes))
 
+    def _first_run(self) -> bisect.Run:
+        return _initial_run(self.members, self.base_commit, self.contains or {})
+
     def _with_changes(self, changes: _Update) -> GroupRecord:
         plan = changes.get("plan")
         if plan is not None:
             if plan.group_id != self.group_id:
                 raise ValueError("The planner must use the group ID.")
-            changes.update(conflicts=plan.conflicts, scope=plan.scope,
+            previous_conflicts = len(self.plan.conflicts) if self.plan is not None else 0
+            past_conflicts = self.conflicts[:len(self.conflicts) - previous_conflicts]
+            changes.update(conflicts=(*past_conflicts, *plan.conflicts), scope=plan.scope,
                            contains=dict(plan.contains), main_commit=plan.main_commit, base_commit=plan.base_commit)
         for before, after in (
             (self.evidence, changes.get("evidence", self.evidence)),
@@ -461,8 +495,7 @@ class GroupRecord:
         ledger = self._record_evidence(ledger, evidence, plan or self.plan)
         changes["ledger"] = ledger
         if plan is not None:
-            observed_ids = {gate.run_id for gate in plan.gates}
-            changes["plan"] = replace(plan, ledger=tuple(entry for entry in ledger if entry.run_id in observed_ids))
+            changes["plan"] = replace(plan, ledger=self._planner_ledger(plan, ledger))
         main_commit = changes.pop("main_commit", self.pinned.main_commit)
         updated = replace(self, pinned=replace(self.pinned, main_commit=main_commit), **changes)
         return updated._recover_partial_subset()
@@ -470,12 +503,12 @@ class GroupRecord:
     def _restore_preplan_gates(self, plan: bisect.Plan, evidence: Sequence[Evidence],
                                ledger: Sequence[bisect.LedgerEntry]) -> bisect.Plan:
         """Keep earlier gates when the first plan accepts the current result."""
-        if self.run_count < 2:
+        if self.run_count - self.plan_offset < 2:
             return plan
-        run = bisect.Run(bisect.Purpose.BISECT, plan.base_commit, plan.rows)
         gates = tuple(
-            gate for number in range(1, self.run_count)
-            if (gate := _saved_observation(f"{self.group_id}/s{number}", run, plan, evidence, ledger)) is not None
+            replace(gate, run_id=f"{self.group_id}/s{number - self.plan_offset}")
+            for number in range(self.plan_offset + 1, self.run_count)
+            if (gate := _saved_observation(f"{self.group_id}/s{number}", self._first_run(), plan, evidence, ledger)) is not None
         )
         offset = len(gates)
         run_ids = {gate.run_id: f"{self.group_id}/s{offset + int(gate.run_id.rsplit('/s', 1)[1])}"
@@ -488,12 +521,13 @@ class GroupRecord:
         run = bisect.next_action(plan)
         if not isinstance(run, bisect.Run):
             return plan
-        subset_id = bisect.next_run_id(plan)
+        planner_id = bisect.next_run_id(plan)
+        subset_id = self.evidence_id(planner_id)
         saved = _saved_observation(subset_id, run, plan, self.evidence, self.ledger)
         if saved is None:
             return plan
-        entries = tuple(entry for entry in self.ledger if entry.run_id == subset_id)
-        kept = replace(plan, gates=(*plan.gates, saved), ledger=(*plan.ledger, *entries))
+        entries = tuple(replace(entry, run_id=planner_id) for entry in self.ledger if entry.run_id == subset_id)
+        kept = replace(plan, gates=(*plan.gates, replace(saved, run_id=planner_id)), ledger=(*plan.ledger, *entries))
         if saved.run.purpose is not bisect.Purpose.SUBSET or not saved.gate.tree:
             return kept
         search = replace(kept.search, runs_used=kept.search.runs_used + 1)
@@ -516,14 +550,13 @@ class GroupRecord:
         return replace(self, plan=kept, hold=hold)
 
     def _adopt_plan_ledger(self, plan: bisect.Plan, ledger: tuple[bisect.LedgerEntry, ...]) -> tuple[bisect.LedgerEntry, ...]:
-        if plan.ledger[:len(ledger)] == ledger:
-            return plan.ledger
         if self.plan is not None and plan.ledger[:len(self.plan.ledger)] != self.plan.ledger:
             raise ValueError("An update must keep the saved gate evidence.")
         saved = Counter(_ledger_verdict(entry) for entry in ledger)
         attempts = Counter((entry.tree, entry.command) for entry in ledger)
         added: list[bisect.LedgerEntry] = []
-        for entry in plan.ledger:
+        for observation in plan.ledger:
+            entry = replace(observation, run_id=self.evidence_id(observation.run_id))
             verdict = _ledger_verdict(entry)
             if saved[verdict]:
                 saved[verdict] -= 1
@@ -560,7 +593,7 @@ class GroupRecord:
         if isinstance(progress, Gating) and progress.subset_id == evidence.subset_id:
             run, main = progress.run, self.pinned.main_commit
         elif plan is not None and (observation := next((gate for gate in plan.gates
-                                                       if gate.run_id == evidence.subset_id), None)) is not None:
+                                                       if self.evidence_id(gate.run_id) == evidence.subset_id), None)) is not None:
             run, main = observation.run, observation.main
         elif evidence.subset_id == f"{self.group_id}/s1" and self.plan is None:
             run = _initial_run(self.members, evidence.base_commit, self.contains or {})
@@ -594,18 +627,91 @@ class GroupRecord:
         active = self.active if outcome == bisect.Outcome.PENDING else tuple(item for item in self.active if item != row)
         return replace(self, members=members, active=active)
 
-    def resume_plan(self, main_commit: str, base_commit: str, scope: frozenset[str]) -> GroupRecord:
+    def reopen_ancestor_rows(self, rows: frozenset[Row]) -> GroupRecord:
+        """Reopen rows whose ancestor no longer has a return decision."""
+        def reopen(current: GroupRecord) -> GroupRecord:
+            members = tuple(replace(member, outcome=bisect.Outcome.PENDING)
+                            if member.row in rows and member.outcome is bisect.Outcome.HELD_WITH_ANCESTOR else member
+                            for member in current.members)
+            return replace(current, members=members)
+        return self._save(reopen)
+
+    def cancel_landed_return(self, row: Row) -> GroupRecord:
+        """Cancel the pending return after main contains its checkpoint."""
+        def cancel(current: GroupRecord) -> GroupRecord:
+            plan = current.plan
+            entry = next((entry for entry in current.returns if entry.row == row), None)
+            if current.row != row or plan is None or entry is None or entry.receipt:
+                raise ValueError("The group has no pending return for this row.")
+            updated = current._with_outcome(row, bisect.Outcome.MERGED, {})
+            decided = tuple(bisect.RowResult(decision.row, bisect.Outcome.MERGED)
+                            if plan.row_commits[decision.row] == row.commit else decision for decision in plan.decided)
+            plan = replace(plan, decided=decided)
+            if not updated.counts.pending:
+                plan = replace(plan, action=None, hold=None)
+            return replace(updated, plan=plan, progress=Step.PLANNING,
+                           returns=tuple(saved for saved in current.returns if saved.row != row))
+
+        return self._save(cancel)
+
+    def resume_plan(self, main_commit: str, base_commit: str, scope: frozenset[str], *,
+                    upstream_commit: str = "") -> GroupRecord:
         """Save the planner state for the verified main and base commits."""
         if self.plan is None:
             raise ValueError("The group has no planner state.")
         pending = self._keep_pending_gate(self.plan)
-        if (self.hold is not None and self.hold.reason == HoldReason.SEARCH_LIMIT
-                and (main_commit, base_commit) == (self.pinned.main_commit, self.base_commit)):
-            plan = bisect.resume_search(pending, base_commit, main_commit)
+        if self.hold is not None and self.hold.reason == HoldReason.SEARCH_LIMIT:
+            plan = bisect.resume_search(replace(pending, scope=scope), base_commit, main_commit)
         else:
+            durable = {member.row.commit for member in self.members if member.outcome is not bisect.Outcome.PENDING}
+            decided = tuple(decision for decision in pending.decided if pending.row_commits[decision.row] in durable)
+            if decided != pending.decided and (main_commit, base_commit) == (pending.main_commit, pending.base_commit):
+                rows = tuple(row for row in pending.rows if pending.row_commits[row] not in durable)
+                midpoint = (len(rows) + 1) // 2
+                pending = replace(pending, parts=(rows[:midpoint], rows[midpoint:]) if len(rows) > 1 else (),
+                                  candidates=rows if len(rows) == 1 else ())
+            pending = replace(pending, decided=decided)
             plan = bisect.main_moved(pending, main_commit, scope, base_commit=base_commit)
         step = Step.GATING if isinstance(bisect.next_action(plan), bisect.Run) else Step.PLANNING
-        return self.begin(step, plan=plan, hold=None)
+        return self.begin(step, plan=plan, hold=None, upstream_commit=upstream_commit or self.upstream_commit)
+
+    def _with_member_inputs(self, inputs: Mapping[Row, tuple[str, str]]) -> GroupRecord:
+        members = tuple(replace(member, line=inputs[member.row][0], item=inputs[member.row][1])
+                        if member.outcome is bisect.Outcome.PENDING else member for member in self.members)
+        return replace(self, members=members)
+
+    def update_member_inputs(self, inputs: Mapping[Row, tuple[str, str]]) -> GroupRecord:
+        """Save new invocations and item references for pending rows."""
+        return self._save(lambda current: current._with_member_inputs(inputs))
+
+    def restart_gate(self, inputs: Pinned, member_inputs: Mapping[Row, tuple[str, str]], scope: frozenset[str], *,
+                     upstream_commit: str) -> GroupRecord:
+        """Keep past receipts and start new gate evidence for the changed inputs."""
+        def restart(current: GroupRecord) -> GroupRecord:
+            current._require_failure_items(final=True)
+            members = current._with_member_inputs(member_inputs).members
+            pending = {member.row.commit for member in members if member.outcome is bisect.Outcome.PENDING}
+            plan = current.plan
+            restarted = replace(current, plan_offset=current.run_count)
+            complete_group = len(pending) == len(current.members)
+            if plan is None or complete_group and plan.gates and plan.gates[0].gate.green:
+                plan = None
+            else:
+                rows = tuple(row for row in plan.rows if plan.row_commits[row] in pending)
+                midpoint = (len(rows) + 1) // 2
+                parts = (rows[:midpoint], rows[midpoint:]) if len(rows) > 1 else ()
+                decided = tuple(decision for decision in plan.decided if decision.row not in rows)
+                renewed = replace(plan, gates=(), ledger=(), conflicts=(), decided=decided, parts=parts,
+                                  candidates=rows if len(rows) == 1 else (), search=bisect.Search(),
+                                  search_stop=plan.subset_run_limit, recheck_tree=None)
+                renewed = replace(renewed, main_commit=inputs.main_commit, base_commit=inputs.start_tip,
+                                  ledger=restarted._planner_ledger(renewed, current.ledger))
+                plan = bisect.main_moved(renewed, inputs.main_commit, scope, base_commit=inputs.start_tip)
+            pinned = replace(current.pinned, gate_policy=inputs.gate_policy, main_commit=inputs.main_commit)
+            return replace(restarted, members=members, pinned=pinned, base_commit=inputs.start_tip, scope=scope,
+                           progress=Step.PLANNING, upstream_commit=upstream_commit, plan=plan, hold=None)
+
+        return self._save(restart)
 
     def resume_action(self, *, tip_pushed: bool | None = None, tree: str | None = None,
                       commands: Sequence[bisect.CommandId] | None = None) -> ResumeAction:
@@ -643,7 +749,7 @@ class GroupRecord:
         if any((conflict.base_commit, conflict.row_commits) == (gate.run.base_commit, commits)
                for conflict in self.conflicts):
             return ResumeAction.CONTINUE_PLAN
-        observed = self.plan is not None and bisect.next_run_id(self.plan) != gate.subset_id
+        observed = self.plan is not None and self.evidence_id(bisect.next_run_id(self.plan)) != gate.subset_id
         if saved is not None and saved.complete and (tree is None or tree == saved.tree) and (
                 commands is None or set(commands) == set(saved.selected)):
             if observed and not saved.green:
@@ -713,8 +819,8 @@ class GroupRecord:
         return done
 
 
-def create(members: Sequence[Member], pinned: Pinned, *,
-           contains: dict[str, frozenset[str]] | None = None, scope: frozenset[str] | None = None) -> GroupRecord:
+def create(members: Sequence[Member], pinned: Pinned, *, contains: dict[str, frozenset[str]] | None = None,
+           scope: frozenset[str] | None = None, upstream_commit: str = "") -> GroupRecord:
     """Claim the members and save the pinned inputs."""
     if not members:
         raise ValueError("A group needs at least one member.")
@@ -730,7 +836,7 @@ def create(members: Sequence[Member], pinned: Pinned, *,
     with file_lock.exclusive(path.with_suffix(".lock")):
         if path.exists() or (path.parent / "done" / path.name).exists():
             raise FileExistsError(f"Group {group_id} already exists.")
-        record = GroupRecord(group_id, tuple(members), pinned, pinned.start_tip,
+        record = GroupRecord(group_id, tuple(members), pinned, pinned.start_tip, upstream_commit=upstream_commit,
                              contains=contains, scope=frozenset() if scope is None else scope)
         _write(path, record)
     return record
@@ -884,6 +990,8 @@ class _GroupJSON(TypedDict):
     row: tuple[str, str, str] | None
     gate_run: NotRequired[_RunJSON]
     run_count: int
+    upstream_commit: NotRequired[str]
+    plan_offset: NotRequired[int]
     _revision: int
     plan: bisect.PlanJSON | None
     evidence: list[_EvidenceJSON]
@@ -995,7 +1103,9 @@ def _read(path: Path) -> GroupRecord:
     elif step is Step.GATING and subset_id:
         if plan is not None:
             action = bisect.next_action(plan)
-            run = next((item.run for item in plan.gates if item.run_id == subset_id), None)
+            local_number = int(subset_id.rsplit("/s", 1)[1]) - data.get("plan_offset", 0)
+            local_id = f"{data['group_id']}/s{local_number}"
+            run = next((item.run for item in plan.gates if item.run_id == local_id), None)
             if run is None and isinstance(action, bisect.Run):
                 run = action
         if run is None:
@@ -1021,5 +1131,10 @@ def _read(path: Path) -> GroupRecord:
         scope=frozenset(data["scope"]),
         returns=tuple(_return_entry(entry) for entry in data["returns"]),
         active=tuple(Row(*row) for row in data["active"]),
+        upstream_commit=data.get("upstream_commit", ""),
+        plan_offset=data.get("plan_offset", 0),
     )
+    if plan is not None and record.plan_offset:
+        ledger = record._planner_ledger(plan, record.ledger)  # pyright: ignore[reportPrivateUsage]
+        record = replace(record, plan=replace(plan, ledger=ledger))
     return record._recover_partial_subset()  # pyright: ignore[reportPrivateUsage]

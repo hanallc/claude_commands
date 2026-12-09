@@ -13,7 +13,8 @@ from unittest.mock import patch
 
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import checkpoint_gate, land_queue, merge_bisect, merge_checkpoint, merge_group_record, showrunners, staff, the_list
+from scripts.production import checkpoint_gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, showrunners, staff, the_list
+from scripts.production import test_merge_checkpoint_batch as group_tests
 from scripts.production.investigation import ListDestination
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, configure_test_environment
 from scripts.production.production_doc import ProductionDocument
@@ -61,6 +62,9 @@ class BlockingItemTests(MergeCheckpointFixture):
         keeper = fixture_member("producer", name="list-keeper")
         _ = write_config_fixture(self.root / "console.conf", f"page.list.owner={keeper.id}\n")
 
+    def _blocking_items(self) -> tuple[the_list.ScannedListRow, ...]:
+        return tuple(row for row in the_list.scan_list_records() if the_list.Tag("merge blocking") in row.item.tags)
+
     def _group(self, commit: str) -> merge_group_record.GroupRecord:
         main = self.git("rev-parse", "main")
         row = land_queue.BatchCommit("alpha", "phase", commit)
@@ -77,7 +81,7 @@ class BlockingItemTests(MergeCheckpointFixture):
             _ = log.write_text(f"--- {module} exit=1 ---\n", encoding="utf-8")
         cause = merge_checkpoint.BlockingCause.MAIN_RED
         first = merge_checkpoint.file_blocking(module, first_log, first_group.group_id, cause)
-        row, = the_list.scan_list_records()
+        row, = self._blocking_items()
         self.assertEqual(first, land_queue.FiledBlockingItem(row.destination))
         self.assertEqual(row.item.title, f"Main fails {module}")
         self.assertIs(row.item.item_type, the_list.ItemType.BUG)
@@ -85,7 +89,7 @@ class BlockingItemTests(MergeCheckpointFixture):
         self.assertEqual(row.item.owner, showrunners.owner_for("example").id)
 
         second = merge_checkpoint.file_blocking(module, second_log, second_group.group_id, cause)
-        updated, = the_list.scan_list_records()
+        updated, = self._blocking_items()
         self.assertEqual(second, first)
         self.assertEqual(updated.destination, first.destination)
         self.assertIn(str(first_log), updated.item.evidence)
@@ -104,7 +108,7 @@ class BlockingItemTests(MergeCheckpointFixture):
                                           group_id=group.group_id, log=log)
 
         self.assertEqual(land_queue.take_next(retry_filing=merge_checkpoint.file_blocking), "")
-        row, = the_list.scan_list_records()
+        row, = self._blocking_items()
         self.assertEqual(row.item.title, f"Main fails {module}")
 
     def test_filing_retries_for_two_groups_add_both_logs_to_one_item(self) -> None:
@@ -122,7 +126,7 @@ class BlockingItemTests(MergeCheckpointFixture):
             evidence.append(f"Group {group.group_id}. Test log {log}.")
 
         self.assertEqual(land_queue.take_next(retry_filing=merge_checkpoint.file_blocking), "")
-        filed, = the_list.scan_list_records()
+        filed, = self._blocking_items()
         self.assertEqual(filed.item.evidence.splitlines(), evidence)
         rows = land_queue.read_items()
         assert not isinstance(rows, land_queue.NoLine)
@@ -168,7 +172,7 @@ class BlockingItemTests(MergeCheckpointFixture):
         log = self.root / "group.log"
         _ = log.write_text(f"--- {module} exit=1 ---\n", encoding="utf-8")
         filed = merge_checkpoint.file_blocking(event.name, log, group.group_id, merge_checkpoint.BlockingCause.INTERMITTENT)
-        row, = the_list.scan_list_records()
+        row, = self._blocking_items()
         self.assertEqual(row.destination, filed.destination)
         self.assertEqual(row.item.title, f"Test {module} fails intermittently")
         self.assertIn(str(log), row.item.evidence)
@@ -186,7 +190,7 @@ class BlockingItemTests(MergeCheckpointFixture):
                                    + f"One-minute load: start=0.10 max={peak} end=0.20\nmerge_test_1_EXIT=0\n",
                                    encoding="utf-8")
                 filed = merge_checkpoint.file_blocking(module, log, group.group_id, merge_checkpoint.BlockingCause.INTERMITTENT)
-                row = next(row for row in the_list.scan_list_records() if row.destination == filed.destination)
+                row = next(row for row in self._blocking_items() if row.destination == filed.destination)
                 self.assertEqual(row.item.title, f"Test {module} fails {failure}")
 
     def test_a_test_added_by_a_pending_row_uses_that_rows_unit(self) -> None:
@@ -205,7 +209,7 @@ class BlockingItemTests(MergeCheckpointFixture):
         assert isinstance(result, merge_bisect.GateResult)
         self.assertIn(module, {name for _, name in result.retried}, log.read_text(encoding="utf-8"))
         filed = merge_checkpoint.file_blocking(module, log, group.group_id, merge_checkpoint.BlockingCause.INTERMITTENT)
-        row, = the_list.scan_list_records()
+        row, = self._blocking_items()
         showrunner = showrunners.owner_for("example")
         unit, = (unit for unit in staff.snapshot().find(kind="unit", parent=showrunner.id) if unit.name == "alpha")
         self.assertEqual((row.destination, row.item.owner, row.item.unit), (filed.destination, unit.id, unit.name))
@@ -421,6 +425,121 @@ class MacBaseRedTests(MergeCheckpointFixture):
         self.assertIn("test: blocked", output)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), result.before)
         file_bug.assert_not_called()
+
+
+@final
+class GroupBaseRedTests(group_tests.GroupBatchFixture):
+    def test_mixed_submission_cannot_bypass_an_open_main_red_hold(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        delta = self.row("delta", 3)
+        self.queue_rows(alpha, beta, delta)
+        with self.gate(lambda _: self.red(group_tests.GROUP_MAIN)):
+            _ = self.batch(alpha, beta)
+        previous = self.group()
+        assert previous.hold is not None
+        self.assertIs(previous.hold.reason, merge_group_record.HoldReason.MAIN_RED)
+        calls = len(self.gates)
+
+        with self.gate(lambda _: self.red()):
+            result = self.batch(beta, delta)
+
+        self.assertNotEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(len(self.gates), calls)
+        self.assertEqual(self.origin_tip("production"), self.start)
+        self.assertEqual(self.entries(), set())
+        group = self.group()
+        self.assertEqual((group.group_id, group.hold), (previous.group_id, previous.hold))
+        self.outcomes(alpha=merge_bisect.Outcome.PENDING, beta=merge_bisect.Outcome.PENDING)
+
+    def test_subset_cannot_bypass_an_open_main_red_hold(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.queue_rows(alpha, beta)
+        with self.gate(lambda _: self.red(group_tests.GROUP_MAIN)):
+            _ = self.batch(alpha, beta)
+        previous = self.group()
+        assert previous.hold is not None
+        self.assertIs(previous.hold.reason, merge_group_record.HoldReason.MAIN_RED)
+        calls = len(self.gates)
+
+        with self.gate(lambda _: self.red()):
+            result = self.batch(beta)
+
+        self.assertNotEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(len(self.gates), calls)
+        self.assertEqual(self.origin_tip("production"), self.start)
+        group = self.group()
+        self.assertEqual((group.group_id, group.hold), (previous.group_id, previous.hold))
+        self.outcomes(alpha=merge_bisect.Outcome.PENDING, beta=merge_bisect.Outcome.PENDING)
+
+    def test_main_gate_runs_before_the_first_part(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        with self.gate(lambda call: self.red(group_tests.GROUP_X) if "beta" in call.present else self.red()):
+            _ = self.batch(alpha, beta)
+        initial, main, first, *_ = self.gates
+        self.assertEqual(initial.present, frozenset({"alpha", "beta"}))
+        self.assertEqual((main.commit, main.present), (self.start, frozenset()))
+        self.assertEqual(first.present, frozenset({"alpha"}))
+        self.assertIs(self.group().evidence[1].purpose, merge_bisect.Purpose.MAIN)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+
+    def test_main_red_files_before_any_part_and_holds_each_row(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.queue_rows(alpha, beta)
+        with self.gate(lambda _: self.red(group_tests.GROUP_MAIN)):
+            result = self.batch(alpha, beta)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.gates[0].present, frozenset({"alpha", "beta"}))
+        self.assertGreaterEqual(len(self.gates), 2)
+        self.assertTrue(all(not call.present for call in self.gates[1:]))
+        self.assertEqual(self.origin_tip(), self.start)
+        self.assertEqual(self.entries(), set())
+        group = self.group()
+        self.assertEqual(group.returns, ())
+        assert group.hold is not None
+        self.assertIs(group.hold.reason, merge_group_record.HoldReason.MAIN_RED)
+        blocker, = self.blocking_items()
+        self.assertEqual(blocker.item.title, f"Main fails {group_tests.GROUP_MAIN}")
+        self.assertIn(group.group_id, blocker.item.evidence)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            rows = land_queue.read_items()
+            results = land_runs.last_results()
+        assert not isinstance(rows, land_queue.NoLine)
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(row.get("held_on"), list(group.hold.items))
+        self.assertEqual({results[commit]["state"] for commit in (alpha.commit, beta.commit)}, {"held"})
+        self.outcomes(alpha=merge_bisect.Outcome.PENDING, beta=merge_bisect.Outcome.PENDING)
+
+    def test_main_package_failure_uses_group_scope_and_returns_no_row(self) -> None:
+        main = self.push_main_change("crates/q/Cargo.toml", '[package]\nname = "q"\nversion = "0.1.0"\n')
+        alpha = self.row("alpha", 1, path="crates/q/src/lib.rs", content="pub fn changed() {}\n")
+        beta = self.row("beta", 2)
+        self.production_doc(merge_tests_line="- **Merge tests:** `checkpoint-test`", change_review=self.review)
+
+        def gate(call: group_tests.GroupGateCall) -> tuple[int, str]:
+            if call.command == ("checkpoint-test",):
+                return self.red()
+            self.assertEqual(call.command[-2:], ("test", "q"))
+            return 1, "        FAIL [   1.000s] (1/2) q::tests fails_on_main\n"
+
+        with self.gate(gate):
+            result = self.batch(alpha, beta)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        package_calls = [call for call in self.gates if call.command[-2:] == ("test", "q")]
+        self.assertGreaterEqual(len(package_calls), 2, self.last_batch_output)
+        self.assertEqual(package_calls[0].present, frozenset({"alpha", "beta"}))
+        self.assertTrue(all(not call.present and call.commit == main for call in package_calls[1:]))
+        group = self.group()
+        self.assertIn(alpha.path, group.scope)
+        self.assertEqual(group.returns, ())
+        blocker, = self.blocking_items()
+        self.assertTrue(blocker.item.title.startswith("Main fails "))
+        self.assertIn("fails_on_main", blocker.item.title)
+        self.outcomes(alpha=merge_bisect.Outcome.PENDING, beta=merge_bisect.Outcome.PENDING)
 
 
 if __name__ == "__main__":

@@ -183,22 +183,24 @@ def record_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merg
     """
     source = _git(repo, "rev-parse", "--verify", f"{source}^{{commit}}").strip()
     merge = _git(repo, "rev-parse", "--verify", f"{merge}^{{commit}}").strip()
-    if kept := tuple(record for record in records_for_merge(merge) if record.source == source):
-        return kept
+    kept = {record.item: record for record in records_for_merge(merge) if record.source == source}
     incoming = _incoming(repo, source, base, merge)
     messages = [message for _, _, message in incoming]
     items = resolve_items(phase, messages, [subject, *(row[1] for row in incoming)])
     if not items:
         raise MergeRecordRefused(refusal(kind, source))
-    _ = _require_listed(kind, source, items)
+    missing = tuple(item for item in items if item not in kept)
+    if missing:
+        _ = _require_listed(kind, source, missing)
     made = datetime.now(UTC).isoformat(timespec="seconds")
     hidden = _no_visible(messages)
     records = tuple(DeliveryRecord(source, item, kind, merge, branch, tuple((sha, line) for sha, line, _ in incoming),
                                    _review_lines(messages), _confirmed(source, item, hidden), made, str(repo.resolve()))
-                    for item in items)
+                    for item in missing)
     for record in records:
         save(record)
-    return records
+        kept[record.item] = record
+    return tuple(kept.values())
 
 
 def confirm_no_visible_change(source: str, item: str, reason: str, reviewer: str) -> DeliveryRecord:
