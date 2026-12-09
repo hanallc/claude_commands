@@ -21,17 +21,19 @@ from types import CodeType, ModuleType
 
 # A standalone hook must leave the scripts package for the selected checkout.
 _proof_package = __package__
+_proof_spec = __spec__ if isinstance(__spec__, ModuleSpec) else None
 _proof_bytecode = sys.dont_write_bytecode
 if not _proof_package:
     _startup_files = ModuleType(f"_devtools_startup_files_{id(globals())}")
     _startup_files.__path__ = [os.path.dirname(os.path.realpath(__file__))]
     sys.modules[_startup_files.__name__] = _startup_files
     __package__ = _startup_files.__name__
+    __spec__ = ModuleSpec(f"{__package__}.sitecustomize", loader=None)
     sys.dont_write_bytecode = True
 try:
     from . import runtime_test_proof
 finally:
-    __package__ = _proof_package
+    __package__, __spec__ = _proof_package, _proof_spec
     sys.dont_write_bytecode = _proof_bytecode
 
 checkout_root = runtime_test_proof.checkout_root
@@ -63,6 +65,7 @@ STARTUP_FILES = ("scripts/lib/py", "scripts/lib/package_root.py",
 TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "scripts/lib/descendants.py",
                      "scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py", "scripts/lib/build_folders.py",
                      "scripts/lib/testing_marker.py", "scripts/lib/folder_publication.py",
+                     "scripts/lib/build_folder_names.py",
                      "scripts/lib/copy_record.py", "scripts/lib/path_within.py", "scripts/lib/build_folder_lock.py",
                      "scripts/lib/cargo_target_config.py", "scripts/lib/gate_state_paths.py",
                      "scripts/lib/removal_guard.py", "scripts/lib/atomic_file.py", "scripts/agents/staff_record.py",

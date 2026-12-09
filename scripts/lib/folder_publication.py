@@ -20,11 +20,9 @@ import sys
 from typing import cast, final
 from unicodedata import normalize
 
-from scripts.buildlog.repository import (
-    InvalidFolderForm, build_folder_component as _form_name,
-)
 from scripts.lib import atomic_file, build_folder_lock, conf
 from scripts.lib.boot_identity import boot_identity
+from scripts.lib.build_folder_names import InvalidFolderForm, build_folder_component as _form_name
 from scripts.lib.conf import ConfigRead, Unusable, UseConfiguredValue
 from scripts.lib.path_within import path_within
 from scripts.lib.python_startup import runtime_test_proof
