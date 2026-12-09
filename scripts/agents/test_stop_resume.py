@@ -11027,12 +11027,18 @@ with operation as activity, ExitStack() as locks:
         escalated = Event()
         starting = Event()
         real_send = signal.pidfd_send_signal
+        real_at_deadline = stop_resume.MoveHolderWatch.at_deadline
 
         def seconds(settings: conf.ConfigRead, key: str) -> float:
             return 0.5 if key == "move.stuck_seconds" else number(settings, key)
 
         def grace(settings: conf.ConfigRead, key: str, *, recover_invalid: bool = True) -> str:
             return "0.2" if key == "kill_grace_seconds" else text(settings, key, recover_invalid=recover_invalid)
+
+        def at_deadline(watch: stop_resume.MoveHolderWatch, deadline: float) -> None:
+            # Enter the slow step before the fixture tests signals during that step.
+            self.assertTrue(starting.wait(HOLDER_END_WAIT_SECONDS))
+            real_at_deadline(watch, deadline)
 
         def send(descriptor: int, sig: int) -> None:
             self.assertTrue(starting.is_set())
@@ -11068,6 +11074,7 @@ with operation as activity, ExitStack() as locks:
                 with (patch.object(lock_holder, "_outside_move", new=outside_move),
                       patch.object(conf.ConfigRead, "number", new=seconds),
                       patch.object(conf.ConfigRead, "text", new=grace),
+                      patch.object(stop_resume.MoveHolderWatch, "at_deadline", new=at_deadline),
                       patch.object(signal, "pidfd_send_signal", new=send),
                       patch.object(stop_resume, "_prepare_move", side_effect=prepare),
                       patch.object(stop_resume, "_move_now", side_effect=start)):
