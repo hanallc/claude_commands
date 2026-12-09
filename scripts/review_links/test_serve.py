@@ -6390,7 +6390,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(confirmed.status, 200)
         self.assertEqual(json.loads(confirmed.body)["id"], first.id)
         self.assertEqual(investigation.records(request.recipient_id), [first])
-        retry.assert_called_once_with(*send.call_args.args, **send.call_args.kwargs)
+        first_delivery = next(call for call in send.call_args_list if call.kwargs.get("purpose") != "alert")
+        retry.assert_called_once_with(*first_delivery.args, **first_delivery.kwargs)
 
     def test_new_item_releases_the_claim_when_screenshot_save_fails(self) -> None:
         _, _, request = self.page_bug_fixture(screenshot=True)
@@ -7310,8 +7311,9 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="dwight")
         _ = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, case.fixture.showrunner_id)
         _ = write_config_fixture(conf.path("review_links"),
-                                 "delivery_tries=3\ndelivery_pause_seconds=0\nunrouted_alert_recipient=page-owner\n")
+                                 "delivery_tries=3\ndelivery_pause_seconds=0\nunrouted_alert_recipient=unrouted-alerts\n")
         draft = "s1-" + uuid4().hex
         body = json.dumps({"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
                            "page_recipient": "producer", "request_id": draft, "recipient_id": producer.id,
@@ -11222,7 +11224,8 @@ addEventListener('DOMContentLoaded', async () => {
         message_keys: set[object] = set()
 
         def fail_delivery(*_args: object, **_kwargs: object) -> None:
-            message_keys.add(_kwargs.get('key'))
+            if _kwargs.get('purpose') != 'alert':
+                message_keys.add(_kwargs.get('key'))
             if not reports:
                 reports.append(self.review_save_report(form, attempt, 'The held reply was lost.'))
             raise OSError('The owner is offline.')
@@ -16623,9 +16626,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_studio_stamps_the_routing_config_before_reading_it(self) -> None:
         path = conf.path('review_links')
         key = 'unrouted_alert_recipient'
-        _ = write_config_fixture(path, f'{key}=old-owner\n')
+        _ = write_config_fixture(path, f'{key}=unrouted-alerts\n')
         replacement = path.with_name('replacement.conf')
-        _ = replacement.write_text(path.read_text().replace('old-owner', 'new-owner'))
+        _ = replacement.write_text(path.read_text().replace('unrouted-alerts', 'unit-anomalies'))
         sources = review_items.LinkedReviewSourceStamps()
         read = conf.read
 
@@ -16635,9 +16638,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             return settings
 
         with patch.object(conf, 'read', side_effect=replace_after_read):
-            self.assertEqual(change_routing.routing_setting('review_links', key, sources=sources), 'old-owner')
+            self.assertEqual(change_routing.routing_setting('review_links', key, sources=sources), 'unrouted-alerts')
         self.assertFalse(list_page.review_sources_current(sources.before_read))
-        self.assertEqual(change_routing.routing_setting('review_links', key), 'new-owner')
+        self.assertEqual(change_routing.routing_setting('review_links', key), 'unit-anomalies')
 
     @staticmethod
     def studio_history_git(root: Path, *words: str) -> str:
@@ -19668,11 +19671,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
         from scripts.agents import restart
+        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib.fixture_test_support import set_up_fixture
         from scripts.review_links.test_accounts_page import status_row
 
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
-        _ = self.enterContext(fixture.world.process_starts())
+        world = cast(PaneWorld, cast(object, fixture.world))
+        _ = self.enterContext(world.process_starts())
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         worker = fixture.worker(prefix + "-worker")
         fixture.dispatch(worker)
@@ -19766,13 +19771,15 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
         from scripts.agents import restart, set_model
         from scripts.herdr import herdr
+        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib.fixture_test_support import set_up_fixture
         from scripts.message import codex_daemon
         from scripts.production import session_staff, unit_lookup
         from scripts.review_links.test_accounts_page import status_row
 
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
-        _ = self.enterContext(fixture.world.process_starts())
+        world = cast(PaneWorld, cast(object, fixture.world))
+        _ = self.enterContext(world.process_starts())
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         worker = fixture.worker(prefix + "-worker")
         fixture.dispatch(worker)

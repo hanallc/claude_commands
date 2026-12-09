@@ -530,6 +530,38 @@ class ProducerLifecycleTests(unittest.TestCase):
                 self.assertIn("handoff.md exists", output)
             self.assertEqual(send.call_count, 1)
 
+    def test_retirement_moves_the_duty_and_list_items_to_separate_members(self) -> None:
+        row, keeper = self.producer("dwight"), self.producer("morty")
+        list_recipient = self.producer("list-owner")
+        runner = fixture_member("showrunner", name="show")
+        cleaner = fixture_member("unit", name="cleaner", parent=runner.id)
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, row.id)
+        _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={keeper.id}\n")
+        item = the_list.add(keeper.id, "Open work", owner=runner.id, source="fixture", changes={"producer": row.id})
+        _ = (self.root / "documents/dwight/handoff.md").write_text("Open work.\n", encoding="utf-8")
+        arguments = ("retire", row.name, "--to", list_recipient.name)
+        before = staff.snapshot()
+        with (patch.object(producer_lifecycle, "_machinery_stop") as stop,
+              patch.object(staff, "require_stopped"),
+              patch.object(restart_support, "send_message", return_value={"kind": "sent"}),
+              patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (456,)))):
+            code, _, errors = command(*arguments)
+            self.assertEqual(code, 2, errors)
+            self.assertIn(duty.value, errors)
+            self.assertIn(f"unit show/{cleaner.name} ({cleaner.id})", errors)
+            self.assertIn(f"agents retire {row.id} --to {list_recipient.name} --duty-to", errors)
+            self.assertEqual(staff.snapshot(), before)
+            self.assertEqual(the_list.load(keeper.id, item.id), item)
+            stop.assert_not_called()
+            code, output, errors = command(*arguments, "--duty-to", cleaner.name)
+            self.assertEqual((code, output, errors), (0, "dwight: retired\n", ""))
+            stop.assert_called_once_with(row)
+        record = staff.snapshot()
+        self.assertIsNone(record.by_id(row.id))
+        self.assertEqual(staff.duty_holder(record, duty), replace(cleaner, duties=(duty,)))
+        self.assertEqual(the_list.load(keeper.id, item.id).producer, list_recipient.id)
+
     def test_retirement_requests_handoff_once_moves_open_items_and_removes_the_record(self) -> None:
         row, morty = self.producer("dwight"), self.producer("morty")
         owner = fixture_member("showrunner", name="show")
