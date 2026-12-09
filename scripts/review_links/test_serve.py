@@ -8982,7 +8982,7 @@ addEventListener('DOMContentLoaded', async () => {
                     review_page.ReviewSnapshot,'render',return_value=b'Review') as render:
                 reply = self.request('/console/review.html'+query)
                 self.assertEqual(reply.status, 200)
-                self.assertEqual(reply.body, b'Review')
+                self.assertEqual(reply.body, page_frame.complete_detail(b'Review'))
                 render.assert_called_once_with(show=show)
 
     def test_review_initial_html_falls_back_to_open_for_unavailable_show(self) -> None:
@@ -16485,8 +16485,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual(fresh.status, 200)
             self.assertEqual(read.call_count, 2)
             self.assertNotEqual(fresh.body, cold.body)
-        expected = list_page.render_review_updates(case.root, staff.snapshot(), disk) + list_page.STUDIO_DETAIL_END
-        self.assertEqual(fresh.body, expected.encode())
+        expected = list_page.render_review_updates(case.root, staff.snapshot(), disk).encode()
+        self.assertEqual(fresh.body, page_frame.complete_detail(expected))
 
     def test_studio_checks_published_review_sources_before_reusing_links(self) -> None:
         case = self.review_fixture(changes=1)
