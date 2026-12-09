@@ -1662,6 +1662,36 @@ addEventListener('DOMContentLoaded', async () => {
             reply = self.request("/console/for-you.json?view=console")
         self.assertEqual(cast(dict[str, object], json.loads(reply.body))["alerts"], mark)
 
+    def test_alerts_receiver_moves_the_live_duty_and_reports_a_staff_refusal(self) -> None:
+        origin = f"http://127.0.0.1:{self.port}"
+        duty = staff.Duty.AWS_NOTICES
+        first = fixture_member("showrunner", name="first-receiver")
+        second = fixture_member("producer", name="second-receiver")
+        _ = write_config_fixture(conf.path("aws_target"), f"notification_recipient={duty}\n")
+        _ = write_config_fixture(conf.path("production_backup"), "failure_alert_recipient=backup-alerts\n")
+        _ = write_config_fixture(conf.path("prompt_ledger"), "alert_to=prompt-ledger-alerts\n")
+        _ = write_config_fixture(conf.path("settings"), "local_key_notice_to=settings-key-notices\n")
+        _ = staff.move_duty(duty, first.id)
+        request = urlencode({"alert": 21, "duty": duty, "recipient": second.id})
+        self.assertIn(b"first-receiver holds the duty aws-notices", self.request(alerts_page.PAGE_PATH).body)
+        self.assertEqual(self.post(alerts_page.PAGE_PATH, request, origin=origin)[0], 403)
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, request)[0], 403)
+            stale = request.replace("aws-notices", "backup-alerts")
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, stale, origin=origin)[0], 400)
+            refused = request.replace(second.id, "missing-recipient")
+            status, body = self.post(alerts_page.PAGE_PATH, refused, origin=origin)
+            self.assertEqual((status, json.loads(body)), (400, {
+                "reason": "missing-recipient: choose an active unit, showrunner, or producer by staff ID or unique name",
+            }))
+            self.assertIn(b"first-receiver holds the duty aws-notices", self.request(alerts_page.PAGE_PATH).body)
+            status, body = self.post(alerts_page.PAGE_PATH, request, origin=origin)
+        self.assertEqual((status, json.loads(body)), (200, {"receiver": second.name}))
+        holder = staff.duty_holder(staff.snapshot(), duty)
+        assert isinstance(holder, staff.StaffRow)
+        self.assertEqual(holder.id, second.id)
+        self.assertIn(b"second-receiver holds the duty aws-notices", self.request(alerts_page.PAGE_PATH).body)
+
     def test_placement_disk_page_reads_its_file_on_each_request(self) -> None:
         owner = fixture_member("producer", name="console-owner")
         poc = self.root.parent / placement_disk.PAGE_NAME
