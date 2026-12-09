@@ -156,16 +156,9 @@ def newer_shared_claude_weekly(label: str, login: str, local: usage_store.Stored
     return SharedClaudeWeeklyReading(usage_store.StoredWindow(left=left, resets=reset.isoformat(), at=observed.isoformat()))
 
 
-def stored_reading(tool: Literal["claude", "codex"], login: str, now: datetime, *,
-                   claude_label: str = "") -> FreshReading | StaleReading | NoReading:
+def stored_reading(tool: Literal["claude", "codex"], login: str, now: datetime) -> FreshReading | StaleReading | NoReading:
     """Read saved usage with the configured age limit."""
     stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
-    if tool == "claude" and claude_label:
-        held = usage_store.load().get(usage_store.key("Claude", login), {})
-        shared = newer_shared_claude_weekly(claude_label, login, held.get("weekly"), now)
-        if isinstance(shared, SharedClaudeWeeklyReading):
-            return usage_reading_with_age(tool, {"weekly": shared.window}, now, stale_after)
-        return usage_reading_with_age(tool, held, now, stale_after)
     return stored_reading_with_age(tool, login, now, stale_after)
 
 

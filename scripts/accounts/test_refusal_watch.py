@@ -507,7 +507,7 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(accounts.login_renewal_attempts()["claude2"].result,
                          accounts.LoginRenewalFailed("probe exited with status 7"))
 
-    def test_move_blocked_by_an_explicit_expiry_offers_login_until_renewal(self) -> None:
+    def test_move_reports_expiry_until_renewal_without_writing_the_probe_record(self) -> None:
         _ = self.groups()
         self.next_entries(self.low_rule())
         old_end = NOW + timedelta(days=1)
@@ -518,12 +518,13 @@ class RefusalWatchTests(unittest.TestCase):
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"Login expired", b"")):
             lines = refusal_watch.run(NOW)
         self.assertIn("units 1 → claude2 due, claude2's login expired. Run claude2 login in a terminal.", lines)
+        renewal_file = accounts.login_renewals_file()
+        saved_attempt = renewal_file.read_bytes()
         self.write_refresh_expiry("claude2", NOW + timedelta(days=6))
         later = refusal_watch.run_auto_moves(NOW + timedelta(minutes=1))
         self.assertIn("units 1 → claude2 due, claude2 has no fresh reading since 08:00", later)
         self.assertNotIn("Run claude2 login", "\n".join(later))
-        self.assertEqual(accounts.login_renewal_attempts()["claude2"],
-                         accounts.LoginRenewalAttempt(NOW, accounts.LoginProbeExpiryRetired()))
+        self.assertEqual(renewal_file.read_bytes(), saved_attempt)
 
     def test_confirmed_future_login_end_overrides_a_past_stored_end(self) -> None:
         path = self.groups()
@@ -3486,6 +3487,22 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(stored_group_labels(path)["units"], "claude2")
         self.assertEqual([move.target for move in self.moves.calls], ["claude2"])
         self.assertEqual(next_moves.read_next_moves(), ())
+
+    def test_due_move_refreshes_a_reset_target_with_an_expired_probe(self) -> None:
+        path = self.groups()
+        _ = self.owner("unit", host="unit")
+        self.next_entries(self.low_rule())
+        login = "main@example.invalid"
+        self.reading(login, 0, at=NOW - timedelta(minutes=2), reset=NOW - timedelta(seconds=4))
+        self.expired_login(login)
+        probe = accounts.LoginProbeExpired(login, agent_accounts.LoginEndKnown(FIXTURE_REFRESH_EXPIRY))
+        accounts.save_login_renewal_attempt("claude2", accounts.LoginRenewalAttempt(NOW - timedelta(minutes=1), probe))
+        target = accounts.account_identity(accounts.account_dir("claude2"))
+        with patch.object(agent_accounts, "claude_live", side_effect=self.save_reset_target_reading) as read:
+            lines = refusal_watch.run_auto_moves(NOW)
+        read.assert_called_once_with(target)
+        self.assertTrue(any("move from claude1 to claude2" in line for line in lines), lines)
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
 
     def test_stop_before_publication_pauses_completion_and_consumes_the_scheduled_move(self) -> None:
         path = self.groups()

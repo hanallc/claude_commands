@@ -3484,7 +3484,24 @@ class AccountsTests(unittest.TestCase):
         usage_store.store_file().unlink()
         self.assertIsInstance(accounts.prepared_account("claude3", resume=False), accounts.PreparedAccount)
 
-    def test_status_and_probe_credit_check_use_the_newer_shared_weekly_reading(self) -> None:
+    def test_launch_credit_check_uses_local_usage_when_the_shared_note_disagrees(self) -> None:
+        for local_left, shared_left in ((32, 0), (0, 32)):
+            with self.subTest(local_left=local_left, shared_left=shared_left):
+                now, reset = self.seed_claude_credit_check(weekly=local_left, age_minutes=2)
+                note = note_file.read_note(note_file.note_path("claude3"))
+                assert isinstance(note, note_file.Note)
+                report = agent_accounts.Report("Claude", email="credit-check@example.invalid",
+                    quotas=[agent_accounts.Quota("Weekly", 100 - shared_left, reset)])
+                observed = now - timedelta(minutes=1)
+                self.assertTrue(agent_notes.set_fields(note, agent_notes.apply([note], report, observed).updates["claude3"], {}))
+                directory = accounts.account_dir("claude3")
+                if local_left == 0:
+                    with self.assertRaisesRegex(accounts.AccountsError, "no weekly usage left"):
+                        accounts.check_claude_launch_credit(directory, now)
+                else:
+                    accounts.check_claude_launch_credit(directory, now)
+
+    def test_status_uses_the_newer_shared_weekly_reading(self) -> None:
         login = "credit-check@example.invalid"
         now, reset = self.seed_claude_credit_check(weekly=32, age_minutes=11)
         path = note_file.note_path("claude3")
@@ -3510,14 +3527,9 @@ class AccountsTests(unittest.TestCase):
                 row = next(row for row in reading.rows if row.label == "claude3")
                 self.assertEqual(row.weekly_left_percent, 0 if shared else 32)
                 self.assertEqual(row.read_at, observed if shared else now - timedelta(minutes=11))
-                if shared:
-                    with self.assertRaisesRegex(accounts.AccountsError, "no weekly usage left"):
-                        accounts.check_claude_launch_credit(accounts.account_dir("claude3"), now)
-                else:
-                    accounts.check_claude_launch_credit(accounts.account_dir("claude3"), now)
         self.assertEqual(usage_store.store_file().read_bytes(), original_store)
 
-    def test_shared_weekly_zero_blocks_only_until_the_exact_reset(self) -> None:
+    def test_shared_weekly_observation_applies_only_until_the_exact_reset(self) -> None:
         login = "credit-check@example.invalid"
         now, _ = self.seed_claude_credit_check(weekly=32, age_minutes=2)
         reset = now.replace(second=35, microsecond=123456)
@@ -3527,10 +3539,13 @@ class AccountsTests(unittest.TestCase):
         report = agent_accounts.Report("Claude", email=login, quotas=[agent_accounts.Quota("Weekly", 100, reset)])
         updates = agent_notes.apply([note], report, observed).updates["claude3"]
         self.assertTrue(agent_notes.set_fields(note, updates, {}))
-        directory = accounts.account_dir("claude3")
-        with self.assertRaisesRegex(accounts.AccountsError, "no weekly usage left"):
-            accounts.check_claude_launch_credit(directory, reset - timedelta(microseconds=1))
-        accounts.check_claude_launch_credit(directory, reset)
+        local = usage_store.load()[login].get("weekly")
+        assert local is not None
+        shared = refusals.newer_shared_claude_weekly("claude3", login, local, reset - timedelta(microseconds=1))
+        self.assertEqual(shared, refusals.SharedClaudeWeeklyReading(
+            usage_store.StoredWindow(left=0, at=observed.isoformat(), resets=reset.isoformat())))
+        self.assertIsInstance(refusals.newer_shared_claude_weekly("claude3", login, local, reset),
+                              refusals.NoSharedClaudeWeeklyReading)
 
     def test_shared_weekly_reading_keeps_fractional_seconds_after_reset(self) -> None:
         login = "credit-check@example.invalid"
@@ -3543,8 +3558,10 @@ class AccountsTests(unittest.TestCase):
             quotas=[agent_accounts.Quota("Weekly", 100, last_reset + timedelta(days=7))])
         updates = agent_notes.apply([note], report, observed).updates["claude3"]
         self.assertTrue(agent_notes.set_fields(note, updates, {}))
-        with self.assertRaisesRegex(accounts.AccountsError, "no weekly usage left"):
-            accounts.check_claude_launch_credit(accounts.account_dir("claude3"), observed)
+        local = usage_store.load()[login].get("weekly")
+        assert local is not None
+        self.assertIsInstance(refusals.newer_shared_claude_weekly("claude3", login, local, observed),
+                              refusals.SharedClaudeWeeklyReading)
         self.assertEqual(note.get("weekly_usage_checked_at"), observed.isoformat())
 
     def test_launch_allows_fresh_weekly_zero_with_credit_use_on(self) -> None:

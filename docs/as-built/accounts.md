@@ -159,13 +159,15 @@ The difference gives the login lifetime from the observation time.
 The probe attempt file `login_renewals.json` tracks attempts to recover expired or missing logins.
 Each attempt is `renewed`, `failed`, `refused` or `login_expired`.
 The launch check records `refused` when credit use is off and no weekly usage is left.
-The Accounts page and move notices use the same evidence to decide if the login expired.
 A generic probe failure leaves the login state unknown.
-The page and move notices give a login step when the stored login end has passed or a check explicitly reports expiry.
+The page gives a login step when the stored login end has passed or a probe explicitly reports expiry.
 An explicit probe expiry applies to the login that the probe checked.
 The probe saves the previous login end for comparison.
-A later login end that is still in the future retires the probe expiry and keeps the retry time.
-The move check compares the login end from the live sign-in check with the usage store and uses the later date.
+Status retires a probe expiry when it sees a later login end that is still in the future.
+It keeps the retry time.
+The move check uses expiry evidence only for a move already blocked by a missing or expired token.
+It compares the login end from the live sign-in check with the usage store and uses the later date.
+It leaves the probe record unchanged.
 If the probe was refused and the stored login end has passed, the page still shows the login step.
 For other refused probes with an expired or missing token, status omits the problem line and the `*` and marks `read_ok` true.
 An observation removes a named record only when the same machine and account have a different known end date.
@@ -1122,12 +1124,13 @@ The usage reader takes the date from `claudeAiOauth.refreshTokenExpiresAt` in th
 Both live paths use this source, so the disk identity shortcut still avoids a Claude process start.
 The usage store and the timer cache preserve the date without storing other credential fields.
 An accepted reading without a date removes the stored date.
-The Accounts board and the Claude launch credit check prefer a newer weekly observation from the shared account note.
+The Accounts board prefers a newer weekly observation from the shared account note.
 The observation must match the local login and describe an open weekly window.
 The notes writer records the exact reset in `weekly_usage_resets_at` beside the observation.
 The writer preserves fractional seconds in the observation time.
-If the shared note lacks an exact reset, both readers use the local reading.
+If the shared note lacks an exact reset, the board uses the local reading.
 The shared observation supplies the weekly percent, reset, and read time.
+The Claude launch credit check uses the local reading.
 The local store and probe results supply login evidence.
 Both renderers use the same problem lines from `StatusReading.notes`, including shared-home repairs.
 JSON `problems` matches the text board's problem lines, with only the `* ` footnote prefix removed.
@@ -1450,6 +1453,7 @@ A closed bug and the same fault again start a new hold. The new bug is related t
 A bug that cannot be read starts a new hold, and the new bug has no relation.
 Proven login expiry has the cause kind `signed out`, so it is a hand step.
 Its step says `Run <label> login in a terminal.`
+A generic probe failure that leaves the login state unknown does not count as a fault.
 A note that names the Mac makes no fault while `mac_test.machine_switched_off("mac")` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
 The page reads only this file and the List titles. It does not read the Mac setting.

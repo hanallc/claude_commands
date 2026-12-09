@@ -1777,15 +1777,6 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
         target_usage = usage_store.load().get(usage_store.key("Claude", login), {})
         checked_at = max(checked_at, datetime.now(timezone.utc))
         outcome = usage_store.latest_read_outcome(target_usage)
-        attempt = accounts.login_renewal_attempts().get(label)
-        stored_end = agent_accounts.login_end_from_iso(target_usage.get("login_ends_at"))
-        login_end = (stored_end if isinstance(stored_end, agent_accounts.LoginEndKnown)
-                     and stored_end.at > sign_in.login_end.at else sign_in.login_end)
-        expiry = accounts.claude_login_expiry(label, login, login_end, outcome, attempt, checked_at,
-                                             retire_probe=not dry_run)
-        if expiry is not accounts.ClaudeLoginExpiry.UNPROVEN:
-            blocked.append((candidate, TargetLoginExpired()))
-            continue
         target = refusals.usage_reading_with_age("claude", target_usage, checked_at, stale_after)
         weekly = target.weekly if not isinstance(target, refusals.NoReading) else refusals.NoWindow()
         last_read = weekly.at if isinstance(weekly, refusals.ReadingWindow) else NoTargetReading()
@@ -1805,10 +1796,18 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
             target, checked_at = refreshed.reading, refreshed.checked_at
         reason: BlockedHeadReason
         if not passed_resets and outcome in accounts.CLAUDE_LOGIN_TOKEN_UNAVAILABLE:
-            reason = (TargetLoginRenewalFailed(attempt.result.detail)
-                      if attempt is not None and isinstance(attempt.result, accounts.LoginRenewalFailed)
-                      and not isinstance(attempt.result, accounts.LoginProbeExpired)
-                      else TargetReadingUnavailable(last_read))
+            attempt = accounts.login_renewal_attempts().get(label)
+            stored_end = agent_accounts.login_end_from_iso(target_usage.get("login_ends_at"))
+            login_end = (stored_end if isinstance(stored_end, agent_accounts.LoginEndKnown)
+                         and stored_end.at > sign_in.login_end.at else sign_in.login_end)
+            expiry = accounts.claude_login_expiry(label, login, login_end, outcome, attempt, checked_at)
+            if expiry is not accounts.ClaudeLoginExpiry.UNPROVEN:
+                reason = TargetLoginExpired()
+            elif (attempt is not None and isinstance(attempt.result, accounts.LoginRenewalFailed)
+                  and not isinstance(attempt.result, accounts.LoginProbeExpired)):
+                reason = TargetLoginRenewalFailed(attempt.result.detail)
+            else:
+                reason = TargetReadingUnavailable(last_read)
         elif not isinstance(target, refusals.FreshReading):
             reason = TargetReadingUnavailable(last_read)
         else:

@@ -1546,7 +1546,7 @@ def check_claude_launch_credit(home: Path | agent_accounts.ClaudeConfigHome, now
         if not isinstance(credits, agent_accounts.CreditsOff):
             return
         try:
-            reading = refusals.stored_reading("claude", identity.login, now, claude_label=identity.label)
+            reading = refusals.stored_reading("claude", identity.login, now)
         except conf.Unusable:
             return
     reset = refusals.claude_weekly_credit_block(credits, reading, now)
@@ -1806,7 +1806,6 @@ def save_login_renewal_attempt(label: str, attempt: LoginRenewalAttempt, *,
 class ClaudeLoginExpiry(Enum):
     UNPROVEN = auto()
     STORED_END = auto()
-    USAGE_CHECK = auto()
     PROBE = auto()
 
 
@@ -1816,7 +1815,7 @@ CLAUDE_LOGIN_TOKEN_UNAVAILABLE = (agent_accounts.UsageReadOutcome.STALE_TOKEN,
 
 def claude_login_expiry(label: str, login: str, end: agent_accounts.LoginEndKnown | agent_accounts.LoginEndUnknown,
                         outcome: agent_accounts.UsageReadOutcome, attempt: LoginRenewalAttempt | None,
-                        now: datetime, *, retire_probe: bool = True) -> ClaudeLoginExpiry:
+                        now: datetime, *, retire_probe: bool = False) -> ClaudeLoginExpiry:
     """Check the saved login end and explicit expiry reports for this login."""
     probe = attempt.result if attempt is not None and isinstance(attempt.result, LoginProbeExpired) else None
     if probe is not None and probe.login.casefold() != login.casefold():
@@ -1833,8 +1832,6 @@ def claude_login_expiry(label: str, login: str, end: agent_accounts.LoginEndKnow
         probe = None
     if isinstance(end, agent_accounts.LoginEndKnown) and end.at <= now:
         return ClaudeLoginExpiry.STORED_END
-    if outcome == agent_accounts.UsageReadOutcome.LOGIN_EXPIRED:
-        return ClaudeLoginExpiry.USAGE_CHECK
     if outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE and probe is not None:
         return ClaudeLoginExpiry.PROBE
     return ClaudeLoginExpiry.UNPROVEN
@@ -1876,8 +1873,6 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
         usage_store.save([report], datetime.now(timezone.utc))
     except (OSError, ValueError, RuntimeError):
         return LoginRenewalFailed("usage could not be read")
-    if report.usage_read_outcome == agent_accounts.UsageReadOutcome.LOGIN_EXPIRED:
-        return LoginProbeExpired(expected.login, previous_end)
     if (report.usage_read_outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE
             or isinstance(report.weekly_read_skip, agent_accounts.StaleTokenSkip)):
         return LoginRenewalFailed("usage still shows no login token"
@@ -7332,7 +7327,7 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
     end = row.login_ends_at
     attempt = (login_renewal_attempts().get(row.label) if row.tool == "claude" and (
         row.read_outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE or isinstance(end, agent_accounts.LoginEndKnown)) else None)
-    expiry = claude_login_expiry(row.label, row.login, end, row.read_outcome, attempt, now)
+    expiry = claude_login_expiry(row.label, row.login, end, row.read_outcome, attempt, now, retire_probe=True)
     match row.read_outcome:
         case agent_accounts.UsageReadOutcome.STALE_TOKEN | agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN:
             cause = ("no login token" if row.read_outcome == agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN
@@ -7347,8 +7342,6 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
                 waits_for_reset, step = True, ""
             else:
                 step = "start a session on it"
-        case agent_accounts.UsageReadOutcome.LOGIN_EXPIRED:
-            cause, step = "the usage check reports an expired login", ""
         case agent_accounts.UsageReadOutcome.REFUSED_401:
             cause = "the usage service did not accept this login"
             step = "start a session on it to check it"
@@ -7356,10 +7349,10 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
             cause, step = f"the usage service is busy; {previous}", last_attempt
         case agent_accounts.UsageReadOutcome.CREDENTIALS_UNAVAILABLE:
             cause, step = "login credentials unavailable in this session", "refresh from a logged-in desktop session"
-        case agent_accounts.UsageReadOutcome.ERROR:
-            cause, step = f"the usage read failed; {previous}", last_attempt
         case agent_accounts.UsageReadOutcome.OK | agent_accounts.UsageReadOutcome.HELD:
             cause, step = "", ""
+        case _:
+            cause, step = f"the usage read failed; {previous}", last_attempt
     subject = row.label if _label_is(row.label, "claude") or _label_is(row.label, "codex") else row.folder
     reading_problems: list[StatusProblem] = []
     if row.on_credits == "stale" and isinstance(row.credits, StatusUnavailable):
