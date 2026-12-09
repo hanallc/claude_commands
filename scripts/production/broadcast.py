@@ -788,15 +788,20 @@ def _production_group(target: str, entries: Sequence[roster.RosterEntry]) -> Uni
 def _production_with_partial_roster(
     target: str, entries: Sequence[roster.RosterEntry], membership: staff.StaffSnapshot | staff.StaffUnreadable | None,
 ) -> UnitsOfProduction:
-    if target.startswith(("session:", "staff:")):
+    by_address = target.startswith(("session:", "staff:"))
+    if by_address and any(entry.role == "showrunner" and roster.hierarchy_address(entry) == target
+                          for entry in entries):
         return _production_group(target, entries)
     if not isinstance(membership, staff.StaffSnapshot) or membership.completeness is not staff.StaffCompleteness.COMPLETE:
         raise ValueError(f"cannot prove production {target} without staff membership")
     matches = [row for row in membership.find(kind="showrunner")
-               if row.name == target]
+               if target in (f"session:{row.current_session}", f"staff:{row.id}")
+               or (not by_address and row.name == target)]
     if len(matches) != 1:
         raise ValueError(f"cannot prove a unique production for {target}")
     runner = matches[0]
+    if by_address:
+        return UnitsOfProduction(target, runner.name)
     addresses = (f"session:{runner.current_session}", f"staff:{runner.id}")
     visible = [entry for entry in entries if entry.role == "showrunner"
                and (entry.name == target or roster.hierarchy_address(entry) in addresses)]

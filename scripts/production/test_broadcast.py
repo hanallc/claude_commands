@@ -1509,6 +1509,28 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(len(self.ssh_calls()), 2)
         self.assertTrue(all("roster.py" in call[-1] for call in self.ssh_calls()))
 
+    def test_production_resolves_the_unreached_showrunner_address_from_staff(self) -> None:
+        runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "hana", staff.StaffRoot(),
+                                current_session=staff.StaffId("id-hana"),
+                                ownership=staff.RecordedOwnership(1, "claude", "mac"))
+        local = staff.StaffRow(staff.StaffId("local-unit"), "unit", "trunk", staff.ReportsTo(runner.id),
+                               current_session=staff.StaffId("id-trunk"))
+        peer = staff.StaffRow(staff.StaffId("peer-unit"), "unit", "fps", staff.ReportsTo(runner.id),
+                              current_session=staff.StaffId("peer-fps"),
+                              ownership=staff.RecordedOwnership(1, "claude", "mac"))
+        del self.rows[0]
+        self.rows[1] = replace(self.rows[1], showrunner=roster.ProductionWithoutRunningShowrunner("hana"))
+        reason = "ssh: connection refused"
+        with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((runner, local, peer))):
+            result, output, errors = self.run_main("--production", "session:id-hana", "--units", "rule",
+                                                   here=False, SSH_FAIL="1")
+        self.assertEqual(result, 1, output + errors)
+        self.assertEqual([command[1] for command in self.sends()], ["session:id-trunk"], output + errors)
+        self.assertEqual(self.peer_sends(), [])
+        self.assertEqual([line for line in output.splitlines() if "NOT sent" in line],
+                         [f"mac: fps [session:peer-fps] - NOT sent: {reason}"])
+        self.assertEqual(errors, f"broadcast: roster: mac: not reached: {reason}\n")
+
     def test_production_keeps_local_delivery_when_only_the_peer_cannot_read_staff(self) -> None:
         self.peer_rows = [replace(self.rows[2], machine="mac", name="fps", director=roster.DirectsUnit("fps"),
                                   session=roster.ClaudeSession("peer-fps"),
