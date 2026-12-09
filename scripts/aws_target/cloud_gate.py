@@ -348,9 +348,9 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyL
                  and not fit.full and not fit.recently_refused]
         if not ready:
             return Unavailable('No gate variant has current Spot quota room')
-        zones = history.cooling_zones
-        if all((variant.region, variant.instance_type, variant.zone) in zones for variant in ready):
-            return Unavailable('All gate variants with Spot quota room are in a zone refusal cooldown')
+        if all((variant.region, variant.instance_type, variant.zone) in history.cooling_zones
+               or (variant.region, variant.zone) in history.interrupted_zones for variant in ready):
+            return Unavailable('All gate variants with Spot quota room are in a zone cooldown')
         proposed = replace(ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60),
                            daily_limit=daily_limit)
         try:
@@ -1335,7 +1335,8 @@ class GateWorker:
         _ = cleanup_attempts(attempts, self)
 
     def record_launch(self, request: dict[str, object], size: str, zone: str,
-                      result: Literal['launched', 'refused', 'finished', 'expired'], reason: str = '', *, gate_s: float = 0) -> None:
+                      result: Literal['launched', 'refused', 'finished', 'expired', 'spot-interrupted'],
+                      reason: str = '', *, gate_s: float = 0) -> None:
         error_code = launch_error_code(reason)
         now = self.clock()
         row: dict[str, object] = {'time': now, 'attempt': request['attempt'], 'instance_type': size,
@@ -1430,6 +1431,8 @@ class GateWorker:
         cap = values.whole('max_gate_minutes')
         evidence = history.run_history.evidence
         eligibility = run_cost.gate_variant_eligibility(variants, evidence, mode, max_gate_minutes=cap)
+        eligible = tuple(variant for variant in eligibility.variants
+                         if (variant.region, variant.zone) not in history.interrupted_zones)
         for size, region in sorted(eligibility.expired_types):
             print(f'Cloud gate skips {size} in {region}: its latest run expired without a final result.', flush=True)
         for (size, region), box in sorted(eligibility.slow_box_seconds.items()):
@@ -1443,7 +1446,7 @@ class GateWorker:
                                      max_age=max_age, cooldown=cooldown)
         if live_policy is not None:
             live = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
-            prices = run_cost.deployed_gate_prices(eligibility.variants, live)
+            prices = run_cost.deployed_gate_prices(eligible, live)
             offers = (variant for variant in prices if not quotas.fit(variant, values).full)
             return machines.ranked_offers(offers, live_policy.types, live_policy.cap,
                 instance_type=lambda variant: variant.instance_type, price=prices.__getitem__)
@@ -1455,14 +1458,14 @@ class GateWorker:
             return fit.recently_refused, fit.full, key in zones, type_runs[variant.instance_type] >= min_runs
         zone_prices = run_cost.current_zone_prices(self.book.directory, now, max_age)
         zone_prices.update({(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices})
-        prices = run_cost.deployed_gate_prices(eligibility.variants, zone_prices)
+        prices = run_cost.deployed_gate_prices(eligible, zone_prices)
         # The lowest Spot USD per hour wins; a full or refused region falls to the next cheapest.
         def order(item: tuple[int, GateLaunchVariant]) -> tuple[tuple[bool, bool, bool, bool], bool, Decimal, int, int]:
             position, variant = item
             price = prices.get(variant)
             return capacity_order(variant), price is None, price or Decimal(0), type_rank(variant), position
-        ranked = ([variant for _, variant in sorted(enumerate(eligibility.variants), key=order)] if prices
-                  else sorted(eligibility.variants, key=capacity_order))
+        ranked = ([variant for _, variant in sorted(enumerate(eligible), key=order)] if prices
+                  else sorted(eligible, key=capacity_order))
         if ranked and type_runs[first := ranked[0].instance_type] < min_runs:
             print(f'Cloud gate places this run on {first}: it has {type_runs[first]} finished {mode} runs '
                   + f'in run_cost_days; min_runs_per_instance_type={min_runs}.', flush=True)
@@ -2108,6 +2111,7 @@ class GateWorker:
                     if stop_reason:
                         if stop_code in SPOT_INTERRUPTION_CODES:
                             interruption_code = stop_code
+                            self.record_launch(request, size, self.box_zone, run_cost.SPOT_INTERRUPTED_RESULT, stop_code)
                         raise GateMachineLost(stop_reason)
                     if now < test_deadline and silent_s >= unreachable_wait_s:
                         raise GateMachineLost(f'unreachable: the box sent no log for {silent_s:.0f} seconds '
