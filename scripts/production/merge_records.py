@@ -192,11 +192,12 @@ def _plan_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge
     incoming = _incoming(repo, source, base, merge)
     messages = [message for _, _, message in incoming]
     items = resolve_items(phase, messages, [subject, *(row[1] for row in incoming)])
-    if not items:
+    if not items and not kept:
         raise MergeRecordRefused(refusal(kind, source))
     missing = tuple(item for item in items if item not in kept)
-    if missing:
-        _ = _require_listed(kind, source, missing)
+    if not missing:
+        return _Planned(tuple(kept.values()), incoming, ())
+    _ = _require_listed(kind, source, missing)
     made = datetime.now(UTC).isoformat(timespec="seconds")
     hidden = _no_visible(messages)
     unsaved = tuple(DeliveryRecord(source, item, kind, merge, branch, tuple((sha, line) for sha, line, _ in incoming),

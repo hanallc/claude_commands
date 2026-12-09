@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import cast, override
@@ -163,7 +164,11 @@ class MergeRecordTests(unittest.TestCase):
                          + "1 with foreign or fast-track commits")
         written = merge_records.backfill(self.repo, "2000-01-01", write=True, branch="main")
         self.assertEqual(sorted((record.item, record.merge) for record in merge_records.records()), [("L12", merge), ("L13", fast)])
-        self.assertEqual(written, rehearsal)
+
+        def without_times(rows: list[merge_records.Backfill]) -> list[merge_records.Backfill]:
+            return [replace(row, records=tuple(replace(record, made_at="") for record in row.records)) for row in rows]
+
+        self.assertEqual(without_times(written), without_times(rehearsal))
         self.assertEqual([row.delivery.commit for row in merge_records.backfill(self.repo, "2000-01-01", write=False,
                                                                                branch="main")], [plain])
 
@@ -239,8 +244,12 @@ class MergeRecordTests(unittest.TestCase):
                                                        phase=phase)
                 before = delivery_store.record_path(source, saved.item).read_bytes()
                 _ = self.git("update-ref", "refs/remotes/origin/main", merge)
-                again = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main",
-                                                      phase="repair")
+                with (mock.patch.object(the_list, "change_item_records") as listed,
+                      mock.patch.object(merge_records, "save") as save):
+                    again = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge,
+                                                          "main", phase="repair")
+                listed.assert_not_called()
+                save.assert_not_called()
                 self.assertEqual(again, (saved,))
                 self.assertEqual(delivery_store.record_path(source, saved.item).read_bytes(), before)
 

@@ -42,6 +42,7 @@ from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
+from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, REAL_MERGE_TESTS, STARTED, STUB, TRIAL, MergeCheckpointFixture, configure_test_environment,
 )
@@ -297,6 +298,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         submit.assert_called_once_with(self.promote)
 
     def test_unnumbered_checkpoint_merge_keeps_the_item_for_ci(self) -> None:
+        fixture_list_items(self.env, 2467)
         checkpoint = self.checkpoint(
             subject="Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
         result = self.run_checkpoint(checkpoint, phase="2")

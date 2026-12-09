@@ -1403,6 +1403,7 @@ Path({str(marker)!r}).write_text(merge)
         self.assertEqual(observed, ["fixture"])
 
     def test_direct_checkpoint_gate_submits_its_recorded_delivery_item(self) -> None:
+        fixture_list_items(self.environment, 2467)
         checkpoint = self.checkpoint_commit(
             "Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
         self.environment.update(copies.item_environment(admission_records.MISSING_ITEM))
