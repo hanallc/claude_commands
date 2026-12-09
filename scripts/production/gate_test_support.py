@@ -1059,7 +1059,7 @@ class MergeGateFixture(unittest.TestCase):
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
             _ = fixture_member("showrunner", name="fixture-showrunner", doc=staff.LiveDoc(remote.local_machine(), doc))
             # The fixture unit runs phase l2, so its change goes on List item L2.
-            _ = fixture_list_items(self.environment, 2)
+            fixture_list_items(self.environment, 2)
         return review, doc
 
     def save_ci_receipt(self, tip: str, *, production: str = "quiet",

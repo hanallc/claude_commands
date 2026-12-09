@@ -20,6 +20,9 @@ class _Listed(dict[str, object]):
 
     absent: frozenset[str] = frozenset({"L99999"})
 
+    def __init__(self) -> None:
+        super().__init__({"L1": object()})
+
     @override
     def __contains__(self, key: object) -> bool:
         return key not in self.absent

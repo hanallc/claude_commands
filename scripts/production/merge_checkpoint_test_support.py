@@ -473,7 +473,7 @@ class MergeCheckpointFixture(unittest.TestCase):
                 _ = fixture_member("unit", name=name, parent=owner.id,
                                    worktree=staff.PresentWorktree(remote.local_machine(), folder))
             # The fixture commits name List 1 (fixture_review_message, DELIVERS).
-            _ = fixture_list_items(self.env, 1)
+            fixture_list_items(self.env, 1)
 
     def git(self, *args: str, cwd: Path | None = None, fixture_trailer: bool = True) -> str:
         if (fixture_trailer and cwd in (self.unit, self.other) and len(args) == 3
