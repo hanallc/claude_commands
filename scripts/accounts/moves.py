@@ -2621,13 +2621,17 @@ def recorded_move_routes(names: set[str]) -> dict[str, LocalMoveRoute | machines
     return routes
 
 
-def read_move_progress() -> tuple[MoveProgress, ...]:
+def read_move_progress(*, recover: bool = True) -> tuple[MoveProgress, ...]:
+    """Read recorded batches. Recover results from live sessions when requested."""
     directory = _progress_folder()
     tracked: list[TrackedMove] = []
     records: list[MoveProgress] = []
     for path in directory.glob("*.json"):
         try:
             record = read_tracked_move(path.stem)
+            if not recover:
+                records.append(record.progress)
+                continue
             progress = visible_move_progress(record)
             group = claude_move_group(progress.group)
             if group is not None and progress.stop_allowed and isinstance(record.ended, MoveNotEnded):
@@ -2638,6 +2642,8 @@ def read_move_progress() -> tuple[MoveProgress, ...]:
             continue
         tracked.append(record)
         records.append(progress)
+    if not recover:
+        return tuple(sorted(records, key=lambda move: (move.started, move.batch_id), reverse=True))
     candidates = [index for index, progress in enumerate(records) if _can_recover(progress)]
     routes = recorded_move_routes({records[index].machine for index in candidates})
     local_indexes = [index for index in candidates if isinstance(routes.get(records[index].machine), LocalMoveRoute)]
