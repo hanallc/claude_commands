@@ -1825,7 +1825,9 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             _add_column(path, lines, SECTION, URGENCY)
         _add_column(path, lines, SECTION, PRODUCTION)
         _add_column(path, lines, SECTION, PRODUCER)
-        if any(row_images.values()):
+        # A record entry keeps a place for the picture that the unit's line brings later, before the Item column.
+        if any(row_images.values()) or any(isinstance(change := changes[index], PublicationChange)
+                                           and change.item.from_record for index in selected):
             _add_column(path, lines, SECTION, IMAGE)
         columns, first, end = _table(path, lines, SECTION)
         plain = [change for change in changes if isinstance(change, Visible)]
@@ -3072,10 +3074,15 @@ def entry_keys(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
     for path in paths:
         for row in review_rows(path):
             found = _HASH.search(row.get("Merged", ""))
-            item = _plain(row.get(ITEM, ""))
-            if found is not None and item:
-                keys.add((item, found[0][:SHORT]))
+            if found is not None:
+                # An item that names no List item leaves its cell empty; the entry is still on the list.
+                keys.add((_plain(row.get(ITEM, "")), found[0][:SHORT]))
     return keys
+
+
+def entry_added(keys: Collection[tuple[str, str]], item: str, merge: str) -> bool:
+    """Whether the change of merge is on item, or on the list with the empty cell of an unknown item."""
+    return (item, merge[:SHORT]) in keys or ("", merge[:SHORT]) in keys
 
 
 def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
@@ -3089,13 +3096,14 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
 
     pending = [sha for sha in _git(repo, "rev-list", "--first-parent", tip, "^origin/main", "--").split()
                if delivery_store.records_for_merge(sha)]
-    if not pending:
+    if not pending or list_path(production, record=record) is None:
+        # A production with no Change review line has no list for the change; the merge goes on as before.
         return []
     written = list_ready_rows(repo, production, merge_branch, record=record,
                               selection=AddBeforePush(tuple(reversed(pending))))
     have = entry_keys()
     missing = [f"{saved.item} {sha[:SHORT]}" for sha in pending for saved in delivery_store.records_for_merge(sha)
-               if (saved.item, sha[:SHORT]) not in have]
+               if not entry_added(have, saved.item, sha)]
     if missing:
         raise ChangeReviewError("the change is not added to its item: " + ", ".join(missing) + "; main did not move")
     return [row.markdown for row in written]

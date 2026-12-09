@@ -308,7 +308,7 @@ class Count:
 
 
 def _added(record: DeliveryRecord, published: Collection[tuple[str, str]]) -> bool:
-    return (record.item, record.merge[:change_review.SHORT]) in published
+    return change_review.entry_added(published, record.item, record.merge)
 
 
 def count(repo: Path, since: str, saved: Sequence[DeliveryRecord] | None = None, *, branch: str = "origin/main",
