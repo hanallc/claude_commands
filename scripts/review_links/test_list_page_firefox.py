@@ -35,7 +35,8 @@ from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_page import CONTROL_SAVE_TIMEOUT, EXPIRE_SAVE
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
                                                          LAYOUT_PROOF_FONT, REVIEW_CARD_CONFLICT_CHECK,
-                                                         closes_idle_chrome, load_tests as load_tests)
+                                                         closes_idle_chrome, complete_studio_detail,
+                                                         load_tests as load_tests)
 
 
 class ListPageFirefoxTests(ListPageFixture):
@@ -1250,7 +1251,8 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  await report();
 })();'''
         page = page.replace(b"</body>", b"<script>" + (WINDOW_PROBE + probe).encode() + b"</script></body>", 1)
-        card = b'<!doctype html><html data-theme="dark"><body><p>Review card fixture</p></body></html>'
+        card = complete_studio_detail(
+            '<!doctype html><html data-theme="dark"><body><p>Review card fixture</p></body></html>').encode()
         # The probe uses the module Chrome and the shared Firefox. Close the idle fixture Chrome first.
         if self._chrome is not None:
             self._chrome.close()
@@ -1278,7 +1280,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
               patch.object(change_review, "lists_directory", return_value=self.root)):
             snapshot = review_page.build_snapshot(root)
             page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
-            card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
+            card = complete_studio_detail(snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()).encode()
         probe = br'''<script>
 (async()=>{
  const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
