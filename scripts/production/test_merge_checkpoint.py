@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from scripts.lint.memory_test_support import copy_config_file_fixture
-from scripts.production import checkpoint_gate
+from scripts.production import checkpoint_gate, gate
 
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
@@ -37,8 +37,8 @@ from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import production_doc
 
-from scripts.lib import build_folders, conf_fixture, finished_output, main_publish, scratch
-from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, scratch
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
 from scripts.production.merge_checkpoint_test_support import (
@@ -73,6 +73,82 @@ class ParentProductionTests(unittest.TestCase):
         with (mock.patch.object(production_doc, "current_production", side_effect=refusal),
               self.assertRaisesRegex(OSError, "gone")):
             _ = request.parent_production
+
+
+class PromotionEditConflictTests(unittest.TestCase):
+    def test_promotion_compares_cleaned_worktree_and_index_to_target(self) -> None:
+        with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
+            root = Path(temporary)
+            repo = root / "repo"
+            repo.mkdir()
+            environment = {**fixture_git_environment(root), "XDG_STATE_HOME": str(root / "state"),
+                           "CONF_DIR": str(repo / "config")}
+
+            def git(*arguments: str) -> str:
+                return subprocess.check_output(["git", *arguments], cwd=repo, env=environment, text=True).strip()
+
+            _ = git("init", "-q")
+            _ = git("config", "filter.fixture.clean", "sed '/^local:/d'")
+            _ = git("config", "filter.fixture.smudge", "cat")
+            _ = git("config", "filter.fixture.required", "true")
+            _ = (repo / ".gitattributes").write_text("*.txt filter=fixture\n")
+            files = (repo / "settings.txt", repo / "quote\" and\nnewline.txt")
+            removed = repo / "removed.txt"
+            link = repo / "link"
+            for file in (*files, removed):
+                _ = file.write_text("base\n")
+            link.symlink_to(removed.name)
+            base = commit_repository(repo, "Fixture base", env=environment)
+            for file in files:
+                _ = file.write_text("target\n")
+            files[1].chmod(0o755)
+            removed.unlink()
+            link.unlink()
+            link.symlink_to(files[0].name)
+            target = commit_repository(repo, "Fixture target", env=environment)
+            _ = git("reset", "--hard", base)
+
+            for file in files:
+                _ = file.write_text("target\nlocal: kept by the worktree\n")
+            files[1].chmod(0o755)
+            removed.unlink()
+            link.unlink()
+            link.symlink_to(files[0].name)
+            with mock.patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), "")
+                _ = git("add", "-u")
+                index = (repo / ".git/index").read_bytes()
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), "")
+                self.assertEqual((repo / ".git/index").read_bytes(), index)
+
+                _ = files[0].write_text("different\nlocal: kept by the worktree\n")
+                refusal = 'promotion refused: tracked edits overlap promotion: "settings.txt"'
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), refusal)
+                _ = git("add", "settings.txt")
+                _ = files[0].write_text("target\nlocal: kept by the worktree\n")
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), refusal)
+
+                _ = git("reset", "--mixed", base)
+                files[0].chmod(0o755)
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), refusal)
+                files[0].chmod(0o644)
+                _ = files[0].write_text("different\nlocal: kept by the worktree\n")
+                with self.assertRaisesRegex(OSError, "settings.txt.*not uptodate"):
+                    main_publish.install_live_checkout(repo, target, fast_forward=True, expected_head=base)
+                self.assertEqual(git("rev-parse", "HEAD"), base)
+                self.assertEqual(git("diff", "--cached", "--name-only"), "")
+                self.assertEqual(files[0].read_text(), "different\nlocal: kept by the worktree\n")
+
+                _ = files[0].write_text("target\nlocal: kept by the worktree\n")
+                _ = git("update-index", "--assume-unchanged", "--", files[1].name)
+                _ = git("update-index", "--skip-worktree", "--", link.name)
+                versions = [file.stat().st_ctime_ns for file in files]
+                main_publish.install_live_checkout(repo, target, fast_forward=True, expected_head=base)
+                self.assertEqual(git("rev-parse", "HEAD"), target)
+                self.assertEqual(git("status", "--porcelain"), "")
+                self.assertEqual([file.read_text() for file in files],
+                                 ["target\nlocal: kept by the worktree\n"] * len(files))
+                self.assertEqual([file.stat().st_ctime_ns for file in files], versions)
 
 
 class CheckpointTestFolderTests(unittest.TestCase):
@@ -166,7 +242,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.env["BUILDLOG_GATE_TARGETS"] = "natedev"
         queue = self.root / "queue"
         queue.mkdir()
-        registry = "targets=natedev\nlanes.natedev.origin=unlimited\n"
+        registry = "targets=natedev\nlanes.natedev.origin=99\n"
         for folder in (self.root, queue):
             _ = write_config_fixture(folder / "build_targets.conf", registry)
         _ = caller_admission(self, queue, self.env)
@@ -193,7 +269,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         production = production_doc.ProductionDocument(
             self.doc, "example", "main", self.promote, self.doc, ZoneInfo("UTC"))
         with (mock.patch.dict(os.environ, self.env, clear=True),
-              mock.patch.object(finished_output, "submit_unused_folder_sweep") as submit):
+              mock.patch.object(output_sweep_request, "submit_unused_folder_sweep") as submit):
             self.assertEqual(merge_checkpoint.push_git(production, tip), tip)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
         submit.assert_called_once_with(self.promote)
@@ -575,9 +651,8 @@ done
                                   result.process.stdout)
                 else:
                     self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
-                    test_line = ("test: ok — as-built has no package tests" if missing_main else
-                                 "test: skipped — docs-only")
-                    self.assertIn(test_line, result.process.stdout)
+                    # The main change is docs/main.md, so every changed path is a document.
+                    self.assertIn("test: skipped — docs-only", result.process.stdout)
                     tree = self.git("ls-tree", "-r", "--name-only", "HEAD")
                     self.assertIn("docs/as-built/alpha.md", tree)
                     self.assertNotIn("docs/plans/alpha.md", tree)
@@ -868,7 +943,8 @@ if "-E" not in args:
                 if outcome == "batch":
                     self.write(self.other, "src/beta.txt", "local batch item\n")
                     _ = self.git("add", "src/beta.txt", cwd=self.other)
-                    _ = self.git("commit", "-m", "beta work", cwd=self.other)
+                    _ = self.git("commit", "-m", "beta work",
+                                 "-m", "Change-Review: none — batch fixture", cwd=self.other)
                     _ = self.git("push", "origin", "beta-branch", cwd=self.other)
                     beta_tip = self.git("rev-parse", "HEAD", cwd=self.other)
                     flags = ("--started", STARTED, "--review-trial", TRIAL, "--delivers", DELIVERS)
@@ -940,7 +1016,8 @@ if "-E" not in args:
                 if failure == "rustfmt missing module":
                     self.write(self.checkout, rust_file, "fn work() {}\n")
                     _ = self.git("add", rust_file)
-                    _ = self.git("commit", "-m", "Add alpha module")
+                    _ = self.git("commit", "-m", "Add alpha module",
+                                 "-m", "Change-Review: none — Rust module fixture")
                     _ = self.git("merge", "--ff-only", self.git("rev-parse", "HEAD"), cwd=self.unit)
                 self.write(self.checkout, "local-only.txt", "local commit must survive\n")
                 _ = self.git("add", "local-only.txt")
@@ -954,7 +1031,8 @@ if "-E" not in args:
                 progress = "still waiting for memory (47 min): place 8 in line"
                 if failure == "rustfmt missing module":
                     _ = self.git("rm", rust_file, cwd=self.unit)
-                    _ = self.git("commit", "-m", "Remove alpha module", cwd=self.unit)
+                    _ = self.git("commit", "-m", "Remove alpha module",
+                                 "-m", "Change-Review: none — Rust module fixture", cwd=self.unit)
                     checkpoint = self.git("rev-parse", "HEAD", cwd=self.unit)
                     _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
                 else:
@@ -1158,7 +1236,8 @@ raise SystemExit(1)
 
         self.write(self.other, "crates/alpha/imported.txt", "other production\n")
         _ = self.git("add", "crates/alpha/imported.txt", cwd=self.other)
-        _ = self.git("commit", "-m", "checkpoint(other): already on another production", cwd=self.other)
+        _ = self.git("commit", "-m", "checkpoint(other): already on another production", cwd=self.other,
+                     fixture_trailer=False)
         foreign = self.git("rev-parse", "HEAD", cwd=self.other)
         _ = self.git("push", "origin", "HEAD:refs/heads/other-production", cwd=self.other)
         _ = self.git("fetch", "origin", cwd=self.unit)
@@ -1583,18 +1662,39 @@ raise SystemExit(1)
         self.assertFalse(any(".venv" in arg for arg in all_args))
         self.assertIn("test: ok", result.process.stdout)
 
+    def test_a_markdown_path_that_a_test_names_keeps_the_tests(self) -> None:
+        self.production_doc()
+        first = self.run_checkpoint(self.checkpoint("scripts/test_words.py", 'WORDS = "docs/words.md"\n'))
+        self.assertEqual(first.process.returncode, 0, first.process.stdout + first.process.stderr)
+        checkpoint = self.checkpoint("docs/words.md", "# Words\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertNotIn("test: skipped — docs-only", result.process.stdout)
+
+    def test_markdown_outside_docs_keeps_the_tests(self) -> None:
+        self.production_doc()
+        checkpoint = self.checkpoint("commands/alpha.md", "# Command\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertNotIn("test: skipped — docs-only", result.process.stdout)
+
     def test_docs_only_checkpoint_pushes_and_promotes_without_tests(self) -> None:
         self.promotions = str(self.promote)
         self.production_doc()
         _ = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
-        checkpoint = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
+        _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
+        checkpoint = self.checkpoint("docs/accounts.md", "# Accounts\n")
         main = self.push_main_change("scripts/main.py", "VALUE = 1\n")
 
         result = self.run_checkpoint(checkpoint)
 
         output = result.process.stdout
         self.assertEqual(result.process.returncode, 0, output + result.process.stderr)
-        self.assertEqual(output.count("test: skipped — docs-only (2 paths under docs/plans, docs/as-built)"), 1)
+        self.assertEqual(output.count("test: skipped — docs-only (3 Markdown paths no test names)"), 1)
         self.assertEqual(self.events("checkpoint-test"), [])
         self.assertEqual(self.events("verify.sh"), [])
         self.assertIn("tests skipped for docs-only checkpoint", self.log.read_text())
@@ -1941,7 +2041,8 @@ raise SystemExit(1)
         first = self.run_checkpoint(self.checkpoint())
         self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
         first_log = self.log.read_bytes()
-        sha = self.checkpoint(content="alpha repair\n", subject="repair alpha")
+        sha = self.checkpoint(content="alpha repair\n",
+                              subject="repair alpha\n\nChange-Review: none — repair fixture")
         failure = self.state / "fail-review_regime.py"
         failure.touch()
 

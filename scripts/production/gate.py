@@ -18,15 +18,15 @@ Targeted tests select affected modules from a certified ancestor. --nightly vali
 SharedMachine is the default. WholeMachine uses one job per CPU without shared admission.
 WholeMachine reruns failures for named or selected modules, or when the caller enables failure reruns.
 Merge and tests-only runs omit type checks.
-The daily --nightly run checks all scripts, including hooks.
+A daily --types-only run checks all scripts, including hooks.
 A nightly type failure reports the checker output without requiring full test runs.
-A green nightly sends a result push unless gate.conf disables it.
-A red nightly records its result and notifies sdlc.
+The daily service records a red type check and notifies sdlc.
 The nightly run sends type diagnostics to the units that changed the code.
-The user receives a push after the nightly run or after sdlc assigns the fix.
+The user receives one result push if the daily failure stays unassigned past the assignment window.
 A failure before the checks start sends the reason and the next run time.
 Silence keeps the newest result.
-A unit checkpoint commit without its Change-Review line is refused before the merge. After the
+Before the merge, the gate requires a Change-Review line on each incoming non-merge commit.
+A commit that changes only Markdown or only tests can omit the line. After the
 push, each visible change becomes a row in the change-review list that --change-review names, or
 the production's top-level showrunner keeps (`change_review.list_path`), with the doc stamped into
 its frontmatter; the first row creates a missing list, and the list commits itself in its vault.
@@ -84,7 +84,6 @@ from scripts.agents import remote
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
                                            daily_limit_scope)
-from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, NO_PIN, REGION_FLAG, GatePin, gate_pin
 from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
@@ -93,9 +92,10 @@ from scripts.herdr.pane_launch import BERTH_SESSION_ENV, CODE_MODE_ENV
 from scripts.lib import build_folders, cancellation, conf, git_files, land_main, session_folder, unit_runs, waiting_rows
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
-    CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
+    CLAIM_FAILURE_SUFFIX, TYPE_CHECK_BRANCH, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
     gate_target_kind, read_step_names,
 )
+from scripts.lib.waiting_rows import matching_worktree_entries
 from scripts.lint import memory_admit
 from scripts.production import affected_modules, showrunners, staff  # noqa: E402
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
@@ -212,9 +212,6 @@ class GateArguments(argparse.Namespace):
     prepared_copy: bool = False
     # nate's words for a run outside daily_limit_usd; empty for a run that the daily limit counts.
     daily_limit_words: str = ""
-    # The box type and region that one AWS run takes (List 931); empty keeps the normal ranking.
-    box_type_pin: str = ""
-    region_pin: str = ""
 
 
 class NightlyRunState(Enum):
@@ -2837,7 +2834,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
 
 
 def promotion_edit_conflict(repo: Path, target: str, waiting: str = "") -> str:
-    """Name local edits on paths that the promotion changes.
+    """Name overlapping edits that differ from the target.
 
     Files that the pathspec `waiting` names hold waiting rows; the move keeps them.
     """
@@ -2845,26 +2842,30 @@ def promotion_edit_conflict(repo: Path, target: str, waiting: str = "") -> str:
     _ = environment.pop("GIT_INDEX_FILE", None)
     environment["GIT_OPTIONAL_LOCKS"] = "0"
 
-    def git(*arguments: str, index: str = "") -> bytes:
-        return subprocess.run(["git", *arguments], cwd=repo,
-                              env={**environment, **({"GIT_INDEX_FILE": index} if index else {})},
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+    def paths(*arguments: str, index: str = "") -> set[str]:
+        found = subprocess.run(["git", *arguments], cwd=repo, capture_output=True, check=True,
+                               env={**environment, **({"GIT_INDEX_FILE": index} if index else {})}).stdout
+        return set(os.fsdecode(found).split("\0")) - {""}
+
+    diff = ("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z")
 
     try:
-        staged = git("diff", "--cached", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", "--")
+        staged = paths(*diff, "--cached", "HEAD", "--")
+        kept = paths(*diff, "HEAD", "--", waiting) if waiting else set[str]()
+        promoted = paths(*diff, "HEAD", target, "--")
         # A fresh index exposes edits hidden by the live index flags.
         with tempfile.TemporaryDirectory(prefix="promotion-index-") as temporary:
             index = str(Path(temporary) / "index")
-            _ = git("read-tree", "HEAD", index=index)
-            files = git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", "--", index=index)
-        promoted = git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", target, "--")
-        kept: set[bytes] = set(git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", "--",
-                                   waiting).split(b"\0")) if waiting else set()
-        conflicts = sorted(set((staged + files).split(b"\0")) & set(promoted.split(b"\0")) - kept - {b""})
+            _ = paths("read-tree", "HEAD", index=index)
+            files = paths(*diff, "HEAD", "--", index=index)
+        conflicts = ((staged | files) & promoted) - kept
+        different_index = (staged & paths(*diff, "--cached", target, "--")
+                           if staged & conflicts else set[str]())
+        conflicts.difference_update(matching_worktree_entries(repo, target, conflicts - different_index))
         if conflicts:
             return "promotion refused: tracked edits overlap promotion: " + "; ".join(
-                json.dumps(os.fsdecode(path)) for path in conflicts)
-    except (OSError, subprocess.SubprocessError) as error:
+                json.dumps(path) for path in sorted(conflicts))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         return "promotion refused: tracked edit check failed: " + str(error)
     return ""
 
@@ -2938,7 +2939,8 @@ def check_promotion(repo: Path, target: str) -> None:
 
 
 # Send the same function to a Mac without repository Python modules.
-PROMOTION_TRACKED_CHECK = ("import json, os, subprocess, sys, tempfile\nfrom pathlib import Path\n"
+PROMOTION_TRACKED_CHECK = ("import json, os, stat, subprocess, sys, tempfile\nfrom pathlib import Path\n"
+                           + inspect.getsource(matching_worktree_entries)
                            + inspect.getsource(promotion_edit_conflict)
                            + "reason = promotion_edit_conflict(Path.cwd(), *sys.argv[1:3])\n"
                            + "if reason: print(reason)\nraise SystemExit(bool(reason))\n")
@@ -3289,8 +3291,15 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
     except change_review.ChangeReviewError as error:
         raise GateRefused(str(error)) from error
     if refused := change_review.missing(commits):
-        raise GateRefused(f"checkpoint commits without a {change_review.TRAILER} line: "
-                          + "; ".join(refused) + "; " + change_review.HELD_NEXT_STEP)
+        raise GateRefused(f"{change_review.refusal_summary(refused)}. {change_review.HELD_NEXT_STEP}")
+    from scripts.production import merge_records
+
+    delivery_message = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}\n\n{args.body}"
+    try:
+        _ = merge_records.delivery_items(repo, merge_records.DeliveryKind.MERGE, checkpoint, pre_merge,
+                                         phase=str(args.phase), subject=delivery_message)
+    except merge_records.MergeRecordRefused as error:
+        raise GateRefused(str(error)) from error
     producer = change_review.unit_producer(args.unit)
     if review_list is not None:
         try:
@@ -3326,6 +3335,11 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
             recovery.save()
         if isinstance(producer, str):
             change_review.record_merge_producer(change_review.KnownMergeProducer(merged, producer))
+        try:
+            _ = merge_records.record_delivery(repo, merge_records.DeliveryKind.MERGE, checkpoint, f"{merged}^1", merged,
+                                              str(args.merge_branch), phase=str(args.phase), subject=message)
+        except merge_records.MergeRecordRefused as error:
+            raise GateRefused(str(error)) from error
         if merged != baseline:
             write_push_record(receipt, RecordedPush(baseline, merged, checkpoint))
         previous_unit = os.environ.get(admission_records.BUILDLOG_UNIT)
@@ -3334,8 +3348,7 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
             with admission_records.default_owner(args.unit), gate_suite_target(args, repo, target) as assigned:
                 suites = run_gate_suites(repo, module_time_limit_s=float(args.module_time_limit_s),
                                          source="checkpoint", full=args.full, gate_job=args.gate_job, target=assigned,
-                                         daily_limit=daily_limit_scope(args.daily_limit_words),
-                                         pin=gate_pin(args.box_type_pin, args.region_pin))
+                                         daily_limit=daily_limit_scope(args.daily_limit_words))
         finally:
             if previous_unit is None:
                 _ = os.environ.pop(admission_records.BUILDLOG_UNIT, None)
@@ -3493,32 +3506,15 @@ def type_check_summaries(output: str) -> list[str]:
             if re.fullmatch(r"\d+ errors?, \d+ warnings?, \d+ notes?", line)]
 
 
-def nightly_check_values(result: GateRun, *, tests_due: bool = True) -> dict[str, str]:
+def nightly_type_summary(result: GateRun) -> str:
     types = [job for job in result.jobs if job.kind is GateJobKind.TYPE_CHECK]
+    if not types:
+        return "did not run"
     failed_types = [job for job in types if job.returncode]
+    if not failed_types:
+        return "passed"
     summaries = type_check_summaries("\n".join(job.output for job in failed_types))
-    failed = [f"{job.suite}/{job.module}" for job in result.jobs
-              if job.kind is GateJobKind.TEST_MODULE and job.returncode]
-    config = conf.read("gate")
-    limit = config.whole("nightly_result_modules") if failed and config.text("nightly_result_push") != "off" else len(failed)
-    unfinished = (any(job.kind is GateJobKind.RUNNER_FAILURE for job in result.jobs)
-                  or not result.jobs and not result.passed)
-    return {
-        "types": ("did not run" if not types else "passed" if not failed_types
-                  else "failed with " + summaries[-1] if summaries else "failed"),
-        "tests": ("not part of this check" if not tests_due else "did not finish" if unfinished
-                  else "failed in " + ", ".join(failed[:limit])
-                  + (f" and {len(failed) - limit} more" if len(failed) > limit else "")
-                  if failed else "passed"),
-        "outcome": "passed" if result.passed else "failed",
-    }
-
-
-def push_nightly_result(args: GateArguments, result: GateRun, *, tests_due: bool = True) -> None:
-    from scripts.production import nightly_run
-    nightly_run.send_push(args.merge_branch, "nightly.result", lambda: {
-        "branch": args.merge_branch, "time": datetime.now(user_zone()).strftime("%H:%M %Z"),
-        **nightly_check_values(result, tests_due=tests_due)})
+    return f"failed with {summaries[-1]}" if summaries else "failed"
 
 
 @dataclass(frozen=True)
@@ -3553,8 +3549,18 @@ class NightlyAlertSent:
 
 
 @dataclass(frozen=True)
-class NightlyPushPending:
-    """Assignment must release the result push."""
+class LegacyNightlyPushIneligible:
+    """The saved result has no service identity and cannot send a push."""
+
+
+@dataclass(frozen=True)
+class NightlyPushSuppressed:
+    suppressed: Literal[True] = True
+
+
+@dataclass(frozen=True)
+class NightlyPushWaitingForAssignment:
+    after: str
 
 
 @dataclass(frozen=True)
@@ -3573,7 +3579,8 @@ class NightlyRedResult:
     tests: str
     received: NightlyNoticeUnreceived | NightlyNoticeReceived = NightlyNoticeUnreceived()
     assignment: NightlyFixUnassigned | NightlyFixAssigned = NightlyFixUnassigned()
-    delivery: NightlyPushPending | NightlyPushAccepted = NightlyPushPending()
+    delivery: LegacyNightlyPushIneligible | NightlyPushSuppressed | NightlyPushWaitingForAssignment | NightlyPushAccepted = (
+        NightlyPushSuppressed())
     alerted: NightlyAlertUnsent | NightlyAlertSent = NightlyAlertUnsent()
 
 
@@ -3652,11 +3659,19 @@ def read_nightly_red(path: Path) -> NightlyRedResult:
     failures = record.lines(saved, "failures")
     identity = record.identity(saved)
     received, delivery = (record.table(saved.get(key)) for key in ("received", "delivery"))
+    push: LegacyNightlyPushIneligible | NightlyPushSuppressed | NightlyPushWaitingForAssignment | NightlyPushAccepted
+    if "after" in delivery:
+        push = NightlyPushWaitingForAssignment(record.at(delivery, "after"))
+    elif delivery.get("suppressed") is True:
+        push = NightlyPushSuppressed()
+    elif delivery:
+        push = NightlyPushAccepted(record.at(delivery, "at"))
+    else:
+        push = LegacyNightlyPushIneligible()
     return NightlyRedResult(identity, record.text(saved, "branch"), record.text(saved, "tree"),
         record.at(saved, "finished"), failures, record.text(saved, "types"), record.text(saved, "tests"),
         NightlyNoticeReceived(record.at(received, "at")) if received else NightlyNoticeUnreceived(),
-        record.assignment(saved),
-        NightlyPushAccepted(record.at(delivery, "at")) if delivery else NightlyPushPending(),
+        record.assignment(saved), push,
         # A result saved before the owner alert existed has no alert table.
         record.alert(saved.get("alerted", {})))
 
@@ -3665,20 +3680,12 @@ def nightly_time(at: str) -> str:
     return datetime.fromisoformat(at).astimezone(user_zone()).strftime("%H:%M %Z")
 
 
-def send_nightly_red(directory: Path, result: NightlyRedResult, assignment: NightlyFixAssigned) -> bool:
+def push_nightly_result(result: NightlyRedResult) -> str:
     from scripts.message import send_budget
     from scripts.notify import push_texts, review
 
-    if isinstance(result.delivery, NightlyPushAccepted) or conf.read("gate").text("nightly_result_push") == "off":
-        return False
-    values = dict(branch=result.branch, time=nightly_time(result.finished),
-                  types=result.types, tests=result.tests, outcome="failed")
-    if isinstance(result.received, NightlyNoticeReceived):
-        row = staff.snapshot().by_id(staff.StaffId(assignment.unit))
-        rendered = push_texts.render("nightly.assigned", **values, unit=row.name if row is not None else assignment.unit,
-                                    assigned=nightly_time(assignment.at), received=nightly_time(result.received.at))
-    else:
-        rendered = push_texts.render("nightly.result", **values)
+    rendered = push_texts.render("nightly.result", branch=result.branch, time=nightly_time(result.finished),
+                                 types=result.types, tests=result.tests, outcome="failed")
     command = push_texts.user_send_argv(rendered, key=f"nightly-result:{result.id}")
     # This window exceeds the complete datetime range. Accepted results never expire.
     command.extend(["--repeat-minutes", str(timedelta.max.days * 1440)])
@@ -3686,8 +3693,18 @@ def send_nightly_red(directory: Path, result: NightlyRedResult, assignment: Nigh
                           timeout=send_budget.user_seconds(review.user_send_seconds()))
     if sent.returncode:
         raise GateRefused("Nightly result push could not be sent: " + failure_detail(sent))
+    return next(iter(sent.stdout.splitlines()), "")
+
+
+def send_nightly_red(directory: Path, result: NightlyRedResult) -> bool:
+    if (not isinstance(result.delivery, NightlyPushWaitingForAssignment)
+            or not isinstance(result.assignment, NightlyFixUnassigned)
+            or datetime.now(UTC) < datetime.fromisoformat(result.delivery.after)
+            or conf.read("gate").text("nightly_result_push") == "off"):
+        return False
+    sent = push_nightly_result(result)
     save_nightly_red(directory, replace(result, delivery=NightlyPushAccepted(datetime.now(UTC).isoformat())))
-    print("Nightly result push: " + next(iter(sent.stdout.splitlines()), ""), flush=True)
+    print("Nightly result push: " + sent, flush=True)
     return True
 
 
@@ -3703,23 +3720,25 @@ def assign_nightly_red(unit: str, identity: str = "") -> int:
         if identity:
             results = [result for result in results if result.id == identity]
         else:
-            pending = [result for result in results if isinstance(result.delivery, NightlyPushPending)]
-            results = pending or sorted(results, key=lambda result: result.finished)[-1:]
+            unassigned = [result for result in results if isinstance(result.assignment, NightlyFixUnassigned)]
+            results = unassigned or sorted(results, key=lambda result: result.finished)[-1:]
         if len(results) != 1:
             raise GateRefused("choose one saved red result with --result ID")
         result = results[0]
         assignment = result.assignment
         if isinstance(assignment, NightlyFixAssigned) and assignment.unit != str(row.id):
             raise GateRefused(f"{result.id}: another unit already owns this fix")
-        changed = isinstance(assignment, NightlyFixUnassigned)
         if isinstance(assignment, NightlyFixUnassigned):
             assignment = NightlyFixAssigned(str(row.id), datetime.now(UTC).isoformat())
             result = replace(result, assignment=assignment,
+                             delivery=NightlyPushSuppressed() if isinstance(result.delivery, NightlyPushWaitingForAssignment)
+                             else result.delivery,
                              received=result.received if isinstance(result.received, NightlyNoticeReceived)
                              else NightlyNoticeReceived(assignment.at))
             save_nightly_red(directory, result)
-        changed = send_nightly_red(directory, result, assignment) or changed
-        print("done" if changed else "unchanged")
+            print("done")
+        else:
+            print("unchanged")
     return 0
 
 
@@ -3737,7 +3756,7 @@ def alert_nightly_unassigned(directory: Path, result: NightlyRedResult) -> bool:
     outcome = showrunners.tell(owner, f"gate-nightly-unassigned:{result.id}",
         f"The {job} result {result.id} has no assigned fix after {minutes} minutes. "
         + f"{result.branch} tree {result.tree}. Type check: {result.types}. Full tests: {result.tests}. "
-        + f"The user gets the result push only after assignment: gate.py nightly-assigned --result {result.id} --unit UNIT.")
+        + f"Assign the fix: gate.py nightly-assigned --result {result.id} --unit UNIT.")
     print(f"Nightly assignment alert: {outcome}", flush=True)
     if outcome != f"told {owner}":
         return False
@@ -3745,22 +3764,30 @@ def alert_nightly_unassigned(directory: Path, result: NightlyRedResult) -> bool:
     return True
 
 
+def check_nightly_reds(check: Callable[[Path, NightlyRedResult], bool], error_label: str) -> tuple[bool, bool]:
+    if not (gate_state_dir() / "nightly-red").is_dir():
+        return False, False
+    changed = failed = False
+    with nightly_red_lock() as directory:
+        for path in sorted(directory.glob("*.json")):
+            try:
+                result = read_nightly_red(path)
+                if isinstance(result.assignment, NightlyFixUnassigned):
+                    changed = check(directory, result) or changed
+            except (GateRefused, ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"{error_label}: {error}", file=sys.stderr)
+                failed = True
+    return changed, failed
+
+
 def check_nightly_assignments() -> int:
-    changed, failed = alert_main_red_unassigned()
-    if (gate_state_dir() / "nightly-red").is_dir():
-        with nightly_red_lock() as directory:
-            for path in sorted(directory.glob("*.json")):
-                try:
-                    result = read_nightly_red(path)
-                    if isinstance(result.assignment, NightlyFixUnassigned):
-                        changed = alert_nightly_unassigned(directory, result) or changed
-                    elif isinstance(result.delivery, NightlyPushPending):
-                        changed = send_nightly_red(directory, result, result.assignment) or changed
-                except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
-                    print(f"Nightly result check: {error}", file=sys.stderr)
-                    failed = True
-    print("done" if changed else "unchanged")
-    return int(failed)
+    # Try the main-red lock before the nightly scan.
+    with main_red_lock() if (gate_state_dir() / "main-red").is_dir() else nullcontext() as directory:
+        pushed, push_failed = check_nightly_reds(send_nightly_red, "Nightly result check")
+        main_alerted, main_failed = alert_main_red_unassigned(directory) if directory is not None else (False, False)
+    alerted, alert_failed = check_nightly_reds(alert_nightly_unassigned, "Nightly assignment alert")
+    print("done" if pushed or main_alerted or alerted else "unchanged")
+    return int(push_failed or main_failed or alert_failed)
 
 
 MAIN_REF = "refs/remotes/origin/main"
@@ -3953,7 +3980,8 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
     A run counts on an origin/main first-parent commit. A run on a main candidate, a commit whose
     first parent is on main such as a merge gate's merge commit, is kept; record_pushed_main counts
     it after the push. A team run on its own change does not count. A run stopped at its time limit
-    or by SIGTERM did not finish. A red on a newer main commit joins the open result of its module,
+    or by SIGTERM did not finish. A run of a checkout with uncommitted changes does not count: its
+    results are not those of the commit. A red on a newer main commit joins the open result of its module,
     and a pass on a later main commit closes it. With owner_told, the production owner already has
     the notice, so a red without a team gets no second one.
     """
@@ -3967,6 +3995,9 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
         commit = checked_git(repo, "rev-parse", "HEAD")
         parent = git(repo, "rev-parse", "--verify", "-q", "HEAD^1").stdout.strip()
         if commit not in main and parent not in main:
+            return
+        if checked_git(repo, "status", "--porcelain", "--untracked-files=normal"):
+            print(f"Main red: the checkout at {commit[:10]} has uncommitted changes; its run does not count.", flush=True)
             return
         result = _main_run(repo, run, commit, parent)
         with main_red_lock(wait=True) as directory:
@@ -4012,34 +4043,31 @@ def assign_main_red(row: staff.StaffRow, identity: str) -> int:
     return 0
 
 
-def alert_main_red_unassigned() -> tuple[bool, bool]:
+def alert_main_red_unassigned(directory: Path) -> tuple[bool, bool]:
     """Tell the team once in each assignment window that an open main red result has no assigned fix."""
-    if not (gate_state_dir() / "main-red").is_dir():
-        return False, False
     changed = failed = False
     window = timedelta(minutes=conf.read("gate").whole("nightly_assign_minutes"))
-    with main_red_lock() as directory:
-        for path in sorted(directory.glob("*.json")):
-            try:
-                result = read_main_red(path)
-                now = datetime.now(UTC)
-                since = datetime.fromisoformat(result.alerted.at if isinstance(result.alerted, NightlyAlertSent)
-                                               else result.finished)
-                if (not isinstance(result.assignment, NightlyFixUnassigned) or not isinstance(result.closed, MainRedOpen)
-                        or now - since < window):
-                    continue
-                minutes = int((now - datetime.fromisoformat(result.finished)).total_seconds() // 60)
-                outcome = showrunners.tell(result.team, f"main-red-unassigned:{result.id}",
-                    f"Test module {result.module} is red on main since commit {result.commit[:10]}"
-                    + f" and has no assigned fix after {minutes} minutes."
-                    + f" Assign the fix: gate.py nightly-assigned --result {result.id} --unit UNIT.", sender="gate")
-                print(f"Main red assignment alert: {outcome}", flush=True)
-                if outcome == f"told {result.team}":
-                    save_main_red(directory, replace(result, alerted=NightlyAlertSent(now.isoformat())))
-                    changed = True
-            except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
-                print(f"Main red result check: {error}", file=sys.stderr)
-                failed = True
+    for path in sorted(directory.glob("*.json")):
+        try:
+            result = read_main_red(path)
+            now = datetime.now(UTC)
+            since = datetime.fromisoformat(result.alerted.at if isinstance(result.alerted, NightlyAlertSent)
+                                           else result.finished)
+            if (not isinstance(result.assignment, NightlyFixUnassigned) or not isinstance(result.closed, MainRedOpen)
+                    or now - since < window):
+                continue
+            minutes = int((now - datetime.fromisoformat(result.finished)).total_seconds() // 60)
+            outcome = showrunners.tell(result.team, f"main-red-unassigned:{result.id}",
+                f"Test module {result.module} is red on main since commit {result.commit[:10]}"
+                + f" and has no assigned fix after {minutes} minutes."
+                + f" Assign the fix: gate.py nightly-assigned --result {result.id} --unit UNIT.", sender="gate")
+            print(f"Main red assignment alert: {outcome}", flush=True)
+            if outcome == f"told {result.team}":
+                save_main_red(directory, replace(result, alerted=NightlyAlertSent(now.isoformat())))
+                changed = True
+        except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Main red result check: {error}", file=sys.stderr)
+            failed = True
     return changed, failed
 
 
@@ -4293,28 +4321,41 @@ def nightly_failures(run: GateRun) -> tuple[list[GateJobResult], list[str]]:
 
 def report_nightly_red(args: GateArguments, repo: Path, commit: str, tree: str, run: GateRun, owner: str, *,
                        types_only: bool = False) -> None:
-    """Save the red result, send each unit its type errors, tell the owner, and send the push once assigned."""
+    """Report the failure to staff. Save a result for the daily service's type check."""
+    from scripts.build_queue import named_machines
+
     type_failures, failed = nightly_failures(run)
-    at = datetime.now(UTC).isoformat()
-    identity = hashlib.sha256(f"{args.merge_branch}\n{tree}\n{at}".encode()).hexdigest()[:24]
-    values = nightly_check_values(run, tests_due=not types_only)
+    now = datetime.now(UTC)
+    identity = hashlib.sha256(f"{args.merge_branch}\n{tree}\n{now.isoformat()}".encode()).hexdigest()[:24]
+    failed_jobs = [*failed, run.time_limit_report] if run.time_limit_report else failed
+    daily = (types_only and args.merge_branch == TYPE_CHECK_BRANCH
+             and named_machines.in_service(os.getpid(), proc=Path("/proc")))
+    if not daily:
+        notices = _notify_nightly_type_authors(repo, commit, identity, type_failures,
+                                               not failed_jobs, staff.StaffId(owner))
+        _ = tell_nightly_red(args, tree, failed_jobs, type_failures=type_failures,
+                             author_notices=notices.details, types_only=types_only)
+        return
+
     failures = tuple(line for job in run.jobs if job.returncode
                      for line in (f"{job.suite}/{job.module}", *job.output.splitlines()))
-    result = NightlyRedResult(identity, args.merge_branch, tree, at, failures, values["types"], values["tests"])
+    result = NightlyRedResult(identity, args.merge_branch, tree, now.isoformat(), failures,
+                              nightly_type_summary(run), "not part of this check")
     with nightly_red_lock(wait=True) as directory:
-        save_nightly_red(directory, result)
-        notices = _notify_nightly_type_authors(repo, commit, identity, type_failures,
-                                               not failed and not run.time_limit_report, staff.StaffId(owner))
+        notices = _notify_nightly_type_authors(repo, commit, identity, type_failures, not failed_jobs, staff.StaffId(owner))
         assignment = notices.assignment
-        received = tell_nightly_red(args, tree, [*failed, run.time_limit_report] if run.time_limit_report else failed,
+        if isinstance(assignment, NightlyFixUnassigned):
+            window = timedelta(minutes=conf.read("gate").whole("nightly_assign_minutes"))
+            result = replace(result, delivery=NightlyPushWaitingForAssignment((now + window).isoformat()))
+        result = replace(result, assignment=assignment)
+        save_nightly_red(directory, result)
+        received = tell_nightly_red(args, tree, failed_jobs,
                                     type_failures=type_failures, author_notices=notices.details,
                                     result_id=identity if isinstance(assignment, NightlyFixUnassigned) else "",
-                                    types_only=types_only)
-        result = replace(result, received=received, assignment=assignment)
-        save_nightly_red(directory, result)
-        if isinstance(assignment, NightlyFixAssigned):
-            _ = send_nightly_red(directory, result, assignment)
-        else:
+                                    types_only=True)
+        if isinstance(received, NightlyNoticeReceived):
+            save_nightly_red(directory, replace(result, received=received))
+        if isinstance(assignment, NightlyFixUnassigned):
             print(f"Assign the fix: gate.py nightly-assigned --result {identity} --unit UNIT", flush=True)
 
 
@@ -4325,7 +4366,7 @@ def type_check(args: GateArguments, repo: Path, target: Callable[[], GateTarget]
     """
     from scripts.build_queue import first_step
     from scripts.production import nightly_run
-    result_sent = False
+    has_result = False
     try:
         commit = checked_git(repo, "rev-parse", "HEAD")
         tree = checked_git(repo, "rev-parse", "HEAD^{tree}")
@@ -4342,9 +4383,8 @@ def type_check(args: GateArguments, repo: Path, target: Callable[[], GateTarget]
                 print(f"Type check runner failed: {error}", flush=True)
                 run = GateRun((GateJobResult("runner", "suite-run", 1, 0, str(error),
                                             kind=GateJobKind.RUNNER_FAILURE),), 0, 0)
-        result_sent = True
+        has_result = True
         if run.passed:
-            push_nightly_result(args, run, tests_due=False)
             return 0
         report_nightly_red(args, repo, commit, tree, run, owner, types_only=True)
         return 1
@@ -4352,7 +4392,7 @@ def type_check(args: GateArguments, repo: Path, target: Callable[[], GateTarget]
         # The copies wrapper places the run again, so this is no end of the run.
         raise
     except (Exception, KeyboardInterrupt) as error:
-        if not result_sent:
+        if not has_result:
             reason = GateRefused("interrupted by SIGINT") if isinstance(error, KeyboardInterrupt) else error
             nightly_run.tell_not_run(args.merge_branch, args.production, nightly_run.not_run_reason(reason))
         raise
@@ -4468,7 +4508,6 @@ def nightly(args: GateArguments, clone: Path) -> int:
     if commit != args.nightly_copy_commit:
         raise GateRefused(f"Nightly checkout HEAD is {commit}, expected {args.nightly_copy_commit}")
     run: GateRun | NightlyRunState = NightlyRunState.NOT_STARTED
-    result_sent = False
     owns_nightly = False
     try:
         with cancellation.deferred_stops():
@@ -4483,8 +4522,7 @@ def nightly(args: GateArguments, clone: Path) -> int:
             with gate_suite_target(args, clone, target) as assigned:
                 run = run_gate_suites(clone, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
                                       full=True, gate_job=args.gate_job, target=assigned, nightly_types=True,
-                                      daily_limit=daily_limit_scope(args.daily_limit_words),
-                                      pin=gate_pin(args.box_type_pin, args.region_pin))
+                                      daily_limit=daily_limit_scope(args.daily_limit_words))
         except GatePlacementIncomplete:
             raise
         except (GateRefused, first_step.FirstStepRefused, OSError, subprocess.SubprocessError) as error:
@@ -4494,8 +4532,6 @@ def nightly(args: GateArguments, clone: Path) -> int:
         marker = gate_state_dir() / "full-required"
         if run.passed:
             marker.unlink(missing_ok=True)
-            result_sent = True
-            push_nightly_result(args, run)
             record_main_red(clone, run)
             return 0
         type_failures, failed = nightly_failures(run)
@@ -4512,14 +4548,11 @@ def nightly(args: GateArguments, clone: Path) -> int:
                     pending.unlink(missing_ok=True)
         else:
             marker.unlink(missing_ok=True)
-        result_sent = True
         report_nightly_red(args, clone, commit, tree, run, owner)
         record_main_red(clone, run, owner_told=True)
         return 1
     except (Exception, KeyboardInterrupt) as error:
-        if not result_sent and isinstance(run, GateRun) and run.passed:
-            push_nightly_result(args, run)
-        elif owns_nightly and not result_sent and not isinstance(run, GateRun):
+        if owns_nightly and not isinstance(run, GateRun):
             reason = GateRefused("interrupted by SIGINT") if isinstance(error, KeyboardInterrupt) else error
             nightly_run.tell_not_run(args.merge_branch, args.production, nightly_run.not_run_reason(reason))
         raise
@@ -4584,7 +4617,7 @@ def gate_placement_targets(args: GateArguments, source: Path) -> placement.GateT
     from scripts.build_targets.gate_targets import home_only_reason
 
     # A direct gate cannot take AWS, so it keeps natedev and Mac Linux while AWS is on.
-    requested = first_step.gate_targets(args.command, source, aws_first=False)
+    requested = first_step.gate_targets(args.command, source)
     if not requested.names:
         return requested
     flag = gate_natedev_only_flag(args.command)
@@ -4800,8 +4833,7 @@ class AssignedCloudGateRoute(Protocol):
     def route(self, repo: Path, *, mode: SuiteMode, full: bool,
               module_time_limit_s: float, selected: AllModules | TreeSelection,
               gate_job: StepJob | GateJobNotRecorded, type_dirs: Sequence[str],
-              assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope,
-              pin: GatePin) -> GateRun | str: ...
+              assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope) -> GateRun | str: ...
 
 
 class MacLinuxGateRoute(Protocol):
@@ -4851,14 +4883,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                     mode: SuiteMode = SuiteMode.GATE,
                     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
                     target: GateTarget, nightly_types: bool = False, named: Sequence[str] = (),
-                    types_only: bool = False, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
-                    pin: GatePin = NO_PIN) -> GateRun:
-    """Run the test selection on the assigned target. With types_only, run the type check and no test module.
-
-    A pinned run takes only an AWS assignment, so it never runs on another machine.
-    """
-    if pin.pinned and not isinstance(target, AwsGateAssignment):
-        raise GateRefused(f"gate.py {pin.words()} runs only on AWS, and the queue gave this run no AWS assignment")
+                    types_only: bool = False, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> GateRun:
+    """Run the test selection on the assigned target. With types_only, run only the type check."""
     def run_local(types: Sequence[str]) -> GateRun:
         return run_suites(repo, types, module_time_limit_s, source=source, full=full, mode=mode)
 
@@ -4888,7 +4914,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             outcome = cloud_route().route(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
                                           selected=selection, gate_job=gate_job,
                                           type_dirs=type_dirs if types_only else (),
-                                          assignment=assignment, daily_limit=daily_limit, pin=pin)
+                                          assignment=assignment, daily_limit=daily_limit)
         except AwsGateTookNoRun as error:
             claim = placement.assigned_claim_reference(assignment)
             try:
@@ -5134,8 +5160,7 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
                 owner if isinstance(caller, admission_records.OwnerNotGiven) else ""))
             result = run_gate_suites(repo, module_time_limit_s=args.module_time_limit_s, full=args.full,
                                      mode=mode, gate_job=args.gate_job, target=target, named=args.modules,
-                                     daily_limit=daily_limit_scope(args.daily_limit_words),
-                                     pin=gate_pin(args.box_type_pin, args.region_pin))
+                                     daily_limit=daily_limit_scope(args.daily_limit_words))
             if result.time_limit_report:
                 tell_time_limit(owner, repo, result)
             record_main_red(repo, result)
@@ -5192,10 +5217,6 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
                             help="promote origin/<merge-branch> to main and the Mac with a collected CI verdict")
     _ = parser.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
                             help="nate's words that put this run outside daily_limit_usd; monthly_limit_usd still counts it")
-    _ = parser.add_argument(BOX_TYPE_FLAG, dest="box_type_pin", default="",
-                            help="launch only this AWS box type; the type must be in the deployed stack")
-    _ = parser.add_argument(REGION_FLAG, dest="region_pin", default="",
-                            help="launch only in this AWS region; the region must be in the cloud_gate regions")
     args = parser.parse_args(arguments, namespace=GateArguments(repo=repo_default))
     if args.affected and (args.tests_only or args.nightly or args.promote_only or args.promote):
         parser.error("--affected cannot be combined with --tests-only, --nightly or promotion")

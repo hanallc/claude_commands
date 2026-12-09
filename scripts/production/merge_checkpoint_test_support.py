@@ -136,7 +136,17 @@ TRIAL = ("review trial: ux 2 findings, code 3 findings, review-worker minutes 14
 SIMPLE_MERGE_TESTS = "- **Merge tests:** `checkpoint-test`"
 REAL_MERGE_TESTS = ("- **Merge tests:** `python3 -m unittest discover -s scripts/buildlog -p 'test_*.py'` "
                     "and `basedpyright scripts/buildlog` (status zero and a clean summary), run in the showrunner checkout")
-DELIVERS = "Delivers checkpoint merge behavior."
+DELIVERS = "Delivers checkpoint merge behavior (List 1)."
+# A shrink or as-built merge has no --delivers text, so its List item comes from this merge trailer (List 2607).
+ITEM_TRAILER = "Delivery: List 1"
+
+
+def fixture_review_message(message: str) -> str:
+    if "Change-Review:" in message:
+        return message
+    return message + "\n\nChange-Review: none — fixture\nChange-Review-Item: L1"
+
+
 STUB = '''#!/usr/bin/env python3
 import json
 import os
@@ -463,7 +473,10 @@ class MergeCheckpointFixture(unittest.TestCase):
                 _ = fixture_member("unit", name=name, parent=owner.id,
                                    worktree=staff.PresentWorktree(remote.local_machine(), folder))
 
-    def git(self, *args: str, cwd: Path | None = None) -> str:
+    def git(self, *args: str, cwd: Path | None = None, fixture_trailer: bool = True) -> str:
+        if (fixture_trailer and cwd in (self.unit, self.other) and len(args) == 3
+                and args[:2] in (("commit", "-m"), ("commit", "-am"))):
+            args = (*args[:2], fixture_review_message(args[2]))
         result = subprocess.run(["git", *args], cwd=cwd or self.checkout,
                                 env=self.env, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, (args, result.stdout, result.stderr))
@@ -580,6 +593,8 @@ class MergeCheckpointFixture(unittest.TestCase):
         arguments = ["--production", "example", "alpha", phase, sha,
                      "--started", STARTED, "--scratch", str(self.root / "scratch"),
                      "--trailer", "Co-authored-by: Test <test@example.invalid>"]
+        if "--shrink" in extra or "--as-built" in extra:
+            arguments.extend(("--trailer", ITEM_TRAILER))
         if review:
             arguments.extend(("--review-trial", trial))
         if delivers is not None and "--shrink" not in extra and "--as-built" not in extra:
@@ -846,7 +861,7 @@ class MergeCheckpointFixture(unittest.TestCase):
                 self.assertTrue(phase["candidates"])
 
     def dated_checkpoint(self, message: str) -> str:
-        """A checkpoint(...) commit on the unit branch, dated after the Change-Review rule landed."""
+        """Write the exact message for a Change-Review rule test."""
         _ = registered_fixture_image(Path(self.env["REVIEW_LINKS_ROOT"]), "012345abcdef")
         self.write(self.unit, "src/alpha.txt", message)
         _ = self.git("add", "src/alpha.txt", cwd=self.unit)
