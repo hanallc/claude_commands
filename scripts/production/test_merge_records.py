@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
-from scripts.production import change_review, delivery_store, merge_records, the_list
+from scripts.production import change_review, delivery_store, merge_records, showrunners, staff, the_list
 from scripts.production.merge_records import DeliveryKind, MergeRecordRefused
 
 
@@ -19,9 +19,6 @@ class _Listed(dict[str, object]):
     """A List that holds every item except the absent ones."""
 
     absent: frozenset[str] = frozenset({"L99999"})
-
-    def __init__(self) -> None:
-        super().__init__({"L1": object()})
 
     @override
     def __contains__(self, key: object) -> bool:
@@ -93,6 +90,14 @@ class MergeRecordTests(unittest.TestCase):
                 _ = call()
         self.assertEqual(merge_records.records(), [])
 
+    def test_a_host_with_no_list_items_refuses_a_merge_for_an_item(self) -> None:
+        """Opus read tip 2c, point 8: an empty List is no reason to skip the check; a skip made a stray item."""
+        source, merge = self.unit_merge("work for List 12")
+        with mock.patch.object(the_list, "change_item_records", return_value={}), \
+                self.assertRaisesRegex(MergeRecordRefused, "names L12, which is not on the List; nothing was pushed"):
+            _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+        self.assertEqual(merge_records.records(), [])
+
     def test_a_retry_replaces_its_record_and_keeps_one_per_source_and_item(self) -> None:
         source, merge = self.unit_merge("work for List 12")
         _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
@@ -129,6 +134,38 @@ class MergeRecordTests(unittest.TestCase):
         found = merge_records.count(self.repo, "2000-01-01", branch="linus")
         self.assertEqual((found.deliveries, found.tunes, found.tools), (4, 2, 1))
         self.assertEqual([row.commit for row in found.missing], [fast])
+
+    def test_the_backfill_rehearsal_lists_foreign_and_fast_track_commits_and_saves_nothing(self) -> None:
+        """List 2607 tip 3: merges from before the records get theirs; the rehearsal shows each one first."""
+        _ = self.git("checkout", "-q", "-b", "unit-l12")
+        own = self.commit("own.txt", "own work")
+        foreign = self.commit("foreign.txt", "other work\n\nChange-Review-Item: L14")
+        fast = self.commit("fast.txt", "fast-track(beta): List 13 fix")
+        _ = self.git("checkout", "-q", "main")
+        _ = self.git("merge", "-q", "--no-ff", "-m", f"Merge alpha phase l12 ({fast[:7]}) into main", fast)
+        merge = self.git("rev-parse", "HEAD")
+        plain = self.commit("plain.txt", "plain work")
+        rehearsal = merge_records.backfill(self.repo, "2000-01-01", write=False, branch="main")
+        self.assertEqual(merge_records.records(), [])
+        by_commit = {row.delivery.commit: row for row in rehearsal}
+        # A fast track on a unit branch is its own delivery too, so the rehearsal shows it twice.
+        self.assertEqual(set(by_commit), {merge, fast, plain})
+        self.assertEqual(([record.item for record in by_commit[fast].records], by_commit[fast].fast_tracks), (["L13"], ()))
+        planned = by_commit[merge]
+        self.assertEqual([record.item for record in planned.records], ["L12"])
+        self.assertEqual([sha for sha, _ in planned.records[0].commits], [own, foreign, fast])
+        # The fast track names List 13, so it is foreign to L12 too.
+        self.assertEqual((planned.foreign, planned.fast_tracks), ((foreign, fast), (fast,)))
+        self.assertIn("names no List item", by_commit[plain].refused)
+        report = merge_records.backfill_report(rehearsal, write=False)
+        self.assertIn(f"foreign: {foreign[:10]} {fast[:10]}\tfast-track: {fast[:10]}", report[[row.delivery.commit for row in rehearsal].index(merge)])
+        self.assertEqual(report[-1], "3 delivery(s) with no record: would save 2 record(s); 1 refused; "
+                         + "1 with foreign or fast-track commits")
+        written = merge_records.backfill(self.repo, "2000-01-01", write=True, branch="main")
+        self.assertEqual(sorted((record.item, record.merge) for record in merge_records.records()), [("L12", merge), ("L13", fast)])
+        self.assertEqual(written, rehearsal)
+        self.assertEqual([row.delivery.commit for row in merge_records.backfill(self.repo, "2000-01-01", write=False,
+                                                                               branch="main")], [plain])
 
     def test_a_tool_subject_is_a_tool_commit_only_on_the_files_of_its_tool(self) -> None:
         _ = self.commit("docs/plans/example.md", "production(example): record the phase")
@@ -272,19 +309,35 @@ class MergeRecordTests(unittest.TestCase):
         update = [f"refs/heads/main {tip} refs/heads/main {'b' * 40}"]
         url = "git@example.invalid:o/r"
         doc = self.root / "production.md"
-        with (mock.patch.object(change_review, "unadded_merges", return_value=[tip]),
+        with (mock.patch.object(change_review, "recorded_merges", return_value=[tip]),
+              mock.patch.object(change_review, "unadded_merges", return_value=[tip]),
               mock.patch.object(change_review, "add_changes", return_value=[]) as add):
-            with mock.patch.object(change_review, "production_doc", return_value=doc):
+            with (mock.patch.object(staff, "runtime_id", return_value="session-1") as caller,
+                  mock.patch.object(showrunners, "production_of", return_value=doc)):
                 self.assertEqual(merge_records.add_pushed_changes(self.repo, url, update), [])
+            # Opus read tip 2c, point 4: the hook asks for a proved caller, never an exported Codex thread id.
+            caller.assert_called_once_with(proved=True)
             add.assert_called_once_with(self.repo, doc, "main", tip)
-            with mock.patch.object(change_review, "production_doc", side_effect=change_review.ChangeReviewError("none")):
+            with mock.patch.object(staff, "runtime_id", return_value=""):
                 refused = merge_records.add_pushed_changes(self.repo, url, update)
             self.assertEqual(add.call_count, 1)
             self.assertIn(f"  {tip[:10]}", refused)
             self.assertIn(f"change_review.py add-changes --repo {self.repo} --production <name> --merged {tip}", refused[-1])
             self.assertEqual(merge_records.add_pushed_changes(self.repo, str(self.root / "origin"), update), [])
-        with mock.patch.object(change_review, "unadded_merges", side_effect=change_review.ChangeReviewError("fetch failed")):
+        with (mock.patch.object(change_review, "recorded_merges", return_value=[tip]),
+              mock.patch.object(staff, "runtime_id", return_value=""),
+              mock.patch.object(change_review, "unadded_merges", side_effect=change_review.ChangeReviewError("fetch failed"))):
             self.assertEqual(merge_records.add_pushed_changes(self.repo, url, update), ["pre-push: main refused: fetch failed"])
+
+    def test_a_proved_caller_ignores_an_exported_codex_thread_id(self) -> None:
+        """Opus read tip 2c, point 4: any process can export CODEX_THREAD_ID, so the proved caller skips it."""
+        def native(value: str) -> str:
+            return f"native-{value}"
+
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "thread-exported-by-anyone"}), \
+                mock.patch.object(staff, "native_id", side_effect=native):
+            self.assertEqual(staff.runtime_id(), "native-thread-exported-by-anyone")
+            self.assertNotIn("thread-exported-by-anyone", staff.runtime_id(proved=True))
 
     def test_the_merge_checkpoint_fetch_takes_main_with_the_merge_branch(self) -> None:
         from types import SimpleNamespace

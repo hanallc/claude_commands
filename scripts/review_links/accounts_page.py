@@ -2242,7 +2242,7 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
     retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
     endpoint = ' data-accounts-move-endpoint' if serve_move_form else ''
-    return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    return page_frame.complete_detail(('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts</title>'
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
             + f' data-move-refresh-seconds="{move_refresh_seconds}"'
@@ -2252,7 +2252,7 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
             + f'<div data-accounts{endpoint}>{body}</div></main>' + POPUP + move_dialog + QUOTA_PANEL
             + moves_dialog(history, reading.zone, retryable=retryable) + active_faults(reading)
             + '<div class="model-tooltip" hidden aria-hidden="true"></div>'
-            + f"<script>{SCRIPT}</script></body></html>").encode()
+            + f"<script>{SCRIPT}</script></body></html>").encode())
 
 
 def render() -> bytes:
@@ -2629,7 +2629,7 @@ QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-lab
                + '<strong id="quota-title"></strong><p data-quota-description></p>'
                + '<button type="button" data-quota-clear>Clear</button></div>')
 
-SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + "(() => {\n" + (
+SCRIPT = page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + "(() => {\n" + (
     f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
     + f"const contextDefaultWindow={CLAUDE_DEFAULT_CONTEXT_WINDOW};\n"
 ) + r"""
@@ -3094,7 +3094,7 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const request = ++newestRequest;
   const response = await fetch(servedMoveForm ? location.pathname+'?view=move-form' : location.pathname, {cache: 'no-store'});
   if (!response.ok) throw new Error('HTTP ' + response.status);
-  const markup = await response.text();
+  const markup = await readCompleteDetail(response, 'The page has no accounts.');
   const pause = pauseForTyping();
   if (pause) await pause;
   if (!current()) return;
