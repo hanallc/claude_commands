@@ -520,7 +520,12 @@ The row moves to Reviewed with the verdict `withdrawn`.
 The Review log keeps the user's words, the withdrawal time and any previous verdict.
 A repeat with the same words leaves the history unchanged.
 Like a verdict, it ends the row's scratch task and sends the row's try folder to removal.
+The row's List item loses its link to the row.
 Wait for any pending verdict message before you withdraw the row.
+
+An entry that a merge added from its delivery record can be on the wrong item.
+move-item refuses such an entry, so withdraw it to repair it.
+The delivery record keeps its item, so add-changes for that merge adds the entry to the same item again.
 
 ## Validate
 

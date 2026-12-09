@@ -2016,8 +2016,12 @@ class ReadyListTests(ProducerFixture):
         _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
         short = merged[:change_review.SHORT]
         first = change_review.pending(self.listing)[-1]["#"]
+        links = [key for key in the_list.change_item_records()[item].item.reviews if key.endswith(f"/{first}")]
+        self.assertEqual(len(links), 1, links)
         self.assertEqual(len(change_review.take_back_changes([merged], self.doc)), 1)
         self.assertNotIn((item, short), change_review.entry_keys())
+        # List 2607 point 7: the withdrawn entry leaves its item too.
+        self.assertNotIn(links[0], the_list.change_item_records()[item].item.reviews)
         written = change_review.add_changes(self.repo, self.doc, "integration", merged)
         self.assertEqual(len(written), 1, written)
         entry = change_review.pending(self.listing)[-1]

@@ -3374,6 +3374,8 @@ class _ListItemsAPI(Protocol):
 
     def link_published_change(self, destination: investigation.ListDestination, key: str) -> None: ...
 
+    def unlink_published_change(self, destination: investigation.ListDestination, key: str) -> None: ...
+
     def prepare_published_change_move(self, key: str, separate_id: str, work_id: str) -> _PublishedListMove: ...
 
     def closed_item_ids(self) -> frozenset[str]: ...
@@ -4788,6 +4790,8 @@ def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: 
                 raise ChangeReviewError(f"{row}: cannot read its verdict delivery record: {error}") from error
             if isinstance(slots.verdict, delivery_state.DeliveryIntent):
                 raise ChangeReviewError(f"{row} has a pending verdict message. Withdraw it after delivery.")
+            # List 2607 point 7: the item loses the link before the row closes, so a failed write can run again.
+            _unlink_item(_plain(cells.get(ITEM, "")), f"{_owner(path)}/{row}")
             if previous:
                 previous_date = _plain(cells.get("Date", ""))
                 try:
@@ -4816,6 +4820,16 @@ def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: 
     delivery = change_routing.delivery_path(root, path, row)
     with review_delivery_lock(root):
         return _edit(path, production, stamp.date(), write, lambda _: f"withdraw {row}")
+
+
+def _unlink_item(identity: str, key: str) -> None:
+    """Take the change link off its List item. A row with no item, or an item not on the List, has no link."""
+    if not identity:
+        return
+    items_api = _list_items_api()
+    listed = items_api.change_backfill_records().items.get(identity)
+    if listed is not None and key in listed.reviews:
+        items_api.unlink_published_change(listed.destination, key)
 
 
 def _row_locations(path: Path, lines: list[str], row: str,
