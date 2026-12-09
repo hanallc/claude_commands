@@ -72,6 +72,11 @@ class LongStepOwnershipTests(VerifyTokenWaitFixture):
                 output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, 0, output + errors)
             self.assertFalse(lock.exists())
+            # The exit status can arrive before the remaining group members stop.
+            members = self.live_group_processes(process.pid) + self.live_group_processes(step_group)
+            if members:
+                wait_until(lambda: not (self.live_group_processes(process.pid) or self.live_group_processes(step_group)),
+                           self.root, processes=[StepMember(pid) for pid in members])
             self.assert_no_step_survivors(process.pid, step_group)
 
     def test_expired_matching_live_step_keeps_ownership_but_dead_holder_is_freed(self) -> None:

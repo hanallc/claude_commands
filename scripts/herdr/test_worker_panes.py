@@ -1094,6 +1094,34 @@ class WorkerPaneTests(StaffTestCase):
                 self.assertEqual(self.world.closed, expected)
                 self.assertEqual(self.staff_state(), before)
 
+    def test_interrupted_pass_with_a_delivery_releases_only_an_idle_pane(self) -> None:
+        row = self.worker()
+        pane = "w1:p1"
+        self.world.add(row, pane)
+        run = self.run_state()
+        prompt = run / "prompt.md"
+        line = "Continue the task."
+        write_text_atomic(prompt, line + "\n")
+        dispatch = progress_history.begin_dispatch(run, slot="impl", phase="earlier", role="impl",
+            worker_name=row.name, worker_id=row.id, launcher_command=[], prompt=prompt, kind="impl", lens="")
+        progress_history.save_dispatch_delivery(run, dispatch,
+            pass_recorder.DispatchDelivery(line, dispatch, str(run / "reply.md")))
+        source = worker_admission.transcript_source(row, staff.ClaudeBackend())
+        write_text_atomic(source, json.dumps({"type": "user", "message": {"role": "user", "content": line}}) + "\n")
+        self.record_command("finish-pass", "--status", "interrupted", "--orphaned-launcher", at=3)
+        saved = worker_panes.worker_pass(row, run)
+        self.assertEqual(saved.get("status"), "interrupted")
+        self.assertEqual(pass_recorder.dispatch_delivery(saved).line, line)
+
+        for status in ("idle", "done", "working", "blocked"):
+            with self.subTest(status=status):
+                self.world.locations[pane]["agent_status"] = status
+                observed = self.observation(row)
+                assert isinstance(observed, worker_panes.OpenWorker)
+                expected = (worker_panes.CloseAllowed() if status in ("idle", "done")
+                            else worker_panes.Kept(f"agent state is {status}"))
+                self.assertEqual(worker_panes.can_close(observed, run=worker_panes.DispatchRun(run)), expected)
+
     def test_pass_end_and_restore_close_an_interrupted_worker_without_a_reply_and_keep_a_live_turn(self) -> None:
         from scripts.message import send
         from scripts.production import worker

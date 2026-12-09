@@ -92,6 +92,9 @@ WRITE_MACHINE_CONFIG = write_machine_config
 
 PROFILE_SWITCH_TESTS = frozenset({
     "test_a_definite_destination_failure_recovers_the_original_profile_owner_once",
+    "test_profile_switch_recovers_the_tab_opened_before_its_pane_was_saved",
+    "test_profile_switch_rolls_back_when_an_unbound_pane_is_missing",
+    "test_profile_switch_settles_an_old_reservation_without_a_destination",
     "test_peer_restore_refusal_keeps_the_proved_switch_fenced_until_retry",
     "test_profile_destination_requires_director_permissions_and_the_visible_profile",
     "test_profile_switch_rollback_checks_terminal_and_foreground_before_each_signal",
@@ -5306,6 +5309,144 @@ class StopResumeTests(unittest.TestCase):
         signal_process.assert_not_called()
         self.assertEqual(stop_resume.ProfileSwitchJournal.read(path, source), journal)
 
+    def test_profile_switch_recovers_the_tab_opened_before_its_pane_was_saved(self) -> None:
+        machine = remote.local_machine()
+        member = fixture_member("producer", name="i1716-gomez-8-reservation-crash",
+                                worktree=staff.PresentWorktree(machine, self.root))
+        member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
+        member = staff.publish_owner(member, member.current_session, "claude", machine, started_at=datetime.now(timezone.utc))
+        original = models_registry.LaunchSettings("claude", "opus", "high", "")
+        target = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        account = accounts.CodexWorkersAccount("codex1", self.root / ".codex1")
+        operation = sha256(member.name.encode()).hexdigest()[:32]
+        path = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation) / moves.native_row_key(member.id)
+        pane = f"pane-{member.id}"
+        save = stop_resume.ProfileSwitchJournal.save
+        peer = ProfileSwitchRevision(self)
+        interrupted = False
+
+        def open_pane(launch: restart.ProfileSwitchLaunch, client: herdr.Herdr) -> str:
+            self.assertIs(client, self.client)
+            saved = stop_resume.ProfileSwitchJournal.read(path, member)
+            self.assertIs(saved.step, stop_resume.ProfileSwitchStep.PANE_RESERVED)
+            self.assertEqual((saved.pane, saved.herdr_session), ("", client.session))
+            self.assertTrue(saved.launch_marker)
+            self.assertTrue(launch.title.endswith(saved.launch_marker))
+            self.client.rows.append({"pane_id": pane, "label": launch.title, "workspace_id": "w1",
+                                     "terminal_id": "fixture-terminal"})
+            return pane
+
+        def interrupt(journal: stop_resume.ProfileSwitchJournal, target_path: Path) -> None:
+            nonlocal interrupted
+            if journal.step is stop_resume.ProfileSwitchStep.PANE_RESERVED and journal.pane and not interrupted:
+                interrupted = True
+                raise SystemExit("Fixture exit before the open pane was saved.")
+            save(journal, target_path)
+
+        def switch() -> stop_resume.ProfileSwitchResult:
+            record = staff.authority_snapshot()
+            row = record.by_id(member.id)
+            assert row is not None
+            return stop_resume.switch_profile(row, record, target, account.label, operation, "fixture revision", original,
+                publish_profile=lambda: None, verify_profile=lambda: None, restore_profile=lambda: self.fail("Switch rolled back."))
+
+        with (peer.connected((member,)),
+              patch.object(accounts, "check_profile_switch_account", return_value=account),
+              patch.object(restart, "profile_switch_pane", side_effect=open_pane) as opened,
+              patch.object(stop_resume.ProfileSwitchJournal, "save", new=interrupt),
+              patch.object(self.client, "close_tab_confirmed") as closed):
+            with self.assertRaisesRegex(SystemExit, "before the open pane was saved"):
+                _ = switch()
+            self.assertEqual(stop_resume.ProfileSwitchJournal.read(path, member).pane, "")
+            self.assertEqual(peer.started, [])
+            with patch.object(self.client, "command_terminal", side_effect=AssertionError("Retry selected a new terminal.")):
+                self.assertIsInstance(switch(), stop_resume.ProfileSwitchConfirmed)
+        opened.assert_called_once()
+        closed.assert_not_called()
+        self.assertEqual(peer.stopped, [member.current_session])
+        self.assertEqual([row["pane_id"] for row in self.client.rows], ["w1:p2", pane])
+        self.assertEqual(stop_resume.ProfileSwitchJournal.read(path, member).pane, pane)
+        _ = peer.assert_revision(operation, (member,))
+
+    def test_profile_switch_rolls_back_when_an_unbound_pane_is_missing(self) -> None:
+        self.check_unbound_reservation_rolls_back(legacy=False)
+
+    def test_profile_switch_settles_an_old_reservation_without_a_destination(self) -> None:
+        self.check_unbound_reservation_rolls_back(legacy=True)
+
+    def check_unbound_reservation_rolls_back(self, *, legacy: bool) -> None:
+        machine = remote.local_machine()
+        member = fixture_member("producer", name="i1716-gomez-8-unbound-reservation",
+                                worktree=staff.PresentWorktree(machine, self.root))
+        member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
+        member = staff.publish_owner(member, member.current_session, "claude", machine, started_at=datetime.now(timezone.utc))
+        original = models_registry.LaunchSettings("claude", "opus", "high", "")
+        target = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        account = accounts.CodexWorkersAccount("codex1", self.root / ".codex1")
+        operation = sha256(member.name.encode()).hexdigest()[:32]
+        path = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation) / moves.native_row_key(member.id)
+        pane = "w1:p6"
+        real_start = restart.start_profile_destination
+
+        def start(launch: restart.ProfileSwitchLaunch, pane: str, client: herdr.Herdr, *,
+                  started_at: datetime) -> restart.ProvedSwitchDestination:
+            if launch.settings.kind == "codex":
+                return real_start(launch, pane, client, started_at=started_at)
+            self.assertIsInstance(launch.start, restart.ProfileSourceRecovery)
+            self.assertEqual((pane, launch.home, launch.settings), ("w1:p2", member.home, original))
+            return restart.ProvedSwitchDestination(member.current_session, pane,
+                staff.NativeOwnerStart("claude", machine, started_at))
+
+        with (patch.object(accounts, "check_profile_switch_account", return_value=account),
+              patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(member.current_session, 123)) as stop,
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()) as conversation):
+            stopped = stop_resume.stop_profile_switch(member, staff.authority_snapshot(), target, account.label,
+                operation, "fixture revision", original, publish_profile=lambda: None, verify_profile=lambda: None,
+                restore_profile=lambda: self.fail("Switch rolled back before the retry."), pin_account=False,
+                retain_claim=False, legacy_group=True)
+            self.assertIsInstance(stopped, stop_resume.ProfileSwitchStopped)
+            stop.assert_called_once_with(member.current_session, "claude")
+            stop.reset_mock()
+            conversation.reset_mock()
+            saved = stop_resume.ProfileSwitchJournal.read(path, member)
+            journal = replace(saved, step=stop_resume.ProfileSwitchStep.PANE_RESERVED, pane=pane,
+                              herdr_session=self.client.session, terminal_id="fixture-terminal", launch_marker="fixture")
+            if legacy:
+                self.client.rows.append({"pane_id": pane, "label": "old reservation", "workspace_id": "w1",
+                                         "terminal_id": "fixture-terminal"})
+                save_main_switch_journal(path, replace(journal, version=0, herdr_session="", terminal_id="", launch_marker=""))
+            else:
+                journal.save(path)
+
+            with (patch.object(restart, "profile_switch_pane", return_value="w1:p2") as reserve,
+                  patch.object(restart, "start_profile_destination", side_effect=start),
+                  patch.object(herdr, "launch_prepared_agent") as launch,
+                  patch.object(herdr, "check_target", return_value=True) as check_shell,
+                  patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(saved.started))):
+                current = staff.authority_snapshot()
+                fenced = current.by_id(member.id)
+                assert fenced is not None
+                restored: list[bool] = []
+                result = stop_resume.switch_profile(fenced, current, target, account.label, operation, "fixture revision", original,
+                    publish_profile=lambda: self.fail("Retry published the profile."),
+                    verify_profile=lambda: self.fail("Retry checked the source profile."),
+                    restore_profile=lambda: restored.append(True), legacy_group=True)
+            stop.assert_not_called()
+            conversation.assert_not_called()
+            reserve.assert_called_once()
+            launch.assert_not_called()
+            if legacy:
+                check_shell.assert_called_once()
+                self.assertIn(pane, [row["pane_id"] for row in self.client.rows])
+            else:
+                check_shell.assert_not_called()
+        assert isinstance(result, stop_resume.ProfileSwitchRolledBack), result
+        self.assertIn("no saved launch marker" if legacy else "saved pane is missing", result.reason)
+        self.assertEqual(restored, [True])
+        self.assertEqual(result.member.current_session, member.current_session)
+        self.assertIs(moves.read_member_move_claims(member.id).admitted, moves.NoAdmittedMemberMove.NONE)
+        self.assertIs(stop_resume.ProfileSwitchJournal.read(path, member).step, stop_resume.ProfileSwitchStep.ROLLED_BACK)
+
     def test_a_definite_destination_failure_recovers_the_original_profile_owner_once(self) -> None:
         for failure in ("start-refused", "source-quota", "profile-mismatch", "model-mismatch", "effort-mismatch",
                         "account-mismatch", "permissions-mismatch", "pane-closed", "rollback-fence",
@@ -5376,23 +5517,15 @@ class StopResumeTests(unittest.TestCase):
                   started_at: datetime) -> restart.ProvedSwitchDestination:
             self.assertIs(client, self.client)
             if launch.settings.kind == "codex":
-                if rejected_profile:
+                if rejected_profile or closes_pane:
                     with (patch.object(herdr, "prepare_session_environment",
                                        return_value=herdr.PreparedAgentEnvironment(launch.directory, launch.environment)),
                           patch.object(herdr, "launch_prepared_agent", side_effect=launch_fixture),
                           patch.object(self.client, "native_pane_process", side_effect=native_process),
-                          patch.object(self.client, "command_terminal", return_value="fixture-terminal"),
                           patch.object(self.client, "command_footer", return_value=(
                               "gpt-other high" if failure == "profile-mismatch" else "gpt-test high",)),
                           patch.object(pane_record, "verify_native_profile", side_effect=verify_binding)):
                         return real_start(launch, pane, client, started_at=started_at)
-                if closes_pane:
-                    self.assertFalse(pane_closed, "Retry attempted to start in the closed pane.")
-                    events.append("start")
-                    destination = restart.ProvedSwitchDestination(failed_destination, pane,
-                        staff.NativeOwnerStart("codex", remote.local_machine(), started_at))
-                    peer.prove(member.id, destination, launch.home)
-                    return destination
                 if checkpoint and "interrupt" not in events:
                     events.append("interrupt")
                     raise SystemExit("Fixture checkpoint after profile publication.")
@@ -5409,6 +5542,8 @@ class StopResumeTests(unittest.TestCase):
         def launch_fixture(_name: str, location: herdr.ExistingPane, prepared: herdr.PreparedAgentEnvironment,
                            kind: str, arguments: list[str], *_args: object, **_options: object) -> herdr.AgentLaunched:
             nonlocal current_foreground, destination_running
+            if closes_pane:
+                self.assertFalse(pane_closed, "Retry attempted to start in the closed pane.")
             path = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation) / moves.native_row_key(member.id)
             reserved = stop_resume.ProfileSwitchJournal.read(path, member)
             self.assertEqual((reserved.pane, reserved.herdr_session, reserved.terminal_id),
@@ -5430,6 +5565,10 @@ class StopResumeTests(unittest.TestCase):
             native = herdr.NativeAgentProcess(herdr.PaneSessionReport(failed_destination), "fixture", environment)
             current_foreground = herdr.ForegroundLaunch(native, 124, str(prepared.directory),
                                                         [kind, *arguments, *unexpected.get(failure, ())])
+            if closes_pane:
+                proof = staff.NativeOwnerStart("codex", remote.local_machine(), reserved.started)
+                peer.prove(member.id, restart.ProvedSwitchDestination(failed_destination, location.pane, proof),
+                           staff.SessionHome(self.root / ".codex1"))
             return herdr.AgentLaunched(location.pane, herdr.PromptSubmissionNotRequired())
 
         def foreground(*_args: object) -> herdr.ForegroundLaunch:
@@ -5450,7 +5589,7 @@ class StopResumeTests(unittest.TestCase):
                         source: staff.StaffRow, source_family: staff.NativeFamily, request: str,
                         since: datetime, client: herdr.Herdr
                         ) -> herdr.PromptSubmitted | herdr.PromptNotSubmitted:
-            nonlocal pane_closed
+            nonlocal pane_closed, destination_running
             self.assertIs(client, self.client)
             self.assertEqual((source.current_session, source_family), (member.current_session, "claude"))
             admitted = moves.read_member_move_claims(member.id).admitted
@@ -5459,6 +5598,7 @@ class StopResumeTests(unittest.TestCase):
             if launch.settings.kind == "codex":
                 self.assertEqual((published.current_session, pane), (failed_destination, "w1:p6"))
                 pane_closed = True
+                destination_running = False
                 self.client.rows = [row for row in self.client.rows if row["pane_id"] != pane]
                 return herdr.PromptNotSubmitted("Fixture destination pane closed.")
             self.assertEqual(pane, "w1:p2")
@@ -10887,12 +11027,18 @@ with operation as activity, ExitStack() as locks:
         escalated = Event()
         starting = Event()
         real_send = signal.pidfd_send_signal
+        real_at_deadline = stop_resume.MoveHolderWatch.at_deadline
 
         def seconds(settings: conf.ConfigRead, key: str) -> float:
             return 0.5 if key == "move.stuck_seconds" else number(settings, key)
 
         def grace(settings: conf.ConfigRead, key: str, *, recover_invalid: bool = True) -> str:
             return "0.2" if key == "kill_grace_seconds" else text(settings, key, recover_invalid=recover_invalid)
+
+        def at_deadline(watch: stop_resume.MoveHolderWatch, deadline: float) -> None:
+            # Enter the slow step before the fixture tests signals during that step.
+            self.assertTrue(starting.wait(HOLDER_END_WAIT_SECONDS))
+            real_at_deadline(watch, deadline)
 
         def send(descriptor: int, sig: int) -> None:
             self.assertTrue(starting.is_set())
@@ -10928,6 +11074,7 @@ with operation as activity, ExitStack() as locks:
                 with (patch.object(lock_holder, "_outside_move", new=outside_move),
                       patch.object(conf.ConfigRead, "number", new=seconds),
                       patch.object(conf.ConfigRead, "text", new=grace),
+                      patch.object(stop_resume.MoveHolderWatch, "at_deadline", new=at_deadline),
                       patch.object(signal, "pidfd_send_signal", new=send),
                       patch.object(stop_resume, "_prepare_move", side_effect=prepare),
                       patch.object(stop_resume, "_move_now", side_effect=start)):

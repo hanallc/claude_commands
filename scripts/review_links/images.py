@@ -764,7 +764,8 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                                         'type="button" data-discard-image-draft') + '</template>'
                + '<noscript>Enable JavaScript to answer on an image.</noscript>'
                + f'<script>{SCRIPT}</script>')
-    return page_frame.rendered(change_page.document(content, "Mockups"), started, read_at, sequence=sequence)
+    return page_frame.complete_detail(page_frame.rendered(
+        change_page.document(content, "Mockups"), started, read_at, sequence=sequence))
 
 
 def image_form(body: str, token: str) -> tuple[str, str, dict[str, list[str]]]:
@@ -1132,7 +1133,7 @@ background:none;cursor:pointer;opacity:.6}
 [data-images] .sequence-strip img{border:0;border-radius:3px}
 </style>"""
 
-SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT
+SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT
           + page_frame.ACTION_STATUS_SCRIPT) + r"""(() => {
 const empty = document.querySelector('[data-empty]');
 const actionFailure = document.getElementById('image-action-failure');
@@ -1560,7 +1561,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
     const url = location.pathname + (query.size ? '?' + query : '');
     const response = await fetch(url, {cache: 'no-store', signal: pageRequestSignal()});
     if (!response.ok) throw new Error('HTTP ' + response.status);
-    const markup = await response.text();
+    const markup = await readCompleteDetail(response, 'The page has no image list.');
     const pause = pauseForTyping();
     if (pause) await pause;
     if (!isCurrent()) return;

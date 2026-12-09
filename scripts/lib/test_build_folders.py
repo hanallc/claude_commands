@@ -2973,7 +2973,8 @@ with mock.patch.object(folder_publication.pwd, "getpwuid", return_value=SimpleNa
             with (mock.patch.dict(os.environ, environment), self.assertRaises(folders.PublicationNameHeld),
                   folders.hold_publication_names(names, borrow=False)):
                 self.fail("the gate acquired a second lock for the same name")
-        self.assertEqual(list(state.glob("*/prefixes/*.lock")), [lock])
+        # The release removes the lock file that no process holds.
+        self.assertEqual(list(state.glob("*/prefixes/*.lock")), [])
 
     def test_standalone_gate_respects_a_configured_root_on_disk(self) -> None:
         from scripts.test_times import module_run
