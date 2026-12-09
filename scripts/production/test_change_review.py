@@ -32,7 +32,7 @@ from unittest import mock
 from uuid import UUID
 
 
-from scripts.production import change_review, investigation, record_store, the_list
+from scripts.production import change_review, exclusions_check, investigation, record_store, the_list
 from scripts.lib import conf, copy_record, file_lock, main_push_lock, session_folder
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib.checkout_test_support import write_python_tool
@@ -1814,6 +1814,7 @@ class ExclusionsTests(unittest.TestCase):
         self.assertEqual(exclusions(first), [])
         self.assertEqual(exclusions(second), [own])
         self.assertEqual(exclusions(third), ["other"])
+        self.assertEqual(exclusions_check.differences(root, [first, second, third], ["other", "main"]), [])
 
 
 class ReadyListTests(ProducerFixture):
