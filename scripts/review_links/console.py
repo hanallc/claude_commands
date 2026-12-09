@@ -157,7 +157,7 @@ def accounts_move_request(value: object) -> AccountsMoveRequest:
             desired = moves.ProfileMoveTarget(profile.model, effort, account)
         else:
             desired = moves.ProfileMoveTarget(account=account)
-    if not member and not desired.model:
+    if not member and not desired.model and role in DOCUMENT_PROFILE_ROLES:
         raise ValueError("Select a model for the role.")
     request_id = _move_id(fields["request_id"])
     selection = moves.ProfileMoveScope(role, member)
@@ -299,6 +299,9 @@ def _save_next_job(request: AccountsMoveSubmission, report: moves.ModelPreview, 
 
 def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
     """Validate one Accounts action and use the shared move controller."""
+    if not request.scope.member and not request.target.model and not moves.is_profile_pilot_registry(
+            models_registry.preview_snapshot().path):
+        raise ValueError("Use the configured pilot registry to move test members of a role.")
     saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
     if saved is not None and saved.result:
         report = _move_report(saved)
@@ -461,12 +464,14 @@ def accounts_move_data() -> dict[str, object]:
                                 editable=is_test_role(name)))
     profiles = _accounts_profile_choices(snapshot)
     labels = _profile_model_labels(snapshot)
+    capacity_error = ""
     try:
         capacity = _profile_capacity(profiles, labels, snapshot) if any(not member.get("profile_key") for member in members) else {}
-    except (accounts.AccountsError, OSError):
+    except (accounts.AccountsError, conf.Unusable, OSError):
         capacity = {}
+        capacity_error = "The account capacity could not be read."
     return dict(members=members, accounts=account_rows, profiles=profiles, receipts=receipts,
-                roles=role_defaults, model_labels=labels, capacity=capacity)
+                roles=role_defaults, model_labels=labels, capacity=capacity, capacity_error=capacity_error)
 
 
 def accounts_move_notes() -> tuple[str, ...]:

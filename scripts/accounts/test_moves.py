@@ -212,18 +212,16 @@ class GroupMoveLockTests(unittest.TestCase):
                 self.assertIs(claim, file_lock.LockResult.BUSY)
         self.assertEqual([record.batch_id for record in moves.read_move_progress()], ["b" * 32])
 
-    def test_a_waiting_claim_that_loses_the_lock_has_an_end_record(self) -> None:
+    def test_a_waiting_claim_that_loses_the_lock_removes_its_waiting_record(self) -> None:
         wait = self.hand_wait()
         _ = wait.stage(wait.batch_id, holder=moves.GroupLockHolder.QUOTA_CHECK.value)
         with patch.object(moves, "_take_for_hand_move", return_value=None):
             with moves.group_move_lock("units", wait=wait) as claim:
                 self.assertIs(claim, file_lock.LockResult.BUSY)
-        ended = moves.read_tracked_move(wait.batch_id)
-        self.assertIsInstance(ended.ended, datetime)
-        self.assertFalse(ended.progress.active)
-        state = ended.progress.members[0].state
-        assert isinstance(state, moves.MemberMoveFailed)
-        self.assertIs(state.failure_kind, moves.MoveFailureKind.MOVE_IN_PROGRESS)
+        with self.assertRaises(FileNotFoundError):
+            _ = moves.read_tracked_move(wait.batch_id)
+        self.assertEqual(moves.read_move_progress(), ())
+
 
     def test_peer_profile_publication_uses_config_and_returns_no_receipt_on_timeout(self) -> None:
         folder = self.staff_file.parent / "private-config"

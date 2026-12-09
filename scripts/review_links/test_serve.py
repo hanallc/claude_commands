@@ -435,7 +435,6 @@ class ReviewLinksServerTests(unittest.TestCase):
                 "XDG_CONFIG_HOME": str(temporary / "home" / ".config"),
             })))
             if worker_move:
-                _ = self.enterContext(patch.object(run_out, "READINGS_LOG", temporary / "readings.jsonl"))
                 self.accounts_form_config(configuration)
                 with (configuration / "accounts.conf").open("a", encoding="utf-8") as settings:
                     _ = settings.write("# whole: 1..\nremote_group_registration_expiry_seconds=600\n"
@@ -19079,6 +19078,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.lib import conf_fixture
         from scripts.review_links.test_accounts_page import LOGIN_CARD_SETTINGS
 
+        _ = self.enterContext(patch.object(run_out, "READINGS_LOG", config.parent / "readings.jsonl"))
         account_settings = conf_fixture.config_lines(
             "accounts.conf", "",
             overrides=LOGIN_CARD_SETTINGS + "# whole: 1..\ngithub_unlock_notice_days=3\n"
@@ -19095,6 +19095,18 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = (config / "set_model.conf").write_text(
             "default_effort=high\n# range: 0..\nscreen_wait_seconds=0.01\n"
             + "# range: 0.01..\npane_timeout_seconds=1\n", encoding="utf-8")
+        system = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="account-", dir="/tmp")))
+        with (config / "build_folders.conf").open("a", encoding="utf-8") as settings:
+            _ = settings.write(
+                f"\nroots.system={system}\n"
+                + f"roots.build={config.parent / 'build'}\nroots.session={config.parent / 'sessions'}\n"
+                + f"roots.workspace={config.parent / 'worktrees'}\n"
+                + "# whole: 1..\nnames.suffix_length=8\n"
+                + "names.suffix_characters=abcdefghijklmnopqrstuvwxyz0123456789\n"
+                + "patterns.legacy-unique={purpose}{suffix}\n"
+                + "# range: 0..\nlocks.probe_wait_seconds=0.25\n"
+                + "# range: 0.001..\nlocks.probe_retry_seconds=0.005\n"
+            )
 
     def accounts_move_post(self, fields: Mapping[str, object], *, port: int | None = None) -> tuple[int, dict[str, object]]:
         port = self.port if port is None else port
@@ -19240,9 +19252,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
  const open=()=>document.querySelector('[data-move-profile-key="'+key+'"]:not([hidden])');
  await until(open,'The endpoint did not load the named profile.');
  open().click();
- const profile=document.querySelector('[data-move-profile]');
- profile.value='codex:astra:medium';
- profile.dispatchEvent(new Event('change',{bubbles:true}));
+ const effort=document.querySelector('[data-pilot-effort]');
+ effort.value='medium';
+ effort.dispatchEvent(new Event('change',{bubbles:true}));
  const submit=document.querySelector('[data-move-submit]');
  await until(()=>!submit.disabled,'The endpoint did not return a preview.');
  submit.click();
@@ -19662,6 +19674,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                                       "MODELS_LAUNCH_CONFIGURATION": "", "MODELS_CONFIG_TIER_ONLY": "1"})):
             choices = cast(dict[str, list[dict[str, object]]], self.accounts_move_data(self.port)["capacity"])
             self.assertEqual(choices["codex:sol"], [{"label": "codex2", "left": "", "fable": "", "picked": True}])
+            with patch.object(accounts, "pick", side_effect=OSError("The fixture cannot read capacity.")):
+                unavailable = self.accounts_move_data(self.port)
+            self.assertEqual(unavailable["capacity"], {})
+            self.assertEqual(unavailable["capacity_error"], "The account capacity could not be read.")
 
     def test_accounts_retries_a_published_switch_before_fencing(self) -> None:
         from scripts.accounts import accounts, role_map
@@ -20159,7 +20175,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
             def has_controls(content: bytes) -> bool:
                 markup = re.sub(rb"<script\b[^>]*>.*?</script>", b"", content, flags=re.S)
-                return b"data-move-fields" in markup
+                return b"data-pilot-fields" in markup
 
             self.assertFalse(has_controls(reply.body))
             controls = self.request(f"{accounts_page.PAGE_PATH}?view=move-form")

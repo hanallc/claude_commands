@@ -77,14 +77,14 @@ Run account operations in a terminal with `~/.claude/scripts/lib/py ~/.claude/sc
 
 Open Accounts with `?view=move-form` to use the profile pilot.
 Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to enable role default changes.
-In Role profiles, select **Change** to change a role default.
-To set a member override, select **Add override**, select the member, and select **Choose profile**.
+In Role profiles, select **Move** on a role or test member line.
 Select the family, search for a model, and select the effort.
-A family change lists accounts with capacity for the selected model and selects the account that the Accounts picker chooses.
+The account list shows capacity for the selected model and selects the account that the Accounts picker chooses.
 If the picker uses a fallback because it has no fresh readings, the dialog selects that fallback.
 For Fable, the list shows the Fable percent left.
+Use the group's next move to schedule an account move at a reset or a percent.
 Review the members and select **Save**.
-Accounts shows a saved override below its role with **Change** and **Remove** controls.
+Accounts marks a saved override on its member line and shows **Remove** on that line.
 A saved profile supplies settings for the next start.
 Move results show a proved move when Accounts confirms the running profile and account.
 The `profile_publication.peer_timeout_seconds` setting limits the time to read a profile publication from the other listener.

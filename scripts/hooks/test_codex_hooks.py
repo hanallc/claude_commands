@@ -333,23 +333,6 @@ RECOVERY_STUB = STUB.replace(
 )
 
 
-class LiveHookSourceTests(unittest.TestCase):
-    def test_live_sources_exclude_private_hooks_and_staff_instructions(self) -> None:
-        checkout = INSTALLER.resolve().parents[2]
-        source = (checkout / "settings.json").read_text(encoding="utf-8")
-        settings = cast(dict[str, object], json.loads(source))
-        hooks = cast(dict[str, list[dict[str, object]]], settings["hooks"])
-        for groups in hooks.values():
-            for group in groups:
-                for handler in cast(list[dict[str, object]], group["hooks"]):
-                    command = handler.get("command")
-                    if isinstance(command, str):
-                        self.assertNotIn("role-tool claude", command)
-                        self.assertNotIn("--restore-role", command)
-        for path in (checkout / "CLAUDE.md", checkout / "codex/AGENTS-messaging.md"):
-            self.assertNotIn("## Staff assignments", path.read_text(encoding="utf-8"))
-
-
 class CodexHookInstallerTests(unittest.TestCase):
     root: Path = Path()
     home: Path = Path()
@@ -706,6 +689,12 @@ raise SystemExit(codex_hooks.main())
         (shared / "scripts").symlink_to(INSTALLER.parents[2] / "scripts", target_is_directory=True)
         _ = self.environment.pop("CODEX_HOME", None)
         _ = self.environment.pop("CLAUDE_CONFIG_DIR", None)
+        shared_settings = shared / "settings.json"
+        _ = shared_settings.write_text('{"hooks": {}}\n', encoding="utf-8")
+        instructions = (shared / "CLAUDE.md", self.home / ".codex/AGENTS.md")
+        for path in instructions:
+            path.parent.mkdir(exist_ok=True)
+            _ = path.write_text("# Shared instructions\n", encoding="utf-8")
         claude_home = self.root / "claude-home"
         claude_home.mkdir()
         tool = "printf 'Write check ran\n'"
@@ -734,6 +723,14 @@ raise SystemExit(codex_hooks.main())
                 result = self.replay_hook(command, {"hook_event_name": "PreToolUse", "tool_name": "Write"},
                                           environment={selected_home: str(home)})
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "Write check ran\n", ""))
+        settings = shared_settings.read_text(encoding="utf-8")
+        self.assertNotIn("role-tool claude", settings)
+        self.assertNotIn("--restore-role", settings)
+        self.assertEqual(settings, '{"hooks": {}}\n')
+        for path in instructions:
+            shared_instructions = path.read_text(encoding="utf-8")
+            self.assertNotIn("## Staff assignments", shared_instructions)
+            self.assertEqual(shared_instructions, "# Shared instructions\n")
 
     def test_registered_document_job_tools_enforce_named_edits_for_both_clients(self) -> None:
         checkout = self.root.resolve() / "checkout"

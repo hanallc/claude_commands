@@ -1424,22 +1424,25 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
             identity: state for identity, state in observed.counts.get((folder, "workers"), {}).items()
             if identity in jobs or development_roles.is_test_role(names.get((folder, identity), ""))
         }
-        for session in row.sessions:
-            identity = session["session"]
+        live_states: dict[str, session_state.SessionState] = {
+            session["session"]: session["state"] for session in row.sessions
+        }
+        for identity, state in (observed.counts.get((folder, "workers"), {}) | live_states).items():
             member = record.by_current_session(identity)
             if member is None or member.kind != "worker":
                 continue
-            if development_roles.is_test_role(member.name):
-                if identity not in worker_states or identity in jobs:
-                    continue
-            else:
-                worker_states[identity] = session["state"]
-                names[folder, identity] = member.name
+            test_worker = development_roles.is_test_role(member.name)
+            if not test_worker and identity not in live_states:
+                continue
+            worker_states[identity] = state
+            names[folder, identity] = member.name
+            if not test_worker:
                 _ = models.pop((folder, identity), None)
+            if (folder, identity) not in models:
                 for model, model_sessions in row.model_names_by_role.get("workers", {}).items():
                     if isinstance(model, accounts.ObservedSessionModel) and member.name in model_sessions.names:
                         models[folder, identity] = model
-            if isinstance(member.role, staff.KnownWorkerRole):
+            if identity not in jobs and isinstance(member.role, staff.KnownWorkerRole):
                 role = member.role.value.removeprefix("astra-")
                 if role == "designer" or role == "reviewer":
                     jobs[identity] = accounts.DocumentJobSession(role, member.name)
@@ -1462,7 +1465,7 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
     ordinary = observed.counts.get((folder, "workers"), {}).copy()
     separated: dict[str, dict[str, session_state.SessionState]] = {}
     for identity, job in observed.document_workers.items():
-        if identity in ordinary and (not unreadable_claude or not development_roles.is_test_role(job.name)):
+        if identity in ordinary:
             separated.setdefault(job.role, {})[identity] = ordinary.pop(identity)
     if separated and "workers" in roles:
         separated["workers"] = ordinary
@@ -2225,12 +2228,10 @@ def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str
         jobs.append(f'<li data-job-profile="{role}"{version}><strong>{role}</strong> '
                     + f'<span data-job-setting title="{html.escape(source, quote=True)}">{html.escape(profile)}</span>'
                     + f'<button type="button" data-move-profile-entry="change" data-move-profile-key="{role}" '
-                    + 'aria-haspopup="dialog" aria-expanded="false" hidden>Change</button></li>')
-    return ('<section class="card role-profiles" hidden><header><h2>Role profiles</h2>'
-            + '<button type="button" data-move-override-picker hidden aria-expanded="false">Add override</button></header>'
+                    + 'aria-haspopup="dialog" aria-expanded="false" hidden>Move</button></li>')
+    return ('<section class="card role-profiles" hidden><h2>Role profiles</h2>'
             + '<div data-pilot-profiles hidden></div>'
-            + '<div data-next-job-profiles><p>Next job</p><ul>' + "".join(jobs) + '</ul></div>'
-            + '<div data-member-profiles hidden></div></section>'
+            + '<div data-next-job-profiles><p>Next job</p><ul>' + "".join(jobs) + '</ul></div></section>'
             + '<section class="card" data-move-results hidden><h2>Move results</h2>'
             + '<p data-move-counts role="status"></p><ul data-move-result-rows></ul></section>')
 
@@ -2262,7 +2263,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     history = moves.read_move_progress()
     retryable = _retryable_members(history, reading)
     profiles = _role_profiles(snapshot.text, profile_revision) if private_move else ""
-    move_dialog = MOVE_DIALOG.format(override_fields=MOVE_OVERRIDE_FIELDS if private_move else "",
+    move_dialog = MOVE_DIALOG.format(profile_fields=MOVE_PROFILE_FIELDS if private_move else "",
                                      preview=MOVE_PREVIEW if private_move else "")
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
@@ -2531,48 +2532,22 @@ border-radius:6px;background:var(--bg);color:var(--ink);font:inherit;text-align:
 .move-hint{margin:0 0 12px;padding-top:10px;border-top:1px solid var(--line);color:var(--ink-2);line-height:1.45}
 .move-error{margin:0 0 12px;color:var(--error);overflow-wrap:anywhere}
 .move-actions{display:flex;align-items:center;gap:8px}
-.move-actions button,.move-dialog [data-move-add-override]{padding:5px 14px;border:1px solid var(--line);
+.move-actions button{padding:5px 14px;border:1px solid var(--line);
 border-radius:7px;background:none;color:inherit;
 font:inherit;font-weight:600;cursor:pointer}
 .move-actions button:disabled{opacity:.5;cursor:default}
 .move-actions [data-move-submit]{border-color:var(--filter-selected-bg);background:var(--filter-selected-bg);color:var(--filter-selected-ink)}
 .move-actions [data-move-cancel]{margin-left:auto}
 .move-dialog :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.move-dialog[data-shared-move]{max-height:calc(100dvh - 16px)}
-.move-dialog[data-shared-move] :is([data-move-add-override],[data-move-submit]){border-color:var(--ink-2)}
-.move-dialog[data-shared-move]:has([data-move-preview]:not([hidden])){
-inset:8px;margin:auto;width:min(660px,calc(100vw - 16px))}
-.move-dialog[data-shared-move]:has([data-move-preview]:not([hidden])) form{
-display:flex;flex-direction:column;max-height:calc(100dvh - 46px)}
-.move-dialog[data-shared-move] form>*{flex-shrink:0}
-.move-form-fields{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);align-items:start;gap:8px}
-@media(max-width:540px){.move-form-fields{grid-template-columns:minmax(0,1fr)}}
-.move-choice[hidden],.move-measure[hidden],.move-form-fields[hidden]{display:none}
-.move-form-fields legend{text-transform:none;letter-spacing:normal}
-.move-form-fields label:not([hidden]){display:grid;gap:3px;min-width:0}
-.move-form-fields select{box-sizing:border-box;width:100%;min-width:0;padding:4px 6px;font:inherit;
-color:var(--ink);background:var(--card);border:1px solid var(--ink-2);border-radius:4px}
-.move-member-picker{display:grid;position:relative;min-width:0}
-.move-member-picker>*{grid-area:1/1}
-.move-member-picker select{appearance:none;color:transparent}
-.move-member-picker option{color:var(--ink)}
-.move-member-picker [data-move-member-text]{align-self:center;padding:5px 24px 5px 7px;overflow-wrap:anywhere;pointer-events:none}
-.move-member-picker::after{content:"";position:absolute;right:9px;top:calc(50% - 4px);width:6px;height:6px;
-border:solid var(--ink-2);border-width:0 1px 1px 0;transform:rotate(45deg);pointer-events:none}
-.move-form-fields [data-move-remove-row]:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;grid-column:1/-1}
-.move-form-fields label[data-move-remove-label]{display:flex;align-items:center}
-.move-form-fields [data-move-inherited]{color:var(--ink-2)}
-.move-dialog [data-move-add-override]{align-self:start;margin:0 0 14px}
-.move-dialog form>[data-move-preview]:not([hidden]){display:flex;flex:0 1 auto;flex-direction:column;min-height:0}
+.move-choice[hidden],.move-measure[hidden]{display:none}
+.move-dialog form>[data-move-preview]:not([hidden]){display:flex;flex-direction:column;min-height:0}
 .move-dialog[data-profile-mode]{inset:8px;margin:auto;width:min(660px,calc(100vw - 16px))}
-.move-dialog[data-profile-mode] form{display:flex;flex-direction:column;max-height:calc(100dvh - 46px)}
-.move-dialog[data-profile-mode] [data-move-preview]{order:2}
-.move-dialog[data-profile-mode] [data-move-instructions]{order:3;margin-bottom:10px}
-.move-dialog[data-profile-mode] [data-move-error]{order:4}
-.move-dialog[data-profile-mode] .move-actions{order:5}
+.move-dialog[data-profile-mode] [data-move-submit]{border-color:var(--ink-2)}
 .move-dialog[data-profile-mode] .move-current{margin-bottom:14px}
 .move-dialog[data-profile-mode] .move-preview-rows{max-height:188px}
-.move-dialog[data-profile-mode] [data-move-accounts]{order:1;max-height:28dvh;min-height:0;overflow:auto;flex-shrink:1}
+.move-dialog[data-profile-mode] [data-move-accounts]{max-height:26dvh;min-height:0;overflow:auto}
+.move-dialog[data-profile-mode] .move-actions{position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
+.role-profile-table [data-profile-member] th{padding-inline-start:14px}
 .move-dialog[data-profile-mode] [data-move-accounts] .move-choice{margin-inline:0;padding-inline:0}
 .move-dialog[data-profile-mode]:not([data-profile-fable]) .move-fable{display:none}
 .move-profile-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) minmax(0,1fr);
@@ -2589,15 +2564,9 @@ list-style:none;margin:4px 0 0;padding:3px;background:var(--card);border:1px sol
 border-radius:5px;box-shadow:0 3px 12px var(--edge)}
 .move-model-options li{padding:6px 8px;overflow-wrap:anywhere;cursor:pointer}
 .move-model-options li[aria-selected=true],.move-model-options li:hover{background:var(--hover)}
-.role-profiles header,.profile-picker{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .role-profiles:has(.role-profile-table){box-sizing:border-box;width:592px;padding:18px 12px 10px 18px}
-.role-profiles header h2{margin:0}
+.role-profiles h2{margin:0}
 .role-profiles [data-pilot-profiles]{margin-top:8px}
-.profile-picker{justify-content:flex-end;margin:0 0 8px}
-.profile-picker[hidden]{display:none}
-.profile-picker label{display:flex;align-items:center;gap:8px;max-width:100%}
-.profile-picker select{background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:5px;
-padding:5px;min-width:0;font:inherit}
 .role-profile-table{width:100%;table-layout:auto;font-size:.86rem}
 .role-profile-table :is(th,td){box-sizing:border-box;text-align:left;padding:1px 8px 1px 0;white-space:normal}
 .role-profile-table thead th{padding-block:3px 4px}
@@ -2611,7 +2580,7 @@ padding:5px;min-width:0;font:inherit}
 .role-profile-table td:last-child{padding-right:0;white-space:nowrap}
 .role-profile-table [data-profile-override] th{padding-left:14px;font-weight:400}
 .role-profile-table small{color:var(--ink-2);white-space:nowrap}
-.role-profiles :is([data-pilot-profiles],header) button{margin-left:0;padding:2px 7px;border-radius:6px;
+.role-profiles [data-pilot-profiles] button{margin-left:0;padding:2px 7px;border-radius:6px;
 border:1px solid var(--filter-selected-bg);background:var(--filter-selected-bg);color:var(--filter-selected-ink);
 font:inherit;font-size:.82rem;line-height:1.35;font-weight:600;cursor:pointer}
 .role-profiles [data-pilot-profiles] button+button{margin-left:6px}
@@ -2629,13 +2598,7 @@ margin:0 0 12px;padding:0;list-style:none}
 [data-move-result-rows] details ul{padding-inline-start:12px}
 .role-profiles li + li{margin-top:5px}
 .role-profiles button{margin-left:6px}
-.role-profiles [data-move-profile-groups]{display:grid;grid-template-columns:max-content max-content minmax(0,1fr);
-gap:8px 6px;margin-top:14px}
-[data-move-profile-groups] li{display:grid;grid-template-columns:subgrid;grid-column:1/-1;align-items:center}
-.role-profiles [data-move-profile-groups] li{margin-top:0}
-[data-move-profile-groups] button{margin-left:0}
 [data-move-member-mark]{margin-left:6px}
-[data-move-profile-groups] [data-move-member-mark]{margin-left:0}
 .quota-icon{display:inline-grid;place-items:center;vertical-align:middle;width:22px;height:22px;margin:-3px 5px -3px 0;
 padding:2px;border:0;border-radius:5px;background:transparent;cursor:pointer}
 .quota-icon svg{width:16px;height:16px}
@@ -2668,21 +2631,13 @@ maxlength="7" spellcheck="false" autocomplete="off" required>
 <button type="button" data-color-save>Save</button>
 <button type="button" data-color-cancel>Cancel</button></div></dialog>'''
 
-MOVE_OVERRIDE_FIELDS = """<button type="button" data-move-add-override hidden>Add override</button>
-<fieldset class="move-group move-profile-fields" data-pilot-fields hidden disabled>
+MOVE_PROFILE_FIELDS = """<fieldset class="move-group move-profile-fields" data-pilot-fields hidden disabled>
 <legend class="sr-only">Role profile</legend>
 <label>Family<select data-pilot-family></select></label>
 <div class="move-model-field"><label>Model<input type="text" role="combobox" data-pilot-model
 aria-autocomplete="list" aria-controls="move-model-options" aria-expanded="false" autocomplete="off" spellcheck="false"></label>
 <ul class="move-model-options" id="move-model-options" role="listbox" aria-label="Models" hidden></ul></div>
 <label>Effort<select data-pilot-effort></select></label>
-</fieldset>
-<fieldset class="move-group move-form-fields" data-move-fields hidden disabled><legend>Role profile</legend>
-<label>Override for<span class="move-member-picker"><select data-move-member></select>
-<span data-move-member-text aria-hidden="true"></span></span></label>
-<label data-move-profile-label>Choose profile<select data-move-profile></select></label>
-<div data-move-remove-row hidden><label data-move-remove-label><input type="checkbox" data-move-remove>Remove override</label>
-<span data-move-inherited hidden>Use inherited profile</span></div>
 </fieldset>"""
 
 MOVE_PREVIEW = """<section data-move-preview hidden aria-label="Move preview">
@@ -2696,10 +2651,10 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 <div id="move-title" class="move-title"></div>
 <p class="move-current" data-move-current></p>
 <p class="move-error" hidden data-move-unavailable>The next moves cannot be read now.</p>
+{profile_fields}
 <fieldset class="move-group" data-move-accounts><legend class="sr-only">Move to</legend>
 <div class="move-head" aria-hidden="true"><span>Move to</span><span class="move-all">all models</span><span class="move-fable">Fable</span></div>
-<div data-move-choices></div></fieldset>
-{override_fields}
+<div data-move-choices></div><p class="move-reason" data-move-capacity-note hidden></p></fieldset>
 <fieldset class="move-group" data-move-when><legend>When</legend>
 <label class="move-choice"><input type="radio" name="when" value="now">now</label>
 <label class="move-choice"><input type="radio" name="when" value="reset" data-move-reset>
@@ -2714,8 +2669,8 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 <label class="move-measure"><input type="radio" name="measure" value="fable">Fable</label></span>
 </div></div>
 </fieldset>
-<p class="move-hint" data-move-instructions><span data-move-hint></span></p>
 {preview}
+<p class="move-hint" data-move-instructions><span data-move-hint></span></p>
 <p class="move-error" role="alert" hidden data-move-error></p>
 <div class="move-actions">
 <button type="button" data-move-cancel>Cancel</button>
@@ -2937,9 +2892,7 @@ const moveError=moveForm.querySelector('[data-move-error]'), moveReset=moveForm.
 const moveHint=moveForm.querySelector('[data-move-hint]');
 const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveForm.querySelector('[data-move-cancel]');
 const movePercent=moveForm.elements.namedItem('percent');
-const moveAddOverride=moveForm.querySelector('[data-move-add-override]');
-const moveFields=moveForm.querySelector('[data-move-fields]');
-const servedMoveForm=moveFields && view.hasAttribute('data-accounts-move-endpoint');
+const servedMoveForm=view.hasAttribute('data-accounts-move-endpoint');
 async function requestMove(action,fields){
  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
   headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...fields})});
@@ -2952,10 +2905,6 @@ const moveEndpoint=servedMoveForm ? {
  preview_move:fields=>requestMove('preview',fields),
  apply_move:fields=>requestMove('submit',fields),
 } : null;
-const moveAdapter=moveEndpoint ?? (moveFields ? window.accountsMoveAdapter : undefined);
-const moveMember=moveFields?.querySelector('[data-move-member]');
-const moveProfile=moveFields?.querySelector('[data-move-profile]');
-const moveRemove=moveFields?.querySelector('[data-move-remove]');
 const movePreview=moveForm.querySelector('[data-move-preview]');
 const movePreviewRows=movePreview?.querySelector('[data-move-preview-rows]');
 const pilotFields=moveForm.querySelector('[data-pilot-fields]');
@@ -2963,15 +2912,15 @@ const pilotFamily=pilotFields?.querySelector('[data-pilot-family]');
 const pilotModel=pilotFields?.querySelector('[data-pilot-model]');
 const pilotEffort=pilotFields?.querySelector('[data-pilot-effort]');
 const modelOptions=pilotFields?.querySelector('[role=listbox]');
-let pickerOpen=false,pickerMember='',pilotEntry=null,pilotModelKey='',modelMatches=[],modelIndex=-1;
+let pilotEntry=null,pilotModelKey='',modelMatches=[],modelIndex=-1;
 function updateMoveScrollCue(){
  movePreview.querySelector('[data-move-scroll-cue]').hidden=movePreviewRows.scrollHeight<=movePreviewRows.clientHeight;
 }
-if(moveAdapter) new ResizeObserver(updateMoveScrollCue).observe(movePreviewRows);
+if(moveEndpoint) new ResizeObserver(updateMoveScrollCue).observe(movePreviewRows);
 const moveRequests=new Map();
 const moveReceiptKey=receipt=>JSON.stringify([receipt.operation_id,receipt.member_id]);
-const moveReceipts=new Map((moveAdapter?.receipts ?? []).map(receipt=>[moveReceiptKey(receipt),receipt]));
-let moveDraft=null, movePreviewRequest=0, moveAccountChosen=false, movePreviewTiming='';
+const moveReceipts=new Map();
+let moveDraft=null, movePreviewRequest=0;
 let moveDataRequest=0;
 // The open dialog's targets and the group's saved choice.
 let moveButton=null, moveSaving=false, moveTargets=[], moveSaved={target:'',reset:'',resetText:'',percent:''};
@@ -3333,8 +3282,8 @@ function closeMoveDialog(){
  moveButton=null;moveDraft=null;movePreviewRequest++;moveDialog.close();button.setAttribute('aria-expanded','false');
  if(pilotEntry) closeModelOptions();
  const focus=button.isConnected ? button : findProfileEntry(button.dataset) ??
-  (pilotEntry ? view.querySelector('[data-move-override-picker]') :
-   findProfileEntry({moveProfileEntry:'add',moveGroup:button.dataset.moveGroup,moveSelectedMember:''}));
+  (pilotEntry?.member ? [...view.querySelectorAll('[data-move-profile-entry=change]')].find(({dataset})=>
+   dataset.moveSelectedMember===pilotEntry.member.id || dataset.moveProfileKey===pilotEntry.scope.profile_key) : null);
  pilotEntry=null;
  focus?.focus({preventScroll:true});updates.changed();
 }
@@ -3377,11 +3326,7 @@ function updateMoveWhen(){
  moveReset.dataset.reset=reset;moveReset.disabled=workers || !reset;
  const reason=moveWhen.querySelector('[data-move-reset-reason]');
  reason.textContent=label+' has no known reset time.';reason.hidden=workers || !label || Boolean(reset);
- if(moveDialog.hasAttribute('data-shared-move')){
-  const timing=moveWhen.querySelector('input[name=when]:checked');
-  if(!label && timing) timing.checked=false;
-  if(label && (!timing || timing.disabled)) moveWhenChoice('percent').checked=true;
- }else if(moveReset.disabled && moveReset.checked) moveWhenChoice('percent').checked=true;
+ if(moveReset.disabled && moveReset.checked) moveWhenChoice('percent').checked=true;
  moveWhen.disabled=!label;
  updateMoveHint();
 }
@@ -3397,8 +3342,7 @@ function updateMoveHint(){
  const when=moveWhen.querySelector('input[name=when]:checked')?.value;
  const source=moveWhen.querySelector('[data-move-source]');
  const measure=moveForm.elements.namedItem('measure').value==='fable' ? 'Fable' : 'all models';
- const action=when==='now' && moveDialog.hasAttribute('data-shared-move') ? 'Move' : 'Save moves';
- moveHint.replaceChildren(action+' the '+moveButton.dataset.moveGroup+' to ',name(label),
+ moveHint.replaceChildren('Save moves the '+moveButton.dataset.moveGroup+' to ',name(label),
   ...(when==='now' ? [' now.'] : when==='reset' ? [' when ',name(label),' resets.']
    : [' when ',moveAccountName(source.textContent,source.style.color),' has '+movePercent.value+'% left of '+measure+'.']));
 }
@@ -3432,24 +3376,9 @@ function profileDisplay(profile){
 }
 function renderPilotProfiles(card,history){
  const section=card.querySelector('[data-pilot-profiles]');
- const launcher=card.querySelector('[data-move-override-picker]');
  const members=moveEndpoint.members.filter(member=>!member.profile_key);
  card.querySelector('[data-next-job-profiles]').hidden=!moveEndpoint.members.some(member=>member.profile_key && member.editable);
- launcher.hidden=!members.length;
- launcher.setAttribute('aria-expanded',String(pickerOpen));
  section.hidden=false;
- const picker=document.createElement('div');
- picker.className='profile-picker';picker.hidden=!pickerOpen || !members.length;
- const label=document.createElement('label'), select=document.createElement('select');
- select.dataset.overrideMember='';
- label.append('Override for:',select);
- select.append(moveOption('Pick one unit or worker',''),
-  ...members.map(member=>moveOption(member.name+' · '+member.role_label,member.id)));
- select.value=pickerMember;
- const chosen=members.find(member=>member.id===select.value);
- const choose=profileEntry('Choose profile',chosen?.group ?? '','choose',chosen?.id ?? '');
- choose.disabled=!chosen;
- picker.append(label,choose);
  const table=document.createElement('table'), body=table.createTBody();
  table.className='role-profile-table';table.setAttribute('aria-label','Role profiles');
  const headings=table.createTHead().insertRow();
@@ -3471,53 +3400,53 @@ function renderPilotProfiles(card,history){
   const row=addRow(role.name,role.profile);
   row.dataset.pilotRole=role.role;
   const actions=row.insertCell();
-  if(role.editable) actions.append(profileEntry('Change',role.role,'role'));
+  if(role.editable) actions.append(profileEntry('Move',role.role,'role'));
   for(const member of members.filter(member=>member.role===role.role)){
    const saved=history.get(member.id), retry=pendingRemoval(saved);
-   if(!member.override && !retry) continue;
-   const row=addRow(member.name,member.profile,true), actions=row.insertCell();
-   if(member.override) actions.append(profileEntry('Change',member.group,'change',member.id));
-   actions.append(profileEntry(retry ? 'Retry removal' : 'Remove',member.group,'remove',member.id));
+   const row=addRow(member.name,member.profile,member.override), actions=row.insertCell();
+   row.dataset.profileMember=member.id;
+   actions.append(profileEntry('Move',member.group,'change',member.id));
+   if(member.override || retry){
+    actions.append(profileEntry(retry ? 'Retry removal' : 'Remove',member.group,'remove',member.id));
+   }
    if(saved?.length) actions.append(memberMoveMark(member.id,receiptState(saved.at(-1))));
   }
  }
  const scroll=document.createElement('div');scroll.style.overflowX='auto';scroll.append(table);
- section.replaceChildren(picker,scroll);
+ section.replaceChildren(scroll);
 }
 function pendingRemoval(receipts){
  return receipts?.some(receipt=>receipt.target?.remove_override && receiptState(receipt)==='pending');
 }
 function renderMemberProfiles(){
- const section=view.querySelector('[data-member-profiles]');
- if(!moveAdapter || !section || (moveEndpoint && !moveEndpoint.ready)) return;
- const card=section.closest('.role-profiles');
+ const card=view.querySelector('.role-profiles');
+ if(!moveEndpoint?.ready || !card) return;
  const restore=card.contains(document.activeElement) ? keepMoveFocus() : null;
  const history=moveHistoryByMember();
  const states=new Map([...history].map(([id,receipts])=>[id,receiptState(receipts.at(-1))]));
+ const launcher=card.contains(moveButton) ? moveButton : null;
  card.hidden=false;
- if(moveEndpoint){
-  for(const role of ['designer','reviewer']){
-   const defaultRow=view.querySelector(`[data-job-profile="${role}"]`);
-   defaultRow.parentElement.querySelectorAll(`[data-named-job-role="${role}"]`).forEach(row=>row.remove());
-   let previous=defaultRow;
-   for(const job of moveEndpoint.members.filter(member=>member.group===role && member.editable)){
-    const row=defaultRow.cloneNode(true);
-    row.dataset.namedJobRole=role;
-    row.dataset.jobProfile=job.profile_key;
-    row.querySelector('strong').textContent=job.name;
-    const button=row.querySelector('[data-move-profile-key]');
-    button.dataset.moveProfileKey=job.profile_key;
-    if(pendingRemoval(history.get(job.id))){
-     button.dataset.moveProfileEntry='remove';button.textContent='Retry removal';
-    }
-    previous.after(row);previous=row;
+ for(const role of ['designer','reviewer']){
+  const defaultRow=view.querySelector(`[data-job-profile="${role}"]`);
+  defaultRow.parentElement.querySelectorAll(`[data-named-job-role="${role}"]`).forEach(row=>row.remove());
+  let previous=defaultRow;
+  for(const job of moveEndpoint.members.filter(member=>member.group===role && member.editable)){
+   const row=defaultRow.cloneNode(true);
+   row.dataset.namedJobRole=role;
+   row.dataset.jobProfile=job.profile_key;
+   row.querySelector('strong').textContent=job.name;
+   const button=row.querySelector('[data-move-profile-key]');
+   button.dataset.moveProfileKey=job.profile_key;
+   if(pendingRemoval(history.get(job.id))){
+    button.dataset.moveProfileEntry='remove';button.textContent='Retry removal';
    }
+   previous.after(row);previous=row;
   }
  }
  for(const row of view.querySelectorAll('[data-job-profile]')){
-  const job=moveAdapter.members.find(member=>member.profile_key===row.dataset.jobProfile);
-  row.querySelector('[data-move-profile-key]').hidden=Boolean(moveEndpoint && !job?.editable);
-  if(moveEndpoint && job){
+  const job=moveEndpoint.members.find(member=>member.profile_key===row.dataset.jobProfile);
+  row.querySelector('[data-move-profile-key]').hidden=!job?.editable;
+  if(job){
    const setting=row.querySelector('[data-job-setting]');
    setting.textContent=job.profile;setting.title=job.source;
   }
@@ -3525,35 +3454,7 @@ function renderMemberProfiles(){
   row.querySelector('[data-move-member-mark]')?.remove();
   if(state) row.append(memberMoveMark(job.id,state));
  }
- const members=moveAdapter.members.filter(member=>!member.profile_key);
- const launcher=card.contains(moveButton) ? moveButton : null;
- section.hidden=Boolean(moveEndpoint) || !members.length;
- if(moveEndpoint){
-  renderPilotProfiles(card,history);
- }else{
- const groups=document.createElement('ul');
- groups.dataset.moveProfileGroups='';
- for(const group of new Set(members.map(member=>member.group))){
-  const row=document.createElement('li'), label=document.createElement('span'), counts=document.createElement('span');
-  label.textContent=group;
-  counts.dataset.moveMemberMark=group;
-  counts.textContent=moveStateSummary(members.filter(member=>member.group===group).map(member=>states.get(member.id)));
-  row.append(label,profileEntry('Add override',group,'add'),counts);
-  groups.append(row);
- }
- section.replaceChildren(groups);
- for(const member of members){
-  const state=states.get(member.id);
-  if(!member.override && !state) continue;
-  const row=document.createElement('p');
-  row.append(member.name+' · '+member.group+' · '+member.profile);
-  const retry=pendingRemoval(history.get(member.id));
-  if(member.override) row.append(profileEntry('Change',member.group,'change',member.id));
-  if(member.override || retry) row.append(profileEntry(retry ? 'Retry removal' : 'Remove',member.group,'remove',member.id));
-  if(state) row.append(memberMoveMark(member.id,state));
-  section.append(row);
- }
- }
+ renderPilotProfiles(card,history);
  const replacement=launcher && findProfileEntry(launcher.dataset);
  if(replacement){moveButton=replacement;replacement.setAttribute('aria-expanded','true');}
  restore?.();
@@ -3565,32 +3466,31 @@ function memberMoveMark(id,state){
  mark.textContent=state[0].toUpperCase()+state.slice(1);
  return mark;
 }
-function moveMemberForSelection(){
- const key=moveButton.dataset.moveProfileKey;
- return moveAdapter.members.find(member=>key ? member.profile_key===key : member.id===moveMember.value);
-}
 function configurePilotMove(button){
- const {moveProfileEntry:entry,moveGroup:group,moveSelectedMember:id}=button.dataset;
- const member=moveEndpoint.members.find(member=>member.id===id);
+ const {moveProfileEntry:entry,moveGroup:group,moveSelectedMember:id,moveProfileKey:key}=button.dataset;
+ const member=moveEndpoint.members.find(member=>key ? member.profile_key===key : member.id===id);
  const role=moveEndpoint.roles.find(role=>role.role===(member?.role ?? group));
  const profile=member?.profile ?? role.profile;
  const [family]=profile.split(':');
- const needsAccount=Boolean(member || moveEndpoint.members.some(member=>member.role===role.role && !member.override));
- pilotEntry={entry,member,role,profile,family:member?.family ?? family,needsAccount,account:''};
- const pending=[...moveRequests.values()].reverse().find(({scope,target})=>
-  member ? scope.member===member.id && Boolean(target.remove_override)===(entry==='remove') :
-  scope.role===role.role);
- if(pending) pilotEntry.retry=pending;
+ const members=member ? [member] : moveEndpoint.members.filter(member=>member.role===role.role && !member.override);
+ const scope=key ? {profile_key:key} : member ? {group:member.group,member:member.id} : {role:role.role};
+ const pending=[...moveRequests.values()].reverse().find(request=>
+  JSON.stringify(request.scope)===JSON.stringify(scope) &&
+  Boolean(request.target.remove_override)===(entry==='remove'));
+ pilotEntry={entry,member,role,profile,family,members,scope,account:pending?.target.account,retry:pending};
  moveDialog.setAttribute('data-profile-mode','');
- moveDialog.setAttribute('data-shared-move','');
- moveForm.querySelector('#move-title').textContent='Move '+(member?.name ?? role.name);
+ moveForm.querySelector('#move-title').textContent=key ? 'Next '+(member?.name ?? key)+' job' :
+  'Move '+(member?.name ?? role.name);
  const current=moveForm.querySelector('[data-move-current]');
  current.hidden=false;
  current.textContent='Current · '+profileDisplay(profile).join(' · ');
- moveWhen.hidden=true;moveWhen.disabled=true;
+ moveWhen.hidden=Boolean(key);
+ moveWhen.disabled=false;
+ moveWhenChoice('now').checked=true;
+ moveWhenChoice('percent').disabled=true;
+ movePercent.disabled=true;
+ moveWhen.querySelector('[data-move-source]').textContent=member?.account || members[0]?.account || 'Current account';
  moveForm.querySelector('[data-move-instructions]').hidden=false;
- moveAddOverride.hidden=true;
- moveFields.hidden=true;moveFields.disabled=true;
  pilotFields.hidden=entry==='remove';pilotFields.disabled=pilotFields.hidden;
  pilotFamily.replaceChildren(...['claude','codex'].map(family=>
   moveOption(profileParts(family)[0],family)));
@@ -3663,110 +3563,77 @@ function chooseModelOption(index){
 }
 function pilotSelection(){
  if(pilotEntry.retry) return {...pilotEntry.retry,ready:true};
- const {entry,member,role,profile,family,needsAccount}=pilotEntry;
- const scope=member ? {group:member.group,member:member.id} : {role:role.role};
- const remove=entry==='remove';
- const account=moveChoices.querySelector(':checked')?.value ?? '';
- const selected=[pilotFamily.value,pilotModelKey,pilotEffort.value].join(':');
- const target=remove ? {remove_override:true} : account ? {account,profile:selected} : {profile:selected};
- const key=JSON.stringify([scope,target]);
- const sameProfile=profileDisplay(selected).join(':')===profileDisplay(profile).join(':');
- const ready=remove || Boolean(pilotModelKey && pilotEffort.value &&
-  (!sameProfile || moveRequests.has(key)) && (!needsAccount || pilotFamily.value===family || account));
- return {scope,target,key,ready};
+ const {entry,scope,profile,members}=pilotEntry;
+ const target={};
+ if(entry==='remove') target.remove_override=true;
+ else{
+  const account=moveChoices.querySelector(':checked')?.value ?? '';
+  const selected=[pilotFamily.value,pilotModelKey,pilotEffort.value].join(':');
+  const changed=profileDisplay(selected).join(':')!==profileDisplay(profile).join(':');
+  if(pilotModelKey && pilotEffort.value && changed) target.profile=selected;
+  if(!scope.profile_key && account && members.some(member=>member.account!==account)) target.account=account;
+ }
+ const validProfile=Boolean(pilotModelKey && pilotEffort.value);
+ const needAccount=!scope.profile_key && members.some(member=>member.family!==pilotFamily.value);
+ return {scope,target,key:JSON.stringify([scope,target]),
+  ready:entry==='remove' || (validProfile && (!needAccount || Boolean(target.account))),
+  unchanged:!Object.keys(target).length && validProfile};
+}
+function renderPilotMembers(){
+ const {members,scope}=pilotEntry;
+ const rows=scope.profile_key ? [] : members;
+ movePreview.querySelector('[data-move-preview-count]').textContent=
+  rows.length+' '+(rows.length===1 ? 'member moves' : 'members move');
+ movePreviewRows.replaceChildren(...rows.map(member=>{
+  const row=document.createElement('li');
+  row.textContent=member.name;row.dataset.moveMemberId=member.id;
+  return row;
+ }));
+ movePreview.hidden=Boolean(scope.profile_key);
+ updateMoveScrollCue();
+}
+function updatePilotTiming(){
+ const selected=moveChoices.querySelector(':checked')?.value ?? '';
+ const target=moveTargets.find(([name])=>name===selected);
+ const resetName=moveWhen.querySelector('[data-move-reset-name]');
+ resetName.textContent=selected || 'the selected account';
+ resetName.style.color=target?.[2] ?? '';
+ moveWhen.querySelector('[data-move-reset-time]').textContent=target?.[7] ?? '';
+ moveReset.closest('label').hidden=false;
+ moveReset.disabled=true;
+ const reason=moveWhen.querySelector('[data-move-reset-reason]');
+ reason.textContent='Use the group’s next move to set a reset or percent.';
+ reason.hidden=false;
+ for(const measure of moveWhen.querySelectorAll('input[name=measure]')){
+  measure.disabled=true;measure.closest('label').hidden=false;
+ }
 }
 function refreshPilotMove(){
  if(!pilotEntry || moveSaving) return;
- const {entry,family,needsAccount}=pilotEntry, changed=pilotFamily.value!==family;
- const key=pilotFamily.value+':'+pilotModelKey;
- const choices=changed && entry!=='remove' && needsAccount
-  ? moveEndpoint.capacity[key] ?? [] : [];
- const selected=pilotEntry.retry?.target.account ??
-  (choices.some(choice=>choice.label===pilotEntry.account) ? pilotEntry.account :
-   choices.find(choice=>choice.picked)?.label ?? '');
+ const {entry,scope,family,account}=pilotEntry;
+ const changed=pilotFamily.value!==family, key=pilotFamily.value+':'+pilotModelKey;
+ const choices=entry==='remove' || scope.profile_key ? [] : moveEndpoint.capacity[key] ?? [];
+ const selected=choices.some(choice=>choice.label===account) ? account :
+  account==='' && !changed ? '' : choices.find(choice=>choice.picked)?.label ?? '';
  const field=moveChoices.closest('fieldset');
  const fable=choices.some(choice=>choice.fable);
  moveDialog.toggleAttribute('data-profile-fable',fable);
- field.hidden=!choices.length;field.disabled=field.hidden;
+ field.hidden=entry==='remove' || Boolean(scope.profile_key);field.disabled=field.hidden;
  moveChoices.replaceChildren(...choices.map(({label,left,fable})=>{
-  const row=(moveTargets.find(([account])=>account===label) ?? [label,'','','default','','default']).slice();
-  if(left) row[1]=left;
-  if(fable) row[4]=fable;
+  const row=(moveTargets.find(([name])=>name===label) ?? [label,'','','default','','default']).slice();
+  row[1]=left;row[4]=fable;
   return moveChoice(row,selected);
  }));
- moveHint.textContent=entry==='remove' ? 'Save removes the override.' : 'Choose a profile.';
- if(changed && pilotModelKey && field.hidden && needsAccount){
-  moveHint.textContent='No account has capacity for this model.';
- }else if(!field.hidden && !moveChoices.querySelector(':checked')){
-  moveHint.textContent='Choose an account.';
+ if(!field.hidden && !changed){
+  const keep=moveChoice(['','','','default'],selected);
+  keep.lastChild.textContent='Keep current account';moveChoices.append(keep);
  }
+ moveWhen.querySelector('input[name=measure][value='+ (fable ? 'fable' : 'all-models') +']').checked=true;
+ updatePilotTiming();
+ const note=field.querySelector('[data-move-capacity-note]');
+ note.textContent=moveEndpoint.capacity_error || (choices.length ? '' : 'No account has capacity for this model.');
+ note.hidden=field.hidden || !pilotModelKey || !note.textContent;
  void previewMove();
-}
-function configureMoveFields(button,group){
- moveSubmit.textContent='Save';
- if(!moveAdapter) return;
- const members=moveAdapter.members.filter(member=>member.group===group && !member.profile_key);
- const {moveProfileEntry:entry,moveProfileKey:key,moveSelectedMember:member}=button.dataset;
- const enabled=Boolean(entry || (!moveEndpoint && group!=='workers' && members.length));
- moveDialog.toggleAttribute('data-shared-move',enabled);
- moveAddOverride.hidden=!enabled || Boolean(entry);
- moveFields.hidden=!entry;moveFields.disabled=!entry;
- const roles={producers:'producer',showrunners:'showrunner',units:'unit director',workers:'worker'};
- moveMember.replaceChildren(moveOption(entry==='add' ? 'Choose a member' : 'All '+group,''),
-  ...members.map(member=>moveOption(member.name+' · '+(roles[group] ?? group),member.id)));
- moveMember.closest('label').hidden=Boolean(key);
- moveMember.value=member ?? '';
- moveProfile.replaceChildren(moveOption('Keep current profile',''),
-  ...(moveAdapter.profiles ?? []).map(profile=>moveOption(profile,profile)));
- moveRemove.checked=entry==='remove';
- movePreview.hidden=true;
- moveDraft=null;movePreviewRequest++;moveAccountChosen=false;
-}
-function updateMoveAccounts(){
- const {moveAccount,moveProfileEntry,moveProfileKey}=moveButton.dataset;
- const member=moveMemberForSelection();
- const memberMove=Boolean(moveProfileEntry || member || moveProfile.value);
- const target=!memberMove || moveAccountChosen ? moveChoices.querySelector(':checked')?.value ?? '' : '';
- const source=member?.account ?? moveAccount;
- const currentFamily=moveAdapter.accounts.find(account=>account.label===source)?.family;
- const family=moveProfile.value.split(':')[0] || member?.profile.split(':')[0] || currentFamily;
- const retry=moveHistoryByMember().get(member?.id)?.some(receipt=>receiptState(receipt)==='pending' &&
-  receipt.target?.account===source && (!moveProfile.value || receipt.target.profile===moveProfile.value));
- const eligible=moveAdapter.accounts.filter(account=>account.family===family && (account.label!==source || retry));
- const choices=eligible.map(account=>moveTargets.find(([label])=>label===account.label)
-  ?? [account.label,'','','default','','default','','']);
- if(target && !moveMember.value && !moveProfile.value && !moveProfileEntry &&
-    target===moveSaved.target && !choices.some(([label])=>label===target)){
-  const saved=moveTargets.find(([label])=>label===target);
-  if(saved) choices.push(saved);
- }
- const selected=choices.some(([label])=>label===target) ? target : '';
- const empty=moveChoice(['','','','default'],selected);
- if(memberMove) empty.lastChild.textContent='Keep current account';
- moveChoices.replaceChildren(...choices.map(choice=>moveChoice(choice,selected)),empty);
- moveChoices.closest('fieldset').hidden=Boolean(moveProfileKey || moveRemove.checked);
-}
-function moveSelection(){
- if(pilotEntry) return pilotSelection();
- if(!moveDialog.hasAttribute('data-shared-move')) return null;
- const {moveGroup:group,moveProfileEntry,moveProfileKey}=moveButton.dataset;
- const member=moveMember.value, profile=moveProfile.value, remove_override=moveRemove.checked;
- const account=moveProfileKey ? '' : moveChoices.querySelector(':checked')?.value ?? '';
- if(moveEndpoint && !moveProfileKey && !member && !moveProfileEntry && moveFields.hidden) return null;
- const scope=moveProfileKey ? {profile_key:moveProfileKey} : member ? {group,member} : {group};
- const shared=Boolean(moveProfileEntry || member || profile || remove_override || (account && moveTiming()==='now'));
- if(!shared) return null;
- const target={};
- if(remove_override) target.remove_override=true;
- else{
-  if(account) target.account=account;
-  if(profile) target.profile=profile;
- }
- const selected=moveProfileKey || member || (!moveEndpoint && !moveProfileEntry);
- return {scope,target,key:JSON.stringify([scope,target]),ready:Boolean(selected) && Object.keys(target).length>0};
-}
-function moveTiming(){
- return moveWhen.querySelector('input[name=when]:checked')?.value ?? '';
 }
 function moveProfileSource(source){
  if(!source) return '';
@@ -3817,17 +3684,17 @@ function moveMemberRow(member,state=''){
  return row;
 }
 async function previewMove(){
- if(!moveButton || moveSaving) return;
+ if(!pilotEntry || moveSaving) return;
  const sequence=++movePreviewRequest;
- movePreviewTiming=moveTiming();
  moveDraft=null;movePreview.hidden=true;moveError.hidden=true;
- const selection=moveSelection();
- moveSubmit.textContent=selection && !pilotEntry ? 'Move' : 'Save';
- if(!selection){
-  moveSubmit.disabled=!moveForm.querySelector('[data-move-unavailable]').hidden;
-  positionMoveDialog();return;
- }
+ renderPilotMembers();
+ const selection=pilotSelection();
+ moveHint.textContent=pilotEntry.entry==='remove' ? 'Save removes the override.' : pilotModelKey ? '' : 'Choose a model.';
  moveSubmit.disabled=true;
+ if(selection.unchanged){
+  moveHint.textContent='There are no changes to save.';
+  moveSubmit.disabled=false;positionMoveDialog();return;
+ }
  if(!selection.ready){positionMoveDialog();return;}
  const {scope,target,key}=selection;
  try{
@@ -3835,7 +3702,7 @@ async function previewMove(){
   if(!preview){
    const request_id=Array.from(crypto.getRandomValues(new Uint8Array(16)),
     byte=>byte.toString(16).padStart(2,'0')).join('');
-   const result=await moveAdapter.preview_move({scope,target,request_id});
+   const result=await moveEndpoint.preview_move({scope,target,request_id});
    preview={key,scope,target,request_id,preview_id:result.preview_id,members:result.members};
   }
   if(sequence!==movePreviewRequest) return;
@@ -3843,31 +3710,29 @@ async function previewMove(){
   const eligible=members.filter(member=>member.eligible).length;
   moveDraft=preview;
   const count=movePreview.querySelector('[data-move-preview-count]');
-  if(pilotEntry){
-   const rows=members.filter(member=>!member.member_id.startsWith('role:'));
-   const name=pilotEntry.member?.name ?? pilotEntry.role.name;
-   const destination=members[0];
-   count.textContent=eligible===members.length ? rows.length+' '+(rows.length===1 ? 'member moves' : 'members move') :
-    eligible+' of '+members.length+' eligible';
-   movePreviewRows.replaceChildren(...rows.map(member=>{
-    if(!member.eligible) return moveMemberRow(member);
-    const row=document.createElement('li');row.textContent=member.name;row.dataset.moveMemberId=member.member_id;
-    return row;
-   }));
-   const profile=profileDisplay(destination?.desired_profile ?? '').join(' · ');
-   const account=preview.target.account;
-   moveHint.textContent=eligible && destination ?
-    (preview.target.remove_override ? 'Save removes the override for '+name+' and uses ' :
-     rows.length ? 'Save moves '+(pilotEntry.member ? name : rows.length+' '+name)+' to ' : 'Save sets '+name+' to ')+
-     [profile,account].filter(Boolean).join(' · ')+'.' : destination?.reason || 'No member can move.';
-  }else{
-   count.textContent=eligible+' of '+members.length+' eligible';
+  const rows=members.filter(member=>!member.member_id.startsWith('role:') && !member.next_job);
+  const name=pilotEntry.member?.name ?? pilotEntry.role.name;
+  const destination=members[0];
+  count.textContent=eligible===members.length ? rows.length+' '+(rows.length===1 ? 'member moves' : 'members move') :
+   eligible+' of '+members.length+' eligible';
+  movePreviewRows.replaceChildren(...rows.map(member=>{
+   if(!member.eligible) return moveMemberRow(member);
+   const row=document.createElement('li');row.textContent=member.name;row.dataset.moveMemberId=member.member_id;
+   return row;
+  }));
+  const profile=profileDisplay(destination?.desired_profile ?? '').join(' · ');
+  const account=preview.target.account;
+  moveHint.textContent=eligible && destination ?
+   (preview.target.remove_override ? 'Save removes the override for '+name+' and uses ' :
+    rows.length ? 'Save moves '+(pilotEntry.member ? name : rows.length+' '+name)+' to ' : 'Save sets '+name+' to ')+
+   [profile,account].filter(Boolean).join(' · ')+'.' : destination?.reason || 'No member can move.';
+  if(pilotEntry.scope.profile_key){
+   count.textContent='Next job';
    movePreviewRows.replaceChildren(...members.map(member=>moveMemberRow(member)));
   }
   movePreview.hidden=false;
   movePreviewRows.scrollTop=0;
-  moveDialog.scrollTop=0;
-  moveSubmit.disabled=!eligible || Boolean(pilotEntry && eligible!==members.length);
+  moveSubmit.disabled=!eligible || eligible!==members.length;
  }catch(error){
   if(sequence!==movePreviewRequest) return;
   moveError.textContent=error.message || 'The preview could not be read.';
@@ -3875,22 +3740,6 @@ async function previewMove(){
  }
  positionMoveDialog();
  updateMoveScrollCue();
-}
-function refreshMoveSelection(){
- if(!moveDialog.hasAttribute('data-shared-move')) return;
- const member=moveMemberForSelection();
- const canRemove=member?.override || pendingRemoval(moveHistoryByMember().get(member?.id));
- moveFields.querySelector('[data-move-member-text]').textContent=moveMember.selectedOptions[0]?.textContent ?? '';
- moveRemove.closest('[data-move-remove-row]').hidden=!canRemove;
- if(!canRemove) moveRemove.checked=false;
- moveProfile.disabled=moveRemove.checked;
- moveFields.querySelector('[data-move-profile-label]').hidden=moveRemove.checked;
- moveFields.querySelector('[data-move-inherited]').hidden=!moveRemove.checked;
- updateMoveAccounts();
- updateMoveWhen();
- moveWhen.hidden=Boolean(moveButton.dataset.moveProfileEntry || moveMember.value || moveProfile.value || moveRemove.checked);
- moveForm.querySelector('[data-move-instructions]').hidden=moveWhen.hidden;
- void previewMove();
 }
 function receiptState(member){
  if(member.state==='saved') return 'saved';
@@ -3954,9 +3803,9 @@ async function readMoveReceipts(){
   try{
    const response=await fetch(location.pathname+'?view=move-data',{cache:'no-store',signal:pageRequestSignal()});
    if(!response.ok) return;
-   const {members,accounts,profiles,receipts,roles,model_labels,capacity}=await response.json();
+   const {members,accounts,profiles,receipts,roles,model_labels,capacity,capacity_error}=await response.json();
    if(request!==moveDataRequest || moveButton || moveSaving) return;
-   Object.assign(moveEndpoint,{members,accounts,profiles,roles,model_labels,capacity,ready:true});
+   Object.assign(moveEndpoint,{members,accounts,profiles,roles,model_labels,capacity,capacity_error,ready:true});
    moveReceipts.clear();
    for(const receipt of receipts){
     moveReceipts.set(moveReceiptKey(receipt),receipt);
@@ -3972,19 +3821,6 @@ async function readMoveReceipts(){
   }catch{
    return;
   }
- }else if(moveAdapter?.read_move){
-  await Promise.all([...moveReceipts].map(async ([key,member])=>{
-   if(!outstandingReceipt(member)) return;
-   try{
-    const id=member.operation_id;
-    const reading=await moveAdapter.read_move(id);
-    if(reading?.operation_id===id && reading.member_id===member.member_id && moveReceipts.get(key)===member){
-     moveReceipts.set(key,moveReceiptUpdate(member,reading));
-    }
-   }catch{
-    // Preserve the last result when a receipt is unavailable.
-   }
-  }));
  }
  for(const [key,draft] of moveRequests){
   const receipts=[...moveReceipts.values()].filter(member=>member.request_id===draft.request_id);
@@ -4009,7 +3845,7 @@ function openMoveDialog(button){
  if(selected) close(true);
  closeQuota(false);
  const card=view.querySelector('[data-move-targets]');
- const {moveAccount:account,moveGroup:group,nextTarget:target,moveProfileEntry:entry,moveProfileKey:key}=button.dataset;
+ const {moveAccount:account,moveGroup:group,nextTarget:target,moveProfileEntry:entry}=button.dataset;
  const settings=JSON.parse(card.dataset.nextSettings), unavailable=settings===null;
  const targets=JSON.parse(group==='workers' && !entry ? card.dataset.workersTargets : card.dataset.moveTargets);
  const [percent,measure,reset,resetText,defaultTarget]=settings?.[group] ?? [card.dataset.movePercent,'all-models','',''];
@@ -4020,10 +3856,14 @@ function openMoveDialog(button){
  if(group!=='workers' && target && !choices.some(([label])=>label===target)) choices.push([target,'','','default','','default','','']);
  moveButton=button;button.setAttribute('aria-expanded','true');
  moveDialog.removeAttribute('data-profile-mode');
+ if(movePreview) movePreview.hidden=true;
  moveDialog.removeAttribute('data-profile-fable');
+ moveWhenChoice('percent').disabled=false;
+ movePercent.disabled=false;
  if(pilotFields){pilotFields.hidden=true;pilotFields.disabled=true;}
- if(moveEndpoint && entry && !key){
-  moveTargets=targets;
+ if(moveEndpoint && entry){
+  moveTargets=JSON.parse(card.dataset.workersTargets);
+  movePercent.value=percent;
   moveChoices.replaceChildren();
   moveForm.querySelector('[data-move-unavailable]').hidden=true;
   configurePilotMove(button);
@@ -4033,24 +3873,23 @@ function openMoveDialog(button){
   updates.abandon();
   return;
  }
- moveDialog.querySelector('#move-title').textContent=entry ? (key ? 'Next '+key+' job' : 'Move '+group)
-  : 'Next move of '+group;
+ moveDialog.querySelector('#move-title').textContent='Next move of '+group;
  const current=moveForm.querySelector('[data-move-current]');
- current.hidden=Boolean(entry);
- if(!entry) current.replaceChildren('The '+group+' run on ',moveAccountName(account,color),' now.');
+ current.hidden=false;
+ current.replaceChildren('The '+group+' run on ',moveAccountName(account,color),' now.');
  const source=moveForm.querySelector('[data-move-source]');
  source.textContent=account;source.style.color=color ?? '';
  moveChoices.replaceChildren();
  for(const field of moveForm.querySelectorAll('fieldset:not([data-pilot-fields])')){
-  field.hidden=unavailable && !entry;field.disabled=field.hidden;
+  field.hidden=unavailable;field.disabled=field.hidden;
  }
- moveForm.querySelector('[data-move-instructions]').hidden=unavailable && !entry;
- moveForm.querySelector('[data-move-unavailable]').hidden=!unavailable || Boolean(entry);
- configureMoveFields(button,group);
+ moveForm.querySelector('[data-move-instructions]').hidden=unavailable;
+ moveForm.querySelector('[data-move-unavailable]').hidden=!unavailable;
+ moveWhen.querySelector('input[name=measure][value=all-models]').disabled=false;
  const fable=moveForm.querySelector('input[name=measure][value=fable]');
  fable.closest('label').hidden=fable.disabled=group==='workers';
- moveSubmit.disabled=unavailable && !entry;
- if(!unavailable || entry){
+ moveSubmit.disabled=unavailable;
+ if(!unavailable){
   moveChoices.append(...choices.map(choice=>moveChoice(choice,selectedTarget)),moveChoice(['','','','default'],selectedTarget));
   movePercent.value=percent;
   moveForm.elements.namedItem('measure').value=measure;
@@ -4061,22 +3900,14 @@ function openMoveDialog(button){
  updateMoveWhen();
  if(moveSaved.reset && moveReset.dataset.reset===moveSaved.reset) moveReset.checked=true;
  updateMoveHint();
- if(entry || !unavailable) refreshMoveSelection();
  moveDialog.showModal();positionMoveDialog();
- const focus=entry ? (key || (moveMember.value && !moveRemove.checked) ? moveProfile : moveMember)
-  : moveChoices.querySelector(':checked') ?? moveCancel;
- focus.focus({preventScroll:true});
- if(moveDialog.hasAttribute('data-shared-move')) moveDialog.scrollTop=0;
+ (moveChoices.querySelector(':checked') ?? moveCancel).focus({preventScroll:true});
  updates.abandon();
 }
 function keepMoveFocus(){
  const focused=document.activeElement;
  if(focused?.matches('[data-move-profile-entry]')){
   return ()=>findProfileEntry(focused.dataset)?.focus({preventScroll:true});
- }
- if(focused?.matches('[data-override-member],[data-move-override-picker]')){
-  const selector=focused.matches('[data-override-member]') ? '[data-override-member]' : '[data-move-override-picker]';
-  return ()=>view.querySelector(selector)?.focus({preventScroll:true});
  }
  if(focused?.matches('[data-next-button]')){
   const group=focused.dataset.moveGroup;
@@ -4200,15 +4031,6 @@ document.addEventListener('click',event=>{
  if(!button) return;
  if(!moveButton) openMoveDialog(button);
 });
-document.addEventListener('click',event=>{
- if(!event.target.closest?.('[data-move-override-picker]')) return;
- pickerOpen=!pickerOpen;renderMemberProfiles();
- if(pickerOpen) view.querySelector('[data-override-member]').focus();
-});
-document.addEventListener('change',event=>{
- if(!event.target.matches?.('[data-override-member]')) return;
- pickerMember=event.target.value;renderMemberProfiles();
-});
 document.addEventListener('keydown',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-next-button]') : null;
  if(!button || !['Enter',' '].includes(event.key)) return;
@@ -4218,18 +4040,12 @@ moveChoices.addEventListener('change',()=>{
  if(pilotEntry){
   pilotEntry.retry=null;
   pilotEntry.account=moveChoices.querySelector(':checked')?.value ?? '';
+  updatePilotTiming();
   void previewMove();
   return;
  }
- moveAccountChosen=true;
  updateMoveWhen();
- if(moveDialog.hasAttribute('data-shared-move')) void previewMove();
 });
-moveAddOverride?.addEventListener('click',()=>{
- moveAddOverride.hidden=true;moveFields.hidden=false;moveFields.disabled=false;
- refreshMoveSelection();moveMember.focus({preventScroll:true});
-});
-moveFields?.addEventListener('change',refreshMoveSelection);
 pilotFamily?.addEventListener('change',()=>{pilotEntry.retry=null;selectPilotModel('');refreshPilotMove();});
 pilotEffort?.addEventListener('change',()=>{pilotEntry.retry=null;refreshPilotMove();});
 pilotModel?.addEventListener('click',()=>showModelOptions(pilotModelKey ? '' : pilotModel.value));
@@ -4264,9 +4080,9 @@ modelOptions?.addEventListener('click',event=>{
 });
 for(const kind of ['input','change','click']){
  moveWhen.addEventListener(kind,event=>{
+  if(pilotEntry) return;
   if(event.target.closest('[data-move-percent-body]')) moveWhenChoice('percent').checked=true;
   updateMoveHint();
-  if(moveDialog.hasAttribute('data-shared-move') && moveTiming()!==movePreviewTiming) void previewMove();
  });
 }
 moveCancel.addEventListener('click',closeMoveDialog);
@@ -4298,7 +4114,7 @@ async function submitSharedMove(){
  let accepted=false, reason='';
  let refused=false;
  try{
-  const result=await moveAdapter.apply_move({scope,target,preview_id,request_id});
+  const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id});
   const members=result.members ?? [];
   const receipts=members.filter(member=>member.operation_id).map(member=>{
    const key=moveReceiptKey(member);
@@ -4330,7 +4146,6 @@ async function submitSharedMove(){
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){
    closeMoveDialog();
-   if(!moveEndpoint) void readMoveReceipts();
    void updates.refresh(true);
   }
   else{
@@ -4341,12 +4156,13 @@ async function submitSharedMove(){
 }
 async function submitMoveDialog(){
  if(!moveButton || moveSaving || moveSubmit.disabled) return;
- const selection=moveSelection();
- if(moveDialog.hasAttribute('data-shared-move') && (moveTiming()!==movePreviewTiming ||
-    (selection ? selection.key!==moveDraft?.key : !movePreview.hidden))){
-  void previewMove();return;
+ if(pilotEntry){
+  const selection=pilotSelection();
+  if(selection.unchanged){closeMoveDialog();return;}
+  if(selection.key===moveDraft?.key) await submitSharedMove();
+  else void previewMove();
+  return;
  }
- if(selection){await submitSharedMove();return;}
  const {moveGroup:group,nextTarget:savedTarget}=moveButton.dataset;
  const {target,when,percent,measure}=Object.fromEntries(new FormData(moveForm));
  const now=Boolean(target) && when==='now';
@@ -4446,7 +4262,7 @@ if(moveEndpoint || moveReceipts.size){renderMoveReceipts();void readMoveReceipts
 for(const name of ['resize','scroll']) addEventListener(name,()=>closeQuota(false),{passive:true});
 for(const name of ['resize','scroll']) addEventListener(name,positionMoveDialog,{passive:true});
 })();"""
-VERSION_PARTS = (POPUP, MOVE_DIALOG, MOVE_OVERRIDE_FIELDS, MOVE_PREVIEW, QUOTA_PANEL, STYLE, SCRIPT)
+VERSION_PARTS = (POPUP, MOVE_DIALOG, MOVE_PROFILE_FIELDS, MOVE_PREVIEW, QUOTA_PANEL, STYLE, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
 
 

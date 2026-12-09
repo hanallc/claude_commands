@@ -2845,7 +2845,7 @@ class HandMoveWait:
             _ = self.stage(self.batch_id, holder=holder, revision=group_revision(groups, self.group))
         print(f"{self.group}: waits for {holder} to end.", file=sys.stderr, flush=True)
 
-    def end(self, *, lost: bool = False) -> None:
+    def end(self) -> None:
         with group_admission_lock(self.group):
             try:
                 record = read_tracked_move(self.batch_id)
@@ -2855,16 +2855,10 @@ class HandMoveWait:
                        for row in record.progress.members):
                 return
             stopped = group_stop_request(self.group, self.batch_id, record.progress.selection_id)
-            if stopped is not None:
-                finish_stopped_group_batch(record, stopped)
-            elif lost:
-                now = datetime.now(timezone.utc)
-                members = tuple(replace(row, state=MemberMoveFailed(now, now - record.progress.started, GROUP_MOVE_BUSY_REASON,
-                                        failure_kind=MoveFailureKind.MOVE_IN_PROGRESS))
-                                for row in record.progress.members)
-                finish_move_progress(replace(record, progress=replace(record.progress, members=members), updated=now))
-            else:
+            if stopped is None:
                 self.discard_startup()
+            else:
+                finish_stopped_group_batch(record, stopped)
 
 
 QUOTA_CHECK_HOLDS_REASON = "The quota check holds the group. The move tries again when it ends."
@@ -2944,18 +2938,15 @@ def group_move_lock(group: role_map.ClaudeGroup, holder: GroupLockHolder = Group
     """
     path = _group_lock_path(group)
     path.parent.mkdir(parents=True, exist_ok=True)
-    lost = False
     try:
         lock = file_lock.take_exclusive(path) if wait is None else _take_for_hand_move(group, wait)
         if not isinstance(lock, file_lock.ExclusiveLock):
-            lost = True
             yield file_lock.LockResult.BUSY
             return
         try:
             os.ftruncate(lock.descriptor, 0)
             _ = os.pwrite(lock.descriptor, holder.value.encode(), 0)
-            lost = _group_move_running(group, wait)
-            yield file_lock.LockResult.BUSY if lost else file_lock.LockResult.ACQUIRED
+            yield file_lock.LockResult.BUSY if _group_move_running(group, wait) else file_lock.LockResult.ACQUIRED
         finally:
             try:
                 os.ftruncate(lock.descriptor, 0)
@@ -2963,7 +2954,7 @@ def group_move_lock(group: role_map.ClaudeGroup, holder: GroupLockHolder = Group
                 lock.release()
     finally:
         if isinstance(wait, HandMoveWait):
-            wait.end(lost=lost)
+            wait.end()
 
 
 def own_claim_owner() -> ClaimOwner:
