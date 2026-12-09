@@ -17,6 +17,7 @@ from decimal import Decimal
 from enum import StrEnum
 from functools import cache, partial
 from hashlib import sha256
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -80,11 +81,13 @@ class CloudMachineFailure(CloudDeclined):
 
 
 SPLIT_REQUIRED = 'split-required'
+type GateParts = tuple[tuple[str, ...], tuple[str, ...]]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class CloudSplitRequired(CloudDeclined):
     reason: str = 'The slow-box estimate needs two boxes'
+    parts: GateParts
 
 
 class AwsGateUnavailable(GatePlacementIncomplete):
@@ -118,7 +121,8 @@ class GateRequestRefused(GateRefused):
 def worker_declined(declined: CloudDeclined) -> dict[str, object]:
     """Save the worker decline so the queue reads its kind even when an old tree relays only the reason."""
     if isinstance(declined, CloudSplitRequired):
-        return {'status': SPLIT_REQUIRED, 'reason': declined.reason}
+        return {'status': SPLIT_REQUIRED, 'reason': declined.reason,
+                'parts': [{'modules': part} for part in declined.parts]}
     status = {'temporary': 'fallback', 'aws_closed': gate_dispatch.AWS_CLOSED,
               'run_ends': gate_dispatch.RUN_WORD_REFUSED}[declined.decline_kind]
     return {'status': status, 'reason': declined.reason}
@@ -977,10 +981,10 @@ _SLOW_MODULE_SECONDS_SQL = """SELECT (
 ) FROM json_each(:keys) AS requested"""
 
 
-def slow_module_run_seconds(modules: Sequence[str], vcpus: int) -> float:
-    """Estimate the run from the slowest recent pass of each module at this vCPU count."""
-    if not modules:
-        return 0.0
+def slow_module_seconds(modules: Sequence[str], vcpus: int) -> dict[str, float]:
+    """Read the slowest recent pass of each module at this vCPU count."""
+    if not modules or not vcpus:
+        return {}
     count = conf.read_or_repository('test_times').whole('slowest.claude_commands.runs')
     keys = [module.removeprefix('scripts/').split('/', 1) for module in modules]
     try:
@@ -988,11 +992,22 @@ def slow_module_run_seconds(modules: Sequence[str], vcpus: int) -> float:
             rows = cast(list[tuple[float | None]], connection.execute(_SLOW_MODULE_SECONDS_SQL,
                 {'keys': json.dumps(keys), 'vcpus': vcpus, 'count': count}).fetchall())
     except (OSError, sqlite3.Error):
-        return 0.0
-    seconds = [wall for (wall,) in rows if wall is not None]
-    if len(seconds) != len(modules):
-        return 0.0
-    return max(max(seconds), sum(seconds) / vcpus)
+        return {}
+    return {module: wall for module, (wall,) in zip(modules, rows, strict=True) if wall is not None}
+
+
+def module_run_estimate(seconds: Sequence[float], vcpus: int) -> float:
+    return max(max(seconds), sum(seconds) / vcpus) if seconds else 0.0
+
+
+def balance_module_times(times: dict[str, float]) -> GateParts:
+    parts: tuple[list[str], list[str]] = ([], [])
+    totals = [0.0, 0.0]
+    for module, seconds in sorted(times.items(), key=lambda item: -item[1]):
+        part = min(range(len(parts)), key=lambda index: (totals[index], len(parts[index])))
+        parts[part].append(module)
+        totals[part] += seconds
+    return tuple(parts[0]), tuple(parts[1])
 
 
 @dataclass(frozen=True)
@@ -1662,15 +1677,32 @@ class GateWorker:
                         or mode == gate.SuiteMode.TARGETED.value and not request.get('full', False))
             return gate.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
 
-        @cache
-        def slow_run_seconds(vcpus: int) -> float:
-            if paired or request.get('named_modules') is True or not vcpus:
-                return 0.0
-            return slow_module_run_seconds(cast(list[str], request['modules']), vcpus)
+        modules = cast(list[str], request.get('modules', []))
+        can_split = len(modules) > 1 and not request.get('deadline_part') and not request.get('retry_launch')
+        slow_history = cache(partial(slow_module_seconds, modules))
+        fallback_variants: list[tuple[int, bool]] = []
+        split: CloudSplitRequired | None = None
+
+        def defer_launch(offset: int, vcpus: int, times: dict[str, float], reserve_s: float,
+                         split: CloudSplitRequired | None, *, use_history_only: bool,
+                         has_slow_estimate: bool) -> CloudSplitRequired | None:
+            if use_history_only:
+                return split
+            if can_split and times and split is None:
+                parts = balance_module_times(times)
+                part_budget = values.whole('lifetime_minutes') * 60 - reserve_s
+                if all(module_run_estimate([times[module] for module in part], vcpus) <= part_budget for part in parts):
+                    split = CloudSplitRequired(parts=parts)
+            if has_slow_estimate:
+                fallback_variants.append((offset, True))
+            return split
 
         skipped_for_time = False
-        estimate_did_not_fit = False
-        for offset in range(index, len(variants)):
+        fallback_logged = False
+        ranked_variants = ((choice, False) for choice in range(index, len(variants)))
+        for offset, use_history_only in chain(ranked_variants, fallback_variants):
+            if use_history_only and split is not None:
+                break
             earlier_call_may_have_launched = False
             variant = variants[offset]
             pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))
@@ -1696,8 +1728,12 @@ class GateWorker:
             if self.clock() >= expires:
                 skipped_for_time = True
                 break
+            if use_history_only and not fallback_logged:
+                print('The slow-box estimate exceeds the launch budget. Use the previous admission check.', flush=True)
+                fallback_logged = True
             budget = history_limit(vcpus)
-            slow_run_s = slow_run_seconds(vcpus) if self.clock() < expires else 0.0
+            use_slow_history = not (use_history_only or paired or request.get('named_modules') is True)
+            slow = slow_history(vcpus) if use_slow_history and self.clock() < expires else {}
             if self.clock() >= expires:
                 skipped_for_time = True
                 break
@@ -1707,14 +1743,21 @@ class GateWorker:
             if isinstance(budget, gate_record.GateTimeLimit) and seconds > 0:
                 assert isinstance(budget.history_factor, float)
                 factor = budget.history_factor
-            expected_run_s = slow_run_s or (seconds / factor if factor else 0.0)
+            history_run_s = seconds / factor if factor else 0.0
+            missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
+            times = {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
+            expected_run_s = module_run_estimate(list(times.values()), vcpus) if slow else history_run_s
+            reserve_s = 0.0
             if expected_run_s:
+                reserve_s = self.api.timeout_s + values.number('result_margin_s')
                 startup = startup_seconds()
-                startup_s = 0.0 if isinstance(startup, GateStartupUnmeasured) else startup
-                latest_launch = expires - values.number('result_margin_s') - self.api.timeout_s - expected_run_s - startup_s
+                if not isinstance(startup, GateStartupUnmeasured):
+                    reserve_s += startup
+                latest_launch = expires - reserve_s - expected_run_s
                 if self.clock() > latest_launch:
                     skipped_for_time = True
-                    estimate_did_not_fit = True
+                    split = defer_launch(offset, vcpus, times, reserve_s, split,
+                                         use_history_only=use_history_only, has_slow_estimate=bool(slow))
                     continue
             links['gate_time_limit_s'] = str(seconds)
             credentials = self.api.call('export-credentials', '--format', 'process', service='configure')
@@ -1880,14 +1923,14 @@ class GateWorker:
             else:
                 # The time check stopped the send. Clear the launch marker before the next variant.
                 skipped_for_time = True
-                estimate_did_not_fit = True
+                split = defer_launch(offset, vcpus, times, reserve_s, split,
+                                     use_history_only=use_history_only, has_slow_estimate=bool(slow))
                 save(path, {**saved_order, 'variant': offset + 1})
         self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
         if skipped_for_time:
             record_lifetime_stop(request, 'launch refused')
-            if (estimate_did_not_fit and not request.get('deadline_part') and not request.get('retry_launch')
-                    and len(cast(list[str], request['modules'])) > 1):
-                return CloudSplitRequired()
+            if split is not None:
+                return split
             return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
         return CloudDeclined('Spot capacity is unavailable in every configured region')
 
@@ -2992,29 +3035,12 @@ def claim_aws_gate_request(dispatch: AssignedCloudGate, identity: dict[str, obje
     return True
 
 
-def saved_split_parts(folder: Path, modules: Sequence[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Save two balanced module lists before either box starts."""
-    path = folder / 'split-plan.json'
-    if path.exists():
-        rows = ledger.rows(read(path), 'parts')
-        parts = [tuple(cast(list[str], row['modules'])) for row in rows]
-        if len(parts) != 2 or not all(parts) or sorted(part for group in parts for part in group) != sorted(modules):
-            raise ValueError('The saved AWS split has a different module list')
-        return parts[0], parts[1]
-    times = recorded_module_seconds(modules)
-    default = median(times.values()) if times else 1.0
-    pending = {module: times.get(module.removeprefix('scripts/'), default) for module in modules}
-    first: list[str] = []
-    second: list[str] = []
-    totals = [0.0, 0.0]
-    for module, seconds in sorted(pending.items(), key=lambda item: -item[1]):
-        part = 0 if totals[0] <= totals[1] else 1
-        (first, second)[part].append(module)
-        totals[part] += seconds
-    if not first or not second:
-        raise ValueError('The AWS split needs at least two modules')
-    save(path, {'parts': [{'modules': first}, {'modules': second}]})
-    return tuple(first), tuple(second)
+def read_split(folder: Path, outcome: dict[str, object]) -> CloudSplitRequired:
+    # Older controllers saved the lists separately from the worker outcome.
+    plan = outcome if 'parts' in outcome else read(folder / 'split-plan.json')
+    first, second = ledger.rows(plan, 'parts')
+    return CloudSplitRequired(parts=(tuple(cast(list[str], first['modules'])),
+                                     tuple(cast(list[str], second['modules']))))
 
 
 def complete_split_gate(folder: Path, first: CloudPartCompleted, second: CloudPartCompleted, mode: gate.SuiteMode,
@@ -3090,7 +3116,9 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
 
         folder = root / attempt.identifier
         modules = request_test_modules(repo, tree, selected)
-        parts = saved_split_parts(folder, modules)
+        parts = outcome.parts
+        if not all(parts) or sorted(module for part in parts for module in part) != sorted(modules):
+            raise ValueError('The saved AWS split has a different module list')
         completed: list[CloudPartCompleted] = []
         print('The slow-box estimate exceeds the launch budget. Run the gate on two boxes.', flush=True)
         for number, part in enumerate(parts, 1):
@@ -3098,7 +3126,8 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
             part_selection = gate.TreeSelection(part, tree)
             part_identity = {**identity, 'modules': list(part), 'selection_tree': tree}
             outcome = submit(part_current, part_identity, selected=part_selection,
-                             type_dirs=type_dirs if number == 1 else (), deadline_part=True)
+                             type_dirs=type_dirs if number == 1 else (), deadline_part=True,
+                             previous_part=folder / 'part-1.json' if number == 2 else None)
             if isinstance(outcome, CloudDeclined):
                 reason = f'AWS gate part {number} did not complete. {outcome.reason}'
                 if completed or isinstance(outcome, CloudMachineFailure):
@@ -3115,7 +3144,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                       mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
                       service: Callable[[Sequence[str]], int], attempt: CloudAttempt,
                       selected: gate.AllModules | gate.TreeSelection, type_dirs: Sequence[str],
-                      deadline_part: bool = False) -> CloudDeclined | CloudCompleted:
+                      deadline_part: bool = False, previous_part: Path | None = None) -> CloudDeclined | CloudCompleted:
     directory = attempt.directory
     command_job = attempt.gate_job
     dispatch = attempt.dispatch
@@ -3133,9 +3162,10 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
         if not same_request or not isinstance(retry_missing_verdict(folder, book, str(error)), CloudMachineFailure):
             raise
         saved_result = read(result_path)
-    if same_request and saved_result.get('status') == SPLIT_REQUIRED and not _outcome_imported(folder):
+    if (same_request and saved_result.get('status') == SPLIT_REQUIRED and not _outcome_imported(folder)
+            and ('parts' in saved_result or (folder / 'split-plan.json').exists())):
         attempt.identifier = folder.name
-        return CloudSplitRequired()
+        return read_split(folder, saved_result)
     ended = same_request and saved_result.get('status') != 'complete' and book.path.exists() and any(
         row.attempt == folder.name and not ledger.gate_is_open(row)
         for row in book.read_snapshot().gate_reservations)
@@ -3189,6 +3219,10 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
         'complete', 'fallback', gate_dispatch.AWS_CLOSED, gate_dispatch.RUN_WORD_REFUSED) and (
         bool(previous.get('retry_launch')) or retryable_cloud_failure(saved_result) is not RetryableCloudFailure.NONE)
     if not retrying and (ended or result_path.exists() and saved_result.get('status') != 'pending'):
+        if deadline_part and same_request and not ended and (folder / 'launch.json').exists():
+            launch = read(folder / 'launch.json')
+            if 'arguments' in launch or 'instance' in launch:
+                return CloudMachineFailure('The earlier AWS gate part box has not ended')
         folder = root / uuid4().hex
         saved_request = {}
     elif same_request:
@@ -3196,20 +3230,22 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
     attempt.identifier = folder.name
     folder.mkdir(parents=True, exist_ok=True)
     retry_launch = ledger.mapping(previous.get('retry_launch', {})) if retrying else {}
-    attempt.interruptions = int(str(previous.get('spot_interruptions', 0))) if retrying else 0
+    first_part = read(previous_part) if previous_part is not None else {}
+    retry_counts = previous if retrying else first_part
+    attempt.interruptions = int(str(retry_counts.get('spot_interruptions', 0)))
     counted_interruption = str(previous.get('counted_interruption', '')) if retrying else ''
-    box_failures = int(str(previous.get('box_failures', 0))) if retrying else 0
+    box_failures = int(str(retry_counts.get('box_failures', 0)))
     counted_box_failure = str(previous.get('counted_box_failure', '')) if retrying else ''
     last_box_failure = str(previous.get('last_box_failure', '')) if retrying else ''
     lost_boxes = (verified_lost_boxes(repo, root, ledger.rows(previous, LOST_BOXES), head, tree)
                   if retrying and LOST_BOXES in previous else [])
-    attempt.lost_verdict = any(box.get('missing_verdict') is True for box in lost_boxes)
+    first_part_losses = ledger.rows(first_part, LOST_BOXES) if LOST_BOXES in first_part else ()
+    attempt.lost_verdict = any(box.get('missing_verdict') is True for box in (*first_part_losses, *lost_boxes))
     values = settings()
     retry_limit = values.whole('spot_interruption_retries')
     box_retry_limit = values.whole('box_failure_retries')
-    if retrying:
-        retry_limit = min(retry_limit, int(str(previous.get('spot_retry_limit', retry_limit))))
-        box_retry_limit = min(box_retry_limit, int(str(previous.get('box_retry_limit', box_retry_limit))))
+    retry_limit = min(retry_limit, int(str(retry_counts.get('spot_retry_limit', retry_limit))))
+    box_retry_limit = min(box_retry_limit, int(str(retry_counts.get('box_retry_limit', box_retry_limit))))
     with cloud_attempt_slot(repo, folder / 'reservation.cgroup', attempt, command_job) as reservation:
         while True:
             state: dict[str, object] = {'attempt': folder.name, **identity,
@@ -3454,7 +3490,7 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
     except (ValueError, KeyError, TypeError) as error:
         return retry_missing_verdict(folder, book, str(error))
     if outcome.get('status') == SPLIT_REQUIRED:
-        return CloudSplitRequired()
+        return read_split(folder, outcome)
     if outcome.get('status') == gate_dispatch.RUN_WORD_REFUSED:
         return CloudDeclined(ledger.text(outcome, 'reason'), 'run_ends')
     if outcome.get('status') == gate_dispatch.AWS_CLOSED:
