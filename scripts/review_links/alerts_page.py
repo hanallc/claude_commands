@@ -201,7 +201,7 @@ def _receiver_html(
 def _receiver_menu(record: staff.StaffSnapshot | ReceiverUnavailable) -> str:
     if isinstance(record, ReceiverUnavailable):
         return ""
-    candidates = [row for row in record.rows if staff._can_take_duty(row)]  # pyright: ignore[reportPrivateUsage]
+    candidates = [row for row in record.rows if staff.can_take_duty(row)]
     groups: list[str] = []
     for kind, title in (("showrunner", "Showrunners"), ("producer", "Producers"), ("unit", "Units")):
         members = sorted((row for row in candidates if row.kind == kind), key=lambda row: (row.name.casefold(), row.id))
