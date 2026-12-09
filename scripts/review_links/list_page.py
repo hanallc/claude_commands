@@ -650,7 +650,12 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
         return item_text_html(", ".join(f"L{entry.number} ({entry.condition})" for entry in dependencies)) or "None"
     if field == "related_to":
         return ", ".join(f"#{number}" for number in cast(tuple[int, ...], value)) or "None"
-    if field in ("state", "requested_by"):
+    if field == "requested_by":
+        requester = cast(the_list.ListRequester, value)
+        if isinstance(requester, the_list.RequestedBy):
+            return html.escape(requester)
+        return names.html(requester, owner_name(names.members, requester))
+    if field == "state":
         return html.escape(cast(str, value)) or "Not recorded"
     if field == "start_delay_hours":
         return html.escape(start_delay_choice(cast(int, value)))

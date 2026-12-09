@@ -2497,11 +2497,19 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
         uploads = _decode_images(request.images, limits)
         saved_digest = item.destination.payload_hash
         if item.destination.request_id.startswith(send.request_id + "-"):
+            command_send = isinstance(request.notice, new_item_dialog.SubmissionNotice) and request.notice.from_command
+            candidates = ((words, new_item_dialog.request_words(request, limits.words_chars, nate_requested=False))
+                          if command_send and request.mockup_first else (words,))
+
             def matches_saved(payload: NewItemRequest) -> bool:
-                fingerprints = _browser_payload_fingerprints(payload, words, evidence, uploads, screenshot, delivery)
-                if item.destination.draft_delivery_replay is DraftDeliveryReplay.LEGACY_RECEIPT:
-                    return saved_digest == fingerprints.former
-                return fingerprints.matches(saved_digest)
+                for candidate in candidates:
+                    fingerprints = _browser_payload_fingerprints(payload, candidate, evidence, uploads, screenshot, delivery)
+                    if item.destination.draft_delivery_replay is DraftDeliveryReplay.LEGACY_RECEIPT:
+                        if saved_digest == fingerprints.former:
+                            return True
+                    elif fingerprints.matches(saved_digest):
+                        return True
+                return False
 
             matches = matches_saved(request)
             if (not matches and isinstance(request.notice, new_item_dialog.SubmissionNotice)
@@ -2745,12 +2753,16 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
         raise SubmissionError("Invalid draft request ID.")
     address = (SubmissionAddress(kind, request.recipient_id, request_id) if legacy_draft or browser_draft
                else _request_address(kind, request.recipient_id, request_id))
+    nate_requested = (not isinstance(initial_delivery, InitialDelivery)
+                      or initial_delivery.author is NewItemAuthor.DECIDING_USER
+                      or initial_delivery.author.name == "nate")
     words = (request.words if isinstance(request, _AutomaticSaveBugRequest)
-             else new_item_dialog.request_words(request, limits.words_chars))
+             else new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested))
     evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
     uploads = _decode_images(request.images, limits)
     if list_draft:
-        previous = _recover_pre_upgrade_native_draft(_request_folder(request_id), address, words, uploads, members,
+        legacy_words = words if nate_requested else new_item_dialog.request_words(request, limits.words_chars)
+        previous = _recover_pre_upgrade_native_draft(_request_folder(request_id), address, legacy_words, uploads, members,
                                                     request=request, capture_target=capture_target)
         if previous is not None:
             return previous

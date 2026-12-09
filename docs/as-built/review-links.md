@@ -1238,8 +1238,9 @@ The route ends with **bob assigns it** when bob is the producer.
 The route has no sentence below it.
 A Bug or Enhancement shows **Mockup** below the route, with **Mockup first** selected and **No mockup**.
 With **Mockup first**, the hint says **You get a picture on the Mockups page before any build.**
-The filed words end with the mockup choice, so the List record and the producer and owner notices carry it.
-`/new_item` files **Mockup first** for a Bug or Enhancement unless nate's words say "no mockup".
+The window files for nate and adds the mockup choice to the filed words and notices.
+`/new_item` adds **Mockup first** to nate's Bug or Enhancement unless his words say "no mockup".
+The command records a staff requester's name on the List. It adds no **Mockup first** line for that requester.
 The text box has room for at least three lines.
 When the window shows **Mockup**, the text box stays below it.
 In a short window, the body scrolls as one area.
@@ -2527,6 +2528,7 @@ The List replays the log in record order to find the previous value of each fiel
 Replay starts with the creation defaults for fields that Added omits, except the requester.
 If Added omits the requester, the first update that records it shows the value.
 New Added entries record the effective requester.
+Studio resolves a staff requester from the fixed staff ID in the List record.
 Replay applies linked delivery, Close, and Reopen before it compares later updates.
 An Updated entry shows its time, source, and the fields that changed.
 An Updated entry compares Evidence lines with the last Evidence value that a field change recorded.

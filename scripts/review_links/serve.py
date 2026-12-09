@@ -3183,7 +3183,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 raise new_item.StaleFilingCaller("The New item caller needs a current List draft.")
 
             def verify_author() -> staff.StaffRow:
-                return new_item.FilingCaller.read(fields["caller"]).owner(staff.authority_snapshot()).row
+                return new_item.filing_author(fields["caller"], staff.authority_snapshot())
 
             with ExitStack() as captures:
                 screenshot: new_item_dialog.SubmissionScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT

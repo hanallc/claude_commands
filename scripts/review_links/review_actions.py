@@ -835,8 +835,10 @@ def _question_filing_retry(saved: review_submissions.SavedSubmission, fields: di
     reason = "The saved question needs a current List keeper."
     match fields:
         case {"owner": str(owner), "producer": str(producer), "unit": str(unit), "source": str(source)}:
+            author = fields.get("author")
             return review_submissions.ListFilingUnavailable(reason, review_submissions.PendingProducerFiling(
-                staff.StaffId(owner), staff.StaffId(producer), unit, source))
+                staff.StaffId(owner), staff.StaffId(producer), unit, source,
+                staff.StaffId(author) if isinstance(author, str) else review_submissions.NewItemAuthor.DECIDING_USER))
         case {"assignee": str(assignee)}:
             return review_submissions.ListFilingUnavailable(reason, review_submissions.list_command_assignee(assignee))
         case _:
@@ -882,7 +884,7 @@ SUBMISSION_TYPES = {new_item_dialog.SubmissionKind.BUG: the_list.ItemType.BUG,
 
 
 def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: review_submissions.ListFilingRoute,
-                             reservation: Path) -> investigation.ListDestination:
+                             reservation: Path, members: staff.StaffSnapshot) -> investigation.ListDestination:
     key = review_items.submission_review_key(saved)
     evidence = studio_card_place(key)
     words = saved.words
@@ -892,11 +894,13 @@ def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: r
                 or the_list.title_type(words.lstrip()) == the_list.ItemType.ENHANCEMENT)
     title = review_submissions.submission_title(words, word_cut=word_cut)
     named = the_list.title_type(title)
+    requester = (the_list.filing_requester(route["author"], members) if "author" in route
+                 else the_list.RequestedBy.NATE)
     return the_list.file_review_item(keeper, title,
                                      owner=route["owner"], producer=route["producer"],
                                      unit=the_list.ReviewListUnit(route["unit_id"]) if "unit_id" in route else route["unit"],
                                      words=words, evidence=evidence, review_key=key, source=route["source"],
-                                     reservation=reservation,
+                                     reservation=reservation, requested_by=requester,
                                      item_type=named if isinstance(named, the_list.ItemType) else SUBMISSION_TYPES[saved.kind])
 
 
@@ -933,7 +937,7 @@ def _ensure_studio_question_filing(saved: review_submissions.SavedSubmission,
 
         def file_row() -> investigation.ListDestination:
             route = _refresh_studio_question_route(saved, reservation, saved_route, members)
-            return _add_submission_list_row(saved, route, reservation)
+            return _add_submission_list_row(saved, route, reservation, members)
 
         def skip_unavailable_producer(error: the_list.UnavailableListProducer) -> None:
             if not isinstance(saved_route, dict):
@@ -986,7 +990,7 @@ def _ensure_list_filing(saved: review_submissions.SavedSubmission) -> None:
         _skip_submission_list_filing(saved, reservation, route.reason, route)
         return
     try:
-        _ = _add_submission_list_row(saved, route, reservation)
+        _ = _add_submission_list_row(saved, route, reservation, staff.snapshot())
     except the_list.UnavailableListProducer as error:
         _skip_submission_list_filing(saved, reservation, str(error), route)
 

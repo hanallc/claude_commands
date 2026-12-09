@@ -35,8 +35,8 @@ from scripts.notify.user_action import NoActionRequired
 from scripts.production import investigation, record_store, staff, the_list
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    change_page, for_you, new_item, new_item_dialog, review_actions, review_items, review_page, review_submissions,
-    send_hold, test_new_item_dialog, test_review_submissions, test_serve,
+    change_page, for_you, list_page, new_item, new_item_dialog, review_actions, review_items, review_page, review_submissions,
+    send_hold, staff_names, test_new_item_dialog, test_review_submissions, test_serve,
 )
 
 from scripts.review_links.browser_test_support import firefox_probe_results
@@ -1697,6 +1697,53 @@ function storedRecipient(id) {
             self.assertNotIn(key, queued_keys)
             self.assertIn(b"Open List item", snapshot.body(key))
             self.assertEqual((snapshot.records[key].owner, snapshot.records[key].title), (bob.id, words))
+
+
+    def test_list_requester_and_mockup_follow_the_new_item_caller(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        document = server.root.parent / "bob"
+        document.mkdir()
+        bob = fixture_member("producer", name="bob", doc=staff.LiveDoc(local_machine(), document))
+        morty = fixture_member("producer", name="morty")
+        builds = fixture_member("showrunner", name="builds")
+        dwight = fixture_member("producer", name="dwight")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
+        _ = conf.path("producer_map").write_text("# Producers use their own rows.\n", encoding="utf-8")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        address = for_you.ConsoleAddress("127.0.0.1", server.port)
+        words = "The requester appears in the List log."
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(change_page, "send_to_staff"),
+              mock.patch.object(for_you, "console_address", return_value=address),
+              mock.patch("platform.system", return_value="Linux")):
+            for number, (caller, relay, requester, label) in enumerate((
+                    (builds, (), builds.id, "builds"),
+                    (builds, ("--for-nate",), the_list.RequestedBy.NATE, "nate"),
+                    (dwight, (), the_list.RequestedBy.DWIGHT, "dwight")), 1):
+                with self.subTest(requester=label):
+                    output, errors = io.StringIO(), io.StringIO()
+                    with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}),
+                          redirect_stdout(output), redirect_stderr(errors)):
+                        result = new_item.main(["bug", bob.name, words, *relay])
+                    self.assertEqual(result, new_item.Outcome.FILED, output.getvalue() + errors.getvalue())
+                    server.finish_new_item_posts()
+                    item = the_list.load(morty.id, f"L{number}")
+                    self.assertEqual(item.requested_by, requester)
+                    added, = the_list.log_field_changes(item)
+                    self.assertEqual(added["requested_by"], requester)
+                    names = staff_names.StaffNames(staff.snapshot())
+                    self.assertIn(label, list_page.field_html("requested_by", item.requested_by, datetime.now(UTC), names))
+                    self.assertNotIn(builds.id, list_page.field_html("requested_by", item.requested_by, datetime.now(UTC), names))
+                    assert isinstance(item.report, the_list.ListReport)
+                    expected = f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}" if relay else words
+                    self.assertEqual(item.report.words, expected)
+                    source = investigation.list_evidence_record(item.report.evidence_key)
+                    self.assertEqual(source.question, expected)
 
 
     def test_cli_save_bug_files_evidence_that_opens_the_studio_card(self) -> None:

@@ -194,6 +194,12 @@ If an update removes the Ask button during a send, Studio shows an error and kee
 `investigation.py file` files an Investigation on the List.
 The command prints the native ID for the answer command.
 An interrupted command with the same words resumes the filing until it prints the ID.
+`investigation.py remove --id I<n>` removes the entry from Review and keeps its native record as List evidence.
+The owner or a parent in the staff chain can remove it. A parent supplies `--owner <staff ID>`.
+
+The List stores `nate`, `dwight`, or the fixed staff ID of the requester.
+Studio shows the name for a fixed staff ID. The Added log records the same requester.
+The New item window files for nate. The New item command files for the current staff session unless it uses `--for-nate`.
 
 Run `the_list.py model-move` from the Morty session to see what the item model move (item 941) changes.
 It is a dry run and writes no record. It counts the state renames and lists each open item that needs a check:

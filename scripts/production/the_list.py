@@ -254,6 +254,15 @@ class RequestedBy(StrEnum):
     DWIGHT = "dwight"
 
 
+type ListRequester = RequestedBy | staff.StaffId
+
+
+def requester_for(member: staff.StaffRow) -> ListRequester:
+    if member.name in RequestedBy:
+        return RequestedBy(member.name)
+    return member.id
+
+
 @dataclass(frozen=True)
 class ReviewByShownId:
     """Select a review through its shown ID, which can be ambiguous."""
@@ -1081,7 +1090,7 @@ class ListItem:
     parked_until: Parking
     blocked_by: tuple[ItemDependency, ...]
     related_to: tuple[int, ...]
-    requested_by: RequestedBy
+    requested_by: ListRequester
     opened: Timestamp
     updated: Timestamp
     closed: Timestamp
@@ -1318,7 +1327,7 @@ class ItemFieldChanges(TypedDict, total=False):
     next_check: NextCheck
     blocked_by: tuple[ItemDependency, ...]
     related_to: tuple[int, ...]
-    requested_by: RequestedBy
+    requested_by: ListRequester
     next_step: str
     latest_status: str
     evidence: str
@@ -2116,10 +2125,18 @@ def _record_marks(item: ListItem, marks: frozenset[ItemMark], moment: datetime, 
     return replace(changed, updated=max(item.updated, moment), log=(*changed.log, event))
 
 
-def _requester(value: str) -> RequestedBy:
-    if value not in RequestedBy:
-        raise ListError("invalid requester")
-    return RequestedBy(value)
+def _requester(value: str) -> ListRequester:
+    if value in RequestedBy:
+        return RequestedBy(value)
+    try:
+        return staff.native_id(value)
+    except staff.StaffRefused:
+        raise ListError("invalid requester") from None
+
+
+def filing_requester(author: staff.StaffId, members: staff.StaffSnapshot) -> ListRequester:
+    member = members.by_id(author)
+    return requester_for(member) if member is not None else _requester(author)
 
 
 def _validate_unit(value: str) -> None:
@@ -3254,7 +3271,7 @@ def _item_text(item: ListItem) -> record_store.RecordText:
               "related_to": json.dumps(item.related_to), "reviews": json.dumps(item.reviews),
               "tags": json.dumps([tag.text for tag in item.tags], ensure_ascii=False),
               "marks": json.dumps(ordered_marks(item.marks)),
-              "requested_by": item.requested_by.value,
+              "requested_by": item.requested_by,
               "opened": _time_text(item.opened), "updated": _time_text(item.updated),
               "closed": _time_text(item.closed), "closing_words": item.closing_words}
     if item.closed_by:
@@ -3955,7 +3972,7 @@ class _CreationDefaults(TypedDict):
     parked_until: Parking
     blocked_by: tuple[ItemDependency, ...]
     related_to: tuple[int, ...]
-    requested_by: RequestedBy
+    requested_by: ListRequester
     closing_words: str
     next_step: str
     latest_status: str
@@ -4031,7 +4048,7 @@ def _require_model_state(before: ItemState, item: ListItem, fields: Collection[s
 
 def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         changes: ItemChanges,
-        number: int | NextNumber = NextNumber.AVAILABLE, requested_by: RequestedBy = _CREATION_DEFAULTS["requested_by"],
+        number: int | NextNumber = NextNumber.AVAILABLE, requested_by: ListRequester = _CREATION_DEFAULTS["requested_by"],
         assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
         new_item_draft_id: list_draft.ListDraftOrigin = list_draft.NoNewItemDraft.ABSENT,
         assignee_copy: ScheduledAssigneeCopy | NoScheduledAssigneeCopy = NoScheduledAssigneeCopy.ABSENT,
@@ -4099,7 +4116,7 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
 
 
 def _new_item(number: int, title: str, owner: ItemOwner, keeper: staff.StaffId, source: str,
-              changes: ItemChanges, *, requested_by: RequestedBy = RequestedBy.NATE,
+              changes: ItemChanges, *, requested_by: ListRequester = RequestedBy.NATE,
               reviews: tuple[str, ...] = (),
               new_item_draft_id: list_draft.ListDraftOrigin = list_draft.NoNewItemDraft.ABSENT) -> ListItem:
     moment = now()
@@ -4250,7 +4267,8 @@ def add_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId, 
 
 def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId, producer: staff.StaffId,
                      unit: str | ReviewListUnit, words: str, evidence: str, review_key: str, source: str,
-                     reservation: Path, item_type: ItemType) -> investigation.ListDestination:
+                     reservation: Path, item_type: ItemType,
+                     requested_by: ListRequester = RequestedBy.NATE) -> investigation.ListDestination:
     """Reserve a number for this Review filing and publish its List row."""
     if review_key.startswith("investigation/"):
         try:
@@ -4265,7 +4283,7 @@ def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId,
                     report = report_from_investigation(current, report_kind, review_key)
                     unit_name = _review_unit_name(unit, staff.authority_snapshot()) if isinstance(unit, ReviewListUnit) else unit
                     return file_report(keeper, report, current.title, owner=owner, producer=producer, unit=unit_name,
-                                       source=source, reservation=reservation)
+                                       source=source, reservation=reservation, requested_by=requested_by)
 
                 record = investigation.file_on_list(path, finish_report)
                 assert isinstance(record.list_destination, investigation.ListDestination)
@@ -4304,7 +4322,7 @@ def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId,
             unit_name = _review_unit_name(unit, staff.authority_snapshot()) if isinstance(unit, ReviewListUnit) else unit
             item = _new_item(destination.number, title, owner, keeper, source,
                              {"producer": producer, "unit": unit_name, "latest_status": words, "evidence": evidence,
-                              "item_type": item_type}, reviews=(review_key,))
+                              "item_type": item_type}, reviews=(review_key,), requested_by=requested_by)
             _require_active_producers((item.producer,), staff.authority_snapshot())
             if isinstance(reserved, NextNumber):
                 store.reserve_number(destination.number)
@@ -5289,7 +5307,11 @@ def file_investigation_report(
     if isinstance(route, dict):
         keeper, owner, producer, unit = route['keeper'], route['owner'], route['producer'], route['unit']
         source = route['source']
+        requested_by = filing_requester(route["author"], members) if "author" in route else RequestedBy.NATE
     else:
+        requested_by = (filing_requester(record.owner, members)
+                        if record.purpose is investigation.InvestigationPurpose.LIST_INVESTIGATION
+                        and isinstance(record.submission, new_item_dialog.NoReviewSubmission) else RequestedBy.NATE)
         owner = record.owner
         pending = record.list_move
         previous = pending.destination if isinstance(pending, investigation.PendingListMove) else investigation.NoListDestination.ABSENT
@@ -5298,10 +5320,10 @@ def file_investigation_report(
     report = report_from_investigation(record, report_kind, investigation.investigation_record_key(record))
     if isinstance(record.list_move, investigation.PendingListMove):
         return file_report(keeper, report, record.title, owner=owner, producer=producer, unit=unit,
-                           source=source, reservation=record.list_move,
+                           source=source, reservation=record.list_move, requested_by=requested_by,
                            before_write=partial(investigation.reserve_move_destination, record))
     return file_report(keeper, report, record.title, owner=owner, producer=producer,
-                       unit=unit, source=source, reservation=reservation)
+                       unit=unit, source=source, reservation=reservation, requested_by=requested_by)
 
 
 def verify_investigation_move(record: investigation.Investigation, destination: investigation.ListDestination) -> None:
@@ -5350,9 +5372,64 @@ def file_cli_investigation(owner: staff.StaffId, title: str, words: str, reason:
 def finish_cli_investigation(path: Path, members: staff.StaffSnapshot) -> None:
     from scripts.review_links import review_submissions
 
+    owner = investigation.review_owner(path)
+    member = members.by_id(owner)
+    name = member.name if member is not None else owner
     _ = investigation.file_on_list(path, lambda current: file_investigation_report(
         current, ReportKind.INVESTIGATION, members, route=review_submissions.NoListFiling(),
-        reservation=NextNumber.AVAILABLE, source="nate via investigation file"))
+        reservation=NextNumber.AVAILABLE, source=f"{name} via investigation file"))
+
+
+_L2633_REQUESTER_REPAIR = {
+    "L2617": ("builds", "I479"), "L2618": ("builds", "I480"), "L2620": ("builds", "I481"),
+    "L2621": ("builds", "I482"), "L2622": ("builds", "I483"), "L2631": ("bob", ""), "L2633": ("bob", ""),
+}
+
+
+def repair_l2633_requesters(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: bool) -> None:
+    """Correct the seven List 2633 records and their native copies."""
+    store = _store(keeper)
+    bob = members.resolve_member_reference("bob")
+    builds = members.resolve_member_reference("builds")
+    if not isinstance(bob, staff.StaffRow) or not isinstance(builds, staff.StaffRow):
+        raise ListError("The repair needs one staff row each for bob and builds.")
+    requesters = {bob.name: bob.id, builds.name: builds.id}
+    suffix = "\n\n" + new_item_dialog.MOCKUP_FIRST
+    with investigation.recipient_locks(bob.id), store.locked():
+        planned: list[tuple[ListItem, str]] = []
+        for identity, (name, native) in _L2633_REQUESTER_REPAIR.items():
+            item = load(keeper, identity)
+            requester = requesters[name]
+            if not item.log:
+                raise ListError(f"{identity}: the Add log is missing")
+            added = item.log[0]
+            expected_source = {"nate via /new_item", "builds via /new_item"} if native else {"bob"}
+            if (item.requested_by not in (RequestedBy.NATE, requester) or added.source not in expected_source
+                    or not isinstance(added.what, FieldChange) or added.what.action != "Added"):
+                raise ListError(f"{identity}: the recorded filer changed")
+            report = item.report
+            if native:
+                if not isinstance(report, ListReport) or report.evidence_key != f"investigation/{bob.id}/{native}":
+                    raise ListError(f"{identity}: the investigation source changed")
+                _ = investigation.repair_list_source_mockup(bob.id, native,
+                    investigation.ListDestination(keeper, item.number), write=False)
+                report = replace(report, words=report.words.removesuffix(suffix))
+            elif isinstance(report, ListReport):
+                raise ListError(f"{identity}: the report changed")
+            fields = {**added.what.fields, "requested_by": requester}
+            added = replace(added, source=f"{name} via /new_item" if native else name,
+                            what=replace(added.what, fields=fields))
+            planned.append((replace(item, requested_by=requester, report=report,
+                                    latest_status=item.latest_status.removesuffix(suffix), log=(added, *item.log[1:])), native))
+        for item, native in planned:
+            if write:
+                with record_store.keep_file_on_error(store.path(item.id)):
+                    _save(store, item)
+                    if native:
+                        _ = investigation.repair_list_source_mockup(bob.id, native,
+                            investigation.ListDestination(keeper, item.number), write=True)
+            action = "Set" if write else "Would set"
+            print(f"{item.id}: {action} requester to {members.page_name(item.requested_by)}.")
 
 
 def move_review_bugs(members: staff.StaffSnapshot) -> list[investigation.ListDestination]:
@@ -5363,10 +5440,11 @@ def move_review_bugs(members: staff.StaffSnapshot) -> list[investigation.ListDes
     owners = record_store.store_owners(record_store.RecordKind.INVESTIGATION, strict=True)
     for owner in sorted(owners):
         for path in investigation.review_record_paths(owner, strict=True):
-            fields = frozenset(('kind', 'state', 'list_destination', 'purpose', 'list_move'))
+            fields = frozenset(('kind', 'state', 'list_destination', 'purpose', 'list_move', 'review_presence'))
             header = record_store.read_header(path, keys=fields, strict=True)
             pending = header.get('list_move')
-            if header.get('kind') != [investigation.InvestigationKind.BUG]:
+            if (header.get('kind') != [investigation.InvestigationKind.BUG]
+                    or header.get('review_presence') == [investigation.InvestigationReviewPresence.REMOVED]):
                 continue
             if pending:
                 if pending != [investigation.ListFilingMode.MOVE_BUG.value]:
@@ -5535,7 +5613,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                 state: ItemState = ItemState.NEW,
                 retry: ReportRetry = ReportRetry.KEEP,
                 before_write: Callable[[investigation.ListDestination], None] | None = None,
-                requires_closed_link: bool = False) -> investigation.ListDestination:
+                requires_closed_link: bool = False,
+                requested_by: ListRequester = RequestedBy.NATE) -> investigation.ListDestination:
     """File a report without moving an existing review link."""
     with record_store.list_destination_lock(), ExitStack() as locks:
         verdict = reservation if isinstance(reservation, _ChangeVerdictFiling) else None
@@ -5632,7 +5711,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             new_fields: ItemChanges = {"producer": producer, "unit": unit, "state": state}
             if state is ItemState.WORKING:
                 new_fields["eta"] = EtaStatus.NO_ETA_YET
-            item = replace(_new_item(chosen, title, owner, keeper, source, new_fields, reviews=reviews), report=report)
+            item = replace(_new_item(chosen, title, owner, keeper, source, new_fields,
+                                     reviews=reviews, requested_by=requested_by), report=report)
             _require_active_producers((item.producer,), staff.authority_snapshot())
             if isinstance(reserved, NextNumber):
                 store.reserve_number(chosen)
@@ -11365,7 +11445,7 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
     if isinstance(eta, str):
         changes["eta"] = _cli_eta(eta)
     if isinstance(requested, str):
-        changes["requested_by"] = RequestedBy(requested)
+        changes["requested_by"] = _requester(requested)
     blocked_by, related_to = options.get("blocked_by"), options.get("related_to")
     if isinstance(blocked_by, list):
         dependencies: list[ItemDependency] = []
@@ -11733,6 +11813,8 @@ def _parser(prog: str) -> argparse.ArgumentParser:
             _ = go.add_argument("--result", required=True, help="the result or refusal on one line")
     _ = commands.add_parser("move-review-bugs", help="move open Review bugs to the List")
     _ = commands.add_parser("move-review-waits", help="move Waiting and Validating Review records to the List")
+    requester_repair = commands.add_parser("repair-l2633-requesters", help="correct the seven List 2633 requester records")
+    _ = requester_repair.add_argument("--write", action="store_true", help="save the corrections")
     _ = commands.add_parser("model-move", help="dry run: say what the item model move changes; write nothing")
     type_move_command = commands.add_parser("type-move", help="give each item with no type its most likely type")
     _ = type_move_command.add_argument("--write", action="store_true", help="save the types; without it, write nothing")
@@ -11816,7 +11898,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
             _ = command.add_argument("--start", help="ISO time with an offset or [IANA zone]")
             _ = command.add_argument("--do", help="At that time, do this")
             _ = command.add_argument("--repeat", help="RFC 5545 rule, or empty to remove the repeat")
-            _ = command.add_argument("--requested-by", choices=list(RequestedBy))
+            _ = command.add_argument("--requested-by", metavar="nate|dwight|STAFF_ID")
             _ = command.add_argument("--blocked-by", nargs="*")
             _ = command.add_argument("--related-to", nargs="*")
         if name in ("update", "park", "close"):
@@ -12054,6 +12136,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         # Only morty updates every field of every item, in each keeper's folder.
         assigned_to = AllItems.INCLUDED if caller.id == morty else caller.id
+        if name == "repair-l2633-requesters":
+            if caller.id != morty:
+                raise ListError(f"only morty can run {name}")
+            repair_l2633_requesters(keeper, record, write=cast(bool, args.write))
+            return 0
         if name == "model-move":
             if caller.id != morty:
                 raise ListError(f"only morty can run {name}")
@@ -12268,7 +12355,8 @@ def main(argv: list[str] | None = None) -> int:
                 _say_schedule(schedule)
             item = add(keeper, title, owner=owner, source=source,
                        number=number if isinstance(number, int) else NextNumber.AVAILABLE, changes=changes,
-                       assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args))
+                       assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args),
+                       requested_by=requester_for(caller))
             for key in review_keys:
                 console_text.clear_refusal(key)
             console_text.clear_draft_field_refusals(draft)
