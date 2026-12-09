@@ -208,7 +208,7 @@ class FirstStepTests(unittest.TestCase):
                 nightly = (*GATE_COMMAND[:2], "--nightly", "--merge-branch", "main", "--unit", "fixture")
                 candidates = (cloud, mac_linux_candidate(), local)
                 names = tuple(candidate.destination.target for candidate in candidates)
-                # The default request offers AWS alone while AWS is on; named targets keep all three (List 2521).
+                # A request offers every target; the queue applies AWS first at each pass (List 2521).
                 for command in (named, nightly):
                     with self.subTest(command=command):
                         submit.reset_mock()
@@ -216,7 +216,7 @@ class FirstStepTests(unittest.TestCase):
                             grant_for_gate = admitted.grant
                             assert isinstance(grant_for_gate, first_step.OwnedGatePlacement)
                             self.assertEqual(grant_for_gate.grant.assignment.destination, local.destination)
-                            self.assertEqual(grant_for_gate.request.constraints.candidates, (cloud,))
+                            self.assertEqual(grant_for_gate.request.constraints.candidates, candidates)
                         submit.assert_called_once()
                         with first_step.admitted_run(command, source, targets=names) as admitted:
                             mixed_grant = admitted.grant
@@ -232,8 +232,8 @@ class FirstStepTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
             local = local_candidate(fixture)
-            # While AWS can start the gate, AWS is the only default target (List 2521).
-            expected = (register_scaler(fixture),) if register_aws else (mac_linux_candidate(), local)
+            # A request offers every target; the queue applies AWS first at each pass (List 2521).
+            expected = ((register_scaler(fixture),) if register_aws else ()) + (mac_linux_candidate(), local)
             requests: list[wire.PlacementRequest] = []
             wait_for_grant = cast(Callable[[wire.PlacementRequest], wire.Assignment | wire.LocalPlacementGranted],
                                   getattr(first_step, "_placement_grant"))
@@ -513,15 +513,10 @@ class FirstStepTests(unittest.TestCase):
             source = gate_source(fixture, "claude_commands")
             _ = register_scaler(fixture)
             with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
-                # While AWS is on, a gate goes only to AWS (List 2521).
+                # The request keeps every target; the queue applies AWS first at each pass (List 2521).
                 enabled = first_step.gate_targets(GATE_COMMAND, source)
-                self.assertEqual(enabled.names, ("claude-aws",))
-                self.assertEqual(enabled.exclusions, (("natedev", gate_targets.AWS_FIRST_REASON),
-                                                      ("mac-linux", gate_targets.AWS_FIRST_REASON)))
-                # A direct gate cannot take AWS, so it keeps the local targets.
-                direct = first_step.gate_targets(GATE_COMMAND, source, aws_first=False)
-                self.assertEqual(direct.names, ("claude-aws", "mac-linux", "natedev"))
-                self.assertEqual(direct.exclusions, ())
+                self.assertEqual(enabled.names, ("claude-aws", "mac-linux", "natedev"))
+                self.assertEqual(enabled.exclusions, ())
                 selected = first_step.gate_targets(GATE_COMMAND, source, requested="natedev,claude-aws")
                 self.assertEqual(selected.exclusions, (("mac-linux", placement.GATE_CALLER_EXCLUSION),))
                 _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
