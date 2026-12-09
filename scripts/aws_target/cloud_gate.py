@@ -1445,8 +1445,18 @@ class GateWorker:
             live = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
             prices = run_cost.deployed_gate_prices(eligibility.variants, live)
             offers = (variant for variant in prices if not quotas.fit(variant, values).full)
-            return machines.ranked_offers(offers, live_policy.types, live_policy.cap,
+            ranked = machines.ranked_offers(offers, live_policy.types, live_policy.cap,
                 instance_type=lambda variant: variant.instance_type, price=prices.__getitem__)
+            ready: list[GateLaunchVariant] = []
+            cooling: list[GateLaunchVariant] = []
+            for variant in ranked:
+                if (variant.region, variant.instance_type, variant.zone) in zones:
+                    print(f'Cloud gate tries {variant.instance_type} in {variant.zone} last during the zone refusal cooldown.',
+                          flush=True)
+                    cooling.append(variant)
+                else:
+                    ready.append(variant)
+            return ready + cooling
         min_runs = 0 if outside_daily_limit else values.whole('min_runs_per_instance_type')
         type_runs = run_cost.finished_runs_by_type(history.run_history, mode)
         def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool, bool]:
