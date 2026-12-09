@@ -404,6 +404,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/demote_showrunner.py` | write | by_id, change_director, cli_result, move, operation, snapshot |
 | `scripts/production/document_job.py` | read and write | snapshot, resolve_owner, resolve_document_job, publish_document_job, publish_document_job_reply, retire_document_job, delivery_recorded |
 | `scripts/production/duty_alert.py` | read | Duty, snapshot, duty_holder, resolve_member_reference, active |
+| `scripts/production/exclusions_check.py` | read | snapshot, find |
 | `scripts/production/fake_showrunner.py` | write | native_id, update_current_session |
 | `scripts/production/fake_ssh.py` | read | staff.py command path; the fake ssh checks that a remote call runs the staff script |
 | `scripts/production/fake_unit_host.py` | read | by_path |
