@@ -117,12 +117,21 @@ class AccountFaultsTest(unittest.TestCase):
         self.assertEqual([fault.note for fault in found], [WARNING.removeprefix("* ")])
         self.assertEqual(len(account_faults.faults((mac,), (), mac_off=False)), 1)
 
-    def test_unknown_login_after_a_generic_probe_failure_does_not_count_or_file_a_bug(self) -> None:
+    def test_an_old_note_without_a_login_state_mark_still_reads(self) -> None:
         note = "* claude3: usage unavailable; a probe session at 01:50 failed; login state unknown"
         for minutes in (0, 10):
             _ = self.watch((WARNING, note), minutes)
         active = account_faults.active(HOLD, self.path)
         self.assertEqual([fault.note for fault in active], [WARNING.removeprefix("* ")])
+        self.assertEqual(len(self.bugs.added), 1)
+
+    def test_the_login_state_mark_controls_faults_independently_of_the_note_text(self) -> None:
+        unknown = account_faults.StatusNote("* claude3: the probe did not answer", login_state_unknown=True)
+        known = account_faults.StatusNote(
+            "* claude5: usage unavailable; a probe session at 01:50 failed; login state unknown", login_state_unknown=False)
+        for minutes in (0, 10):
+            _ = self.watch((unknown, known), minutes)
+        self.assertEqual([fault.note for fault in account_faults.active(HOLD, self.path)], [known.removeprefix("* ")])
         self.assertEqual(len(self.bugs.added), 1)
 
     def test_a_fault_that_goes_away_before_the_hold_makes_no_bug(self) -> None:

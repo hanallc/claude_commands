@@ -57,7 +57,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.whoami import agent_accounts  # noqa: E402
 from scripts.whoami import note_file, run_out  # noqa: E402
 from scripts.whoami import usage_store  # noqa: E402
-from scripts.accounts import refusals  # noqa: E402
+from scripts.accounts import account_faults, refusals  # noqa: E402
 from scripts.accounts import claude_login as claude_login_cli  # noqa: E402
 from scripts.accounts import moves, worker_names, role_map, session_state  # noqa: E402
 from scripts.accounts.refusals import (  # noqa: E402
@@ -6220,7 +6220,7 @@ class StatusReading:
     first_next_moves: FirstNextMoveEntries | NextMovesUnavailable = field(default_factory=NextMovesUnavailable)
     claude_registry_unreadable: bool = False
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
-    # The notes that ask nate for a step by hand, such as a login. Other notes are faults.
+    # These notes tell nate what to do by hand.
     hand_steps: tuple[str, ...] = ()
 
 
@@ -7275,6 +7275,7 @@ class StatusProblem:
     origin: Literal["diagnostic", "account state", "role"] = "diagnostic"
     state_source: ObservedStateCause | NoObservedStateCause = field(default_factory=NoObservedStateCause)
     affected_roles: tuple[str, ...] = ()
+    login_state_unknown: bool = False
 
 
 HAND_STEP_KINDS: frozenset[ProblemKind] = frozenset(
@@ -7381,7 +7382,8 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
                 ProblemStep("run accounts.py status to refresh usage"), True))
         return reading_problems
     return [*reading_problems, StatusProblem(subject, "usage unavailable", ProblemCause("usage", cause),
-        ProblemStep(step) if step else NoUserStep(), True)]
+        ProblemStep(step) if step else NoUserStep(), True,
+        login_state_unknown=bool(failed_probe) and _label_is(row.label, "claude"))]
 
 
 def render_status_table(reading: StatusReading, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> str:
@@ -7870,7 +7872,8 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     for problem in problems:
         _observe_status_problem(problem)
     merged = merge_status_problems(problems)
-    notes = [render_status_problem(problem) for problem in merged]
+    notes: list[str] = [account_faults.StatusNote(render_status_problem(problem),
+        login_state_unknown=problem.login_state_unknown) for problem in merged]
     hand_steps = tuple(render_status_problem(problem) for problem in merged if is_hand_step(problem))
     notes.extend(counts.problems)
     notes.extend(local_sessions.native_account_problems)
