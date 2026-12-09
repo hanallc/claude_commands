@@ -2939,6 +2939,16 @@ class ReadyListTests(ProducerFixture):
                 self.assertEqual(change_review.append_rows(self.listing, pictured_changes([change]), date(2026, 11, 7), "abcdef12", self.doc,
                                                           record=record, repo=self.repo, merge_changes=[change]), [])
 
+    def test_one_line_in_two_commits_of_a_merge_adds_one_row(self) -> None:
+        """List 2607: C2358 and C2359 were one line from two commits of merge 5132fa86."""
+        first = pictured_publication(change_review.PublicationChange(Visible("Same line", "Read", "Result"),
+                                                                     change_review.UnresolvedSource(), self.unit.id, "first", ""))
+        changes = [first, replace(first, checkpoint="second")]
+        added = change_review.append_rows(self.listing, pictured_changes(changes), date(2026, 11, 7), "abcdef12", self.doc,
+                                          record=staff.snapshot(), repo=self.repo, merge_changes=changes)
+        self.assertEqual(len(added), 1)
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Same line"])
+
     def test_text_matching_reserves_its_row_before_an_edited_row_covers_another_change(self) -> None:
         _ = self.merge_change("Change-Review: First | Read | First result\n"
                               + "Change-Review: Second | Read | Second result")

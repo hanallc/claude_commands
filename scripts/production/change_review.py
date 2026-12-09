@@ -1879,8 +1879,13 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         existing = _changes("".join(lines)) if any(isinstance(change, PublicationChange) for change in changes) else []
         covered = _merge_covered(existing, merge_changes, repo, merged)
         selected: list[int] = []
+        # Two commits of one merge can carry the same line; the first one takes the row.
+        lines_taken: set[tuple[str, str, str]] = set()
         for index, change in enumerate(changes):
             if isinstance(change, PublicationChange):
+                line = (change.item.change, change.item.how(), change.item.image)
+                if line in lines_taken:
+                    continue
                 if (change in covered or (not merge_changes and _covered(existing, change, repo))
                         or _brought_by_another_row(existing, change, repo, merged)):
                     continue
@@ -1895,6 +1900,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                         filled.append(fill)
                     continue
                 existing.append({"Change": change.item.change, "Merged": merged})
+                lines_taken.add(line)
             selected.append(index)
         if not selected:
             return []
