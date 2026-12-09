@@ -79,13 +79,13 @@ class MergeRecordTests(unittest.TestCase):
         revert = self.commit("revert.txt", "Revert the alpha merge (List 12)")
         _ = self.commit("tune.txt", "tune(build): lanes 1 -> 0")
         first = merge_records.count(self.repo, "2000-01-01", branch="main")
-        self.assertEqual(first.deliveries, 3)
+        self.assertEqual((first.deliveries, first.tunes), (5, 2))
         self.assertEqual({row.commit for row in first.missing}, {merge, fast, revert})
         _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
         _ = merge_records.record_delivery(self.repo, DeliveryKind.FAST_TRACK, fast, f"{fast}^1", fast, "main")
         _ = merge_records.record_delivery(self.repo, DeliveryKind.REVERT, revert, f"{revert}^1", revert, "main")
         second = merge_records.count(self.repo, "2000-01-01", branch="main")
-        self.assertEqual((second.deliveries, second.entries, second.no_visible, second.bad()), (3, 3, 0, 0))
+        self.assertEqual((second.deliveries, second.entries, second.no_visible, second.tunes, second.bad()), (5, 3, 0, 2, 0))
 
     def test_no_visible_change_waits_for_its_reviewer(self) -> None:
         source, merge = self.unit_merge("tooling for List 14\n\nChange-Review: none — test runner only")
@@ -106,6 +106,18 @@ class MergeRecordTests(unittest.TestCase):
         line = found.message.splitlines()[-1]
         self.assertEqual(line, f"Change-Review: work for List 12 (merge {merge[:10]}) | {delivery_store.ENTRY_CHECK} | "
                                + f"{delivery_store.ENTRY_SEE} | item L12 | image abc123")
+
+    def test_a_main_push_with_an_unrecorded_delivery_is_refused(self) -> None:
+        old = self.git("rev-parse", "HEAD")
+        source, merge = self.unit_merge("work for List 12")
+        url = "git@example.invalid:owner/repo"
+        update = [f"refs/heads/main {merge} refs/heads/main {old}"]
+        missing = merge_records.unrecorded_pushes(self.repo, url, update)
+        self.assertEqual([row.commit for row in missing], [merge])
+        self.assertEqual(merge_records.unrecorded_pushes(self.repo, str(self.root / "origin"), update), [])
+        self.assertEqual(merge_records.unrecorded_pushes(self.repo, url, [f"refs/heads/x {merge} refs/heads/x {old}"]), [])
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+        self.assertEqual(merge_records.unrecorded_pushes(self.repo, url, update), [])
 
     def test_a_record_that_cannot_be_written_stops_the_merge(self) -> None:
         source, merge = self.unit_merge("work for List 12")

@@ -146,23 +146,44 @@ class Delivery:
     subject: str
 
 
-def deliveries(repo: Path, since: str, branch: str = "origin/main") -> list[Delivery]:
-    """Each delivery to main once: unit merges anywhere in its history, and direct commits on its first-parent line."""
+def _deliveries(repo: Path, revisions: Sequence[str]) -> tuple[list[Delivery], int]:
+    """Each delivery once, and the number of tune commits: unit merges anywhere, direct commits on the first-parent line."""
     found: dict[str, Delivery] = {}
-    merges = _git(repo, "log", "--merges", f"--since={since}", "--format=%H%x1f%P%x1f%s", branch, "--")
+    merges = _git(repo, "log", "--merges", "--format=%H%x1f%P%x1f%s", *revisions, "--")
     for line in merges.splitlines():
         sha, parents, subject = line.split("\x1f", 2)
         if _UNIT_MERGE.match(subject):
             found[sha] = Delivery(sha, parents.split()[1], DeliveryKind.MERGE, subject)
-    direct = _git(repo, "log", "--first-parent", "--no-merges", f"--since={since}", "--format=%H%x1f%s", branch, "--")
+    tunes = 0
+    direct = _git(repo, "log", "--first-parent", "--no-merges", "--format=%H%x1f%s", *revisions, "--")
     for line in direct.splitlines():
         sha, subject = line.split("\x1f", 1)
         if _TUNE.match(subject):
+            tunes += 1
             continue
         kind = (DeliveryKind.REVERT if _REVERT.match(subject) else DeliveryKind.FAST_TRACK if _FAST_TRACK.match(subject)
                 else DeliveryKind.DIRECT)
         found[sha] = Delivery(sha, sha, kind, subject)
-    return list(found.values())
+    return list(found.values()), tunes
+
+
+def deliveries(repo: Path, since: str, branch: str = "origin/main") -> list[Delivery]:
+    """Each delivery to main since a date. Tune commits publish approved config values and are no delivery."""
+    return _deliveries(repo, (f"--since={since}", branch))[0]
+
+
+class _Index:
+    """The saved records by source hash and by merge hash."""
+
+    def __init__(self, saved: Sequence[DeliveryRecord]) -> None:
+        self.by_source: dict[str, list[DeliveryRecord]] = {}
+        self.by_merge: dict[str, list[DeliveryRecord]] = {}
+        for record in saved:
+            self.by_source.setdefault(record.source, []).append(record)
+            self.by_merge.setdefault(record.merge, []).append(record)
+
+    def find(self, delivery: Delivery) -> list[DeliveryRecord]:
+        return self.by_source.get(delivery.source) or self.by_merge.get(delivery.commit) or []
 
 
 @dataclass(frozen=True)
@@ -170,6 +191,7 @@ class Count:
     deliveries: int
     entries: int
     no_visible: int
+    tunes: int
     missing: tuple[Delivery, ...]
     unresolved: tuple[DeliveryRecord, ...]
     duplicates: tuple[str, ...]
@@ -179,21 +201,15 @@ class Count:
 
 
 def count(repo: Path, since: str, saved: Sequence[DeliveryRecord] | None = None, *, branch: str = "origin/main") -> Count:
-    """Compare every delivery to main since a date with the stored records."""
-    saved = records() if saved is None else saved
-    by_source: dict[str, list[DeliveryRecord]] = {}
-    for record in saved:
-        by_source.setdefault(record.source, []).append(record)
-    by_merge: dict[str, list[DeliveryRecord]] = {}
-    for record in saved:
-        by_merge.setdefault(record.merge, []).append(record)
+    """Compare every delivery to main since a date with the stored records. Tune commits are their own class."""
+    index = _Index(records() if saved is None else saved)
     entries = no_visible = 0
     missing: list[Delivery] = []
     unresolved: list[DeliveryRecord] = []
     duplicates: list[str] = []
-    found_deliveries = deliveries(repo, since, branch)
+    found_deliveries, tunes = _deliveries(repo, (f"--since={since}", branch))
     for delivery in found_deliveries:
-        found = by_source.get(delivery.source) or by_merge.get(delivery.commit) or []
+        found = index.find(delivery)
         if not found:
             missing.append(delivery)
             continue
@@ -207,12 +223,43 @@ def count(repo: Path, since: str, saved: Sequence[DeliveryRecord] | None = None,
             no_visible += 1
         else:
             entries += 1
-    return Count(len(found_deliveries), entries, no_visible, tuple(missing), tuple(unresolved), tuple(duplicates))
+    return Count(len(found_deliveries) + tunes, entries, no_visible, tunes, tuple(missing), tuple(unresolved),
+                 tuple(duplicates))
+
+
+MAIN_REF = "refs/heads/main"
+_NO_COMMIT = "0" * 40
+_REMOTE_URL = re.compile(r"^[^/]+://|^[^/:]+:")
+
+
+def unrecorded_pushes(repo: Path, url: str, updates: Iterable[str],
+                      saved: Sequence[DeliveryRecord] | None = None) -> list[Delivery]:
+    """The deliveries a push to main carries with no record. A push to a local path, such as a test origin, is free."""
+    if url.startswith("file://") or not _REMOTE_URL.match(url):
+        return []
+    index: _Index | None = None
+    missing: list[Delivery] = []
+    for update in updates:
+        words = update.split()
+        if len(words) != 4 or words[2] != MAIN_REF or words[1] == _NO_COMMIT:
+            continue
+        index = index or _Index(records() if saved is None else saved)
+        revisions = (words[1],) if words[3] == _NO_COMMIT else (f"{words[3]}..{words[1]}",)
+        missing.extend(delivery for delivery in _deliveries(repo, revisions)[0] if not index.find(delivery))
+    return missing
+
+
+def push_refusal(missing: Sequence[Delivery]) -> list[str]:
+    lines = [f"pre-push: main refused; {len(missing)} delivery(s) have no record (List 2607):"]
+    lines.extend(f"  {row.kind} {row.commit[:10]} {row.subject}" for row in missing)
+    lines.append("Fix: merge with merge_checkpoint, gate.py or fast_track, or run "
+                 + "merge_records.py record --kind <kind> --commit <sha> before the push.")
+    return lines
 
 
 def report(result: Count) -> list[str]:
     lines = [f"deliveries {result.deliveries} = entries {result.entries} + {NO_VISIBLE_CHANGE} {result.no_visible}"
-             + f"; missing {len(result.missing)}, unresolved {len(result.unresolved)}, duplicates {len(result.duplicates)}"]
+             + f" + tune {result.tunes}; missing {len(result.missing)}, unresolved {len(result.unresolved)}, duplicates {len(result.duplicates)}"]
     lines.extend(f"missing: {row.kind} {row.commit[:10]} {row.subject}" for row in result.missing)
     lines.extend(f"unresolved: {row.item} {row.source[:10]} {NO_VISIBLE_CHANGE} waits for its reviewer"
                  for row in result.unresolved)
@@ -232,6 +279,9 @@ def main(argv: list[str]) -> int:
     _ = recording.add_argument("--branch", default="main")
     _ = recording.add_argument("--item", default="", help="the List item when the subject names none, such as L123")
     _ = recording.add_argument("--repo", type=Path, default=Path.cwd())
+    pushing = commands.add_parser("pre-push", help="the git pre-push hook: refuse a main push with no record")
+    _ = pushing.add_argument("remote")
+    _ = pushing.add_argument("url")
     hidden = commands.add_parser("no-visible-change")
     _ = hidden.add_argument("--source", required=True)
     _ = hidden.add_argument("--item", required=True)
@@ -244,6 +294,12 @@ def main(argv: list[str]) -> int:
             result = count(cast(Path, options.repo), cast(str, options.since))
             print("\n".join(report(result)))
             return 1 if result.bad() else 0
+        if command == "pre-push":
+            missing = unrecorded_pushes(Path.cwd(), cast(str, options.url), sys.stdin.read().splitlines())
+            if missing:
+                print("\n".join(push_refusal(missing)), file=sys.stderr)
+                return 1
+            return 0
         if command == "record":
             repo, commit = cast(Path, options.repo), cast(str, options.commit)
             kind = DeliveryKind(cast(str, options.kind))
