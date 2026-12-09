@@ -1712,6 +1712,21 @@ def reload_service(session: str, words: str) -> wire.Ok | wire.Refused:
                                               lambda waiting: None, report_refusal=False))
 
 
+def _view_after_reload() -> records.QueueRead | wire.CloudQueueRead:
+    """Ask until the new process answers; it needs about 1 s after the old one stops (builds, Dec 9 15:46)."""
+    from scripts.build_queue import admission_records as records
+
+    configuration = records.read_memory_config()
+    deadline = CLOCK.monotonic() + configuration.outage_notice_seconds
+    while True:
+        try:
+            return view()
+        except wire.AdmissionUnavailable:
+            if CLOCK.monotonic() >= deadline:
+                raise
+            CLOCK.sleep(configuration.query_timeout_seconds)
+
+
 def _print_reload(words: str | wire.WordsNotGiven) -> int:
     """Reload the service, then show the reload time and the queue counts before and after it."""
     from scripts.build_queue import admission_records as records
@@ -1731,7 +1746,7 @@ def _print_reload(words: str | wire.WordsNotGiven) -> int:
         print(f"Refused: {answer.reason}.", file=sys.stderr)
         return 2
     # The old process answers nothing after it accepts the reload, so this answer comes from the new code.
-    after = view().view
+    after = _view_after_reload().view
     seconds = CLOCK.monotonic() - started
     zone = user_zone.user_zone()
     revision = subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short=10", "HEAD"],
