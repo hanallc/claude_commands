@@ -2051,7 +2051,11 @@ class GateWorker:
                                 return {'status': RetryableCloudFailure.BOX.value, 'reason': str(error)}
                             except (ValueError, KeyError, TypeError) as error:
                                 raise GateMachineLost(str(error)) from error
-                            if not self.download(bucket, log_key, folder / 'gate.log'):
+                            guest_error = not paired and result.get('verdict') == 'error'
+                            if guest_error:
+                                with suppress(AwsUnavailable, OSError, subprocess.SubprocessError):
+                                    _ = self.download(bucket, log_key, folder / 'gate.log')
+                            elif not self.download(bucket, log_key, folder / 'gate.log'):
                                 raise GateMachineLost('The final log is absent')
                             if paired:
                                 if any(sample['instance_type'] != arguments['InstanceType']
@@ -2069,9 +2073,10 @@ class GateWorker:
                                         detail = ' '.join(str(error).split())
                                         print(f'Cannot save the cloud gate result receipt. {detail}',
                                               file=sys.stderr, flush=True)
-                            self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
-                                               gate_s=float(str(result['gate_s'])))
-                            self.publish_log(folder)
+                            if not guest_error:
+                                self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
+                                                   gate_s=float(str(result['gate_s'])))
+                                self.publish_log(folder)
                             break
                         if (not expired and result_key not in etags and log_changed
                                 and self.download(bucket, log_key, folder / 'gate.log')):
@@ -2137,6 +2142,8 @@ class GateWorker:
                                 f'AWS gate {attempt}: termination of {instance} in {self.box_region} is unconfirmed.')
             return {'status': 'complete', 'instance': instance, 'result_file': RESULT_FILE}
         except ledger.GateCleanupInProgress as error:
+            if not paired and row.get('verdict') == 'error':
+                return {'status': 'complete', 'instance': instance, 'result_file': RESULT_FILE}
             return {'status': 'fallback', 'reason': str(error)}
         except (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError) as error:
             if row and not paired:
@@ -2187,16 +2194,6 @@ def _outcome_imported(folder: Path) -> bool:
         return False
 
 
-def decode_requested_run(row: dict[str, object], request: dict[str, object]) -> gate.GateRun:
-    """Decode a result for the requested attempt and source tree."""
-    for key in ('attempt', 'commit', 'tree'):
-        if row.get(key) != request[key]:
-            raise GateMachineLost('The result differs from the current ' + key)
-    if row.get('log_error'):
-        raise LogUploadFailed('The final log upload failed')
-    return gate_box.decode_run(row['gate'])
-
-
 def validate_run_modules(run: gate.GateRun, request: dict[str, object]) -> None:
     """Accept each requested module once, and one type check only when the request names type_dirs."""
     tests = [job for job in run.jobs if job.kind is gate.GateJobKind.TEST_MODULE]
@@ -2211,7 +2208,15 @@ def validate_result(row: dict[str, object], request: dict[str, object], *, insta
     if request.get('task') == 'paired':
         gate_box.validate_paired_result(row, request, instance)
         return
-    run = decode_requested_run(row, request)
+    for key in ('attempt', 'commit', 'tree'):
+        if row.get(key) != request[key]:
+            raise GateMachineLost('The result differs from the current ' + key)
+    if row.get('verdict') == 'error':
+        _ = ledger.text(row, 'error')
+        return
+    if row.get('log_error'):
+        raise LogUploadFailed('The final log upload failed')
+    run = gate_box.decode_run(row['gate'])
     if row.get('verdict') != ('pass' if run.passed else 'fail'):
         raise ValueError('The result has no complete verdict and log')
     validate_run_modules(run, request)
@@ -3308,8 +3313,15 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
     try:
         validate_result(row, request)
         head = ledger.text(request, 'head')
-        selection = gate_box.completion_selection(ledger.text(request, 'mode'), split=request.get('split') is True)
-        run, box_record = join_kept_passes(request, gate_box.decode_run(row['gate']), ledger.mapping(row['record']))
+        guest_error = ledger.text(row, 'error') if row.get('verdict') == 'error' else ''
+        record = None
+        if guest_error:
+            job = gate.GateJobResult('runner', 'aws-guest', 1, 0, guest_error, kind=gate.GateJobKind.RUNNER_FAILURE)
+            run = gate.GateRun((*kept_jobs(request), job), 0, 0)
+        else:
+            selection = gate_box.completion_selection(ledger.text(request, 'mode'), split=request.get('split') is True)
+            run, box_record = join_kept_passes(request, gate_box.decode_run(row['gate']), ledger.mapping(row['record']))
+            record = {**box_record, 'selection': selection}
         completed = CloudCompleted(run)
     except (OSError, ValueError, KeyError, TypeError) as error:
         return retry_missing_verdict(folder, book, str(error))
@@ -3319,9 +3331,11 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
         if request.get('placement_claim') != dispatch.binding.claim.claim_id:
             return CloudDeclined('The verdict names a different AWS claim')
         dispatch.outcome = completed
-    record = {**box_record, 'selection': selection}
-    import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(completed.run)})
-    print((folder / 'gate.log').read_text(), end='', flush=True)
+    if record is None:
+        print(f'AWS gate failed: {guest_error}', file=sys.stderr, flush=True)
+    else:
+        import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(completed.run)})
+        print((folder / 'gate.log').read_text(), end='', flush=True)
     return completed
 
 

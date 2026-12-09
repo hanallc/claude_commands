@@ -6535,7 +6535,7 @@ print('200', end='')
                        crash_on_retry_save: bool = False,
                        lower_limit_on_resume: bool = False, lost_log: str = '',
                        mismatches: tuple[str, ...] = (), first_fault: str = '',
-                       corrupt_pass: str = '') -> tuple[cloud_gate.CloudDeclined | cloud_gate.CloudCompleted,
+                       corrupt_pass: str = '', guest_error: str = '') -> tuple[cloud_gate.CloudDeclined | cloud_gate.CloudCompleted,
                                                                list[Path], list[FakeGateAws]]:
         values = cloud_gate.settings()
         size = machines.listed('cpu', values)[0]
@@ -6599,6 +6599,10 @@ print('200', end='')
             if first_result <= len(folders) < first_result + len(mismatches):
                 row[mismatches[len(folders) - first_result]] = 'unrelated'
                 fake.log = 'fixture/test_two.py exit=0 seconds=3.50\n'
+            if guest_error:
+                row = {key: row[key] for key in ('attempt', 'commit', 'tree')}
+                row.update(verdict='error', error=guest_error, log_error='The log PUT timed out')
+                fake.has_log = False
             fake.result = row
             fault = first_fault if not folders else ''
             worker_now = now
@@ -6708,6 +6712,19 @@ print('200', end='')
         for folder in folders:
             self.assertEqual(cloud_gate.read(folder / 'request.json')['modules'],
                              ['scripts/fixture/test_one.py', 'scripts/fixture/test_two.py'])
+
+    def test_guest_error_ends_the_gate_red_without_a_retry(self) -> None:
+        error = 'Fixture startup failed before the tests ran'
+        outcome, folders, fakes = self.run_spot_route(0, guest_error=error)
+        assert isinstance(outcome, cloud_gate.CloudCompleted), outcome
+        self.assertFalse(outcome.run.passed)
+        job, = outcome.run.jobs
+        self.assertEqual((job.kind, job.returncode, job.output), (gate.GateJobKind.RUNNER_FAILURE, 1, error))
+        folder, = folders
+        fake, = fakes
+        self.assertEqual(len(fake.launches), 1)
+        self.assertTrue(fake.terminated)
+        self.assertEqual(cloud_gate.read(folder / 'outcome.json')['status'], 'complete')
 
     def test_launch_token_confirmation_allows_the_existing_machine_retry(self) -> None:
         outcome, folders, _ = self.run_spot_route(0, first_fault='token')
