@@ -9658,7 +9658,7 @@ def _parser() -> argparse.ArgumentParser:
     detached_group = commands.add_parser("console-group-move", help=argparse.SUPPRESS)
     _ = detached_group.add_argument("--log", dest="move_log", type=Path, required=True)
     _ = detached_group.add_argument("--requester", default="", help=argparse.SUPPRESS)
-    _ = detached_group.add_argument("group", choices=(*CLAUDE_GROUPS, "workers"))
+    _ = detached_group.add_argument("group", choices=CLAUDE_GROUPS)
     _ = detached_group.add_argument("label")
     move_back = commands.add_parser("console-move-back", help=argparse.SUPPRESS)
     _ = move_back.add_argument("--log", dest="move_log", type=Path, required=True)
@@ -10187,14 +10187,6 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
             group, label = options.group, options.label
             with (options.move_log.open("a", encoding="utf-8") as output,
                   redirect_stdout(output), redirect_stderr(output)):
-                if group == "workers":
-                    move_now = cast(ConsoleWorkersMove, import_module("scripts.whoami.quota_alert").move_workers_now)
-                    try:
-                        move_now(label, initiator=f"nate: {moves.MoveInitiator.CONSOLE.value}")
-                    except (OSError, ValueError, subprocess.SubprocessError) as error:
-                        print(error, file=sys.stderr)
-                        return 1
-                    return 0
                 return main(["move", group, label], account_config=account_config,
                             move_initiator=moves.MoveInitiator.CONSOLE)
         if options.action == "move":

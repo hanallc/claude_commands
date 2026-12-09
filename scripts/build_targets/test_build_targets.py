@@ -78,6 +78,29 @@ def setUpModule() -> None:
     _ = cast(object, unittest.enterModuleContext(mock.patch.dict(os.environ, interpreter_cache_environment(cache_home))))
 
 
+class HanaGpuCommandTests(unittest.TestCase):
+    def test_legacy_machine_flags_do_not_pin_the_assignment(self) -> None:
+        from scripts.aws_target.daily_limit import OutsideDailyLimit
+        from scripts.aws_target.gate_pin import NO_PIN
+        from scripts.build_queue import admission_wire as wire, execution_identity
+
+        assignment = placement.PlacementAssignment("episode", "attempt",
+            placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", claim_state.WHOLE_MAC),
+            execution_identity.SourceKeyKnown("fixture-source"),
+            placement.SubmittingOwner("fixture-local", 123, "fixture-start"), NoOwningSession(), 0)
+        argv = ["build_targets.py", "run-hana-gpu", "--assignment-file", "assignment", "--repo-root", "/fixture/hana",
+                "--package", "hana", "--result-file", "result", "--box-type", "g6.2xlarge", "--region=eu-south-1",
+                "--outside-daily-limit", "fixture approval", "--", "cargo", "nextest"]
+
+        with (mock.patch.object(sys, "argv", argv),
+              mock.patch.object(wire, "read_assignment", return_value=wire.Assignment(assignment)),
+              mock.patch("scripts.aws_target.hana_placement_adapter.run_gpu_assignment", return_value=0) as run):
+            self.assertEqual(build_targets.main(), 0)
+
+        run.assert_called_once_with(assignment, Path("/fixture/hana"), "hana", ("cargo", "nextest"), Path("result"),
+                                    kind="test", pin=NO_PIN, daily_limit=OutsideDailyLimit("fixture approval"))
+
+
 class FolderInvocationTests(NotificationGuardedTestCase):
     def test_probe_recovery_copies_under_the_fixed_mac_holder(self) -> None:
         args = build_targets.CliArguments()

@@ -343,7 +343,7 @@ class CodexHookInstallerTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=INSTALLER.resolve().parents[2])))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.home = self.root / "home"
         self.home.mkdir()
         self.codex_home = self.root / "codex-home"

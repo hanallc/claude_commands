@@ -781,6 +781,20 @@ class McpConfigurationFixture(TypedDict):
 
 
 @final
+class ConsoleWorkersMoveTests(unittest.TestCase):
+    def test_refusal_appends_to_the_move_log(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = root / "move.log"
+        _ = log.write_text("Move requested\n", encoding="utf-8")
+        with patch.object(quota_alert, "move_workers_now", side_effect=accounts.AccountsError("Move refused")) as move:
+            code = quota_alert.main(["console-group-move", "--log", str(log), "--requester", "", "workers", "codex2"])
+
+        self.assertEqual(code, 1)
+        self.assertEqual(log.read_text(encoding="utf-8"), "Move requested\nMove refused\n")
+        move.assert_called_once_with("codex2", initiator="nate: console page")
+
+
+@final
 class AccountsTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
