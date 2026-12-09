@@ -1126,7 +1126,7 @@ def docs_only_paths(checkout: Path, checkpoints: Iterable[tuple[str, str]]) -> f
             _ = good(diff, "test")
             fields = diff.stdout.split("\0")[:-1]
             for modes, path in zip(fields[::2], fields[1::2], strict=True):
-                if (not path.startswith(("docs/plans/", "docs/as-built/")) or not path.endswith(".md")
+                if (not path.endswith(".md")
                         or any(mode not in ("000000", "100644", "100755") for mode in modes[1:].split()[:2])):
                     return frozenset()
                 row_paths.add(path)
@@ -1137,7 +1137,7 @@ def docs_only_paths(checkout: Path, checkpoints: Iterable[tuple[str, str]]) -> f
 
 
 def report_docs_tests_skipped(paths: frozenset[str]) -> None:
-    checkpoint_gate.report("test", "skipped", f"docs-only ({len(paths)} paths under docs/plans, docs/as-built)")
+    checkpoint_gate.report("test", "skipped", f"docs-only ({len(paths)} Markdown paths)")
 
 
 def _origin_merge_refs(request: MergeRequest) -> list[str]:
