@@ -143,7 +143,10 @@ class CreateProducerTests(unittest.TestCase):
         for kind, profile, account, rollout in cases:
             with self.subTest(profile=profile, rollout=rollout), producer_first_fixture(kind) as world:
                 registry = world.case.root / "configuration/models.conf"
-                _ = write_registry(registry, {"producer_defaults": {"model": profile}}, update=True)
+                other = "codex:gpt-test:high" if kind == "claude" else "claude:opus:high"
+                _ = write_registry(registry, {
+                    "producer_defaults": {"model": profile}, "roles": {"producer.dwight.model": other},
+                }, update=True)
                 template = world.case.root / "template.md"
                 _ = template.write_text("# {name}\n\n{job}\n")
                 readme = world.folder / "README.md"
@@ -184,11 +187,71 @@ class CreateProducerTests(unittest.TestCase):
                 row = staff.initial_snapshot().by_path("dwight")
                 assert row is not None
                 self.assertIn(f"staff {row.id}, account {account}, tab {world.pane}", output)
+                self.assertNotIn("profile_revision", pane_record.read("agents")[world.pane])
                 self.assertNotIn("producers", models_registry.parse_registry(registry.read_text()))
                 model = profile.split(":")[1]
                 self.assertEqual(world.arguments[-1][world.arguments[-1].index("--model") + 1], model)
                 self.assertEqual(readme.read_text(), "# dwight\n\nPlan the next work\n")
                 self.assertEqual(sent, [OPENING_TEXT] * (2 if rollout == "malformed-only" else 1))
+
+    def test_named_producer_admits_the_native_profile_without_changing_the_default(self) -> None:
+        for case, model in (("create", "gpt-test"), ("adopt", "gpt-test"), ("adopt", "gpt-wrong")):
+            name = f"i1716-launch-5-{case}-{model}"
+            with self.subTest(case=case, model=model), producer_first_fixture("codex") as world:
+                world.folder = world.folder.rename(world.folder.with_name(name))
+                registry = world.case.root / "configuration/models.conf"
+                _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:high"},
+                    "roles": {f"producer.{name}.model": "codex:gpt-test:"}}, update=True)
+
+                def native_arguments(pid: int) -> list[str]:
+                    self.assertEqual(pid, 456)
+                    return [world.kind, *world.arguments[-1]]
+
+                def foreground(pane: str, kind: str) -> herdr.ForegroundLaunch:
+                    self.assertEqual(pane, world.pane)
+                    return herdr.ForegroundLaunch(herdr.native_process(456, kind), 456,
+                                                   str(world.folder), native_arguments(456))
+
+                if case == "adopt":
+                    marker = producer_creation.Marker(remote.this_machine(), "1" * 32)
+                    producer_creation.claim(name, marker)
+                    producer_creation.write_record(producer_creation.record_path(name), {
+                        "creation_id": marker.creation_id, "opening_confirmed": world.identity})
+                    _ = world.open_tab("agents", "producers", name, str(world.folder), {"CODEX_HOME": str(world.home)})
+                    world.record_start(world.pane, ["--model", model])
+                    entry = pane_record.launch(world.pane, world.identity, str(world.folder), world.environment,
+                                               [world.kind, *world.arguments[-1]], kind=world.kind)
+                    entry["name"] = name
+                    pane_record.write("agents", entry)
+                expected_snapshot = models_registry.launch_snapshot()
+                with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                      patch.object(world.case.client, "foreground_launch", side_effect=foreground),
+                      patch.object(pane_record, "process_arguments", side_effect=native_arguments),
+                      opening_transcript(world, [])):
+                    before = pane_record.read("agents")
+                    code, output, errors = (command("resume", name) if case == "adopt"
+                                            else command("add-producer", name, "--job", "Fixture job"))
+                row = staff.initial_snapshot().by_current_session(world.identity)
+                if model == "gpt-wrong":
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("Expected gpt-test:", errors)
+                    self.assertIsNone(row)
+                    self.assertEqual(pane_record.read("agents"), before)
+                    continue
+                self.assertEqual(code, 0, errors)
+                assert row is not None
+                if case == "create":
+                    self.assertIn(f"staff {row.id}, account codex1, tab {world.pane}", output)
+                self.assertEqual(row.home, staff.SessionHome(world.home))
+                publication = pane_record.read("agents")[world.pane]
+                self.assertTrue(publication.get("producer_binding"))
+                captured = expected_snapshot if case == "adopt" else models_registry.launch_snapshot(world.environment)
+                self.assertEqual(captured.path, registry)
+                self.assertEqual(publication.get("profile_revision"), captured.revision)
+                arguments, = world.arguments
+                self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-test")
+                self.assertFalse(any(option.startswith("model_reasoning_effort=") for option in arguments))
+                self.assertEqual(models_registry.producer_launch_settings().kind, "claude")
 
     def test_create_retry_reuses_the_readme_and_reserved_tab(self) -> None:
         with producer_first_fixture("claude") as world:
@@ -325,8 +388,11 @@ class CreateProducerTests(unittest.TestCase):
                 with patch.object(world.case.client, "submit_opening_prompt",
                                   return_value=herdr.PromptNotSubmitted("fixture did not send the prompt")):
                     self.assertIn("did not send", command("add-producer", "dwight")[2])
+                configuration = models_registry.launch_snapshot()
                 admitted = stop_resume.adopt_named_producer(
-                    stop_resume.ProducerFirstStart("dwight", world.folder), world.identity, world.pane, world.case.client)
+                    stop_resume.ProducerFirstStart("dwight", world.folder), world.identity, world.pane, world.case.client,
+                    settings=models_registry.producer_launch_settings(name="dwight", configuration=configuration),
+                    configured_home=world.home, configuration=configuration)
                 self.assertEqual(sent, [])
                 path = producer_creation.record_path("dwight")
                 receipt = cast(dict[str, object], json.loads(path.read_text()))
@@ -462,6 +528,38 @@ class ProducerLifecycleTests(unittest.TestCase):
                 self.assertEqual((code, errors), (0, ""), output)
                 self.assertIn("handoff.md exists", output)
             self.assertEqual(send.call_count, 1)
+
+    def test_retirement_moves_the_duty_and_list_items_to_separate_members(self) -> None:
+        row, keeper = self.producer("dwight"), self.producer("morty")
+        list_recipient = self.producer("list-owner")
+        runner = fixture_member("showrunner", name="show")
+        cleaner = fixture_member("unit", name="cleaner", parent=runner.id)
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, row.id)
+        _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={keeper.id}\n")
+        item = the_list.add(keeper.id, "Open work", owner=runner.id, source="fixture", changes={"producer": row.id})
+        _ = (self.root / "documents/dwight/handoff.md").write_text("Open work.\n", encoding="utf-8")
+        arguments = ("retire", row.name, "--to", list_recipient.name)
+        before = staff.snapshot()
+        with (patch.object(producer_lifecycle, "_machinery_stop") as stop,
+              patch.object(staff, "require_stopped"),
+              patch.object(restart_support, "send_message", return_value={"kind": "sent"}),
+              patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (456,)))):
+            code, _, errors = command(*arguments)
+            self.assertEqual(code, 2, errors)
+            self.assertIn(duty.value, errors)
+            self.assertIn(f"unit show/{cleaner.name} ({cleaner.id})", errors)
+            self.assertIn(f"agents retire {row.id} --to {list_recipient.name} --duty-to", errors)
+            self.assertEqual(staff.snapshot(), before)
+            self.assertEqual(the_list.load(keeper.id, item.id), item)
+            stop.assert_not_called()
+            code, output, errors = command(*arguments, "--duty-to", cleaner.name)
+            self.assertEqual((code, output, errors), (0, "dwight: retired\n", ""))
+            stop.assert_called_once_with(row)
+        record = staff.snapshot()
+        self.assertIsNone(record.by_id(row.id))
+        self.assertEqual(staff.duty_holder(record, duty), replace(cleaner, duties=(duty,)))
+        self.assertEqual(the_list.load(keeper.id, item.id).producer, list_recipient.id)
 
     def test_retirement_requests_handoff_once_moves_open_items_and_removes_the_record(self) -> None:
         row, morty = self.producer("dwight"), self.producer("morty")

@@ -1017,7 +1017,7 @@ raise SystemExit(1)
         result = self.land_batch(rows)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout.count("test: skipped — docs-only (2 paths under docs/plans, docs/as-built)"), 1)
+        self.assertEqual(result.stdout.count("test: skipped — docs-only (2 Markdown paths no test names)"), 1)
         self.assertEqual(self.events("checkpoint-test"), [])
         tip = self.git("rev-parse", "production", cwd=self.origin)
         for commit in (alpha, beta, main):

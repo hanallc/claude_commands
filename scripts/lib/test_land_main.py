@@ -161,6 +161,10 @@ os.execvp(program, [program, {str(self.remote)!r}])
               mock.patch.object(subprocess, "run", side_effect=submit_or_run)):
             yield submissions
 
+    def tips_landed_submission(self) -> list[str]:
+        return ["systemd-run", "--user", "--collect", "--no-block", "--quiet", f"--working-directory={self.repo}", "--",
+                sys.executable, "-u", str(SCRIPTS / "worktree/tips.py"), "landed"]
+
     def test_a_main_push_from_a_linked_worktree_submits_the_sweep(self) -> None:
         commit = self.next_commit()
         linked = self.root / "linked"
@@ -205,8 +209,9 @@ with Path({str(log)!r}).open("a") as out:
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
         self.assertTrue(log.exists(), result.stderr)
         submissions = log.read_text().splitlines()
-        self.assertEqual(len(submissions), 1)
+        self.assertEqual(len(submissions), 2)
         self.assertEqual(cast(list[str], json.loads(submissions[0]))[-3:], ["--unused-folders", "--repo", str(self.repo)])
+        self.assertEqual(cast(list[str], json.loads(submissions[1])), self.tips_landed_submission()[1:])
 
         fork = self.root / "fork" / self.remote.name
         fork.parent.mkdir()
@@ -232,8 +237,9 @@ with Path({str(log)!r}).open("a") as out:
         with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
             _ = land_main.push_to_origin(clone, f"{commit}:refs/heads/main", land_main.checked_git)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
-        self.assertEqual(len(submissions), 1)
+        self.assertEqual(len(submissions), 2)
         self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+        self.assertEqual(submissions[1], self.tips_landed_submission())
 
     def test_retirement_submits_the_same_repository_sweep_as_a_main_push(self) -> None:
         commit = self.next_commit()
@@ -244,7 +250,8 @@ with Path({str(log)!r}).open("a") as out:
 
         command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
                    sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
-        self.assertEqual(submissions, [command, command])
+        tips = self.tips_landed_submission()
+        self.assertEqual(submissions, [command, tips, command, tips])
 
     def test_a_relative_ssh_push_path_does_not_match_an_absolute_origin(self) -> None:
         relative = "git@example.invalid:group/remote.git"
@@ -260,8 +267,9 @@ with Path({str(log)!r}).open("a") as out:
             self.assertEqual(submissions, [])
             _ = self.git("remote", "set-url", "origin", relative)
             finished_output.submit_unused_folder_sweep(self.repo)
-        self.assertEqual(len(submissions), 1)
+        self.assertEqual(len(submissions), 2)
         self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+        self.assertEqual(submissions[1], self.tips_landed_submission())
 
     def test_a_local_push_uses_the_origin_symlink_name_for_the_checkout(self) -> None:
         alias = self.root / "alias.git"
@@ -275,8 +283,9 @@ with Path({str(log)!r}).open("a") as out:
         with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
             _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
-        self.assertEqual(len(submissions), 1)
+        self.assertEqual(len(submissions), 2)
         self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+        self.assertEqual(submissions[1], self.tips_landed_submission())
 
     def test_an_unchanged_tip_with_a_completion_record_skips_the_push_and_hook(self) -> None:
         self.install_hook()

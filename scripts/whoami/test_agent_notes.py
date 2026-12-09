@@ -1416,7 +1416,7 @@ class AgentNotesTests(unittest.TestCase):
         refused_at = self.now - timedelta(seconds=3)
         with (patch.object(sys, "argv", ["agent_notes.py", "blocked", str(self.root / ".codex"),
                   "workers@example.invalid", "codex 1", "--window", "five_hour", "--refused-at", refused_at.isoformat()]),
-              patch.object(agent_notes, "blocked", return_value=[]) as blocked,
+              patch.object(agent_notes, "blocked", return_value=quota_alert.RefusalRecordedAndRouted([])) as blocked,
               patch.object(note_file, "read_notes", return_value=[])):
             agent_notes.main()
         blocked.assert_called_once()
@@ -1428,7 +1428,7 @@ class AgentNotesTests(unittest.TestCase):
     def test_blocked_cli_missing_time_has_explicit_unknown_refusal_time(self) -> None:
         with (patch.object(sys, "argv", ["agent_notes.py", "blocked", str(self.root / ".codex"),
                   "workers@example.invalid", "codex1"]),
-              patch.object(agent_notes, "blocked", return_value=[]) as blocked,
+              patch.object(agent_notes, "blocked", return_value=quota_alert.RefusalRecordedAndRouted([])) as blocked,
               patch.object(note_file, "read_notes", return_value=[])):
             agent_notes.main()
         self.assertEqual(blocked.call_args.kwargs["refused_at"], quota_alert.RefusalTimeUnknown())
@@ -1437,7 +1437,7 @@ class AgentNotesTests(unittest.TestCase):
     def test_blocked_cli_converts_stopped_worker_at_the_argument_boundary(self) -> None:
         with (patch.object(sys, "argv", ["agent_notes.py", "blocked", str(self.root / ".codex"),
                   "workers@example.invalid", "codex1", "--stopped", "own-director", "impl"]),
-              patch.object(agent_notes, "blocked", return_value=[]) as blocked,
+              patch.object(agent_notes, "blocked", return_value=quota_alert.RefusalRecordedAndRouted([])) as blocked,
               patch.object(note_file, "read_notes", return_value=[])):
             agent_notes.main()
         blocked.assert_called_once()
@@ -1568,8 +1568,7 @@ class AgentNotesTests(unittest.TestCase):
         _ = agent_notes.write_note(workers, {"role": ("worker",)}, stamp={"date_modified": "fixture"})
         stamp = self.now.isoformat(timespec="seconds")
         episode: quota_alert.Episode = {"since": stamp, "last": {}}
-        state: quota_alert.State = {"episodes": {"codex1": episode.copy()},
-                                    "fallback": quota_alert.NoCodexQuotaFallback()}
+        state: quota_alert.State = {"episodes": {"codex1": episode.copy()}}
         workers_report = Report("Codex", problem="Account unavailable", source=CodexHomeSource(selected))
         spare_report = Report("Codex", email="spare@example.com", source=CodexHomeSource(default),
             quotas=[Quota("Weekly", 95, self.future)], credit_balance="23")

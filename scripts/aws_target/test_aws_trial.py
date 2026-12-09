@@ -432,6 +432,7 @@ class PairedTrialTests(CostFixture):
                          'scripts/lib/copy_record.py',
                          'scripts/lib/proc_text.py', 'scripts/lib/process_group.py',
                          'scripts/production/gate_modules.py', 'scripts/production/gate_routes.py',
+                         'scripts/production/hold_words.py',
                          'scripts/test_times/gate_record.py'):
             path = self.repo / relative
             path.parent.mkdir(parents=True, exist_ok=True)

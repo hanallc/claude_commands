@@ -919,12 +919,21 @@ def status_line(lines: list[str]) -> re.Match[str] | None:
 
 
 def register(production: Production) -> None:
+    from scripts.production.development_roles import is_test_role
     from scripts.production.production_admission import require_admission
     from scripts.usage import agents_log
 
-    session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    owner = production.owner
+    test_role = is_test_role(owner.name)
+    claude_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    codex_id = os.environ.get("CODEX_THREAD_ID", "") if test_role else ""
+    codex = bool(codex_id and (codex_id == owner.current_session or not claude_id))
+    session_id = codex_id if codex else claude_id
     if not session_id:
-        raise RegistrationFailure("register", "CLAUDE_CODE_SESSION_ID is required")
+        required = "the native session ID" if test_role else "CLAUDE_CODE_SESSION_ID"
+        raise RegistrationFailure("register", f"{required} is required")
+    if codex and (staff.runtime_id() != session_id or owner.current_session != session_id):
+        raise RegistrationFailure("register", "the Codex thread does not own this production")
     require_admission(production)
     try:
         agents_log.append(session_id, "showrunner", None, datetime.now(timezone.utc))
@@ -940,13 +949,24 @@ def register(production: Production) -> None:
         dirty = command("register", ["git", "status", "--porcelain", "--", str(relative)], cwd=production.checkout)
         if dirty:
             raise RegistrationFailure("register", "the production doc has uncommitted edits; commit or discard them first")
+    if codex:
+        reach = staff.resolve_native_owner(staff.StaffSnapshot((owner,)), session_id)
+        host = local_machine()
+        if isinstance(reach, staff.LegacyOwner):
+            owner = staff.publish_owner(owner, staff.native_id(session_id), "codex", host,
+                                        started_at=datetime.now(timezone.utc))
+        elif isinstance(reach, staff.StaffOwner):
+            if reach.family != "codex" or staff.worktree_host(reach.host) != staff.worktree_host(host):
+                raise RegistrationFailure("register", "the Codex owner is recorded for another family or host")
+            staff.require_current_owner(reach)
+        else:
+            raise RegistrationFailure("register", reach.reason)
     for line in adopt_moved_state(production):
         report("state-dir", "ok", line)
     # The staff row owns the timer.
-    owner = production.owner
     updates = f"showrunner-{owner.id}"
     _ = notifier(["new", updates, "--to", f"session:{owner.id}", "--every", str(DEFAULT_MINUTES),
-                  "--prompt", "scheduled"])
+                  "--prompt", "scheduled", *(["--test-role", owner.name] if test_role else [])])
     _ = notifier(["stop", updates])
     if isinstance(instance("stall-watch"), InstanceAbsent):
         run = f"{Path.home()}/.claude/scripts/lib/py {Path.home()}/.claude/scripts/production/stall_watch.py"

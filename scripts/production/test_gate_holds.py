@@ -55,7 +55,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
         # Keep the hold helper's roots and owner, and the gate helper's tools and repos.
         targets = Path(self.gate.environment["CONF_DIR"]) / "build_targets.conf"
         _ = targets.write_bytes((self.root / "build_targets.conf").read_bytes())
-        _ = write_config_fixture(targets, "lanes.natedev.origin=unlimited\nlanes.natedev.other=unlimited\n")
+        _ = write_config_fixture(targets, "lanes.natedev.origin=99\nlanes.natedev.other=99\n")
         # The fake process root also identifies the real process that owns this gate.
         process = Path(os.environ["VERIFY_PROC_ROOT"]) / str(os.getpid())
         process.mkdir(parents=True, exist_ok=True)
@@ -76,7 +76,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
         arguments = ["--repo", str(self.gate.checkout), "--merge-branch", "integration",
                      "--unit-branch", "unit-phase", "--checkpoint", self.gate.checkpoint,
                      "--previous-checkpoint", self.gate.base, "--unit", "fixture",
-                     "--phase", "hold",
+                     "--phase", "l3",
                      "--production", "quiet",
                           "--main-repo", str(self.gate.main), "--ssh", str(self.gate.bin / "ssh")]
         for mode in ([], ["--tests-only"], ["--promote-only"]):
@@ -191,7 +191,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
             code = gate.main([
                 "--repo", str(self.gate.checkout), "--merge-branch", "integration",
                 "--unit-branch", "unit-phase", "--checkpoint", self.gate.checkpoint,
-                "--previous-checkpoint", self.gate.base, "--unit", "fixture", "--phase", "hold",
+                "--previous-checkpoint", self.gate.base, "--unit", "fixture", "--phase", "l3",
                 "--production", "quiet",
             ])
         self.assertNotEqual(code, 0, output.getvalue())

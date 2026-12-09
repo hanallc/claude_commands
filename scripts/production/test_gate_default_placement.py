@@ -486,7 +486,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             write_memory_config(repo / "build_admission.conf", **{"program_first_peak_gib.gate": "4"})
             _ = (repo / "build_targets.conf").write_text(
                 "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
-                + "enabled.natedev=on\nlanes.natedev.claude_commands=unlimited\n"
+                + "enabled.natedev=on\nlanes.natedev.claude_commands=99\n"
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
 
             def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
@@ -1201,7 +1201,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 ('mac-linux', 'natedev'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),)))
             self.assertEqual(run.call_args.args[0], clone)
             self.assertEqual(run.call_args.kwargs['target'], gate.MacLinuxAssignment(assignment.assignment))
-            publish.assert_called_once()
+            publish.assert_not_called()
+            self.assertFalse((repo / 'nightly-red').exists())
 
     def test_evidence_places_the_fetched_main_checkout_on_aws(self) -> None:
         with TemporaryDirectory() as directory:

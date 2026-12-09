@@ -349,6 +349,10 @@ SECTIONS: tuple[Section, ...] = (
         Alert(66, "AWS machine watch", "AWS starts no run while a run waits",
               (_seconds("build_targets", "excluded_notice_seconds"),), "bob, builds", _fixed("Once per outage"),
               "AWS starts a run", MACHINE_WATCH),
+        Alert(68, "CPU gate images unavailable", "A gate region has no current CPU gate image, or an AWS read fails",
+              (_seconds("aws_target", "cpu_gate_image_check_interval_s", "Check every "),), "bob",
+              (_seconds("aws_target", "cpu_gate_image_alert_repeat_s", "Every "),),
+              "All gate regions have current images", "scripts/aws_target/aws_target.py"),
     )),
     Section("Accounts and keys", (
         Alert(29, "Low quota", "An account is near its limit", (Setting("showrunners", "threshold_percent", Unit.PERCENT),),

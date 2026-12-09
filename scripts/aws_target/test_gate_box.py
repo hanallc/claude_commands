@@ -402,13 +402,14 @@ subprocess.run = fail_log_put
                  'guest': 'https://fixture.invalid/requests/attempt.guest.py', 'request': 'https://fixture.invalid/requests/attempt.json',
                  'result': 'https://fixture.invalid/artifacts/attempt/result.json',
                  'log': 'https://fixture.invalid/artifacts/attempt/gate.log'}
-        script = gate_box.user_data(links, 'fixture-revision', 20, 5, 1800)
+        with mock.patch.dict(os.environ, {'CONF_DIR': str(ROOT / 'config')}):
+            script = gate_box.user_data(links, 'fixture-revision', 20, 5, 1800)
         self.assertIn('--on-calendar=@1800000000', script)
         self.assertIn('shutdown -h now', script)
         self.assertIn('while sleep 5;', script)
         self.assertNotIn('aws s3 cp', script)
         self.assertNotIn('instance-id', script)
-        self.assertNotIn('#awscli2', script)
+        self.assertIn('github:NixOS/nixpkgs/fixture-revision#awscli2', script)
         self.assertNotIn('#basedpyright', script)
         self.assertIn('#chromium', script)
         self.assertIn('github:NixOS/nixpkgs/fixture-revision#bubblewrap', script)
@@ -671,6 +672,9 @@ subprocess.run = fail_log_put
     def test_candidate_without_entry_point_publishes_named_refusal(self) -> None:
         self.production_boot_stubs(('',), candidate_change='missing')
 
+    def test_guest_startup_imports_the_embedded_sibling(self) -> None:
+        self.production_boot_stubs(('overlap', 'tests start'), candidate_change='startup sibling')
+
     def test_bootstrap_renders_with_mock_process_memory_mib(self) -> None:
         code = '''import inspect
 from unittest import mock
@@ -793,6 +797,17 @@ def run_guest(root, links, result):
     result['log_error'] = 'Older upload failed for ' + partial
     (root / 'gate.log').write_text('Older transfer log: ' + url + '\\n')
     raise subprocess.CalledProcessError(22, ['curl', url])
+''')
+                elif candidate_change == 'startup sibling':
+                    path = repo / 'scripts/aws_target/gate_box.py'
+                    _ = path.write_text(path.read_text() + '''
+import sys
+startup = sys.modules['_devtools_python_startup']
+proof = startup.runtime_test_proof
+repo = Path(__file__).resolve().parents[2]
+assert Path(proof.__file__) == repo / 'scripts/lib/python_startup/runtime_test_proof.py'
+assert not Path(proof.__file__).exists()
+assert proof.checkout_root(str(repo)) == str(repo)
 ''')
                 guest = gate_box.GUEST
                 if failure == 'overlap version start':
@@ -1046,7 +1061,8 @@ esac
                 session_token = '&token=' + 'a' * 900 if failure == 'overlap' else ''
                 signed = {key: value + '?key=' + key + '&signature=' + TRANSFER_MARKER + session_token
                           if key != 'origin' and value.startswith('https://') else value for key, value in links.items()}
-                with mock.patch.object(gate_box, 'GUEST', guest):
+                with (mock.patch.object(gate_box, 'GUEST', guest),
+                      mock.patch.dict(os.environ, {'CONF_DIR': str(ROOT / 'config')})):
                     script = gate_box.user_data(signed, 'f' * 40, 20, 5, 1800)
                 packed, boot = unpack_boot_script(script)
                 # The stub mount binds no profile, so the stub folder takes the place of the linked system profile.
@@ -1060,9 +1076,11 @@ esac
                     boot = boot.replace('"error":"%s (exit %s)"', '"error":"%s (exit %s)","detail":"%s"')
                     boot = boot.replace('"$message" "$status" > "$file"',
                                             '"$message" "$status" "$FIXTURE_SIGNED_LINK" > "$file"')
-                if not image_tools:
+                if image_tools:
+                    self.assertNotIn('#awscli2', boot)
+                else:
                     self.assertLess(boot.index('push_logs &'), boot.rindex('nix --extra-experimental-features'))
-                self.assertNotIn('#awscli2', boot)
+                    self.assertIn('github:NixOS/nixpkgs/' + 'f' * 40 + '#awscli2', boot)
                 self.assertNotIn('instance-id', boot)
                 script = script.replace(packed, base64.b64encode(gzip.compress(boot.encode(), mtime=0)).decode()) if packed else boot
                 boot_script = root / 'boot.sh'
@@ -1127,6 +1145,10 @@ esac
                 verdict = 'error' if expected_error else 'fail' if deadline_stop else 'pass'
                 self.assertEqual(results[-1]['verdict'], verdict,
                                  log + '\n' + str(results[-1].get('error', '')))
+                if failure == 'tests start':
+                    self.assertIn('fixture tests start failure', ledger.text(results[-1], 'error'))
+                    self.assertEqual(tuple(results[-1][key] for key in ('attempt', 'commit', 'tree')),
+                                     tuple(links[key] for key in ('attempt', 'commit', 'tree')))
                 if failure == 'source rejection upload':
                     rejection = boot_errors[failure]
                     self.assertEqual(reply.returncode, 1, log + reply.stderr)

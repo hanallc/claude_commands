@@ -106,7 +106,8 @@
       "Bash(true)",
       "Bash(git ls-files)",
       "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py *)",
-      "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/style/style_plan.py *)"
+      "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/style/style_plan.py *)",
+      "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish *)"
     ],
     "deny": [
       "Bash(git stash)",
@@ -190,7 +191,16 @@
       "Read(~/.cargo/credentials.toml)",
       "Read(~/.config/pushover/env)",
       "Read(~/.claude*/.credentials.json)",
-      "Read(~/.codex*/auth.json)"
+      "Read(~/.codex*/auth.json)",
+      "Edit(~/.local/state/prompt-ledger/**)",
+      "Write(~/.local/state/prompt-ledger/**)",
+      "Write(~/.claude*/projects/**/*.jsonl)",
+      "Edit(~/.claude*/projects/**/*.jsonl)",
+      "Bash(herdr pane send-text*)",
+      "Bash(herdr pane send-keys*)",
+      "Bash(* herdr pane send-text*)",
+      "Bash(* herdr pane send-keys*)",
+      "Bash(gh api *actions/variables*)"
     ],
     "ask": [
       "Bash(gh gist *)",

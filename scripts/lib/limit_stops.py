@@ -28,6 +28,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TypedDict, cast
 
+from scripts.lib import conf, machines, ssh_command, testing_marker, user_zone
+
 RECORD_NAME = "limit-stops/stops.jsonl"
 
 
@@ -76,11 +78,9 @@ def _account_home() -> Path:
 
 def record_path() -> Path:
     """This machine's record, under the XDG state folder; a test run gets a refusal for the live record."""
-    from scripts.lib import build_folders
-
     state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
     path = Path(state) / RECORD_NAME
-    if (build_folders.active_test_run_folder() is not None
+    if (testing_marker.active_test_run_folder() is not None
             and path.resolve() == (_account_home() / ".local/state" / RECORD_NAME).resolve()):
         raise LiveRecordInTest(f"{path}: a test run reaches the live stop record. Give the test its own XDG_STATE_HOME.")
     return path
@@ -91,8 +91,6 @@ def _this_machine() -> str:
 
     Suppress configuration warnings to keep the caller's output unchanged.
     """
-    from scripts.lib import conf, machines
-
     try:
         with conf.diagnostics(report=False):
             return machines.this_machine()
@@ -164,11 +162,9 @@ def read_local(since: datetime) -> list[StopLine]:
 
 def read_remote(alias: str, since: datetime) -> list[StopLine] | str:
     """The lines of the record on `alias`; a string says why it could not be read."""
-    from scripts.lib import main_publish
-
     command = ('"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lib/limit_stops.py" --here --json --since '
                + shlex.quote(since.isoformat()))
-    done = main_publish.ssh(command, ssh_program=os.environ.get("LIMIT_STOPS_SSH") or "ssh", host=alias)
+    done = ssh_command.run(command, ssh_program=os.environ.get("LIMIT_STOPS_SSH") or "ssh", host=alias)
     if isinstance(done, str):
         return done
     if done.returncode:
@@ -178,15 +174,11 @@ def read_remote(alias: str, since: datetime) -> list[StopLine] | str:
 
 
 def _since(text: str) -> datetime:
-    from scripts.lib import user_zone
-
     moment = datetime.fromisoformat(text)
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=user_zone.user_zone())
 
 
 def _shown(line: StopLine) -> str:
-    from scripts.lib import user_zone
-
     count = f" x{line['count']}" if line["count"] != 1 else ""
     when = user_zone.shown_time(datetime.fromisoformat(line["time"]), labeled=True)
     return f"{when}  {line['machine']}  {line['limit']}={line['value']:g}{count}  {line['work']}"
@@ -206,8 +198,6 @@ def main(arguments: list[str]) -> int:
     lines = read_local(since)
     failed = False
     if not cast(bool, parsed.here):
-        from scripts.lib import machines
-
         here = _this_machine()
         for workstation in machines.workstations():
             alias = workstation.alias

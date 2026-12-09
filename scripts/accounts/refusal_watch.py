@@ -23,18 +23,20 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[2]
 from scripts.lib import conf
 from scripts.lib.transcripts import open_transcript, transcript_fields, transcript_paths, uncompressed_path
+from scripts.lib.user_zone import user_zone
 from scripts.accounts import accounts, moves, next_moves, refusals, role_map
 from scripts.agents import stop_results
-from scripts.production import staff
+from scripts.production import showrunners, staff
 from scripts.whoami import account
 from scripts.whoami import agent_accounts
 from scripts.whoami.note_file import canonical_label
@@ -63,6 +65,15 @@ QUOTA_REFUSAL = "hit your usage limit"
 
 
 CLAUDE_LIMIT_PHRASES = ("hit your session limit", "hit your weekly limit")
+
+
+def refusal_zone() -> tzinfo:
+    """Use the production zone when available. Otherwise use the user's zone."""
+    try:
+        zone = next((runner["zone"] for runner in showrunners.registered_showrunners()), "")
+    except (ImportError, OSError):
+        zone = ""
+    return ZoneInfo(zone) if zone else user_zone()
 
 
 def _available_members(ids: tuple[str, ...]) -> tuple[str, ...]:
@@ -1234,7 +1245,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         if (isinstance(wait_reset, refusals.KnownReset) and (pending_head
                 or isinstance(window, refusals.KnownWindow) and window.name == "five_hour"
                 and timedelta(0) < wait_reset.at - now < reset_wait)):
-            lines.append(f"{session['name']}: refused; wait until {wait_reset.at.astimezone(agent_accounts.user_zone()).isoformat()}")
+            lines.append(f"{session['name']}: refused; wait until {wait_reset.at.astimezone(refusal_zone()).isoformat()}")
             if not dry_run and journaled_wait is None:
                 move_id = uuid4().hex
                 moves.append_move(moves.WaitedMove(kind="waited", at=now.isoformat(), tool="claude",
@@ -1331,7 +1342,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                 continue
             first_refusal = group[0][2]
             window_name = refusals.window_name(first_refusal.window)
-            reset_text = first_refusal.reset.at.astimezone(agent_accounts.user_zone()).isoformat() if isinstance(first_refusal.reset, refusals.KnownReset) else "unknown reset"
+            reset_text = first_refusal.reset.at.astimezone(refusal_zone()).isoformat() if isinstance(first_refusal.reset, refusals.KnownReset) else "unknown reset"
             why = f"{source} refused: {window_name} limit until {reset_text}"
             move_origin = accounts.RefusalOrigin(window_name, first_refusal.reset)
             refusal_ids = sorted((session["session_id"], refusal.entry_id) for session, refusal, _ in group)
