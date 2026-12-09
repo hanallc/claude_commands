@@ -3202,8 +3202,20 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
     """
     from scripts.production import delivery_store
 
-    recorded = [sha for sha in _git(repo, "rev-list", "--first-parent", tip, "^origin/main", "--").split()
+    def recorded_merges() -> list[str]:
+        return [sha for sha in _git(repo, "rev-list", "--first-parent", tip, "^origin/main", "--").split()
                 if delivery_store.records_for_merge(sha)]
+
+    # A stale origin/main only adds merges to the range, so an empty range needs no fetch.
+    recorded = recorded_merges()
+    if recorded and list_path(production, record=record) is not None:
+        # Opus read point 5: a stale origin/main would add entries for merges that main already has.
+        fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
+                                 capture_output=True, text=True, check=False)
+        if fetched.returncode:
+            detail = " ".join((fetched.stderr or fetched.stdout).splitlines())
+            raise ChangeReviewError(f"git fetch origin main failed: {detail}; main did not move")
+        recorded = recorded_merges()
     if not recorded or list_path(production, record=record) is None:
         # A production with no Change review line has no list for the change; the merge goes on as before.
         return []

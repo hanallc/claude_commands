@@ -2022,6 +2022,19 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual((entry[change_review.ITEM], entry["Merged"].split(" · ")[-1][:change_review.SHORT]), (item, short))
         self.assertIn((item, short), change_review.entry_keys())
 
+    def test_a_stale_origin_main_adds_no_entry_for_a_merge_that_main_has(self) -> None:
+        """Opus read point 5: add_changes fetches origin main first, so a merge on main adds no entry."""
+        item, merged = self.recorded_merge("Work that main already has")
+        self.promote()
+        self.assertEqual(change_review.add_changes(self.repo, self.doc, "integration", merged), [])
+        self.assertNotIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+
+    def test_a_failed_fetch_of_origin_main_stops_the_push(self) -> None:
+        _, merged = self.recorded_merge("Work whose fetch fails")
+        _ = self.git("remote", "set-url", "origin", str(self.repo.parent / "no-such-origin"))
+        with self.assertRaisesRegex(change_review.ChangeReviewError, "git fetch origin main failed: .*; main did not move"):
+            _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+
     def test_a_failed_item_link_stops_the_push(self) -> None:
         """Opus read point 1: a row with an empty Item cell is not on its item, so main does not move."""
         item, merged = self.recorded_merge("Work whose item link fails")
