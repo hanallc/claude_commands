@@ -1923,6 +1923,8 @@ def push_validate(production: ProductionDocument, fix_commit: str, log: Path, ca
     push = ["bash", str(Path(script).resolve().with_name("push_direct.sh"))]
     environment.update(PUSH_TARGET_BRANCH=production.merge_branch, CI_VALIDATED_BASE=base,
                        CANCEL_PRIOR=str(cancel_prior).lower())
+    # A legacy main production pushes main in push_direct.sh, so its changes go on their items first.
+    promotion.add_before_direct_main(production, tip)
     try:
         _ = CHECKPOINT_PUSH_STARTED.set(True)
         publication = run_validation_push([*push, "--publish-only", tip], production.checkout, log, environment,

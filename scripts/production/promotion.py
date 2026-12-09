@@ -183,9 +183,19 @@ def push_checkpoint(production: production_doc.ProductionDocument, tip: str, *, 
     source, branch = production.checkout, production.merge_branch
     if is_main_branch(branch) and isinstance(production.enrolled_main, production_doc.LegacyProduction):
         with main_push_lock.main_push_lock(source):
+            add_before_direct_main(production, tip)
             _push_exact(source, tip, "refs/heads/main", run_push)
     else:
         push_integration(source, tip, branch, run_push=run_push)
+
+
+def add_before_direct_main(production: production_doc.ProductionDocument, tip: str) -> None:
+    """List 2607 (Opus read point 2): a legacy production that pushes main itself adds its changes first.
+
+    Call it inside the main push lock, before the push. Other productions push no main here.
+    """
+    if not integration_push_script(production):
+        add_changes(production.checkout, production.doc, "main", tip)
 
 
 def publish_waiting_rows(source: Path) -> None:

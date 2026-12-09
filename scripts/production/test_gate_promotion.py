@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.production.staff_test_support import foreign_hostname
 
 import ast
+import contextlib
 import unittest
 
 import json
@@ -15,14 +16,16 @@ import subprocess
 import sys
 from types import SimpleNamespace
 from typing import cast, final, override
+from zoneinfo import ZoneInfo
 from contextlib import redirect_stdout
 from unittest import mock
 from scripts.agents import remote
-from scripts.production import behavior_check, change_review, gate, promotion, showrunners, staff
+from scripts.production import (behavior_check, change_review, checkpoint_gate, gate, production_doc, promotion,
+                                showrunners, staff)
 from scripts.production.staff_test_support import isolated_staff_file, recorded_showrunner
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_test_support import MergeGateFixture, wait_for_file
-from scripts.lib import land_main, waiting_rows
+from scripts.lib import land_main, main_push_lock, waiting_rows
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.main_push_lock_test_support import publish_after_contender
@@ -98,6 +101,38 @@ class ProductionPublicationBoundaryTests(unittest.TestCase):
                 source = Path(__file__).with_name(module).read_text(encoding="utf-8")
                 self.assertIn("PRODUCTION_INTEGRATION_PUSH", source)
                 self.assertIn("promotion.integration_push_script(production)", source)
+
+
+    def test_a_legacy_main_push_adds_the_changes_first_and_a_failed_add_pushes_nothing(self) -> None:
+        """Opus read point 2: push_checkpoint and push_validate push main themselves, so the add comes first."""
+        legacy = production_doc.ProductionDocument(Path("/fixture/doc.md"), "legacy", "main", Path("/fixture/repo"),
+                                                   Path("/fixture/log"), ZoneInfo("UTC"))
+        enrolled = production_doc.ProductionDocument(Path("/fixture/doc.md"), "enrolled", "main", Path("/fixture/repo"),
+                                                     Path("/fixture/log"), ZoneInfo("UTC"), enrolled_main=Path("/fixture/main"))
+        steps: list[str] = []
+
+        def add(*_arguments: object) -> list[str]:
+            steps.append("add")
+            return []
+
+        def push(*_arguments: object) -> None:
+            steps.append("push")
+
+        failure = change_review.ChangeReviewError("the change is not added to its item: L1 abcdef12; main did not move")
+        with mock.patch.object(change_review, "add_changes", side_effect=add), \
+                mock.patch.object(promotion, "_push_exact", side_effect=push), \
+                mock.patch.object(main_push_lock, "main_push_lock", return_value=contextlib.nullcontext()):
+            promotion.push_checkpoint(legacy, "a" * 40, run_push=mock.Mock())
+            self.assertEqual(steps, ["add", "push"])
+            steps.clear()
+            promotion.add_before_direct_main(enrolled, "a" * 40)
+            self.assertEqual(steps, [], "an enrolled production pushes no main here")
+        with mock.patch.object(change_review, "add_changes", side_effect=failure), \
+                mock.patch.object(promotion, "_push_exact") as exact, \
+                mock.patch.object(main_push_lock, "main_push_lock", return_value=contextlib.nullcontext()):
+            with self.assertRaisesRegex(checkpoint_gate.Stop, "main did not move"):
+                promotion.push_checkpoint(legacy, "a" * 40, run_push=mock.Mock())
+            exact.assert_not_called()
 
 
 @final
