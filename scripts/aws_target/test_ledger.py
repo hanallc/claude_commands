@@ -3473,6 +3473,19 @@ class SpotPriceEvidenceTests(CostFixture):
             with self.assertRaisesRegex(ledger.LedgerUnavailable, 'Cost files changed during the spending check'):
                 _ = reader.gate_booking_refusal(before, self.settings, offered)
 
+    def test_read_only_journal_can_supply_a_later_index_update(self) -> None:
+        book = ledger.CostLedger(self.state)
+        reader = ledger.GateSpendingReader(self.state)
+        row = {'time': 20, 'attempt': 'first', 'result': 'launched', 'instance_type': 'm7a.4xlarge'}
+        store.append_line(book.launch_history_path, row)
+        index = book.launch_history_path.with_suffix('.index.sqlite')
+        with ledger.read_only_gate_launches():
+            report = reader.read_launch_history()
+            self.assertEqual(report.records, (row,))
+            self.assertFalse(index.exists())
+        self.assertIs(reader.read_launch_history(), report)
+        self.assertTrue(index.is_file())
+
     def test_journal_tail_reuses_appended_rows_and_detects_a_rewrite(self) -> None:
         book = ledger.CostLedger(self.state)
         reader = ledger.GateSpendingReader(self.state)

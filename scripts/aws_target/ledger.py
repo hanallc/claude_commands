@@ -3355,6 +3355,17 @@ _gate_lock_measurement: ContextVar[tuple[CostLedger, str, list[GateCostLedgerLoc
     'gate_lock_measurement', default=None)
 _locked_gate_index_updates: ContextVar[dict[Path, Callable[[], None]] | None] = ContextVar(
     'locked_gate_index_updates', default=None)
+_gate_index_read_only: ContextVar[bool] = ContextVar('gate_index_read_only', default=False)
+
+
+@contextmanager
+def read_only_gate_launches() -> Generator[None]:
+    """Read the launch journal without creating index files."""
+    token = _gate_index_read_only.set(True)
+    try:
+        yield
+    finally:
+        _gate_index_read_only.reset(token)
 
 
 @dataclass(frozen=True)
@@ -3952,13 +3963,15 @@ class CostLedger:
     def priced_snapshot(self, now: int) -> LedgerEvidence:
         """Reconcile and price the saved evidence without publishing changes."""
         state = self._reconciled_snapshot(now)
-        self.price_gates(state, self.read_bills(), now)
+        with read_only_gate_launches():
+            self.price_gates(state, self.read_bills(), now)
         return state
 
     def spend_days(self, settings: SpendingSettings, now: int) -> tuple[DailySpend, ...]:
         state = self._reconciled_snapshot(now)
         readings = self.read_bills()
-        journal = GateSpendingReader(self.directory).read_launch_history()
+        with read_only_gate_launches():
+            journal = GateSpendingReader(self.directory).read_launch_history()
         self.price_gates(state, readings, now, launch_index=journal.index)
         estimate_days = self.unsettled_bill_days(settings, now)
         days = _spend_parts(state, settings, readings, now,
@@ -5455,11 +5468,13 @@ class GateSpendingReader:
             return version
         saved = versions.get(path)
         updates = _locked_gate_index_updates.get()
+        read_only = _gate_index_read_only.get()
         if (saved is not None and saved.history.version == version
-                and (not saved.update_deferred or (updates is not None and path in updates))):
+                and (read_only or not saved.update_deferred or (updates is not None and path in updates))):
             return saved.history
         current = self._refresh_launch_history(path, version, saved,
-            keep_snapshot_on_append=keep_snapshot_on_append, for_ranking=for_ranking, locked=updates is not None)
+            keep_snapshot_on_append=keep_snapshot_on_append, for_ranking=for_ranking, locked=updates is not None,
+            read_only=read_only)
         if saved is None and len(versions) == 4:
             del versions[next(iter(versions))]
         versions[path] = current
@@ -5467,31 +5482,33 @@ class GateSpendingReader:
 
     @staticmethod
     def _refresh_launch_history(path: Path, version: _SpendingFileVersion, saved: _CachedGateJournal | None, *,
-                                keep_snapshot_on_append: bool, for_ranking: bool, locked: bool) -> _CachedGateJournal:
+                                keep_snapshot_on_append: bool, for_ranking: bool, locked: bool,
+                                read_only: bool) -> _CachedGateJournal:
         index_path = path.with_suffix('.index.sqlite')
         base = None
-        publish = True
+        publish = not read_only
         prior, start = _EMPTY_GATE_HISTORY, 0
         changed = f'{path.name} changed during the spending check'
         with path.open('rb') as stream:
-            try:
-                with closing(sqlite3.connect(index_path.resolve().as_uri() + '?mode=ro', uri=True,
-                                             timeout=0)) as connection:
-                    # Read the mark and segments from the same committed version.
-                    _ = connection.execute('BEGIN')
-                    index = _GateJournalIndex(connection)
-                    mark = index.mark()
-                    if mark is not None and (mark.version == version or mark.append_matches(stream, version)):
-                        history = (saved.history.value if saved is not None and saved.mark == mark
-                                   else index.history(mark))
-                        saved = _CachedGateJournal(_SpendingFileRead(mark.version, history), mark)
-                        base = mark
-            except sqlite3.DatabaseError as error:
-                publish = (_gate_index_needs_rebuild(error) or error.sqlite_errorcode
-                           in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY_ROLLBACK))
-            except (ValueError, TypeError, KeyError, ArithmeticError):
-                # Rebuild a damaged index from the journal.
-                pass
+            if not read_only:
+                try:
+                    with closing(sqlite3.connect(index_path.resolve().as_uri() + '?mode=ro', uri=True,
+                                                 timeout=0)) as connection:
+                        # Read the mark and segments from the same committed version.
+                        _ = connection.execute('BEGIN')
+                        index = _GateJournalIndex(connection)
+                        mark = index.mark()
+                        if mark is not None and (mark.version == version or mark.append_matches(stream, version)):
+                            history = (saved.history.value if saved is not None and saved.mark == mark
+                                       else index.history(mark))
+                            saved = _CachedGateJournal(_SpendingFileRead(mark.version, history), mark)
+                            base = mark
+                except sqlite3.DatabaseError as error:
+                    publish = (_gate_index_needs_rebuild(error) or error.sqlite_errorcode
+                               in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY_ROLLBACK))
+                except (ValueError, TypeError, KeyError, ArithmeticError):
+                    # Rebuild a damaged index from the journal.
+                    pass
             if saved is not None:
                 if saved.mark.version == version:
                     current_path = _spending_file_version(path)
@@ -5529,7 +5546,7 @@ class GateSpendingReader:
                 raise SpendingInputsChanged(changed)
         rows = tuple(_ordinary_launch_rows(content.decode()))
         current = _CachedGateJournal(_SpendingFileRead(version, prior.with_appended_rows(rows)),
-                                    _GateJournalMark.from_read(version, start, content), update_deferred=locked)
+            _GateJournalMark.from_read(version, start, content), update_deferred=locked or read_only)
         if publish:
             _publish_gate_journal(path, index_path, current, base, rows)
         return current
