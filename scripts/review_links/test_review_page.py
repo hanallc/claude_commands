@@ -5494,8 +5494,9 @@ STEPS
  const reply=Promise.withResolvers(),url=win.location.href,realFetch=win.fetch.bind(win);
  let reads=0;
  // Count only card reads. The page can send other requests while the replacement shows.
- win.fetch=(target,options)=>target!==url ? realFetch(target,options)
-  : ++reads===1 ? reply.promise : Promise.resolve(fresh());
+ const seen=[];
+ win.fetch=(target,options)=>{seen.push(String(target)+' '+(options?.method||'GET'));return target!==url ? realFetch(target,options)
+  : ++reads===1 ? reply.promise : Promise.resolve(fresh());};
  refresh();
  const toggle=original.querySelector('[data-later-toggle]');
  toggle.click();
@@ -5514,7 +5515,7 @@ STEPS
  oldCard.animate=(...args)=>{fades++;return animate(...args);};
  toggle.click();
  await until(()=>revision()==='fresh-revision','the refresh after the picker closes',doc.body);
- check(reads===2,'Closing the picker reads the current card.');
+ check(reads===2,'Closing the picker reads the current card. DEBUG url='+url+' seen='+JSON.stringify(seen));
  check(fades===0,'Automatic replacement leaves no fade that can block typing.');
 """)
 
