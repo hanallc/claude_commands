@@ -4543,6 +4543,12 @@ class MoveTargetTokensMissing:
     """The destination credential store has no usable sign-in token."""
 
 
+@dataclass(frozen=True)
+class MoveTargetLogin:
+    identity: agent_accounts.NumberedAccount
+    end: agent_accounts.LoginEndKnown | agent_accounts.LoginEndUnknown | MoveTargetTokensMissing
+
+
 def _move_target_login_end(directory: Path) -> agent_accounts.LoginEndKnown | agent_accounts.LoginEndUnknown | MoveTargetTokensMissing:
     credentials = cast(object, agent_accounts.claude_credentials(directory))
     if not isinstance(credentials, dict):
@@ -4567,24 +4573,32 @@ def _move_target_login_end(directory: Path) -> agent_accounts.LoginEndKnown | ag
         return agent_accounts.LoginEndUnknown()
 
 
-def move_target_sign_in(destination: NamedAccount, now: datetime) -> agent_accounts.NumberedAccount | MoveRefused:
-    """Check the local identity and the available token's expiry."""
+def _read_move_target_login(destination: NamedAccount) -> MoveTargetLogin | MoveRefused:
+    """Read the local identity and the available token's expiry."""
     checked = _check_move_target_directory(destination)
     if isinstance(checked, MoveRefused):
         return checked
-    refusal = _move_target_sign_in_refusal(destination)
     identity = account_identity(destination.dir)
     if not isinstance(identity, agent_accounts.NumberedAccount) or identity.label != destination.label:
-        return refusal
+        return _move_target_sign_in_refusal(destination)
     try:
         login_end = _move_target_login_end(destination.dir)
     except (agent_accounts.ClaudeCredentialsUnavailable, ValueError):
-        return refusal
-    if isinstance(login_end, MoveTargetTokensMissing):
-        return refusal
-    if isinstance(login_end, agent_accounts.LoginEndUnknown):
+        login_end = MoveTargetTokensMissing()
+    return MoveTargetLogin(identity, login_end)
+
+
+def move_target_sign_in(destination: NamedAccount, now: datetime) -> agent_accounts.NumberedAccount | MoveRefused:
+    """Check whether the local login can start a move."""
+    login = _read_move_target_login(destination)
+    if isinstance(login, MoveRefused):
+        return login
+    if isinstance(login.end, agent_accounts.LoginEndKnown) and login.end.at > now:
+        return login.identity
+    refusal = _move_target_sign_in_refusal(destination)
+    if isinstance(login.end, agent_accounts.LoginEndUnknown):
         return MoveRefused(f"{refusal.reason}. Login end date is unknown.")
-    return identity if login_end.at > now else refusal
+    return refusal
 
 
 def claude_move_usage_refusal(label: str, reading: FreshReading, now: datetime) -> MoveRefused | TargetCanWork:
