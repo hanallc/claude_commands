@@ -31,7 +31,7 @@
     "cap.claude-aws.claude_commands": 49,
     "cap.hana-gpu.hana": 75,
     "cap.hana-gpu.hana.gpu_tests": 75,
-    "enabled.claude-aws": 110,
+    "enabled.claude-aws": 122,
     "enabled.hana-gpu": 3,
     "enabled.mac": 113,
     "enabled.mac-linux": 117,
@@ -39,7 +39,7 @@
     "lanes.hana-gpu.hana": 75,
     "lanes.hana-gpu.hana.gpu_tests": 75,
     "lanes.mac.bevy_brp": 111,
-    "lanes.natedev.claude_commands": 101,
+    "lanes.natedev.claude_commands": 123,
     "lanes.natedev.hana": 51,
     "lanes.natedev.hana.gpu_tests": 75,
     "needs.claude-aws.claude_commands": 49,
@@ -100,6 +100,6 @@
     "membership": 68
   },
   "user_zone": {
-    "zone": 118
+    "zone": 121
   }
 }

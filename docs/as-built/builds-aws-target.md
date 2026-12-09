@@ -174,10 +174,14 @@ deploy.py up --workload gates --plan
 ```
 
 The plan checks the home StackId, account, region, deployment parameters, and installed scaler credentials.
-The gate plan, approved gate setup, and image removal take the account stack lock at `gate-up/controller.lock`.
+The gate plan takes the exclusive account stack lock at `gate-up/controller.lock` without an approval flag.
+`up --workload gates`, including `--trial-instance-types-only`, takes this lock for changes with `--approve-resources`.
+`apply` and `gate-image` also take this lock only with `--approve-resources`.
+`remove-images`, `retire-gate-regions`, and `down --workload gates` take this lock only with `--approve-destroy`.
 This lock protects the account stack, regional gate stacks, and `gate-deployment.json`.
-A command refuses before it contacts AWS if another command holds the account stack lock.
-It builds the same template and parameter values as approved gate setup.
+Each command tries the lock once.
+If the lock is busy, the command prints one line and refuses before it prompts for credentials or contacts AWS.
+The plan builds the same template and parameter values as approved gate setup.
 The plan previews updates in the home region and in each configured gate region.
 It removes each change set and confirms removal before it checks scaler permissions.
 Each removal has one deadline for all deletion and confirmation calls.
@@ -727,7 +731,8 @@ Paired trials include both trial revisions and the captured main in one pack.
 The paired checkouts share the verified Git objects and have separate indexes.
 After a failed paired submission, the caller removes the pack if the service is absent and no booking remains open.
 
-The scaler holds the shared account stack lock during package uploads and launches.
+The scaler tries the shared account stack lock once for package uploads and launches.
+It holds the lock during those operations.
 Teardown holds the exclusive lock.
 Teardown verifies the live deployment tag before it empties the home bucket.
 Each S3 request for this deletion specifies the expected account owner.
@@ -1447,7 +1452,7 @@ Both CPU boot paths run the same bubblewrap probe and tool version checks.
 ### Retire gate regions
 
 `deploy.py retire-gate-regions` lists the saved regional stacks outside the configured gate regions.
-With `--approve-destroy`, it takes the account stack lock and prompts once for the administrator passphrase.
+With `--approve-destroy`, it gets the exclusive account stack lock before it prompts for the administrator passphrase.
 It checks the account, saved StackIds, regional gate resources, instances, and pending Spot requests before any deletion.
 It refuses if the gate manifest still lists a region to retire.
 It deletes by StackId and checks CloudFormation for `DELETE_COMPLETE`.
@@ -1457,7 +1462,7 @@ It prints storage counts before and after deletion and removes verified entries 
 
 `deploy.py remove-hana-snapshots` uses the admin passphrase to list the two old Hana snapshots in Ohio.
 It shows each snapshot's size, start time, and image references.
-With `--approve-destroy`, the command holds the account stack lock during the check and deletion.
+Listing and approved deletion bypass the account stack lock and can run during gate launches.
 If either snapshot has an image reference, the command refuses both deletions.
 
 ## GPU size trial

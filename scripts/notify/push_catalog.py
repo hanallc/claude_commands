@@ -38,6 +38,15 @@ def mac_idle_unreachable_values(given: dict[str, str]) -> TemplateValues:
     return TemplateValues(displayed, dict(given))
 
 
+def nightly_result_values(given: dict[str, str]) -> TemplateValues:
+    """Keep the sender values and display the outcome in the title."""
+    required = {"branch", "time", "outcome", "types", "tests"}
+    if given.keys() != required:
+        raise ValueError(f"nightly.result: missing values {sorted(required - given.keys())}, "
+                         + f"extra values {sorted(given.keys() - required)}")
+    return TemplateValues({"outcome": given["outcome"]}, dict(given))
+
+
 def regional_read_refusal(read: str, regions: list[str]) -> str:
     """Name the regions where AWS refused the same read."""
     if len(regions) == 1:
@@ -241,14 +250,6 @@ def credits_forecast_values(given: dict[str, str]) -> TemplateValues:
     return values
 
 
-def codex_refusal_values(given: dict[str, str]) -> TemplateValues:
-    """Use the observed work state when the sender supplies it."""
-    displayed = dict(given)
-    displayed["outcome"] = given.get("outcome",
-        "Moving those jobs to Claude, the other coding assistant, also failed, so the work is paused.")
-    return TemplateValues(displayed, dict(given))
-
-
 def rust_result_values(given: dict[str, str], *, hidden: tuple[str, ...], title: str,
                        short_title: str = "", count_field: str = "") -> TemplateValues:
     """Fit the result in the phone title."""
@@ -352,6 +353,22 @@ ENTRIES = (
         (PushExample("runner_failed", {"types": "did not run"}),
          PushExample("tests_stopped", {"types": "passed"})),
         purpose="The nightly runner stopped before it completed the check.", header=False),
+    PushText("nightly.result", "nightly", "note", "Nightly check {outcome}", NoActionNeeded(),
+        "",
+        (PushExample("passed", {"branch": "main", "time": "03:53 EST", "outcome": "passed",
+                               "types": "passed", "tests": "passed"}),
+         PushExample("tests_failed", {"branch": "main", "time": "03:53 EST", "outcome": "failed",
+             "types": "passed", "tests": "failed in direct/test_simplify_lens.py, production/test_staff.py"}),
+         PushExample("types_failed", {"branch": "main", "time": "03:53 EST", "outcome": "failed",
+             "types": "failed with 3 errors, 1 warning, 0 notes", "tests": "passed"}),
+         PushExample("many_failed", {"branch": "main", "time": "03:53 EST", "outcome": "failed",
+             "types": "passed", "tests": "failed in direct/test_assign.py, direct/test_board.py, "
+             + "message/test_send.py, notify/test_review.py, production/test_staff.py, "
+             + "shutdown/test_restart.py, settings/test_settings.py, whoami/test_usage.py and 12 more"}),
+         PushExample("did_not_finish", {"branch": "main", "time": "03:53 EST", "outcome": "failed",
+                                       "types": "did not run", "tests": "did not finish"})),
+        purpose="The nightly check finished. The title gives the result.",
+        header=False, expand_values=nightly_result_values),
     PushText("nightly.not_run", "nightly", "note", "Nightly check did not run", ActionTemplate("{action}", omit_when_empty=True),
         "Why: {reason}.\nNext run: {next_run}.",
         (PushExample("fetch_failed", {"next_run": "Tue 11-24 00:53 PST",
@@ -459,10 +476,8 @@ ENTRIES = (
     PushText("quota.codex_workers_stay", "quota_alert", "note", "{account} is empty; {outcome}",
         NoActionNeeded(),
         "",
-        (PushExample("no_room", {"account": "codex1", "outcome": "we're in self-actualize mode; worker work moves to claude3"}),
-         PushExample("failed_move", {"account": "codex2", "outcome": "we're in self-actualize mode; worker work moves to claude3"}),
-         PushExample("queued", {"account": "codex1", "outcome": "workers wait for their queued move"}),
-         PushExample("manual_wait", {"account": "codex1", "outcome": "workers wait for Codex capacity"}),
+        (PushExample("queued", {"account": "codex1", "outcome": "workers wait for their queued move"}),
+         PushExample("waiting", {"account": "codex1", "outcome": "workers wait for Codex capacity"}),
          PushExample("manual_no_workers", {"account": "codex1", "outcome": "Codex workers are paused."})),
         purpose="A Codex account ran out; its workers wait or their work moves.", one_line=True),
     PushText("quota.codex_credits_forecast", "quota_alert", "note", "{account} is running on paid credits",
@@ -486,11 +501,7 @@ ENTRIES = (
             "forecast": "No credit balance; the run-out time is unknown.",
             "destination": "When credits run out, workers move to codex2 (97% weekly usage left).",
             "horizon": "run-out unknown"}),
-         PushExample("unknown_use", {"account": "codex2",
-            "forecast": "2,114 credits left; the run-out time is unknown.",
-            "destination": "When they run out, Codex work moves to Claude, the other coding assistant, until Tue 2026-10-20 00:58 AST.",
-            "horizon": "run-out unknown"}),
-         PushExample("manual_wait", {"account": "codex2",
+         PushExample("waiting", {"account": "codex2",
             "forecast": "2,114 credits left; the run-out time is unknown.",
             "destination": "When credits run out, workers wait for Codex capacity.",
             "horizon": "run-out unknown"}),
@@ -504,12 +515,9 @@ ENTRIES = (
         ActionTemplate("At chatgpt.com/codex/settings/usage, add credits for account {account}."),
         "Codex hit its usage limit on account {account} and stopped accepting coding jobs. "
         + "{outcome} Adding credits lets Codex accept jobs again.",
-        (PushExample("typical", {"account": "codex1"}),
-         PushExample("long_account", {"account": "codex999"}),
-         PushExample("manual_wait", {"account": "codex1", "outcome": "The affected work is waiting."}),
+        (PushExample("waiting", {"account": "codex1", "outcome": "The affected work is waiting."}),
          PushExample("manual_no_workers", {"account": "codex2", "outcome": "Codex workers are paused."})),
-        purpose="Reports a Codex quota refusal and the state of the affected work.",
-        expand_values=codex_refusal_values),
+        purpose="Reports a Codex quota refusal and the state of the affected work."),
     PushText("rust.passed", "rust_release", "decision", "{result}",
         ActionTemplate("In the hana session, reply upgrade (recommended) or wait."),
         "",

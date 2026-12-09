@@ -34,6 +34,7 @@ from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
+from scripts.mac_test.eligibility import local_command_eligibility
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
 from scripts.lib import cancellation, conf
 from scripts.lib.display_text import display_field
@@ -1137,21 +1138,6 @@ def ssh_target_config(target: SshTarget) -> eligibility.OffloadConfig | Excluded
         return ExcludedTarget(target, 'Hana requires an exact queue assignment')
 
     return eligibility.read_config(target.settings, target=target.name)
-
-
-def local_command_eligibility(target: LocalTarget, repo_root: Path) -> EligibleTarget | ExcludedTarget:
-    """Read local eligibility without loading target status."""
-    from scripts.build_targets import target_config
-    from scripts.mac_test import eligibility
-
-    registry = target_config.read_registry()
-    if not target_config.target_enabled(registry, target.name):
-        return ExcludedTarget(target, "off")
-    repository = eligibility.repository_identity(repo_root)
-    if isinstance(repository, eligibility.KnownRepository) and isinstance(target_config.lane_limit(
-            registry, target.name, repository.policy_name), target_config.ClosedLane):
-        return ExcludedTarget(target, "repo")
-    return EligibleTarget(target)
 
 
 def command_pinned_eligible(args: CliArguments, routing: Routing) -> int:

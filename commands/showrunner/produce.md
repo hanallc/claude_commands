@@ -89,6 +89,7 @@ State:
 - The hourly `production-backup` job saves the document, LOG, and notes.
   Find the local repository at `~/.local/state/production-backups/<staff-id>/backup/`.
   The Mac mirror uses `backup.git` in the same staff folder.
+  When the Mac does not answer, the run skips the other Mac pushes. A Mac mirror failure alone sends no alert.
   Legacy LOG copies stay in `log-backups/` beside the local repository.
   On natedev, run `~/.claude/scripts/lib/py ~/.claude/scripts/production/log_backup.py` for an immediate backup.
   To restore a LOG, run `git -C "$BACKUP" show "$REV:log/$LOG_NAME" > "$SCRATCH_LOG"`.
@@ -541,7 +542,7 @@ Unit directors' messages and user input start turns. Use the table to handle eac
 | Arrival | Action |
 | --- | --- |
 | a checkpoint notice | <MergeCheckpoint/> |
-| a nightly red notice or unassigned alert | Assign the fix to the unit director who owns it. Run `gate.py nightly-assigned --result ID --unit UNIT`. For `main`, the gate sends an incomplete result immediately and an unassigned red result at its deadline. |
+| a nightly red notice or unassigned alert | Assign the fix to the owning unit director of any production. Record the assignment with `gate.py nightly-assigned --result ID --unit UNIT` to stop a pending user push. The gate sends a user push when the nightly service finds a type failure with no assignment by the deadline. |
 | the user's words for a unit director | relay them (<Throughout/>) |
 | a unit waiting on another unit | <Dependencies/> |
 | a unit blocked on the showrunner | <LandingCall/> or answer it |

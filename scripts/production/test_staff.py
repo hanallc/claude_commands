@@ -37,7 +37,7 @@ from scripts.agents.stop_results import ClaudeStartState
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
 from scripts.herdr import worker_panes
-from scripts.lib import atomic_file, build_folder_lock, build_folders, transcripts, unit_runs
+from scripts.lib import atomic_file, build_folder_lock, build_folders, transcripts, unit_runs, folder_publication
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import review_hold, sessions, session_records
@@ -1401,7 +1401,7 @@ class StaffTests(StaffCommandTestCase):
         alias.symlink_to(checkout, target_is_directory=True)
         before = self.staff_state()
         with (build_folders.hold_checkout_publication(checkout),
-              mock.patch.object(build_folders, "_probe_timing", return_value=build_folder_lock.NO_WAIT),
+              mock.patch.object(folder_publication, "probe_timing", return_value=build_folder_lock.NO_WAIT),
               self.assertRaises(build_folders.PublicationNameHeld)):
             _ = Context().run(staff.set_worktree, unit.id, staff.PresentWorktree(remote.local_machine(), alias),
                               expected=unit.worktree)
@@ -1696,7 +1696,7 @@ class StaffTests(StaffCommandTestCase):
         target = staff.PresentWorktree(machine, new)
         names = build_folders.checkout_publication_names(old)
         target_stat = new.stat()
-        mount = cast(Callable[[int], str], getattr(build_folders, "_removal_mount"))
+        mount = folder_publication.removal_mount
         write = cast(Callable[..., None], getattr(staff, "_store"))
 
         def separate_mount(descriptor: int) -> str:
@@ -1714,7 +1714,7 @@ class StaffTests(StaffCommandTestCase):
                 Context().run(take_former_names)
             write(*args, **kwargs)
 
-        with (mock.patch.object(build_folders, "_removal_mount", side_effect=separate_mount),
+        with (mock.patch.object(folder_publication, "removal_mount", side_effect=separate_mount),
               mock.patch.object(staff, "_store", side_effect=observe_write) as stored):
             self.assertEqual(staff.set_worktree(unit.id, target, expected=former).worktree, target)
         stored.assert_called_once()
@@ -3992,7 +3992,7 @@ class StaffTests(StaffCommandTestCase):
 
         roles = role_map.RoleMap({"units": "claude2"}, "codex1")
         owner_roles = role_map.RoleMap({"units": "claude3"}, "codex2")
-        authority = staff.PeerStatusAuthority(record, roles)
+        authority = status_entry.PeerStatusAuthority(record, roles)
         anomalous_roles = json.dumps({
             "groups": {"units": {"label": "claude2", "move_id": [], "cause": "by hand", "window": "weekly"}},
             "workers": "codex1",

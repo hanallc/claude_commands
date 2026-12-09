@@ -311,6 +311,107 @@
       "time": "2026-11-24T14:33:28.403495-05:00"
     }
   },
+  "nightly.result": {
+    "did_not_finish": {
+      "objections": [
+        {
+          "quote": "Nightly check failed",
+          "rule": "what-happened-why-what-you-do"
+        },
+        {
+          "quote": "Nightly check failed",
+          "rule": "reader-starts-cold"
+        },
+        {
+          "quote": "Nightly check failed",
+          "rule": "push-only-what-the-user-must-do"
+        },
+        {
+          "quote": "Nightly check failed",
+          "rule": "title-names-the-stake"
+        }
+      ],
+      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 17:54 PST Nov 23; reviewer: claude-opus-5-5",
+      "sha256": "f7ca900e258832987a40780bc45cae2620376813bbfd520e96ef176d11a0bc38",
+      "time": "2026-11-23T20:58:29.698356-05:00"
+    },
+    "many_failed": {
+      "objections": [
+        {
+          "quote": "Nightly check failed",
+          "rule": "push-only-what-the-user-must-do"
+        },
+        {
+          "quote": "Nightly check failed",
+          "rule": "what-happened-why-what-you-do"
+        },
+        {
+          "quote": "Nightly check failed",
+          "rule": "title-names-the-stake"
+        }
+      ],
+      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 17:54 PST Nov 23; reviewer: claude-opus-5-5",
+      "sha256": "f7ca900e258832987a40780bc45cae2620376813bbfd520e96ef176d11a0bc38",
+      "time": "2026-11-23T20:58:22.631958-05:00"
+    },
+    "passed": {
+      "objections": [
+        {
+          "quote": "Nightly check passed",
+          "rule": "push-only-what-the-user-must-do"
+        }
+      ],
+      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 17:54 PST Nov 23; reviewer: claude-opus-5-5",
+      "sha256": "f7ca900e258832987a40780bc45cae2620376813bbfd520e96ef176d11a0bc38",
+      "time": "2026-11-23T20:57:58.859381-05:00"
+    },
+    "tests_failed": {
+      "objections": [
+        {
+          "quote": "Nightly check failed",
+          "rule": "reader-starts-cold"
+        },
+        {
+          "quote": "Nightly check failed",
+          "rule": "title-names-the-stake"
+        },
+        {
+          "quote": "Nightly check failed",
+          "rule": "what-happened-why-what-you-do"
+        },
+        {
+          "quote": "Nightly check failed",
+          "rule": "push-only-what-the-user-must-do"
+        }
+      ],
+      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 17:54 PST Nov 23; reviewer: claude-opus-5-5",
+      "sha256": "f7ca900e258832987a40780bc45cae2620376813bbfd520e96ef176d11a0bc38",
+      "time": "2026-11-23T20:58:08.287839-05:00"
+    },
+    "types_failed": {
+      "objections": [
+        {
+          "quote": "Nightly check failed",
+          "rule": "push-only-what-the-user-must-do"
+        },
+        {
+          "quote": "Nightly check failed",
+          "rule": "reader-starts-cold"
+        },
+        {
+          "quote": "Nightly check failed",
+          "rule": "what-happened-why-what-you-do"
+        },
+        {
+          "quote": "Nightly check failed",
+          "rule": "title-names-the-stake"
+        }
+      ],
+      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 17:54 PST Nov 23; reviewer: claude-opus-5-5",
+      "sha256": "f7ca900e258832987a40780bc45cae2620376813bbfd520e96ef176d11a0bc38",
+      "time": "2026-11-23T20:58:14.952403-05:00"
+    }
+  },
   "nightly.unassigned": {
     "tests_failed": {
       "objections": [],
@@ -482,7 +583,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:20:22.121474-05:00"
     },
     "codex_two": {
@@ -505,10 +606,10 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:20:29.093981-05:00"
     },
-    "manual_wait": {
+    "waiting": {
       "objections": [
         {
           "quote": "codex2 is running on paid credits",
@@ -524,7 +625,7 @@
         }
       ],
       "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; reviewer: claude-opus-5-5",
-      "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-12-07T12:54:47.979291-05:00"
     },
     "queued": {
@@ -547,7 +648,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:21:13.386840-05:00"
     },
     "unknown_balance": {
@@ -566,27 +667,8 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:20:55.642136-05:00"
-    },
-    "unknown_use": {
-      "objections": [
-        {
-          "quote": "2,114 credits left; the run-out time is unknown.",
-          "rule": "push-only-what-the-user-must-do"
-        },
-        {
-          "quote": "codex2 is running on paid credits",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "2,114 credits left; the run-out time is unknown.",
-          "rule": "what-happened-why-what-you-do"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
-      "time": "2026-11-24T14:21:04.692122-05:00"
     },
     "unlimited": {
       "objections": [
@@ -604,7 +686,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:20:45.212171-05:00"
     },
     "zero_use": {
@@ -619,7 +701,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:20:35.680432-05:00"
     }
   },
@@ -679,25 +761,15 @@
     }
   },
   "quota.codex_refused": {
-    "long_account": {
-      "reviewer": "opus",
-      "sha256": "41e978baebc3d239df6473e59c15882f9ca14df5956da5ac8531e05b8580d89a",
-      "time": "2026-10-14T17:25:03.862362-04:00"
-    },
     "manual_no_workers": {
       "reviewer": "claude-opus-5-5",
-      "sha256": "41e978baebc3d239df6473e59c15882f9ca14df5956da5ac8531e05b8580d89a",
+      "sha256": "d54db9e15a7fe17cea10e9974603ba60ac50d29523c013329f4ab52fbf2f49d1",
       "time": "2026-12-07T12:54:07.607599-05:00"
     },
-    "manual_wait": {
+    "waiting": {
       "reviewer": "claude-opus-5-5",
-      "sha256": "41e978baebc3d239df6473e59c15882f9ca14df5956da5ac8531e05b8580d89a",
+      "sha256": "d54db9e15a7fe17cea10e9974603ba60ac50d29523c013329f4ab52fbf2f49d1",
       "time": "2026-12-07T12:54:02.359412-05:00"
-    },
-    "typical": {
-      "reviewer": "opus",
-      "sha256": "41e978baebc3d239df6473e59c15882f9ca14df5956da5ac8531e05b8580d89a",
-      "time": "2026-10-14T17:24:52.774397-04:00"
     }
   },
   "quota.codex_workers_moved": {
@@ -737,25 +809,6 @@
     }
   },
   "quota.codex_workers_stay": {
-    "failed_move": {
-      "objections": [
-        {
-          "quote": "codex2 is empty; we're in self-actualize mode; worker work moves to claude3",
-          "rule": "push-only-what-the-user-must-do"
-        },
-        {
-          "quote": "self-actualize mode",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "codex2 is empty; we're in self-actualize mode; worker work moves to claude3",
-          "rule": "what-happened-why-what-you-do"
-        }
-      ],
-      "reviewer": "user-spec: nate typed in the accounts pane on 2026-11-22: approve push texts quota.codex_next_move, quota.codex_workers_stay and quota.claude_next_move; reviewer: claude-opus-5-5",
-      "sha256": "05640216c819f3352253d1129a46e88fd5a219eb132c50480f398bffbff00905",
-      "time": "2026-11-22T21:28:35.402291-05:00"
-    },
     "manual_no_workers": {
       "objections": [
         {
@@ -772,10 +825,10 @@
         }
       ],
       "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 15; reviewer: claude-opus-5-5",
-      "sha256": "05640216c819f3352253d1129a46e88fd5a219eb132c50480f398bffbff00905",
+      "sha256": "7d8790903834a85ff42dcc135e1b4034c956267efe9894bd6439a5eb404c2167",
       "time": "2026-12-07T13:18:47.208956-05:00"
     },
-    "manual_wait": {
+    "waiting": {
       "objections": [
         {
           "quote": "codex1 is empty; workers wait for Codex capacity",
@@ -791,27 +844,8 @@
         }
       ],
       "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 15; reviewer: claude-opus-5-5",
-      "sha256": "05640216c819f3352253d1129a46e88fd5a219eb132c50480f398bffbff00905",
+      "sha256": "7d8790903834a85ff42dcc135e1b4034c956267efe9894bd6439a5eb404c2167",
       "time": "2026-12-07T13:18:40.268862-05:00"
-    },
-    "no_room": {
-      "objections": [
-        {
-          "quote": "codex1 is empty; we're in self-actualize mode; worker work moves to claude3",
-          "rule": "push-only-what-the-user-must-do"
-        },
-        {
-          "quote": "self-actualize mode",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "codex1 is empty; we're in self-actualize mode; worker work moves to claude3",
-          "rule": "what-happened-why-what-you-do"
-        }
-      ],
-      "reviewer": "user-spec: nate typed in the accounts pane on 2026-11-22: approve push texts quota.codex_next_move, quota.codex_workers_stay and quota.claude_next_move; reviewer: claude-opus-5-5",
-      "sha256": "05640216c819f3352253d1129a46e88fd5a219eb132c50480f398bffbff00905",
-      "time": "2026-11-22T21:28:30.443575-05:00"
     },
     "queued": {
       "objections": [
@@ -825,7 +859,7 @@
         }
       ],
       "reviewer": "user-spec: nate typed in the accounts pane on 2026-11-22: approve push texts quota.codex_next_move, quota.codex_workers_stay and quota.claude_next_move; reviewer: claude-opus-5-5",
-      "sha256": "05640216c819f3352253d1129a46e88fd5a219eb132c50480f398bffbff00905",
+      "sha256": "7d8790903834a85ff42dcc135e1b4034c956267efe9894bd6439a5eb404c2167",
       "time": "2026-11-22T21:28:41.382725-05:00"
     }
   },
