@@ -1256,9 +1256,17 @@ Git, executable stand-ins, and selected unit and child-handoff cases retain real
 
 ### Land line
 
-`land_queue.py` keeps the order in which the land runner takes items: `add`, `move`, `remove`, `list`, `next`.
-The runner takes each item with `next` under the line lock, so an item lands once and an edit never loses an item.
-The units board reads the line to show `<Nth> in line` for a checkpoint that waits to land.
+`land_queue.py` stores the producer's approval for the exact checkpoint hash.
+`next` takes an approved legacy row.
+`take-bump` gives the first approved bump to the single checkpoint command.
+`claim-group` selects compatible approved rows in line order by destination, branch, and policy.
+Under the queue lock, it writes the batch file and group record before it marks each row as claimed.
+`recover-group` finds interrupted work, failed filings, and requested search resumes before the next claim.
+`run-group` uses the saved batch and releases the rows when the group ends.
+The queue saves the final failure receipts before it closes a group with a main-red hold.
+The queue removes merged and returned rows and releases rows held on List items.
+`resume-group` schedules the same group for rows that reach a search limit.
+The units board reads the line to show `<Nth> in line` for a waiting checkpoint.
 
 ### Queued checkpoint batches
 

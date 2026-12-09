@@ -103,6 +103,7 @@ class BlockingItemTests(MergeCheckpointFixture):
         _ = log.write_text(f"--- {module} exit=1 ---\n", encoding="utf-8")
         label = "builds main-red"
         land_queue.add(label, batch="", commits=[commit], first=False, before=None)
+        land_queue.approve(label, commit, by="producer")
         with redirect_stdout(io.StringIO()):
             land_queue.hold_filing_failure([label], module, "merge", cause=land_queue.BlockingCause.MAIN_RED,
                                           group_id=group.group_id, log=log)
@@ -121,6 +122,7 @@ class BlockingItemTests(MergeCheckpointFixture):
             _ = log.write_text(f"--- {module} exit=1 ---\n", encoding="utf-8")
             label = f"builds {name}"
             land_queue.add(label, batch="", commits=[commit], first=False, before=None)
+            land_queue.approve(label, commit, by="producer")
             with redirect_stdout(io.StringIO()):
                 land_queue.hold_filing_failure([label], module, "merge", cause=cause, group_id=group.group_id, log=log)
             evidence.append(f"Group {group.group_id}. Test log {log}.")

@@ -4140,7 +4140,8 @@ def _group_main(production: GateProduction) -> str:
     return good(git(production.checkout, "rev-parse", "refs/remotes/origin/main"), "batch")
 
 
-def _create_group(batch: _GroupBatch, published: str) -> merge_group_record.GroupRecord:
+def _start_group(batch: _GroupBatch, published: str, *,
+                 claimed: merge_group_record.GroupRecord | None = None) -> merge_group_record.GroupRecord:
     production = batch.production
     checkout = production.checkout
     require_closed_merge(checkout)
@@ -4154,11 +4155,15 @@ def _create_group(batch: _GroupBatch, published: str) -> merge_group_record.Grou
     contains = {commit: frozenset(parent for parent in commits
                                   if parent != commit and batch_ancestor(checkout, parent, commit))
                 for commit in commits}
+    pinned = batch.inputs(main, base)
+    scope = _group_scope(batch, main, base)
+    if claimed is not None:
+        return claimed._save(lambda current: replace(  # pyright: ignore[reportPrivateUsage]
+            current, pinned=pinned, base_commit=base, contains=contains, scope=scope, upstream_commit=published))
     members = tuple(merge_group_record.Member(row, request.batch_argument_line, _checkpoint_item(request).item,
                                               merge_subject(request), str(request.parent_production.owner.id), row.commit)
                     for row, request in batch.requests.items())
-    return merge_group_record.create(members, batch.inputs(main, base), contains=contains,
-                                     scope=_group_scope(batch, main, base), upstream_commit=published)
+    return merge_group_record.create(members, pinned, contains=contains, scope=scope, upstream_commit=published)
 
 
 def _group_log(group: merge_group_record.GroupRecord, run_id: str) -> Path:
@@ -4845,7 +4850,7 @@ def _return_group_decisions(batch: _GroupBatch, group: merge_group_record.GroupR
             group = group.update(returns=tuple(saved if entry.row == saved.row else entry for entry in group.returns))
         with cancellation.defer_cleanup_signals():
             if not saved.receipt:
-                detail = f"{saved.detail} Test log {saved.log}."
+                detail = f"{saved.detail} Decided on pinned main {plan.main_commit}. Test log {saved.log}."
                 _group_land_receipt(request, landed=False, step="red", state="returned", detail=detail)
                 print(f"send {request.unit.name}: phase {request.phase} ({request.commit[:12]}). "
                       + f"List item {saved.item}. {detail}", flush=True)
@@ -4997,7 +5002,8 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
                 and any(member.outcome is merge_bisect.Outcome.PENDING
                         for member in group.members_for_run_rows((decision.row,))) for decision in plan.decided):
             try:
-                group = _return_group_decisions(batch, group)
+                with main_push_lock.main_push_lock(batch.production.checkout, "merge_checkpoint.return"):
+                    group = _return_group_decisions(batch, group)
             except _GroupBaseMoved:
                 group = merge_group_record.load(group.group_id)
                 upstream = fetch_gate_base(batch.production, "return")
@@ -5047,7 +5053,8 @@ def _restore_group_batch(batch: _GroupBatch, group: merge_group_record.GroupReco
     return restored
 
 
-def run_batch(requests: tuple[MergeRequest, ...]) -> int:
+def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None) -> int:
+    """Run a batch under the merge lock. Use the saved group when the queue claims it."""
     try:
         published = fetch_gate_base(requests[0].production, "batch")
     except (OSError, checkpoint_gate.Stop) as error:
@@ -5058,7 +5065,14 @@ def run_batch(requests: tuple[MergeRequest, ...]) -> int:
     production = open_gate_checkout(requests[0].production, requests[0].staff_record)
     batch = _group_batch(production, requests)
     requests = tuple(batch.requests.values())
-    group = _matching_group(batch)
+    if group_id is None:
+        group = _matching_group(batch)
+    else:
+        group = merge_group_record.load(group_id)
+        if (production.name, production.merge_branch) != (group.pinned.production, group.pinned.merge_branch):
+            raise Refusal(f"The destination branch of {group_id} changed.")
+        if tuple(batch.requests) != group.intent_inputs().rows:
+            raise Refusal(f"The resolved checkpoints differ from the approvals of {group_id}.")
     if group is None:
         path = batch_resume_path(production)
         try:
@@ -5070,8 +5084,10 @@ def run_batch(requests: tuple[MergeRequest, ...]) -> int:
         else:
             if legacy.text == BatchResumeRecord(path, requests, ()).checkpoint_rows():
                 return _resume_legacy_batch(requests, production, published)
-        group = _create_group(batch, published)
+        group = _start_group(batch, published)
     try:
+        if group_id is not None and isinstance(group.pinned.gate_policy, str):
+            group = _start_group(batch, published, claimed=group)
         batch = _restore_group_batch(batch, group)
         return _run_group(batch, group, published)
     except (BatchStopped, OSError, ValueError, Refusal, checkpoint_gate.Stop) as error:

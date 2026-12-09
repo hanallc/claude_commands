@@ -5,6 +5,7 @@ from scripts.production import checkpoint_gate
 
 import argparse
 import builtins
+import fcntl
 import json
 from collections.abc import Callable
 from contextlib import AbstractContextManager, redirect_stdout
@@ -28,7 +29,7 @@ from scripts.production import merge_checkpoint
 from scripts.production import change_review
 from scripts.production import delivery_store, land_queue, land_runs, merge_bisect, merge_group_record, merge_records, staff, unit_lookup
 from scripts.production import test_merge_checkpoint_batch as group_tests
-from scripts.lib import code_pin
+from scripts.lib import code_pin, main_push_lock
 from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.cli_fixture import process_boundary
 from scripts.production.production_doc import ProductionDocument
@@ -804,6 +805,47 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         self.assertTrue(any(call.present == frozenset({"alpha", fixed}) for call in self.gates))
         self.assertEqual(self.group().returns, ())
         self.outcomes(alpha=merge_bisect.Outcome.MERGED)
+
+    def test_main_cannot_move_between_the_return_fetch_and_receipt(self) -> None:
+        alpha = self.row("alpha", 1)
+        self.queue_rows(alpha)
+        fixed = "src/fix-on-main.txt"
+        self.extra_markers.add(fixed)
+        fetch = merge_checkpoint.fetch_gate_base
+        published: list[bool] = []
+
+        def publish_repair(checkout: Path) -> bool:
+            path = main_push_lock.common_directory(checkout) / "main-push.lock"
+            with path.open("a") as publisher:
+                try:
+                    fcntl.flock(publisher, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                _ = self.push_main_change(fixed, "Repair the failing test.\n")
+                return True
+
+        def try_to_publish_after_fetch(production: ProductionDocument, step: str) -> str:
+            tip = fetch(production, step)
+            if step == "return":
+                published.append(publish_repair(production.checkout))
+            return tip
+
+        def gate(call: group_tests.GroupGateCall) -> tuple[int, str]:
+            return self.red(group_tests.GROUP_X) if "alpha" in call.present and fixed not in call.present else self.red()
+
+        with self.gate(gate), patch.object(merge_checkpoint, "fetch_gate_base", side_effect=try_to_publish_after_fetch):
+            result = self.batch(alpha)
+
+        self.assertEqual(published, [False], self.last_batch_output)
+        self.assertEqual(self.origin_tip(), self.start)
+        self.assertIn(f"Decided on pinned main {self.start}.", result.stdout)
+        self.outcomes(alpha=merge_bisect.Outcome.SENT_BACK)
+        returned, = self.group().returns
+        self.assertEqual(returned.receipt, alpha.commit)
+        with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_queue.read_items(), [])
+        self.assertTrue(publish_repair(self.gate_checkout))
+        self.assertNotEqual(self.origin_tip(), self.start)
 
     def test_descendant_does_not_stay_held_after_its_ancestor_merges(self) -> None:
         alpha = self.row("alpha", 1)

@@ -31,6 +31,7 @@ from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, MergeCheckpointFixture, ShowrunnerCheckoutState, STARTED, STUB, TRIAL, configure_test_environment,
+    invoke_checkpoint,
 )
 
 
@@ -2397,6 +2398,32 @@ class GroupBatchFixture(MergeCheckpointFixture):
 
 @final
 class MergeGroupBatchTests(GroupBatchFixture):
+    def test_run_group_passes_the_claim_to_the_batch_runner(self) -> None:
+        alpha = self.row("alpha", 1)
+        label = "alpha 2"
+        invocation = shlex.join((alpha.unit, "2", alpha.commit, "--started", STARTED, "--review-trial", TRIAL,
+                                 "--list-item", alpha.item, "--delivers", DELIVERS, "--scratch", str(self.state)))
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            land_queue.add(label, invocation=invocation, destination="example", branch="production", policy="all")
+            land_queue.approve(label, alpha.commit, "producer")
+            claim = land_queue.claim_group()
+        assert claim is not None
+
+        def run_group() -> int:
+            return land_queue.main(["run-group", claim.group_id])
+
+        with (self.gate(lambda _: self.red()), patch.object(merge_checkpoint, "main", run_group),
+              patch.object(merge_checkpoint, "run_batch", wraps=merge_checkpoint.run_batch) as run_batch):
+            result = invoke_checkpoint([], self.env, self.checkout, self.root)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        run_batch.assert_called_once()
+        self.assertEqual(run_batch.call_args.kwargs, {"group_id": claim.group_id})
+        group = self.group()
+        self.assertEqual((group.group_id, group.step), (claim.group_id, merge_group_record.Step.DONE))
+        self.assertEqual(group.members[0].approved_by, "producer")
+        self.assert_group_entries(alpha)
+
     def test_later_item_lookup_keeps_earlier_verdicts_and_retry_receipt(self) -> None:
         self.production_doc(merge_tests_line="- **Merge tests:** `checkpoint-test`", change_review=self.review)
         alpha, beta, delta = (self.row(unit, index, path=f"crates/{unit}/Cargo.toml",
@@ -2784,7 +2811,8 @@ if not changed.exists():
         self.assertIn(f" on {conflict_base}\n", log)
         self.assertIn(f"Merge check {beta.commit} exit=1\n", log)
         self.assertEqual(group.members[1].log, returned.log)
-        self.assertIn(f"List item {beta.item}. {returned.detail} Test log {returned.log}.", self.last_batch_output)
+        self.assertIn(f"List item {beta.item}. {returned.detail} Decided on pinned main {self.start}. "
+                      + f"Test log {returned.log}.", self.last_batch_output)
         failed = next(entry for entry in group.returns if entry.row.commit == delta.commit)
         self.assertIn(f"--- {GROUP_X} exit=1 ---", Path(failed.log).read_text(encoding="utf-8"))
 
