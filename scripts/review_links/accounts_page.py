@@ -2594,17 +2594,18 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog[data-profile-mode] .move-preview-rows{max-height:188px}
 .move-dialog[data-profile-mode] [data-move-accounts]{max-height:26dvh;min-height:0;overflow:auto}
 .move-dialog[data-profile-mode] .move-hint{text-wrap:balance}
-@media(max-width:345px){.move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){white-space:normal}}
+.move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){white-space:normal}
 .move-dialog[data-profile-mode] .move-actions{position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
 .role-profile-table [data-profile-member] th{padding-inline-start:14px}
 .move-dialog[data-profile-mode] [data-move-accounts] .move-choice{margin-inline:0;padding-inline:0}
 .move-dialog[data-profile-mode]:not([data-profile-fable]) .move-fable{display:none}
-.move-profile-fields{display:grid;grid-template-columns:minmax(max-content,1fr) fit-content(50%) minmax(max-content,1fr);
-align-items:start;gap:8px;margin:0 0 14px}
+.move-profile-fields{display:grid;grid-template-columns:minmax(max-content,1fr) minmax(0,max-content) minmax(max-content,1fr);
+align-items:start;gap:8px 6px;margin:0 0 14px}
 .move-profile-fields[hidden]{display:none}
 .move-profile-fields label{display:grid;gap:4px;min-width:0}
 .move-profile-fields :is(select,input){box-sizing:border-box;width:100%;min-width:0;padding:5px 6px;font:inherit;
 color:var(--ink);background:var(--card);border:1px solid var(--ink-2);border-radius:4px;color-scheme:inherit}
+.move-profile-fields select{padding-inline:4px 2px}
 .move-model-field{min-width:0}
 .move-model-input,.move-model-width{display:grid;min-width:0}
 .move-model-input{position:relative}
