@@ -62,7 +62,7 @@ h2 .about svg { width: 15px; height: 15px; }
 #sessions .limit { margin: 10px 0 6px; }
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 0 0 16px; align-items: start; }
 #cards { grid-template-columns: minmax(0, 1fr); }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 18px 14px; min-width: 0; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 18px 14px; min-width: 0; container-type: inline-size; }
 .head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 12px; flex-wrap: wrap; }
 .free { font-size: 1.05rem; font-weight: 600; }
 .free small { font-weight: 400; color: var(--ink-2); font-size: 0.86rem; }
@@ -90,7 +90,8 @@ td.dim, .dim { color: var(--ink-3); }
 tbody tr:not([aria-expanded]):hover td { background: var(--hover); }
 [aria-expanded]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .sessions col.who { width: 200px; }
-.sessions col.size { width: 80px; } .sessions col.share { width: 14%; } .sessions col.state { width: 96px; }
+.session-age-mobile { display: none; }
+.sessions col.size { width: 132px; } .sessions col.share { width: 14%; } .sessions col.state { width: 96px; }
 .sessions .held .line { display: flex; gap: 10px; }
 .sessions .held .names { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sessions .held .count { flex: none; color: var(--ink-3); font-variant-numeric: tabular-nums; }
@@ -98,7 +99,9 @@ tbody tr:not([aria-expanded]):hover td { background: var(--hover); }
 .tag { display: inline-block; padding: 0 7px; border-radius: 9px; font-size: 0.76rem; line-height: 18px; border: 1px solid var(--line); color: var(--ink-2); margin-right: 6px; }
 .tag.run { border-color: transparent; background: color-mix(in srgb, var(--room) 22%, transparent); color: var(--ink); }
 .tag.go { border-color: color-mix(in srgb, var(--floor) 60%, transparent); color: var(--floor); }
-.tree col.place { width: 50%; } .tree col.size { width: 78px; } .tree col.pct { width: 84px; }
+.tree col.place { width: 42%; } .tree col.size { width: 132px; } .tree col.pct { width: 84px; }
+.tree col.age, .sessions col.age { width: 142px; }
+.root-state { margin: 0 0 8px; color: var(--ink-2); font-size: 0.86rem; overflow-wrap: anywhere; }
 .tree tr[aria-expanded] > td { cursor: pointer; }
 .twist { display: inline-flex; width: 14px; text-indent: 0; color: var(--ink-3); vertical-align: -2px; }
 .twist svg { width: 14px; height: 14px; }
@@ -110,12 +113,26 @@ tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
 .walk .seg.other { background: var(--ink-3); opacity: 0.45; }
 .problem { color: var(--ink-2); font-size: 0.86rem; margin: 12px 0 0; }
 @media (max-width: 900px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+@container (max-width: 540px) {
+  .tree col.place { width: auto; }
+  .tree col.size { width: 121px; } .tree col.age { width: 153px; } .tree col.pct { width: 76px; }
+  .tree col.walk { width: 0; } .tree .map { display: none; }
+  .tree :is(.sample-age, td.n, th.pct) { white-space: normal; }
+  .tree .pct { padding-inline-start: 6px; }
+}
+@container (max-width: 400px) {
+  .tree col.size { width: 94px; } .tree col.age { width: 86px; } .tree col.pct { width: 0; }
+  .tree .pct { display: none; }
+  .tree :is(td, th) { white-space: normal; }
+}
 @media (max-width: 560px) {
   .card { padding: 14px 12px 10px; }
   .limit .range { flex-basis: 100%; min-width: 0; flex-wrap: wrap; gap: 4px 10px; }
   .limit output { margin-inline-start: auto; }
-  .tree col.place { width: auto; } .tree col.size { width: 64px; } .tree col.pct { width: 0; } .tree col.walk { width: 64px; }
-  .tree .pct { display: none; }
+  .sessions td.n { white-space: normal; }
+  .sessions col.age { width: 0; }
+  .sessions .sample-age { display: none; }
+  .session-age-mobile { display: block; }
   .sessions col.who { width: 24%; }
   .sessions col.size { width: 64px; } .sessions col.share { width: 0; } .sessions col.state { width: 72px; }
   .sessions .held .line { gap: 6px; }
@@ -129,6 +146,7 @@ tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
 <main>
   __PAGE_TITLE__
   <p class="action-failure" id="measure-failure" role="alert" hidden></p>
+  <p class="problem" id="sizes-missing" hidden>The size report is not available.</p>
   <div class="grid" id="drives"></div>
   <div class="grid" id="cards">
     <section class="card" id="sessions" hidden></section>
@@ -161,6 +179,7 @@ function size(bytes) {
 }
 
 function share(part, whole) {
+  if (!part && whole) return "0%";
   return !whole || part / whole < 0.005 ? "<1%" : Math.round(100 * part / whole) + "%";
 }
 
@@ -229,31 +248,22 @@ function topPath(mount, name) {
   return (mount.endsWith("/") ? mount : mount + "/") + name;
 }
 
-// The size filter names top folders only. Smaller top folders join one Other row, which opens to list them.
-// One small top folder shows by its name. Below the top, every measured folder shows. A folder's own files hold
-// its files and its folders below the measure's limit; own files below the measure's limit alone get no row.
-function treeRows(node, mount, state, keepBytes) {
-  const out = [];
+// The size filter groups smaller top folders in the Other row.
+function treeRows(node, mount, state) {
+  const rows = [];
   const children = [...node.children].sort((a, b) => b.size - a.size);
-  let shown = children.filter(child => child.size >= state.limit);
-  let rest = children.filter(child => child.size < state.limit);
-  if (rest.length === 1) { shown = [...shown, rest[0]]; rest = []; }
-  const at = folderRows(shown, node.size, mount, state, keepBytes, "", 0, 0, out);
-  const files = node.other >= keepBytes;
-  if (!rest.length) {
-    if (files) out.push(filesRow(node.other, 0, node.size, 0, at));
-    return out;
-  }
-  const size = rest.reduce((total, child) => total + child.size, 0) + node.other;
+  const small = child => child.size < state.limit && child.measured_at !== null;
+  const rest = children.filter(small);
+  const shown = rest.length === 1 ? children : children.filter(child => !small(child));
+  const at = folderRows(shown, node.size, mount, state, "", 0, 0, rows);
+  if (rest.length <= 1) return rows;
+  const size = rest.reduce((total, child) => total + child.size, 0);
   const path = otherPath(mount);
   const open = state.opened.has(path);
-  out.push({kind: open ? "open" : "shut", other: true, path, name: `Other · ${rest.length} folders${files ? " and files" : ""}`,
-            depth: 0, size, parentSize: node.size, parentStart: 0, start: at});
-  if (open) {
-    const end = folderRows(rest, size, mount, state, keepBytes, "", 1, at, out);
-    if (files) out.push(filesRow(node.other, 1, size, at, end));
-  }
-  return out;
+  rows.push({kind: open ? "open" : "shut", other: true, path, name: `Other · ${rest.length} folders`,
+             depth: 0, size, parentSize: node.size, parentStart: 0, start: at});
+  if (open) folderRows(rest, size, mount, state, "", 1, at, rows);
+  return rows;
 }
 
 // The Other row's key. A folder path starts with "/", so no folder has this key.
@@ -263,26 +273,21 @@ function otherPath(mount) {
 
 // Rows for the folders of one parent, each at its running offset; an open folder lists all its measured folders.
 // The path is empty for top folders. Returns the offset after the last folder.
-function folderRows(children, parentSize, mount, state, keepBytes, path, depth, start, out) {
+function folderRows(children, parentSize, mount, state, path, depth, start, out) {
   let at = start;
   for (const child of children) {
     const childPath = path ? path + "/" + child.name : topPath(mount, child.name);
     const folds = child.children.length > 0;
     const open = folds && state.opened.has(childPath);
     out.push({kind: folds ? (open ? "open" : "shut") : "leaf", path: childPath, name: path ? child.name : childPath,
-              depth, size: child.size, parentSize, parentStart: start, start: at});
+              depth, size: child.size, measured_at: child.measured_at, parentSize, parentStart: start, start: at});
     if (open) {
       const inner = [...child.children].sort((a, b) => b.size - a.size);
-      const end = folderRows(inner, child.size, mount, state, keepBytes, childPath, depth + 1, at, out);
-      if (child.other >= keepBytes) out.push(filesRow(child.other, depth + 1, child.size, at, end));
+      folderRows(inner, child.size, mount, state, childPath, depth + 1, at, out);
     }
     at += child.size;
   }
   return at;
-}
-
-function filesRow(size, depth, parentSize, parentStart, start) {
-  return {kind: "files", path: "", name: "Files and small folders", depth, size, parentSize, parentStart, start};
 }
 
 // The keys a drive's rows can have: its Other row and each folder path, made as folderRows makes them.
@@ -312,13 +317,6 @@ function knownFolders(drives, paths) {
   }));
 }
 
-function clock(seconds) {
-  const when = new Date(seconds * 1000), today = new Date();
-  const time = when.toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
-  return when.toDateString() === today.toDateString() ? time
-    : when.toLocaleDateString([], {month: "short", day: "numeric"}) + ", " + time;
-}
-
 function age(seconds) {
   const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"} ago`;
   if (seconds < 60) return "less than a minute ago";
@@ -327,13 +325,8 @@ function age(seconds) {
   return plural(Math.floor(seconds / 86400), "day");
 }
 
-function measuredText(measuredAt, now) {
-  return `Sizes from ${clock(measuredAt)}, ${age(Math.max(0, now - measuredAt))}.`;
-}
-
-function minutes(seconds) {
-  const count = Math.round(seconds / 60);
-  return `${count} minute${count === 1 ? "" : "s"}`;
+function sampleAge(measuredAt) {
+  return measuredAt == null ? "" : age(Math.max(0, Date.now() / 1000 - measuredAt));
 }
 
 function floorNote(drive) {
@@ -345,13 +338,18 @@ function esc(text) {
   return String(text).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
 }
 
-// Show "—" for an unknown size. Show sizes below the measure limit as less than the limit.
-function measuredSize(bytes, keepBytes) {
-  return bytes == null ? "—" : keepBytes && bytes < keepBytes ? `< ${size(keepBytes)}` : size(bytes);
+function sessionSize(row) {
+  if (row.size == null) return "—";
+  return row.measured_at === null ? "not measured yet" : size(row.size);
 }
 
 function sessionTotal(rows) {
-  return rows.some(row => row.size != null) ? rows.reduce((sum, row) => sum + (row.size || 0), 0) : null;
+  return rows.some(row => row.measured_at != null) ? rows.reduce((sum, row) => sum + (row.size || 0), 0) : null;
+}
+
+function smallSessionSize(rows) {
+  const total = sessionTotal(rows);
+  return total === null ? "—" : size(total);
 }
 
 function cardTitle(name, about, root) {
@@ -360,8 +358,7 @@ function cardTitle(name, about, root) {
 
 // The Sessions card rows: each session folder of at least the limit, largest first, with its held folders and whether
 // its session runs. One row adds up the smaller sessions.
-function sessionRows(report, keepBytes, limit, {shown, smaller} = sessionsAtLeast(report, limit)) {
-  const folderSize = bytes => esc(measuredSize(bytes, keepBytes));
+function sessionRows(report, {shown, smaller}) {
   const largest = Math.max(0, ...report.sessions.map(row => row.size || 0));
   const held = row => {
     if (!row.held.length) return '<span class="dim">—</span>';
@@ -372,11 +369,11 @@ function sessionRows(report, keepBytes, limit, {shown, smaller} = sessionsAtLeas
   };
   const state = row => row.state === "ended" ? '<span class="tag go">ended</span>'
     : `<span class="dim">${row.state === "running" ? "running" : "—"}</span>`;
-  const sessionRow = row => `<tr data-tip="session:${esc(row.name)}"><td class="path">${stepTip.staffName(row.name)}</td><td class="n">${folderSize(row.size)}</td>`
-    + `<td class="share">${row.size && largest ? `<i style="width:${(100 * row.size / largest).toFixed(1)}%"></i>` : ""}</td>`
+  const sessionRow = row => `<tr data-tip="session:${esc(row.name)}"><td class="path">${stepTip.staffName(row.name)}</td><td class="n">${sessionSize(row)}`
+    + `<span class="dim session-age-mobile">${sampleAge(row.measured_at)}</span></td><td class="dim sample-age">${sampleAge(row.measured_at)}</td><td class="share">${row.size && largest ? `<i style="width:${(100 * row.size / largest).toFixed(1)}%"></i>` : ""}</td>`
     + `<td class="held">${held(row)}</td><td>${state(row)}</td></tr>`;
   const rest = smaller.length ? `<tr data-tip="smaller:sessions"><td class="dim">${smaller.length} smaller</td>`
-    + `<td class="n dim">${folderSize(sessionTotal(smaller))}</td><td class="share"></td><td></td><td></td></tr>` : "";
+    + `<td class="n dim">${smallSessionSize(smaller)}</td><td class="sample-age"></td><td class="share"></td><td></td><td></td></tr>` : "";
   return shown.map(sessionRow).join("") + rest;
 }
 
@@ -386,13 +383,14 @@ function sessionsAtLeast(report, limit) {
 
 // The size filter of the Sessions card: the lowest step shows every session; the other steps run on a log scale
 // from the measure's least folder to the largest session.
-function sessionRange(report, keepBytes) {
-  const min = Math.max(keepBytes, 1024 ** 2);
+function sessionRange(report) {
+  const min = settings.slider_min_gib * GIB;
   return {min, max: Math.max(min, ...report.sessions.map(row => row.size || 0))};
 }
 
 const settings = JSON.parse(document.getElementById("disks-settings").textContent);
 const DATA_FILE = "disks.json";
+const SIZES_FILE = "sizes.json";
 const MEASURE = "measure";
 const states = new Map();
 // Keep open folders across data updates and page reloads.
@@ -401,6 +399,7 @@ const opened = readOpen();
 const driveViews = new Map();
 let data = null;
 let sessionReport = null;
+let capacity = [];
 // The least session size the Sessions card shows; 0 shows every session.
 let sessionLimit = 0;
 let measuring = null;
@@ -408,9 +407,9 @@ let measureTimer;
 
 // A walk bar: the parent's span as a band, and this row's part of it at its running offset, on one scale for the drive.
 function walk(row, scale) {
-  const pct = bytes => (100 * bytes / scale).toFixed(3) + "%";
+  const pct = bytes => (scale ? (100 * bytes / scale).toFixed(3) : 0) + "%";
   return `<div class="walk"><div class="span${row.depth ? " inner" : ""}" style="left:${pct(row.parentStart)};width:${pct(row.parentSize)}"></div>`
-    + `<div class="seg${row.kind === "files" || row.other ? " other" : ""}" style="left:${pct(row.start)};width:${pct(row.size)}"></div></div>`;
+    + `<div class="seg${row.other ? " other" : ""}" style="left:${pct(row.start)};width:${pct(row.size)}"></div></div>`;
 }
 
 function rowHtml(row, scale) {
@@ -419,11 +418,14 @@ function rowHtml(row, scale) {
   const twist = row.kind === "open" || row.kind === "shut" ? CHEVRON : "";
   const toggle = row.kind === "open" || row.kind === "shut"
     ? ` tabindex="0" aria-expanded="${row.kind === "open"}" data-path="${esc(row.path)}"` : "";
-  const dim = row.kind === "files" || row.other;
+  const dim = row.other;
   const place = dim ? `<td class="dim" ${indent}>` : `<td class="path" ${indent} title="${esc(row.path)}">`;
+  const unread = row.measured_at === null;
+  const sample = unread ? "not measured yet" : size(row.size);
   return `<tr${toggle}>${place}<span class="twist">${twist}</span>${esc(row.name)}</td>`
-    + `<td class="n${dim ? " dim" : ""}">${size(row.size)}</td><td class="n dim pct">${share(row.size, row.parentSize)}</td>`
-    + `<td>${walk(row, scale)}</td></tr>`;
+    + `<td class="n${dim ? " dim" : ""}">${sample}</td><td class="dim sample-age">${sampleAge(row.measured_at)}</td>`
+    + `<td class="n dim pct">${unread ? "" : share(row.size, row.parentSize)}</td>`
+    + `<td class="map">${unread ? "" : walk(row, scale)}</td></tr>`;
 }
 
 function stateFor(drive, range) {
@@ -454,7 +456,7 @@ function saveOpen() {
 // Remove entries for folders that no longer exist.
 function forgetGone() {
   const before = opened.folders.size;
-  if (data) {
+  if (data?.version === 2) {
     const known = knownFolders(data.drives, opened.folders);
     for (const path of opened.folders) if (!known.has(path)) opened.folders.delete(path);
   }
@@ -475,6 +477,10 @@ function headHtml(drive) {
     const mark = drive.floor == null ? "" : `<div class="floor" style="left:${(100 * (drive.total - drive.floor) / drive.total).toFixed(2)}%"></div>`;
     html += `<div class="bar"><div class="used" style="width:${(100 * drive.used / drive.total).toFixed(2)}%"></div>${mark}</div>`
       + `<p class="note">${drive.floor == null ? "" : '<span class="mark"></span>'}${floorNote(drive)}</p>`;
+  }
+  if (drive.state) {
+    const cause = drive.state === "error" && drive.error ? ` · ${esc(drive.error.split(/\r?\n/, 1)[0])}` : "";
+    html += `<p class="root-state">${drive.state}${cause}</p>`;
   }
   return html;
 }
@@ -505,10 +511,14 @@ function driveView(card) {
   const fill = () => {
     const limit = state.limit ? limitLabel(state.limit) : "any size";
     card.querySelector("output").textContent = limit;
-    const rows = treeRows(drive.tree, drive.mount, state, data.keep_bytes);
-    refill(card.querySelector("tbody"), "data-path", rows.map(row => rowHtml(row, drive.tree.size)).join(""));
+    const rows = treeRows(drive.tree, drive.mount, state);
+    const rootSample = drive.tree.measured_at === undefined ? [] : [{
+      name: drive.mount, path: drive.mount, depth: 0, size: drive.tree.size, measured_at: drive.tree.measured_at,
+      parentSize: drive.tree.size, parentStart: 0, start: 0,
+    }];
+    refill(card.querySelector("tbody"), "data-path", [...rootSample, ...rows].map(row => rowHtml(row, drive.tree.size)).join(""));
     updateEmptyResult(card.querySelector("table"), {
-      empty: drive.tree.children.length > 0 && !rows.some(row => row.depth === 0 && row.kind !== "files" && !row.other),
+      empty: drive.tree.children.length > 0 && !rows.some(row => row.depth === 0 && !row.other),
       noun: "folder",
       labels: ["the " + limit + " minimum size"],
       resetFilters: () => {
@@ -524,8 +534,8 @@ function driveView(card) {
     card.innerHTML = `<div class="top"></div><div class="limit">Name top folders of at least<span class="range">`
       + `<span class="end low">any</span><input type="range" min="0" max="${SLIDER_STEPS}" aria-label="Name top folders of at least">`
       + `<span class="end high"></span><output></output></span></div>`
-      + `<table class="tree"><colgroup><col class="place"><col class="size"><col class="pct"><col class="walk"></colgroup>`
-      + `<thead><tr><th>Place</th><th class="n">Size</th><th class="n pct">Of parent</th><th aria-label="Place in the drive"></th></tr></thead>`
+      + `<table class="tree"><colgroup><col class="place"><col class="size"><col class="age"><col class="pct"><col class="walk"></colgroup>`
+      + `<thead><tr><th>Place</th><th class="n">Size</th><th>Sample age</th><th class="n pct">Of parent</th><th class="map" aria-label="Place in the drive"></th></tr></thead>`
       + `<tbody></tbody></table>`;
     slider = card.querySelector("input");
     slider.addEventListener("input", () => {
@@ -540,14 +550,14 @@ function driveView(card) {
   return next => {
     drive = next;
     if (!drive.tree) {
-      card.innerHTML = headHtml(drive) + '<p class="problem" role="status" hidden></p>';
-      showActionFailure(card.querySelector(".problem"), `No folder sizes: ${drive.error || "the measure gave no folders"}.`);
+      card.innerHTML = headHtml(drive);
       slider = null;
       return;
     }
     if (!slider) build();
     range = sliderRange(drive.tree, settings);
-    state = stateFor(drive, range);
+    state = drive.tree.children.length ? stateFor(drive, range)
+      : states.get(drive.mount) || {limit: 0, opened: opened.folders};
     card.querySelector(".top").innerHTML = headHtml(drive);
     card.querySelector(".end.high").textContent = limitLabel(range.max);
     slider.disabled = !drive.tree.children.length;
@@ -559,12 +569,12 @@ function driveView(card) {
 
 // The Sessions card is built once and kept across new data, so a drag of its size filter goes on.
 function sessionsView(card) {
-  let report = null, keepBytes = 0, range = null, slider = null;
+  let report = null, range = null, slider = null;
   const fill = () => {
     const limit = sessionLimit ? limitLabel(sessionLimit) : "any size";
     card.querySelector("output").textContent = limit;
     const sessions = sessionsAtLeast(report, sessionLimit);
-    card.querySelector("tbody").innerHTML = sessionRows(report, keepBytes, sessionLimit, sessions);
+    card.querySelector("tbody").innerHTML = sessionRows(report, sessions);
     updateEmptyResult(card.querySelector("table"), {
       empty: report.sessions.length > 0 && sessions.shown.length === 0,
       noun: "session",
@@ -581,8 +591,8 @@ function sessionsView(card) {
     card.innerHTML = `<div class="top"></div><div class="limit">Show sessions of at least<span class="range">`
       + `<span class="end low">any</span><input type="range" min="0" max="${SLIDER_STEPS}" value="0" aria-label="Show sessions of at least">`
       + `<span class="end high"></span><output></output></span></div>`
-      + `<table class="sessions"><colgroup><col class="who"><col class="size"><col class="share"><col><col class="state"></colgroup>`
-      + `<thead><tr><th>Session</th><th class="n">Size</th><th class="share" aria-label="Share of the largest session"></th>`
+      + `<table class="sessions"><colgroup><col class="who"><col class="size"><col class="age"><col class="share"><col><col class="state"></colgroup>`
+      + `<thead><tr><th>Session</th><th class="n">Size</th><th class="sample-age">Sample age</th><th class="share" aria-label="Share of the largest session"></th>`
       + `<th>Held folders</th><th>State</th></tr></thead><tbody></tbody></table>`;
     slider = card.querySelector("input");
     slider.addEventListener("input", () => {
@@ -590,17 +600,16 @@ function sessionsView(card) {
       fill();
     });
   };
-  return (next, keep) => {
+  return next => {
     report = next;
-    keepBytes = keep;
     if (!report.sessions.length) {
-      card.innerHTML = cardTitle("Sessions", "sessions", report.root) + '<p class="problem">No session folders yet.</p>';
+      card.innerHTML = cardTitle("Sessions", "sessions", report.root) + '<p class="problem">No tracked session folders.</p>';
       slider = null;
       return;
     }
     if (!slider) build();
     card.querySelector(".top").innerHTML = cardTitle("Sessions", "sessions", report.root);
-    range = sessionRange(report, keepBytes);
+    range = sessionRange(report);
     // A filter with no range left shows every session, so no data change can lock it.
     sessionLimit = range.max <= range.min ? 0 : Math.min(sessionLimit, range.max);
     card.querySelector(".end.high").textContent = limitLabel(range.max);
@@ -611,11 +620,31 @@ function sessionsView(card) {
   };
 }
 
+function sampleTree(root) {
+  const tree = {name: root.path, size: 0, children: []};
+  const nodes = new Map([[root.path, tree]]);
+  for (const [path, sample] of Object.entries(root.folders)) {
+    const node = path === root.path ? tree : {name: path, children: []};
+    node.size = sample.bytes;
+    node.measured_at = sample.measured_at;
+    nodes.set(path, node);
+  }
+  for (const [path, node] of nodes) {
+    if (node === tree) continue;
+    let parent = path.slice(0, path.lastIndexOf("/")) || "/";
+    while (parent.length > root.path.length && !nodes.has(parent)) parent = parent.slice(0, parent.lastIndexOf("/"));
+    if (!nodes.has(parent)) parent = root.path;
+    node.name = path.slice(topPath(parent, "").length);
+    nodes.get(parent).children.push(node);
+  }
+  return nodes.size > 1 || tree.measured_at !== undefined ? tree : null;
+}
+
 function renderCards() {
   forgetGone();
   const card = document.getElementById("sessions");
   card.hidden = !sessionReport;
-  if (sessionReport) updateSessions(sessionReport, data ? data.keep_bytes : 0);
+  if (sessionReport) updateSessions(sessionReport);
 }
 
 // New data keeps each drive card, so a refresh does not end a drag; a changed drive list builds the cards again.
@@ -636,15 +665,14 @@ function render() {
 
 function tipFor(key) {
   const at = key.indexOf(":"), kind = key.slice(0, at), name = key.slice(at + 1);
-  const keepBytes = data ? data.keep_bytes : 0;
   if (kind === "about") return stepTip.tipRowsHtml(SESSIONS_ABOUT);
   if (kind === "session" && sessionReport) {
     const row = sessionReport.sessions.find(row => row.name === name);
     if (!row) return "";
-    const html = stepTip.tipRowsHtml(sessionTip(row, keepBytes));
+    const html = stepTip.tipRowsHtml(sessionTip(row));
     return row.held.length ? html.replace('<dl class="tip">', `<dl class="tip" data-held-count="${row.held.length}">`) : html;
   }
-  if (kind === "smaller" && sessionReport) return stepTip.tipRowsHtml(smallerTip(sessionsAtLeast(sessionReport, sessionLimit).smaller, sessionLimit, keepBytes));
+  if (kind === "smaller" && sessionReport) return stepTip.tipRowsHtml(smallerTip(sessionsAtLeast(sessionReport, sessionLimit).smaller, sessionLimit));
   return "";
 }
 
@@ -657,9 +685,9 @@ const SESSIONS_ABOUT = [stepTip.field("Session folders", "", "title"),
 const SESSION_TIP_FOLDER_LIMIT = 30;
 const moreHeldFolders = count => `+${count} more folders`;
 
-function sessionTip(row, keepBytes) {
+function sessionTip(row) {
   const field = stepTip.field;
-  const rows = [stepTip.staffTitle(row.name, row.state === "unknown" ? "state unknown" : row.state), field("Size", measuredSize(row.size, keepBytes))];
+  const rows = [stepTip.staffTitle(row.name, row.state === "unknown" ? "state unknown" : row.state), field("Size", sessionSize(row))];
   if (!row.held.length) return [...rows, field("Held folders", "none")];
   const shown = row.held.slice(0, SESSION_TIP_FOLDER_LIMIT);
   rows.push(...shown.map((folder, index) =>
@@ -687,72 +715,101 @@ function fitSessionTip(tip, maxHeight) {
   }
 }
 
-function smallerTip(rows, limit, keepBytes) {
+function smallerTip(rows, limit) {
   const field = stepTip.field;
-  return [field(`${rows.length} smaller session${rows.length === 1 ? "" : "s"}`, measuredSize(sessionTotal(rows), keepBytes), "title"),
+  return [field(`${rows.length} smaller session${rows.length === 1 ? "" : "s"}`, smallSessionSize(rows), "title"),
     field("", `Each is below ${limitLabel(limit)}. Move the size filter to the left to show them.`, "long")];
 }
 
-async function readData(current) {
-  const response = await fetch(DATA_FILE + "?" + Date.now(), {cache: "no-store"});
-  if (response.status === 404 && !data) return null;
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const next=await response.json();
-  if(current()){
-    if(!data || next.measured_at!==data.measured_at || next.generation!==data.generation) show(next);
-    finishMeasure(next);
-  }
-  return next;
+async function readCapacity() {
+  const response = await fetch(DATA_FILE, {cache: "no-store"});
+  if (response.ok) return (await response.json()).drives;
+  if (response.status === 404) return [];
+  throw new Error(`HTTP ${response.status}`);
 }
 
-function show(next) {
-  data = next;
-  if (data) render(); else { renderCards(); }
+function show(report) {
+  const byMount = new Map(capacity.map(drive => [drive.mount, drive]));
+  const drives = (report?.roots || []).map(root => {
+    const {total, used, free, floor} = byMount.get(root.path) || {};
+    byMount.delete(root.path);
+    return {mount: root.path, total, used, free, floor, state: root.state, error: root.error, tree: sampleTree(root)};
+  });
+  for (const {mount, total, used, free, floor} of byMount.values()) drives.push({mount, total, used, free, floor});
+  data = {...report, drives};
+  if (report?.staff_names) globalThis.staffNames?.set(report.staff_names);
+  sessionReport = report?.sessions || null;
+  document.getElementById("sizes-missing").hidden = Boolean(report);
+  render();
 }
 
 function setMeasuring(value) {
   clearTimeout(measureTimer);
-  measuring=value;
-  document.getElementById("measure-now").disabled=Boolean(measuring);
-  pageRefresh.setBusy(measuring ? 'Measuring…' : '');
-  if(measuring) measureTimer=setTimeout(()=>{
+  measuring = value;
+  document.getElementById("measure-now").disabled = Boolean(measuring);
+  pageRefresh.setBusy(measuring ? "Measuring…" : "");
+  if (measuring) measureTimer = setTimeout(() => {
     pageRefresh.abandon();
     setMeasuring(null);
     showActionFailure(measureFailure, "The measure did not finish.");
-  },settings.wait_seconds*1000);
+  }, settings.wait_seconds * 1000);
 }
 
 function finishMeasure(next) {
-  if(measuring && measuring.target!==null && next && (next.generation ?? 0)>=measuring.target) setMeasuring(null);
+  const request = measuring?.request;
+  if (!request || !next || next.updated_at <= request.updated_at) return;
+  for (const root of next.roots) {
+    const target = request.pending.get(root.path);
+    if (!target) continue;
+    if (root.state === "walking") {
+      target.state = "walking";
+    } else if (root.walked_at !== target.walked_at || target.state === "walking"
+               || (root.state === "error" && (root.state !== target.state || root.error !== target.error))) {
+      request.pending.delete(root.path);
+    }
+  }
+  if (!request.pending.size) setMeasuring(null);
 }
 
-// Request a measure and the current sessions. Keep the old sizes until the data file changes.
-async function askMeasure(current,force=false) {
-  const response=await fetch(MEASURE,{method:"POST",body:force ? "force=1" : "",
-    headers:{"Content-Type":"application/x-www-form-urlencoded"}});
-  const answer=await response.json();
-  if(!current()) return;
-  if(!response.ok) throw new Error(answer.reason || `HTTP ${response.status}`);
-  showActionFailure(measureFailure);
-  if(answer.staff_names) globalThis.staffNames?.set(answer.staff_names);
-  sessionReport=answer.sessions || null;renderCards();
-  if(force) measuring.target=answer.target;
-  else if(answer.state!=="current" && !measuring)
-    setMeasuring({since:Date.now()/1000,target:answer.target});
-  finishMeasure(data);
-}
-async function loadDisks(supersede=false,current=()=>true){
-  await readData(current);
-  if(!current()) return;
-  try{if(!measuring) await askMeasure(current);}
-  catch(error){
-    if(!current()) return;
-    if(!data) throw error;
-    showActionFailure(measureFailure,error.message);
+async function askMeasure(current, force = false) {
+  const response = await fetch(MEASURE, {method: "POST", body: force ? "force=1" : "",
+    headers: {"Content-Type": "application/x-www-form-urlencoded"}});
+  const answer = await response.json();
+  if (!current()) return;
+  if (!response.ok) throw new Error(answer.reason || `HTTP ${response.status}`);
+  showActionFailure(measureFailure, answer.failures.join(" · "));
+  if (answer.roots.length) {
+    if (!measuring) setMeasuring({});
+    measuring.request = {updated_at: answer.updated_at, pending: new Map(answer.roots.map(root => [root.path, root]))};
+    finishMeasure(data?.version === 2 ? data : null);
+  } else if (measuring) {
+    setMeasuring(null);
   }
-  if(!current()) return;
-  if(data) return {readAt:data.measured_at,renderSeconds:data.render_seconds,answeredAt:Date.now()/1000,
-   busy:measuring ? 'Measuring…' : ''};
+}
+
+async function loadDisks(supersede = false, current = () => true) {
+  const [response, drives] = await Promise.all([
+    fetch(SIZES_FILE, {cache: "no-store"}),
+    readCapacity().catch(() => capacity),
+  ]);
+  const report = response.status === 404 ? null : response.ok ? await response.json() : undefined;
+  if (!current()) return;
+  if (report === undefined) throw new Error(`HTTP ${response.status}`);
+  if (report && report.version !== 2) throw new Error("Expected a version 2 size report.");
+  if (!report && data?.version === 2) throw new Error("The size report is not available.");
+  capacity = drives;
+  show(report);
+  if (!report) return;
+  finishMeasure(report);
+  if (!measuring && Date.now() / 1000 - report.updated_at >= settings.cache_seconds) {
+    try {
+      await askMeasure(current);
+    } catch (error) {
+      if (current()) showActionFailure(measureFailure, error.message);
+    }
+  }
+  if (current()) return {readAt: report.updated_at, renderSeconds: report.render_seconds,
+    answeredAt: Date.now() / 1000, busy: measuring ? "Measuring…" : ""};
 }
 const updateSessions = sessionsView(document.getElementById("sessions"));
 stepTip.hoverTips(document.getElementById("tip"), tipFor, fitSessionTip);
@@ -764,7 +821,7 @@ document.getElementById("measure-now").addEventListener("click",async()=>{
  if(measuring) return;
  showActionFailure(measureFailure);
  pageRefresh.abandon();
- const press={since:Date.now()/1000,target:null};
+ const press={};
  setMeasuring(press);
  try{
   await askMeasure(()=>measuring===press,true);

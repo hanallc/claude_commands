@@ -1,17 +1,14 @@
 from __future__ import annotations
 
 import html
-import io
 import json
 import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from xml.etree import ElementTree
@@ -19,16 +16,16 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.build_queue import memory_files
-from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results
-from scripts.disks import disks_page
+from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.disks import disks_page, measure
+from scripts.disks.test_measure import FIXTURES
 from scripts.production import staff
-from scripts.lib import file_lock, session_folder, test_hang_guard
+from scripts.lib import session_folder, test_hang_guard
 from scripts.lib.process_group import run_process_group
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import page_frame, record_table, test_page_frame
 
 GIB = 1 << 30
-KEEP = 256 << 20
 SETTINGS: disks_page.PageSettings = {"slider_min_gib": 1, "slider_default_gib": 10, "cache_seconds": 600, "poll_seconds": 5,
                                      "wait_seconds": 3600,
                                      "names": {"/build": "Build </script> drive"}}
@@ -36,7 +33,7 @@ SETTINGS: disks_page.PageSettings = {"slider_min_gib": 1, "slider_default_gib": 
 
 def folder(name: str, size: int, children: list[dict[str, object]] | None = None) -> dict[str, object]:
     listed = children or []
-    return {"name": name, "size": size, "other": size - sum(cast(int, child["size"]) for child in listed), "children": listed}
+    return {"name": name, "size": size, "children": listed}
 
 
 TREE = folder("/build", 100 * GIB, [
@@ -49,7 +46,7 @@ TREE = folder("/build", 100 * GIB, [
 
 NOW = 1000 * 86400
 def session(name: str, size: int | None, state: str, held: list[dict[str, object]] | None = None) -> dict[str, object]:
-    return {"name": name, "size": size, "state": state, "held": held or []}
+    return {"name": name, "size": size, "state": state, "held": held or [], "measured_at": NOW if size is not None else None}
 
 
 SESSIONS: dict[str, object] = {"root": "/session", "sessions": [
@@ -104,7 +101,7 @@ class DisksPageTests(unittest.TestCase):
             assert registry is not None
             rendered = cast(list[str], self.run_drive("globalThis.window = globalThis;" + registry[1] + """
                 sessionReport = input.report;
-                result = [sessionRows(sessionReport, KEEP, 0),
+                result = [sessionRows(sessionReport, sessionsAtLeast(sessionReport, 0)),
                     ...sessionReport.sessions.map(row => tipFor("session:" + row.name))];
             """, extra={"report": report}))
         rows = ElementTree.fromstring(f"<tbody>{rendered[0]}</tbody>")
@@ -135,19 +132,17 @@ class DisksPageTests(unittest.TestCase):
         member = staff.StaffRow(staff.StaffId("worker-id"), "worker", "impl", staff.StaffRoot(),
                                 current_session=staff.StaffId("worker-session"))
         with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))):
-            answer = {"state": "current", "sessions": {"root": str(root), "sessions": [session(name, GIB, "running")]},
+            answer: dict[str, object] = {"roots": [], "sessions": {"root": str(root), "sessions": [session(name, GIB, "running")]},
                       "staff_names": disks_page.session_name_registry(disks_page.current_session_folders())}
         rendered = cast(list[str], self.run_drive(page_frame.ACTION_STATUS_SCRIPT
             + "globalThis.window = globalThis;" + registry[1] + """
             const card = new Element();
-            const measureFailure = new Element();
             document.getElementById = () => card;
             const updateSessions = sessionsView(card);
-            const fetch = async () => ({ok: true, json: async () => input.answer});
+            function render() { renderCards(); }
             const before = window.staffNames.html(input.name);
-            result = askMeasure(() => true).then(() => [
-                before, card.querySelector("tbody").innerHTML, tipFor("session:" + input.name)
-            ]);
+            show(input.answer);
+            result = [before, card.querySelector("tbody").innerHTML, tipFor("session:" + input.name)];
         """, extra={"answer": answer, "name": name}, page=page))
         self.assertEqual(rendered[0], name)
         row = ElementTree.fromstring(f"<tbody>{rendered[1]}</tbody>")[0]
@@ -168,7 +163,7 @@ class DisksPageTests(unittest.TestCase):
         assert registry is not None
         row = session("builds", 0, "running", [{"name": "builds", "task": "builds", "ended": False}])
         session_body = cast(str, self.run_drive("globalThis.window = globalThis;" + registry[1] + """
-            result = stepTip.tipRowsHtml(sessionTip(input.row, 0));
+            result = stepTip.tipRowsHtml(sessionTip(input.row));
         """, extra={"row": row}, page=page))
         session_grid = ElementTree.fromstring(session_body)
         name = session_grid[0].find("span")
@@ -207,7 +202,6 @@ class DisksPageTests(unittest.TestCase):
         scripts = re.findall(r'<script\b[^>]*>(.*?)</script>', page, flags=re.DOTALL)
         self.assertEqual(re.findall(r'\b__[A-Z][A-Z0-9_]*__\b', "\n".join(scripts)), [])
         session_tip = cast(str, self.run_drive("""
-            data = {keep_bytes: KEEP};
             sessionReport = input.sessions;
             result = tipFor("session:fps");
         """, extra={"sessions": SESSIONS}, page=page))
@@ -216,35 +210,96 @@ class DisksPageTests(unittest.TestCase):
             _ = disks_page.shared_step_tip("no marked parts")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_page_status_uses_the_real_disks_loader(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            page = disks_page.publish(Path(directory) / "page", SETTINGS).read_text()
-        assert_status_states(self, page, SETTINGS["poll_seconds"], {"measured_at": 1, "render_seconds": .01,
-                                                                "keep_bytes": KEEP, "drives": [{"mount": "/build", "total": 200 * GIB,
-                                                                 "used": 100 * GIB, "free": 100 * GIB, "floor": 30 * GIB, "tree": TREE}]})
+    def test_the_real_loader_shows_successive_version_two_reports(self) -> None:
+        reports = {name: measure.read_report(FIXTURES / f"{name}.json")
+                   for name in ("first-walk", "ready", "rewalk", "completed")}
+        setup = r"""<script>
+const reports = REPORTS, nativeFetch = fetch;
+let reportName = "first-walk", capacityReads = 0, postCount = 0;
+Date.now = () => (reports.completed.updated_at + 100) * 1000;
+window.fetch = async (url, options) => {
+  if (url === "sizes.json") return {ok: true, json: async () => reports[reportName]};
+  if (url === "disks.json") {
+    capacityReads++;
+    return {ok: true, json: async () => ({generation: capacityReads, drives: [
+      {mount: "/build", total: 1000 * 1024**3, free: 390 * 1024**3, used: 610 * 1024**3, floor: 80 * 1024**3}
+    ]})};
+  }
+  if (url === "measure") {
+    postCount++;
+    const [{folders, ...build}] = reports.ready.roots;
+    return {ok: true, json: async () => ({updated_at: reports.ready.updated_at, roots: [build], failures: []})};
+  }
+  return nativeFetch(url, options);
+};
+</script>""".replace("REPORTS", json.dumps(reports))
+        probe = r"""<script>
+(async () => {
+  const failures = [], check = (passed, label) => { if (!passed) failures.push(label); };
+  const showReport = async name => { reportName = name; await pageRefresh.refresh(true); };
+  const state = () => document.querySelector("#drives .root-state").textContent;
+  const cells = path => [...document.querySelector(`td[title="${path}"]`).parentElement.cells].map(cell => cell.textContent.trim());
+  try {
+    await showReport("first-walk");
+    check(state() === "walking" && cells("/build").slice(1, 3).join("|") === "not measured yet|",
+          "The first walk shows an unread root.");
+    check(document.querySelector(".free").textContent.includes("390 GiB free"), "Capacity comes from disks.json.");
+    await showReport("ready");
+    const button = document.getElementById("measure-now");
+    const measureStarted = new Promise(resolve => button.addEventListener("click", () => requestAnimationFrame(resolve), {once: true}));
+    button.click();
+    await measureStarted;
+    check(button.disabled && postCount === 1, "Measure now makes one request.");
+    const original = cells("/build/cargo");
+    const slider = document.querySelector("#drives input");
+    slider.value = "0";
+    slider.dispatchEvent(new Event("input"));
+    check(cells("/build/awaiting").slice(1, 3).join("|") === "not measured yet|", "An unread folder has no age.");
+    check(cells("/build/empty").slice(1, 3).join("|") === "0 MiB|2 minutes ago", "A measured zero has an age.");
+    check(cells("/build/removed")[1] === "1.0 GiB", "The old folder is present.");
+    await showReport("ready");
+    check(button.disabled, "A new capacity generation cannot complete a walk.");
+    await showReport("rewalk");
+    check(state() === "walking" && button.disabled && cells("/build/cargo").join("|") === original.join("|"),
+          "Walking keeps the last size and age.");
+    await showReport("completed");
+    check(state() === "ready" && !button.disabled && cells("/build/cargo")[1] === "265 GiB", "A later walk finishes the request.");
+    check(!document.querySelector('td[title="/build/removed"]'), "A folder absent from the report loses its row.");
+    check([...document.querySelectorAll(".root-state")].some(node =>
+          node.textContent === "error · The filesystem does not support file handles."), "The bad root shows its cause.");
+    check(cells("/session/report")[1] === "25 GiB", "An independent session root shows its size.");
+    document.querySelector('tr[data-path="/build/cargo"]').click();
+    check(cells("/build/cargo/target")[0] === "target", "A tracked child remains under its tracked parent.");
+  } catch (error) {
+    failures.push(String(error));
+  }
+  await fetch("/results", {method: "POST", body: JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.page_html().replace("<body>", "<body>" + setup, 1).replace("void pageRefresh.refresh();", "", 1)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>", 1).encode()), [[]])
 
     def test_the_size_filter_names_top_folders_only_and_other_opens_to_list_the_rest(self) -> None:
         # The user, 11-16: the size filter is for the top level only; the Other row opens.
         rows = self.rows(10 * GIB, ["/build/cargo"])
         self.assertEqual([(row["name"], row["depth"], row["kind"]) for row in rows], [
             ("/build/cargo", 0, "open"), ("1", 1, "shut"), ("2", 1, "leaf"), ("3", 1, "leaf"), ("4", 1, "leaf"),
-            ("Files and small folders", 1, "files"), ("/build/paths", 0, "shut"), ("/build/small", 0, "leaf"),
-            ("Files and small folders", 0, "files")])
+            ("/build/paths", 0, "shut"), ("/build/small", 0, "leaf")])
         rows = self.rows(31 * GIB, ["other:/build", "/build/paths"])
         self.assertEqual([(row["name"], row["depth"], row["kind"], cast(int, row["size"]) // GIB, cast(int, row["parentSize"]) // GIB,
                            cast(int, row["start"]) // GIB)
                           for row in rows], [
-            ("/build/cargo", 0, "shut", 60, 100, 0), ("Other · 2 folders and files", 0, "open", 40, 100, 60),
-            ("/build/paths", 1, "open", 30, 40, 60), ("home", 2, "leaf", 2, 30, 60), ("Files and small folders", 2, "files", 28, 30, 62),
-            ("/build/small", 1, "leaf", 3, 40, 90), ("Files and small folders", 1, "files", 7, 40, 93)])
+            ("/build/cargo", 0, "shut", 60, 100, 0), ("Other · 2 folders", 0, "open", 33, 100, 60),
+            ("/build/paths", 1, "open", 30, 33, 60), ("home", 2, "leaf", 2, 30, 60),
+            ("/build/small", 1, "leaf", 3, 33, 90)])
 
     def test_each_row_starts_where_the_row_before_it_ends_inside_its_parent(self) -> None:
         rows = self.rows(GIB, ["/build/cargo", "/build/cargo/1"])
         debug = next(row for row in rows if row["name"] == "debug")
         self.assertEqual((debug["path"], debug["start"], debug["parentStart"]), ("/build/cargo/1/debug", 0, 0))
         top = [row for row in rows if row["depth"] == 0]
-        self.assertEqual([row["start"] for row in top], [0, 60 * GIB, 90 * GIB, 93 * GIB])
-        self.assertEqual(sum(cast(int, row["size"]) for row in top), 100 * GIB)
+        self.assertEqual([row["start"] for row in top], [0, 60 * GIB, 90 * GIB])
+        self.assertEqual(sum(cast(int, row["size"]) for row in top), 93 * GIB)
 
     def test_sizes_times_and_the_floor_note_use_the_page_text(self) -> None:
         calls = ("size(3 * GIB / 2)", "size(734 * GIB)", "size(2.6 * 1024 * GIB)", "size(300 * 1024 ** 2)", "share(1, 400)",
@@ -291,365 +346,76 @@ class DisksPageTests(unittest.TestCase):
             "large": ["≈1.0 TiB", 1024 * GIB, "1.0 TiB", "0.98 TiB", "≈0.98 TiB", 99.9 * GIB, "99.9 GiB"],
         })
 
-    def test_the_status_line_uses_the_shared_reader_and_measured_facts(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            page = disks_page.publish(Path(directory), SETTINGS).read_text()
-        self.assertIn('</h1><p class="page-status"', page)
-        self.assertIn(page_frame.REFRESH_SCRIPT, page)
-        self.assertIn("createPageRefresh(loadDisks,()=>settings.poll_seconds)", page)
-        self.assertIn('readAt:data.measured_at,renderSeconds:data.render_seconds', page)
-        self.assertIn('showActionFailure(measureFailure, "The measure did not finish.")', page)
-        scenario = r"""
-const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
-let generation=0,fileAt=now/1000-4200,measureState='current',stalled=false,failedReads=false;
-const pendingReads=[];
-const release=()=>pendingReads.splice(0).forEach(resolve=>resolve({ok:true,json:async()=>payload()}));
-function render(){}
-function renderCards(){}
-const payload=()=>({generation,measured_at:fileAt,render_seconds:.03,drives:[]});
-const fetch=async(url)=>{
- if(url==='measure' && measureState==='refused') return {ok:false,status:503,json:async()=>({reason:'Measure refused.'})};
- if(url==='measure') return {ok:true,json:async()=>({state:measureState,target:generation+(measureState==='current' ? 0 : 1)})};
- if(failedReads) return {ok:false,status:502};
- if(stalled) return new Promise(resolve=>pendingReads.push(resolve));
- return {ok:true,json:async()=>payload()};
-};
-START
-(async()=>{
- await pageRefresh.refresh();
- check(line.dataset.state==='Live' && parts.age.textContent.includes('70 min ago'),
-  'Old sizes without a measure must stay Live and keep their age.');
- measureState='started';await pageRefresh.refresh();
- check(line.dataset.state==='Paused' && parts.reason.textContent==='Measuring…',
-  'A measure with old sizes must show Paused and Measuring….');
- check(parts.reason.textContent!=='The feed has stopped.','A running measure must not report a stopped feed.');
- now+=180000;await pageRefresh.refresh();
- check(line.dataset.state==='Paused' && parts.reason.textContent==='Measuring…',
-  'Measuring must remain visible during a three-minute measure.');
- generation++;fileAt=now/1000;measureState='current';await pageRefresh.refresh();pageRefresh.changed();
- await Promise.resolve();await Promise.resolve();
- check(line.dataset.state==='Live' && parts.age.textContent==='0 s ago',
-  'A completed measure must return to Live with its new age.');
- measureState='started';await pageRefresh.refresh();
- advanceTime((settings.wait_seconds+1)*1000);pageRefresh.changed();
- await Promise.resolve();await Promise.resolve();
- check(!measureIssue.hidden && measureIssue.textContent==='The measure did not finish.',
-  'A measure timeout must keep its failure after the age clock runs.');
- measureState='refused';await pageRefresh.refresh();
- check(line.dataset.state==='Live' && !measureIssue.hidden && measureIssue.textContent==='Measure refused.',
-  'A refused automatic measure must show its reason with the old sizes.');
- measureState='current';await pageRefresh.refresh();
- check(line.dataset.state==='Live' && measureIssue.hidden,'A server answer must clear the measure failure.');
- measureState='started';await pageRefresh.refresh();
- failedReads=true;await pageRefresh.refresh();pageRefresh.changed();
- await Promise.resolve();await Promise.resolve();
- check(line.dataset.state==='Failed' && parts.reason.textContent==='HTTP 502',
-  'A failed read during a measure must show Failed and HTTP 502.');
- check(measuring!==null,'A failed read before the wait limit must retain the measure start.');
- advanceTime((settings.wait_seconds+1)*1000);await pageRefresh.refresh();pageRefresh.changed();
- await Promise.resolve();await Promise.resolve();
- check(measuring===null,'Failed reads after the wait limit must clear measuring.');
- check(line.dataset.state==='Failed' && parts.reason.textContent==='HTTP 502',
-  'Failed reads after the wait limit must show Failed and HTTP 502.');
- check(!measureIssue.hidden && measureIssue.textContent==='The measure did not finish.',
-  'The timeout notice must show beside the read failure.');
- failedReads=false;measureState='current';await pageRefresh.refresh();
- check(line.dataset.state==='Live','A good read after failed reads must return to Live.');
- stalled=true;const pendingRead=pageRefresh.refresh();
- now+=(JSON.parse(line.dataset.statusOptions).ageLimit+1)*1000;pageRefresh.changed();
- check(line.dataset.state==='Late','A missing server answer must become Late.');
- release();await pendingRead;
- check(line.dataset.state==='Live','A later server answer must clear Late with the same sizes.');
- stalled=false;measureState='started';await pageRefresh.refresh();
- check(line.dataset.state==='Paused' && parts.reason.textContent==='Measuring…',
-  'The next measure must start before its reads stop answering.');
- stalled=true;void pageRefresh.refresh();
- now+=settings.wait_seconds*1000;pageRefresh.changed();
- check(line.dataset.state==='Late' && !parts.age.hidden,
-  'A pending read at the wait limit must show Late with the data age.');
- now+=1000;pageRefresh.changed();
- check(line.dataset.state!=='Paused' && parts.reason.textContent!=='Measuring…',
-  'A pending read must not retain Paused or Measuring after 3601 seconds.');
- check(line.dataset.state==='Late','A pending read past the wait limit must show Late.');
- if(failures.length) throw new Error(failures.join('\n'));
- console.log('PASS');
-})().catch(error=>{console.error(error);process.exitCode=1;});
-"""
-        self.assert_status_scenario(scenario)
-
-    def test_a_refused_first_measure_shows_failed_without_data(self) -> None:
+    def test_the_status_line_keeps_old_sizes_and_recovers_after_timeout_or_refusal(self) -> None:
         self.assert_status_scenario(r"""
-function render(){}
-function renderCards(){}
-const fetch=async(url)=>url==='measure'
- ? {ok:false,status:503,json:async()=>({reason:'Measure refused.'})}
- : {ok:false,status:404};
-START
-(async()=>{
- await pageRefresh.refresh();
- if(line.dataset.state!=='Failed' || parts.reason.textContent!=='Measure refused.' || !measureIssue.hidden)
-  throw new Error('A refused first measure must show its reason in the Failed status.');
- console.log('PASS');
-})().catch(error=>{console.error(error);process.exitCode=1;});
-""")
-
-    def test_the_first_measure_keeps_its_data_age_when_the_next_read_stalls(self) -> None:
-        self.assert_status_scenario(r"""
-const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
-const fileAt=now/1000-4200,pendingReads=[];
-let stalled=false;
-function render(){}
-function renderCards(){}
-const fetch=async(url)=>{
- if(url==='measure') return {ok:true,json:async()=>({state:'started',target:1})};
- if(stalled) return new Promise(()=>pendingReads.push(url.split('?')[0]));
- return {ok:true,json:async()=>({measured_at:fileAt,render_seconds:.03,drives:[]})};
-};
-START
-(async()=>{
- await pageRefresh.refresh();
- check(line.dataset.state==='Paused' && parts.reason.textContent==='Measuring…',
-  'The first measure must show Paused and Measuring.');
- check(!parts.age.hidden && parts.age.textContent==='70 min ago',
-  'The first measure must record the old data age.');
- stalled=true;void pageRefresh.refresh();
- check(pendingReads.length===1 && pendingReads[0]===DATA_FILE,'Only the Disks data read must be pending.');
- const ageLimit=JSON.parse(line.dataset.statusOptions).ageLimit;
- now+=(Math.max(settings.wait_seconds,ageLimit)+1)*1000;pageRefresh.changed();
- check(line.dataset.state==='Late' && parts.reason.textContent==='The feed has stopped.',
-  'The first measure must show Late after the wait and age limits.');
- check(!parts.age.hidden && parts.age.textContent===Math.floor((now/1000-fileAt)/60)+' min ago',
-  'The stalled first measure must keep the data age.');
- if(failures.length) throw new Error(failures.join('\n'));
- console.log('PASS');
-})().catch(error=>{console.error(error);process.exitCode=1;});
-""")
-
-    def test_the_refresh_button_forces_a_measure_and_recovers_after_completion_timeout_or_failure(self) -> None:
-        self.assert_status_scenario(r"""
-const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
-let generation=0,fileAt=now/1000,failed=false;
+const failures=[],check=(value,label)=>{if(!value) failures.push(label);};
+let fileAt=now/1000-4200, walkedAt=fileAt, refuse=false, readsFail=false;
+const root=()=>({path:'/build',state:'ready',walked_at:walkedAt,error:null,folders:{}});
 const posts=[];
 function render(){}
-function renderCards(){}
 const fetch=async(url,options)=>{
- if(url==='measure'){
+ if(url===DATA_FILE) return {ok:false,status:404};
+ if(url===MEASURE){
   posts.push(options.body);
-  if(options.body==='force=1' && failed) return {ok:false,status:503,json:async()=>({reason:'Launch failed.'})};
-  return {ok:true,json:async()=>({state:options.body==='force=1' ? 'started' : 'current',target:generation+(options.body==='force=1' ? 1 : 0)})};
+  if(refuse) return {ok:false,status:503,json:async()=>({reason:'Measure refused.'})};
+  return {ok:true,json:async()=>({updated_at:fileAt,roots:[root()],failures:[]})};
  }
- return {ok:true,json:async()=>({generation,measured_at:fileAt,render_seconds:.03,drives:[]})};
+ if(readsFail) return {ok:false,status:502};
+ return {ok:true,json:async()=>({version:2,updated_at:fileAt,render_seconds:.03,roots:[root()]})};
 };
 START
 (async()=>{
  await pageRefresh.refresh();
- check(!measureButton.disabled && line.dataset.state==='Live','Current data enables the button.');
- const press=measureButton.press();
- check(measureButton.disabled,'A press disables the button before the request ends.');
- await press;
- check(posts.filter(body=>body==='force=1').length===1,'A press sends force=1 with current data.');
- check(line.dataset.state==='Paused' && parts.reason.textContent==='Measuring…','A press shows Measuring.');
+ check(posts.length===1 && posts[0]==='', 'Stale data requests a walk.');
+ check(line.dataset.state==='Paused' && parts.age.textContent.includes('70 min ago'), 'The old data age stays visible.');
+ fileAt=now/1000;
+ walkedAt=fileAt;
+ await pageRefresh.refresh();
+ check(line.dataset.state==='Live' && !measureButton.disabled,'A new walk restores Live and enables the button.');
  await measureButton.press();
- check(posts.filter(body=>body==='force=1').length===1,'A disabled button sends no second request.');
- now+=1000;generation++;fileAt=now/1000;await pageRefresh.refresh();
- check(!measureButton.disabled && line.dataset.state==='Live','New data enables the button.');
- failed=true;await measureButton.press();
- check(!measureButton.disabled && !measureIssue.hidden && measureIssue.textContent==='Launch failed.' && line.dataset.state==='Live',
-  'A failed press shows its reason and enables the button.');
- failed=false;await measureButton.press();
+ check(measureButton.disabled && posts[1]==='force=1','The button requests a walk even with fresh data.');
+ await measureButton.press();
+ check(posts.length===2,'A pending walk prevents another request.');
+ readsFail=true;
+ await pageRefresh.refresh();
+ check(line.dataset.state==='Failed' && parts.reason.textContent==='HTTP 502','A failed read keeps its reason.');
  advanceTime((settings.wait_seconds+1)*1000);
  check(!measureButton.disabled && !measureIssue.hidden && measureIssue.textContent==='The measure did not finish.',
-  'The wait limit enables the button and shows the failure.');
- if(failures.length) throw new Error(failures.join('\n'));
- console.log('PASS');
-})().catch(error=>{console.error(error);process.exitCode=1;});
-""")
-
-    def test_a_press_owns_its_request_and_its_deadline_despite_stalled_or_older_reads(self) -> None:
-        self.assert_status_scenario(r"""
-const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
-let generation=0,fileAt=now/1000,stallData=false,missing=false,stallPost=false;
-const pendingData=[],pendingPosts=[],posts=[];
-const flush=async()=>{for(let i=0;i<20;i++) await Promise.resolve();};
-const payload=()=>({generation,measured_at:fileAt,render_seconds:.03,drives:[]});
-const dataReply=()=>({ok:true,json:async()=>payload()});
-const postReply=()=>({ok:true,json:async()=>({state:'started',target:generation+1})});
-function render(){}
-function renderCards(){}
-const fetch=async(url,options)=>{
- if(url==='measure'){
-  posts.push(options.body);
-  if(options.body==='force=1'){
-   check(measuring!==null && measureButton.disabled && line.dataset.state==='Paused'
-    && parts.reason.textContent==='Measuring…','The press must set its state before the POST.');
-   if(stallPost) return new Promise(resolve=>pendingPosts.push(resolve));
-   return postReply();
-  }
-  return {ok:true,json:async()=>({state:'current',target:generation})};
- }
- if(missing) return {ok:false,status:404};
- if(stallData) return new Promise(resolve=>pendingData.push(resolve));
- return dataReply();
-};
-const forced=()=>posts.filter(body=>body==='force=1').length;
-START
-(async()=>{
+       'A timeout restores the button and gives its reason.');
+ readsFail=false;
+ fileAt=now/1000;
  await pageRefresh.refresh();
- stallData=true;const older=pageRefresh.refresh();
- check(pendingData.length===1,'The older refresh must wait for Disks data.');
- stallPost=true;const press=measureButton.press();
- check(forced()===1 && pendingPosts.length===1,'The press must POST before the older data read ends.');
- check(measuring.since===now/1000 && measuring.target===null,'The press must record its start before the target arrives.');
- pendingData.shift()(dataReply());await older;
- check(measureButton.disabled && measuring!==null,'The older refresh must not enable the button.');
+ refuse=true;
  await measureButton.press();
- check(forced()===1,'A second press must not send another POST.');
- stallData=false;stallPost=false;pendingPosts.shift()(postReply());await press;
- now+=1000;generation++;fileAt=now/1000;await pageRefresh.refresh();
- check(!measureButton.disabled && measuring===null,'New data must end the measure state.');
-
- missing=true;await pageRefresh.refresh();
- check(line.dataset.state==='Failed' && parts.reason.textContent==='HTTP 404','The data read must fail after earlier data.');
- const after404=measureButton.press();
- check(forced()===2 && line.dataset.state==='Paused','A missing data file must not stop the forced POST.');
- await after404;
- missing=false;now+=1000;generation++;fileAt=now/1000;await pageRefresh.refresh();
- check(!measureButton.disabled,'New data must recover from the missing file.');
-
- stallData=true;const timedPress=measureButton.press();await flush();
- check(forced()===3 && pendingData.length===1,'The next read must remain pending after the forced POST.');
- advanceTime(settings.wait_seconds*1000);
- check(measuring===null && !measureButton.disabled,'The timer must end the measure state at the wait limit.');
- check(!measureIssue.hidden && measureIssue.textContent==='The measure did not finish.',
-  'The timer must show the failure before the stalled read ends.');
- stallData=false;pendingData.shift()(dataReply());await timedPress;
- check(!measureButton.disabled && !measureIssue.hidden && measureIssue.textContent==='The measure did not finish.',
-  'The abandoned read must keep the timeout failure.');
+ check(!measureButton.disabled && !measureIssue.hidden && measureIssue.textContent==='Measure refused.',
+       'A refusal restores the button and gives its reason.');
+ check(line.dataset.state==='Live','The refusal keeps the available report.');
  if(failures.length) throw new Error(failures.join('\n'));
  console.log('PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """)
 
-    def test_polls_keep_a_pending_press_and_only_newer_data_ends_an_answered_press(self) -> None:
+    def test_a_late_reply_cannot_restore_a_timed_out_request(self) -> None:
         self.assert_status_scenario(r"""
-const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
-let generation=0,fileAt=now/1000;
-const pendingPosts=[],posts=[];
+const fileAt=now/1000;
+let answer;
 function render(){}
-function renderCards(){}
-const fetch=async(url,options)=>{
- if(url==='measure'){
-  posts.push(options.body);
-  if(options.body==='force=1') return new Promise(resolve=>pendingPosts.push(resolve));
-  return {ok:true,json:async()=>({state:'current',target:generation})};
- }
- return {ok:true,json:async()=>({generation,measured_at:fileAt,render_seconds:.03,drives:[]})};
+const fetch=async(url)=>{
+ if(url===MEASURE) return new Promise(resolve=>{answer=resolve;});
+ if(url===DATA_FILE) return {ok:false,status:404};
+ return {ok:true,json:async()=>({version:2,updated_at:fileAt,render_seconds:.01,roots:[]})};
 };
 START
 (async()=>{
  await pageRefresh.refresh();
- const failedPress=measureButton.press(),pending=measuring;
- fileAt+=1;await pageRefresh.refresh();
- check(data.measured_at===fileAt,'A poll may show data during a pending POST.');
- check(measuring===pending && measureButton.disabled,'A poll must retain the pending press and disabled button.');
- check(line.dataset.state==='Paused' && parts.reason.textContent==='Measuring…',
-  'A poll must retain Measuring during the pending POST.');
- await measureButton.press();
- check(posts.filter(body=>body==='force=1').length===1,'A poll must not permit another press.');
- pendingPosts.shift()({ok:false,status:503,json:async()=>({reason:'Forced launch failed.'})});
- await failedPress;
- check(measuring===null && !measureButton.disabled,'A failed POST must clear the press after a poll.');
- check(!measureIssue.hidden && measureIssue.textContent==='Forced launch failed.',
-  'The failed POST must show its reason after a poll.');
-
- const answeredPress=measureButton.press(),before=fileAt;
- fileAt=before-1;
- pendingPosts.shift()({ok:true,json:async()=>({state:'started',target:1})});
- await answeredPress;
- check(measuring!==null && measureButton.disabled && line.dataset.state==='Paused',
-  'Older data must not end an answered press.');
- fileAt=before;await pageRefresh.refresh();
- check(measuring!==null && measureButton.disabled && parts.reason.textContent==='Measuring…',
-  'Data at the prior measure time must not end an answered press.');
- generation=1;fileAt=before+1;await pageRefresh.refresh();
- check(measuring===null && !measureButton.disabled && line.dataset.state==='Live',
-  'Newer data must end an answered press.');
-
- generation=1;fileAt=100;await pageRefresh.refresh();
- const polledPress=measureButton.press();
- generation=2;fileAt=150;await pageRefresh.refresh();
- pendingPosts.shift()({ok:true,json:async()=>({state:'started',target:3})});
- await polledPress;
- await pageRefresh.refresh();
- check(measuring!==null && measureButton.disabled && line.dataset.state==='Paused'
-  && parts.reason.textContent==='Measuring…',
-  'Data below the target must not end the press after the reply.');
- generation=3;fileAt=200;await pageRefresh.refresh();
- check(measuring===null && !measureButton.disabled && line.dataset.state==='Live',
-  'Data at the target generation must end the press.');
- if(failures.length) throw new Error(failures.join('\n'));
- console.log('PASS');
-})().catch(error=>{console.error(error);process.exitCode=1;});
-""")
-
-    def test_the_target_ends_a_press_at_the_reply_or_data_arrival(self) -> None:
-        self.assert_status_scenario(r"""
-const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
-let generation=0,omitGeneration=true;
-const pendingPosts=[];
-const payload=()=>({...(omitGeneration ? {} : {generation}),measured_at:100-generation,render_seconds:.03,drives:[]});
-const reply=()=>({ok:true,json:async()=>payload()});
-function render(){}
-function renderCards(){}
-const fetch=async(url,options)=>{
- if(url==='measure'){
-  if(options.body==='force=1') return new Promise(resolve=>pendingPosts.push(resolve));
-  return {ok:true,json:async()=>({state:'current',target:generation})};
- }
- return reply();
-};
-START
-(async()=>{
- await pageRefresh.refresh();
- const delayed=measureButton.press();
- await pageRefresh.refresh();
- check(measuring!==null && measureButton.disabled,'Legacy data must count as generation zero during a press.');
- omitGeneration=false;generation=1;await pageRefresh.refresh();
- check(measuring!==null && measureButton.disabled,'Target data must wait for the POST target.');
- pendingPosts.shift()({ok:true,json:async()=>({state:'started',target:1})});
- await delayed;
- check(measuring===null && !measureButton.disabled && line.dataset.state==='Live',
-  'Target data received before the reply must end the press at the reply.');
-
- const press=measureButton.press();
- pendingPosts.shift()({ok:true,json:async()=>({state:'running',target:2})});
- await press;
- generation=1;await pageRefresh.refresh();
- check(measuring!==null && measureButton.disabled,'Older data received after the reply must retain the press.');
- generation=3;await pageRefresh.refresh(true);
- check(measuring===null && !measureButton.disabled && line.dataset.state==='Live',
-  'A later generation must end the press.');
- if(failures.length) throw new Error(failures.join('\n'));
- console.log('PASS');
-})().catch(error=>{console.error(error);process.exitCode=1;});
-""")
-
-    def test_the_wait_timer_reports_failure_without_earlier_data(self) -> None:
-        self.assert_status_scenario(r"""
-const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
-function render(){}
-function renderCards(){}
-const fetch=async(url)=>url==='measure'
- ? {ok:true,json:async()=>({state:'started',target:1})} : {ok:false,status:404};
-START
-(async()=>{
- await pageRefresh.refresh();
- check(data===null && measuring!==null && measureButton.disabled,'The first measure must start without earlier data.');
- advanceTime(settings.wait_seconds*1000);
- check(measuring===null && !measureButton.disabled,'The timer must clear the first measure at the wait limit.');
- check(!measureIssue.hidden && measureIssue.textContent==='The measure did not finish.',
-  'The timer must report failure without earlier data.');
- if(failures.length) throw new Error(failures.join('\n'));
+ const request=measureButton.press();
+ advanceTime((settings.wait_seconds+1)*1000);
+ answer({ok:true,json:async()=>({updated_at:fileAt,roots:[
+  {path:'/build',state:'ready',walked_at:fileAt,error:null}
+ ],failures:[]})});
+ await request;
+ if(measureButton.disabled || measureIssue.hidden || measureIssue.textContent!=='The measure did not finish.')
+  throw new Error('A late reply must leave the timeout visible.');
  console.log('PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """)
@@ -665,7 +431,7 @@ const measureButton={disabled:false,addEventListener:(key,run)=>{
  measureButton.press=()=>measureButton.disabled ? undefined : run({currentTarget:measureButton});
 }};
 const measureIssue={hidden:true,textContent:''};
-const elements={'measure-now':measureButton,'measure-failure':measureIssue};
+const elements={'measure-now':measureButton,'measure-failure':measureIssue,'sizes-missing':{}};
 document.getElementById=key=>elements[key] || {textContent:JSON.stringify(settingsText)};
 const localStorage={getItem:()=>null};
 """.replace("SETTINGS", json.dumps(SETTINGS))
@@ -693,15 +459,16 @@ const localStorage={getItem:()=>null};
         self.assertRegex(self.page_html(), r'id="cards">\s*<section[^>]+id="sessions"[^>]*></section>')
 
         def cells(limit: int) -> list[str]:
-            html = cast(str, self.run_page(f"sessionRows({json.dumps(SESSIONS)}, {KEEP}, {limit})"))
+            html = cast(str, self.run_page(f"sessionRows({json.dumps(SESSIONS)}, sessionsAtLeast({json.dumps(SESSIONS)}, {limit}))"))
             rows = cast(list[str], re.findall(r"<tr[^>]*>(.*?)</tr>", html))
-            return ["|".join(part for part in re.split(r"<[^>]+>", row) if part.strip()) for row in rows]
+            return ["|".join(part for part in re.split(r"<[^>]+>", row)
+                             if part.strip() and not part.endswith(" ago")) for row in rows]
 
         self.assertEqual(cells(0), ["fps|28 GiB|run, center-shot |(unsaved work)|2 folders|running", "lfo|7.0 GiB|—|ended",
-                                    "demo|1.0 GiB|&lt;scratch&gt;|running", "&lt;b&gt;|&lt; 256 MiB|—|—", "sdlc|—|—|running"])
+                                    "demo|1.0 GiB|&lt;scratch&gt;|running", "&lt;b&gt;|0 MiB|—|—", "sdlc|—|—|running"])
         self.assertEqual(cells(5 * GIB), ["fps|28 GiB|run, center-shot |(unsaved work)|2 folders|running",
                                           "lfo|7.0 GiB|—|ended", "3 smaller|1.0 GiB"])
-        html = cast(str, self.run_page(f"sessionRows({json.dumps(SESSIONS)}, {KEEP}, 0)"))
+        html = cast(str, self.run_page(f"sessionRows({json.dumps(SESSIONS)}, sessionsAtLeast({json.dumps(SESSIONS)}, 0))"))
         self.assertEqual(re.findall(r'<td class="held">(.*?)</td>', html), [
             '<div class="line"><span class="names">run, center-shot <span class="dim">(unsaved work)</span></span>'
             + '<span class="count">2 folders</span></div>',
@@ -711,10 +478,10 @@ const localStorage={getItem:()=>null};
             '<span class="dim">—</span>',
         ])
         self.assertEqual(re.findall(r'<i style="width:([0-9.]+)%">', html), ["100.0", "25.0", "3.6"])
-        self.assertEqual(re.findall(r'data-tip="([^"]*)"', cast(str, self.run_page(f"sessionRows({json.dumps(SESSIONS)}, {KEEP}, {5 * GIB})"))),
+        self.assertEqual(re.findall(r'data-tip="([^"]*)"', cast(str, self.run_page(f"sessionRows({json.dumps(SESSIONS)}, sessionsAtLeast({json.dumps(SESSIONS)}, {5 * GIB}))"))),
                          ["session:fps", "session:lfo", "smaller:sessions"])
-        self.assertEqual(self.run_page(f"[sessionRange({json.dumps(SESSIONS)}, {KEEP}), sizeLimitAt(0, {{min: 1, max: 2}})]"),
-                         [{"min": KEEP, "max": 28 * GIB}, 0])
+        self.assertEqual(self.run_page(f"[sessionRange({json.dumps(SESSIONS)}), sizeLimitAt(0, {{min: 1, max: 2}})]"),
+                         [{"min": GIB, "max": 28 * GIB}, 0])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_empty_folder_size_filter_keeps_the_other_row_and_resets_the_limit(self) -> None:
@@ -730,7 +497,6 @@ const failures=[];
 try{
  const card=document.createElement('section');document.body.append(card);
  const trees=TREES;
- data={keep_bytes:256*1024**2};
  const update=driveView(card);
  const showTree=tree=>update({mount:'/build',tree,total:100*GIB,used:tree.size,free:100*GIB-tree.size,floor:null});
  showTree(trees.empty);
@@ -772,9 +538,9 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         held: list[dict[str, object]] = [
             {"name": f"scratch/phase-review-{index:02d}/long-folder-name-for-the-layout-check",
              "task": "phase:disksdesign/1", "ended": index % 2 == 0} for index in range(40)]
-        measure = json.dumps({"state": "current", "sessions": {"root": "/session", "sessions": [
-            session("report", 28 * GIB, "running", held), session("other", 9 * GIB, "ended")]}}).encode()
-        reading = json.dumps({"measured_at": NOW, "render_seconds": 0.01, "keep_bytes": KEEP, "drives": []}).encode()
+        reading = json.dumps({"version": 2, "updated_at": NOW, "render_seconds": .01, "roots": [],
+                              "sessions": {"root": "/session", "sessions": [
+                                  session("report", 28 * GIB, "running", held), session("other", 9 * GIB, "ended")]}}).encode()
         probe = """
 async function checkSessionLayout() {
   const failures = [];
@@ -834,7 +600,8 @@ async function checkSessionLayout() {
 """
         page = self.page_html().replace("void pageRefresh.refresh();",
             "void pageRefresh.refresh().then(checkSessionLayout);" + probe)
-        page_bytes = page.replace("</body>", '<img hidden src="/complete"></body>').encode()
+        page_bytes = (page.replace("<body>", f"<body><script>Date.now = () => {NOW * 1000};</script>", 1)
+                      .replace("</body>", '<img hidden src="/complete"></body>').encode())
         results: list[object] = []
         complete = threading.Event()
 
@@ -842,7 +609,7 @@ async function checkSessionLayout() {
             def do_GET(self) -> None:
                 if self.path == "/":
                     body, mime = page_bytes, "text/html; charset=utf-8"
-                elif self.path.startswith("/disks.json?"):
+                elif self.path == "/sizes.json":
                     body, mime = reading, "application/json"
                 elif self.path == "/complete":
                     _ = complete.wait(test_hang_guard.TEST_HANG_GUARD_SECS)
@@ -864,10 +631,7 @@ async function checkSessionLayout() {
                     self.end_headers()
                     complete.set()
                 else:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    _ = self.wfile.write(measure)
+                    self.send_error(404)
 
             @override
             def log_message(self, format: str, *args: object) -> None:
@@ -899,27 +663,26 @@ async function checkSessionLayout() {
         result = cast(dict[str, object], self.run_drive("""
             const card = new Element();
             const update = sessionsView(card);
-            update(input.sessions, KEEP);
+            update(input.sessions);
             const slider = card.querySelector("input"), rows = () => card.querySelector("tbody").innerHTML.split("<tr").length - 1;
             const all = [rows(), card.querySelector("output").textContent];
             slider.value = "1000";
             slider.fire("input");
             const top = [rows(), card.querySelector("output").textContent];
-            update({...input.sessions, sessions: input.sessions.sessions.slice(1)}, KEEP);
+            update({...input.sessions, sessions: input.sessions.sessions.slice(1)});
             result = {writes: card.writes, sameSlider: card.querySelector("input") === slider, all, top,
                       after: [rows(), card.querySelector("output").textContent]};
             // Sessions that all fall below the measure's least folder leave no range; the filter shows every session.
-            update({...input.sessions, sessions: input.sessions.sessions.slice(3)}, KEEP);
+            update({...input.sessions, sessions: input.sessions.sessions.slice(3)});
             result.small = [rows(), card.querySelector("output").textContent, slider.disabled];
-            update({...input.sessions, sessions: []}, KEEP);
-            result.empty = card.innerHTML.includes("No session folders yet.");
+            update({...input.sessions, sessions: []});
+            result.empty = card.innerHTML.includes("No tracked session folders.");
         """, extra={"sessions": SESSIONS}))
         self.assertEqual(result, {"writes": 1, "sameSlider": True, "all": [5, "any size"], "top": [2, "28 GiB"],
                                   "after": [2, "7.0 GiB"], "small": [2, "any size", True], "empty": True})
 
     def test_session_rows_and_title_have_tooltips(self) -> None:
         result = cast(dict[str, str], self.run_drive("""
-            data = {keep_bytes: KEEP};
             sessionReport = input.sessions;
             sessionLimit = 5 * GIB;
             const text = html => html.replace(/<[/](dt|dd)>/g, "|").replace(/<[^>]+>/g, "");
@@ -931,205 +694,10 @@ async function checkSessionLayout() {
         self.assertEqual(result["smaller"], "3 smaller sessions|1.0 GiB|Each is below 5.0 GiB. Move the size filter to the left to show them.|")
         self.assertEqual(result["gone"], "")
 
-    def test_a_measure_starts_only_when_the_sizes_are_old_and_no_measure_runs(self) -> None:
-        launches: list[str] = []
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
-            folder = Path(directory)
-            self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock: launches.append("missing")).state, disks_page.MeasureStart.STARTED)
-            _ = (folder / disks_page.DATA_FILE).write_text(json.dumps({"measured_at": 900}))
-            self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock: launches.append("current")).state, disks_page.MeasureStart.CURRENT)
-            _ = (folder / disks_page.ACTIVE_FILE).write_text("1\n")
-            with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False):
-                self.assertIs(disks_page.start_measure(5000, lambda _generation, _lock: launches.append("running")).state, disks_page.MeasureStart.RUNNING)
-            self.assertIs(disks_page.start_measure(5000, lambda _generation, _lock: launches.append("old")).state, disks_page.MeasureStart.STARTED)
-            _ = (folder / disks_page.DATA_FILE).write_text("[]")
-            self.assertIsNone(disks_page.measured_at(folder))
-        self.assertEqual(launches, ["missing", "old"])
-
-    def test_a_forced_measure_starts_with_current_data_but_keeps_the_running_lock(self) -> None:
-        launches: list[str] = []
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
-            folder = Path(directory)
-            _ = (folder / disks_page.DATA_FILE).write_text(json.dumps({"measured_at": 900}))
-            self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock: launches.append("forced"), force=True).state,
-                          disks_page.MeasureStart.STARTED)
-            _ = (folder / disks_page.ACTIVE_FILE).write_text("1\n")
-            with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False):
-                self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock: launches.append("running"), force=True).state,
-                              disks_page.MeasureStart.RUNNING)
-        self.assertEqual(launches, ["forced"])
-
-    def test_a_measure_request_selects_the_published_or_active_generation(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
-            folder = Path(directory)
-            published = folder / disks_page.DATA_FILE
-            _ = published.write_text(json.dumps({"measured_at": 900, "generation": 7}))
-            launch = mock.Mock()
-            self.assertEqual(disks_page.start_measure(1000, launch),
-                             disks_page.MeasureRequest(disks_page.MeasureStart.CURRENT, 7))
-            with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False):
-                _ = (folder / disks_page.ACTIVE_FILE).write_text("8\n")
-                self.assertEqual(disks_page.start_measure(1000, launch, force=True),
-                                 disks_page.MeasureRequest(disks_page.MeasureStart.RUNNING, 8))
-            launch.assert_not_called()
-
-    def test_a_started_request_passes_its_lock_and_target_to_the_child(self) -> None:
-        child_code = """
-import subprocess
-import sys
-from pathlib import Path
-from scripts.disks import measure
-from scripts.disks.test_measure import settings, no_floors
-from scripts.lib import file_lock
-folder, generation, descriptor = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
-assert sys.stdin.read(1) == 'x'
-reservation = measure.MeasureReservation(generation, file_lock.ExclusiveLock(descriptor))
-raise SystemExit(measure.measure(settings(folder, str(folder)), floors=no_floors,
-    runner=lambda argv, timeout: subprocess.CompletedProcess(argv, 0, f'1\\t{folder}\\0', ''),
-    reservation=reservation))
-"""
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
-            folder = Path(directory)
-            _ = (folder / disks_page.DATA_FILE).write_text('{"generation":7}')
-            children: list[subprocess.Popen[str]] = []
-
-            def launch(generation: int, lock: file_lock.ExclusiveLock) -> None:
-                self.assertEqual(generation, 8)
-                self.assertEqual((folder / disks_page.ACTIVE_FILE).read_text(), "8\n")
-                with file_lock.exclusive(folder / disks_page.COORD_FILE, wait=False) as coordination:
-                    self.assertIs(coordination, file_lock.LockResult.BUSY)
-                children.append(subprocess.Popen(
-                    [sys.executable, "-c", child_code, str(folder), str(generation), str(lock.descriptor)],
-                    pass_fds=(lock.descriptor,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True))
-
-            try:
-                first = disks_page.start_measure(1000, launch, force=True)
-                self.assertEqual(first, disks_page.MeasureRequest(disks_page.MeasureStart.STARTED, 8))
-                self.assertEqual(json.loads((folder / disks_page.DATA_FILE).read_text()), {"generation": 7})
-                with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as held:
-                    self.assertIs(held, file_lock.LockResult.BUSY)
-                second = disks_page.start_measure(1000, launch, force=True)
-                self.assertEqual(second, disks_page.MeasureRequest(disks_page.MeasureStart.RUNNING, 8))
-                self.assertEqual(len(children), 1)
-            finally:
-                for child in children:
-                    output, error = child.communicate("x", timeout=10)
-                    self.assertEqual(child.returncode, 0, output + error)
-            self.assertEqual(json.loads((folder / disks_page.DATA_FILE).read_text())["generation"], 8)
-            self.assertFalse((folder / disks_page.ACTIVE_FILE).exists())
-            with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as released:
-                self.assertIs(released, file_lock.LockResult.ACQUIRED)
-
-    def test_a_stale_active_file_does_not_change_the_next_target(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
-            folder = Path(directory)
-            _ = (folder / disks_page.DATA_FILE).write_text('{"generation":7}')
-            _ = (folder / disks_page.ACTIVE_FILE).write_text("99\n")
-
-            def launch(generation: int, lock: file_lock.ExclusiveLock) -> None:
-                self.assertEqual(generation, 8)
-                self.assertEqual((folder / disks_page.ACTIVE_FILE).read_text(), "8\n")
-                with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as held:
-                    self.assertIs(held, file_lock.LockResult.BUSY)
-                self.assertGreaterEqual(lock.descriptor, 0)
-
-            self.assertEqual(disks_page.start_measure(1000, launch, force=True),
-                             disks_page.MeasureRequest(disks_page.MeasureStart.STARTED, 8))
-
-    def test_a_reaper_failure_keeps_the_child_lock_and_target(self) -> None:
-        child_code = """
-import sys
-from pathlib import Path
-from scripts.disks import disks_page
-from scripts.lib import file_lock
-folder, descriptor = Path(sys.argv[1]), int(sys.argv[2])
-assert sys.stdin.buffer.read(1) == b'x'
-with file_lock.exclusive(folder / disks_page.COORD_FILE):
-    (folder / disks_page.ACTIVE_FILE).unlink()
-    file_lock.ExclusiveLock(descriptor).release()
-"""
-        for failure in ("construct", "start"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory, \
-                    mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
-                folder = Path(directory)
-                _ = (folder / disks_page.DATA_FILE).write_text('{"generation":7}')
-                children: list[subprocess.Popen[bytes]] = []
-
-                def launch(_generation: int, lock: file_lock.ExclusiveLock) -> None:
-                    child = subprocess.Popen(
-                        [sys.executable, "-c", child_code, str(folder), str(lock.descriptor)],
-                        pass_fds=(lock.descriptor,), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE)
-                    children.append(child)
-                    disks_page.reap_measure(child)
-
-                start_reaper = mock.Mock(side_effect=RuntimeError("cannot start reaper"))
-                reaper = mock.Mock(start=start_reaper)
-                make_reaper = mock.Mock(return_value=reaper)
-                if failure == "construct":
-                    make_reaper.side_effect = RuntimeError("cannot construct reaper")
-                errors = io.StringIO()
-                try:
-                    with mock.patch("scripts.disks.disks_page.threading.Thread", make_reaper), redirect_stderr(errors):
-                        first = disks_page.start_measure(1000, launch, force=True)
-                    self.assertEqual(first, disks_page.MeasureRequest(disks_page.MeasureStart.STARTED, 8))
-                    self.assertIn(f"review-links disks reaper: cannot {failure} reaper", errors.getvalue())
-                    self.assertEqual((folder / disks_page.ACTIVE_FILE).read_text(), "8\n")
-                    with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as held:
-                        self.assertIs(held, file_lock.LockResult.BUSY)
-                    second = disks_page.start_measure(1000, launch, force=True)
-                    self.assertEqual(second, disks_page.MeasureRequest(disks_page.MeasureStart.RUNNING, 8))
-                    self.assertEqual(len(children), 1)
-                finally:
-                    for child in children:
-                        output, error = child.communicate(b"x", timeout=10)
-                        self.assertEqual(child.returncode, 0, (output + error).decode())
-                self.assertFalse((folder / disks_page.ACTIVE_FILE).exists())
-                with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as released:
-                    self.assertIs(released, file_lock.LockResult.ACQUIRED)
-
-    def test_a_launch_failure_keeps_a_stale_active_file_and_releases_the_lock(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
-            folder = Path(directory)
-            with mock.patch.object(disks_page, "REPOSITORY", folder / "missing"), self.assertRaises(FileNotFoundError):
-                _ = disks_page.start_measure(1000, force=True)
-            self.assertEqual((folder / disks_page.ACTIVE_FILE).read_text(), "1\n")
-            self.assertFalse((folder / disks_page.DATA_FILE).exists())
-            with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as held:
-                self.assertIs(held, file_lock.LockResult.ACQUIRED)
-            launch = mock.Mock()
-            self.assertEqual(disks_page.start_measure(1000, launch, force=True),
-                             disks_page.MeasureRequest(disks_page.MeasureStart.STARTED, 1))
-            launch.assert_called_once_with(1, mock.ANY)
-
-    def test_the_launcher_passes_the_reserved_descriptor_and_generation(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            lock = file_lock.take_exclusive(Path(directory) / disks_page.LOCK_FILE)
-            assert isinstance(lock, file_lock.ExclusiveLock)
-            collect_exit = mock.Mock()
-            start_collector = mock.Mock()
-            process = mock.Mock(wait=collect_exit)
-            collector = mock.Mock(start=start_collector)
-            try:
-                with mock.patch("scripts.disks.disks_page.subprocess.Popen", return_value=process) as launch, \
-                        mock.patch("scripts.disks.disks_page.threading.Thread", return_value=collector) as thread:
-                    disks_page.launch_measure(8, lock)
-                    launch.assert_called_once_with(
-                        [sys.executable, "-m", "scripts.disks.measure", "--generation", "8",
-                         "--lock-fd", str(lock.descriptor)], cwd=disks_page.REPOSITORY, stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                        pass_fds=(lock.descriptor,))
-                    thread.assert_called_once_with(target=collect_exit, name="disks-measure", daemon=True)
-                    start_collector.assert_called_once_with()
-            finally:
-                lock.release()
-
     def test_a_slider_step_a_toggle_and_new_data_keep_the_card_so_a_drag_goes_on(self) -> None:
         # The browser ends a drag when the slider it moves leaves the page.
         result = cast(dict[str, object], self.run_drive("""
             const card = new Element();
-            data = {keep_bytes: KEEP};
             const drive = {mount: "/build", tree: input.tree, total: 200 * GIB, used: 100 * GIB, free: 100 * GIB, floor: null};
             const update = driveView(card);
             update(drive);
@@ -1144,14 +712,14 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
             result = {writes: card.writes, sameSlider: card.querySelector("input") === slider, output: card.querySelector("output").textContent,
                       rows: [shut, afterToggle, rows()]};
         """))
-        self.assertEqual(result, {"writes": 1, "sameSlider": True, "output": "60 GiB", "rows": [4, 9, 7]})
+        self.assertEqual(result, {"writes": 1, "sameSlider": True, "output": "60 GiB", "rows": [3, 7, 6]})
 
     def test_open_rows_stay_open_across_a_reload_until_their_folder_is_gone(self) -> None:
         # The user, 11-16: "disks should start out collapsed and should remember it's collapse points as long as they are
         # still valid between data updates and page refreshes".
         load = """
             const card = new Element();
-            data = {keep_bytes: KEEP, drives: [{mount: "/build", tree: input.tree, total: 200 * GIB, used: 100 * GIB, free: 100 * GIB, floor: null}]};
+            data = {version: 2, drives: [{mount: "/build", tree: input.tree, total: 200 * GIB, used: 100 * GIB, free: 100 * GIB, floor: null}]};
             driveView(card)(data.drives[0]);
             const shown = () => [...card.querySelector("tbody").innerHTML.matchAll(/aria-expanded="true" data-path="([^"]*)"/g)].map(m => m[1]);
         """
@@ -1182,7 +750,6 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
         functions = html[html.index("const GIB ="):html.index("const updateSessions =")]
         fake = ("""
             const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
-            const KEEP = input.keep;
             class Element {
               constructor() { this.listeners = {}; this.parts = new Map(); this.html = ""; this.writes = 0; this.textContent = ""; this.value = ""; }
               set innerHTML(html) { this.html = html; this.writes += 1; this.parts.clear(); }
@@ -1207,7 +774,7 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
             _ = node_script.write_text(javascript, encoding="utf-8")
             completed = subprocess.run(
                 [executable, str(node_script)],
-                input=json.dumps({"tree": TREE, "settings": SETTINGS, "keep": KEEP, "storage": storage, **(extra or {})}),
+                input=json.dumps({"tree": TREE, "settings": SETTINGS, "storage": storage, **(extra or {})}),
                 text=True, capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False,
             )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
@@ -1215,7 +782,7 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
 
     def rows(self, limit: int, opened: list[str]) -> list[dict[str, object]]:
         return cast(list[dict[str, object]], self.run_page(
-            f"treeRows(data.tree, '/build', {{limit: {limit}, opened: new Set({json.dumps(opened)})}}, {KEEP})"))
+            f"treeRows(data.tree, '/build', {{limit: {limit}, opened: new Set({json.dumps(opened)})}})"))
 
     def page_html(self) -> str:
         """The published page, with the shared step tooltip code in place."""
@@ -1225,7 +792,7 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
     def run_page(self, expression: str) -> object:
         html = self.page_html()
         functions = html[html.index("const GIB ="):html.index("const settings =")]
-        javascript = functions + "\nconst data = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n" + (
+        javascript = functions + "\nconst data = JSON.parse(require('fs').readFileSync(0, 'utf8')); const settings = data.settings;\n" + (
             "process.stdout.write(JSON.stringify(" + expression + "));\n")
         executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
         result = subprocess.run([executable, "-e", javascript], input=json.dumps({"tree": TREE, "settings": SETTINGS}),

@@ -14412,68 +14412,78 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(result.get("state"), "saved")
         self.assertTrue(image_store.is_removed(picture))
 
-    def test_the_disks_measure_returns_its_state_and_sessions(self) -> None:
-        from scripts.disks import disks_page, sessions
+    def test_the_disks_measure_uses_the_configured_report_and_force(self) -> None:
+        from scripts.disks import measure
+        from scripts.disks.test_measure import FIXTURES
 
-        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
-        _ = self.enterContext(patch.object(disks_page, "output_folder", return_value=self.root / "disks"))
-        start = self.enterContext(patch.object(disks_page, "start_measure", return_value=disks_page.MeasureRequest(disks_page.MeasureStart.STARTED, 7)))
-        folders: sessions.SessionReport = {"root": "/session", "sessions": []}
-        _ = self.enterContext(patch.object(session_folder, "session_root", return_value=self.root))
-        _ = self.enterContext(patch.object(sessions, "session_report", return_value=folders))
-        _ = self.enterContext(patch.object(disks_page, "session_name_registry", return_value={}))
-        answer: dict[str, object] = {"state": "started", "target": 7, "sessions": folders, "staff_names": {}}
-        status, body = self.post("/disks/measure", "")
-        self.assertEqual((status, json.loads(body)), (200, answer))
-        self.assertEqual(start.call_count, 1)
-        start.assert_called_once_with(ANY, force=False)
-        self.assertNotEqual(self.post("/other/measure", "")[0], 200)
-        self.assertEqual(start.call_count, 1)
-        start.reset_mock()
-        status, body = self.post("/disks/measure", "force=1")
-        self.assertEqual((status, json.loads(body)), (200, answer))
-        start.assert_called_once_with(ANY, force=True)
-
-    def test_the_disks_measure_returns_its_state_when_sessions_are_unavailable(self) -> None:
-        from scripts.disks import disks_page, sessions
-
+        path = self.root.parent / "tonnage.json"
+        _ = shutil.copyfile(FIXTURES / "ready.json", path)
+        _ = write_config_fixture(conf.path("disks"),
+                                 f"output_folder={self.root / 'disks'}\ntonnage_file={path}\ncache_seconds=600\n")
+        report = measure.read_report(path)
+        fresh: measure.RewalkRequest = {"updated_at": report["updated_at"], "roots": [], "failures": []}
+        requested: measure.RewalkRequest = {"updated_at": report["updated_at"], "roots": [
+            {"path": "/build", "state": "ready", "walked_at": report["roots"][0]["walked_at"], "error": None},
+        ], "failures": []}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(disks_page, "output_folder", return_value=self.root / "disks"),
-              patch.object(disks_page, "start_measure", return_value=disks_page.MeasureRequest(
-                  disks_page.MeasureStart.STARTED, 7)),
+              patch("scripts.review_links.serve.time.time", return_value=report["updated_at"] + 60) as clock,
+              patch.object(measure, "rewalk", return_value=requested) as start):
+            status, body = self.post("/disks/measure", "")
+            self.assertEqual((status, json.loads(body)), (200, fresh))
+            self.assertNotEqual(self.post("/other/measure", "")[0], 200)
+            start.assert_not_called()
+            status, body = self.post("/disks/measure", "force=1")
+            self.assertEqual((status, json.loads(body)), (200, requested))
+            start.assert_called_once_with(report, conf.read("disks").whole("measure.timeout_seconds"))
+            clock.return_value = report["updated_at"] + 600
+            self.assertEqual(self.post("/disks/measure", "")[0], 200)
+            self.assertEqual(start.call_count, 2)
+
+    def test_the_disks_sizes_returns_the_report_when_sessions_are_unavailable(self) -> None:
+        from scripts.disks import measure, sessions
+        from scripts.disks.test_measure import FIXTURES
+
+        path = self.root.parent / "tonnage.json"
+        _ = write_config_fixture(conf.path("disks"), f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(disks_page, "session_name_registry", return_value={}),
-              patch.object(session_folder, "session_root", return_value=self.root),
+              patch.object(session_folder, "session_root", return_value=self.root) as session_root,
               patch.object(sessions, "session_report", side_effect=OSError("The sessions are unavailable."))):
-            status, response = self.post("/disks/measure", "")
-        self.assertEqual((status, json.loads(response)),
-                         (200, {"state": "started", "target": 7, "sessions": None, "staff_names": {}}))
-        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(disks_page, "output_folder", return_value=self.root / "disks"),
-              patch.object(disks_page, "start_measure", return_value=disks_page.MeasureRequest(
-                  disks_page.MeasureStart.STARTED, 7)),
-              patch.object(disks_page, "session_name_registry", return_value={}),
-              patch.object(session_folder, "session_root", return_value=None)):
-            status, response = self.post("/disks/measure", "")
-        self.assertEqual((status, json.loads(response)),
-                         (200, {"state": "started", "target": 7, "sessions": None, "staff_names": {}}))
+            self.assertEqual(self.head("/disks/sizes.json")[0], 404)
+            _ = path.write_text('{"version": 1}')
+            self.assertEqual(self.head("/disks/sizes.json")[0], 503)
+            _ = shutil.copyfile(FIXTURES / "completed.json", path)
+            report = measure.read_report(path)
+            for root in (self.root, None):
+                session_root.return_value = root
+                status, headers, response = self.head("/disks/sizes.json")
+                content = cast(dict[str, object], json.loads(response))
+                self.assertEqual((status, headers["cache-control"]), (200, "no-store"))
+                self.assertEqual(content.pop("sessions"), None)
+                self.assertEqual(content.pop("staff_names"), {})
+                self.assertIsInstance(content.pop("render_seconds"), float)
+                self.assertEqual(content, report)
+            self.assertEqual(self.head("/other/sizes.json")[0], 404)
 
     def test_the_disks_refresh_returns_the_role_color_for_a_new_session_folder(self) -> None:
-        from scripts.disks import disks_page, sessions
+        from scripts.disks import measure, sessions
+        from scripts.disks.test_measure import FIXTURES
 
         root = self.root.parent / "sessions"
         root.mkdir()
+        path = self.root.parent / "tonnage.json"
+        _ = shutil.copyfile(FIXTURES / "ready.json", path)
+        _ = write_config_fixture(conf.path("disks"), f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n")
+        report = measure.read_report(path)
         folders: sessions.SessionReport = {"root": str(root), "sessions": []}
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
-        _ = self.enterContext(patch.object(disks_page, "output_folder", return_value=self.root / "disks"))
-        _ = self.enterContext(patch.object(disks_page, "start_measure", return_value=disks_page.MeasureRequest(
-            disks_page.MeasureStart.CURRENT, 7)))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)})))
-        report = self.enterContext(patch.object(sessions, "session_report", return_value=folders))
+        session_report = self.enterContext(patch.object(sessions, "session_report", return_value=folders))
         scan = self.enterContext(patch.object(session_folder, "session_folders", wraps=session_folder.session_folders))
         snapshot = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())))
-        status, body = self.post("/disks/measure", "")
-        self.assertEqual((status, json.loads(body)),
-                         (200, {"state": "current", "target": 7, "sessions": folders, "staff_names": {}}))
+        status, _, body = self.head("/disks/sizes.json")
+        initial = cast(dict[str, object], json.loads(body))
+        self.assertEqual((status, initial["sessions"], initial["staff_names"]), (200, folders, {}))
 
         name = "report-impl-2"
         member = staff.StaffRow(staff.StaffId("worker-id"), "worker", "impl", staff.StaffRoot(),
@@ -14482,23 +14492,23 @@ addEventListener('DOMContentLoaded', async () => {
         path.mkdir()
         session_folder.write_record(path, {"owner": member.id, "session_id": member.current_session})
         snapshot.return_value = staff.StaffSnapshot((member,))
-        folders["sessions"].append({"name": name, "size": None, "state": "running", "held": []})
+        folders["sessions"].append({"name": name, "size": None, "measured_at": None, "state": "running", "held": []})
 
         scan.reset_mock()
-        status, body = self.post("/disks/measure", "")
+        status, _, body = self.head("/disks/sizes.json")
         answer = cast(dict[str, object], json.loads(body))
         self.assertEqual((status, answer["sessions"]), (200, folders))
         self.assertEqual(scan.call_count, 1)
-        report.assert_called_with(root, [(path, {"owner": member.id, "session_id": member.current_session})])
+        session_report.assert_called_with(root, [(path, {"owner": member.id, "session_id": member.current_session})], report)
         names = cast(dict[str, str], answer["staff_names"])
         span = ElementTree.fromstring(names[name])
         self.assertEqual((span.tag, span.text, span.get("data-color-text"), span.get("style")),
                          ("span", name, "role.worker", "color:#ff0404"))
 
         with patch.object(disks_page, "session_name_registry", side_effect=OSError("The staff names are unavailable.")):
-            status, body = self.post("/disks/measure", "")
-        self.assertEqual((status, json.loads(body)),
-                         (200, {"state": "current", "target": 7, "sessions": folders, "staff_names": None}))
+            status, _, body = self.head("/disks/sizes.json")
+        answer = cast(dict[str, object], json.loads(body))
+        self.assertEqual((status, answer["sessions"], answer["staff_names"]), (200, folders, None))
 
     def open_for_you_browser(self, *, from_navigation: bool = False) -> Callable[[str], None]:
         """Open the For you frame and return a browser assertion runner."""

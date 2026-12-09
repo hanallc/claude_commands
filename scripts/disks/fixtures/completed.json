@@ -1,0 +1,80 @@
+{
+  "version": 2,
+  "host": "natedev",
+  "updated_at": 1796750020,
+  "roots": [
+    {
+      "path": "/build",
+      "depth": 2,
+      "follow": "index",
+      "state": "ready",
+      "walked_at": 1796750020,
+      "error": null,
+      "folders": {
+        "/build": {
+          "bytes": 644245094400,
+          "measured_at": 1796750000
+        },
+        "/build/hana": {
+          "bytes": 193273528320,
+          "measured_at": 1796746300
+        },
+        "/build/cache": {
+          "bytes": 69793218560,
+          "measured_at": 1796749920
+        },
+        "/build/awaiting": {
+          "bytes": 0,
+          "measured_at": null
+        },
+        "/build/empty": {
+          "bytes": 0,
+          "measured_at": 1796750000
+        },
+        "/build/cargo": {
+          "bytes": 284541583360,
+          "measured_at": 1796750020
+        },
+        "/build/cargo/target": {
+          "bytes": 193273528320,
+          "measured_at": 1796750020
+        }
+      }
+    },
+    {
+      "path": "/session",
+      "depth": 1,
+      "follow": "measure",
+      "state": "ready",
+      "walked_at": 1796750000,
+      "error": null,
+      "folders": {
+        "/session": {
+          "bytes": 34359738368,
+          "measured_at": 1796750000
+        },
+        "/session/report": {
+          "bytes": 26843545600,
+          "measured_at": 1796750000
+        },
+        "/session/empty": {
+          "bytes": 0,
+          "measured_at": 1796750000
+        },
+        "/session/awaiting": {
+          "bytes": 0,
+          "measured_at": null
+        }
+      }
+    },
+    {
+      "path": "/archive",
+      "depth": 1,
+      "follow": "index",
+      "state": "error",
+      "walked_at": null,
+      "error": "The filesystem does not support file handles.",
+      "folders": {}
+    }
+  ]
+}

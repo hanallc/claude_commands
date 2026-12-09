@@ -41,7 +41,7 @@ from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, u
 STARTED_NS = time.time_ns()
 
 from scripts.accounts import moves
-from scripts.disks import disks_page, sessions
+from scripts.disks import disks_page, measure, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
 from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale
@@ -1815,6 +1815,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.send_error(405)
             return None
+        if self.is_disks_endpoint(disks_page.SIZES_NAME):
+            self.disks_sizes()
+            return None
         if route.path == f"/{change_page.CONSOLE_FOLDER}":
             self.redirect(f"/{change_page.CONSOLE_FOLDER}/" + (f"?{route.query}" if route.query else ""))
             return None
@@ -2454,7 +2457,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == CONSOLE_NEWS_PATH:
             self.news_post()
             return
-        if self.is_disks_measure():
+        if self.is_disks_endpoint(disks_page.MEASURE_NAME):
             self.disks_measure_post()
             return
         try:
@@ -5059,26 +5062,44 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         self.json_response(200, {"new": list(fresh)})
 
-    def is_disks_measure(self) -> bool:
-        """Whether the request posts to the measure name beside the Disks page."""
-        path = urlsplit(self.path).path
-        if not path.endswith("/" + disks_page.MEASURE_NAME):
+    def is_disks_endpoint(self, name: str) -> bool:
+        """Match an endpoint beside the Disks page."""
+        path = unquote(urlsplit(self.path).path)
+        if not path.endswith("/" + name):
             return False
         try:
-            return path == disks_page.measure_path(cast(ReviewLinksServer, self.server).root)
+            return path == disks_page.data_path(cast(ReviewLinksServer, self.server).root, name)
         except (OSError, ValueError) as error:
             print(f"review-links disks: {error}", file=sys.stderr)
             return False
 
     def disks_measure_post(self) -> None:
-        """Start a measure and return its state, the current sessions and the staff names."""
-        now = time.time()
+        """Request a new walk of each reported root."""
         try:
             length = int(self.headers.get("Content-Length", "0"))
             fields = parse_qs(self.rfile.read(length).decode("utf-8"))
-            started = disks_page.start_measure(now, force=fields.get("force") == ["1"])
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            settings = conf.read("disks")
+            report = measure.configured_report(settings)
+            request: measure.RewalkRequest
+            if fields.get("force") == ["1"] or time.time() - report["updated_at"] >= settings.whole("cache_seconds"):
+                request = measure.rewalk(report, settings.whole("measure.timeout_seconds"))
+            else:
+                request = {"updated_at": report["updated_at"], "roots": [], "failures": []}
+        except (OSError, ValueError) as error:
             self.browser_failure(503, "The measure could not start.", error)
+            return
+        self.json_response(200, request)
+
+    def disks_sizes(self) -> None:
+        """Return one size report and the session rows that use its samples."""
+        started = time.perf_counter()
+        try:
+            report = measure.configured_report(conf.read("disks"))
+        except FileNotFoundError:
+            self.json_response(404, {"reason": "The size report is not available."})
+            return
+        except (OSError, ValueError) as error:
+            self.browser_failure(503, "The size report could not be read.", error)
             return
         found: list[session_folder.SessionFolder] = []
         folders: sessions.SessionReport | None = None
@@ -5086,7 +5107,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             root = session_folder.session_root()
             if root is not None:
                 found = session_folder.session_folders(root)
-                folders = sessions.session_report(root, found)
+                folders = sessions.session_report(root, found, report)
         except (OSError, ValueError) as error:
             print(f"review-links disks sessions: {error}", file=sys.stderr)
         try:
@@ -5094,8 +5115,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, ValueError) as error:
             print(f"review-links disks staff names: {error}", file=sys.stderr)
             names = None
-        self.json_response(200, {"state": started.state.value, "target": started.target, "sessions": folders,
-                                 "staff_names": names})
+        self.json_response(200, {**report, "sessions": folders, "staff_names": names,
+                                 "render_seconds": time.perf_counter() - started})
 
     def browser_failure(self, status: int, reason: str, error: Exception) -> None:
         print(f"review-links browser answer: {error}", file=sys.stderr)

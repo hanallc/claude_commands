@@ -6,8 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePath
 from typing import Literal, TypedDict
 
-from scripts.disks import measure
-from scripts.disks.measure import DisksData, Mount
+from scripts.disks.measure import SizeReport, SizeSample
 from scripts.lib import scratch, session_folder
 from scripts.message import session_records
 
@@ -24,6 +23,7 @@ class HeldFolder(TypedDict):
 class SessionRow(TypedDict):
     name: str
     size: int | None
+    measured_at: int | None
     held: list[HeldFolder]
     state: State
 
@@ -52,19 +52,24 @@ def held_folders(folder: Path, holds: Mapping[str, scratch.Hold]) -> list[HeldFo
                   key=lambda held: held["name"])
 
 
-def read_sessions(root: Path, folders: Sequence[session_folder.SessionFolder], data: DisksData | None,
-                  holds: Mapping[str, scratch.Hold], mounts: Sequence[Mount], state: Callable[[str], State]) -> SessionReport:
+def read_sessions(root: Path, folders: Sequence[session_folder.SessionFolder], report: SizeReport,
+                  holds: Mapping[str, scratch.Hold], state: Callable[[str], State]) -> SessionReport:
     """Each session folder under root, largest first, with its held folders and whether its session runs."""
+    samples: dict[str, SizeSample] = {}
+    session_prefix = str(root).rstrip("/") + "/"
+    for tracked in sorted(report["roots"], key=lambda tracked: len(tracked["path"])):
+        samples.update((path, sample) for path, sample in tracked["folders"].items() if path.startswith(session_prefix))
     rows: list[SessionRow] = []
     for folder, record in folders:
-        rows.append({"name": folder.name, "size": measure.tree_size(data, measure.drive_path(folder, mounts)),
-                     "held": held_folders(folder, holds),
+        sample = samples.get(str(folder))
+        rows.append({"name": folder.name, "size": sample["bytes"] if sample else None,
+                     "measured_at": sample["measured_at"] if sample else None, "held": held_folders(folder, holds),
                      "state": state(record["session_id"]) if record and record["session_id"] else "unknown"})
     rows.sort(key=lambda row: (-(row["size"] or 0), row["name"]))
     return {"root": str(root), "sessions": rows}
 
 
-def session_report(root: Path, folders: Sequence[session_folder.SessionFolder]) -> SessionReport:
+def session_report(root: Path, folders: Sequence[session_folder.SessionFolder], report: SizeReport) -> SessionReport:
     """The report of the session folders that one read of root found."""
-    return read_sessions(root, folders, measure.read_data(), scratch.holds(), measure.read_mounts(),
+    return read_sessions(root, folders, report, scratch.holds(),
                          session_states(session_records.read_registry()))

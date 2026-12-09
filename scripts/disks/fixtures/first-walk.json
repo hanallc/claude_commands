@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "host": "natedev",
+  "updated_at": 1796749996,
+  "roots": [
+    {
+      "path": "/build",
+      "depth": 2,
+      "follow": "index",
+      "state": "walking",
+      "walked_at": null,
+      "error": null,
+      "folders": {
+        "/build": {
+          "bytes": 0,
+          "measured_at": null
+        }
+      }
+    }
+  ]
+}
