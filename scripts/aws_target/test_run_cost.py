@@ -127,7 +127,7 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
         self.assertEqual(pricing.expected_usd(Decimal('0.36'), 'c7a.4xlarge', home), Decimal('0.12'))
         self.assertEqual(pricing.expected_usd(Decimal('0.72'), 'c7a.8xlarge', home), Decimal('0.12'))
 
-    def test_latest_expiry_keeps_a_type_within_the_median_limit_eligible(self) -> None:
+    def test_latest_expiry_excludes_only_its_type_region_and_mode(self) -> None:
         self.configure_gate('max_gate_minutes=20\n')
         values = conf.read(self.root / 'cloud_gate.conf')
         home, mode = 'us-east-2', 'test-affected'
@@ -153,7 +153,8 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
         self.assertLess(pricing.expected_usd(Decimal('.2'), small.instance_type, home),
                         pricing.expected_usd(Decimal('.6'), large.instance_type, home))
         eligible = run_cost.gate_variant_eligibility(variants, evidence, mode, max_gate_minutes=20)
-        self.assertEqual(eligible.variants, variants)
+        self.assertEqual(eligible.variants, (large,))
+        self.assertEqual(eligible.expired_types, frozenset({(small.instance_type, home)}))
         self.assertEqual(eligible.slow_box_seconds, {})
         self.assertEqual(evidence.median_box_seconds(small.instance_type, home, (mode,)), Decimal(1170))
         self.assertEqual(evidence.median_box_seconds(large.instance_type, home, (mode,)), Decimal(600))
@@ -164,11 +165,26 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
                          variants)
         unmatched = run_cost.run_evidence((expired,), start, end, home)
         self.assertEqual(unmatched.median_box_seconds(small.instance_type, home, (mode,)), run_cost.NoBoxTimeMeasurement())
-        self.assertEqual(run_cost.gate_variant_eligibility(variants, unmatched, mode, max_gate_minutes=20).variants,
-                         variants)
+        self.assertEqual(run_cost.gate_variant_eligibility(variants, unmatched, mode, max_gate_minutes=20).variants, (large,))
         history = run_cost.read_gate_run_history(book, start, end, home)
         self.assertEqual(history.evidence.median_box_seconds(small.instance_type, home, (mode,)), Decimal(1170))
         self.assertEqual([run.instance_type for run in history.report.runs], [large.instance_type])
+
+    def test_finish_after_expiry_restores_eligibility(self) -> None:
+        region, size, mode = 'us-east-2', 'c7a.4xlarge', 'gate'
+        variant = run_cost.GateLaunchVariant(region, size, 'subnet-fixture', 'zone-a')
+        launch: dict[str, object] = {'time': 1030, 'attempt': 'first', 'instance_type': size,
+                                    'result': 'launched', 'mode': mode, 'region': region}
+        expiry = {**launch, 'time': 2200, 'result': run_cost.EXPIRED_RESULT}
+        next_launch = {**launch, 'time': 2300, 'attempt': 'next'}
+        finish = {**next_launch, 'time': 3200, 'result': 'finished', 'gate_s': 800}
+        start, end = datetime.fromtimestamp(0, UTC), datetime.fromtimestamp(4000, UTC)
+        for completed, expected in (((), ()), ((finish,), (variant,))):
+            with self.subTest(expected=expected):
+                # The expiry can appear after the finish in the log.
+                evidence = run_cost.run_evidence((launch, next_launch, *completed, expiry), start, end, region)
+                eligible = run_cost.gate_variant_eligibility((variant,), evidence, mode, max_gate_minutes=20)
+                self.assertEqual(eligible.variants, expected)
 
     def test_expiry_from_a_launch_before_the_window_keeps_a_slow_type_ineligible(self) -> None:
         self.configure_gate('max_gate_minutes=20\n')
@@ -196,6 +212,7 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
         eligible = run_cost.gate_variant_eligibility((small, large), evidence, mode,
                                                     max_gate_minutes=values.whole('max_gate_minutes'))
         self.assertEqual(eligible.variants, (large,))
+        self.assertEqual(eligible.expired_types, frozenset())
         self.assertEqual(eligible.slow_box_seconds, {(small.instance_type, region): Decimal(1225)})
 
     def test_placement_history_reuses_decoded_rows_and_pairs_a_late_launch(self) -> None:
@@ -212,13 +229,14 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
         with patch.object(json, 'loads', wraps=json.loads) as decode:
             unmatched = run_cost.read_placement_run_history(self.state, now, values, policy, home)
             self.assertEqual(decode.call_count, 1)
-            self.assertEqual(unmatched.run_history.evidence.by_region, {})
+            self.assertIn((size, home, mode), unmatched.run_history.evidence.latest_expiries)
             with path.open('a') as stream:
                 _ = stream.write(json.dumps(launch) + '\n')
             matched = run_cost.read_placement_run_history(self.state, now, values, policy, home)
             self.assertEqual(decode.call_count, 2)
             self.assertEqual(matched.run_history.evidence.launched, {})
-            self.assertEqual(matched.run_history.evidence.by_region, {(size, region, mode): [Decimal(300)]})
+            self.assertEqual(matched.run_history.evidence.latest_expiries,
+                             {(size, region, mode): run_cost.ExpiredGateRun(Decimal(start + 245), Decimal(300))})
             self.assertEqual(run_cost.read_placement_run_history(self.state, now + 1, values, policy, home), matched)
             self.assertEqual(decode.call_count, 2)
 
@@ -228,33 +246,33 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
         home, size = 'us-east-2', 'c7a.4xlarge'
         start = 1_800_000_000
         days = 86400 * policy.whole('run_cost_days')
-        launch: dict[str, object] = {'attempt': 'kept', 'time': start, 'instance_type': size,
-                                     'mode': 'gate', 'result': 'launched'}
-        expiry = {**launch, 'time': start + 100, 'result': run_cost.EXPIRED_RESULT}
-        _ = ledger.CostLedger(self.state).launch_history_path.write_text(''.join(
-            json.dumps(row) + '\n' for row in (launch, expiry)))
+        expiry: dict[str, object] = {'attempt': 'kept', 'time': start + 100, 'instance_type': size,
+                                    'mode': 'gate', 'result': run_cost.EXPIRED_RESULT}
+        _ = ledger.CostLedger(self.state).launch_history_path.write_text(json.dumps(expiry) + '\n')
         first = run_cost.read_placement_run_history(self.state, start + 200, values, policy, home).run_history
-        self.assertEqual(first.evidence.by_region, {(size, home, 'gate'): [Decimal(100)]})
+        self.assertIn((size, home, 'gate'), first.evidence.latest_expiries)
         later = run_cost.read_placement_run_history(self.state, start + 300, values, policy, home).run_history
         self.assertIs(later, first)
         gone = run_cost.read_placement_run_history(self.state, start + 101 + days, values, policy, home).run_history
         self.assertIsNot(gone, first)
-        self.assertEqual(gone.evidence.by_region, {})
+        self.assertEqual(gone.evidence.latest_expiries, {})
 
     def test_placement_history_reindexes_a_rewritten_journal(self) -> None:
         self.configure_gate('max_gate_minutes=20\n')
         values, policy = conf.read(self.root / 'cloud_gate.conf'), conf.read(self.settings)
         home, size = 'us-east-2', 'c7a.4xlarge'
-        launch: dict[str, object] = {'attempt': 'first', 'time': 100, 'instance_type': size,
-                                     'mode': 'gate', 'result': 'launched'}
+        expiry: dict[str, object] = {'attempt': 'first', 'time': 100, 'instance_type': size,
+                                    'mode': 'gate', 'result': run_cost.EXPIRED_RESULT}
         path = ledger.CostLedger(self.state).launch_history_path
-        _ = path.write_text(json.dumps(launch) + '\n')
+        _ = path.write_text(json.dumps(expiry) + '\n')
         first = run_cost.read_placement_run_history(self.state, 600, values, policy, home)
-        self.assertEqual(first.run_history.evidence.launched, {(size, home, 'gate'): 1})
-        replacement = {**launch, 'attempt': 'replacement', 'time': 200, 'instance_type': 'c7a.8xlarge'}
+        self.assertIn((size, home, 'gate'), first.run_history.evidence.latest_expiries)
+        replacement = {**expiry, 'attempt': 'replacement', 'time': 200, 'instance_type': 'c7a.8xlarge'}
         _ = path.write_text(json.dumps(replacement) + '\n')
         replaced = run_cost.read_placement_run_history(self.state, 600, values, policy, home)
-        self.assertEqual(replaced.run_history.evidence.launched, {('c7a.8xlarge', home, 'gate'): 1})
+        self.assertEqual(replaced.run_history.evidence.latest_expiries,
+                         {('c7a.8xlarge', home, 'gate'):
+                          run_cost.ExpiredGateRun(Decimal(200), run_cost.NoBoxTimeMeasurement())})
 
     def test_break_even_uses_measured_box_times(self) -> None:
         small = run_cost.GateRunEstimate('c7a.4xlarge', Decimal('0.6'), Decimal(10), Decimal('0.10'))

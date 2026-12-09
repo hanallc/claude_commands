@@ -186,7 +186,7 @@ class RegionalLiveSpotRead:
 
 
 SPOT_INTERRUPTION_CODES = frozenset(('Server.SpotInstanceTermination', 'Server.SpotInstanceShutdown'))
-NO_GATE_RUN_TIME_VARIANT = 'Every gate variant has a median box time above max_gate_minutes'
+NO_GATE_RUN_TIME_VARIANT = 'Every gate variant has a recent expiry or a median box time above max_gate_minutes'
 # The downloaded box result; outcome.json names this file and holds no second copy.
 RESULT_FILE = 'remote-result.json'
 GATE_REQUEST_EXPIRED_BEFORE_LAUNCH = 'The gate request expired before launch'
@@ -1554,7 +1554,7 @@ class GateWorker:
 
         A type with fewer than min_runs_per_instance_type finished runs of this kind in run_cost_days comes first, so
         each type gets run evidence. A run outside the daily limit keeps the price order.
-        Skip variants with a median box time above max_gate_minutes."""
+        Skip variants with a latest expiry or a median box time above max_gate_minutes."""
         values = settings()
         types = default_gate_types(values)
         def type_rank(variant: GateLaunchVariant) -> int:
@@ -1578,6 +1578,8 @@ class GateWorker:
                 eligible.append(variant)
             elif deferred_cooldowns is not None:
                 deferred_cooldowns.append(variant)
+        for size, region in sorted(eligibility.expired_types):
+            print(f'Cloud gate skips {size} in {region}: its latest run expired without a final result.', flush=True)
         for (size, region), box in sorted(eligibility.slow_box_seconds.items()):
             print(f'Cloud gate skips {size} in {region}: its median gate time {run_cost.median_run_time([box])} '
                   + f'is above max_gate_minutes={cap}.', flush=True)

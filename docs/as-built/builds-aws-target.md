@@ -1235,9 +1235,9 @@ An uncertain earlier send uses the saved token to find the instance.
 Placement skips a type and region when the median box time, including boot, exceeds `max_gate_minutes=20`.
 The user, 2026-11-14: a slow type costs more gate time than its lower price saves.
 The median uses the type's runs in that region, or its runs in all regions when the region has none.
-Placement can try a type without run history.
-The worker writes an `expired` launch history row when a box expires without a final result.
-Placement includes the time from launch to expiry in the median box time.
+Placement can try a type without run history.A box that expires without a final result writes an `expired` launch history row.
+Placement skips a type, region, and mode if its latest outcome in the history window is an expiry.
+A later finish restores eligibility when the median box time meets the limit.
 Pricing and reports use measured box times from launch to finish or expiry.
 The run window includes a finish or expiry even when its launch is before the window.
 The break-even report and the run table use the same run history for each page.
