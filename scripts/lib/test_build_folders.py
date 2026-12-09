@@ -260,7 +260,7 @@ class FolderFormTests(unittest.TestCase):
               folders.mark_test_run_folder(outer_run), conf_fixture.host_account_home(self.root),
               mock.patch.object(folder_publication, "live_build_root", return_value=live),
               mock.patch.object(folder_publication, "private_publication_tree",
-                                side_effect=lambda path: outer_run if path == outer_run else None)):
+                                side_effect={outer_run: outer_run}.get)):
             _ = os.environ.pop("CONF_DIR")
             with folders.temporary_build_folder(suite) as suite_path:
                 module = folders.BuildFolderSpec(kind="tool", parent=suite_path, purpose="m0001", suffix_length=0)
@@ -1843,11 +1843,20 @@ for path in (original, staged, original.parent, staged / "child"):
             _ = (protected / "hidden" / "1.keep").write_text("protected\n")
         (root / "source-link").symlink_to(hanadocs)
         (copy.path.parent.parent / "unit-link").symlink_to(hanadocs)
-        (copy.path.parent / "2").symlink_to(hanadocs)
+        copy_link = copy.path.with_name("2")
+        copy_link.symlink_to(hanadocs)
         _ = (copy.path.parent / "2.keep").write_text("copy link\n")
         (copy.path.parent / "3").mkdir()
         (copy.path.parent / "3.keep").symlink_to(hanadocs / "hidden" / "1.keep")
         original_stat, original_open = os.stat, os.open
+        unit_directory = copy_link.parent.stat()
+
+        def is_copy_link(path: int | str | Path, dir_fd: int | None) -> bool:
+            if isinstance(path, int):
+                return False
+            checked = Path(path)
+            return checked == copy_link or (checked.parts == (copy_link.name,) and dir_fd is not None
+                                            and os.path.samestat(os.fstat(dir_fd), unit_directory))
 
         def verify_path(path: int | str | Path) -> None:
             if isinstance(path, int):
@@ -1859,13 +1868,13 @@ for path in (original, staged, original.parent, staged / "child"):
         def guarded_stat(path: int | str | Path, *, dir_fd: int | None = None,
                          follow_symlinks: bool = True) -> os.stat_result:
             verify_path(path)
-            if path == "2":
+            if is_copy_link(path, dir_fd):
                 self.assertFalse(follow_symlinks)
             return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
         def guarded_open(path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
             verify_path(path)
-            self.assertNotEqual(path, "2")
+            self.assertFalse(is_copy_link(path, dir_fd))
             return original_open(path, flags, mode, dir_fd=dir_fd)
 
         with (mock.patch.object(os, "stat", side_effect=guarded_stat),
