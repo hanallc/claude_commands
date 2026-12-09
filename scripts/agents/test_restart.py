@@ -1114,8 +1114,9 @@ class MixedRestartTests(ShutdownTestCase):
                     prepared = session_folder.claude_launch(launch[program + 1:])
                     launches.append(pane)
                     start(pane, ["claude", *prepared.arguments])
-                elif tokens[0] == "eval":
-                    _, setup, assignments = tokens[1].rpartition(" && export ")
+                elif tokens[0] == ".":
+                    script = Path(tokens[1]).read_text(encoding="utf-8")
+                    _, setup, assignments = script.rstrip("\n").rpartition(" && export ")
                     if setup:
                         shell_env[pane] = dict(value.split("=", 1) for value in shlex.split(assignments))
             elif action == ["agent", "start"]:

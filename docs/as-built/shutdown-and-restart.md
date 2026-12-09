@@ -493,6 +493,15 @@ Each detached `stay` command holds a session lock from the start of its check un
 A second `stay` command for the same session can confirm its own failure ID without reporting an early exit.
 
 Retirement, checkout moves, running-session attach, and nix-shell healing use this API.
+Each staff member can hold a set of duties. See `staff-accessors.md` for the duty names.
+`agents duty list` prints the holder's name and staff ID for each duty. It prints `no holder` for an unassigned duty.
+`agents duty move DUTY --to STAFF` moves the selected duty in one staff write.
+Supply the staff ID or unique name of an active unit, showrunner, or producer. An exited member cannot receive duties.
+Use `agents retire NAME --duty-to STAFF` to retire a holder.
+Without `--duty-to`, retirement names the duties, lists eligible staff, and gives the command to run.
+Retirement moves all duties to `STAFF` before it continues. A retry after all moves can omit `--duty-to`.
+For producer retirement, `--to PRODUCER` selects the recipient of open List items.
+
 Retirement reads process facts on the worktree host.
 Active retirement saves the pane address and terminal ID in a cleanup journal before it removes the staff rows.
 Before active unit retirement removes the staff rows, it moves the unit's List items in every state to its showrunner.
@@ -536,7 +545,7 @@ It checks the branch tips for each old record and keeps the Git refs and folders
 A failed check keeps the showrunner and names the old unit.
 The staff writer removes the showrunner and its direct workers in the same transaction that records the cleanup receipt.
 The receipt records the session host. The command refuses if it cannot identify the host.
-Before any staff write, the session host checks the live process in each pane.
+Before removing the staff rows, the session host checks the live process in each pane.
 For a worker, the publication must match the live process PID and start.
 If ownership is unclear, the command names the panes to close before retirement can proceed.
 The journal saves each proved terminal ID, shell identity, and original publication.

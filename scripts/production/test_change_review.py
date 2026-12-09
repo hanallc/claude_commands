@@ -123,11 +123,12 @@ def setUpModule() -> None:
     unittest.enterModuleContext(accepting_console_text())
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(folder / "notify")}))
     _ = unittest.enterModuleContext(mock.patch.object(sys.modules[__name__], "PRODUCTION", home / DEMO_DOC))
-    _ = fixture_member("showrunner", name="fixture")
+    fallback = fixture_member("showrunner", name="fixture")
     _ = fixture_member("showrunner", name="demo", runtime_id=DEMO_ID,
                        doc=staff.LiveDoc(remote.local_machine(), PRODUCTION))
     register_list_keeper()
-    _ = (folder / "config" / "console.conf").write_text(f"page.list.owner={KEEPER_ID}\n")
+    _ = (folder / "config" / "console.conf").write_text(
+        f"page.list.owner={KEEPER_ID}\nowner.default={fallback.id}\n")
     _ = unittest.enterModuleContext(mock.patch.object(showrunners, "timer_docs", return_value={}))
 
 
@@ -894,6 +895,19 @@ class ProducerWriterTests(ProducerFixture):
                     self.assertEqual(reviewed.get(change_review.IMAGE, ""), identity if linked else "")
                     self.assertEqual(bool(image_store.change_image(root, identity)), linked)
                     self.assertEqual((root / image_store.CHANGE_FOLDER / identity).exists(), linked)
+
+    def test_a_delivery_record_entry_is_text_only(self) -> None:
+        record_entry = change_review.parse(f"Record work | Read the commits | The change | item L12 | {change_review.RECORD_CELL}")
+        assert isinstance(record_entry, Visible)
+        self.assertTrue(record_entry.from_record)
+        written, = change_review.append_rows(self.listing, [record_entry], date(2026, 12, 9), "", self.doc,
+                                             producers=[self.unit.id], record=staff.snapshot())
+        self.assertIn("Record work", written)
+        with self.assertRaises(change_review.ChangeReviewError):
+            _ = change_review.append_rows(self.listing, [Visible("Unit work", "Read", "Proof")], date(2026, 12, 9), "",
+                                          self.doc, producers=[self.unit.id], record=staff.snapshot())
+        message = f"work\n\n{change_review.TRAILER}: Unit work | Read | Proof | {change_review.RECORD_CELL}\n"
+        self.assertIn("only a delivery record", change_review.problem("work", message, ("a.py",)))
 
     def test_verdict_reports_failed_image_cleanup_after_the_write(self) -> None:
         shot = self.root / "shot.png"
