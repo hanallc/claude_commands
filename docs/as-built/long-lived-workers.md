@@ -541,7 +541,7 @@ The [account design](accounts.md) defines the selected workers account and its a
 Both machines resolve this selection through `role_map.py`.
 The selected account is separate from a worker's thread and role.
 Account moves preserve the thread while the native worker operation changes its home.
-Claude assignment fallback does not replace the selected Codex account.
+A move to Claude keeps the selected Codex account.
 
 ### Launchers
 

@@ -2477,6 +2477,26 @@ def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class PauseRelayTranscriptReceipt:
+    session: str
+    notice: str
+    owner_pid: int
+    owner_start: str
+
+    def matches(self, record: dict[str, object]) -> bool:
+        match record:
+            case {"type": "attachment", "sessionId": str(session), "attachment": {
+                "type": "queued_command", "commandMode": "prompt", "isMeta": True,
+                "origin": {"kind": "peer", "name": "relay/shutdown", "body": str(body),
+                           "verifiedPeerPid": int(pid), "verifiedPeerProcStart": str(started)},
+            }}:
+                return (session == self.session and pid == self.owner_pid and started == self.owner_start
+                        and body.startswith(review_hold.PAUSE_CONTINUATION) and self.notice in body.splitlines())
+            case _:
+                return False
+
+
 def _director_receipt_in_record(record: dict[str, object], text: str) -> bool:
     match record:
         case {"type": "attachment", "attachment": {
@@ -2498,6 +2518,15 @@ class DirectorScanIncomplete(Enum):
 
 
 def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool | DirectorScanIncomplete | Exception:
+    def matches(record: dict[str, object]) -> bool:
+        return _director_receipt_in_record(record, receipt["text"])
+
+    return _scan_relay_transcript(receipt["session"], matches)
+
+
+def _scan_relay_transcript(
+    session: str, matches: Callable[[dict[str, object]], bool],
+) -> bool | DirectorScanIncomplete | Exception:
     """Return a match, a miss with its completeness, or the first scan error."""
     from scripts.production import worker_admission
 
@@ -2511,7 +2540,7 @@ def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool 
         for config in configs:
             operation_deadline.check()
             try:
-                with closing(transcripts.claude_transcript_candidates(config, receipt["session"])) as candidates:
+                with closing(transcripts.claude_transcript_candidates(config, session)) as candidates:
                     for candidate in candidates:
                         for source in (candidate, candidate.with_suffix(".jsonl.zst")):
                             operation_deadline.check()
@@ -2545,7 +2574,7 @@ def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool 
                                         continue
                                     for record in worker_admission.transcript_stream_records(stream):
                                         operation_deadline.check()
-                                        if isinstance(record, dict) and _director_receipt_in_record(record, receipt["text"]):
+                                        if isinstance(record, dict) and matches(record):
                                             matched = True
                                             return True
                                         if isinstance(record, worker_admission.TornTranscriptRecord):
@@ -2566,6 +2595,33 @@ def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool 
     if first_error is not None:
         return first_error
     return DirectorScanIncomplete.MISS if incomplete else False
+
+
+def recover_pause_relay(files: review_hold.PauseFiles) -> bool:
+    """Record acceptance only when the saved relay and pause notice match."""
+    key = files.continuation_key
+    state = read_key_states().get(key, {"last": {}})
+    if state.get("once_accepted") or state.get("once_confirmed") or not files.sealed_path.is_file():
+        return False
+    for address, attempt in pending_deliveries(state).items():
+        claim = attempt.get("postmaster")
+        target = attempt.get("recipient")
+        if (claim is None or claim["stage"] != "relay-unconfirmed" or not attempt.get("once_per_key")
+                or target is None or target["kind"] == "relay-process" or target["machine"] != machine()
+                or address not in (f"session:{target['conversation']}", staff_queue_key(files.identity))
+                or (target["kind"] == "staff" and target.get("staff_id") != files.identity)):
+            continue
+        proof = PauseRelayTranscriptReceipt(target["conversation"], f"{review_hold.PAUSE_FILE_NOTICE}{files.sealed_path}.",
+                                            claim["owner_pid"], claim["owner_start"])
+        with operation_deadline.within(time.monotonic() + delivery_timeout()):
+            confirmed = _scan_relay_transcript(proof.session, proof.matches)
+        if confirmed is True:
+            with key_states(require_readable=True) as states:
+                current = states.get(key, {"last": {}})
+                if pending_deliveries(current).get(address) == attempt:
+                    _ = resolve_postmaster_claim(states, key, address, claim, "delivered")
+                    return isinstance(postmaster_claim(states, key, address), RepeatAccepted)
+    return False
 
 
 def relay_refusal_path(entry_id: str) -> Path:
@@ -6926,6 +6982,9 @@ def once_relay_status(key: str, *, require_readable: bool = False, receipt_query
                       director: tuple[str, staff.StaffId | review_hold.NoDirectorBatchOwner, KeyState] | None = None,
                       director_kind: staff.Kind | None = None,
                       completion: ExitStack | None = None) -> ClaimGranted | RepeatAccepted | RepeatPending:
+    files = review_hold.PauseFiles.for_key(key)
+    if files is not None and key == files.continuation_key and recover_pause_relay(files):
+        return RepeatAccepted(ONCE_ACCEPTED)
     scanned: dict[str, tuple[PendingDelivery, bool | Exception]] = {}
     retry_misses: dict[str, PendingDelivery] = {}
     scan_timeout: float | None = None
@@ -9398,10 +9457,9 @@ def main(argv: list[str]) -> int:
             print(reopen(key))
         case ["once-receipt", key]:
             files = review_hold.PauseFiles.for_key(key)
-            followup_pending = (files is not None and key == files.continuation_key
-                                and current_pause_followup_pending(files))
-            if not followup_pending and (recover_once(key) or isinstance(
-                    once_relay_status(key, receipt_query=True), RepeatAccepted)):
+            accepted = recover_once(key) or isinstance(once_relay_status(key, receipt_query=True), RepeatAccepted)
+            if accepted and (files is None or key != files.continuation_key
+                             or not current_pause_followup_pending(files)):
                 print(f"SKIPPED: {ONCE_ACCEPTED}")
                 return EXIT["skipped"]
             print("PENDING: no durable acceptance receipt")
