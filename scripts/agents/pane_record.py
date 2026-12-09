@@ -489,7 +489,13 @@ def forget_retired_producer(row: staff.StaffRow) -> None:
     """Remove the stopped producer's pane records after staff retirement."""
     references = (row.id, row.current_session)
     for path in sorted(record_directory().glob("*.json")):
-        for pane, entry in pane_launch.read_strict(path).items():
+        try:
+            entries = pane_launch.read_strict(path)
+        except (OSError, ValueError) as error:
+            reason = " ".join(str(error).splitlines())
+            print(f"anomaly: {path}: cannot read pane records: {reason}", file=sys.stderr)
+            continue
+        for pane, entry in entries.items():
             if pane_launch.reference_id(entry) in references:
                 pane_launch.retire_launch(path, pane, entry)
 

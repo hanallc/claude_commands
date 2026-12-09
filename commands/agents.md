@@ -120,12 +120,12 @@ The command keeps the staff id and document folder.
 It reports the path of the document folder.
 
 Use `agents retire NAME [--to PRODUCER]` to retire a producer.
-For a producer with no clone source, close its open questions and provide `handoff.md`.
+Close the producer's open questions before you retire it.
+Provide `handoff.md` for a producer with no clone source.
 If the command requests the file, repeat the command after the file exists.
 The command stops the conversation and closes its tab before it moves any open List items.
 Open List items move to the selected producer or to morty by default.
 Use `--to` only with a producer whose conversation is live.
-A producer clone needs no handoff.
 The command removes the staff record and the saved pane records. It keeps the conversation files and document folder.
 You cannot rename or retire morty.
 

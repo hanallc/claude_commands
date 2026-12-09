@@ -1,6 +1,7 @@
 """Test producer lifecycle commands with private records and a fake herdr."""
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
@@ -760,6 +761,75 @@ class ProducerLifecycleTests(unittest.TestCase):
             staff.ProducerClone(source.id), source.worktree, staff.SessionHome(self.root / ".claude3"))
         self.assertFalse((self.root / "documents/dwight").exists())
         self.assert_retirement_cleans_up(row)
+
+    def test_clone_retirement_moves_open_list_items_without_a_handoff(self) -> None:
+        source = self.producer("morty")
+        destination = self.producer("director")
+        owner = fixture_member("showrunner", name="show")
+        assert isinstance(source.worktree, staff.PresentWorktree)
+        row = producer_creation.admit_clone("dwight", fixture_runtime_id("clone with open work"),
+            staff.ProducerClone(source.id), source.worktree, staff.SessionHome(self.root / ".claude3"))
+        _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={source.id}\n")
+        item = the_list.add(source.id, "Open work", owner=owner.id, source="fixture", changes={"producer": row.id})
+
+        with (patch.object(producer_lifecycle, "_machinery_stop"),
+              patch.object(staff, "require_stopped"),
+              patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (456,))),
+              patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send):
+            self.assertEqual(command("retire", row.name, "--to", destination.name), (0, "dwight: retired\n", ""))
+
+        moved = the_list.load(source.id, item.id)
+        self.assertEqual((moved.producer, moved.log[-1].source), (destination.id, "agents retire"))
+        self.assertIsNone(staff.snapshot().by_id(row.id))
+        self.assertFalse((self.root / "documents/dwight/handoff.md").exists())
+        send.assert_called_once()
+
+    def test_retirement_retry_checks_creation_ownership_under_the_add_slot(self) -> None:
+        row = self.producer("dwight")
+        with patch.object(staff, "require_stopped"):
+            self.assertEqual(staff.retire(row.id), row)
+        key = f"producer-first-{row.name}"
+        lock_path = staff.record_path().parent / "rows" / f"{key}.lock"
+        with staff.slot_operation(key, row.name):
+            pass
+        receipt = pane_record.record_directory() / f".producer-retire-{row.id}"
+        creation = producer_creation.record_path(row.name)
+        read = producer_creation.read_record
+
+        def read_while_locked(path: Path) -> dict[str, object]:
+            self.assertEqual(path, creation)
+            with lock_path.open("rb") as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return read(path)
+
+        replacement = {"staff": fixture_runtime_id("replacement producer")}
+        for saved in ({"staff": row.id}, replacement, {"opening_confirmed": row.id}):
+            with self.subTest(saved=saved):
+                producer_creation.write_record(receipt, {"completed_row": row.to_json()})
+                producer_creation.write_record(creation, saved)
+                with patch.object(producer_creation, "read_record", side_effect=read_while_locked):
+                    self.assertEqual(command("retire", row.id), (0, "dwight: retired\n", ""))
+                self.assertEqual(read(creation), {} if saved.get("staff") == row.id else saved)
+                self.assertFalse(receipt.exists())
+
+    def test_retirement_continues_after_a_damaged_unrelated_pane_record(self) -> None:
+        row = self.producer("dwight")
+        _ = legacy_producer_fixture(row.id, "claude:sonnet:high")
+        retain_producer_pane(row)
+        damaged = pane_record.record_path("a-damaged")
+        _ = damaged.write_text("{broken", encoding="utf-8")
+        creation = producer_creation.record_path(row.name)
+        producer_creation.write_record(creation, {"staff": row.id})
+        with (patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped")):
+            code, output, errors = command("retire", row.name)
+
+        self.assertEqual((code, output), (0, "dwight: retired\n"), errors)
+        self.assertEqual(len(errors.splitlines()), 1)
+        self.assertTrue(errors.startswith(f"anomaly: {damaged}: cannot read pane records:"), errors)
+        self.assertEqual(damaged.read_text(encoding="utf-8"), "{broken")
+        self.assertNotIn("producer-pane", pane_record.read_strict("fixture"))
+        self.assertFalse(creation.exists())
+        self.assertIsNone(staff.snapshot().by_id(row.id))
 
     def test_producer_retirement_cleans_up_after_the_handoff(self) -> None:
         _ = self.producer("morty")

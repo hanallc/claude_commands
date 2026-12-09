@@ -4143,6 +4143,24 @@ class StaffTests(StaffCommandTestCase):
             self.assertTrue(os.path.samestat(path.stat(), os.fstat(descriptor)))
             self.assertFalse(os.path.samestat(path.stat(), removed[0]))
 
+    def test_producer_cleanup_keeps_the_lock_held_by_an_inherited_descriptor(self) -> None:
+        row = fixture_member("producer", name="dwight")
+        key = f"producer-first-{row.name}"
+        path = self.staff_file.parent / "rows" / f"{key}.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("ab") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with os.fdopen(os.dup(holder.fileno()), "rb") as inherited:
+                holder.close()
+                with mock.patch.dict(os.environ, {f"STAFF_ROW_FD_{key}": str(inherited.fileno())}):
+                    staff.forget_retired_producer_state(row)
+                self.assertTrue(path.is_file())
+                self.assertTrue(os.path.samestat(path.stat(), os.fstat(inherited.fileno())))
+                with path.open("rb") as probe, self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        staff.forget_retired_producer_state(row)
+        self.assertFalse(path.exists())
+
     def test_operation_joins_a_valid_inherited_lock_after_its_owner_exits(self) -> None:
         path = self.staff_file.parent / "operation.lock"
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -1757,10 +1757,7 @@ def _current_slot_file(path: Path, descriptor: int) -> bool:
 
 
 def _prune_slot_file(key: str) -> None:
-    path, variable = _row_lock(key)
-    if _joined_operation(path, variable):
-        path.unlink(missing_ok=True)
-        return
+    path, _variable = _row_lock(key)
     try:
         lock = path.open("rb")
     except FileNotFoundError:
@@ -6369,12 +6366,12 @@ def settle_priority_request(key: PriorityRequestKey,
 
 def forget_retired_producer_state(row: StaffRow) -> None:
     """Remove the retired producer's render cache and idle locks."""
-    from scripts.statusline import assignment
-
-    cache = assignment.state_directory() / "counts" / "statusline-render-v2"
+    render_cache_file = cast(Callable[[str], Path | None],
+                             import_module("scripts.statusline.assignment").render_cache_file)
     for identity in dict.fromkeys((row.id, row.current_session)):
-        if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identity):
-            (cache / f"s-{identity}").unlink(missing_ok=True)
+        cache = render_cache_file(identity)
+        if cache is not None:
+            cache.unlink(missing_ok=True)
     for key in (row.id, "producer-first-" + row.name, "producer-marker-" + row.name.casefold()):
         _prune_slot_file(key)
 

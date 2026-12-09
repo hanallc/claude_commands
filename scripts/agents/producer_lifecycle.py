@@ -6,6 +6,7 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
+from enum import Enum
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -176,9 +177,9 @@ def add(name: str, *, job: str = "") -> int:
 def _forget_producer_creation(row: staff.StaffRow) -> None:
     for name in dict.fromkeys((row.name, _document_folder(row).name)):
         path = producer_creation.record_path(name)
-        saved = producer_creation.read_record(path)
-        if saved.get("staff", saved.get("opening_confirmed")) == row.id:
-            path.unlink(missing_ok=True)
+        with staff.slot_operation("producer-first-" + name, name):
+            if producer_creation.read_record(path).get("staff") == row.id:
+                path.unlink(missing_ok=True)
 
 
 def _protect_morty(row: staff.StaffRow) -> None:
@@ -379,25 +380,26 @@ def retire(reference: str, *, to: str | None) -> int:
             if row is None or row.kind != "producer" or row.name != name or row.worktree != expected_worktree:
                 raise ValueError(f"{reference}: the producer changed before retirement")
             _require_local(row)
-            if not requires_handoff(row):
+            if row.awaits_legacy_removal:
                 _machinery_stop(row)
-                return _finish_retirement(row)
-            return _retire(row, record, path, to)
+                _record_and_remove_producer(row)
+            elif _retire(row, record, path, to) is RetirementOutcome.HANDOFF_REQUESTED:
+                return 0
+    _complete_retirement_cleanup(row, _retirement_completion_path(row))
+    return 0
 
 
 def requires_handoff(row: staff.StaffRow) -> bool:
-    """Check if retirement must transfer the producer's List items."""
+    """Check if retirement needs a handoff document."""
     return not row.awaits_legacy_removal and not isinstance(row.clone_of, staff.ProducerClone)
 
 
-def _finish_retirement(row: staff.StaffRow) -> int:
+def _record_and_remove_producer(row: staff.StaffRow) -> None:
     path = _path("retire", row.id)
     _write(path, {**_read(path), "completed_row": row.to_json()})
     completion = _retirement_completion_path(row)
     _write(completion, {"completed_row": row.to_json()})
     _ = staff.retire(row.id)
-    _complete_retirement_cleanup(row, completion)
-    return 0
 
 
 def _require_live_destination(row: staff.StaffRow) -> None:
@@ -422,7 +424,12 @@ def _receipt_item_ids(saved: Mapping[str, object], field: str) -> list[str]:
     return cast(list[str], values)
 
 
-def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: str | None) -> int:
+class RetirementOutcome(Enum):
+    HANDOFF_REQUESTED = "handoff requested"
+    ROW_REMOVED = "row removed"
+
+
+def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: str | None) -> RetirementOutcome:
     # The list and the question records load the review pages; only a retirement reads them.
     from scripts.production import the_list, update_registration
 
@@ -447,10 +454,10 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
     if to or destination.id != keeper.id:
         _require_live_destination(destination)
     handoff = _document_folder(row) / "handoff.md"
-    if not saved and not handoff.is_file():
+    if requires_handoff(row) and not saved and not handoff.is_file():
         _request_handoff(row, handoff)
         print(f"{row.name}: run agents retire again after {handoff} exists.")
-        return 0
+        return RetirementOutcome.HANDOFF_REQUESTED
     if not saved:
         saved = {"destination": destination.id, "session": row.current_session,
                  "pending": [], "notified": [], "notice": uuid4().hex}
@@ -471,4 +478,5 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
         saved["pending"] = pending[index + 1:]
         _write(path, saved)
     with the_list.require_no_open_producer_items(keeper.id, row.id):
-        return _finish_retirement(row)
+        _record_and_remove_producer(row)
+    return RetirementOutcome.ROW_REMOVED
