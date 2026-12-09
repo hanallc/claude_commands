@@ -42,6 +42,7 @@ from scripts.build_queue.admission_test_support import (
 )
 from scripts.buildlog import store
 from scripts.build_targets import mac_linux, target_config
+from scripts.build_targets.gate_targets import AWS_FIRST_REASON
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.agents import worker_lifecycle
@@ -702,7 +703,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             saved = fixture.server.assignments[fixture.server.current_assignments[request.episode]]
             reasons = memory_feed.gate_target_reasons(targets, saved.placement_candidates, targets.names,
                                                       running=assignment.destination.target)
-            self.assertIn("natedev: Claude gates go to AWS first", reasons)
+            self.assertIn(f"natedev: {AWS_FIRST_REASON}", reasons)
 
     def test_an_aws_grant_records_aws_first_when_the_guest_is_busy(self) -> None:
         with (PlacementFixture() as fixture,
@@ -730,7 +731,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             self.assertEqual(saved.assignment.destination.target, "claude-aws")
             reasons = memory_feed.gate_target_reasons(targets, saved.placement_candidates, targets.names,
                                                        running=saved.assignment.destination.target)
-            self.assertIn("mac-linux: Claude gates go to AWS first", reasons)
+            self.assertIn(f"mac-linux: {AWS_FIRST_REASON}", reasons)
 
     def test_the_aws_daily_limit_keeps_a_default_gate_waiting(self) -> None:
         with (PlacementFixture() as fixture,
@@ -745,7 +746,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             assert isinstance(reply, wire.PlacementWait), reply
             reasons = memory_feed.gate_target_reasons(targets, reply.eligibility, targets.names)
             self.assertIn("aws: the daily spending limit is reached", reasons)
-            self.assertIn("natedev: Claude gates go to AWS first", reasons)
+            self.assertIn(f"natedev: {AWS_FIRST_REASON}", reasons)
 
     def test_a_cost_file_change_waits_for_a_new_check_and_never_excludes_aws(self) -> None:
         """A changed cost file gives no answer. The queue starts one new check each waiting pass."""
@@ -1117,8 +1118,8 @@ class AwsGatePlacementTests(unittest.TestCase):
                 row = next(row for row in view.reading.view.waiting if row.pid == request.owner.pid)
                 reasons = memory_feed.waiting_candidate_reasons(row)
                 self.assertIn(reason, reasons)
-                self.assertIn("mac-linux: Claude gates go to AWS first", reasons)
-                self.assertIn("natedev: Claude gates go to AWS first", reasons)
+                self.assertIn(f"mac-linux: {AWS_FIRST_REASON}", reasons)
+                self.assertIn(f"natedev: {AWS_FIRST_REASON}", reasons)
 
                 with self.subTest(scaler_switch="off"):
                     _ = write_config_fixture(registry, "enabled.claude-aws=off\n")

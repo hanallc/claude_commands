@@ -20,7 +20,8 @@ from scripts.mac_test.claim_state import WHOLE_MAC
 PARENT_RESERVATION = "runs on the machine of its main run"
 SWITCH_OFF_REASONS = ("off", placement.CLOUD_GATE_OFF_REASON)
 TARGET_NOT_CONFIGURED = "the target is not configured"
-AWS_FIRST_REASON = "Claude gates go to AWS first"
+# List 2521 uses this reason for AWS-first waits.
+AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
 KEPT_AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
 LEGACY_AWS_FIRST_REASONS = (KEPT_AWS_FIRST_REASON, "AWS is on. Default Claude gates use only AWS.")
 

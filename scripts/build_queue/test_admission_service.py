@@ -8344,7 +8344,10 @@ class AwsGateReportingTests(unittest.TestCase):
 
         The queue now applies AWS first (List 2521) from the live switch at each pass, so the request keeps natedev.
         """
-        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
+        from scripts.build_queue import memory_feed
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, local_candidate, mac_linux_candidate, register_scaler,
+        )
         from scripts.build_targets.gate_targets import AWS_FIRST_REASON
 
         with PlacementFixture() as fixture:
@@ -8356,6 +8359,21 @@ class AwsGateReportingTests(unittest.TestCase):
             assert isinstance(waiting, wire.PlacementWait), waiting
             self.assertIn(placement.CandidateEligibility(local.destination, placement.TemporaryExclusion(AWS_FIRST_REASON)),
                           fixture.server.placement_eligibility[request.episode])
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply), view
+            row, = view.reading.view.waiting
+            self.assertEqual(memory_feed.aws_first_lines(row),
+                             ("Waits for an AWS slot.", "natedev take Claude gates only while AWS is off."))
+            full = replace(row, placement_candidates=(
+                placement.CandidateEligibility(scaler.destination, service.CLOUD_SLOTS_FULL),
+                placement.CandidateEligibility(local.destination, placement.TemporaryExclusion(AWS_FIRST_REASON)),
+                placement.CandidateEligibility(mac_linux_candidate().destination,
+                                               placement.TemporaryExclusion(AWS_FIRST_REASON)),
+            ))
+            self.assertEqual(memory_feed.aws_first_lines(full), (
+                "Waits for an AWS slot: all slots are in use.",
+                "natedev and mac-linux take Claude gates only while AWS is off.",
+            ))
 
             _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.{scaler.destination.target}=off\n")
             _ = fixture.run_pass()
