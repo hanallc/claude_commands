@@ -322,7 +322,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
     def test_saved_valid_login_covers_a_move_without_a_local_token(self) -> None:
         producer = self.producer_move_at_0603_pst()
         self.save_reminder_target("claude6", 80, self.now, fable=40)
-        (accounts.account_dir("claude6") / ".credentials.json").unlink()
+        self.assertFalse((accounts.account_dir("claude6") / ".credentials.json").exists())
 
         with mock.patch.object(agent_accounts, "claude_credentials", side_effect=AssertionError("Unexpected credential read.")):
             _ = self.alert([producer])

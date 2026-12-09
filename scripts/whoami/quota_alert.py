@@ -1166,7 +1166,7 @@ def _claude_reminder_history() -> role_map.RecordedAutoMoves | role_map.Unreadab
     try:
         _ = recovery.lstat()
     except FileNotFoundError:
-        return role_map._read_recorded_auto_moves(path)  # pyright: ignore[reportPrivateUsage]
+        return role_map.read_auto_move_history(path)
     except OSError:
         pass
     return role_map.UnreadableAutoMoveHistory()

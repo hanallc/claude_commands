@@ -27,7 +27,6 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.message import session_send
 from scripts.lib.test_models_registry import ExactRows, registry_text, write_registry
 from scripts.whoami.credit_accounts_test_support import hold_credit_accounts, set_credits
-from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.whoami.account_test_support import create_claude_account, store_usage
 
 
@@ -551,7 +550,6 @@ always=natedev
         directory = accounts.account_dir(label)
         if not directory.is_dir():
             create_claude_account(label, login)
-        write_claude_move_credentials(directory, expires_at=at + timedelta(days=2))
         window = usage_store.StoredWindow(left=left, at=at.isoformat(), resets=(reset or at + timedelta(days=1)).isoformat())
         usage = usage_store.StoredUsage(weekly=window, login_ends_at=(login_ends_at or at + timedelta(days=2)).isoformat())
         if fable is not None:
