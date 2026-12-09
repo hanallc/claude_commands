@@ -2599,21 +2599,21 @@ font:inherit;font-weight:600;cursor:pointer}
 .role-profile-table [data-profile-member] th{padding-inline-start:14px}
 .move-dialog[data-profile-mode] [data-move-accounts] .move-choice{margin-inline:0;padding-inline:0}
 .move-dialog[data-profile-mode]:not([data-profile-fable]) .move-fable{display:none}
-.move-profile-fields{display:grid;grid-template-columns:minmax(0,1fr) fit-content(50%) minmax(0,1fr);
+.move-profile-fields{display:grid;grid-template-columns:minmax(max-content,1fr) fit-content(50%) minmax(max-content,1fr);
 align-items:start;gap:8px;margin:0 0 14px}
 .move-profile-fields[hidden]{display:none}
 .move-profile-fields label{display:grid;gap:4px;min-width:0}
 .move-profile-fields :is(select,input){box-sizing:border-box;width:100%;min-width:0;padding:5px 6px;font:inherit;
 color:var(--ink);background:var(--card);border:1px solid var(--ink-2);border-radius:4px;color-scheme:inherit}
-.move-model-field{position:relative;min-width:0}
+.move-model-field{min-width:0}
 .move-model-input,.move-model-width{display:grid;min-width:0}
 .move-model-input{position:relative}
 .move-model-input>*,.move-model-width>*{grid-area:1/1}
 .move-model-width{visibility:hidden;overflow:hidden;white-space:nowrap;padding-inline:25px 8px}
 .move-model-input input{width:0;min-width:100%;padding-inline-start:24px}
 .move-model-input svg{width:13px;height:13px;align-self:center;margin-inline-start:7px;color:var(--ink-2);pointer-events:none}
-.move-model-options{position:absolute;inset:100% 0 auto;z-index:2;max-height:min(165px,32dvh);overflow:auto;
-list-style:none;margin:4px 0 0;padding:3px;background:var(--card);border:1px solid var(--line);
+.move-model-options{grid-column:2/-1;width:max-content;max-width:100%;max-height:min(165px,32dvh);
+box-sizing:border-box;overflow:auto;list-style:none;margin:-4px 0 0;padding:3px;background:var(--card);border:1px solid var(--line);
 border-radius:5px;box-shadow:0 3px 12px var(--edge)}
 .move-model-options li{padding:6px 4px;overflow-wrap:anywhere;cursor:pointer}
 .move-model-options li[aria-selected=true],.move-model-options li:hover{background:var(--hover)}
@@ -2693,9 +2693,9 @@ MOVE_PROFILE_FIELDS = """<fieldset class="move-group move-profile-fields" data-p
 <input type="text" role="combobox" data-pilot-model
 aria-autocomplete="list" aria-controls="move-model-options" aria-expanded="false" autocomplete="off" spellcheck="false">
 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-<circle cx="6.5" cy="6.5" r="4"/><path d="m9.5 9.5 4 4"/></svg></span></label>
-<ul class="move-model-options" id="move-model-options" role="listbox" aria-label="Models" hidden></ul></div>
+<circle cx="6.5" cy="6.5" r="4"/><path d="m9.5 9.5 4 4"/></svg></span></label></div>
 <label>Effort<select data-pilot-effort></select></label>
+<ul class="move-model-options" id="move-model-options" role="listbox" aria-label="Models" hidden></ul>
 </fieldset>"""
 
 MOVE_PREVIEW = """<section data-move-preview hidden aria-label="Move preview">
@@ -3594,9 +3594,9 @@ function closeModelOptions(){
  pilotModel.removeAttribute('aria-activedescendant');
  pilotModel.value=pilotModel.defaultValue;
 }
-function selectPilotModel(wire,effort=pilotEffort.value){
+function selectPilotModel(wire,effort=pilotEffort.value,useFirst=false){
  const models=pilotModels();
- const model=models.find(model=>model.words.has(wire) || model.label===wire);
+ const model=models.find(model=>model.words.has(wire) || model.label===wire) ?? (useFirst ? models[0] : undefined);
  pilotFields.querySelector('[data-model-width]').replaceChildren(...models.map(({label})=>{
   const name=document.createElement('span');name.textContent=label;return name;
  }));
@@ -4331,7 +4331,13 @@ moveChoices.addEventListener('change',()=>{
  }
  updateMoveWhen();
 });
-pilotFamily?.addEventListener('change',()=>{pilotEntry.retry=null;selectPilotModel('');refreshPilotMove();});
+pilotFamily?.addEventListener('change',()=>{
+ const [family,model,effort]=(pilotEntry.role?.profile ?? '').split(':');
+ const hasDefault=family===pilotFamily.value;
+ pilotEntry.retry=null;
+ selectPilotModel(hasDefault ? model : '',hasDefault ? effort : '',true);
+ refreshPilotMove();
+});
 pilotEffort?.addEventListener('change',()=>{pilotEntry.retry=null;refreshPilotMove();});
 pilotModel?.addEventListener('click',()=>showModelOptions(pilotModel.value===pilotModel.defaultValue ? '' : pilotModel.value));
 pilotModel?.addEventListener('blur',closeModelOptions);

@@ -808,6 +808,8 @@ class AccountsPageTests(unittest.TestCase):
             self.test_move_form_classifies_live_workers_with_an_unreadable_claude_registry.__name__,
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
+            self.test_pilot_model_search_fits_the_next_dialog.__name__,
+            self.test_pilot_family_change_lists_its_accounts.__name__,
             self.test_changed_profile_submits_each_when_choice.__name__,
             self.test_lost_now_result_blocks_scheduling_until_the_same_request_returns.__name__,
             self.test_workers_next_schedules_a_test_group_profile_change.__name__,
@@ -5700,7 +5702,23 @@ window.fetch=async(path,options)=>{
   check(dialog.open && Math.abs(nextWidth-330)<1,'The account Next dialog width is '+nextWidth+' px.');
   field('[data-move-cancel]').click();
   next('units').click();await flush();
+  function checkFamilyWidth(name){
+   const sample=family.cloneNode(true);
+   sample.style.cssText='position:absolute;visibility:hidden;width:max-content';
+   family.after(sample);
+   const needed=sample.getBoundingClientRect().width;
+   sample.remove();
+   check(family.selectedOptions[0].textContent===name && family.getBoundingClientRect().width>=needed,
+    'The Family field fits '+name+' and the select arrow.');
+  }
+  checkFamilyWidth('Claude');
+  search('opus');
+  const match=new Range();
+  match.selectNodeContents(active());
+  check(new Set([...match.getClientRects()].map(rect=>rect.top)).size===1,
+   'The Opus match fits on one line.');
   family.value='codex';family.dispatchEvent(new Event('change',{bubbles:true}));
+  checkFamilyWidth('Codex');
   const [familyBox,modelBox,effortBox]=[family,model,effort].map(input=>input.getBoundingClientRect());
   check(dialog.open && dialog.getBoundingClientRect().width===nextWidth &&
    dialog.scrollWidth===dialog.clientWidth,'The pilot dialog fits the account Next width.');
@@ -5726,6 +5744,34 @@ window.fetch=async(path,options)=>{
   check(dialog.open && list.hidden && model.value==='gpt-6.2-sol' && effort.value==='high' &&
    model.getAttribute('aria-expanded')==='false' && !model.hasAttribute('aria-activedescendant'),
    'Escape closes the list and restores the selected model.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture()
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_pilot_family_change_lists_its_accounts(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ const family=field('[data-pilot-family]'),model=field('[data-pilot-model]'),effort=field('[data-pilot-effort]');
+ const change=value=>{family.value=value;family.dispatchEvent(new Event('change',{bubbles:true}));};
+ const labels=()=>[...dialog.querySelectorAll('[data-move-choices] .move-name')].map(row=>row.textContent).join(',');
+ try{
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  document.querySelector('[data-next-button][data-move-group=units]').click();
+  check(dialog.open && family.value==='claude' && labels()==='claude1,claude2,claude3',
+   'Next opens with the Claude accounts.');
+  change('codex');
+  check(model.value==='gpt-6.2-astra' && effort.value==='xhigh' && labels()==='codex1,codex2',
+   'Changing to Codex selects its first model and shows its accounts at once.');
+  change('claude');
+  check(model.value==='claude-opus-5-5' && effort.value==='high' && labels()==='claude1,claude2,claude3',
+   'Changing back selects the Claude role default and shows the Claude accounts at once.');
+  check(!submits.length && !accountPosts.length,'Changing Family does not submit a move.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
