@@ -149,17 +149,35 @@ class WatchTime(datetime):
 
 @final
 class QueuedProfileWatchTests(unittest.TestCase):
-    def test_watcher_runs_the_due_profile_without_consuming_the_account_entry(self) -> None:
+    def prepare_queue(self) -> tuple[conf.ConfigRead, next_moves.ProfileNextMove, next_moves.ClaudeGroupMove]:
         home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         queue = home / "next_moves.json"
         settings = home / "accounts.conf"
         _ = settings.write_text("# whole: 1..\nusage_stale_minutes=20\n", encoding="utf-8")
-        entry = next_moves.ProfileNextMove("profile-fixture", home / "pilot.conf", moves.ProfileMoveScope("unit"),
+        profile = next_moves.ProfileNextMove("profile-fixture", home / "pilot.conf", moves.ProfileMoveScope("unit"),
             moves.ProfileMoveTarget("sol", "high", "codex2"), "codex", next_moves.TargetReset(NOW), NOW)
         account = next_moves.ClaudeGroupMove("account-fixture", "units", 5, 0, "claude2", NOW)
 
+        _ = self.enterContext(patch.object(socket, "gethostname", return_value="natedev"))
+        _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
+        _ = self.enterContext(patch.object(refusal_watch, "state_root", return_value=home))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=home / "moves.jsonl"))
+        _ = self.enterContext(patch.object(next_moves, "next_moves_file", return_value=queue))
+        _ = self.enterContext(patch.object(refusal_watch, "renew_expired_logins", return_value=[]))
+        _ = self.enterContext(patch.object(refusal_watch, "_run", return_value=["Account pass."]))
+        with next_moves.next_moves_lock():
+            next_moves.write_next_moves((account,), profiles=(profile,))
+        return conf.read(settings), profile, account
+
+    @staticmethod
+    def watch(settings: conf.ConfigRead, *, dry_run: bool = False) -> list[str]:
+        return refusal_watch.run(NOW, dry_run=dry_run, recover_units=False, account_config=settings)
+
+    def test_watcher_runs_the_due_profile_without_consuming_the_account_entry(self) -> None:
+        settings, profile, account = self.prepare_queue()
+
         def publish(request: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+            self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
             self.assertEqual(next_moves.read_next_moves(), (account,))
             with moves.claim_profile_submission(request.controller_request, "inputs", "preview-id", "{}",
                                                 admission=next_moves.profile_queue_admission(request)) as receipt:
@@ -167,25 +185,44 @@ class QueuedProfileWatchTests(unittest.TestCase):
                 moves.finish_profile_submission(receipt, "{}")
             return subprocess.CompletedProcess([], 0, "", "")
 
-        with (patch.object(socket, "gethostname", return_value="natedev"),
-              patch.object(role_map, "is_role_map_host", return_value=True),
-              patch.object(refusal_watch, "state_root", return_value=home),
-              patch.object(moves, "store_file", return_value=home / "moves.jsonl"),
-              patch.object(next_moves, "next_moves_file", return_value=queue),
-              patch.object(refusal_watch, "renew_expired_logins", return_value=[]),
-              patch.object(refusal_watch, "_run", return_value=["Account pass."]),
+        with (patch.object(subprocess, "Popen") as child,
               patch.object(accounts, "_run_queued_profile_move", side_effect=publish) as controller):
-            with next_moves.next_moves_lock():
-                next_moves.write_next_moves((account,), profiles=(entry,))
-            output = refusal_watch.run(NOW, dry_run=True, recover_units=False, account_config=conf.read(settings))
-            self.assertIn("unit: would run profile move to codex2", output)
+            self.assertIn("unit: would run profile move to codex2", self.watch(settings, dry_run=True))
+            child.assert_not_called()
             controller.assert_not_called()
-            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
-            output = refusal_watch.run(NOW, recover_units=False, account_config=conf.read(settings))
-            controller.assert_called_once_with(entry)
-            self.assertEqual(output, ["Account pass.", "unit: ran profile move to codex2"])
+            self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+            self.assertEqual(self.watch(settings), ["Account pass."])
+            child.assert_called_once()
+            command = cast(list[str], child.call_args.args[0])
+            self.assertEqual(accounts.main(command[2:]), 0)
+            controller.assert_called_once_with(profile)
+            self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+            self.assertEqual(self.watch(settings), ["Account pass.", "unit: ran profile move to codex2"])
+            child.assert_called_once()
             self.assertEqual(next_moves.read_profile_next_moves(), ())
             self.assertEqual(next_moves.read_next_moves(), (account,))
+
+    def test_watcher_returns_while_the_profile_child_runs(self) -> None:
+        settings, profile, _ = self.prepare_queue()
+
+        def pending(_entry: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(self.watch(settings), ["Account pass."])
+            self.assertEqual(accounts.main(["run-queued-profiles", profile.id]), 0)
+            return subprocess.CompletedProcess([], 1, "", "")
+
+        wait = Mock(side_effect=AssertionError("The watcher waited for the profile child."))
+        process = Mock(spec=subprocess.Popen, wait=wait)
+        with (patch.object(subprocess, "Popen", return_value=process) as child, redirect_stdout(io.StringIO()),
+              patch.object(accounts, "_run_queued_profile_move", side_effect=pending) as controller):
+            self.assertEqual(self.watch(settings), ["Account pass."])
+            child.assert_called_once_with(ANY, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, start_new_session=True)
+            wait.assert_not_called()
+            controller.assert_not_called()
+            command = cast(list[str], child.call_args.args[0])
+            self.assertEqual(accounts.main(command[2:]), 0)
+            controller.assert_called_once_with(profile)
+        self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
 
 
 class RefusalWatchTests(unittest.TestCase):

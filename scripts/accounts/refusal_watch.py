@@ -2149,7 +2149,8 @@ def run(now: datetime | None = None, *, dry_run: bool = False, proof_group: froz
                      *(unit_watchdog.run(at, dry_run=False) if not proof_group and recover_units else [])]
     if not proof_group and socket.gethostname().split(".", 1)[0] == role_map.ROLE_MAP_HOST:
         try:
-            lines.extend(accounts.run_queued_profile_moves(at, dry_run=dry_run, account_config=account_config))
+            lines.extend(accounts.run_queued_profile_moves(at, dry_run=dry_run, detached=True,
+                                                           account_config=account_config))
         except (OSError, ValueError) as error:
             lines.append(f"Profile move queue: {error}")
     return lines

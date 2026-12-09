@@ -2218,13 +2218,42 @@ def _run_profile_with_registry(entry: next_moves.ProfileNextMove) -> subprocess.
         env=environment, text=True, capture_output=True, check=False)
 
 
-def run_queued_profile_moves(now: datetime, *, dry_run: bool = False,
+def _queued_profile_receipt(entry: next_moves.ProfileNextMove) -> Path:
+    return next_moves.next_moves_file().with_suffix(".profile-receipts") / entry.controller_request
+
+
+def _queued_profile_completed(entry: next_moves.ProfileNextMove) -> bool:
+    if entry.registry_host == role_map.ROLE_MAP_HOST:
+        receipt = moves.profile_submission_for_request(entry.controller_request)
+        if receipt is not None and receipt.result:
+            return True
+    return _queued_profile_receipt(entry).is_file()
+
+
+def _complete_queued_profiles(entries: tuple[next_moves.ProfileNextMove, ...]) -> list[str]:
+    completed = {entry.id for entry in entries if _queued_profile_completed(entry)}
+    if not completed:
+        return []
+    lines: list[str] = []
+    with next_moves.next_moves_lock():
+        for entry in next_moves.read_profile_next_moves():
+            if entry.id in completed:
+                next_moves.update_profile_next_move(entry, replace(entry, outcome="completed"))
+                _queued_profile_receipt(entry).unlink(missing_ok=True)
+                lines.append(f"{entry.scope.role}: ran profile move to {entry.target.account}")
+    return lines
+
+
+def run_queued_profile_moves(now: datetime, *, dry_run: bool = False, detached: bool = False,
                              account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS
                              ) -> list[str]:
-    """Run due profile entries without holding the account queue lock during publication."""
+    """Check receipts and select due profile entries."""
     entries = next_moves.read_profile_next_moves()
+    lines = [] if dry_run else _complete_queued_profiles(entries)
+    if lines:
+        entries = next_moves.read_profile_next_moves()
     if not entries:
-        return []
+        return lines
     account_config = read_account_settings(account_config)
     stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
     admitted = {entry.id for entry in entries if next_moves.profile_move_admitted(entry)}
@@ -2232,18 +2261,37 @@ def run_queued_profile_moves(now: datetime, *, dry_run: bool = False,
     rows: tuple[StatusRow, ...] = ()
     if any(isinstance(entry.trigger, next_moves.ProfilePercent) for entry in pending):
         rows = read_status(source=StoredUsageOnly(), include_upcoming_move_lines=False, account_config=account_config).rows
-    due = [entry for entry in entries if entry.id in admitted
-           or queued_profile_due(entry, now, rows, stale_after=stale_after)]
+    due = tuple(entry.id for entry in entries if entry.id in admitted
+                or queued_profile_due(entry, now, rows, stale_after=stale_after))
     if dry_run:
-        return [f"{entry.scope.role}: would run profile move to {entry.target.account}" for entry in due]
+        return [f"{entry.scope.role}: would run profile move to {entry.target.account}" for entry in entries
+                if entry.id in due]
     if not due:
+        return lines
+    if detached:
+        try:
+            _ = subprocess.Popen([sys.executable, str(SCRIPTS / "accounts/accounts.py"), "run-queued-profiles", *due],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+        except OSError as error:
+            lines.append(f"Profile move queue: {error}")
+        return lines
+    lines.extend(_run_due_profile_moves(due))
+    lines.extend(_complete_queued_profiles(entries))
+    return lines
+
+
+def _run_due_profile_moves(identities: tuple[str, ...]) -> list[str]:
+    """Run the selected moves with one worker on the queue host."""
+    if not role_map.is_role_map_host():
         return []
     lines: list[str] = []
     with next_moves.profile_moves_run_lock() as locked:
         if locked is file_lock.LockResult.BUSY:
             return []
-        for entry in due:
-            if entry not in next_moves.read_profile_next_moves():
+        for identity in identities:
+            entry = next((entry for entry in next_moves.read_profile_next_moves() if entry.id == identity), None)
+            if entry is None or _queued_profile_completed(entry):
                 continue
             try:
                 result = _run_queued_profile_move(entry)
@@ -2256,13 +2304,14 @@ def run_queued_profile_moves(now: datetime, *, dry_run: bool = False,
                 if current is None:
                     continue
                 if result.returncode == 0:
-                    next_moves.update_profile_next_move(current, replace(current, outcome="completed"))
-                elif result.returncode == 3 and not next_moves.profile_move_admitted(current):
+                    if not _queued_profile_completed(current):
+                        receipt = _queued_profile_receipt(current)
+                        receipt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        receipt.touch(mode=0o600, exist_ok=True)
+                    continue
+                if result.returncode == 3 and not next_moves.profile_move_admitted(current):
                     next_moves.update_profile_next_move(current, replace(current, outcome="refused", reason=reason))
-            if result.returncode == 0:
-                lines.append(f"{entry.scope.role}: ran profile move to {entry.target.account}")
-            else:
-                lines.append(f"{entry.scope.role}: {reason or 'The profile move is pending.'}")
+            lines.append(f"{entry.scope.role}: {reason or 'The profile move is pending.'}")
     return lines
 
 
@@ -10190,6 +10239,10 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
     if argv[:1] in (["next-profile-read"], ["next-profile-write"], ["next-profile-cancel"], ["next-profile-admit"]):
         return _profile_queue_command(argv)
+    if argv[:1] == ["run-queued-profiles"]:
+        for line in _run_due_profile_moves(tuple(argv[1:])):
+            print(line)
+        return 0
     if argv[:1] in (["run-queued-profile"], ["next-profile-run"]):
         return _run_one_queued_profile(argv)
     if argv[:1] == ["member-move-claim"]:

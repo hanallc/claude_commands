@@ -99,6 +99,8 @@ Fable timing is available only when the source account is Claude.
 The queue can store a profile move to a Codex account for any pilot group.
 The queue host saves the registry host and path with the request.
 The registry host runs the **Now** controller with that registry when the move is due.
+The refusal watcher starts a separate process for due profile moves.
+The next watcher pass reads the receipt and marks the move complete.
 Open **Queued profile moves** to see pending requests and terminal refusals after a restart.
 Select **Cancel move** before the controller accepts the request.
 If the move or schedule result is unavailable, select **Save** to check the same request before you change the timing.
