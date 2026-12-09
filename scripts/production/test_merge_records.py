@@ -292,7 +292,9 @@ class MergeRecordTests(unittest.TestCase):
             self.assertIn(f"  {tip[:10]}", refused)
             self.assertIn(f"change_review.py add-changes --repo {self.repo} --production <name> --merged {tip}", refused[-1])
             self.assertEqual(merge_records.add_pushed_changes(self.repo, str(self.root / "origin"), update), [])
-        with mock.patch.object(change_review, "unadded_merges", side_effect=change_review.ChangeReviewError("fetch failed")):
+        with (mock.patch.object(change_review, "recorded_merges", return_value=[tip]),
+              mock.patch.object(staff, "runtime_id", return_value=""),
+              mock.patch.object(change_review, "unadded_merges", side_effect=change_review.ChangeReviewError("fetch failed"))):
             self.assertEqual(merge_records.add_pushed_changes(self.repo, url, update), ["pre-push: main refused: fetch failed"])
 
     def test_a_proved_caller_ignores_an_exported_codex_thread_id(self) -> None:
