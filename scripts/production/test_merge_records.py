@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
-from scripts.production import merge_records
+from scripts.production import change_review, delivery_store, merge_records
 from scripts.production.merge_records import DeliveryKind, MergeRecordRefused
 
 
@@ -96,6 +96,16 @@ class MergeRecordTests(unittest.TestCase):
         _ = merge_records.confirm_no_visible_change(source, "L14", "test runner only", "astra")
         done = merge_records.count(self.repo, "2000-01-01", branch="main")
         self.assertEqual((done.no_visible, done.bad()), (1, 0))
+
+    def test_a_merge_with_no_review_line_gets_an_entry_from_its_record(self) -> None:
+        source, merge = self.unit_merge("work for List 12")
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+        carrier = change_review.Commit(source, "work for List 12", "work for List 12\n", ("2.txt",), 0)
+        with mock.patch.object(delivery_store, "record_image", return_value="abc123"):
+            found, = change_review.record_commits(merge, [carrier])
+        line = found.message.splitlines()[-1]
+        self.assertEqual(line, f"Change-Review: work for List 12 (merge {merge[:10]}) | {delivery_store.ENTRY_CHECK} | "
+                               + f"{delivery_store.ENTRY_SEE} | item L12 | image abc123")
 
     def test_a_record_that_cannot_be_written_stops_the_merge(self) -> None:
         source, merge = self.unit_merge("work for List 12")

@@ -1352,6 +1352,12 @@ owner.verify=verify
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.observations("types"), [])
 
+    def test_a_reason_that_names_no_list_item_is_refused_before_the_push(self) -> None:
+        self.change_module()
+        result = self.command("--unit", "alpha", "--production", self.production_name,
+                              "--why", "repair the sample", "scripts/sample/item.py")
+        self.assert_refused(result, 'names no List item; nothing was pushed. Fix: start the fast-track reason')
+
     def test_red_gate_test_prevents_the_push(self) -> None:
         self.write(self.unit, "scripts/sample/item.py", MODULE.replace('VALUE = "before"', 'VALUE = "incorrect"'))
         red_test = self.fast_track()
