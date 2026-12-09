@@ -184,6 +184,39 @@ class ProviderConfiguration:
 _PASS_PROVIDER_CONFIGURATION: ContextVar[ProviderConfiguration] = ContextVar("pass_provider_configuration")
 
 
+@dataclass(frozen=True)
+class AdmissionPassConfiguration(gate.UsableAdmissionConfiguration):
+    """Keep the provider settings read with the policy for this pass."""
+
+    providers: ProviderConfiguration = field(compare=False, repr=False)
+
+
+def read_pass_configuration() -> AdmissionPassConfiguration | gate.UnusableAdmissionConfiguration:
+    """Read the policy and retain the same registry bytes for the pass."""
+    providers = ProviderConfiguration()
+    try:
+        with conf.diagnostics(report=False) as messages:
+            settings = conf.read("build_admission")
+            registry = providers.read("build_targets")
+            cloud_limit = target_config.enabled_lane_limit(registry, "claude-aws", "claude_commands")
+            cloud_key = target_config.lane_key("claude-aws", "claude_commands")
+            cloud_gate_lane = (target_config.MissingLane(cloud_key)
+                               if target_config.lane_key_is_missing(registry, cloud_key) else cloud_limit)
+            hana_gpu_lane_count = target_config.lane_count(target_config.enabled_lane_limit(registry, "hana-gpu", "hana"))
+            cloud_gate_stale_pushes = settings.whole("cloud_gate_stale_pushes")
+            progress_profile_rank = settings.whole("progress_profile_rank")
+            peak_history_share_percent = settings.whole("peak_history_share_percent")
+            progress_profile_sweep_seconds = settings.number("progress_profile_sweep_seconds")
+            remote_start_hold_seconds = settings.whole("remote_start_hold_seconds")
+        config = records.read_memory_config(report=False, settings=settings, registry=registry)
+    except conf.Unusable as error:
+        return gate.UnusableAdmissionConfiguration(str(error))
+    config = replace(config, diagnostics=(*config.diagnostics, *records.configuration_diagnostics(messages)))
+    return AdmissionPassConfiguration(config, cloud_gate_lane, hana_gpu_lane_count, cloud_gate_stale_pushes,
+        progress_profile_rank, peak_history_share_percent, progress_profile_sweep_seconds, remote_start_hold_seconds,
+        providers)
+
+
 def _provider_configuration() -> ProviderConfiguration:
     current = _PASS_PROVIDER_CONFIGURATION.get(None)
     return ProviderConfiguration() if current is None else current
@@ -5023,8 +5056,8 @@ class AdmissionServer:
         return self._run_pass(self._take_configuration())
 
     def _read_configuration(self) -> gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration:
-        configuration = gate.read_admission_configuration()
-        if isinstance(configuration, gate.UsableAdmissionConfiguration):
+        configuration = read_pass_configuration()
+        if isinstance(configuration, AdmissionPassConfiguration):
             self.last_usable_configuration = configuration.config
             try:
                 with conf.diagnostics(report=False) as messages:
@@ -5154,7 +5187,8 @@ class AdmissionServer:
 
     def _run_pass(self, configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration
                   ) -> gate.PassResult | gate.UnusableAdmissionConfiguration:
-        token = _PASS_PROVIDER_CONFIGURATION.set(ProviderConfiguration())
+        providers = configuration.providers if isinstance(configuration, AdmissionPassConfiguration) else ProviderConfiguration()
+        token = _PASS_PROVIDER_CONFIGURATION.set(providers)
         try:
             with target_config.command_configuration():
                 result = self._pass(configuration)
@@ -7834,7 +7868,7 @@ done
         targets = request.identity.gate_targets
         scalers = [candidate.destination.target for candidate in candidates if candidate.destination.provider == "scaler"]
         if (targets is None or not scalers or len(scalers) == len(candidates)
-                or not aws_first_holds(conf.read("build_targets"), targets, scalers)):
+                or not aws_first_holds(_provider_configuration().read("build_targets"), targets, scalers)):
             return candidates
         waits = placement.TemporaryExclusion(AWS_FIRST_REASON)
         return tuple(candidate if candidate.destination.provider == "scaler"

@@ -7637,10 +7637,10 @@ class ProgressProfileServiceTests(unittest.TestCase):
                         progress.ProgressCounter("build:1", done, 100), need, fixture.clock.now())
                 fixture.server.progress_history.finish(f"previous-{index}", fixture.clock.now(), fixture.clock.now() - 1)
             progress.publish_counter(sidecar, progress.ProgressCounter("build:1", 50, 100))
-            checked = gate.read_admission_configuration()
+            checked = service.read_pass_configuration()
             self.assertIsInstance(checked, gate.UsableAdmissionConfiguration)
             write_memory_config(fixture.root / "build_admission.conf", peak_history_share_percent="70")
-            with mock.patch.object(gate, "read_admission_configuration", return_value=checked):
+            with mock.patch.object(service, "read_pass_configuration", return_value=checked):
                 _ = fixture.run_pass()
             reply, = fixture.server.handle_request(wire.ViewRequest())
             assert isinstance(reply, wire.ViewReply)
@@ -8588,6 +8588,7 @@ class AwsGateReportingTests(unittest.TestCase):
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, local_candidate, publish_candidate, register_scaler,
         )
+        from scripts.lib import conf_reads
 
         with PlacementFixture() as fixture:
             fixture.configure_cloud_lanes(1)
@@ -8602,7 +8603,9 @@ class AwsGateReportingTests(unittest.TestCase):
                 _ = publish_candidate(fixture, replace(request, constraints=replace(request.constraints,
                     candidates=(scaler,))), service.CLOUD_SLOTS_FULL)
             settings = fixture.root / "build_targets.conf"
-            with mock.patch.object(conf, "read_bytes", wraps=conf.read_bytes) as read:
+            scope = conf_reads.ConfigInputScope(Path(__file__).resolve().parents[2], fixture.root)
+            with (conf_reads.record_reads(fixture.root / "config-reads", scope),
+                  mock.patch.object(conf, "read_bytes", wraps=conf.read_bytes) as read):
                 reply, = fixture.server.handle_request(request)
             assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.PlacementResourceWait), reply
             self.assertEqual(reply.wait.resource, "natedev")
@@ -8793,9 +8796,9 @@ class CloudAdmissionTests(unittest.TestCase):
                     local_requests.append(local)
                     write_pressure_reading(fixture.root / "pressure")
                     fixture.allow_next_start()
-                read_configuration = gate.read_admission_configuration
+                read_configuration = service.read_pass_configuration
 
-                def change_after_check() -> gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration:
+                def change_after_check() -> service.AdmissionPassConfiguration | gate.UnusableAdmissionConfiguration:
                     configuration = read_configuration()
                     if key.startswith("lanes."):
                         _ = write_config_fixture(fixture.root / "build_targets.conf", f"{key}=invalid\n")
@@ -8803,7 +8806,7 @@ class CloudAdmissionTests(unittest.TestCase):
                         write_memory_config(config_path, **{key: "invalid"})
                     return configuration
 
-                with mock.patch.object(gate, "read_admission_configuration", side_effect=change_after_check):
+                with mock.patch.object(service, "read_pass_configuration", side_effect=change_after_check):
                     fixture.server.next_pass = fixture.clock.monotonic()
                     fixture.server.run_once(0)
                 self.assertIsInstance(fixture.server.configuration, gate.UsableAdmissionConfiguration)
@@ -17025,8 +17028,8 @@ class AdmissionConfigurationTests(unittest.TestCase):
                 fixture.configure(running_pass_seconds=interval)
                 with mock.patch.object(conf, "read", wraps=conf.read) as reader:
                     _ = fixture.server.run_pass()
-                self.assertEqual(reader.call_args_list, [mock.call("build_admission"), mock.call("build_targets"),
-                                                         mock.call("build_admission")])
+                self.assertEqual(reader.call_args_list, [mock.call("build_admission"),
+                    mock.call("build_targets", load=mock.ANY), mock.call("build_admission")])
                 current = fixture.server.last_usable_configuration
                 assert isinstance(current, records.MemoryConfig)
                 self.assertEqual(current.running_pass_seconds, interval)
