@@ -751,7 +751,8 @@ class SweepTests(SweepCase):
     def sweep_staff(self, home: Path, showrunner: str) -> staff.StaffSnapshot:
         parent_id = staff.StaffId("retirement-showrunner")
         unit_id = staff.StaffId("retirement-unit")
-        parent = staff.StaffRow(parent_id, "showrunner", showrunner, staff.STAFF_ROOT, current_session=parent_id)
+        parent = staff.StaffRow(parent_id, "showrunner", showrunner, staff.STAFF_ROOT, current_session=parent_id,
+                                duties=(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS,))
         unit = staff.StaffRow(unit_id, "unit", home.parent.name, staff.ReportsTo(parent_id), current_session=unit_id,
                               worktree=staff.PresentWorktree(local_machine(), home))
         return staff.StaffSnapshot((parent, unit))
@@ -804,7 +805,7 @@ class SweepTests(SweepCase):
         self.assertEqual(commands[0], commands[1])
         command = commands[0]
         row = rows[0]
-        self.assertEqual(command[command.index("--to") + 1], "bob")
+        self.assertEqual(command[command.index("--to") + 1], "staff:retirement-showrunner")
         self.assertIn("--once-per-key", command)
         self.assertEqual(command[command.index("--text") + 1],
                          f"{row.path} kept: {row.reason.value}. It needs a person before removal.")
