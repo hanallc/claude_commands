@@ -128,6 +128,36 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertEqual(accounts.group_accounts().get("showrunners"), owner.label)
         self.assertEqual(next_moves.read_next_moves(), ())
 
+    def test_claude_reminder_uses_the_selection_after_a_queued_move(self) -> None:
+        note, owner, selection = self.claude_zero_fixture("none")
+        self.configure_reminder_models()
+        target, login = "claude4", "claude4@example.invalid"
+        self.save_reminder_target(target, 80, self.now)
+        destination = agent_accounts.NumberedAccount(target, accounts.account_dir(target), login)
+        _ = accounts.set_group_account("units", owner.label, why="fixture", now=self.now)
+        _ = next_moves.add_next_move("units", 0, target, hold_minutes=0)
+        member = accounts.LiveGroupMember("fixture-session", "fixture", "units", owner.home)
+
+        with (isolated_hard_stop(),
+              mock.patch.object(accounts, "is_mac_stop_authority", return_value=False),
+              mock.patch.object(accounts, "move_target_sign_in", return_value=destination),
+              mock.patch.object(accounts, "live_group_members", return_value={"units": [member]}),
+              mock.patch.object(accounts, "move_sessions", return_value=()) as move):
+            _ = self.alert([note], self.now, selection=selection)
+
+        move.assert_called_once()
+        self.assertEqual(accounts.group_accounts().get("units"), target)
+        self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual(self.noted, [])
+
+        _ = accounts.set_group_account("showrunners", owner.label, why="fixture", now=self.now)
+        _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: [units, showrunners]"))
+        shared_note = read_note(note.path)
+        assert isinstance(shared_note, note_file.Note)
+        with isolated_hard_stop(), mock.patch.object(accounts, "is_mac_stop_authority", return_value=False):
+            _ = self.alert([shared_note], self.now, selection=selection)
+        self.assertEqual([push.title for push in self.noted], ["claude3 (showrunners) has 0% left with no move"])
+
     def test_claude_weekly_zero_stops_and_records_only_the_exhausted_account(self) -> None:
         note, owner, selection = self.claude_zero_fixture("claude2")
         other = self.root / "other-home"
