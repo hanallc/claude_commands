@@ -43,6 +43,7 @@ from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.herdr.herdr import HerdrPlace
 from scripts.herdr import test_worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld
+from scripts.lib import folder_publication
 from scripts.lib import (
     atomic_file, build_folder_lock, build_folders, build_copies, build_copies_test_support, conf, conf_fixture, git_files,
     merged_branch, models_registry, origin_deletion, process_group, process_start, scratch, unit_runs,
@@ -1816,7 +1817,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
 
     def assert_slot_held(self, path: Path) -> None:
         """Read the lock after the fixture acquires its lease."""
-        with mock.patch.object(build_folders, "_probe_timing",
+        with mock.patch.object(folder_publication, "probe_timing",
                                return_value=build_folder_lock.ProbeTiming(0, 0.001)):
             self.assertEqual(build_folders.build_folder_state(path), "held")
 

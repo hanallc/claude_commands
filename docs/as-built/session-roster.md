@@ -608,13 +608,15 @@ The roster keeps these rows for direct sends and other readers.
   Each selected non-worker with `CannotReceiveMessages` prints the refusal from `send.py`.
   These refusals do not affect the sent count or the exit status.
 - Broadcast reports the `KEPT` reason when the sender saves a message for a producer batch or a pause continuation.
-  A kept message leaves the sent count and exit status unchanged.
+  The summary counts kept messages separately. A kept message leaves the exit status unchanged.
 - Without `--here`, `ssh <other machine> env -u CODEX_THREAD_ID -u CLAUDE_CODE_SESSION_ID [BROADCAST_SEND=...] BROADCAST_CLOSING_MACHINES=... broadcast.py --here --from <sender> <same groups>` runs in parallel (120 s timeout); its lines print under `<host>: `. The replay spells an all-workers group `--all-workers` (accepted by `main`, absent from `USAGE`) so it does not inherit an earlier `--of`. ssh exit 255, a timeout, or a nonzero exit with no `NOT sent` line yields `<host>: NOT sent: <why>`.
 - `--of` is resolved once across both machines before any delivery: one director gives its machine and address; several give exit 2 with `<target> matches more than one unit director:` and their addresses; none gives `unknown unit <target>; known units:`. If the other machine is not reached, `--of` sends nothing: one `NOT sent` line, exit 1. `--of` without a following `--workers` is a usage error.
 - `--production` resolves a showrunner's staff name or session address across both machines before delivery.
   An unknown or ambiguous target exits 2 and lists the known or matching showrunners.
-  Any roster problem on either machine stops the whole command before delivery.
-  The command prints one `NOT sent: <first problem>` line and exits 1.
+  A staff read failure stops delivery on the affected machine.
+  The report names each missed unit that the roster or staff record identifies.
+  The other machine delivers when it can prove the production and its members.
+  Other roster problems stop the command before delivery. The command reports the first problem and exits 1.
   Roster warnings permit delivery.
   A scope without a later `--units` exits 2 with the usage line.
   The closing line names `unit directors of <production>`.

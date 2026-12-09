@@ -6846,7 +6846,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             (members, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER),
         ):
             with self.subTest(reference=reference, retained_collision=roster is shared_name):
-                item = review_items.for_you_item(replace(action, requester_reference=reference, requested_by=label),
+                item = for_you.review_item(replace(action, requester_reference=reference, requested_by=label),
                                                 roster)
                 self.assertEqual((item.owner, item.source_unit), (expected, expected))
 
@@ -6933,7 +6933,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                 row = for_you.ForYouRow(f'{kind}/{uuid4()}', kind, 'Check the path', 'pwd',
                     'natedev', '/fixture', label, 'Confirm the folder.', 'The release check',
                     '2026-11-17T15:00:00+00:00', 'open', 'manual', '', requester_reference=requester)
-                item = review_items.for_you_item(row, staff.StaffSnapshot((member,)))
+                item = for_you.review_item(row, staff.StaffSnapshot((member,)))
                 self.assertEqual((item.owner, item.source_unit), (label, label))
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -7019,7 +7019,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         service_name = replace(same_name, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
                                current_session=staff.StaffId(str(uuid4())))
         # An open copy of the old action keeps its stored name; a withdrawn one never shows (nate, Nov 28).
-        action_item = review_items.for_you_item(
+        action_item = for_you.review_item(
             replace(for_you.action_row(store.get(action.key), owner.name), status='open'), members)
         other_id = self.fixture.unit.id
         keys = (question.key, action.key)
