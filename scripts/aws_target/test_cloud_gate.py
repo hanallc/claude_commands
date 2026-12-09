@@ -41,7 +41,7 @@ from uuid import uuid4
 from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_dispatch, gate_source, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable, fetch_account_charges
 from scripts.aws_target.cloud_gate_test_support import FakeGateAws
-from scripts.aws_target.config import SpotPolicy, read_settings
+from scripts.aws_target.config import SpotPolicy, gate_spot_policy, read_settings
 from scripts.aws_target import machines
 from scripts.aws_target.test_gate_box import unpack_boot_script
 from scripts.aws_target.test_machines import machine_entries
@@ -1322,7 +1322,6 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                             fake.state = 'shutting-down'
                             fake.state_reason = {'Code': 'Server.SpotInstanceTermination'}
                         if attempt == 'ec2-recovered' and elapsed == 15:
-                            self.assertIn('describe-instances', fake.commands[-2])
                             return subprocess.CompletedProcess(list(arguments), 255, '', 'Could not connect to the endpoint')
                     return reply
 
@@ -1334,8 +1333,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     outcome = worker.execute(folder, request, self.deployment)
                 self.assertTrue(fake.terminated)
                 self.assertFalse(fake.read_timeouts)
+                reads = {'time-limit': 4, 'spot-deadline': 3, 'ec2-recovered': 9}
                 self.assertEqual(sum('list-objects-v2' in command for command in fake.commands),
-                                 9 if attempt == 'ec2-recovered' else 2 if stopped else 3)
+                                 reads.get(attempt, 2 if stopped else 3))
                 if attempt == 'spot-boot-log-timeout':
                     stop.assert_not_called()
                     self.assertEqual(outcome, {'status': 'box-failed', 'reason': 'fixture boot failed'})
@@ -1497,10 +1497,6 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         fake.has_result = True
                     if box_stopped:
                         fake.has_result = True
-                    if arrival == 'ec2-timeout':
-                        fake.describe_errors = [subprocess.TimeoutExpired('aws ec2 describe-instances', 1)]
-                    if arrival == 'ec2-outage-limit':
-                        fake.describe_errors = [AwsUnavailable('Could not connect to the endpoint')]
                     if arrival == 'boot-and-result':
                         fake.boot_error = 'fixture boot failed'
                         fake.log += 'fixture boot failed\n'
@@ -1515,6 +1511,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                             and arguments[arguments.index('--key') + 1].endswith('/gate.log')
                             and not (folder / cloud_gate.RESULT_FILE).exists()):
                         raise subprocess.TimeoutExpired('aws s3api get-object', 1)
+                    if pauses and not fake.terminated and 'describe-instances' in arguments:
+                        if arrival == 'ec2-timeout':
+                            raise subprocess.TimeoutExpired('aws ec2 describe-instances', 1)
+                        if arrival == 'ec2-outage-limit':
+                            raise AwsUnavailable('Could not connect to the endpoint')
                     reply = fake(arguments, **options)
                     if pauses and not fake.terminated and 'describe-instances' in arguments:
                         fake.has_result = True
@@ -1539,7 +1540,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     outcome = worker.execute(folder, request, self.deployment)
                 self.assertEqual(pauses, [poll_s])
                 self.assertFalse(fake.describe_errors)
-                self.assertEqual(sum('list-objects-v2' in command for command in fake.commands), 2)
+                self.assertEqual(sum('list-objects-v2' in command for command in fake.commands),
+                                 3 if arrival in ('at-stop', 'at-stop-log-timeout', 'at-deadline') else 2)
                 self.assertTrue(fake.terminated)
                 if arrival == 'box-time-limit':
                     stop.assert_called_once_with(limit_stops.ConfigLimit('gate', 'gate_time_limit_factor'), 2.0, 'gate commit')
@@ -1798,6 +1800,50 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertIsInstance(worker.launch(self.folder, self.request, self.deployment), cloud_gate.CloudDeclined)
         self.assertEqual(len(calls), 4)
         self.assertEqual(self.fake.launches, [])
+
+    def test_unavailable_offers_include_the_live_reads_and_reasons(self) -> None:
+        worker, variants = self.steering_fixture()
+        east, west = 'us-east-2', 'us-west-2'
+        large, slow, small = 'm7a.8xlarge', 'c7a.8xlarge', 'm7a.4xlarge'
+        limit = cloud_gate.settings().whole('max_gate_minutes') * 60
+        self.gate_history([(slow, east, limit + 1), (slow, west, limit - 1)])
+        self.variant_prices(variants, {})
+        self.west_quota(31)
+        for event, size, zone, code in (
+            ('expired', large, east + 'a', ''),
+            (run_cost.SPOT_INTERRUPTED_RESULT, small, east + 'b', 'Server.SpotInstanceTermination'),
+            ('refused', small, east + 'a', 'InsufficientInstanceCapacity'),
+        ):
+            cloud_gate.append_launch(self.state, {'attempt': event, 'time': self.now - 1, 'mode': 'gate',
+                'result': event, 'region': east, 'instance_type': size, 'availability_zone': zone, 'error_code': code},
+                gate_job=GATE_JOB_NOT_RECORDED)
+        cap = gate_spot_policy(cloud_gate.settings()).cap
+        for region in (east, west):
+            self.fake.spot_history[region] = [
+                {'InstanceType': variant.instance_type, 'AvailabilityZone': variant.zone,
+                 'SpotPrice': str(cap + 1 if variant.instance_type == small else cap),
+                 'Timestamp': datetime.fromtimestamp(self.now, UTC).isoformat()}
+                for variant in variants if variant.region == region and (region != west or variant.instance_type != small)
+            ]
+        path = self.folder / 'outcome.json'
+        with redirect_stdout(StringIO()):
+            outcome = worker.execute(self.folder, self.request, self.deployment, outcome_path=path)
+        self.assertEqual(outcome['status'], 'fallback')
+        self.assertFalse(self.fake.launches)
+        saved = cloud_gate.read(path)
+        reads = ledger.rows(saved, 'spot_price_reads')
+        self.assertEqual([(row['region'], row['used']) for row in reads], [(east, True), (west, True)])
+        self.assertTrue(all(float(str(row['seconds'])) >= 0 for row in reads))
+        offers = ledger.rows(saved, 'dropped_offers')
+        self.assertEqual(len(offers), len(variants))
+        self.assertCountEqual([
+            (row['region'], row['instance_type'], row['zone'], row['reason'], row.get('capacity_cooldown'))
+            for row in offers
+        ], [(east, large, east + suffix, 'expired_run', None) for suffix in ('a', 'b')]
+            + [(east, slow, east + suffix, 'slow_median', None) for suffix in ('a', 'b')]
+            + [(east, small, east + 'a', 'price_cap', True), (east, small, east + 'b', 'interrupted_zone', None)]
+            + [(west, size, west + suffix, 'quota', None) for size in (large, slow) for suffix in ('a', 'b')]
+            + [(west, small, west + suffix, 'no_live_price', None) for suffix in ('a', 'b')])
 
     def test_resumed_launch_keeps_live_price_evidence_and_does_not_read_again(self) -> None:
         worker, _ = self.live_price_fixture()
@@ -2771,6 +2817,38 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual((self.folder / 'gate.log').read_text(), 'fixture cloud output\n')
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateTerminated)
         self.assertTrue(self.fake.terminated)
+
+    def fixture_result_receipt_delay(self) -> float:
+        config = self.root / 'cloud_gate.conf'
+        _ = config.write_text(re.sub(r'(?m)^instance_check_s=.*$', 'instance_check_s=2', config.read_text()))
+        numeric_settings(config, {'result_poll_s': '2'})
+        self.fake.has_result = False
+
+        def finish_tests(seconds: float) -> None:
+            self.advance(seconds)
+            if not self.fake.has_result:
+                self.fake.result['result_put_started_at'] = self.now
+                self.fake.has_result = True
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'describe-instances' in arguments and not self.fake.terminated:
+                self.advance(2)
+            if self.fake.has_result and ('list-objects-v2' in arguments or 'get-object' in arguments):
+                self.advance(.125)
+            if 'terminate-instances' in arguments:
+                self.assertEqual(cloud_gate.read(self.folder / 'outcome.json')['status'], 'complete')
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 3, execute=transport),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=finish_tests)
+        with mock.patch.object(time, 'monotonic', side_effect=lambda: self.now):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual(outcome['status'], 'complete', outcome)
+        result = cloud_gate.outcome_result(self.folder, outcome)
+        return float(str(result['result_received_at'])) - float(str(result['result_put_started_at']))
+
+    def test_due_instance_check_does_not_delay_the_result_receipt(self) -> None:
+        self.assertEqual(self.fixture_result_receipt_delay(), .25)
 
     def test_box_end_uses_result_receipt_only_with_a_valid_final_result(self) -> None:
         for result_state in ('valid', 'absent', 'invalid', 'receipt write failed', 'receipt warning failed'):
@@ -3886,10 +3964,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
               mock.patch.object(progress_profile, 'publish_counter', wraps=progress_profile.publish_counter) as publish):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
         self.assertEqual(polls, {
-            0: ['describe-instances', 'list-objects-v2'],
+            0: ['list-objects-v2', 'describe-instances'],
             2: ['list-objects-v2', 'gate.log'],
             4: ['list-objects-v2'],
-            6: ['describe-instances', 'list-objects-v2', 'gate.log'],
+            6: ['list-objects-v2', 'describe-instances', 'gate.log'],
             8: ['list-objects-v2'],
             10: ['list-objects-v2', 'result.json', 'gate.log'],
         })
@@ -8699,6 +8777,24 @@ print('200', end='')
                 self.assertEqual(len(rows), before + 1)
                 self.assertEqual((rows[-1]['attempt'], rows[-1]['reason']), (attempts[-1], reason))
                 self.assertTrue(self.admission.callers_released())
+
+    def test_no_live_offer_fallback_keeps_the_worker_evidence(self) -> None:
+        cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
+        reason = 'No gate variant has a live Spot offer within the cap and available capacity'
+        reads = [{'region': 'us-east-2', 'seconds': .25, 'used': True}]
+        drops = [{'region': 'us-east-2', 'instance_type': 'm7a.4xlarge', 'zone': 'us-east-2a', 'reason': 'price_cap'}]
+
+        def service(command: Sequence[str]) -> int:
+            folder = Path(command[command.index('--worker') + 1])
+            cloud_gate.save(folder / 'outcome.json', {'status': 'fallback', 'reason': reason,
+                'spot_price_reads': reads, 'dropped_offers': drops})
+            return 0
+
+        outcome = cloud_gate.run(self.repo, mode=gate.SuiteMode.GATE, full=False,
+                                 module_time_limit_s=1800, service=service)
+        self.assertEqual(outcome, cloud_gate.CloudDeclined(reason))
+        row, = self.fallback_rows()
+        self.assertEqual((row['spot_price_reads'], row['dropped_offers']), (reads, drops))
 
     def test_worker_exit_without_receipt_preserves_aws_report_text(self) -> None:
         cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})

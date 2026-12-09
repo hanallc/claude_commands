@@ -79,6 +79,12 @@ class CloudMachineFailure(CloudDeclined):
     """A known AWS fault prevented a test verdict."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class CloudOffersUnavailable(CloudDeclined):
+    spot_price_reads: list[dict[str, object]]
+    dropped_offers: list[dict[str, object]]
+
+
 class AwsGateUnavailable(GatePlacementIncomplete):
     """AWS could not complete the run within its retry limits."""
 
@@ -111,7 +117,10 @@ def worker_declined(declined: CloudDeclined) -> dict[str, object]:
     """Save the worker decline so the queue reads its kind even when an old tree relays only the reason."""
     status = {'temporary': 'fallback', 'aws_closed': gate_dispatch.AWS_CLOSED,
               'run_ends': gate_dispatch.RUN_WORD_REFUSED}[declined.decline_kind]
-    return {'status': status, 'reason': declined.reason}
+    row: dict[str, object] = {'status': status, 'reason': declined.reason}
+    if isinstance(declined, CloudOffersUnavailable):
+        row.update(spot_price_reads=declined.spot_price_reads, dropped_offers=declined.dropped_offers)
+    return row
 
 
 @dataclass(frozen=True)
@@ -1487,7 +1496,8 @@ class GateWorker:
                       outside_daily_limit: bool = False,
                       request_expiry: int | None = None,
                       live_policy: SpotPolicy | None = None,
-                      deferred_cooldowns: list[GateLaunchVariant] | None = None) -> list[GateLaunchVariant]:
+                      deferred_cooldowns: list[GateLaunchVariant] | None = None,
+                      dropped_offers: list[dict[str, object]] | None = None) -> list[GateLaunchVariant]:
         """Prefer available capacity, then a type with few runs, then the lowest Spot USD per hour, then the type order.
 
         A type with fewer than min_runs_per_instance_type finished runs of this kind in run_cost_days comes first, so
@@ -1530,9 +1540,36 @@ class GateWorker:
         if live_policy is not None:
             live = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
             prices = run_cost.deployed_gate_prices(eligible, live)
-            offers = (variant for variant in prices if not quotas.fit(variant, values).full)
+            offers = [variant for variant in prices if not quotas.fit(variant, values).full]
             ranked = machines.ranked_offers(offers, live_policy.types, live_policy.cap,
                 instance_type=lambda variant: variant.instance_type, price=prices.__getitem__)
+            if not ranked and dropped_offers is not None:
+                quota_fit = set(offers)
+                seen: set[tuple[str, str, str]] = set()
+                for variant in variants:
+                    region, size, zone = variant.region, variant.instance_type, variant.zone
+                    key = (region, size, zone)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    if (size, region) in eligibility.expired_types:
+                        reason = 'expired_run'
+                    elif (size, region) in eligibility.slow_box_seconds:
+                        reason = 'slow_median'
+                    elif (region, zone) in history.interrupted_zones:
+                        reason = 'interrupted_zone'
+                    elif variant not in prices:
+                        reason = 'no_live_price'
+                    elif variant not in quota_fit:
+                        reason = 'quota'
+                    elif size not in live_policy.types:
+                        reason = 'type_disabled'
+                    else:
+                        reason = 'price_cap'
+                    reading: dict[str, object] = {'region': region, 'instance_type': size, 'zone': zone, 'reason': reason}
+                    if key in zones:
+                        reading['capacity_cooldown'] = True
+                    dropped_offers.append(reading)
             ready: list[GateLaunchVariant] = []
             cooling: list[GateLaunchVariant] = []
             for variant in ranked:
@@ -1669,21 +1706,26 @@ class GateWorker:
         current_variants = set(allowed)
         candidates = tuple(variant for variant in variants[next_variant:] if variant in current_variants and pin.admits(variant))
         readings = self.live_spot_prices(candidates)
+        price_reads: list[dict[str, object]] = [dict(region=row.region, seconds=row.seconds, used=row.used)
+                                                for row in readings]
         live_prices = [price for reading in readings if reading.used for price in reading.prices]
         history_mode = CPU_TRIAL_MODE if self.cpu_trial_type else mode
         deferred_cooldowns: list[GateLaunchVariant] = []
+        dropped_offers: list[dict[str, object]] = []
         eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires,
-                                      live_policy=offer_policy, deferred_cooldowns=deferred_cooldowns)
+                                      live_policy=offer_policy, deferred_cooldowns=deferred_cooldowns,
+                                      dropped_offers=dropped_offers)
         if not eligible:
             self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
             if self.clock() >= expires:
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
-            return CloudDeclined('No gate variant has a live Spot offer within the cap and available capacity')
+            return CloudOffersUnavailable('No gate variant has a live Spot offer within the cap and available capacity',
+                                          spot_price_reads=price_reads, dropped_offers=dropped_offers)
         # Preserve sent indices and keep cooled variants for the next retry.
         variants = (*variants[:next_variant], *eligible, *deferred_cooldowns)
         launch_end = next_variant + len(eligible)
         launch.update(variant=next_variant, variants=[asdict(row) for row in variants],
-                      spot_price_reads=[dict(region=row.region, seconds=row.seconds, used=row.used) for row in readings])
+                      spot_price_reads=price_reads)
         save(path, launch)
         saved_order = {key: launch[key] for key in ('variants', 'spot_price_reads', 'unauthorized_types') if key in launch}
         unauthorized = list(cast(list[str], launch.get('unauthorized_types', [])))
@@ -2097,57 +2139,74 @@ class GateWorker:
                 values = settings()
                 instance_check_s = values.whole('instance_check_s')
                 result_margin_s = values.number('result_margin_s')
-                next_instance_check = time.monotonic()
+                next_instance_check: float | None = None
                 # The box pushes gate.log every log_push_s; no new log for unreachable_wait_s means it is unreachable.
                 # A paired trial pauses the pushes while it measures, so only the EC2 state shows that it lives.
                 watch_silence = request.get('task') != 'paired'
                 seen_log_etag = ''
                 last_answer = time.monotonic()
                 expires = ledger.instant(request, 'expires')
+                def check_instance() -> AwsUnavailable | None:
+                    nonlocal checked_instance, next_instance_check, interruption_code, stop_reason
+                    checked_at = time.monotonic()
+                    if (checked_instance or expired
+                            or next_instance_check is not None and checked_at < next_instance_check
+                            and checked_at < result_deadline):
+                        return None
+                    checked_instance = True
+                    next_instance_check = checked_at + instance_check_s
+                    try:
+                        regional_api = self.regional_api(self.box_region)
+                        reply = regional_api.call('describe-instances', '--instance-ids', instance)
+                        observed, state = gate_instance(reply, instance)
+                        launch_time = observed.get('LaunchTime')
+                        if isinstance(launch_time, str):
+                            fill_launch_time(launch_path, launch, launch_time)
+                        if observation := runtime_observation(observed, int(self.clock())):
+                            record_gate_runtime(self.book, attempt, instance, observation)
+                            if observation.reason_code in SPOT_INTERRUPTION_CODES:
+                                interruption_code = observation.reason_code
+                                self.record_spot_cooldown(attempt, owner, interruption_code)
+                                stop_reason = instance_stop_reason(observed)
+                        if state not in ('pending', 'running'):
+                            reply = regional_api.call('describe-instances', '--instance-ids', instance)
+                            stopped, _ = gate_instance(reply, instance)
+                            if observation := runtime_observation(stopped, int(self.clock())):
+                                record_gate_runtime(self.book, attempt, instance, observation)
+                            if not stop_reason:
+                                stop_code = instance_state_reason(stopped)
+                                if stop_code in SPOT_INTERRUPTION_CODES:
+                                    interruption_code = stop_code
+                                    self.record_spot_cooldown(attempt, owner, stop_code)
+                                stop_reason = instance_stop_reason(stopped)
+                        ec2_outage.reset()
+                    except subprocess.TimeoutExpired:
+                        pass
+                    except AwsUnavailable as error:
+                        if not ec2_outage.retry_after_failure(error, self.clock()):
+                            return error
+                    return None
+
                 while True:
                     # Read the artifacts once at expiry in case the last poll missed the result.
                     expired = self.clock() >= expires
                     now = time.monotonic()
                     result_deadline_reached = now >= result_deadline
+                    checked_instance = False
                     stop_reason = ''
                     notice_code = ''
                     silent_s = 0.0
                     ec2_error: AwsUnavailable | None = None
                     transfer_error: AwsUnavailable | subprocess.TimeoutExpired | None = None
-                    if not expired and (result_deadline_reached or now >= next_instance_check):
-                        next_instance_check = now + instance_check_s
-                        try:
-                            regional_api = self.regional_api(self.box_region)
-                            reply = regional_api.call('describe-instances', '--instance-ids', instance)
-                            observed, state = gate_instance(reply, instance)
-                            launch_time = observed.get('LaunchTime')
-                            if isinstance(launch_time, str):
-                                fill_launch_time(launch_path, launch, launch_time)
-                            if observation := runtime_observation(observed, int(self.clock())):
-                                record_gate_runtime(self.book, attempt, instance, observation)
-                                if observation.reason_code in SPOT_INTERRUPTION_CODES:
-                                    interruption_code = observation.reason_code
-                                    self.record_spot_cooldown(attempt, owner, interruption_code)
-                                    stop_reason = instance_stop_reason(observed)
-                            if state not in ('pending', 'running'):
-                                reply = regional_api.call('describe-instances', '--instance-ids', instance)
-                                stopped, _ = gate_instance(reply, instance)
-                                if observation := runtime_observation(stopped, int(self.clock())):
-                                    record_gate_runtime(self.book, attempt, instance, observation)
-                                if not stop_reason:
-                                    stop_code = instance_state_reason(stopped)
-                                    if stop_code in SPOT_INTERRUPTION_CODES:
-                                        interruption_code = stop_code
-                                        self.record_spot_cooldown(attempt, owner, stop_code)
-                                    stop_reason = instance_stop_reason(stopped)
-                            ec2_outage.reset()
-                        except subprocess.TimeoutExpired:
-                            pass
-                        except AwsUnavailable as error:
-                            if not ec2_outage.retry_after_failure(error, self.clock()):
-                                ec2_error = error
                     try:
                         etags = self.artifact_etags(bucket, prefix)
+                        if result_key not in etags or boot_error_key in etags:
+                            ec2_error = check_instance()
+                            # A result can arrive while EC2 confirms the stop.
+                            if (checked_instance and result_key not in etags and boot_error_key not in etags
+                                    and (stop_reason or ec2_error is not None or time.monotonic() >= test_deadline
+                                         or self.clock() >= expires)):
+                                etags = self.artifact_etags(bucket, prefix)
                         log_etag = etags.get(log_key, '')
                         log_changed = bool(log_etag and log_etag != downloaded_log_etag)
                         if log_etag != seen_log_etag:
@@ -2171,6 +2230,7 @@ class GateWorker:
                                 result = read(folder / RESULT_FILE)
                                 validate_result(result, request, instance=instance)
                             except LogUploadFailed as error:
+                                _ = check_instance()
                                 return {'status': RetryableCloudFailure.BOX.value, 'reason': str(error)}
                             except (ValueError, KeyError, TypeError) as error:
                                 raise GateMachineLost(str(error)) from error
@@ -2196,6 +2256,9 @@ class GateWorker:
                                         detail = ' '.join(str(error).split())
                                         print(f'Cannot save the cloud gate result receipt. {detail}',
                                               file=sys.stderr, flush=True)
+                            if next_instance_check is None:
+                                # Keep the initial runtime observation after the receipt.
+                                _ = check_instance()
                             if not guest_error:
                                 self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
                                                    gate_s=float(str(result['gate_s'])))
@@ -2213,8 +2276,12 @@ class GateWorker:
                                 test_deadline = time.monotonic() + limit
                                 # The guest needs time to stop its tests and upload the final log and result.
                                 result_deadline = test_deadline + result_margin_s
-                                next_instance_check = min(next_instance_check, test_deadline)
+                                if next_instance_check is not None:
+                                    next_instance_check = min(next_instance_check, test_deadline)
                         s3_outage.reset()
+                    except GateMachineLost:
+                        _ = check_instance()
+                        raise
                     except subprocess.TimeoutExpired as error:
                         # Time when S3 cannot be read is not silence from the box.
                         last_answer = now
@@ -2222,8 +2289,11 @@ class GateWorker:
                     except AwsUnavailable as error:
                         last_answer = now
                         if not expired and not s3_outage.retry_after_failure(error, self.clock()):
+                            _ = check_instance()
                             raise
                         transfer_error = error
+                    if not checked_instance:
+                        ec2_error = check_instance()
                     if expired:
                         break
                     if ec2_error is not None and not interruption_code:
@@ -2991,9 +3061,11 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
             'availability_zone': '', 'error_code': launch_error_code(outcome.reason), 'reason': outcome.reason}
         if attempt.outcome_path is not None:
             with suppress(OSError, ValueError, KeyError, TypeError):
-                samples = ledger.rows(read(attempt.outcome_path), ledger.GATE_COST_LEDGER_LOCKS_FIELD)
-                if samples:
-                    row[ledger.GATE_COST_LEDGER_LOCKS_FIELD] = samples
+                worker_outcome = read(attempt.outcome_path)
+                for key in (ledger.GATE_COST_LEDGER_LOCKS_FIELD, 'spot_price_reads', 'dropped_offers'):
+                    if key in worker_outcome:
+                        with suppress(ValueError, KeyError, TypeError):
+                            row[key] = ledger.rows(worker_outcome, key)
         try:
             append_launch(attempt.directory, row, gate_job=attempt.gate_job)
         except OSError as error:
