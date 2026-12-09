@@ -3667,7 +3667,7 @@ function refreshPilotMove(){
  moveWhen.disabled=false;
  moveWhenChoice('now').checked=true;
  const codexGroupNow=unchanged && family==='codex' && scope.role && role.group && role.group!=='workers';
- profileTiming.textContent=codexGroupNow ? 'A Codex group moves now.' : 'A profile change moves now.';
+ profileTiming.textContent=codexGroupNow ? 'The queue schedules Codex moves only for the workers group.' : 'A profile change moves now.';
  profileTiming.hidden=!profile || entry==='remove' || (unchanged && !codexGroupNow);
  moveReset.closest('label').hidden=true;
  moveWhen.querySelector('[data-move-reset-reason]').hidden=true;

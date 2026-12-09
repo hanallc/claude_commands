@@ -5642,7 +5642,7 @@ window.fetch=async(path,options)=>{
    launch().click();await flush();
    check(family.value==='codex' && model.value==='gpt-6.2-sol' && accountChoices().join(',')==='codex1,codex2' &&
     when('now').checked && !visible(when('percent')) && !visible(when('reset')) &&
-    visible(timingNote) && timingNote.textContent==='A Codex group moves now.',
+    visible(timingNote) && timingNote.textContent==='The queue schedules Codex moves only for the workers group.',
     'An unchanged Codex pilot uses Codex destinations and explains why only Now is available.');
    field('[name=target][value=codex2]').click();await flush();
    check(requests.at(-1).scope.role==='unit' && JSON.stringify(requests.at(-1).target)==='{"account":"codex2"}' &&
