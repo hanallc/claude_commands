@@ -182,6 +182,12 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
         self.environment["AGENT_NOTES_DIR"] = str(self.root / "notes")
         return directory
 
+    def migration_claude_environment(self, *models: str) -> dict[str, str]:
+        account_home = self.claude_account_fixture("claude1")
+        with patch.dict(os.environ, self.environment, clear=True):
+            catalog = claude_catalog_environment(account_home, {model: model for model in models})
+        return {**self.environment, **catalog}
+
     def test_role_migration_rejects_a_missing_named_window_before_publication_edits(self) -> None:
         _ = write_registry(self.repo / "config/models.conf", {
             "producer_defaults": {"model": "claude:opus:high"},
@@ -218,9 +224,9 @@ merge_branch.codex.model=gpt-test:high
 # agent: claude
 merge_branch.claude.model=opus:high
 """)
-        _ = self.write(self.home / ".claude.json", '{"oauthAccount":{"emailAddress":"cli@example.invalid"}}')
+        environment = self.migration_claude_environment("opus")
         self.seed()
-        with (patch.dict(os.environ, self.environment, clear=True),
+        with (patch.dict(os.environ, environment, clear=True),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
             preview = models_registry.preview_role_migration(self.repo)
@@ -245,11 +251,10 @@ merge_branch.claude.model=opus:high
         installed = registry_rows.parse_registry(registry.read_text())
         cache = self.write(self.root / "models_cache.json", json.dumps({"models": [
             {"slug": slug, "visibility": "list"} for slug in installed["codex.agents"]]}))
-        _ = self.write(self.home / ".claude.json", '{"oauthAccount":{"emailAddress":"cli@example.invalid"}}')
-        _ = self.claude_account_fixture("claude1")
+        environment = self.migration_claude_environment("fable", "opus", "sonnet")
+        environment["CODEX_MODELS_CACHE_FILE"] = str(cache)
         _ = self.write(self.home / ".local/state/accounts/groups.json", '{"units":"claude1"}')
         self.seed()
-        environment = {**self.environment, "CODEX_MODELS_CACHE_FILE": str(cache)}
 
         def listed_worker_pairs() -> list[tuple[str, str, str, str]]:
             rows = subprocess.check_output(
@@ -811,8 +816,9 @@ mac.hosts=mac-fixture.local
             "producer_defaults": {"model": "claude:opus:high"},
             "direct.claude": {"test": "opus"},
         })
+        environment = self.migration_claude_environment("opus", "sonnet")
         self.seed()
-        with (patch.dict(os.environ, self.environment, clear=True),
+        with (patch.dict(os.environ, environment, clear=True),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
             preview = models_registry.preview_role_migration(self.repo)
