@@ -20,9 +20,6 @@ class _Listed(dict[str, object]):
 
     absent: frozenset[str] = frozenset({"L99999"})
 
-    def __init__(self) -> None:
-        super().__init__({"L1": object()})
-
     @override
     def __contains__(self, key: object) -> bool:
         return key not in self.absent
@@ -91,6 +88,14 @@ class MergeRecordTests(unittest.TestCase):
                      lambda: merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")):
             with self.assertRaisesRegex(MergeRecordRefused, "names L99999, which is not on the List; nothing was pushed. Fix: "):
                 _ = call()
+        self.assertEqual(merge_records.records(), [])
+
+    def test_a_host_with_no_list_items_refuses_a_merge_for_an_item(self) -> None:
+        """Opus read tip 2c, point 8: an empty List is no reason to skip the check; a skip made a stray item."""
+        source, merge = self.unit_merge("work for List 12")
+        with mock.patch.object(the_list, "change_item_records", return_value={}), \
+                self.assertRaisesRegex(MergeRecordRefused, "names L12, which is not on the List; nothing was pushed"):
+            _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
         self.assertEqual(merge_records.records(), [])
 
     def test_a_retry_replaces_its_record_and_keeps_one_per_source_and_item(self) -> None:

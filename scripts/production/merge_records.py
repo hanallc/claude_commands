@@ -121,8 +121,8 @@ def _require_listed(kind: DeliveryKind, source: str, items: tuple[str, ...]) -> 
         listed = the_list.change_item_records()
     except (the_list.ListError, OSError) as error:
         raise MergeRecordRefused(f"{kind} {source[:10]}: the List cannot be read ({error}); nothing was pushed") from error
-    # A host with no List items has no List to link the change on; add_changes then writes no entry either.
-    if listed and (missing := [item for item in items if item not in listed]):
+    # Opus read tip 2c, point 8: a host with no List items refuses too; a skipped check made a stray item.
+    if missing := [item for item in items if item not in listed]:
         raise MergeRecordRefused(
             f"{kind} {source[:10]} names {', '.join(missing)}, which is not on the List; nothing was pushed. "
             + "Fix: name an item that is on the List page, or file the item first, then send it again")
