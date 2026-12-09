@@ -2238,12 +2238,11 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  submit(ACTION);
  const body=words=>'<p>'+words+'</p>'+html;
  const fresh=(revision,words)=>{
-  const page=document.createElement('template');
-  page.innerHTML=list().outerHTML;
-  const fresh=page.content.querySelector('[data-list-item]');
+  const page=list().cloneNode(true);
+  const fresh=page.querySelector('[data-list-item]');
   fresh.dataset.detailRevision=revision;
   recordDetails(fresh).innerHTML=body(words);
-  return page.innerHTML;
+  return studioFixtureMarkup(page);
  };
  const ask=ACTION==='question';
  const savedBody='Saved '+(ask ? 'question' : 'feedback')+'.';

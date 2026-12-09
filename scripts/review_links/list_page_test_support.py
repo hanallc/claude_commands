@@ -2070,12 +2070,15 @@ window.fixtureRefreshList=async()=>{
  const updated=nextPage.querySelector('[data-feedback-form]');
  if(!ASK_AVAILABLE){
   updated.querySelector('[value="question"]').remove();
-  refreshMarkup='<!doctype html>'+nextPage.documentElement.outerHTML;
+  refreshMarkup='<!doctype html>'+studioFixtureMarkup(nextPage.documentElement);
  }
  const content=document.querySelector('[data-list]');
- await new Promise(resolve=>{
+ await new Promise((resolve,reject)=>{
+  const deadline=setTimeout(()=>{
+   observer.disconnect();reject(new Error('The new Studio page did not replace the list.'));
+  },3500);
   const observer=new MutationObserver(()=>{
-   if(!content.isConnected){observer.disconnect();resolve();}
+   if(!content.isConnected){observer.disconnect();clearTimeout(deadline);resolve();}
   });
   observer.observe(content.parentElement,{childList:true});
   document.dispatchEvent(new Event('visibilitychange'));
@@ -2976,6 +2979,10 @@ const requests=[],wordsStatusRequests=[],itemSnapshots=new Map();
 const initialCards=new Map();
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
 let closedRowsMarkup=''' + json.dumps(closed_rows) + ''' ?? undefined,closedRowReads=0;
+function studioFixtureMarkup(node){
+ node.querySelector('meta[data-studio-detail-complete]')?.remove();
+ return node.outerHTML+''' + json.dumps(complete_studio_detail('')) + ''';
+}
 window.fetch=async(path,options={})=>{
  if(options.method!=='POST'){
   const query=new URL(path,location.href).searchParams;
@@ -3043,7 +3050,7 @@ window.fetch=async(path,options={})=>{
   const page=document.documentElement.cloneNode(true);
   const view=page.querySelector('[data-record-inline-view]');
   if(view) view.replaceWith(...view.querySelector('[data-record-inline-detail]').childNodes);
-  return page.outerHTML;
+  return studioFixtureMarkup(page);
  };
  const finishRowMotion=async()=>{
   const motions=document.querySelectorAll('[data-record-motion]');
