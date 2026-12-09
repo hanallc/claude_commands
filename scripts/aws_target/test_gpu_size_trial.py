@@ -598,6 +598,7 @@ class FixtureProcess(subprocess.Popen):
     cargo_finished = False
 
     def __init__(self, args, *options, **kwargs):
+        self.started = time.monotonic()
         self.scan = args[1:] == [__file__, '--measure-output-sizes']
         self.payload = Path(args[args.index('-T') + 1]) if '-T' in args else None
         self.progress = self.payload is not None and self.payload.name == 'progress.json'
@@ -620,7 +621,8 @@ class FixtureProcess(subprocess.Popen):
         raise subprocess.TimeoutExpired(self.args, timeout)
 
     def communicate(self, input=None, timeout=None):
-        if self.scan and progress_mode == 'slow sizes' and timeout is not None:
+        if self.scan and progress_mode == 'slow sizes':
+            assert timeout == 3, f'Expected a 3-second size scan timeout, got {timeout}'
             self.reach('fixture-scan-ready')
             time.elapsed += timeout
             raise subprocess.TimeoutExpired(self.args, timeout)
@@ -632,7 +634,8 @@ class FixtureProcess(subprocess.Popen):
                     and timeout is not None):
                 self.reach('archive-progress-ready')
                 deadline_reached.wait()
-                (root / 'fixture-progress-timeout').write_text(str(timeout))
+                time.elapsed = max(time.elapsed, self.started + timeout)
+                (root / 'fixture-progress-timeout').write_text(f'{self.started} {timeout}')
                 raise subprocess.TimeoutExpired(self.args, timeout)
             if archive_mode == 'slow progress' and line == os.environ['FIXTURE_COMPILE_LINE']:
                 result = super().communicate(input)
@@ -1012,7 +1015,10 @@ hashlib.file_digest = slow_archive_checksum
                     with self.assertRaises(ProcessLookupError):
                         os.kill(int((folder / 'archive-checksum-pid').read_text()), 0)
                 if mode == 'test deadline':
-                    self.assertGreater(float((folder / 'fixture-progress-timeout').read_text()), 0)
+                    started_at, timeout = map(float, (folder / 'fixture-progress-timeout').read_text().split())
+                    remaining = stop_at - trial.ARCHIVE_RUN_RESULT_PREPARE_SECONDS - started_at
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, remaining)
                 if code == 1:
                     self.assertFalse(calls.exists())
                     self.assertEqual(actual.test_minutes, 0)
