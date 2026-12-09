@@ -18,7 +18,7 @@ GPU trial boxes then import the prepared GPU system and reboot.
 The ledger reserves spending before launch and records confirmed termination.
 The configuration files remain the source for cap values.
 
-The spending guard reads `notification_recipient` and `notification_timeout_s` for each limit notice it attempts to send.
+The spending guard reads the duty from `notification_recipient` and the time limit from `notification_timeout_s` for each notice.
 The ledger keeps the recipient and timeout from when the guard created the notice.
 Each notice names the day or month that reached the limit.
 A refused gate booking also saves and sends the notice, after the ledger lock is released.
@@ -817,7 +817,7 @@ Spend shows a late change only when it puts a day over the daily limit, and name
 nate, 2026-12-01 (List 1085): the other late changes need no action, so they go lower on the page and closed.
 The history keeps earlier differences when the newest read returns to the first settled amount.
 The watch sends one message for each read that finds changes that it has yet to report.
-The message goes to the session in `cost_explorer_change_recipient=bob`.
+The message goes to the holder of the duty in `cost_explorer_change_recipient`.
 It uses the page wording and includes one line for each changed day.
 It checks all saved days, including days outside the query range.
 After a successful send, each charge file records the reported amount.

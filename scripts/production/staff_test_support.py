@@ -246,6 +246,12 @@ def fixture_runtime_id(label: str) -> str:
     return str(uuid5(NAMESPACE_URL, "staff-test-backend:" + label))
 
 
+def duty_holder_fixture(duty: staff.Duty, name: str = "duty-holder") -> staff.StaffRow:
+    """Make a duty holder for a private staff snapshot."""
+    return staff.StaffRow(staff.StaffId(fixture_runtime_id(name)), "producer", name, staff.StaffRoot(),
+                          current_session=staff.StaffId(fixture_runtime_id(name + "-session")), duties=(duty,))
+
+
 def build_fixture_sessions(fallback: str) -> dict[str, str]:
     """Keep the runner's session in children that build or test."""
     return {
