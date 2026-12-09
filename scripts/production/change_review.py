@@ -40,7 +40,7 @@ import shlex
 import stat
 import subprocess
 import sys
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -461,32 +461,98 @@ def on_main(repo: Path, merged: str) -> bool:
 
 
 def merged_on_main(merged_cell: str) -> bool:
-    """List 2607: a change row is on main when main has its merge, read from main.
+    """List 2607: a change row is on main when main has its own merge. One call reads as one page render."""
+    return MainReader().on_main(merged_cell)
 
-    The repo comes from the delivery record of the merge. A row with no record on this machine was written
-    after its merge reached main, so its Merged hash alone means on main.
+
+class MainReader:
+    """List 2607: read "on main" from main for the row's own merge, never True by default (Opus read points 3, 6).
+
+    The delivery record of a merge names its repo. A merge with no record is a row from before the records,
+    or a row whose record a re-merge replaced; the reader looks for it in each main checkout of this host.
+    A main tip is read again only when its ref files change (_main_tip); one reader reads each repo once.
     """
-    from scripts.production import delivery_store
 
-    found = _HASH.search(merged_cell)
-    if found is None:
-        return False
-    repos = {saved.repo for saved in delivery_store.records_for_hash(found[0]) if saved.repo}
-    if not repos:
-        return True
-    return any(_on_main_cached(repo, found[0], _origin_main(repo)) for repo in repos)
+    def __init__(self) -> None:
+        from scripts.production import delivery_store
+
+        self._merges: list[tuple[str, str]] = sorted({(saved.merge, saved.repo) for saved in delivery_store.records()
+                                                      if saved.repo})
+        self._checkouts: tuple[str, ...] = ()
+        self._commits: dict[str, tuple[str, ...]] = {}
+
+    def on_main(self, merged_cell: str) -> bool:
+        found = _HASH.search(merged_cell)
+        if found is None:
+            return False
+        short = found[0]
+        repos: list[str] = []
+        for merge, repo in self._merges[bisect_left(self._merges, (short, "")):]:
+            if not merge.startswith(short):
+                break
+            repos.append(repo)
+        return any(self._has(repo, short) for repo in (dict.fromkeys(repos) or self._all_checkouts()))
+
+    def _all_checkouts(self) -> tuple[str, ...]:
+        if not self._checkouts:
+            # The repos of the records come first, because most rows come from them.
+            self._checkouts = tuple(dict.fromkeys([*(repo for _, repo in self._merges), *_host_main_checkouts()]))
+        return self._checkouts
+
+    def _has(self, repo: str, short: str) -> bool:
+        if repo not in self._commits:
+            tip = _main_tip(repo)
+            self._commits[repo] = _main_commits(repo, tip) if tip else ()
+        return _holds(self._commits[repo], short)
 
 
-def _origin_main(repo: str) -> str:
-    result = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/main"],
-                            capture_output=True, text=True, check=False)
-    return result.stdout.strip()
+def _holds(commits: tuple[str, ...], short: str) -> bool:
+    index = bisect_left(commits, short)
+    return index < len(commits) and commits[index].startswith(short)
 
 
 @cache
-def _on_main_cached(repo: str, merged: str, main: str) -> bool:
-    """Cached by the main tip: a new main tip asks git again."""
-    return bool(main) and on_main(Path(repo), merged)
+def _host_main_checkouts() -> tuple[str, ...]:
+    """The main checkouts of this host, read once for each process; a new repo needs a page restart."""
+    from scripts.lib import build_folders
+
+    return tuple(str(path) for path in build_folders.verified_main_checkouts().values())
+
+
+_COMMON_DIRS: dict[str, Path] = {}
+_MAIN_TIPS: dict[str, tuple[tuple[int, ...], str]] = {}
+_MAIN_COMMITS: dict[str, tuple[str, tuple[str, ...]]] = {}
+
+
+def _main_tip(repo: str) -> str:
+    """The origin/main tip of a repo. A stat of the ref files tells when git must read the tip again."""
+    if repo not in _COMMON_DIRS:
+        result = subprocess.run(["git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                capture_output=True, text=True, check=False)
+        _COMMON_DIRS[repo] = Path(result.stdout.strip()) if result.returncode == 0 else Path()
+    common = _COMMON_DIRS[repo]
+    stamp: list[int] = []
+    for name in ("refs/remotes/origin/main", "packed-refs"):
+        try:
+            found = (common / name).stat()
+            stamp.extend((found.st_mtime_ns, found.st_size, found.st_ino))
+        except OSError:
+            stamp.extend((0, 0, 0))
+    saved = _MAIN_TIPS.get(repo)
+    if saved is None or saved[0] != tuple(stamp):
+        result = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/main"],
+                                capture_output=True, text=True, check=False)
+        saved = _MAIN_TIPS[repo] = (tuple(stamp), result.stdout.strip())
+    return saved[1]
+
+
+def _main_commits(repo: str, tip: str) -> tuple[str, ...]:
+    """Each commit that main holds, sorted, kept for the last main tip of each repo only."""
+    saved = _MAIN_COMMITS.get(repo)
+    if saved is None or saved[0] != tip:
+        result = subprocess.run(["git", "-C", repo, "rev-list", tip, "--"], capture_output=True, text=True, check=False)
+        saved = _MAIN_COMMITS[repo] = (tip, tuple(sorted(result.stdout.split())) if result.returncode == 0 else ())
+    return saved[1]
 
 
 def _require_main(repo: Path, merged: str) -> None:
@@ -3156,6 +3222,25 @@ def remove_changes(merge: str, production: Path) -> list[str]:
                             datetime.now(UTC), production):
                 removed.append(f"{_owner(path)}/{row['#']}")
     return removed
+
+
+def take_back_changes(merges: Iterable[str], production: Path) -> list[str]:
+    """List 2607 (Opus read point 3): merges that are undone before main has them take back their entries.
+
+    Return one report line for each merge that had entries or could not take them back. A failure never stops
+    the caller, because the caller already stops for the undone merge.
+    """
+    from scripts.production import delivery_store
+
+    lines: list[str] = []
+    # Only a merge with a delivery record adds entries before its push.
+    for merge in (merge for merge in merges if delivery_store.records_for_merge(merge)):
+        try:
+            if removed := remove_changes(merge, production):
+                lines.append(f"change review: {merge[:SHORT]} did not reach main; took back " + ", ".join(removed))
+        except (ChangeReviewError, OSError, ValueError) as error:
+            lines.append(f"change review: {merge[:SHORT]} did not reach main; its entries stay: {error}")
+    return lines
 
 
 def close_confirmed_hidden(path: Path, written: Iterable[str], merge: str, production: Path, day: date) -> None:

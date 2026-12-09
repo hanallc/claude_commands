@@ -1411,7 +1411,11 @@ def undo_unpushed_merge(production: ProductionDocument, merge_head: str, before_
         raise checkpoint_gate.Stop("red", "failed", "merge is already pushed; cannot reset it",
                    "the showrunner will inspect the merge branch")
     _ = require_tested_tip(production, merge_head)
-    _ = good(git(checkout, "reset", "--keep", before_merge_tip or f"{merge_head}^1"), "red")
+    base = before_merge_tip or f"{merge_head}^1"
+    undone = good(git(checkout, "rev-list", "--first-parent", merge_head, f"^{base}", "--"), "red").split()
+    _ = good(git(checkout, "reset", "--keep", base), "red")
+    for line in change_review.take_back_changes(undone, production.doc):
+        print(line, flush=True)
 
 
 def tests(request: MergeRequest, paths: tuple[str, ...], merge_head: str) -> str:

@@ -3398,7 +3398,12 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
             promotion.add_changes(repo, change_review.production_doc(args.production), "main", merged)
         except ChangesStop as error:
             raise GateRefused(f"{error}; the merge is not pushed") from error
-        _ = land_main.push_to_origin(repo, "main", checked_git)
+        try:
+            _ = land_main.push_to_origin(repo, "main", checked_git)
+        except Exception:
+            for line in change_review.take_back_changes([merged], change_review.production_doc(args.production)):
+                print(line, flush=True)
+            raise
     else:
         from scripts.production.checkpoint_gate import Stop
         try:

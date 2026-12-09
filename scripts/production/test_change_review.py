@@ -1882,12 +1882,13 @@ class ReadyListTests(ProducerFixture):
     def live(self, merged: str, step: str = "restart") -> tuple[int, str, str]:
         return run("live", "--repo", str(self.repo), "--production", "top", "--merged", merged, "--step", step)
 
-    def recorded_merge(self, title: str) -> tuple[str, str]:
+    def recorded_merge(self, title: str, branch: str = "old-branch") -> tuple[str, str]:
         """A merge of a unit line on one item with its delivery record, not yet on main: (item, merge)."""
         from scripts.production import merge_records
 
         work = the_list.add(KEEPER_ID, title, owner=self.unit.id, source="test", changes={})
-        merged = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: Ready change | Read | Ready")
+        merged = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: Ready change | Read | Ready",
+                                   branch=branch)
         _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, self.git("rev-parse", "HEAD^2"),
                                           f"{merged}^1", merged, "integration")
         return work.id, merged
@@ -1959,6 +1960,36 @@ class ReadyListTests(ProducerFixture):
         rows = [row for row in change_review.pending(self.listing) if short in row["Merged"]]
         self.assertEqual([(row["#"], row["Change"], row[change_review.ITEM]) for row in rows],
                          [(entry, "Ready change", item)])
+
+    def test_a_re_merge_leaves_no_orphan_on_main_and_an_undone_merge_takes_back_its_entry(self) -> None:
+        """Opus read point 3: "on main" comes from main for the row's own merge, never True by default."""
+        from scripts.lib import build_folders
+        from scripts.production import merge_records
+
+        _, merged = self.recorded_merge("Work merged twice")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        row = change_review.pending(self.listing)[-1]
+        # A re-merge of the same unit commit replaces the record, which is keyed by source and item.
+        _ = self.git("checkout", "-b", "again", f"{merged}^1")
+        _ = self.git("merge", "--no-ff", "-m", "Merge again", f"{merged}^2")
+        again = self.git("rev-parse", "HEAD")
+        _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, f"{merged}^2", f"{again}^1",
+                                          again, "integration")
+        _ = self.git("checkout", "integration")
+        with mock.patch.object(build_folders, "verified_main_checkouts", return_value={"repo": self.repo}):
+            self.assertFalse(change_review.merged_on_main(row["Merged"]), "the row with no record is not on main")
+            self.promote()
+            _ = self.git("fetch", "origin", "main")
+            self.assertTrue(change_review.merged_on_main(row["Merged"]), "main has the merge, read from main")
+            self.assertFalse(change_review.merged_on_main(again[:change_review.SHORT]), "main has no re-merge")
+        self.assertEqual(change_review.take_back_changes([merged], self.doc), [])
+        _, unpushed = self.recorded_merge("Work undone before main", "undone-branch")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", unpushed)
+        entry = change_review.pending(self.listing)[-1]["#"]
+        lines = change_review.take_back_changes([unpushed], self.doc)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(entry, lines[0])
+        self.assertNotIn(entry, [pending["#"] for pending in change_review.pending(self.listing)])
 
     def test_a_failed_item_link_stops_the_push(self) -> None:
         """Opus read point 1: a row with an empty Item cell is not on its item, so main does not move."""

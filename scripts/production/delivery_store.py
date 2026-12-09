@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
-from functools import cache
+from functools import lru_cache
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -126,8 +126,9 @@ def records() -> list[DeliveryRecord]:
     return list(_records_at(root, stamp))
 
 
-@cache
+@lru_cache(maxsize=1)
 def _records_at(root: Path, _stamp: int) -> tuple[DeliveryRecord, ...]:
+    # Only the newest folder stamp is kept (Opus read point 6: the cache grew with each write).
     """A bad file is named on stderr and skipped, so one file cannot stop a scan."""
     found: list[DeliveryRecord] = []
     for path in sorted(root.glob("*.json")) if root.is_dir() else ():
