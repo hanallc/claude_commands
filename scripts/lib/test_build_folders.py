@@ -249,6 +249,31 @@ class FolderFormTests(unittest.TestCase):
                 with self.subTest(path=str(path)):
                     self.assertEqual(folder_publication.paths_are_live_test_runs((path,)), expected)
 
+    def test_affected_gate_can_publish_modules_only_in_its_own_suite(self) -> None:
+        _ = write_config_fixture(self.config, "roots.build.natedev=~/disk\n")
+        live = folders.build_root().resolve()
+        parent = live / folders.TEST_RUNS_NAME / "claude" / "verify" / "2"
+        outer_run = parent / "r-affected"
+        outer_run.mkdir(parents=True)
+        suite = folders.GateSuiteFolder("t-", folders.ExplicitBuildParent(parent))
+        with (folders.keep_host_folder_settings(), mock.patch.dict(os.environ),
+              folders.mark_test_run_folder(outer_run), conf_fixture.host_account_home(self.root),
+              mock.patch.object(folder_publication, "live_build_root", return_value=live),
+              mock.patch.object(folder_publication, "private_publication_tree",
+                                side_effect=lambda path: outer_run if path == outer_run else None)):
+            _ = os.environ.pop("CONF_DIR")
+            with folders.temporary_build_folder(suite) as suite_path:
+                module = folders.BuildFolderSpec(kind="tool", parent=suite_path, purpose="m0001", suffix_length=0)
+                with folders.temporary_build_folder(module) as module_path:
+                    self.assertTrue(module_path.is_dir())
+                    for fixture_path in (outer_run / "m0001", parent / "t-other" / "m0001", module_path / "fixture"):
+                        with self.subTest(fixture_path=fixture_path), self.assertRaises(folders.LiveBuildRootInTest):
+                            _ = folder_publication.publication_state((live,), paths=(fixture_path,))
+                self.assertFalse(module_path.exists())
+            self.assertFalse(suite_path.exists())
+            with self.assertRaises(folders.LiveBuildRootInTest):
+                _ = folder_publication.publication_state((live,), paths=(module_path,))
+
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
