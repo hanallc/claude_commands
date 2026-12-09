@@ -2160,14 +2160,17 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
 
 
 def _entry_row(rows: Iterable[dict[str, str]], item: Visible, merged: str) -> bool:
-    """Whether a row of this merge is on the item of a record entry, or on the empty cell of an unknown item."""
+    """Whether a row of this merge is linked on the item of a record entry."""
     named = item.work_item.identity if isinstance(item.work_item, WorkListItem) else ""
-    for row in rows:
-        found = _HASH.search(row.get("Merged", ""))
-        if (found is not None and (found[0].startswith(merged) or merged.startswith(found[0]))
-                and _plain(row.get(ITEM, "")) in {named, ""}):
-            return True
-    return False
+    if not named:
+        return False
+    return any(_of_merge(row.get("Merged", ""), merged) and _plain(row.get(ITEM, "")) == named for row in rows)
+
+
+def _of_merge(cell: str, merged: str) -> bool:
+    """Whether a Merged cell names this merge; a short hash and a longer one of the same merge match."""
+    found = _HASH.search(cell)
+    return found is not None and (found[0].startswith(merged) or merged.startswith(found[0]))
 
 
 def record_entry(check: str, *, hidden: bool = True) -> bool:
@@ -2182,7 +2185,8 @@ def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> s
     """List 2607: the unit's own line goes on the entry that the merge added before the push, never a second row.
 
     The entry is the row of this merge with the record's check words, on the line's item; with no item cell,
-    the one such row of this merge. In To review the line's words and picture replace the entry's text.
+    the one such row of this merge. move-item refuses an entry, because its item is not a separate change item,
+    so the entry stays on its item. In To review the line's words and picture replace the entry's text.
     In Reviewed the row keeps its text and verdict. Return the filled To review row, an empty text for a
     Reviewed entry, or None when no entry takes the line.
     """
@@ -2195,15 +2199,10 @@ def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> s
         columns, first, end = _table(path, lines, section)
         if ITEM not in columns or CHECK not in columns:
             continue
-        found: list[tuple[int, dict[str, str]]] = []
-        for index in range(first, end):
-            cells = dict(zip(columns, _table_cells(lines[index], columns)))
-            hashed = _HASH.search(cells.get("Merged", ""))
-            if (hashed is None or not (merged.startswith(hashed[0]) or hashed[0].startswith(merged))
-                    or not record_entry(cells.get(CHECK, ""), hidden=False)):
-                continue
-            if not named or _plain(cells.get(ITEM, "")) == named:
-                found.append((index, cells))
+        found = [(index, cells) for index in range(first, end)
+                 if _of_merge((cells := dict(zip(columns, _table_cells(lines[index], columns)))).get("Merged", ""), merged)
+                 and record_entry(cells.get(CHECK, ""), hidden=False)
+                 and (not named or _plain(cells.get(ITEM, "")) == named)]
         if len(found) != 1:
             continue
         index, cells = found[0]
@@ -3101,15 +3100,15 @@ def entry_keys(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
     for path in paths:
         for row in review_rows(path):
             found = _HASH.search(row.get("Merged", ""))
-            if found is not None:
-                # An item that names no List item leaves its cell empty; the entry is still on the list.
-                keys.add((_plain(row.get(ITEM, "")), found[0][:SHORT]))
+            # A row with an empty Item cell is not linked to an item, so it is no entry (Opus read point 1).
+            if found is not None and (item := _plain(row.get(ITEM, ""))):
+                keys.add((item, found[0][:SHORT]))
     return keys
 
 
 def entry_added(keys: Collection[tuple[str, str]], item: str, merge: str) -> bool:
-    """Whether the change of merge is on item, or on the list with the empty cell of an unknown item."""
-    return (item, merge[:SHORT]) in keys or ("", merge[:SHORT]) in keys
+    """Whether the change of merge is linked on item. A failed link leaves the cell empty, so main does not move."""
+    return bool(item) and (item, merge[:SHORT]) in keys
 
 
 def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,

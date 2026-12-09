@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 
-from scripts.production.change_review_test_support import registered_fixture_image
+from scripts.production.change_review_test_support import fixture_list_items, registered_fixture_image
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.production import checkpoint_gate
@@ -472,6 +472,8 @@ class MergeCheckpointFixture(unittest.TestCase):
             for name, folder in (("alpha", self.unit), ("beta", self.other)):
                 _ = fixture_member("unit", name=name, parent=owner.id,
                                    worktree=staff.PresentWorktree(remote.local_machine(), folder))
+            # The fixture commits name List 1 (fixture_review_message, DELIVERS).
+            _ = fixture_list_items(self.env, 1)
 
     def git(self, *args: str, cwd: Path | None = None, fixture_trailer: bool = True) -> str:
         if (fixture_trailer and cwd in (self.unit, self.other) and len(args) == 3

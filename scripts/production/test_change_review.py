@@ -1941,6 +1941,36 @@ class ReadyListTests(ProducerFixture):
             with self.assertRaisesRegex(change_review.ChangeReviewError, "the change is not added to its item"):
                 _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
 
+    def test_move_item_refuses_an_entry_and_the_unit_line_fills_it(self) -> None:
+        """Opus read point 11: move-item before the unit line comes is refused, so the line fills the entry."""
+        item, merged = self.recorded_merge("Work whose entry stays")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        entry = change_review.pending(self.listing)[-1]["#"]
+        other = the_list.add(KEEPER_ID, "The item that asks for the entry", owner=self.unit.id, source="test", changes={})
+        before = self.listing.read_bytes()
+        with self.assertRaisesRegex(the_list.ListError, f"{item}: the separate item has work"):
+            change_review._move_item(change_review.ReviewRowTarget(self.listing, entry),  # pyright: ignore[reportPrivateUsage]
+                                     change_review.WorkListItem(item), change_review.WorkListItem(other.id))
+        self.assertEqual(self.listing.read_bytes(), before)
+        self.promote()
+        code, _, error = self.ready()
+        self.assertEqual((code, error), (0, ""))
+        short = merged[:change_review.SHORT]
+        rows = [row for row in change_review.pending(self.listing) if short in row["Merged"]]
+        self.assertEqual([(row["#"], row["Change"], row[change_review.ITEM]) for row in rows],
+                         [(entry, "Ready change", item)])
+
+    def test_a_failed_item_link_stops_the_push(self) -> None:
+        """Opus read point 1: a row with an empty Item cell is not on its item, so main does not move."""
+        item, merged = self.recorded_merge("Work whose item link fails")
+        with mock.patch.object(the_list, "link_published_change", side_effect=OSError("link refused")):
+            with self.assertRaisesRegex(change_review.ChangeReviewError, f"not added to its item: {item} "):
+                _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        short = merged[:change_review.SHORT]
+        rows = [row for row in change_review.pending(self.listing) if short in row["Merged"]]
+        self.assertEqual([change_review.ITEM in row and row[change_review.ITEM] for row in rows], [""])
+        self.assertNotIn(("", short), change_review.entry_keys())
+
     def test_add_list_ready_and_live_fill_optional_cells_in_the_pending_table(self) -> None:
         _ = self.listing.write_text("""## To review
 
