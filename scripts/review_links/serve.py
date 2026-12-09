@@ -2276,10 +2276,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         headers = {"X-Review-Version": version} if version else {}
         if delivery_pending is not None:
             headers["X-Item-Delivery-Pending"] = str(delivery_pending).lower()
+        if content_type.startswith("text/html"):
+            content = review_page.complete_detail(content)
         render_seconds = time.monotonic() - started
         try:
             self.encoded_response(status, content, content_type, headers)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             self.close_connection = True
             self.log_error("Detail write failed for %s: render %.3f s, body %d bytes: %s",
                            key, render_seconds, len(content), error)
@@ -3508,7 +3510,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             version = snapshot.version
             if item is not None:
                 body, version = server.review_cache.studio_inline_body(snapshot, key, item)
-                body += list_page.STUDIO_DETAIL_END.encode()
             else:
                 body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
                                             allow_shown_id=allow_shown_id)
@@ -3552,7 +3553,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 (item,) = fields.get("item", [])
                 with server.list_store_access(), server.staff_read_scope():
                     card = list_page.linked_change_card(server.root, item, key)
-                content = (card + list_page.STUDIO_DETAIL_END).encode()
+                content = card.encode()
             except (review_items.ReviewRecordChanged, ValueError):
                 status = 404
                 content = b"The change is unavailable."
@@ -4620,13 +4621,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if server.mode is not ServerMode.LIVE:
             self.send_error(404)
             return
+        started = time.monotonic()
         with server.staff_read_scope():
             try:
                 members = staff.snapshot()
                 content = list_page.counts_strip()
             except (OSError, ValueError) as error:
                 print(f"review-links List counts: {error}", file=sys.stderr)
-                self.html_response(503, b"")
+                self.send_detail(self.path, b"", started, status=503)
                 return
             if include_linked_reviews:
                 try:
@@ -4636,20 +4638,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 except (OSError, ValueError, change_review.ChangeReviewError) as error:
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
-                content += list_page.STUDIO_DETAIL_END
-            self.html_response(200, content.encode())
+        self.send_detail(self.path, content.encode(), started)
 
     def list_closed_rows(self) -> None:
         """Serve the Closed rows that the List reads after its first paint."""
         server = cast(ReviewLinksServer, self.server)
+        started = time.monotonic()
         try:
             with server.list_store_access(), server.staff_read_scope():
                 content = list_page.render_closed_rows(server.root, held_unlinks=server.send_holds.sequence_unlinks())
         except (OSError, ValueError) as error:
             print(f"review-links List closed rows: {error}", file=sys.stderr)
-            self.html_response(503, b"")
+            self.send_detail(self.path, b"", started, status=503)
             return
-        self.html_response(200, content)
+        self.send_detail(self.path, content, started)
 
     def list_tag_fields(self, fields: dict[str, list[str]]) -> None:
         """Sign the tag request for an open List item."""

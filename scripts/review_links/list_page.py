@@ -3177,7 +3177,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                                                      frozenset(reply.change.key for reply in replies.linked), names.members)
                                  if item.state is not the_list.ItemState.CLOSED else ''),
                    change_keys=changes.keys)
-    return (f'<div data-list-card-detail>{body}</div>' + STUDIO_DETAIL_END).encode()
+    return review_page.complete_detail(f'<div data-list-card-detail>{body}</div>'.encode())
 
 
 # A pasted file path: in quotes, bare with plain spaces up to a file name, or bare with backslash spaces.
@@ -4929,10 +4929,11 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     pictures = PictureLinkStore(root)
     closed = [entry for entry in snapshot if entry.item.state is the_list.ItemState.CLOSED]
     changes = list_changes(root, closed, members, zone)
-    return ''.join(closed_row(entry, index, names=names, today=today, secret=secret,
+    body = ''.join(closed_row(entry, index, names=names, today=today, secret=secret,
                               pictures=pictures, owner_display=owner_display,
                               links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS))
                    for index, entry in enumerate(closed_entries(closed, changes))).encode()
+    return review_page.complete_detail(body)
 
 
 TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
@@ -5180,7 +5181,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<thead><tr>' + linked_headers + '</tr></thead>' + linked_row + '</table></div></section>'
                + counts + '</div>' + studio_page.LIST_END + studio_page.ORG_VIEW
                + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
-    return page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
+    page = page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
+    return review_page.complete_detail(page)
 
 
 DIALOGS = (VALUE_PICKER_TEMPLATE + OPEN_TAG_EDITOR_TEMPLATE
@@ -5351,7 +5353,7 @@ margin:0;font-size:17px;line-height:32px}
 font-size:13px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
 [data-list-linked-overlay]{min-height:0;overflow:auto;margin:0;border:0;border-radius:0}
 [data-list-linked-overlay] [data-list-item]{margin:0}
-[data-list-linked-overlay]>[role=status],[data-list-review-dialog]>[data-review-refresh-error]{margin:0;padding:16px 24px}
+[data-list-linked-overlay]>[role=status]{margin:0;padding:16px 24px}
 [data-list-review-dialog]:has([data-list-linked-overlay]:not([hidden])) .list-review-heading h2{
 position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;white-space:nowrap}
 [data-list-linked-overlay]:not([hidden]){flex:0 1 auto}
@@ -6470,8 +6472,7 @@ function firstContentfulPaint(){
 }
 async function readClosedRows(list){
  try{
-  const response=await fetch(list.dataset.closedRowsUrl,{cache:'no-store',signal:listRequestSignal()});
-  if(response.ok) return await response.text();
+  return await readStudioDetail(list.dataset.closedRowsUrl);
  }catch(_){}
  return undefined;
 }
@@ -7018,15 +7019,11 @@ function installListDetail(item,view=tableView){
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
 ''' + review_page.DETAIL_END_SCRIPT + r'''
-function showStudioDetailFailure(notice){
- showActionFailure(notice,'The item could not load. Close and open it to try again.');
-}
+const studioDetailFailure='The item could not load. Close and open it to try again.';
 async function readStudioDetail(url,unavailable='The item is unavailable.'){
  const response=await fetch(url,{cache:'no-store',signal:listRequestSignal()});
  if(!response.ok) throw new Error(unavailable);
- const text=await response.text();
- if(!hasDetailEnd(text)) throw new Error(unavailable);
- return text.slice(0,-studioDetailEnd.length);
+ return await readCompleteDetail(response,unavailable);
 }
 function readLinkedChange(item,card){
  const query=new URLSearchParams({'change-card':card.dataset.studioChange,item:item.dataset.key});
@@ -7533,8 +7530,9 @@ async function loadListDetail(item,view){
   view.preserveRecordRowTop(()=>view.presentItemRevision(item,version,renderListDetail(version,text,{view}),{initial:true}));
  }catch(_){
   if(current()){
-   loading.dataset.recordError='';
-   showStudioDetailFailure(loading);
+   loading.className='record-row-status';
+   showActionFailure(loading,studioDetailFailure);
+   if(view===tableView) view.itemError(studioDetailFailure);
   }
  }
 }
@@ -9263,11 +9261,8 @@ function loadListCounts(){
  return listCounts;
 }
 async function readListCounts(source){
- const url=source.dataset.listCountsUrl;
  try{
-  if(new URL(url,location.href).searchParams.get('linked-reviews')==='1') return await readStudioDetail(url);
-  const response=await fetch(url,{cache:'no-store',signal:listRequestSignal()});
-  if(response.ok) return await response.text();
+  return await readStudioDetail(source.dataset.listCountsUrl);
  }catch(_){}
  return undefined;
 }
@@ -9373,10 +9368,8 @@ function applyStudioDelta(list,shown,delta){
 function finishListRefresh(){
  void loadListCounts();
  loadClosedRowsWhenShown();
- const review=activeReview();
- const view=review && review.frame && review.frame.contentWindow;
- if(view) view.postMessage('console-shown',location.origin);
- if(!reviewDialog.contains(reviewRefreshError)) showActionFailure(reviewRefreshError);
+ activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
+ if(reviewRefreshError.textContent!==studioDetailFailure) showActionFailure(reviewRefreshError);
 }
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const signal=listRequestSignal();
@@ -9397,7 +9390,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  void linkedReviewSaveReports.flush();
  const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
  const delta=partial ? await response.json() : null;
- const markup=unchanged ? '' : delta ? delta.shell : await response.text();
+ const markup=unchanged ? '' : delta ? delta.shell : await readCompleteDetail(response,'The Studio page is not available.');
  const beforeParse=pauseForTyping();
  if(beforeParse) await beforeParse;
  if(!current()) return;
@@ -9713,7 +9706,7 @@ function listEditorOpen(scope=document){
 }
 function closeReviewCard(){
  const card=activeReview();
- if(!card || (card.frame && card.frame.hasAttribute('data-saving'))) return;
+ if(!card || card.frame.hasAttribute('data-saving')) return;
  reviewMotion.finish();
  if(activeDialogCard!==card) return;
  removeReviewFrame(card);
@@ -9722,15 +9715,9 @@ function closeReviewCard(){
  reopenReturnedReview();
 }
 function removeReviewFrame(card){
- if(reviewDialog.contains(reviewRefreshError)){
-  showActionFailure(reviewRefreshError);
-  content.before(reviewRefreshError);
- }
- if(card.frame){
-  card.frame.reviewDraft?.hide(reviewRefreshError);
-  card.frame.reviewDraft?.release();
-  card.frame.remove();
- }
+ card.frame.reviewDraft?.hide(reviewRefreshError);
+ card.frame.reviewDraft?.release();
+ card.frame.remove();
 }
 async function refreshSavedReview(){
  if(saving || refreshingReview || !savedReviews.size) return;
@@ -9755,7 +9742,7 @@ async function refreshSavedReview(){
 if(listHost) new MutationObserver(()=>{
  if(!listHost.hidden) return;
  const review=activeReview();
- if(review && (!review.frame || !review.frame.reviewDraft?.hasDraft())) closeReviewCard();
+ if(review && !review.frame.reviewDraft?.hasDraft()) closeReviewCard();
 }).observe(listHost,{attributes:true,attributeFilter:['hidden']});
 function closeActiveDialogCard(options){
  if(activeDialogCard?.kind==='list') closeListCard(options);
@@ -9897,7 +9884,8 @@ async function readListRow(key,signal=listRequestSignal()){
  const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal});
  if(response.status===404) return null;
  if(!response.ok) throw new Error('The List item is unavailable.');
- const page=new DOMParser().parseFromString(await response.text(),'text/html');
+ const text=await readCompleteDetail(response,'The List item is unavailable.');
+ const page=new DOMParser().parseFromString(text,'text/html');
  const list=page.querySelector('[data-list]');
  if(!list) throw new Error('The page has no list.');
  decodeListKeys(list);
@@ -9906,7 +9894,7 @@ async function readListRow(key,signal=listRequestSignal()){
 
 async function showListCard(key,label,returnFocus,{readMissing=false}={}){
  const previous=activeDialogCard,previousReview=activeReview();
- if(previousReview && previousReview.frame && previousReview.frame.hasAttribute('data-saving')) return;
+ if(previousReview?.frame.hasAttribute('data-saving')) return;
  const removePreviousReview=()=>{
   if(!previousReview) return;
   reviewMotion.finish();
@@ -10657,6 +10645,7 @@ document.addEventListener('click',event=>{
  if(!href) return;
  event.preventDefault();
  if(activeReview() || [...reviewDialog.querySelectorAll('iframe[data-saving]')].some(frame=>frame.src===href)) return;
+ if(reviewRefreshError.textContent===studioDetailFailure) showActionFailure(reviewRefreshError);
  const listCard=activeListCard();
  const returnFocus=listCard?.returnFocus ?? reviewLinkFocus(link);
  const returnEditor=dialogEditorToRestore(listCard);
@@ -10676,17 +10665,17 @@ document.addEventListener('click',event=>{
  }
  let parsed;
  const showParsedCard=()=>{
-  if(card.frame!==frame) return;
+  if(!frame.isConnected) return;
   const doc=frame.contentDocument;
-  if(doc && doc===parsed) return;
+  if(doc===parsed || doc?.URL==='about:blank') return;
   parsed=doc;
   if(!hasDetailEnd(doc?.body?.lastElementChild?.outerHTML ?? '')){
-   if(activeDialogCard===card){
-    reviewDialog.insertBefore(reviewRefreshError,frame);
-    frame.remove();
-    card.frame=null;
-    showStudioDetailFailure(reviewRefreshError);
-   }
+   savedReviews.delete(card);
+   const queued=returnedReviews.indexOf(card);
+   if(queued!==-1) returnedReviews.splice(queued,1);
+   removeReviewFrame(card);
+   if(activeDialogCard===card) finishDialogCard(card);
+   showActionFailure(reviewRefreshError,studioDetailFailure);
    return;
   }
   frame.style.removeProperty('visibility');

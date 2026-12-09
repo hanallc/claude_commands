@@ -1,6 +1,7 @@
 """The shared page status keeps state, age and request timing together."""
 from __future__ import annotations
 
+import gzip
 import html
 import json
 import os
@@ -1320,7 +1321,8 @@ async function report(){await realFetch('/results',{method:'POST',body:JSON.stri
 '''
 
 
-def window_probe_results(documents: dict[str, bytes], start: str, browser: str) -> list[list[str]]:
+def window_probe_results(documents: dict[str, bytes], start: str, browser: str, *,
+                         wire_headers: dict[str, dict[str, str]] | None = None) -> list[list[str]]:
     """Serve the documents, show the start path in a 1100 x 700 frame and return the failure lists of the probe."""
     results: list[list[str]] = []
     complete = threading.Event()
@@ -1344,7 +1346,9 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
                 return
             self.send_response(200)
             self.send_header('Content-Type', kind)
-            self.send_header('Content-Length', str(len(body)))
+            headers = {'Content-Length': str(len(body)), **(wire_headers or {}).get(path, {})}
+            for name, value in headers.items():
+                self.send_header(name, value)
             self.end_headers()
             _ = self.wfile.write(body)
 
@@ -1384,6 +1388,49 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
 PICTURE = (b'<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">'
            + b'<rect width="400" height="300" fill="#c33"/></svg>')
 WINDOW_BROWSERS = tuple(name for name in ('chrome', 'firefox') if shutil.which('google-chrome' if name == 'chrome' else name))
+
+
+class DetailResponseTests(unittest.TestCase):
+    @unittest.skipUnless(WINDOW_BROWSERS, "Firefox or Chrome is required for browser checks")
+    def test_browsers_reject_short_detail_responses(self) -> None:
+        body = b'<p>A complete detail.</p>'
+        complete = review_page.complete_detail(body)
+        compressed = gzip.compress(complete)
+        wire_headers = {
+            '/short-plain': {'Content-Length': str(len(complete))},
+            '/short-gzip': {'Content-Length': str(len(compressed)), 'Content-Encoding': 'gzip'},
+            '/short-text': {'Content-Encoding': 'gzip'},
+            '/complete-text': {'Content-Encoding': 'gzip'},
+        }
+        probe = ('<script>' + review_page.DETAIL_END_SCRIPT + r'''
+(async()=>{
+ const failures=[];
+ for(const [path,expected] of [['/short-plain',SHORT_WIRE],['/short-gzip',SHORT_WIRE],['/short-text','text']]){
+  let result;
+  try{
+   const text=await (await fetch(path)).text();
+   result=hasDetailEnd(text) ? 'complete' : 'text';
+  }catch(_){result='reject';}
+  if(result!==expected) failures.push(path+' returned '+result+' instead of '+expected+'.');
+  try{
+   await readCompleteDetail(await fetch(path),'The item is unavailable.');
+   failures.push(path+' passed the detail check.');
+  }catch(_){}
+ }
+ try{
+  const text=await readCompleteDetail(await fetch('/complete-text'),'The item is unavailable.');
+  if(text!=='<p>A complete detail.</p>') failures.push('The complete gzip response lost its detail.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>''').encode()
+        for browser in WINDOW_BROWSERS:
+            with self.subTest(browser=browser):
+                short_wire = json.dumps('text' if browser == 'firefox' else 'reject').encode()
+                documents = {'/probe': probe.replace(b'SHORT_WIRE', short_wire), '/short-plain': body,
+                             '/short-gzip': compressed[:len(compressed) // 2], '/short-text': gzip.compress(body),
+                             '/complete-text': compressed}
+                self.assertEqual(window_probe_results(documents, '/probe', browser, wire_headers=wire_headers), [[]])
 
 
 def window_page(probe: str, actions: tuple[str, ...] = (), before_title: str = '', after_title: str = '') -> bytes:

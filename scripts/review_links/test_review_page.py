@@ -5476,7 +5476,7 @@ frame.addEventListener('load',()=>{
  const failures=[];
  const form=frame.contentDocument.querySelector('[data-review-form]');
  const notice=frame.contentDocument.querySelector('[data-review-card-notice]');
- if(CUT ? form || notice?.textContent!=='The card is unavailable.' : !form || notice?.textContent)
+ if(EARLY ? form || notice : CUT ? form || notice?.textContent!=='The card is unavailable.' : !form || notice?.textContent)
   failures.push('The bookmark must mount only a complete card.');
  void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 },{once:true});
@@ -5485,7 +5485,8 @@ frame.src=PLACE;
         title = card.index(b'</title>') + len(b'</title>')
         for end in (title, len(card) - 1, len(card)):
             with self.subTest(end=end):
-                script = probe.replace(b'CUT', json.dumps(end < len(card)).encode())
+                script = probe.replace(b'EARLY', json.dumps(end == title).encode())
+                script = script.replace(b'CUT', json.dumps(end < len(card)).encode())
                 script = script.replace(b'PLACE', json.dumps(place).encode())
                 self.assertEqual(window_probe_results(
                     {review_page.PAGE_PATH: card[:end], '/probe': script}, '/probe', 'firefox'), [[]])

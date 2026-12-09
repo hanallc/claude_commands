@@ -73,11 +73,22 @@ CARD_ERROR = b'<p role="status" data-review-card-unavailable>This card is not av
 STUDIO_DETAIL_END = '<meta data-studio-detail-complete="">'
 DETAIL_END_SCRIPT = '\nconst studioDetailEnd=' + json.dumps(STUDIO_DETAIL_END) + r''';
 function hasDetailEnd(text){return text.endsWith(studioDetailEnd);}
+async function readCompleteDetail(response,unavailable){
+ const text=await response.text();
+ if(!hasDetailEnd(text)) throw new Error(unavailable);
+ return text.slice(0,-studioDetailEnd.length);
+}
 '''
 NO_SEND_RECEIVERS: Mapping[str, page_frame.SendReceiver] = MappingProxyType({})
 NO_LINKED_CHANGE_KEYS: frozenset[str] = frozenset()
 REVIEW_REVISION_CHANGED = 'this item changed while Review was open.'
 REVIEW_DRAFT_CHOICE_CHANGED = 'this item changed. Open the card to choose again.'
+
+
+def complete_detail(content: bytes) -> bytes:
+    """Mark the end of a complete HTML response."""
+    end = STUDIO_DETAIL_END.encode()
+    return content if content.endswith(end) else content + end
 
 
 class ReviewBodyView(Enum):
@@ -375,7 +386,7 @@ class ReviewSnapshot:
         if view is ReviewBodyView.TABLE:
             if body == CARD_ERROR:
                 return body
-            return self.with_summary(item, body) + STUDIO_DETAIL_END.encode()
+            return complete_detail(self.with_summary(item, body))
         entry = next((entry for entry in self.entries if entry['key'] == key), None)
         if entry is None:
             entry = card_entry(item, self.members, self.names, self.zone)
@@ -436,7 +447,7 @@ class ReviewSnapshot:
             assets = retain_record_assets(item, change_page.DeliveryStatus(root), sources)
         body = self.render_body(item, assets, view=view)
         if view is ReviewBodyView.TABLE:
-            return body if body == CARD_ERROR else body + STUDIO_DETAIL_END.encode()
+            return complete_detail(body)
         entry = card_entry(item, self.members, self.names, self.zone)
         return render_card(self, entry, body.decode(), waiting_why=item.waiting_why)
 
@@ -2435,10 +2446,8 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT
                + page_frame.LIST_ITEM_DIALOG_SCRIPT + '</script>')
     # Register the load check before the title so it runs if the card body never arrives.
-    start = ('<style>:root{color-scheme:light dark;font:17px/1.55 system-ui,sans-serif}'
-             + ':root[data-theme="dark"]{color-scheme:dark}:root[data-theme="light"]{color-scheme:light}</style>'
-             + '<script>' + page_frame.ACTION_STATUS_SCRIPT + DETAIL_END_SCRIPT + CARD_START_SCRIPT + '</script>').encode()
-    return change_page.document(content, 'Review card').replace(b'<title>', start + b'<title>', 1) + STUDIO_DETAIL_END.encode()
+    start = ('<script>' + page_frame.ACTION_STATUS_SCRIPT + DETAIL_END_SCRIPT + CARD_START_SCRIPT + '</script>').encode()
+    return complete_detail(change_page.document(content, 'Review card').replace(b'<title>', start + b'<title>', 1))
 
 
 def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: float) -> bytes:
@@ -3618,15 +3627,8 @@ CARD_START_SCRIPT = r'''let startReviewCard;
 document.addEventListener('DOMContentLoaded',()=>{
  if(hasDetailEnd(document.body.lastElementChild?.outerHTML ?? '')) startReviewCard?.();
  else{
-  let notice=document.querySelector('[data-review-card-notice]');
-  if(!notice){
-   notice=document.createElement('p');
-   notice.className='action-failure';
-   notice.setAttribute('role','alert');
-   notice.dataset.reviewCardNotice='';
-   (document.querySelector('main') ?? document.body).append(notice);
-  }
-  showActionFailure(notice,'The card is unavailable.');
+  const notice=document.querySelector('[data-review-card-notice]');
+  if(notice) showActionFailure(notice,'The card is unavailable.');
  }
  window.frameElement?.dispatchEvent(new Event('review-card-parsed'));
 },{once:true});
@@ -3675,10 +3677,8 @@ function showCard(row){
 async function readCard(){
  const response=await reviewFetch(location.href,{cache:'no-store',signal:reviewRequestSignal()});
  if(!response.ok) throw new Error('HTTP '+response.status);
- const text=await response.text();
- if(!hasDetailEnd(text)) throw new Error('The card is unavailable.');
  const template=document.createElement('template');
- template.innerHTML=text;
+ template.innerHTML=await readCompleteDetail(response,'The card is unavailable.');
  const page=template.content;
  const body=page.querySelector('[data-card-body]')?.content;
  if(!body) throw new Error('The card is unavailable.');

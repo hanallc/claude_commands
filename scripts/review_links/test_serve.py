@@ -11827,6 +11827,7 @@ addEventListener('DOMContentLoaded', async () => {
         )
         attempts: list[tuple[int, int]] = []
         send = serve.ReviewLinksHandler.send_encoded_response
+        value_error_route = review_page.card_url(change) + "&write-error=value"
 
         def disconnect(handler: serve.ReviewLinksHandler, status: int, content: bytes, media: str,
                        headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
@@ -11836,6 +11837,8 @@ addEventListener('DOMContentLoaded', async () => {
             def write_headers(data: bytes) -> int:
                 if data.startswith(b"HTTP/"):
                     return write(data)
+                if handler.path == value_error_route:
+                    raise ValueError("The fixture disconnected.")
                 raise BrokenPipeError("The fixture disconnected.")
 
             with patch.object(handler.wfile, "write", write_headers):
@@ -11843,7 +11846,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         with (patch.object(self.server, "root", case.root),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
-            for path, key in routes:
+            for path, key in (*routes, (value_error_route, change)):
                 with self.subTest(path=path):
                     attempts.clear()
                     errors = io.StringIO()
@@ -16230,7 +16233,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                                         headers=encoding)
             self.assertEqual(response.status, 200)
             self.assertEqual(response.headers.get("content-encoding"), "gzip")
-            self.assertEqual(gzip.decompress(response.body), footer.encode())
+            self.assertEqual(gzip.decompress(response.body), review_page.complete_detail(footer.encode()))
             counts.assert_called_once()
 
     def add_list_filter_items(self) -> staff.StaffId:

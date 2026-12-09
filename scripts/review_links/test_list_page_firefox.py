@@ -1549,7 +1549,12 @@ async function inspect(){
   source.click();
   const frame=dialog.querySelector('iframe:not([hidden])');
   if(!frame) throw new Error('The card frame is missing.');
-  return new Promise(resolve=>frame.addEventListener('load',()=>resolve(frame.contentDocument),{once:true}));
+  return new Promise(resolve=>frame.addEventListener('load',()=>{
+   const card=frame.contentDocument;
+   check(frame.isConnected && card.URL===frame.src && card.querySelector('.review-box') &&
+    getComputedStyle(frame).visibility==='visible','Firefox loads the card at the iframe source.');
+   resolve(card);
+  },{once:true}));
  };
  async function inspectLater(cardDoc){
   const cardWin=cardDoc.defaultView,box=cardDoc.querySelector('.review-box');
