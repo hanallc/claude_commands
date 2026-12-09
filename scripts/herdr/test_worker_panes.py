@@ -1884,6 +1884,14 @@ class WorkerPaneTests(StaffTestCase):
         self.assertFalse(any(argument.startswith("notify=") for argument in arguments))
         self.assertEqual(len(self.world.launches), 2)
 
+    def test_worker_launch_uses_the_requested_pass_window(self) -> None:
+        row = replace(self.worker("window-worker"), role=staff.KnownWorkerRole("impl"))
+        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker": "claude:opus:high"},
+            "claude.agents": {"opus": "high"}, "compact_windows": {"worker.implement": "280000",
+                "worker.test": "320000"}}, base_text="[test_fixture]\n")
+        policy = worker_panes.launch_policy("test", member=row)
+        self.assertEqual(policy.compact_window, ("--autocompact", "320000"))
+
     def test_resume_uses_the_pane_folder_only_for_codex(self) -> None:
         for family in ("codex", "claude"):
             with self.subTest(family=family):

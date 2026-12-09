@@ -98,7 +98,7 @@ The writer reports each role or tool that it keeps.
 Family aliases such as `sol` resolve to a concrete model from `[codex.families]`.
 The Claude catalog and family aliases are hand-maintained. Each `[claude.families]` value is the family word itself (`fable=fable`).
 A Claude launch turns that word into the newest model of the family; see [Claude family resolution](#claude-family-resolution).
-`production` has only a Claude set. `design_roles` has only a Codex set.
+In the legacy form, `production` has only a Claude set and `design_roles` has only a Codex set.
 
 ### Registry publication
 

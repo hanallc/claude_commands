@@ -3264,6 +3264,23 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                     self.assertNotIn(row.name, errors.getvalue())
                 self.assertNotIn("TEST-unassigned", errors.getvalue())
 
+    def test_bulk_restart_accepts_a_named_worker_when_its_kind_has_no_model(self) -> None:
+        owner = self.rows[0]
+        row = replace(self.rows[1], kind="worker", unit_type=staff.NotUnit(), parent=staff.ReportsTo(owner.id),
+                      role=staff.KnownWorkerRole("impl"))
+        record = staff.StaffSnapshot((owner, row))
+        _ = write_registry(models_registry.registry_path(), {
+            "roles": {f"worker.{row.id}": "claude:opus:high"}, "claude.agents": {"opus": "high"},
+        }, base_text="[test_fixture]\n")
+        with (patch.object(staff, "initial_snapshot", return_value=record),
+              patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
+              patch.object(restart, "stop_row") as stop,
+              patch.object(restart, "start_row", return_value="w1:p1") as start,
+              patch.object(staff, "row_operation")):
+            self.assertEqual(restart.restart(stop_all=True, only=(str(row.id),)), 0)
+        self.assertEqual([item.args[0] for item in stop.call_args_list], [row])
+        self.assertEqual([item.args[0] for item in start.call_args_list], [row])
+
     def test_restart_selected_caller_detaches_before_any_stop(self) -> None:
         for variable in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
             with (self.subTest(variable=variable),

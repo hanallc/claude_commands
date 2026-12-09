@@ -117,7 +117,9 @@ def approved_role_form(text: str) -> bool:
     role_rows = sections.get("roles", {})
     return ("roles" in sections and "assignments" not in sections
             and ("service_tiers" in sections or not role_rows
-                 or any(key.split(".")[-1] not in ROLE_SETTINGS for key in role_rows)))
+                 or any(key.split(".")[-1] not in ROLE_SETTINGS
+                        or (key.split(".")[-1] != "model" and value.startswith(("claude:", "codex:")))
+                        for key, value in role_rows.items())))
 
 
 def parse_role_address(key: str, setting: RoleSettingName = "model") -> RoleKey:

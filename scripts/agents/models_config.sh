@@ -52,7 +52,7 @@ models_registry_text() {
 }
 
 models_launch_configuration() {
-    _models_registry_parse --launch || return 1
+    _models_registry_parse --launch --no-role-projection || return 1
     export MODELS_LAUNCH_CONFIGURATION MODELS_CONFIG_FILE="$MODELS_REGISTRY_PATH"
 }
 

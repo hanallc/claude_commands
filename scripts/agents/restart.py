@@ -277,7 +277,8 @@ def restore_profile_work(launch: ProfileSwitchLaunch, source: staff.StaffRow, pu
 
 def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                            settings: models_registry.LaunchSettings, label: str, operation: str, *,
-                           resume_source: bool = False) -> ProfileSwitchLaunch:
+                           resume_source: bool = False,
+                           configuration: models_registry.LaunchModelConfiguration | None = None) -> ProfileSwitchLaunch:
     """Check the enrolled role, launch host and account before changing its owner."""
     from scripts.agents import remote
     from scripts.herdr import worker_panes
@@ -299,7 +300,8 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                    else accounts.NamedAccount(label, row.home.path))
     else:
         account = accounts.check_profile_switch_account(settings.kind, label)
-    configuration = models_registry.current_launch_snapshot()
+    if configuration is None:
+        configuration = models_registry.current_launch_snapshot()
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission = DirectorSwitchAdmission()
     identity = str(row.current_session) if resume_source else ""
     if row.kind == "worker":
@@ -2731,7 +2733,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         for row in selected:
             if row.kind != "worker":
                 continue
-            policy = checked_role_policy(dispatch_role(row))
+            policy = checked_role_policy(dispatch_role(row), member=row)
             if isinstance(policy, StartRefused):
                 _anomaly(row, f"{policy.reason.value}: {policy.detail}")
                 refused_workers.add(row.id)

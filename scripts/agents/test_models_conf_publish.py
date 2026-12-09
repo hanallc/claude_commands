@@ -318,6 +318,25 @@ done
         self.assert_ok(self.command(GIT, "push", "-q"))
         return candidate
 
+    def test_approved_cli_keeps_all_families_if_a_target_pair_is_invalid(self) -> None:
+        candidate = self.migrate_default_models_fixture()
+        cli = candidate.cli.replace("interactive.claude.model=opus:high", "interactive.claude.model=opus:invalid")
+        self.assertNotEqual(cli, candidate.cli)
+        _ = self.cli.write_text(cli)
+        result = self.default_models("cli", "claude")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("effort 'invalid'", result.stderr)
+        self.assertEqual(self.cli.read_text(), cli)
+        self.assertEqual(self.registry.read_text(), candidate.models)
+
+    def test_approved_cli_reports_that_hand_made_keeps_claude(self) -> None:
+        _ = self.cli.write_text(self.cli.read_text() + "\nhand_made.claude.model=opus:high\n")
+        _ = self.migrate_default_models_fixture(cli_family="claude")
+        result = self.default_models("cli", "codex")
+        self.assert_ok(result)
+        self.assertIn("# kept cli.hand_made on claude: no codex pair for cli.hand_made", result.stdout)
+        self.assertIn("hand_made.family=claude", self.cli.read_text())
+
     def test_default_models_edits_the_migrated_cli_without_assignments(self) -> None:
         candidate = self.migrate_default_models_fixture()
         result = self.default_models("cli.interactive", "fast")
@@ -545,7 +564,7 @@ print(json.dumps(models_registry.ConfigurationPair(config.text, config.cli.text)
                 registry = config / "models.conf"
                 _ = write_registry(registry, {"assignments": {"cli": "codex", "cli.interactive": "claude",
                     "direct.review": "claude"},
-                    "direct.claude": {"impl": "opus:high", "test": "opus:high", "fix": "opus:high", "review": "opus:high"},
+                    "direct.claude": {"impl": "opus:high", "test": "opus:high", "fix": "opus:high", "review": "opus:xhigh"},
                     "cli.options": {"codex_service_tier.merge_branch": "fast"},
                     "direct.options": {"codex_service_tier": "flex", "codex_service_tier.impl": "fast"},
                     "codex.agents": {"gpt-fixture": "high"}}, update=True)
@@ -588,6 +607,7 @@ merge_branch.codex.service_tier=fast
                 self.assertIn("+interactive.family=claude", preview.diffs[models_registry.CLI_PATH])
                 self.assertEqual(preview.selections["worker.implement"].tier, "fast")
                 self.assertEqual(preview.selections["worker.test"].tier, "flex")
+                self.assertIsInstance(preview.selections["worker.review"].profile.effort, models_registry.NativeDefaultEffort)
                 proof_file = checkout / "migration-proof.json"
                 models_hash, cli_hash = preview.after.hashes
                 _ = proof_file.write_text(json.dumps([{

@@ -1743,8 +1743,10 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
             if isinstance(member.row.paused, staff.Paused):
                 continue
             if expected["actual_profile"]["family"] != family:
+                configuration = (models_registry.proposed_profile_configuration(member.edit.rows)
+                                 if registry_rows.approved_role_form(prepared.configuration.text) else None)
                 _ = restart.prepare_profile_switch(member.row, prepared.record, member.edit.result.settings,
-                                                   expected["account"], preview_id)
+                                                   expected["account"], preview_id, configuration=configuration)
             elif target.account:
                 _ = accounts.check_profile_switch_account(family, expected["account"])
     else:

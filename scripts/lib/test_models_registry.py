@@ -1650,6 +1650,28 @@ class LaunchSettingsTests(unittest.TestCase):
         launch = models_registry.resolve_profile("worker", "", "", "staff-one", "test",
             models_registry.launch_snapshot(), requested_family="codex")
         self.assertEqual((launch.settings.model, launch.settings.service_tier), ("gpt-test", "fast"))
+        shell = subprocess.run([
+            "bash", "-c", 'source "$1"; _agents_resolve_task direct.test codex worker.staff-one.model worker.test.model ' +
+            '&& printf "%s\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_SERVICE_TIER"',
+            "settings-test", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"),
+        ], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(shell.returncode, 0, shell.stderr)
+        self.assertEqual(tuple(shell.stdout.splitlines()), launch.settings)
+
+    def test_resume_uses_the_bare_unit_window_when_a_namesake_is_retired(self) -> None:
+        from scripts.agents import member_launch, pane_record
+
+        record = self.namesake_units("duplicate")
+        member, namesake = record.rows[2:]
+        retired = replace(namesake, worktree=staff.RemovedWorktree("natedev", self.root))
+        record = staff.StaffSnapshot((*record.rows[:3], retired))
+        _ = write_registry(self.path, {"roles": {"unit": "claude:opus:high", "unit.duplicate": "claude:sonnet:high"},
+            "compact_windows": {"unit": "280000", "unit.duplicate": "320000"},
+            "claude.agents": {"opus": "high", "sonnet": "high"}}, base_text="[test_fixture]\n")
+        configuration = models_registry.launch_snapshot()
+        self.assertEqual(member_launch.staff_launch_settings(member, record, configuration).model, "sonnet")
+        self.assertEqual(pane_record.member_compact_window(member.current_session, record, configuration=configuration),
+                         ["--autocompact", "320000"])
 
     def test_approved_window_uses_the_qualified_address_and_accepts_design_roles(self) -> None:
         _ = write_registry(self.path, {"roles": {"unit": "claude:opus:high"},
@@ -1676,6 +1698,20 @@ class LaunchSettingsTests(unittest.TestCase):
             _ = models_registry.save_compact_window("unit", 310000)
         self.assertEqual(self.path.read_text(), text)
 
+    def test_legacy_window_write_reports_the_invalid_role_before_parsing_its_name(self) -> None:
+        text = "[assignments]\ndirect=claude\n\n[compact_windows]\nunit.%ZZ=320000\n"
+        _ = self.path.write_text(text)
+        with self.assertRaisesRegex(ValueError, r"^\[compact_windows\] has an invalid role 'unit\.%ZZ'\.$"):
+            _ = models_registry.save_compact_window("unit", 310000)
+        self.assertEqual(self.path.read_text(), text)
+
+    def test_approved_window_write_keeps_the_model_for_the_producer_named_compact_window(self) -> None:
+        model = "producer.compact_window=claude:opus:low\n"
+        _ = self.path.write_text(f"[roles]\nproducer=claude:opus:high\n{model}\n[compact_windows]\nproducer=300000\n")
+        saved = models_registry.save_compact_window("producer", 310000)
+        self.assertIn(model, saved.text)
+        self.assertEqual(models_registry.checked_compact_windows(saved.text), {"producer": "310000"})
+
     def test_launch_snapshot_rejects_dec8_addresses(self) -> None:
         for text in ("[roles]\nworker.test.model=claude:opus:high\n",
                      "[role_service_tiers]\nworker.test=fast\n"):
@@ -1687,6 +1723,11 @@ class LaunchSettingsTests(unittest.TestCase):
         _ = write_registry(self.path, {"roles": {"worker": "claude:opus:high", "designer": "invalid"},
             "claude.agents": {"opus": "high"}}, base_text="[test_fixture]\n")
         self.assertEqual(self.settings("direct", "test").model, "opus")
+        with patch.object(models_registry, "parse_role_profiles", wraps=models_registry.parse_role_profiles) as parse:
+            result = invoke_cli(models_registry, models_registry.main, ["shell", "--launch", "--task", "direct.test"],
+                                os.environ, self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        parse.assert_called_once_with("claude:opus:high")
 
     def test_each_producer_launch_requires_the_one_valid_profile(self) -> None:
         for value, valid in (("claude:sonnet:high", True), ("codex:gpt-test:high", True),

@@ -5522,7 +5522,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                     row = plan.member.staff_row(record)
                     if row is None or row.kind != "worker":
                         continue
-                    policy = worker_panes.checked_role_policy(worker_panes.dispatch_role(row))
+                    policy = worker_panes.checked_role_policy(worker_panes.dispatch_role(row), member=row)
                     if isinstance(policy, worker_panes.StartRefused):
                         role_failures[session] = StopFailed(plan.identity, f"{policy.reason.value}: {policy.detail}")
                     else:

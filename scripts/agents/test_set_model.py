@@ -1325,6 +1325,29 @@ unit.director=flex
     def test_stopped_main_worker_group_retries_both_directors_with_one_operation(self) -> None:
         self.check_worker_group_switch_claims(roll_back=False, legacy_progress=True)
 
+    def test_approved_named_worker_move_checks_the_first_codex_profile_before_saving(self) -> None:
+        fixture = self.pane_move_fixture()
+        at = datetime.now(timezone.utc)
+        worker = fixture.worker("i1716-wednesday-candidate-worker", live=False)
+        fixture.dispatch(worker, status="completed")
+        worker = staff.set_home(worker.id, staff.SessionHome(fixture.account_home("claude1")))
+        worker = staff.publish_owner(worker, worker.current_session, "claude", remote.local_machine(), started_at=at)
+        registry = fixture.root / "conf/models.conf"
+        _ = write_registry(registry, {"roles": {"worker": "claude:opus:high", f"worker.{worker.id}": "claude:opus:high"},
+            "claude.agents": {"opus": "high"}, "codex.agents": {"gpt-test": "high"}}, base_text="[test_fixture]\n")
+        self.write_cache("gpt-test")
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at.isoformat()))
+        scope = set_model.ProfileMoveScope("workers", worker.id)
+        target = set_model.ProfileMoveTarget("gpt-test", "high", "codex2")
+        request = worker.name + "-request"
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(stop_resume, "switch_profile", return_value=stop_resume.ProfileSwitchPending("Fixture switch.")) as switch):
+            preview = accounts.preview_move(scope, target, request)
+            self.assertTrue(preview["eligible"], preview)
+            result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+        self.assertEqual((result.exit_code, result.report.get("status")), (1, "pending"), result.report)
+        switch.assert_called_once()
+
     def test_worker_switch_retries_after_a_pause_between_stop_and_export(self) -> None:
         fixture = self.pane_move_fixture()
         machine = remote.local_machine()
