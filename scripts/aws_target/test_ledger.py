@@ -15,6 +15,7 @@ from pathlib import Path
 import subprocess
 from threading import Event
 import time
+from types import SimpleNamespace
 from typing import cast, override
 from unittest import mock
 import unittest
@@ -59,6 +60,67 @@ class LedgerTests(CostFixture):
     def inventory(self, at: int, monthly: str = "0") -> None:
         self.book.record_inventory(ledger.ResourceInventory(
             at, (ledger.PricedResource("retained-storage", Decimal(monthly)),), "priced fixture inventory"))
+
+    def test_gate_lock_times_measure_wait_and_hold_through_a_failed_step(self) -> None:
+        samples: list[ledger.GateCostLedgerLock] = []
+        events: list[str] = []
+        ticks = iter((7.0, 9.0, 14.0))
+
+        def clock() -> float:
+            events.append('clock')
+            return next(ticks)
+
+        def flock(handle: io.TextIOWrapper, operation: int) -> None:
+            events.append('acquire' if operation == fcntl.LOCK_EX else 'release')
+            self.assertEqual(samples, [])
+            fcntl.flock(handle, operation)
+
+        with (mock.patch.object(ledger, 'time', SimpleNamespace(monotonic=clock)),
+              mock.patch.object(ledger, 'fcntl', SimpleNamespace(flock=flock, LOCK_EX=fcntl.LOCK_EX, LOCK_UN=fcntl.LOCK_UN))):
+            with self.assertRaisesRegex(ValueError, 'Fixture failure'):
+                with self.book.measure_gate_locks('reconcile', samples), self.book.locked_snapshot():
+                    events.append('work')
+                    raise ValueError('Fixture failure')
+            self.assertEqual(events, ['clock', 'acquire', 'clock', 'work', 'release', 'clock'])
+        self.assertEqual(samples, [ledger.GateCostLedgerLock('reconcile', 2, 5)])
+
+    def test_gate_launch_saves_region_cap_and_copy_updates_with_one_write(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        booking = ledger.GateReservation('launch', self.start, self.start + 3600, Decimal(1), Decimal(0))
+        copy = ledger.GpuClosureCopy('copy', ledger.GateTrialBudget('trial', Decimal(2)), 'bucket', 'key',
+            ledger.GpuBundleTransfer(100, Decimal('.10')), self.start, COUNTED_IN_DAILY_LIMIT,
+            state=ledger.GpuClosureCopyPending(100))
+        for daily, monthly, reason in (('2', '2', ''), ('.5', '2', 'daily_limit'), ('2', '.5', 'monthly_limit')):
+            with self.subTest(reason=reason):
+                self.costs({'daily_limit_usd': daily, 'monthly_limit_usd': monthly})
+                with self.book.transaction() as state:
+                    state.gate_reservations = [booking]
+                    state.gpu_closure_copies = [copy]
+                with (mock.patch.object(Path, 'read_text', autospec=True, side_effect=Path.read_text) as read,
+                      mock.patch.object(ledger, 'write_text_atomic', wraps=write_text_atomic) as save):
+                    with self.book.gate_launch_transaction(booking.attempt, 'us-east-2') as launch:
+                        self.assertEqual(launch.check_launch_booking(self.settings, booking.attempt, self.start), reason)
+                        save.assert_not_called()
+                    self.assertEqual(read.call_args_list.count(mock.call(self.book.path)), 1)
+                    save.assert_called_once()
+                    self.assertEqual(save.call_args.args[0], self.book.path)
+                state = self.book.read_snapshot()
+                saved, = state.gate_reservations
+                self.assertEqual(saved.region, 'us-east-2')
+                self.assertEqual(saved.state, ledger.GateAbsent(self.start) if reason else booking.state)
+                settled, = state.gpu_closure_copies
+                self.assertEqual(settled.state, ledger.GpuClosureCopyCompleted(self.start))
+
+    def test_gate_lock_report_reads_only_the_last_block_when_it_reaches_an_old_row(self) -> None:
+        old_rows = b'{"time": 1}\n' * 12_000
+        recent_row = b'{"time": 2, "cost_ledger_locks": [{"step": "charges", "wait_s": 1, "hold_s": 2}]}\n'
+        stream = io.BytesIO(old_rows + recent_row)
+        with (mock.patch.object(Path, 'open', return_value=stream),
+              mock.patch.object(stream, 'read', wraps=stream.read) as read):
+            self.assertEqual(tuple(ledger.gate_cost_ledger_locks(self.state, 2, 3)),
+                             (ledger.GateCostLedgerLock('charges', 1, 2),))
+        read.assert_called_once_with(65536)
 
     def test_spending_memory_matches_at_day_month_expiry_and_observation_boundaries(self) -> None:
         start = instant('2026-01-30T00:00:00+00:00')

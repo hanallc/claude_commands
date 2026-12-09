@@ -46,7 +46,7 @@ from scripts.aws_target import machines
 from scripts.aws_target.test_gate_box import unpack_boot_script
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.controller_lock import control_lock
-from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT, OutsideDailyLimit
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, OutsideDailyLimit
 from scripts.aws_target.gate_pin import BOX_TYPE_PIN, REGION_PIN, gate_pin
 from scripts.aws_target.ledger_test_support import (
     CostFixture, account_fixture_path, account_reply, install_aws_fixture_settings, install_cost_settings, instant,
@@ -445,6 +445,39 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertNotIn('arguments', cloud_gate.read(self.folder / 'launch.json'))
         booking, = self.book.gate_claim_reservations(attempt)
         self.assertIsInstance(booking.state, ledger.GateAbsent)
+        self.assertEqual(booking.region, worker.box_region)
+
+    def test_assigned_worker_saves_copy_settlement_when_booking_expires_during_launch(self) -> None:
+        attempt = ledger.text(self.request, 'attempt')
+        expires = ledger.instant(self.request, 'expires')
+        self.request['placement_claim'] = attempt
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        copy = ledger.GpuClosureCopy('copy', ledger.GateTrialBudget('trial', Decimal(2)), 'bucket', 'key',
+            ledger.GpuBundleTransfer(100, Decimal('.10')), expires - 1, COUNTED_IN_DAILY_LIMIT,
+            state=ledger.GpuClosureCopyPending(100))
+        with self.book.transaction() as state:
+            state.gpu_closure_copies.append(copy)
+
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+
+        def expire() -> None:
+            self.assertLess(self.now, expires)
+            self.now = expires
+            save.reset_mock()
+
+        with (mock.patch.object(worker, 'publish_use', side_effect=expire),
+              mock.patch.object(ledger, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as save):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+            save.assert_called_once()
+            self.assertEqual(save.call_args.args[0], self.book.path)
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate booking cannot launch a box'})
+        self.assertEqual(self.fake.launches, [])
+        state = self.book.read_snapshot()
+        booking, = state.gate_reservations
+        settled, = state.gpu_closure_copies
+        self.assertEqual(booking.state, ledger.GateAbsent(expires))
+        self.assertEqual(settled.state, ledger.GpuClosureCopyCompleted(expires))
 
     def test_confirmed_scaler_decline_closes_the_booking_without_a_terminal_report(self) -> None:
         assignment = aws_gate_assignment().assignment
@@ -4273,7 +4306,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                                     'run-instances', 'run-instances'])
         normal_rows = self.book.launches()
         self.assertEqual([row['result'] for row in normal_rows], ['refused', 'launched', 'finished'])
-        self.assertEqual(len(self.book.launch_history_path.read_text().splitlines()), 3)
+        first, retry, finished = [ledger.mapping(cast(object, json.loads(line)))
+            for line in self.book.launch_history_path.read_text().splitlines()]
+        self.assertEqual([sample['step'] for sample in ledger.rows(first, ledger.GATE_COST_LEDGER_LOCKS_FIELD)],
+                         ['prepare_gate_booking', 'prepare_gate_launch'])
+        self.assertNotIn(ledger.GATE_COST_LEDGER_LOCKS_FIELD, retry)
+        self.assertNotIn(ledger.GATE_COST_LEDGER_LOCKS_FIELD, finished)
+        self.assertTrue(all(ledger.GATE_COST_LEDGER_LOCKS_FIELD not in row for row in normal_rows))
         self.assertTrue(all(ledger.GATE_CLI_CALLS_FIELD not in row for row in normal_rows))
         self.assertEqual(ledger.all_gate_launches(self.state), tuple(reversed(normal_rows)))
         cached_rows = ledger.GateSpendingReader(self.state).read_snapshot().recent_launches(0, self.now)
@@ -4326,6 +4365,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertTrue(all(ledger.GATE_ATTEMPT_STARTED_FIELD not in row for row in self.book.launches()))
 
     def test_launch_rows_name_each_local_step_before_the_box_starts(self) -> None:
+        self.request['placement_claim'] = self.request['attempt']
+        cloud_gate.save(self.folder / 'request.json', self.request)
+
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             self.advance(.5)
             return self.fake(arguments, **options)
@@ -4347,10 +4389,59 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(names[:2], ['reconcile', 'read_snapshot'])
         self.assertIn('reserve_gate', names)
         self.assertIn('launch_access', names)
+        launch_step, = (step for step in steps if step.name == 'prepare_gate_launch')
+        calls = [call for batch in reversed(tuple(ledger.offline_gate_aws_cli_calls(self.state))) for call in batch.calls]
+        credentials, = (call for call in calls if call.operation == 'export-credentials')
+        launch, = (call for call in calls if call.operation == 'run-instances')
+        self.assertLessEqual(credentials.ended_at, launch_step.started_at)
+        self.assertLessEqual(launch_step.ended_at, launch.started_at)
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual(steps[0].ended_at - steps[0].started_at, 3)
         self.assertTrue(all(ledger.GATE_LOCAL_STEPS_FIELD not in row for row in self.book.launches()))
         self.assertTrue(all(ledger.GATE_LOCAL_STEPS_FIELD not in row for _, row in ledger.gate_launches_newest_first(self.state)))
+        locks = tuple(ledger.gate_cost_ledger_locks(self.state, self.now - 60, self.now))
+        self.assertEqual([sample.step for sample in locks], ['prepare_gate_booking', 'prepare_gate_launch'])
+
+    def test_worker_takes_one_ledger_lock_for_each_local_launch_group(self) -> None:
+        self.request['placement_claim'] = self.request['attempt']
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        lock_path = str(self.state / 'cost-ledger.lock')
+        flock = fcntl.flock
+        acquired = 0
+        held = False
+        at_upload: list[int] = []
+        before_launch = (0, 0)
+        at_launch: list[tuple[int, int, int]] = []
+
+        def record_lock(handle: int | TextIOWrapper, operation: int) -> None:
+            nonlocal acquired, held
+            flock(handle, operation)
+            if isinstance(handle, TextIOWrapper) and handle.name == lock_path:
+                if operation == fcntl.LOCK_EX:
+                    acquired += 1
+                    held = True
+                elif operation == fcntl.LOCK_UN:
+                    held = False
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal before_launch
+            self.assertFalse(held)
+            if 'put-object' in arguments:
+                at_upload.append(acquired)
+            if 'export-credentials' in arguments:
+                before_launch = (launchable.call_count, save.call_count)
+            if 'run-instances' in arguments:
+                at_launch.append((acquired, launchable.call_count - before_launch[0], save.call_count - before_launch[1]))
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+        with (mock.patch.object(fcntl, 'flock', side_effect=record_lock),
+              mock.patch.object(self.book, 'require_gate_launchable', wraps=self.book.require_gate_launchable) as launchable,
+              mock.patch.object(ledger, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as save):
+            self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
+        self.assertEqual(at_upload, [1, 1, 1])
+        self.assertEqual(at_launch, [(2, 1, 1)])
 
     def test_worker_records_elapsed_time_when_the_wall_clock_goes_back(self) -> None:
         started_at = self.now
@@ -6287,7 +6378,7 @@ class GateDispatchJournalTests(unittest.TestCase):
                        '--sidecar', str(folder / 'progress'), '--placement-journal', str(journal.path)]
             with (mock.patch.object(sys, 'argv', command),
                   mock.patch.object(cloud_gate, 'AwsCli', side_effect=AssertionError('AWS client started')) as api,
-                  mock.patch.object(ledger.CostLedger, 'reserve_gate',
+                  mock.patch.object(ledger.CostLedger, '_reserve_gate',
                                     side_effect=AssertionError('Spend was reserved')) as reserve):
                 self.assertEqual(cloud_gate.main(), 0)
             api.assert_not_called()
@@ -6831,7 +6922,7 @@ print('200', end='')
             worker = cloud_gate.GateWorker(AwsCli('fixture-scaler', regions[0], 1, execute=fake), book,
                 self.settings, sidecar, clock=lambda: worker_now, pause=advance)
             with ExitStack() as scope:
-                charges = scope.enter_context(mock.patch.object(worker, 'charges'))
+                charges = scope.enter_context(mock.patch.object(book, '_recover_saved_bills'))
                 if fault == 'token':
                     _ = scope.enter_context(mock.patch.object(cloud_gate, 'save_launched_instance',
                         side_effect=OSError('fixture launch write failed')))
@@ -8041,7 +8132,7 @@ print('200', end='')
                     worker = cloud_gate.GateWorker(AwsCli('fixture-scaler', 'us-east-2', 1, execute=fake),
                         book, self.settings, sidecar, clock=lambda: now)
                     deployment = cloud_gate.read(folder / 'deployment.json')
-                    with mock.patch.object(worker, 'charges'):
+                    with mock.patch.object(book, '_recover_saved_bills'):
                         cloud_gate.save(folder / 'outcome.json', worker.execute(folder, request, deployment))
                     return 0
 
@@ -8990,9 +9081,15 @@ print('200', end='')
                     'security_group': 'fixture-group', 'revision': 'fixture-revision',
                     'subnets': [{'id': 'fixture-a', 'zone': 'a'}]}
                 cloud_gate.save(self.state / 'gate-deployment.json', deployment)
+                before = len(self.fallback_rows())
                 with mock.patch.dict(os.environ, {'CONF_DIR': str(checkout)}):
                     outcome = cloud_gate.run(self.repo, mode=gate.SuiteMode.GATE, full=True,
                                              module_time_limit_s=1800, service=service)
                 self.assertEqual(outcome, cloud_gate.CloudDeclined('daily_limit'))
                 self.assertEqual(fake.launches, [])
+                self.assertEqual(len(self.fallback_rows()), before + 1)
+                row = ledger.mapping(cast(object, json.loads(book.launch_history_path.read_text().splitlines()[-1])))
+                self.assertEqual((row['result'], row['reason']), ('fallback', 'daily_limit'))
+                locks = ledger.rows(row, ledger.GATE_COST_LEDGER_LOCKS_FIELD)
+                self.assertEqual(sum(lock['step'] == 'prepare_gate_booking' for lock in locks), 1)
                 self.assertTrue(self.admission.callers_released())
