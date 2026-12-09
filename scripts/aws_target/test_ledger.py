@@ -324,10 +324,15 @@ class LedgerTests(CostFixture):
                                          instance_type='m7a.4xlarge', region='us-east-2')
         closed = replace(booking, attempt='old', at=self.start, expires=self.start + 3600,
                          state=ledger.GateTerminated(self.start + 3600, 'i-old'))
+        floor_to_keep = (ledger.EstablishedDayCost('2026-01-15', Decimal(9)),)
         with self.book.transaction() as state:
             state.gate_reservations.append(closed)
-            state.reconciliations.append(ledger.CostReconciliation(now, self.start, day_end, Decimal(10), 'Cost Explorer',
-                established_days=(ledger.EstablishedDayCost('2026-01-15', Decimal(21)),)))
+            state.reconciliations.extend((
+                ledger.CostReconciliation(now, self.start, day_end, Decimal(10), 'Cost Explorer',
+                    established_days=(ledger.EstablishedDayCost('2026-01-15', Decimal(21)),)),
+                ledger.CostReconciliation(now - 1, self.start, day_end, Decimal(10), 'Cost Explorer',
+                    established_days=floor_to_keep),
+            ))
         store.append_line(self.book.launch_history_path, {'attempt': closed.attempt, 'time': closed.at,
             'result': 'launched', 'instance_type': closed.instance_type})
         self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', now, self.start, day_end,
@@ -353,7 +358,29 @@ class LedgerTests(CostFixture):
         self.assertIsInstance(legacy.reserve_gate(self.settings, booking), ledger.GateReserved)
         self.assertEqual(self.book.read_snapshot(), fresh.read_snapshot())
         for book in (self.book, fresh, legacy):
-            self.assertEqual(book.read_snapshot().reconciliations[0].established_days, ())
+            corrected, unchanged = book.read_snapshot().reconciliations
+            self.assertEqual(corrected.established_days, ())
+            self.assertEqual(unchanged.established_days, floor_to_keep)
+
+    def test_split_monthly_cap_uses_a_late_launch_for_an_open_booking(self) -> None:
+        now = self.start + 86400 + 120
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '100', 'monthly_limit_usd': '22.70'})
+        pending = ledger.GateReservation('open', self.start + 3600, now + 600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(pending)
+        legacy = ledger.CostLedger(self.root / 'legacy')
+        _ = copytree(self.state, legacy.directory)
+        self.assertTrue(self.book.migrate_history(config.read_settings(self.settings), now))
+        self.assertEqual(self.book.recheck_gate_booking(self.settings, pending.attempt, now), 'monthly_limit')
+
+        for book in (legacy, self.book):
+            store.append_line(book.launch_history_path, {'attempt': pending.attempt, 'time': pending.at + 3600,
+                'result': 'launched', 'instance_type': pending.instance_type})
+            self.assertEqual(book.recheck_gate_booking(self.settings, pending.attempt, now), '')
 
     def test_history_refresh_keeps_two_archives_and_skips_unchanged_records(self) -> None:
         now = self.start + 120

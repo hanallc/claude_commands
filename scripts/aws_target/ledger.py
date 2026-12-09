@@ -3594,7 +3594,7 @@ class _ClosedMonth:
     usd: Decimal
     has_usage: bool
     raw_allowance: Decimal
-    cleared_floors: tuple[tuple[int, int], ...]
+    cleared_floors: tuple[int, ...]
     launch_times: tuple[tuple[str, int], ...]
 
     @classmethod
@@ -3608,18 +3608,18 @@ class _ClosedMonth:
     def decode(cls, value: object) -> _ClosedMonth | None:
         product = mapping(value)
         document = mapping(product['data'])
-        if document.get('version') != 3 or sha256(json.dumps(document, sort_keys=True).encode()).hexdigest() != product.get('sha256'):
+        if document.get('version') != 4 or sha256(json.dumps(document, sort_keys=True).encode()).hexdigest() != product.get('sha256'):
             return None
         return cls(text(document, 'key'), text(document, 'month'), date.fromisoformat(text(document, 'before')),
                    conf.decimal(text(document, 'usd')), document['has_usage'] is True,
                    conf.decimal(text(document, 'raw_allowance')),
-                   tuple((instant(row, 'start'), instant(row, 'end')) for row in rows(document, 'cleared_floors')),
+                   tuple(nonnegative_integer(row, 'position') for row in rows(document, 'cleared_floors')),
                    tuple((text(row, 'attempt'), instant(row, 'at')) for row in rows(document, 'launch_times')))
 
     def record(self) -> dict[str, object]:
-        document: dict[str, object] = {'version': 3, 'key': self.key, 'month': self.month, 'before': self.before.isoformat(),
+        document: dict[str, object] = {'version': 4, 'key': self.key, 'month': self.month, 'before': self.before.isoformat(),
             'usd': str(self.usd), 'has_usage': self.has_usage, 'raw_allowance': str(self.raw_allowance),
-            'cleared_floors': [{'start': start, 'end': end} for start, end in self.cleared_floors],
+            'cleared_floors': [{'position': position} for position in self.cleared_floors],
             'launch_times': [{'attempt': attempt, 'at': at} for attempt, at in self.launch_times]}
         digest = sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
         return {'sha256': digest, 'data': document}
@@ -3728,8 +3728,9 @@ def _closed_month_inputs(state: LedgerEvidence, settings: SpendingSettings, read
     # A new outcome or an unrelated launch does not change the price of archived gates.
     closed_launches = tuple((attempt, launch) for attempt, launch in journal.rows.items()
                             if attempt in archive.closed_attempts)
+    prior_launches = tuple(journal.rows.get(row.attempt) for row in prior_gates)
     bill_counts = tuple((row.day, journal.counts.get(row.day, 0)) for row in eligible)
-    identity = (archive.digest, archive.omitted, prior_gates, active('compute_requests', state.compute_requests),
+    identity = (archive.digest, archive.omitted, prior_gates, prior_launches, active('compute_requests', state.compute_requests),
                 active('hana_compute', state.hana_compute), active('hana_storage', state.hana_storage),
                 active('gpu_closure_copies', state.gpu_closure_copies), state.observations, state.prices, state.inventories,
                 state.reconciliations, state.charge_refresh_at, state.charge_read_failures,
@@ -3748,8 +3749,8 @@ def _closed_month(state: LedgerEvidence, priced: LedgerEvidence, settings: Spend
     intervals = tuple(charge for day in days for charge in day.intervals)
     _, amounts = spending_periods(intervals, settings.accounting_zone)
     adjustment = complete_day_adjustment(complete, intervals, priced.gate_reservations, start, min(end, cutoff))
-    floors = tuple((old.period_start, old.period_end) for old, corrected in zip(state.reconciliations, priced.reconciliations,
-                   strict=True) if old.established_days and not corrected.established_days)
+    floors = tuple(position for position, (old, corrected) in enumerate(zip(state.reconciliations, priced.reconciliations,
+                   strict=True)) if old.established_days and not corrected.established_days)
     times = tuple((attempt, priced.gate_reservations[index].at) for attempt, index in inputs.closed_launch_positions.items())
     return _ClosedMonth(inputs.key, inputs.month, inputs.before, amounts.get(inputs.month, Decimal(0)) + adjustment,
                         inputs.month in amounts, inputs.raw_allowance, floors, times)
@@ -4624,8 +4625,8 @@ class CostLedger:
             hana_storage=[row for row in state.hana_storage
                           if not isinstance(row.state, HanaExposureClosed) or row.state.at >= cutoff])
         floors = set(plan.cache.cleared_floors)
-        priced.reconciliations = [replace(row, established_days=()) if (row.period_start, row.period_end) in floors
-                                  and row.source == 'Cost Explorer' else row for row in state.reconciliations]
+        priced.reconciliations = [replace(row, established_days=()) if position in floors else row
+                                  for position, row in enumerate(state.reconciliations)]
         fixed = self._month_fixed_reserve(state, settings, now, costs, readings, gates, plan.cache, excluded)
         self.price_gates(priced, readings, now, launch_index=plan.journal, spot_rates=plan.spot,
                          gate_config=plan.configuration)
