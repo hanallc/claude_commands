@@ -459,6 +459,35 @@ def on_main(repo: Path, merged: str) -> bool:
                           capture_output=True, check=False).returncode == 0
 
 
+def merged_on_main(merged_cell: str) -> bool:
+    """List 2607: a change row is on main when main has its merge, read from main.
+
+    The repo comes from the delivery record of the merge. A row with no record on this machine was written
+    after its merge reached main, so its Merged hash alone means on main.
+    """
+    from scripts.production import delivery_store
+
+    found = _HASH.search(merged_cell)
+    if found is None:
+        return False
+    repos = {saved.repo for saved in delivery_store.records_for_hash(found[0]) if saved.repo}
+    if not repos:
+        return True
+    return any(_on_main_cached(repo, found[0], _origin_main(repo)) for repo in repos)
+
+
+def _origin_main(repo: str) -> str:
+    result = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/main"],
+                            capture_output=True, text=True, check=False)
+    return result.stdout.strip()
+
+
+@cache
+def _on_main_cached(repo: str, merged: str, main: str) -> bool:
+    """Cached by the main tip: a new main tip asks git again."""
+    return bool(main) and on_main(Path(repo), merged)
+
+
 def _require_main(repo: Path, merged: str) -> None:
     if not on_main(repo, merged):
         raise ChangeReviewError(
@@ -1772,6 +1801,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 if isinstance(change.item.readiness, AfterStep) and on_hold is not None:
                     on_hold(change)
                     continue
+                if not change.item.from_record and _enrich_entry(path, lines, change.item, merged):
+                    continue
                 existing.append({"Change": change.item.change, "Merged": merged})
             selected.append(index)
         if not selected:
@@ -2105,11 +2136,63 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
         remaining[producer] = iter(ready + (held if len(steps) == 1 else []))
     for index, row in enumerate(rows):
         found = _HASH.search(row.get("Merged", ""))
-        if index not in used and found is not None and (found[0].startswith(merged) or merged.startswith(found[0])):
+        # A record entry pairs with the unit's line by item, through _enrich_entry, not by position.
+        entry = _record_entry(row.get(CHECK, ""))
+        if (index not in used and not entry and found is not None
+                and (found[0].startswith(merged) or merged.startswith(found[0]))):
             candidates = remaining.get(row.get(PRODUCER, ""))
             if candidates is not None and (change := next(candidates, None)) is not None:
                 covered.append(change)
     return covered
+
+
+def _record_entry(check: str, *, hidden: bool = True) -> bool:
+    """Whether a CHECK cell is the text of a record entry; the cell goes on with the You see words."""
+    from scripts.production import delivery_store
+
+    words = (delivery_store.ENTRY_CHECK, delivery_store.HIDDEN_CHECK) if hidden else (delivery_store.ENTRY_CHECK,)
+    return _plain(check).startswith(words)
+
+
+def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> bool:
+    """List 2607: the unit's own line goes on the entry that the merge added before the push, never a second row.
+
+    The entry is the row of this merge with the record's check words, on the line's item; with no item cell,
+    the one such row of this merge. In To review the line's words and picture replace the entry's text.
+    In Reviewed the row keeps its text and verdict. Return whether an entry took the line.
+    """
+    if not merged:
+        return False
+    named = item.work_item.identity if isinstance(item.work_item, WorkListItem) else ""
+    for section in (SECTION, REVIEWED):
+        if not any(line.strip() == section for line in lines):
+            continue
+        columns, first, end = _table(path, lines, section)
+        if ITEM not in columns or CHECK not in columns:
+            continue
+        found: list[tuple[int, dict[str, str]]] = []
+        for index in range(first, end):
+            cells = dict(zip(columns, _table_cells(lines[index], columns)))
+            hashed = _HASH.search(cells.get("Merged", ""))
+            if (hashed is None or not (merged.startswith(hashed[0]) or hashed[0].startswith(merged))
+                    or not _record_entry(cells.get(CHECK, ""), hidden=False)):
+                continue
+            if not named or _plain(cells.get(ITEM, "")) == named:
+                found.append((index, cells))
+        if len(found) != 1:
+            continue
+        index, cells = found[0]
+        if section == SECTION:
+            if item.image and IMAGE not in columns:
+                _add_column(path, lines, SECTION, IMAGE)
+                columns, _, _ = _table(path, lines, SECTION)
+                cells = dict(zip(columns, _table_cells(lines[index], columns)))
+            cells.update({"Change": _cell(item.change), CHECK: _cell(item.how())})
+            if item.image:
+                cells[IMAGE] = _row_image(item.image, cells.get("#", ""))
+            lines[index] = _row(path, columns, cells) + ("\n" if lines[index].endswith("\n") else "")
+        return True
+    return False
 
 
 def _held(columns: list[str], rows: list[str], changes: list[Visible], merged: str) -> str:
@@ -2956,8 +3039,83 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
         check, see = delivery_store.entry_words(saved)
         # The entry is text only: no code path of the merge or the publisher makes a picture for it.
         line = SEPARATOR.join((_record_cell(change), check, see, f"item {saved.item}", RECORD_CELL))
-        found.append(replace(carrier, message=f"{carrier.message.rstrip()}\n{TRAILER}: {line}\n"))
+        # Only the entry line: the unit's own lines on the carrier come to the same row later, by enrichment.
+        found.append(replace(carrier, message=f"{carrier.subject}\n\n{TRAILER}: {line}\n"))
     return found
+
+
+def _single_commit(repo: Path, sha: str) -> Commit:
+    """A fast track lands as one commit, not a merge; its record entry rides on that commit."""
+    stamp, message = _git(repo, "show", "-s", "--format=%ct%x1f%B", sha, "--").split("\x1f", 1)
+    return Commit(sha, message.split("\n", 1)[0], message, (), int(stamp))
+
+
+def _covered_items(commits: Sequence[Commit], checkpoint_items: Mapping[str, CheckpointWorkItem]) -> set[str]:
+    """The items that a unit's own line names; a line with no item cell names its checkpoint's item (finding 2)."""
+    covered: set[str] = set()
+    for commit in commits:
+        for entry in entries(commit.message):
+            if not isinstance(entry, Visible):
+                continue
+            item = entry.work_item if isinstance(entry.work_item, WorkListItem) else checkpoint_items.get(commit.sha)
+            if isinstance(item, WorkListItem):
+                covered.add(item.identity)
+    return covered
+
+
+def entry_keys(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
+    """Each (item, merge hash) that has an entry on a change list, in To review or Reviewed."""
+    if paths is None:
+        folder = lists_directory()
+        paths = sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []
+    keys: set[tuple[str, str]] = set()
+    for path in paths:
+        for row in review_rows(path):
+            found = _HASH.search(row.get("Merged", ""))
+            item = _plain(row.get(ITEM, ""))
+            if found is not None and item:
+                keys.add((item, found[0][:SHORT]))
+    return keys
+
+
+def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
+                record: staff.StaffSnapshot | None = None) -> list[str]:
+    """List 2607: before main moves, add the change of each merge in origin/main..tip to its item.
+
+    Raise ChangeReviewError when a change is not added to its item; the caller then does not push.
+    A second call finds the entries and adds nothing, so a resume is safe.
+    """
+    from scripts.production import delivery_store
+
+    pending = [sha for sha in _git(repo, "rev-list", "--first-parent", tip, "^origin/main", "--").split()
+               if delivery_store.records_for_merge(sha)]
+    if not pending:
+        return []
+    written = list_ready_rows(repo, production, merge_branch, record=record,
+                              selection=AddBeforePush(tuple(reversed(pending))))
+    have = entry_keys()
+    missing = [f"{saved.item} {sha[:SHORT]}" for sha in pending for saved in delivery_store.records_for_merge(sha)
+               if (saved.item, sha[:SHORT]) not in have]
+    if missing:
+        raise ChangeReviewError("the change is not added to its item: " + ", ".join(missing) + "; main did not move")
+    return [row.markdown for row in written]
+
+
+def remove_changes(merge: str, production: Path) -> list[str]:
+    """List 2607: a merge that never reaches main takes back the entries it added before its push."""
+    folder = lists_directory()
+    short = merge[:SHORT]
+    removed: list[str] = []
+    for path in sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []:
+        for row in review_snapshot(path).pending:
+            found = _HASH.search(row.get("Merged", ""))
+            if (found is None or not (found[0].startswith(short) or short.startswith(found[0]))
+                    or not _record_entry(row.get(CHECK, ""))):
+                continue
+            if withdraw_row(path, row["#"], "The change did not reach main, so it is taken off its item",
+                            datetime.now(UTC), production):
+                removed.append(f"{_owner(path)}/{row['#']}")
+    return removed
 
 
 def close_confirmed_hidden(path: Path, written: Iterable[str], merge: str, production: Path, day: date) -> None:
@@ -5509,6 +5667,13 @@ class CompletedStep:
     step: str
 
 
+@dataclass(frozen=True)
+class AddBeforePush:
+    """List 2607: add the change of each named merge to its item before main moves; a failure stops the push."""
+
+    merges: tuple[str, ...]
+
+
 _READINESS_SCAN = ReadinessScan()
 
 
@@ -5582,7 +5747,7 @@ class ReviewListDurabilityUnconfirmed(ReviewListWriteFailed):
 
 def list_ready(repo: Path, production: Path, merge_branch: str, *,
                review_list: Path | None = None, record: staff.StaffSnapshot | None = None,
-               selection: ReadinessScan | CompletedStep = _READINESS_SCAN,
+               selection: ReadinessScan | CompletedStep | AddBeforePush = _READINESS_SCAN,
                known_producer: KnownMergeProducer | UnknownProducer = UNKNOWN_PRODUCER) -> list[str]:
     """Return the Markdown for the rows written to the review lists."""
     return [row.markdown for row in list_ready_rows(repo, production, merge_branch, review_list=review_list,
@@ -5591,7 +5756,7 @@ def list_ready(repo: Path, production: Path, merge_branch: str, *,
 
 def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
                     review_list: Path | None = None, record: staff.StaffSnapshot | None = None,
-                    selection: ReadinessScan | CompletedStep = _READINESS_SCAN,
+                    selection: ReadinessScan | CompletedStep | AddBeforePush = _READINESS_SCAN,
                     known_producer: KnownMergeProducer | UnknownProducer = UNKNOWN_PRODUCER) -> list[WrittenReviewRow]:
     """Add live changes on origin/main, or release one completed step of one merge.
 
@@ -5625,20 +5790,26 @@ def _ready_target(path: Path, record: staff.StaffSnapshot, *, derived: bool) -> 
 
 
 def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_list: Path | None,
-                     record: staff.StaffSnapshot | None, selection: ReadinessScan | CompletedStep,
+                     record: staff.StaffSnapshot | None, selection: ReadinessScan | CompletedStep | AddBeforePush,
                      known_producer: KnownMergeProducer | UnknownProducer, commit_report: _ReadinessCommits) -> list[WrittenReviewRow]:
     repo = repo.expanduser().resolve()
     try:
         fetched = subprocess.run(["git", "-C", str(repo), "fetch", "origin", "main"],
                                  capture_output=True, text=True, check=False)
     except OSError as error:
+        if isinstance(selection, AddBeforePush):
+            raise ChangeReviewError(f"git fetch origin main failed: {str(error).splitlines()[0]}") from error
         print(f"change review: git fetch origin main failed; no rows added: {str(error).splitlines()[0]}", file=sys.stderr)
         return []
     if fetched.returncode:
         detail = " ".join((fetched.stderr or fetched.stdout).splitlines())
+        if isinstance(selection, AddBeforePush):
+            raise ChangeReviewError(f"git fetch origin main failed: {detail}")
         print(f"change review: git fetch origin main failed; no rows added: {detail}", file=sys.stderr)
         return []
-    if isinstance(selection, CompletedStep):
+    if isinstance(selection, AddBeforePush):
+        merges = [_git(repo, "log", "-1", "--format=%H%x09%s", merge, "--").strip() for merge in selection.merges]
+    elif isinstance(selection, CompletedStep):
         _require_main(repo, selection.merged)
         merges = _git(repo, "log", "-1", "--format=%H%x09%s", selection.merged, "--").splitlines()
     else:
@@ -5668,9 +5839,11 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
         merge, subject = entry.split("\t", 1)
         if any(subject.endswith(f" into {ref.removeprefix('origin/')}") for ref in outside_refs):
             continue
-        if merge in foreign or not on_main(repo, merge):
+        adding = isinstance(selection, AddBeforePush)
+        if merge in foreign or (not adding and not on_main(repo, merge)):
             continue
-        commits = merge_commits(repo, merge, excluded_refs=_publication_exclusions(repo, merge, outside_refs))
+        commits = (merge_commits(repo, merge, excluded_refs=_publication_exclusions(repo, merge, outside_refs))
+                   or ([_single_commit(repo, merge)] if adding else []))
         short = _git(repo, "rev-parse", f"--short={SHORT}", merge).strip()
         write_commits = [replace(commit, timestamp=max(commit.timestamp, IMAGES_CHECKED_FROM)) for commit in commits]
         for commit, reason in _uncovered_problems(write_commits):
@@ -5679,13 +5852,15 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
         if isinstance(selection, CompletedStep):
             matched_step |= any(isinstance(item.readiness, AfterStep) and item.readiness.step == selection.step
                                 for _, item in _checkpoint_entries(commits))
-        valid_commits = [commit for commit in review_commits(write_commits)
-                         if not problem(commit.subject, commit.message, commit.files, timestamp=commit.timestamp)]
-        visible = [entry for commit in valid_commits for entry in entries(commit.message) if isinstance(entry, Visible)]
-        if not any(not isinstance(entry.work_item, WorkListItem) for entry in visible):
-            # Each item with no visible line of its own gets its entry from the record (List 2607).
-            covered = {entry.work_item.identity for entry in visible if isinstance(entry.work_item, WorkListItem)}
-            valid_commits.extend(record_commits(merge, write_commits, covered))
+        ancestry: Mapping[str, tuple[str, ...]] = commits[0].ancestry if commits else {}
+        checkpoint_items = _checkpoint_work_items(repo, merge, ancestry, checkpoints)
+        if adding:
+            # Before the push only the entries from the records go on the items; the unit's own lines come after.
+            valid_commits = record_commits(merge, write_commits)
+        else:
+            valid_commits = [commit for commit in review_commits(write_commits)
+                             if not problem(commit.subject, commit.message, commit.files, timestamp=commit.timestamp)]
+            valid_commits.extend(record_commits(merge, write_commits, _covered_items(valid_commits, checkpoint_items)))
         commits_by_sha = {commit.sha: commit for commit in commits}
         routed: dict[tuple[Path, Path], list[PublicationChange]] = {}
         merge_changes: dict[Path, list[PublicationChange]] = {}
@@ -5707,7 +5882,6 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                     if isinstance(known_producer, KnownMergeProducer) and known_producer.merge == merge
                     else merge_producer(merge))
         producers = dict(recorded)
-        ancestry: Mapping[str, tuple[str, ...]] = commits[0].ancestry if commits else {}
         for inner, parents in reversed(tuple(ancestry.items())):
             if len(parents) < 2:
                 continue
@@ -5728,7 +5902,6 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                     producers[checkpoint] = checkpoint_owner
                 parents = ancestry[checkpoint]
                 checkpoint = parents[0] if parents else ""
-        checkpoint_items = _checkpoint_work_items(repo, merge, ancestry, checkpoints)
         for change in publication_changes(valid_commits, production, record=record, known_producer=producer,
                                           recorded_producers=producers, checkpoint_items=checkpoint_items):
             readiness = change.item.readiness

@@ -1847,6 +1847,65 @@ class ReadyListTests(ProducerFixture):
     def live(self, merged: str, step: str = "restart") -> tuple[int, str, str]:
         return run("live", "--repo", str(self.repo), "--production", "top", "--merged", merged, "--step", step)
 
+    def recorded_merge(self, title: str) -> tuple[str, str]:
+        """A merge of a unit line on one item with its delivery record, not yet on main: (item, merge)."""
+        from scripts.production import merge_records
+
+        work = the_list.add(KEEPER_ID, title, owner=self.unit.id, source="test", changes={})
+        merged = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: Ready change | Read | Ready")
+        _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, self.git("rev-parse", "HEAD^2"),
+                                          f"{merged}^1", merged, "integration")
+        return work.id, merged
+
+    def test_a_change_goes_on_its_item_before_main_moves_and_once(self) -> None:
+        item, merged = self.recorded_merge("Work added before the push")
+        written = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.assertEqual(len(written), 1, written)
+        self.assertIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+        row = change_review.pending(self.listing)[-1]
+        self.assertFalse(change_review.merged_on_main(row["Merged"]), "the page shows not yet before main moves")
+        self.assertEqual(change_review.add_changes(self.repo, self.doc, "integration", merged), [])
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+        self.assertTrue(change_review.merged_on_main(row["Merged"]), "main has the merge, read from main")
+
+    def test_the_unit_line_fills_the_entry_row_and_adds_no_second_row(self) -> None:
+        _, merged = self.recorded_merge("Work with a unit line")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.promote()
+        code, _, error = self.ready()
+        self.assertEqual((code, error), (0, ""))
+        rows = [row for row in change_review.pending(self.listing) if merged[:change_review.SHORT] in row["Merged"]]
+        self.assertEqual([row["Change"] for row in rows], ["Ready change"])
+        self.assertTrue(rows[0].get(change_review.IMAGE), "the unit line brings its picture to the same row")
+
+    def test_a_verdict_on_the_entry_stays_when_the_unit_line_comes(self) -> None:
+        _, merged = self.recorded_merge("Work with a verdict")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        entry = change_review.pending(self.listing)[-1]["#"]
+        _ = change_review.record_verdict(self.listing, entry, "works", date(2026, 12, 9), self.doc)
+        self.promote()
+        code, _, error = self.ready()
+        self.assertEqual((code, error), (0, ""))
+        short = merged[:change_review.SHORT]
+        self.assertEqual([row for row in change_review.pending(self.listing) if short in row["Merged"]], [])
+        reviewed = [row for row in change_review.review_rows(self.listing) if short in row.get("Merged", "")]
+        self.assertEqual([row["#"] for row in reviewed], [entry])
+        self.assertTrue(reviewed[0].get("Verdict", "").startswith("works"))
+
+    def test_a_line_with_no_item_cell_covers_only_its_checkpoint_item(self) -> None:
+        """Review finding 2: the other items of the merge still get their entries."""
+        line = change_review.Commit("a" * 40, "work", "work\n\nChange-Review: Ready change | Read | Ready\n", (), 0)
+        other = change_review.Commit("b" * 40, "more", "more\n", (), 0)
+        items = {line.sha: change_review.WorkListItem("L1"), other.sha: change_review.WorkListItem("L2")}
+        self.assertEqual(change_review._covered_items([line, other], items), {"L1"})  # pyright: ignore[reportPrivateUsage]
+
+    def test_a_change_not_added_to_its_item_stops_the_push(self) -> None:
+        _, merged = self.recorded_merge("Work whose list write fails")
+        with mock.patch.object(change_review, "list_ready_rows", return_value=[]):
+            with self.assertRaisesRegex(change_review.ChangeReviewError, "the change is not added to its item"):
+                _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+
     def test_add_list_ready_and_live_fill_optional_cells_in_the_pending_table(self) -> None:
         _ = self.listing.write_text("""## To review
 

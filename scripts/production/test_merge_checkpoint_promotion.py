@@ -181,6 +181,18 @@ class MergeCheckpointTests(MergeCheckpointFixture):
 
         _ = promotion.publish(promotion.CollectedCi(self.doc), self.checkout, "production", tip, install)
 
+    def test_a_change_not_added_to_its_item_stops_the_promotion_before_main_moves(self) -> None:
+        tip = self.advance_production()
+        main = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
+        install = mock.Mock()
+        failure = change_review.ChangeReviewError("the change is not added to its item: L1 abcdef12; main did not move")
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(change_review, "add_changes", side_effect=failure):
+            with self.assertRaisesRegex(checkpoint_gate.Stop, "the change is not added to its item"):
+                _ = promotion.publish(promotion.CollectedCi(self.doc), self.checkout, "production", tip, install)
+        install.assert_not_called()
+        self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), main)
+
     def test_checkpoint_promotion_advances_main_after_the_promotion_checks(self) -> None:
         tip = self.advance_production()
         with mock.patch.dict(os.environ, self.env, clear=True):

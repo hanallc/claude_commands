@@ -6,7 +6,7 @@ import os
 import subprocess
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
@@ -101,11 +101,37 @@ class MergeRecordTests(unittest.TestCase):
         fast = self.commit("fast.txt", "fast-track(alpha): List 13 fix")
         _ = self.commit("config/tune.conf", "tune(build): lanes 1 -> 0")
         _ = self.git("checkout", "-q", "linus")
-        _ = self.commit("config/production.conf", "production(example): record the phase")
+        _ = self.commit("docs/plans/example.md", "production(example): record the phase")
         _ = self.git("merge", "-q", "--no-ff", "-m", "Merge origin/main into linus", "main")
         found = merge_records.count(self.repo, "2000-01-01", branch="linus")
         self.assertEqual((found.deliveries, found.tunes, found.tools), (4, 2, 1))
         self.assertEqual([row.commit for row in found.missing], [fast])
+
+    def test_a_tool_subject_is_a_tool_commit_only_on_the_files_of_its_tool(self) -> None:
+        _ = self.commit("docs/plans/example.md", "production(example): record the phase")
+        code = self.commit("scripts/example.py", "production(example): fix the gate")
+        loose = self.commit("models.conf", "add the models file")
+        _ = self.git("mv", "models.conf", "config/models.conf")
+        _ = self.git("commit", "-q", "-m", "config(models): move the models file")
+        moved = self.git("rev-parse", "HEAD")
+        found = merge_records.count(self.repo, "2000-01-01", branch="main")
+        self.assertEqual(found.tools, 1)
+        self.assertEqual({row.commit for row in found.missing}, {code, loose, moved})
+
+    def test_the_count_names_a_change_not_on_its_item_and_an_entry_not_on_main(self) -> None:
+        source, merge = self.unit_merge("work for List 12")
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+        absent = merge_records.count(self.repo, "2000-01-01", branch="main", published=set())
+        self.assertEqual(([row.item for row in absent.not_added], absent.bad()), (["L12"], 1))
+        self.assertIn("a change is not added to its item: L12", "\n".join(merge_records.report(absent)))
+        published = {("L12", merge[:change_review.SHORT])}
+        with mock.patch.object(change_review, "on_main", return_value=True):
+            added = merge_records.count(self.repo, "2000-01-01", branch="main", published=published, wait=timedelta(0))
+        self.assertEqual((added.not_added, added.off_main), ((), ()))
+        with mock.patch.object(change_review, "on_main", return_value=False):
+            late = merge_records.count(self.repo, "2000-01-01", branch="main", published=published, wait=timedelta(0))
+        self.assertEqual([row.item for row in late.off_main], ["L12"])
+        self.assertIn("a change is on its item but not on main: L12", "\n".join(merge_records.report(late)))
 
     def test_a_tune_subject_on_code_is_a_delivery(self) -> None:
         sham = self.commit("scripts/tool.py", "tune(build): lanes 1 -> 0")

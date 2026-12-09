@@ -2152,7 +2152,7 @@ def promote_targets(destinations: production_doc.NoPromotion | production_doc.Pr
             checkpoint_gate.report("promote", "ok", detail)
 
     if promotion.is_main_branch(branch) and enrolled_main is None and isinstance(approval, promotion.CollectedCi):
-        published = promotion.publish_legacy_main(source, tip, install)
+        published = promotion.publish_legacy_main(source, tip, install, approval.document)
     else:
         published = promotion.publish(approval, source, branch, tip, install)
     # The merge gate run of this exact commit counts for main red results only now that the push succeeded.

@@ -3077,7 +3077,8 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
 
         try:
             if args.legacy_direct_main:
-                published = promotion.publish_legacy_main(source, target, install)
+                published = promotion.publish_legacy_main(source, target, install,
+                                                          change_review.production_doc(args.production))
             else:
                 document = change_review.production_doc(args.production)
                 published = promotion.publish(promotion.CollectedCi(document), source, args.merge_branch, target, install)
@@ -3392,6 +3393,11 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         recovery.rollback = ""
         recovery.save()
     if args.legacy_direct_main:
+        from scripts.production.checkpoint_gate import Stop as ChangesStop
+        try:
+            promotion.add_changes(repo, change_review.production_doc(args.production), "main", merged)
+        except ChangesStop as error:
+            raise GateRefused(f"{error}; the merge is not pushed") from error
         _ = land_main.push_to_origin(repo, "main", checked_git)
     else:
         from scripts.production.checkpoint_gate import Stop
