@@ -1760,8 +1760,10 @@ It shows **No login request.** when no requested date remains.
 
 The Accounts table has two swatch columns without a heading.
 The account swatch column is between **account** and **left**.
-Hover over an account name to see the email from its login record.
-When the record has no usable email, the title says **No email in the login record**.
+Hover over an account name or give it keyboard focus to open the Console tooltip.
+The tooltip shows the email from the login record.
+Select **Copy** to copy the email. The button shows a check and **Copied** after a successful copy.
+When the record has no usable email, the tooltip shows **No email in the login record** without a **Copy** button.
 **left** shows the weekly percent left with one decimal place (List 605).
 The readings are whole numbers. Between two readings, **left** estimates usage from the calculated rate and the time since the last change.
 **left** uses the calculated rate even when **used / hour** shows a dash.
