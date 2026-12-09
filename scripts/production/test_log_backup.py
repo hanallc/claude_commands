@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
 import os
 import shlex
@@ -21,6 +21,7 @@ from tempfile import TemporaryDirectory
 import tarfile
 import time
 import unittest
+import uuid
 from unittest.mock import patch
 
 from scripts.agents import remote
@@ -174,7 +175,8 @@ class LogBackupTests(unittest.TestCase):
                         repository.unlink()
                     displaced = mirror.with_name("unavailable.git")
                     _ = mirror.rename(displaced)
-                    self.assertEqual(log_backup.backup_all(backup_root, state, live, destination, 1), 1)
+                    # A Mac mirror failure alone keeps the local backup and sends no alert.
+                    self.assertEqual(log_backup.backup_all(backup_root, state, live, destination, 1), 0)
                     first = log_backup.git(repository, "rev-parse", "HEAD")
                     mirror = displaced.rename(mirror)
                     for item in (document, log):
@@ -308,6 +310,45 @@ class MirrorSetupTests(unittest.TestCase):
                 _ = log_backup.on_peer("mac", "set -eu\necho chmod failed >&2\nfalse\necho unreachable")
             with self.assertRaisesRegex(OSError, "log_backup-status=1"):
                 _ = log_backup.on_peer("mac", "test -d /no/such/folder && du -sk /")
+
+    def test_the_first_mac_connect_failure_skips_the_other_mac_pushes(self) -> None:
+        pushes: list[str] = []
+
+        def git(repository: Path, *arguments: str) -> str:
+            if arguments[:1] == ("log",):
+                return "tip"
+            if arguments[:1] == ("rev-list",):
+                return "1"
+            if "push" in arguments:
+                pushes.append(repository.name)
+                raise OSError("ssh: connect to host mac port 22: Connection timed out")
+            return ""
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            identities = [str(uuid.UUID(int=index)) for index in range(1, 4)]
+            for identity in identities:
+                (root / identity).mkdir()
+            mirror = log_backup.BackupMirror("mac:backup.git", lambda _repack: "1\tmirror", lambda: None)
+            errors = io.StringIO()
+
+            def checkout(identity: staff.StaffId) -> Path:
+                return root / identity / "backup"
+
+            with (patch.object(log_backup, "production_backup_root", return_value=root),
+                  patch.object(log_backup, "production_backup_checkout", side_effect=checkout),
+                  patch.object(log_backup, "_backup_lock", return_value=nullcontext()),
+                  patch.object(log_backup, "_copy_legacy_logs"),
+                  patch.object(log_backup, "_check_backup_checkout"),
+                  patch.object(log_backup, "git", side_effect=git),
+                  patch.object(log_backup, "command", return_value="1\tlocal"),
+                  redirect_stderr(errors), redirect_stdout(io.StringIO())):
+                for identity in identities:
+                    (root / identity / "backup" / ".git").mkdir(parents=True)
+                result = log_backup.backup_all(root, root / "state", staff.StaffSnapshot(()), lambda _identity: mirror, 1000)
+        self.assertEqual(result, 0)
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(errors.getvalue().count("Mac mirror skipped"), 2)
 
     def test_publish_prepares_the_mirror_before_the_push(self) -> None:
         events: list[str] = []
