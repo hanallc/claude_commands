@@ -125,6 +125,39 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--publish-review"]:
     raise SystemExit(_publish_review_command(sys.argv[2:]))
 
 
+def _scan_markdown_command(checkout: Path) -> int:
+    from scripts.agents import test_no_old_model_names
+    from scripts.production import roles_audit
+
+    scans: list[str] = []
+    failures: list[str] = []
+    if (checkout / "scripts/production/role_terms.toml").exists():
+        scans.append("role terms audit")
+        try:
+            failures.extend(f"role terms audit: {issue}" for issue in roles_audit.check_sources(checkout))
+        except (OSError, ValueError) as error:
+            failures.append(f"role terms audit: {error}")
+
+    scans.append("model name scan")
+    test_no_old_model_names.ROOT = checkout
+    scan = test_no_old_model_names.ModelNameTests()
+    scan.longMessage = False
+    try:
+        scan.test_current_files_use_the_model_names()
+    except (AssertionError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        failures.append(f"model name scan: {error}")
+
+    if failures:
+        print("\n".join(failures), file=sys.stderr)
+        return 1
+    print(" and ".join(scans))
+    return 0
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--scan-markdown"]:
+    raise SystemExit(_scan_markdown_command(Path(sys.argv[2])))
+
+
 from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInDailyLimit, DailyLimitScope,
                                            daily_limit_scope)
 from scripts.buildlog import record as build_record, store as build_store
@@ -1108,6 +1141,10 @@ def changed_paths(request: MergeRequest, base: str = "") -> tuple[str, ...]:
     return merge_paths(request.production.checkout, base or merge_tip_ref(request.production), request.commit)
 
 
+# test_phase_process.py reads the design to check its estimates and steps.
+MARKDOWN_TEST_INPUTS = frozenset({"docs/plans/sdlc-phases-design.md"})
+
+
 def docs_only_paths(checkout: Path, checkpoints: Iterable[tuple[str, str]]) -> frozenset[str]:
     """Read each checkpoint's own paths from Git before main joins the merge."""
     paths: set[str] = set()
@@ -1126,7 +1163,7 @@ def docs_only_paths(checkout: Path, checkpoints: Iterable[tuple[str, str]]) -> f
             _ = good(diff, "test")
             fields = diff.stdout.split("\0")[:-1]
             for modes, path in zip(fields[::2], fields[1::2], strict=True):
-                if (not path.startswith(("docs/plans/", "docs/as-built/")) or not path.endswith(".md")
+                if (not path.endswith(".md") or path in MARKDOWN_TEST_INPUTS
                         or any(mode not in ("000000", "100644", "100755") for mode in modes[1:].split()[:2])):
                     return frozenset()
                 row_paths.add(path)
@@ -1137,7 +1174,17 @@ def docs_only_paths(checkout: Path, checkpoints: Iterable[tuple[str, str]]) -> f
 
 
 def report_docs_tests_skipped(paths: frozenset[str]) -> None:
-    checkpoint_gate.report("test", "skipped", f"docs-only ({len(paths)} paths under docs/plans, docs/as-built)")
+    noun = "file" if len(paths) == 1 else "files"
+    checkpoint_gate.report("test", "skipped", f"docs-only ({len(paths)} Markdown {noun})")
+
+
+def scan_markdown(checkout: Path) -> None:
+    command = [PYTHON, str(Path(__file__).resolve()), "--scan-markdown", str(checkout)]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode:
+        detail = result.stderr.strip() or f"Markdown content scans exited with status {result.returncode}"
+        raise checkpoint_gate.Stop("red", "failed", detail, "repair the Markdown content and send a new checkpoint")
+    checkpoint_gate.report("Markdown scans", "ok", result.stdout.strip())
 
 
 def _origin_merge_refs(request: MergeRequest) -> list[str]:
@@ -2596,7 +2643,10 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
 
         def retest(paths: tuple[str, ...], test_tip: str, *, main_moved: bool = False) -> None:
             nonlocal tests_green, batch_test_started
-            if bump or docs_paths:
+            if docs_paths:
+                scan_markdown(checkout)
+                return
+            if bump:
                 return
             try:
                 if isinstance(batch_checkout, BatchGateRun):
@@ -2638,6 +2688,8 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
 
         if docs_paths:
             report_docs_tests_skipped(docs_paths)
+            if isinstance(pushed, NotYetPushed):
+                retest(paths, test_tip)
         elif bump:
             checkpoint_gate.report("test", "ok", "user bump: the gate runs on the pushed tip in the background")
         elif isinstance(pushed, NotYetPushed) and gate_start == RetainedGreenTip(test_tip):
@@ -3186,6 +3238,7 @@ def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
         def retest(paths: tuple[str, ...], test_tip: str) -> None:
             nonlocal tests_green
             if docs_paths:
+                scan_markdown(shared.production.checkout)
                 return
             test_paths.update(set(paths) - non_code_paths)
             if not code_items and not test_paths and isinstance(batch_checkout.dropped_commit, NoBatchDrop):
@@ -3208,8 +3261,7 @@ def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
         test_tip = batch_checkout.expected_tip
         if docs_paths:
             report_docs_tests_skipped(docs_paths)
-        else:
-            retest(paths, test_tip)
+        retest(paths, test_tip)
         _ = require_tested_tip(shared.production, test_tip)
         if not docs_paths:
             batch_checkout.record.store_green(test_tip)
@@ -4084,6 +4136,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
 
     def retest(paths: tuple[str, ...], test_tip: str) -> None:
         if docs_paths:
+            scan_markdown(checkout)
             return
         try:
             with child_handoff_wait(request.child.name, checkpoint):
@@ -4139,6 +4192,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
     test_tip = good(git(checkout, "rev-parse", "HEAD"), "test")
     if docs_paths:
         report_docs_tests_skipped(docs_paths)
+        retest(paths, test_tip)
     elif needs_tests:
         before_merge_tip = good(git(checkout, "rev-parse", f"{merge_head}^1"), "merge")
         retest(paths, test_tip)

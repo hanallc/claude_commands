@@ -349,10 +349,14 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   4. *other units*: overlap of this change's paths with each other unit's branch diff and its worktree's `status --short`, printed as data, never a stop.
   5. *merge*: `<scratch>/merge_<short>.msg` (subject `Merge <unit> phase <N>[ shrink] (<short>) into <merge branch>`, body `--delivers` or `Phase plan shrink.`, then trailers), `merge --no-ff -q -F`.
   6. *test*: `prepare_checkpoint` merges `origin/main` before test selection.
-     For a docs-only checkpoint, the merge skips the tests and reports the number of changed paths.
+     For a docs-only checkpoint, the merge reports the number of changed Markdown files and skips the merge test gate.
      Git compares the exact checkpoint to its merge base with the destination before the checkpoint merge.
-     The docs-only rule requires every changed path to be a Markdown file under `docs/plans/` or `docs/as-built/`.
-     Git checks both paths in a rename. A batch skips tests when every checkpoint meets this rule.
+     Each changed path must be a regular `.md` file. Git checks both paths in a rename.
+     A file that a test reads by exact path still requires the gate. `MARKDOWN_TEST_INPUTS` lists `docs/plans/sdlc-phases-design.md`.
+     A batch skips the gate when every checkpoint meets this rule.
+     The merge runs the role terms audit and model name scan directly on the prepared checkout, without queue admission.
+     The role terms audit uses `scripts/production/role_terms.toml` when the repository has that inventory.
+     The model name scan uses `scripts/agents/test_no_old_model_names.py`. A failure stops the merge before publication.
      Main changes that join the merge do not affect this decision. The push and promotion checks still apply.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
      Packages run through `verify.sh test`, and changed examples run through `verify.sh example`.
