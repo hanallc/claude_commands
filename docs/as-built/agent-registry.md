@@ -325,6 +325,7 @@ The plain `codex exec` worker fallback is absent.
 These roles keep their staff row and current session in a pane.
 Held roles receive messages through `send.py`.
 An ad hoc Astra review starts through `assign.sh --target consultation-pane --operation astra-review`.
+An enrolled live showrunner uses this route for an unheld document, even without a recorded run.
 `side_pane.py` supplies pane functions for Astra consultations without a staff row.
 Its command interface retains `send` and `close`.
 A managed Astra review starts through `assign.sh --role review --operation astra-review`.
