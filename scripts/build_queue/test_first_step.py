@@ -228,6 +228,40 @@ class FirstStepTests(unittest.TestCase):
                     with first_step.admitted_run(promote, source, targets=names[:-1]):
                         self.fail("A remote-only promotion request was accepted")
 
+    def test_types_placement_refreshes_the_reservation_from_the_gate_state(self) -> None:
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, "claude_commands")
+            _ = write_config_fixture(fixture.root / "gate.conf", "type_checker_heap_mib=7168\n")
+            peaks = Path(os.environ["GATE_STATE_DIR"]) / "types_peak_mib.json"
+            peaks.parent.mkdir(parents=True, exist_ok=True)
+            _ = peaks.write_text('{"scripts": 4500, "other": 10000}')
+            local = local_candidate(fixture)
+
+            def grant(request: wire.PlacementRequest) -> wire.LocalPlacementGranted:
+                assignment = placement.PlacementAssignment(request.episode, "attempt", local.destination,
+                    request.constraints.source_key, request.owner, request.constraints.session, request.since)
+                return wire.LocalPlacementGranted(assignment, PROGRAM_GRANT)
+
+            with (mock.patch.dict(os.environ, {client.RESERVED_STEP_ENV: ""}),
+                  mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
+                  mock.patch.object(first_step, "_placement_grant", side_effect=grant),
+                  mock.patch.object(client, "cancel_placement", return_value=wire.Ok()),
+                  mock.patch.object(client, "CLOCK", fixture.clock),
+                  forbid_admission_calls()):
+                command = (*GATE_COMMAND[:2], "--types-only", "--merge-branch", "main")
+                with first_step.admitted_run(command, source, targets=("natedev",)) as admitted:
+                    owned = admitted.grant
+                    assert isinstance(owned, first_step.OwnedGatePlacement)
+                    request = owned.request
+                    assert isinstance(request.local, wire.LocalAdmissionContext)
+                    self.assertEqual(request.local.argv, ("gate", "--type-dirs", "scripts"))
+                    self.assertEqual(request.profile.peak.bytes, 7424 * (records.GIB // 1024))
+
+                    _ = peaks.write_text('{"scripts": 7000, "other": 10000}')
+                    fixture.clock.advance(records.read_memory_config().policy.timing.estimate_refresh_seconds + 1)
+                    refreshed = queue_place.refreshed_placement(request, request.local)
+                    self.assertEqual(refreshed.profile.peak.bytes, 8400 * (records.GIB // 1024))
+
     def check_gate_mode_candidates(self, *, register_aws: bool) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")

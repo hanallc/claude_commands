@@ -794,13 +794,13 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
     @gate_suites("types")
     def test_a_types_suite_module_keeps_its_own_reservation_and_peak_record(self) -> None:
         self.record_module_peaks({"types/test_first.py": 100.0})
-        gate.save_measures(self.state / "runner/types_peak_mib.json", {"scripts": 4065.0})
-        observed = self.observe_gate({"types/basedpyright": 4065.0}, type_dirs=("scripts",))
+        gate.save_measures(self.state / "runner/types_peak_mib.json", {"scripts": 5500.0})
+        observed = self.observe_gate({"types/basedpyright": 5500.0}, type_dirs=("scripts",))
         self.assertTrue(observed.gate.passed, observed.report)
-        self.assertEqual(observed.reservations_mib, {"types/test_first.py": 120.0, "types/basedpyright": 4878.0})
+        self.assertEqual(observed.reservations_mib, {"types/test_first.py": 120.0, "types/basedpyright": 6600.0})
         self.assertEqual(gate.read_measures(self.state / "runner/module_peak_mib.json"),
                          {"types/test_first.py": 12.0})
-        self.assertEqual(gate.read_measures(self.state / "runner/types_peak_mib.json"), {"scripts": 4065.0})
+        self.assertEqual(gate.read_measures(self.state / "runner/types_peak_mib.json"), {"scripts": 5500.0})
         self.assertIn("module: types/test_first.py", observed.report)
 
 

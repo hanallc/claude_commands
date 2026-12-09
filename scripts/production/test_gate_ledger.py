@@ -24,7 +24,7 @@ from scripts.production import gate
 from scripts.lib import build_folders, conf
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE
+from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, write_config_fixture
 from scripts.production.affected_modules import CertifiedBase, FullSuite
 from scripts.buildlog.store import host_name
 from scripts.production.gate_test_support import FIXTURE_FOLDERS, GATE_TEST_SETTINGS, MergeGateFixture, gate_suites, nightly_child_process
@@ -145,7 +145,11 @@ def pin_ledger_settings(directory: Path, root: Path) -> None:
     """Give the gate and admission caller fixed settings in their private folders."""
     directory.mkdir(parents=True, exist_ok=True)
     for stem, contents in LEDGER_SETTINGS.items():
-        _ = (directory / f"{stem}.conf").write_text(contents)
+        path = directory / f"{stem}.conf"
+        if stem == "gate":
+            _ = write_config_fixture(path, contents)
+        else:
+            _ = path.write_text(contents)
     _ = (directory / "build_admission.conf").write_text(
         ADMISSION_CONFIG_FIXTURE.read_text() + """
 # range: 0.125..64
