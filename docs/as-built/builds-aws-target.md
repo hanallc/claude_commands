@@ -634,9 +634,6 @@ The steps use the prefixes `source_clone`, `source_bundle_get`, `source_bundle_f
 The result also records `result_summary`, `log_collection`, and `log_put` start and end times for those steps.
 Each pair uses the suffixes `_started_at` and `_finished_at`.
 The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
-The controller checks S3 for a complete result before the periodic EC2 status check.
-The probe shares one timeout across the list and the downloads.
-If the probe misses the result or fails, the controller runs the regular EC2 and S3 checks.
 The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
 If this write fails, the controller completes the gate with the downloaded result.
 The controller reports the write error when stderr is available.

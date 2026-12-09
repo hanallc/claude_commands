@@ -1092,10 +1092,9 @@ class GateWorker:
         for write in writes:
             write.result()
 
-    def download(self, bucket: str, key: str, path: Path, *, timeout_s: float | None = None) -> bool:
+    def download(self, bucket: str, key: str, path: Path) -> bool:
         try:
-            _ = self.api.call('get-object', '--bucket', bucket, '--key', key, str(path), service='s3api',
-                              timeout_s=timeout_s)
+            _ = self.api.call('get-object', '--bucket', bucket, '--key', key, str(path), service='s3api')
             return True
         except AwsServiceFailure as error:
             if error.code in ('404', 'NoSuchKey'):
@@ -2034,12 +2033,9 @@ class GateWorker:
             return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
         return CloudDeclined('Spot capacity is unavailable in every configured region')
 
-    def artifact_etags(self, bucket: str, prefix: str, *, timeout_s: float | None = None) -> dict[str, str]:
-        limit = ('--max-keys', '3') if timeout_s is not None else ()
+    def artifact_etags(self, bucket: str, prefix: str) -> dict[str, str]:
         listing = self.api.call('list-objects-v2', '--bucket', bucket, '--prefix', prefix,
-                                '--no-paginate', *limit, service='s3api', timeout_s=timeout_s)
-        if limit and listing.get('IsTruncated') is True:
-            return {}
+                                '--no-paginate', service='s3api')
         return {ledger.text(row, 'Key'): ledger.text(row, 'ETag')
                 for row in ledger.rows({'Contents': listing.get('Contents', [])}, 'Contents')}
 
@@ -2207,40 +2203,6 @@ class GateWorker:
                 seen_log_etag = ''
                 last_answer = time.monotonic()
                 expires = ledger.instant(request, 'expires')
-                probe_budget_s = min(self.api.timeout_s, values.number('result_poll_s'))
-
-                def quick_result(now: float) -> tuple[dict[str, object], float] | None:
-                    # Share one short timeout across the probe and both downloads.
-                    budget_s = min(probe_budget_s, expires - self.clock())
-                    if budget_s <= 0:
-                        return None
-                    deadline = now + budget_s
-                    try:
-                        artifacts = self.artifact_etags(bucket, prefix, timeout_s=budget_s)
-                        if boot_error_key in artifacts or result_key not in artifacts:
-                            return None
-                        with tempfile.TemporaryDirectory(dir=folder) as scratch:
-                            result_path = Path(scratch) / RESULT_FILE
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0 or not self.download(bucket, result_key, result_path, timeout_s=remaining):
-                                return None
-                            received_at = self.clock()
-                            result = read(result_path)
-                            validate_result(result, request, instance=instance)
-                            if paired and any(sample['instance_type'] != arguments['InstanceType']
-                                              for sample in ledger.rows(result, 'runs')):
-                                return None
-                            log_path = Path(scratch) / 'gate.log'
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0 or not self.download(bucket, log_key, log_path, timeout_s=remaining):
-                                return None
-                            _ = log_path.replace(folder / 'gate.log')
-                            _ = result_path.replace(folder / RESULT_FILE)
-                            return result, received_at
-                    except (AwsUnavailable, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-                        return None
-
-                needs_initial_observation = True
                 while True:
                     # Read the artifacts once at expiry in case the last poll missed the result.
                     expired = self.clock() >= expires
@@ -2251,10 +2213,7 @@ class GateWorker:
                     silent_s = 0.0
                     ec2_error: AwsUnavailable | None = None
                     transfer_error: AwsUnavailable | subprocess.TimeoutExpired | None = None
-                    early_result = None if expired else quick_result(now)
-                    if (not expired and (result_deadline_reached or now >= next_instance_check)
-                            and (early_result is None or needs_initial_observation)):
-                        needs_initial_observation = False
+                    if not expired and (result_deadline_reached or now >= next_instance_check):
                         next_instance_check = now + instance_check_s
                         try:
                             regional_api = self.regional_api(self.box_region)
@@ -2287,7 +2246,7 @@ class GateWorker:
                             if not ec2_outage.retry_after_failure(error, self.clock()):
                                 ec2_error = error
                     try:
-                        etags: dict[str, str] = self.artifact_etags(bucket, prefix) if early_result is None else {}
+                        etags = self.artifact_etags(bucket, prefix)
                         log_etag = etags.get(log_key, '')
                         log_changed = bool(log_etag and log_etag != downloaded_log_etag)
                         if log_etag != seen_log_etag:
@@ -2305,26 +2264,21 @@ class GateWorker:
                                 except subprocess.TimeoutExpired:
                                     pass
                             return {'status': RetryableCloudFailure.BOX.value, 'reason': reason}
-                        if early_result is not None or (result_key in etags
-                                and self.download(bucket, result_key, folder / RESULT_FILE)):
-                            if early_result is not None:
-                                result, received_at = early_result
-                                guest_error = not paired and result.get('verdict') == 'error'
-                            else:
-                                received_at = self.clock()
-                                try:
-                                    result = read(folder / RESULT_FILE)
-                                    validate_result(result, request, instance=instance)
-                                except LogUploadFailed as error:
-                                    return {'status': RetryableCloudFailure.BOX.value, 'reason': str(error)}
-                                except (ValueError, KeyError, TypeError) as error:
-                                    raise GateMachineLost(str(error)) from error
-                                guest_error = not paired and result.get('verdict') == 'error'
-                                if guest_error:
-                                    with suppress(AwsUnavailable, OSError, subprocess.SubprocessError):
-                                        _ = self.download(bucket, log_key, folder / 'gate.log')
-                                elif not self.download(bucket, log_key, folder / 'gate.log'):
-                                    raise GateMachineLost('The final log is absent')
+                        if result_key in etags and self.download(bucket, result_key, folder / RESULT_FILE):
+                            received_at = self.clock()
+                            try:
+                                result = read(folder / RESULT_FILE)
+                                validate_result(result, request, instance=instance)
+                            except LogUploadFailed as error:
+                                return {'status': RetryableCloudFailure.BOX.value, 'reason': str(error)}
+                            except (ValueError, KeyError, TypeError) as error:
+                                raise GateMachineLost(str(error)) from error
+                            guest_error = not paired and result.get('verdict') == 'error'
+                            if guest_error:
+                                with suppress(AwsUnavailable, OSError, subprocess.SubprocessError):
+                                    _ = self.download(bucket, log_key, folder / 'gate.log')
+                            elif not self.download(bucket, log_key, folder / 'gate.log'):
+                                raise GateMachineLost('The final log is absent')
                             if paired:
                                 if any(sample['instance_type'] != arguments['InstanceType']
                                        for sample in ledger.rows(result, 'runs')):
