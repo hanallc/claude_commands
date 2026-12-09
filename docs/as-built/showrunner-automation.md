@@ -351,7 +351,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   6. *test*: `prepare_checkpoint` merges `origin/main` before test selection.
      For a docs-only checkpoint, the merge skips the tests and reports the number of changed paths.
      Git compares the exact checkpoint to its merge base with the destination before the checkpoint merge.
-     The docs-only rule requires every changed path to be a Markdown file under `docs/plans/` or `docs/as-built/`.
+     The docs-only rule requires every changed path to be a regular Markdown file under `docs/` or a `README.md`. No `*test*.py` file in the checkpoint or the destination may name the path. Any other file brings back the tests.
      Git checks both paths in a rename. A batch skips tests when every checkpoint meets this rule.
      Main changes that join the merge do not affect this decision. The push and promotion checks still apply.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.

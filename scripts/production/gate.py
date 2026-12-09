@@ -3292,6 +3292,14 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         raise GateRefused(str(error)) from error
     if refused := change_review.missing(commits):
         raise GateRefused(f"{change_review.refusal_summary(refused)}. {change_review.HELD_NEXT_STEP}")
+    from scripts.production import merge_records
+
+    delivery_message = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}\n\n{args.body}"
+    try:
+        _ = merge_records.delivery_items(repo, merge_records.DeliveryKind.MERGE, checkpoint, pre_merge,
+                                         phase=str(args.phase), subject=delivery_message)
+    except merge_records.MergeRecordRefused as error:
+        raise GateRefused(str(error)) from error
     producer = change_review.unit_producer(args.unit)
     if review_list is not None:
         try:
@@ -3327,6 +3335,11 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
             recovery.save()
         if isinstance(producer, str):
             change_review.record_merge_producer(change_review.KnownMergeProducer(merged, producer))
+        try:
+            _ = merge_records.record_delivery(repo, merge_records.DeliveryKind.MERGE, checkpoint, f"{merged}^1", merged,
+                                              str(args.merge_branch), phase=str(args.phase), subject=message)
+        except merge_records.MergeRecordRefused as error:
+            raise GateRefused(str(error)) from error
         if merged != baseline:
             write_push_record(receipt, RecordedPush(baseline, merged, checkpoint))
         previous_unit = os.environ.get(admission_records.BUILDLOG_UNIT)

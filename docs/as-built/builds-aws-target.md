@@ -1294,12 +1294,19 @@ Missing or stale prices follow fresh prices.
 `capacity_cooldown_seconds=1800` sets the cooldown for placement evidence.
 The launch worker ranks fresh offers by price and skips offers that this launch already tried.
 `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow` affect one region, type, and zone.
-Placement reports AWS unavailable while every deployed variant with current Spot quota room has a zone refusal in its cooldown window.
-The window includes the recorded refusal time through that time plus `capacity_cooldown_seconds`.
+The worker records one cooldown per attempt when EC2 reports a Spot stop code.
+During polling, the worker uses the first Spot stop code that EC2 reports.
+Resumed batch cleanup also uses the Spot stop code in the saved booking.
+The worker logs a cooldown write failure and continues to check the result file.
+A notice in the box log can start a retry before EC2 reports the stop.
+New launches skip all machine types in that zone during the cooldown.
+Each retry checks the current cooldown for unused variants in the saved list.
+Placement reports AWS unavailable while every deployed variant with current Spot quota room is in a zone cooldown.
+The window starts at the recorded refusal or interruption time and ends after `capacity_cooldown_seconds`.
 Placement reads this evidence from `cloud-gate-launches.jsonl`.
 `MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded` affect all variants in one region and Spot quota class.
 The launch walk skips the remaining variants in that pool after a quota refusal.
-A resumed walk reads the full launch history because workers can append older rows late.
+A resumed walk uses the launch history index because workers can append older rows late.
 It rebuilds its skipped pools from quota refusals for the same attempt.
 A zone refusal advances to the next variant.
 The ledger keeps the latest refusal time for each pool when writes arrive out of order.
@@ -1307,14 +1314,20 @@ The ledger clears the refusal early only when a valid launch reply confirms a re
 The request must use the same pool. The ledger stores refusal times in whole seconds.
 The existing cooldown still applies after token recovery, a retry after an uncertain send, or box termination.
 The worker logs launch evidence before it reads the instance ID.
-Ranking and the AWS page use the spending reader's index of `cloud-gate-launches.jsonl`.
-The single journal cache replaces `cloud-gate-launches.append`.
+Launch ranking and cap pricing read and publish the index of `cloud-gate-launches.jsonl`.
+They read the latest committed version of `cloud-gate-launches.index.sqlite` through SQLite WAL without taking the update lock.
+The updater skips a write if `cloud-gate-launches.index.lock` is busy.
+Reports and the AWS page read the checkpointed database when it is present and valid.
+They read newer rows from the journal and scan the journal if they cannot use the checkpoint.
+Reports and the AWS page never write to the state directory when reading launch history.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
-An unchanged journal needs no row decoding.
-The reader keeps up to 4 KiB from the end of the journal in memory.
-When the same file grows, the reader checks that the old tail ends at a newline and still matches.
-If it matches, the reader decodes only the new rows.
-The reader decodes the full journal if the file did not grow, the file identity changed, or the tail check failed.
+The index stores the file identity, end offset, and the offset and SHA-256 digest of the last complete indexed row.
+When the same file grows, the reader verifies that row before it decodes the new rows.
+The reader reads the source journal after a replacement, truncation, failed match, or index damage.
+Cap pricing defers index updates while it holds `cost-ledger.lock`.
+The same call tries the update after it releases the ledger lock.
+The updater publishes a rebuilt index by switching the link to the new database.
+The launch row records the time for the ranking history read as `read_launch_history` in `local_steps`.
 `launch.json` saves the ranked region, type, subnet, and zone list before the first launch step.
 Resumed launches keep that list and their offset-based ClientToken values.
 Older files with only `variant` retain configured order.

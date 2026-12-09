@@ -68,6 +68,7 @@ class Duty(StrEnum):
     BACKUP_ALERTS = "backup-alerts"
     PROMPT_LEDGER_ALERTS = "prompt-ledger-alerts"
     UNROUTED_ALERTS = "unrouted-alerts"
+    MESSAGE_OWNER_NOTICES = "message-owner-notices"
     UNIT_ANOMALIES = "unit-anomalies"
     SHOWRUNNER_FAULTS = "showrunner-faults"
     SETTINGS_KEY_NOTICES = "settings-key-notices"
@@ -1545,6 +1546,14 @@ def duty_holder(record: StaffSnapshot, duty: Duty) -> StaffRow | NoDutyHolder:
     if len(holders) > 1:
         raise StaffRefused(f"{duty}: several current staff rows hold the duty: {', '.join(row.name for row in holders)}")
     return holders[0] if holders else NoDutyHolder()
+
+
+def require_duty_holder(record: StaffSnapshot, duty: Duty) -> StaffRow:
+    """Require a current holder for the duty."""
+    holder = duty_holder(record, duty)
+    if isinstance(holder, NoDutyHolder):
+        raise StaffRefused(f"No staff row holds {duty}.")
+    return holder
 
 
 def showrunner_owner(reference: str, record: StaffSnapshot | None = None) -> StaffRow:
