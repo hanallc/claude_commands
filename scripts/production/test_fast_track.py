@@ -377,7 +377,7 @@ class FastTrackTests(MergeCheckpointFixture):
         self.control = self.root / "fast-track-control"
         self.control.mkdir()
         self.env.update({
-            "GATE_BASEDPYRIGHT": "basedpyright",
+            "GATE_BASEDPYRIGHT": "basedpyright", "UNIT_HISTORY_DIR": str(self.root / "history"),
             "FAST_TRACK_STATE_DIR": str(self.records_dir),
             "FAST_TRACK_TEST_EVENTS": str(self.events_path), "FAST_TRACK_TEST_CONTROL": str(self.control),
             "FAST_TRACK_TEST_LOCK": str(self.common_directory / "main-push.lock"),
@@ -505,7 +505,7 @@ owner.verify=verify
 
     def fast_track(self, *paths: str) -> subprocess.CompletedProcess[str]:
         return self.command("--unit", "alpha", "--production", self.production_name,
-                            "--why", "repair the sample", *(paths or ("scripts/sample/item.py",)))
+                            "--why", "List 1: repair the sample", *(paths or ("scripts/sample/item.py",)))
 
     def change_module(self) -> None:
         self.write(self.unit, "scripts/sample/item.py", MODULE.replace('VALUE = "before"', 'VALUE = "after"'))
@@ -754,7 +754,7 @@ owner.verify=verify
                        "FAST_TRACK_COMMIT_RELEASE": str(release),
                        "PATH": str(pause_bin) + os.pathsep + self.env["PATH"]}
         with subprocess.Popen([sys.executable, str(COMMAND), "--unit", "beta",
-                               "--production", self.production_name, "--why", "repair the sample",
+                               "--production", self.production_name, "--why", "List 1: repair the sample",
                                "scripts/sample/item.py"], cwd=self.unit, env=environment,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as beta:
             try:
@@ -1218,7 +1218,7 @@ owner.verify=verify
         tip = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
         self.assertNotEqual(tip, self.initial)
         self.assertEqual(self.git("show", "-s", "--format=%B", tip, cwd=self.origin),
-                         "fast-track(alpha): repair the sample\n\nFast-Track: alpha")
+                         "fast-track(alpha): List 1: repair the sample\n\nFast-Track: alpha\nChange-Review-Item: L1")
         self.assertEqual(self.git("show", f"{tip}:scripts/sample/item.py", cwd=self.origin),
                          MODULE.replace('VALUE = "before"', 'VALUE = "after"').strip())
         self.assertEqual((self.unit / "scripts/sample/item.py").read_text(), MODULE)
@@ -1252,7 +1252,7 @@ owner.verify=verify
             self.assertEqual(self.build_folder_state(clone), "free")
         row, = self.records()
         self.assertEqual((row["unit"], row["commit"], row["why"], row["review"]),
-                         ("alpha", tip, "repair the sample", "pending"))
+                         ("alpha", tip, "List 1: repair the sample", "pending"))
         self.assertRegex(str(row["patch_sha256"]), r"^[0-9a-f]{64}$")
         self.assertTrue(datetime.fromisoformat(str(row["time"]).replace("Z", "+00:00")).isoformat().endswith("+00:00"))
 
@@ -1351,6 +1351,12 @@ owner.verify=verify
         result = self.fast_track()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.observations("types"), [])
+
+    def test_a_reason_that_names_no_list_item_is_refused_before_the_push(self) -> None:
+        self.change_module()
+        result = self.command("--unit", "alpha", "--production", self.production_name,
+                              "--why", "repair the sample", "scripts/sample/item.py")
+        self.assert_refused(result, 'names no List item; nothing was pushed. Fix: start the fast-track reason')
 
     def test_red_gate_test_prevents_the_push(self) -> None:
         self.write(self.unit, "scripts/sample/item.py", MODULE.replace('VALUE = "before"', 'VALUE = "incorrect"'))

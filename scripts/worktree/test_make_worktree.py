@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -83,7 +84,8 @@ class MakeWorktreeTests(unittest.TestCase):
             snapshot = worktrees.staff_record()
             for unit in ("finished", "unlanded", "changed", "untracked", "occupied", "unreadable",
                          "linux-thread", "linux-foreign-process", "linux-permission-denied", "mac-omitted-pid",
-                         "other-unit", "other-record", "other-unreadable-record", "home", "retry"):
+                         "other-unit", "other-record", "other-unreadable-record", "home", "retry", "merge-gate",
+                         "lock-held"):
                 with self.subTest(unit=unit):
                     unit_folder = workspace / "claude" / unit
                     held = unit_folder / "held"
@@ -174,6 +176,12 @@ class MakeWorktreeTests(unittest.TestCase):
                             worktrees.write_record(replace(record, layout=layout))
                         case "retry":
                             destination = held
+                        case "merge-gate":
+                            git_dir = Path(git(held, "rev-parse", "--absolute-git-dir"))
+                            _ = (git_dir / worktrees.CHECKPOINT_GATE_OWNER).write_text(f"{source}\nmerge\n")
+                        case "lock-held":
+                            lock = self.enterContext(held.with_name(held.name + ".lock").open("w"))
+                            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
                         case "home" | "other-unit":
                             pass
                     self.assertCountEqual(finished_worktrees.finished_worktrees(

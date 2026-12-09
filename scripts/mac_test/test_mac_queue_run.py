@@ -23,7 +23,7 @@ from unittest import mock
 from uuid import uuid4
 
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib import build_copies, build_folders, conf, removal_guard, scratch
+from scripts.lib import build_copies, build_folders, conf, removal_guard, scratch, folder_publication
 from scripts.lib.build_copies_test_support import (FixedRegistrationKillPoint, fixed_registration_snapshot,
                                                    kill_fixed_registration, private_copy_config)
 from scripts.lib.checkout_test_support import write_stdlib_tool
@@ -375,7 +375,7 @@ class QueueRunTests(unittest.TestCase):
                 _ = patches.enter_context(mock.patch.object(removal_guard, "mount_id", side_effect=mounted_id))
                 _ = patches.enter_context(mock.patch.object(build_folders, "_check_removal_mount", record_refusal))
                 if platform == "darwin":
-                    _ = patches.enter_context(mock.patch.object(build_folders, "_mac_mount_points",
+                    _ = patches.enter_context(mock.patch.object(folder_publication, "mac_mount_points",
                                                                 return_value=(Path("/"), mounted)))
                 if platform != native_platform:
                     _ = patches.enter_context(mock.patch.object(build_folders, "_open_directory_path",
