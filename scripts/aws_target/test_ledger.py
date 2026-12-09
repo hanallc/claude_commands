@@ -63,6 +63,87 @@ class LedgerTests(CostFixture):
         self.book.record_inventory(ledger.ResourceInventory(
             at, (ledger.PricedResource("retained-storage", Decimal(monthly)),), "priced fixture inventory"))
 
+    def test_split_ledger_keeps_costs_order_and_closed_attempt_identity(self) -> None:
+        self.inventory(self.start)
+        now = self.start + 120
+        active = ledger.GateReservation('active', now, now + 3600, Decimal(1), Decimal(0),
+                                        region='us-east-2', instance_type='m7a.4xlarge')
+        closed = replace(active, attempt='closed', at=self.start, state=ledger.GateTerminated(now, 'i-fixture'))
+        with self.book.transaction() as state:
+            state.gate_reservations = [active, closed]
+        before = self.book.read_snapshot()
+        settings = config.read_settings(self.settings)
+        before_costs = ledger.costs_from_evidence(before, settings, now)
+        before_refusal = self.book.gate_booking_refusal(before, self.settings, replace(active, attempt='new'))
+
+        self.assertTrue(self.book.migrate_history(settings, now))
+        self.assertFalse(self.book.migrate_history(settings, now))
+
+        active_file = ledger.mapping(cast(object, json.loads(self.book.path.read_text())))
+        self.assertEqual([row['attempt'] for row in ledger.rows(active_file, 'gate_reservations')], ['active'])
+        after = ledger.GateSpendingReader(self.state).read_snapshot().evidence
+        self.assertEqual([row.attempt for row in after.gate_reservations], ['active', 'closed'])
+        self.assertEqual(ledger.costs_from_evidence(after, settings, now), before_costs)
+        self.assertEqual(self.book.gate_booking_refusal(after, self.settings, replace(active, attempt='new')),
+                         before_refusal)
+        self.assertIsInstance(self.book.reserve_gate(self.settings, closed), ledger.GateAttemptEnded)
+        history, = self.state.glob('cost-ledger-history-*.json')
+        history_version = history.stat().st_ino
+        self.book.gate_owner(active.attempt, ledger.GateWorkerOwner(20, 'fixture', 'fixture'))
+        self.assertEqual(history.stat().st_ino, history_version)
+
+    def test_split_ledger_migration_publishes_only_a_complete_pair(self) -> None:
+        self.inventory(self.start)
+        now = self.start + 120
+        closed = ledger.GateReservation('closed', self.start, now, Decimal(1), Decimal(0),
+                                        state=ledger.GateAbsent(now), region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(closed)
+        old = self.book.path.read_bytes()
+        settings = config.read_settings(self.settings)
+        for failure_at in range(3):
+            with self.subTest(failure_at=failure_at):
+                _ = self.book.path.write_bytes(old)
+                publications = 0
+
+                def interrupt(path: Path, content: str, *, new_file_mode: int | None = None) -> None:
+                    nonlocal publications
+                    if publications == failure_at:
+                        raise OSError('fixture interruption')
+                    write_text_atomic(path, content, new_file_mode=new_file_mode)
+                    publications += 1
+                    if publications == failure_at == 2:
+                        raise AtomicDurabilityUnconfirmed('fixture interruption')
+
+                with mock.patch.object(ledger, 'write_text_atomic', side_effect=interrupt):
+                    with self.assertRaisesRegex(OSError, 'fixture interruption'):
+                        _ = self.book.migrate_history(settings, now)
+                self.assertEqual(self.book.read_snapshot().gate_reservations, [closed])
+                self.assertEqual(self.book.path.read_bytes() == old, failure_at < 2)
+
+    def test_split_ledger_monthly_cap_follows_a_late_bill(self) -> None:
+        day_end = self.start + 86400
+        now = day_end + 120
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.costs({'daily_limit_usd': '30', 'monthly_limit_usd': '5'})
+        self.text_setting('accounting_zone', 'UTC')
+        booking = ledger.GateReservation('open', day_end - 60, now + 3600, Decimal('.25'), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        closed = replace(booking, attempt='closed', at=self.start, state=ledger.GateTerminated(day_end, 'i-fixture'),
+                         usd_per_hour=Decimal('.01'))
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((booking, closed))
+        settings = config.read_settings(self.settings)
+        self.assertTrue(self.book.migrate_history(settings, now))
+        self.assertEqual(self.book.recheck_gate_booking(self.settings, booking.attempt, now), '')
+
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', now, self.start, day_end,
+            Decimal(10), Decimal(0), Decimal(0), (ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge',
+                Decimal(10), Decimal(24)),)))
+
+        self.assertEqual(self.book.recheck_gate_booking(self.settings, booking.attempt, now), 'monthly_limit')
+
     def test_gate_lock_times_measure_wait_and_hold_through_a_failed_step(self) -> None:
         samples: list[ledger.GateCostLedgerLock] = []
         events: list[str] = []

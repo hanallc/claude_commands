@@ -1223,6 +1223,7 @@ class LedgerEvidence:
     # The start time of each Cost Explorer read in the current UTC day, good or failed.
     cost_explorer_reads: list[int] = field(default_factory=list)
     gpu_closure_copies: list[GpuClosureCopy] = field(default_factory=list)
+    closed_archive: _LedgerArchive | None = field(default=None, repr=False, compare=False)
 
     def builder_observations(self) -> list[InstanceObservation]:
         return sorted((row for row in self.observations if row.state != 'unknown'), key=lambda row: row.at)
@@ -3370,6 +3371,117 @@ class GateBookingTransaction:
     check_launch_booking: Callable[[Path, str, int], str]
 
 
+_CLOSED_LEDGER_REFERENCE = 'closed_history'
+_CLOSED_LEDGER_FIELDS = ('gate_reservations', 'compute_requests', 'hana_compute', 'hana_storage',
+                         'hana_attempts', 'gpu_closure_copies')
+
+
+def _ledger_row_split[Row](records: Sequence[Row], is_open: Callable[[Row], bool]
+                          ) -> tuple[list[Row], list[Row], list[int]]:
+    active: list[Row] = []
+    closed: list[Row] = []
+    positions: list[int] = []
+    for position, row in enumerate(records):
+        if is_open(row):
+            active.append(row)
+            positions.append(position)
+        else:
+            closed.append(row)
+    return active, closed, positions
+
+
+@dataclass(frozen=True)
+class _LedgerSplit:
+    active: LedgerEvidence
+    closed: LedgerEvidence
+    active_positions: dict[str, list[int]]
+
+    @classmethod
+    def from_evidence(cls, state: LedgerEvidence) -> _LedgerSplit:
+        gates, past_gates, gate_positions = _ledger_row_split(state.gate_reservations, gate_is_open)
+        computes, past_computes, compute_positions = _ledger_row_split(
+            state.compute_requests, lambda row: isinstance(row.resolution, ComputeUnconfirmed))
+        hana, past_hana, hana_positions = _ledger_row_split(
+            state.hana_compute, lambda row: isinstance(row.state, HanaExposureOpen))
+        storage, past_storage, storage_positions = _ledger_row_split(
+            state.hana_storage, lambda row: isinstance(row.state, HanaExposureOpen))
+        copies, past_copies, copy_positions = _ledger_row_split(
+            state.gpu_closure_copies, lambda row: isinstance(row.state, GpuClosureCopyPending))
+        active = replace(state, gate_reservations=gates, compute_requests=computes, hana_compute=hana,
+                         hana_storage=storage, hana_attempts=[], gpu_closure_copies=copies)
+        closed = LedgerEvidence(gate_reservations=past_gates, compute_requests=past_computes, hana_compute=past_hana,
+                                hana_storage=past_storage, hana_attempts=state.hana_attempts.copy(),
+                                gpu_closure_copies=past_copies)
+        return cls(active, closed, dict(gate_reservations=gate_positions, compute_requests=compute_positions,
+                                       hana_compute=hana_positions, hana_storage=storage_positions, hana_attempts=[],
+                                       gpu_closure_copies=copy_positions))
+
+
+@dataclass(frozen=True)
+class _LedgerHistoryReference:
+    digest: str
+    active_positions: dict[str, object]
+
+    @classmethod
+    def from_document(cls, document: dict[str, object]) -> _LedgerHistoryReference | None:
+        if _CLOSED_LEDGER_REFERENCE not in document:
+            return None
+        record = mapping(document[_CLOSED_LEDGER_REFERENCE])
+        digest = text(record, 'sha256')
+        if len(digest) != 64 or any(char not in '0123456789abcdef' for char in digest):
+            raise LedgerUnavailable('Invalid ledger history digest')
+        positions = mapping(record['active_positions'])
+        if set(positions) != set(_CLOSED_LEDGER_FIELDS):
+            raise LedgerUnavailable('Invalid ledger history positions')
+        return cls(digest, positions)
+
+    def path(self, directory: Path) -> Path:
+        return directory / f'cost-ledger-history-{self.digest}.json'
+
+    def combine(self, active: dict[str, object], closed: dict[str, object]) -> dict[str, object]:
+        document = active.copy()
+        for key in _CLOSED_LEDGER_FIELDS:
+            active_rows = rows(active, key) if key in active else ()
+            closed_rows = rows(closed, key) if key in closed else ()
+            positions = self.active_positions[key]
+            if not isinstance(positions, list):
+                raise LedgerUnavailable(f'{key}: invalid active positions')
+            active_positions = cast(list[object], positions)
+            total = len(active_rows) + len(closed_rows)
+            if len(active_positions) != len(active_rows) or any(
+                    type(position) is not int or not 0 <= position < total for position in active_positions):
+                raise LedgerUnavailable(f'{key}: invalid active positions')
+            selected = dict(zip(cast(list[int], active_positions), active_rows, strict=True))
+            if len(selected) != len(active_rows):
+                raise LedgerUnavailable(f'{key}: repeated active position')
+            archived = iter(closed_rows)
+            document[key] = [selected[position] if position in selected else next(archived) for position in range(total)]
+        return document
+
+
+@dataclass(frozen=True)
+class _LedgerArchive:
+    digest: str
+    state: LedgerEvidence
+    closed_attempts: frozenset[str]
+
+
+def _decode_ledger_document(directory: Path, document: dict[str, object], *,
+                            reuse: _LedgerRows | None = None) -> LedgerEvidence:
+    reference = _LedgerHistoryReference.from_document(document)
+    if reference is None:
+        return _decode(document, reuse=reuse)
+    content = reference.path(directory).read_bytes()
+    if sha256(content).hexdigest() != reference.digest:
+        raise LedgerUnavailable('The ledger history does not match its manifest')
+    closed = mapping(cast(object, json.loads(content)))
+    archived = _decode(closed)
+    state = _decode(reference.combine(document, closed), reuse=reuse)
+    state.closed_archive = _LedgerArchive(reference.digest, archived,
+                                          frozenset(row.attempt for row in archived.gate_reservations))
+    return state
+
+
 class CostLedger:
     def __init__(self, directory: Path) -> None:
         self.directory: Path = directory
@@ -3379,7 +3491,7 @@ class CostLedger:
     def _read(self) -> LedgerEvidence:
         """Read atomically published evidence without creating files or acquiring locks."""
         try:
-            state = _decode(mapping(cast(object, json.loads(self.path.read_text()))))
+            state = _decode_ledger_document(self.directory, mapping(cast(object, json.loads(self.path.read_text()))))
             _read_hana_exclusions(state, self.directory)
             return state
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
@@ -3391,7 +3503,7 @@ class CostLedger:
 
     def gate_claim_reservations(self, claim_id: str) -> tuple[GateReservation, ...]:
         """Read the reservations for a placement claim without the account lock."""
-        state = _decode(mapping(cast(object, json.loads(self.path.read_text()))))
+        state = _decode_ledger_document(self.directory, mapping(cast(object, json.loads(self.path.read_text()))))
         return tuple(row for row in state.gate_reservations if row.placement_claim == claim_id or row.attempt == claim_id)
 
     @contextmanager
@@ -3410,17 +3522,29 @@ class CostLedger:
         with (self.directory / "cost-ledger.lock").open("a") as lock:
             measurement = _gate_lock_measurement.get()
             measure = measurement is not None and measurement[0] is self
-            waiting_at = time.monotonic() if measure else 0.0
-            if isinstance(lock_wait, LedgerLockDeadline):
-                lock_wait.acquire(lock.fileno())
-            else:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            prepared = None
+            while True:
+                version = _spending_file_version(self.path)
+                if isinstance(version, _SpendingFileVersion) and next(
+                        self.directory.glob('cost-ledger-history-*.json'), None) is not None:
+                    prepared = self._read()
+                waiting_at = time.monotonic() if measure else 0.0
+                if isinstance(lock_wait, LedgerLockDeadline):
+                    lock_wait.acquire(lock.fileno())
+                else:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                if _spending_file_version(self.path) == version:
+                    break
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                prepared = None
             acquired_at = time.monotonic() if measure else 0.0
             outer_updates = _locked_gate_index_updates.get()
             updates = {} if outer_updates is None else outer_updates
             token = _locked_gate_index_updates.set(updates)
             try:
-                state = self._read() if self.path.exists() else LedgerEvidence()
+                state = prepared
+                if state is None:
+                    state = self._read() if self.path.exists() else LedgerEvidence()
                 yield state
             except (KeyError, TypeError, ArithmeticError, UnicodeError) as error:
                 raise LedgerUnavailable(f"ledger evidence is invalid: {error}") from error
@@ -3436,9 +3560,48 @@ class CostLedger:
                         update()
 
     def _save(self, state: LedgerEvidence) -> None:
+        if state.closed_archive is not None:
+            self._save_split(state, _LedgerSplit.from_evidence(state))
+            return
         document = _encode(state)
         _ = _decode(document)
         write_text_atomic(self.path, json.dumps(document, sort_keys=True) + "\n")
+
+    def _save_split(self, state: LedgerEvidence, split: _LedgerSplit) -> None:
+        previous = state.closed_archive
+        active = _encode(split.active)
+        positions: dict[str, object] = dict(split.active_positions)
+        if previous is not None and previous.state == split.closed:
+            reference = _LedgerHistoryReference(previous.digest, positions)
+        else:
+            closed = _encode(split.closed)
+            content = json.dumps(closed, sort_keys=True) + '\n'
+            reference = _LedgerHistoryReference(sha256(content.encode()).hexdigest(), positions)
+            if _encode(_decode(reference.combine(active, closed))) != _encode(state):
+                raise LedgerUnavailable('The ledger split changed the evidence')
+            write_text_atomic(reference.path(self.directory), content, new_file_mode=self.path.stat().st_mode & 0o777)
+        active[_CLOSED_LEDGER_REFERENCE] = {'sha256': reference.digest, 'active_positions': positions}
+        write_text_atomic(self.path, json.dumps(active, sort_keys=True) + '\n')
+        state.closed_archive = _LedgerArchive(reference.digest, split.closed,
+                                              frozenset(row.attempt for row in split.closed.gate_reservations))
+
+    def migrate_history(self, settings: SpendingSettings, now: int) -> bool:
+        """Publish a verified closed history and open ledger under the account lock."""
+        with self._locked() as state:
+            if state.closed_archive is not None:
+                return False
+            split = _LedgerSplit.from_evidence(state)
+            active = _encode(split.active)
+            closed = _encode(split.closed)
+            positions: dict[str, object] = dict(split.active_positions)
+            joined = _decode(_LedgerHistoryReference('', positions).combine(active, closed))
+            _read_hana_exclusions(joined, self.directory)
+            before = costs_from_evidence(state, settings, now)
+            after = costs_from_evidence(joined, settings, now)
+            if (before.daily, before.monthly) != (after.daily, after.monthly):
+                raise LedgerUnavailable('The ledger split changed cost totals')
+            self._save_split(state, split)
+            return True
 
     def bill_paths(self) -> tuple[Path, ...]:
         return tuple(sorted((self.directory / 'charges').glob('*.json')))
@@ -3834,6 +3997,8 @@ class CostLedger:
                       ) -> GateReserved | GateCapReached | GateAttemptEnded:
         if self.reconcile_gpu_closure_copies(state, request.at):
             self._save(state)
+        if state.closed_archive is not None and request.attempt in state.closed_archive.closed_attempts:
+            return GateAttemptEnded()
         for previous in state.gate_reservations:
             if previous.attempt == request.attempt:
                 if isinstance(previous.state, (GateAbsent, GateTerminated)):
@@ -4970,8 +5135,8 @@ class GateSpendingReader:
             version = _SpendingFileVersion.from_stat(path.stat())
             saved = self._snapshot
             if saved is None or saved.version != version:
-                state = _decode(mapping(cast(object, json.loads(_read_spending_bytes(path, version)))),
-                                reuse=self._ledger_rows)
+                document = mapping(cast(object, json.loads(_read_spending_bytes(path, version))))
+                state = _decode_ledger_document(path.parent, document, reuse=self._ledger_rows)
                 attempts = {row.attempt for row in state.gate_reservations}
                 for attempt in self._pricing.closed.keys() - attempts:
                     del self._pricing.closed[attempt]
