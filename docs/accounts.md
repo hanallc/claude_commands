@@ -78,7 +78,8 @@ Run account operations in a terminal with `~/.claude/scripts/lib/py ~/.claude/sc
 Open Accounts with `?view=move-form` to use the profile pilot.
 Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to enable role default changes.
 Select **Next** in the Accounts table or **Move** on the matching Role profiles line.
-Both controls wait for pilot data and open the same form for the pilot group.
+Both controls open the same form for the pilot group after the pilot data loads.
+Outside the pilot, **Next** opens the account form without waiting for pilot data.
 Select **Move** on a test member line to move that member.
 Select the family, search for a model, and select the effort.
 The account list shows capacity for the selected model and selects the account that the Accounts picker chooses.
@@ -86,7 +87,8 @@ If the picker uses a fallback because it has no fresh readings, the dialog selec
 For Fable, the list shows the Fable percent left.
 Keep a Claude group profile unchanged to use the group's account timing.
 Move now, at a reset, or at a percent of the all models or Fable quota.
-A Codex pilot account move uses Now and lists Codex destinations.
+A Codex pilot group uses Now and lists Codex destinations.
+The queue schedules moves to Codex accounts only for the aggregate workers group.
 A family, model, or effort change moves now.
 If you restore the original profile, the form restores your account and timing choices.
 Review the test members and select **Save**.

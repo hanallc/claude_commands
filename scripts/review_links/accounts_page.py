@@ -930,7 +930,7 @@ FABLE_DIM_TITLE = "Dimmed: this account has {limit}% or less left."
 def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
                     labels: dict[str, accounts.BoardSpan], alerts: Mapping[str, QuotaAlert],
                     colors: Mapping[str, str],
-                    role_arrivals: Sequence[run_out.RoleArrival]) -> str:
+                    role_arrivals: Sequence[run_out.RoleArrival], *, pilot_groups: Sequence[str] = ()) -> str:
     settings = conf.read("accounts")
     fable_dim_left = conf.read("review_links").whole(FABLE_DIM_LEFT_KEY)
     now = reading.checked_at
@@ -1097,6 +1097,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 if isinstance(entry, next_moves.WorkersMove) and next_moves.target_label(entry) == "claude":
                     next_settings[group].append(_legacy_workers_target())
     settings_json = html.escape(json.dumps(next_settings), quote=True)
+    pilot_next = f' data-pilot-next-groups="{html.escape(" ".join(pilot_groups), quote=True)}"' if pilot_groups else ""
     descending = ("credits", "enabled")
     orders = {
         key: [accounts.AccountRowPlacement(index=index, details=offset == 0
@@ -1107,8 +1108,9 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     return _split_card("Accounts", "accounts", "account", ACCOUNT_COLUMNS, rows, orders,
                        descending=descending,
                        attributes=(f' data-detail-columns="{ACCOUNT_DETAIL_COLUMNS}"'
-                                   f' data-move-percent="{percent}" data-move-targets="{targets_json}"'
-                                   f' data-workers-targets="{workers_targets_json}" data-next-settings="{settings_json}"'),
+                                   + f' data-move-percent="{percent}" data-move-targets="{targets_json}"'
+                                   + f' data-workers-targets="{workers_targets_json}" data-next-settings="{settings_json}"'
+                                   + pilot_next),
                        after=f'<h2>Steps for you</h2><ul class="hand-steps">{steps}</ul>' if steps else "")
 
 
@@ -1513,7 +1515,8 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
 
 
 def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None,
-           role_arrivals: Sequence[run_out.RoleArrival], context: RoleContextWindows | RoleCountsOnly) -> str:
+           role_arrivals: Sequence[run_out.RoleArrival], context: RoleContextWindows | RoleCountsOnly, *,
+           pilot_groups: Sequence[str] = ()) -> str:
     lines = accounts.status_board(reading, include_empty_total=True)["rows"]
     rows_by_account: dict[str, list[accounts.BoardRow]] = {}
     labels: dict[str, accounts.BoardSpan] = {}
@@ -1531,7 +1534,7 @@ def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | N
     selected = {row.label: row.selected_roles for row in reading.rows}
     colors = accounts.role_colors()
     samples = role_activity.read(reading.checked_at)
-    return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals)
+    return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals, pilot_groups=pilot_groups)
             + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples, context))
 
 
@@ -2236,6 +2239,24 @@ def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str
             + '<p data-move-counts role="status"></p><ul data-move-result-rows></ul></section>')
 
 
+def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.RegistryReadSnapshot) -> tuple[str, ...]:
+    """Identify the Next controls that need pilot data before they open."""
+    groups = Counter(group for _, group, _, _ in moves.PROFILE_ROLES if group)
+    profile_snapshot = models_registry.ReadOnlyProfileSnapshot(
+        snapshot.path, snapshot.text, registry_rows.configuration_rows(snapshot.text), frozen_catalog=True)
+    ready: list[str] = []
+    for role, group, _, _ in moves.PROFILE_ROLES:
+        if groups[group] != 1 or not any(moves.is_test_profile_member(row, role) for row in record.rows):
+            continue
+        owner = models_registry.resolve_profile_owner(role, "", record)
+        try:
+            _ = models_registry.resolve_owned_profile(owner, profile_snapshot)
+        except ValueError:
+            continue
+        ready.append(group)
+    return tuple(ready)
+
+
 def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | DocumentJobDisplay = DocumentJobDisplay.LIVE_ROLES,
          profile_revision: int | NextJobProfileRevision = NextJobProfileRevision.UNVERSIONED,
          serve_move_form: bool = False) -> bytes:
@@ -2249,6 +2270,8 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
         reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
     private_move = serve_move_form or not isinstance(document_jobs, DocumentJobDisplay) or isinstance(profile_revision, int)
     record = document_jobs if isinstance(document_jobs, staff.StaffSnapshot) else None
+    pilot_groups = (_pilot_next_groups(record if record is not None else staff.initial_snapshot(), snapshot)
+                    if serve_move_form and moves.is_profile_pilot_registry(snapshot.path) else ())
     if record is not None:
         document_jobs = _move_form_document_jobs(reading, record)
     if isinstance(document_jobs, accounts.LocalRoleSessions):
@@ -2270,7 +2293,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
             + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
-            + _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context)
+            + _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context, pilot_groups=pilot_groups)
             + profiles + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
     refresh_seconds = settings.number("page_refresh_seconds")
@@ -3614,7 +3637,7 @@ function showMoveCapacityNote(message=''){
 }
 function refreshPilotMove(){
  if(!pilotEntry || moveSaving) return;
- const {entry,scope,family,account,member}=pilotEntry;
+ const {entry,scope,family,account,member,role}=pilotEntry;
  const profile=selectedPilotProfile(), unchanged=keepsPilotProfile(profile);
  const groupTiming=Boolean(moveAccountButton && family==='claude' && unchanged && !pilotEntry.retry);
  if(groupTiming){
@@ -3643,7 +3666,9 @@ function refreshPilotMove(){
  moveWhen.hidden=Boolean(scope.profile_key);
  moveWhen.disabled=false;
  moveWhenChoice('now').checked=true;
- profileTiming.hidden=!profile || unchanged || entry==='remove';
+ const codexGroupNow=unchanged && family==='codex' && scope.role && role.group && role.group!=='workers';
+ profileTiming.textContent=codexGroupNow ? 'A Codex group moves now.' : 'A profile change moves now.';
+ profileTiming.hidden=!profile || entry==='remove' || (unchanged && !codexGroupNow);
  moveReset.closest('label').hidden=true;
  moveWhen.querySelector('[data-move-reset-reason]').hidden=true;
  moveWhenChoice('percent').closest('.move-percent').hidden=true;
@@ -3902,6 +3927,10 @@ function pilotRoleForGroup(group){
  const [role]=roles;
  if(role.editable && moveEndpoint.members.some(member=>member.role===role.role)) return role;
 }
+function isPilotNext(button){
+ return button.hasAttribute('data-next-button') &&
+  view.querySelector('[data-move-targets]')?.dataset.pilotNextGroups?.split(' ').includes(button.dataset.moveGroup);
+}
 function showAccountMove(){
  const card=view.querySelector('[data-move-targets]');
  const {moveAccount:account,moveGroup:group,nextTarget:target}=moveAccountButton.dataset;
@@ -3967,7 +3996,7 @@ function openMoveDialog(button){
  if(selected) close(true);
  closeQuota(false);
  const {moveGroup:group,moveProfileEntry:entry}=button.dataset;
- const accountRole=button.hasAttribute('data-next-button') ? pilotRoleForGroup(group) : undefined;
+ const accountRole=isPilotNext(button) ? pilotRoleForGroup(group) : undefined;
  moveAccountButton=entry ? null : button;
  if(entry==='role'){
   const role=moveEndpoint.roles.find(role=>role.role===group);
@@ -4117,7 +4146,7 @@ document.addEventListener('click',event=>{
 document.addEventListener('click',async event=>{
  let button=event.target instanceof Element ? event.target.closest('[data-next-button],[data-move-profile-entry]') : null;
  if(!button || moveButton) return;
- if(moveEndpoint && !moveEndpoint.ready){
+ if(moveEndpoint && !moveEndpoint.ready && isPilotNext(button)){
   await readMoveReceipts();
   if(!moveEndpoint.ready){
    showActionFailure(message,'The Accounts move data could not be read. Try again.');

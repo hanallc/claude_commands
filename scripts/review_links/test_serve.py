@@ -425,6 +425,7 @@ class ReviewLinksServerTests(unittest.TestCase):
             self.test_served_accounts_form_submits_a_named_profile.__name__,
             self.test_served_accounts_form_retries_named_removal_after_failed_receipt_write.__name__,
             self.test_served_accounts_form_retries_pending_removal_after_reload.__name__,
+            self.test_accounts_http_shows_the_test_pin_cleanup_failure.__name__,
         )
         if worker_move or profile_form or self._testMethodName in (
             self.test_accounts_post_saves_and_clears_a_producers_next_move.__name__,
@@ -20177,7 +20178,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.accounts import accounts
         from scripts.review_links.test_accounts_page import sort_reading
 
-        self.accounts_form_config(Path(os.environ["CONF_DIR"]))
         operation = f"i1716-{uuid4().hex[:12]}-5-expiry"
         failure = "fixture test pin owner is busy"
         with (patch.object(moves, "expire_test_group_pins", side_effect=OSError(failure)), redirect_stderr(StringIO()) as errors):

@@ -1341,7 +1341,8 @@ The card expires after `accounts_moves_shown_after_end_minutes`, which defaults 
 
 The pilot view at `?view=move-form` uses the same dialog for profile changes and account moves.
 The Role profiles card lists the configured role defaults and test members.
-The Accounts table and the matching Role profiles line open the same form after the pilot data loads.
+The Accounts table and the matching Role profiles line open the same pilot form after the pilot data loads.
+Next opens the existing account form immediately for groups outside the pilot.
 Each test member has its own Move control.
 The listener enables role default changes when `ACCOUNTS_PROFILE_PILOT_REGISTRY` names its active registry.
 The installed registry cannot serve as the pilot registry.
@@ -1364,7 +1365,8 @@ Move results show pending status until the controller can prove the destination 
 When a Claude group profile stays the same, Save sends the existing account move request.
 Save can move now, schedule a move at a percent or reset, or clear the first scheduled move.
 The form lists the group's test members in the current family.
-A Codex pilot account move uses the scoped request and lists Codex destinations.
+A Codex pilot group uses Now and sends the scoped account request.
+The queue schedules moves to Codex accounts only for the aggregate workers group.
 A family, model, or effort change shows only Now and sends a profile move request.
 Restoring the original profile restores the previous account and timing choices.
 Member moves and worker role moves keep their exact scope and use Now.

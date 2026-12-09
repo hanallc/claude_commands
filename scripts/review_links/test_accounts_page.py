@@ -808,6 +808,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_move_form_classifies_live_workers_with_an_unreadable_claude_registry.__name__,
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
+            self.test_live_next_does_not_wait_for_pilot_data.__name__,
             self.test_default_accounts_render_omits_private_move_markup.__name__,
         ):
             _ = write_accounts_console_config(configuration)
@@ -5280,14 +5281,19 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             codex1 = replace(codex1, roles=("workers",), selected_roles=("workers",))
             entries += (next_moves.WorkersMove("workers-fixture", 2.5, next_moves.WorkersToClaude(), AT),)
         rows = (replace(status_row("claude1"), selected_roles=("units",), fable_left_percent=65),
-                replace(status_row("claude2"), fable_left_percent=68), status_row("claude3"),
+                replace(status_row("claude2"), fable_left_percent=68),
+                replace(status_row("claude3"), roles=("showrunners",), selected_roles=("showrunners",)),
                 codex1, replace(status_row("codex2"), tool="codex", weekly_left_percent=42),
                 replace(status_row("codex3"), tool="codex"))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(*entries))
+        unit = staff.StaffRow(staff.StaffId("test-unit-0"), "unit", "i1716-fixture-unit", staff.StaffRoot(),
+                              current_session=staff.StaffId("fixture-unit-session"))
         with (patch.object(accounts, "read_status", return_value=reading),
+              patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: os.environ["MODELS_CONFIG_FILE"]}),
               patch.object(accounts, "account_for_unscoped_launch",
                            return_value=accounts.NamedAccount("claude2", self.review_root.parent / "fixture-home/.claude2"))):
-            html = accounts_page.AccountsRender(accounts_page.page(serve_move_form=True), 0.5, 200).with_recent_times((0.5,)).decode()
+            content = accounts_page.page(document_jobs=staff.StaffSnapshot((unit,)), serve_move_form=True)
+            html = accounts_page.AccountsRender(content, 0.5, 200).with_recent_times((0.5,)).decode()
         roles = [dict(role=role, group=group, name=name, editable=True,
                      profile="claude:opus:high" if group in ("units", "showrunners", "producers") else "codex:sol:high")
                  for role, group, _, name in moves.PROFILE_ROLES]
@@ -5310,7 +5316,7 @@ const capacity={'claude:opus':claudeCapacity,'claude:sonnet':claudeCapacity,'cod
  'claude:fable':[{label:'claude2',left:'60.0%',fable:'68%',picked:true}]};
 const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
-let releaseMoveData;
+let releaseMoveData, failMoveData=false;
 const moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 function getRows({scope,target}){
  const family=target.account?.startsWith('codex') ? 'codex' : 'claude';
@@ -5327,6 +5333,7 @@ function getRows({scope,target}){
 window.fetch=async(path,options)=>{
  if(path===location.pathname+'?view=move-data'){
   if(moveDataGate) await moveDataGate;
+  if(failMoveData) return {ok:false};
   return reply({members,roles,profiles,model_labels:labels,capacity,receipts,accounts:[]});
  }
  if(options?.method!=='POST') return {ok:true,text:async()=>fresh};
@@ -5359,6 +5366,40 @@ window.fetch=async(path,options)=>{
             "MEMBER_NAMES", json.dumps(["report", "report" if duplicate_names else "release"])
         ).replace("DELAY_MOVE_DATA", json.dumps(delay_move_data)).replace("PAGE", json.dumps(html).replace("</", "<\\/"))
         return html.replace("<script>", script + "<script>", 1)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_live_next_does_not_wait_for_pilot_data(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[], check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]');
+ const field=selector=>dialog.querySelector(selector);
+ const next=group=>document.querySelector('[data-next-button][data-move-group='+group+']');
+ try{
+  for(const failed of [false,true]){
+   for(const group of ['showrunners','workers']){
+    next(group).click();
+    check(dialog.open && !dialog.hasAttribute('data-profile-mode') &&
+     field('#move-title').textContent==='Next move of '+group,'Live Next opens the account form at once.');
+    field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
+    field('[data-move-submit]').click();await flush();
+    check(!dialog.open && JSON.stringify(accountPosts.at(-1))===JSON.stringify({group,move_now:'claude2'}) &&
+     !requests.length,'Live Next uses the existing account request.');
+   }
+   if(!failed){
+    failMoveData=true;releaseMoveData();await flush();
+    next('units').click();await flush();
+    check(!dialog.open && document.querySelector('[data-color-save-error]')?.textContent.includes('Try again.'),
+     'A failed pilot read stops only the pilot form.');
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(include_workers_choice=True, delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_served_profile_dialog_uses_the_shared_account_frame(self) -> None:
@@ -5600,8 +5641,9 @@ window.fetch=async(path,options)=>{
   for(const launch of [openNext,openRole]){
    launch().click();await flush();
    check(family.value==='codex' && model.value==='gpt-6.2-sol' && accountChoices().join(',')==='codex1,codex2' &&
-    when('now').checked && !visible(when('percent')) && !visible(when('reset')),
-    'An unchanged Codex pilot uses Codex destinations and Now.');
+    when('now').checked && !visible(when('percent')) && !visible(when('reset')) &&
+    visible(timingNote) && timingNote.textContent==='A Codex group moves now.',
+    'An unchanged Codex pilot uses Codex destinations and explains why only Now is available.');
    field('[name=target][value=codex2]').click();await flush();
    check(requests.at(-1).scope.role==='unit' && JSON.stringify(requests.at(-1).target)==='{"account":"codex2"}' &&
     !submit.disabled,'An unchanged Codex pilot previews a scoped account move.');
