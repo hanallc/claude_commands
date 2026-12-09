@@ -44,7 +44,8 @@ MARKDOWN = ".md"
 
 
 def _git(repo: Path, *arguments: str) -> str:
-    result = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, text=True, check=False)
+    result = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, text=True, check=False,
+                            timeout=change_review.git_step_timeout())
     if result.returncode:
         raise MergeRecordRefused(f"git {' '.join(arguments)}: {(result.stderr or result.stdout).strip()}")
     return result.stdout
@@ -52,7 +53,7 @@ def _git(repo: Path, *arguments: str) -> str:
 
 def _resolves(repo: Path, ref: str) -> bool:
     return subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
-                          capture_output=True, check=False).returncode == 0
+                          capture_output=True, check=False, timeout=change_review.git_step_timeout()).returncode == 0
 
 
 def _main_inputs(repo: Path, merge: str) -> tuple[str, ...]:
@@ -65,7 +66,7 @@ def _main_inputs(repo: Path, merge: str) -> tuple[str, ...]:
     if not _resolves(repo, PUBLISHED):
         return ()
     if not merge or subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", merge, PUBLISHED],
-                                   capture_output=True, check=False).returncode:
+                                   capture_output=True, check=False, timeout=change_review.git_step_timeout()).returncode:
         return (PUBLISHED,)
     lines = _git(repo, "rev-list", "--parents", "--ancestry-path", f"{merge}..{PUBLISHED}", "--").splitlines()
     path = {line.split()[0] for line in lines}
@@ -543,7 +544,8 @@ def add_pushed_changes(repo: Path, url: str, updates: Iterable[str]) -> list[str
                         f"Fix: run change_review.py add-changes --repo {repo} --production <name> --merged {tip}, "
                         + "then push again."]
             _ = change_review.add_changes(repo, production, "main", tip)
-        except (change_review.ChangeReviewError, OSError, UnicodeError) as error:
+        except (change_review.ChangeReviewError, OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+            # A hung git step stops at git_step_timeout_seconds, so the push stops and the main push lock is freed.
             return [f"pre-push: main refused: {error}"]
     return []
 

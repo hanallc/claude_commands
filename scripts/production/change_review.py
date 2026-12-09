@@ -447,8 +447,14 @@ def merge_review_problem(message: str, *, is_merge: bool) -> str:
     return ""
 
 
+@cache
+def git_step_timeout() -> float:
+    """List 2607: the time limit of one git step of the change add; a hung step stops and frees the main push lock."""
+    return float(conf.read("change_review").whole("git_step_timeout_seconds"))
+
+
 def _git(repo: Path, *arguments: str) -> str:
-    result = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, text=True, check=False)
+    result = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, text=True, check=False, timeout=git_step_timeout())
     if result.returncode:
         raise ChangeReviewError(f"git {' '.join(arguments)}: {result.stderr.strip()}")
     return result.stdout
@@ -457,7 +463,7 @@ def _git(repo: Path, *arguments: str) -> str:
 def on_main(repo: Path, merged: str) -> bool:
     """Return whether origin/main contains the requested commit."""
     return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", merged, "origin/main"],
-                          capture_output=True, check=False).returncode == 0
+                          capture_output=True, check=False, timeout=git_step_timeout()).returncode == 0
 
 
 def merged_on_main(merged_cell: str) -> bool:
@@ -538,7 +544,7 @@ def _main_tip(repo: str) -> str:
     """The origin/main tip of a repo. A stat of the ref files tells when git must read the tip again."""
     if repo not in _COMMON_DIRS:
         result = subprocess.run(["git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                                capture_output=True, text=True, check=False)
+                                capture_output=True, text=True, check=False, timeout=git_step_timeout())
         if result.returncode != 0:
             # A failed read is not kept, so a repo that comes back is read at the next call.
             return ""
@@ -554,7 +560,7 @@ def _main_tip(repo: str) -> str:
     saved = _MAIN_TIPS.get(repo)
     if saved is None or saved[0] != tuple(stamp):
         result = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/main"],
-                                capture_output=True, text=True, check=False)
+                                capture_output=True, text=True, check=False, timeout=git_step_timeout())
         saved = _MAIN_TIPS[repo] = (tuple(stamp), result.stdout.strip())
     return saved[1]
 
@@ -563,7 +569,7 @@ def _main_commits(repo: str, tip: str) -> tuple[str, ...]:
     """Each commit that main holds, sorted, kept for the last main tip of each repo only."""
     saved = _MAIN_COMMITS.get(repo)
     if saved is None or saved[0] != tip:
-        result = subprocess.run(["git", "-C", repo, "rev-list", tip, "--"], capture_output=True, text=True, check=False)
+        result = subprocess.run(["git", "-C", repo, "rev-list", tip, "--"], capture_output=True, text=True, check=False, timeout=git_step_timeout())
         saved = _MAIN_COMMITS[repo] = (tip, tuple(sorted(result.stdout.split())) if result.returncode == 0 else ())
     return saved[1]
 
@@ -2168,11 +2174,11 @@ def _covered(rows: list[dict[str, str]], change: PublicationChange, repo: Path) 
         if merged is None:
             return True
         known = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{merged[0]}^{{commit}}"],
-                               capture_output=True, check=False)
+                               capture_output=True, check=False, timeout=git_step_timeout())
         if known.returncode:
             return True
         ancestor = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", change.checkpoint, merged[0]],
-                                  capture_output=True, check=False)
+                                  capture_output=True, check=False, timeout=git_step_timeout())
         if ancestor.returncode == 0:
             return True
     return False
@@ -2188,7 +2194,7 @@ def _brought_by_another_row(rows: list[dict[str, str]], change: PublicationChang
     if not hashes:
         return False
     listed = subprocess.run(["git", "-C", str(repo), "rev-list", "--parents", "--ancestry-path",
-                             f"{change.checkpoint}..origin/main", "--"], capture_output=True, text=True, check=False)
+                             f"{change.checkpoint}..origin/main", "--"], capture_output=True, text=True, check=False, timeout=git_step_timeout())
     if listed.returncode:
         return False
     lines = [line.split() for line in listed.stdout.splitlines()]
@@ -2898,7 +2904,7 @@ def _carrying_merge(repo: Path, commit: str, production: Path) -> str:
         branch = "main"
     ref = f"refs/remotes/origin/{branch}"
     if branch != "main" and subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, ref],
-                                          capture_output=True, check=False).returncode:
+                                          capture_output=True, check=False, timeout=git_step_timeout()).returncode:
         ref = "refs/remotes/origin/main"
     history = _git(repo, "rev-list", "--topo-order", "--ancestry-path", "--parents", f"{commit}..{ref}", "--")
     ancestry = {sha: parents for sha, *parents in map(str.split, history.splitlines())}
@@ -2942,7 +2948,7 @@ def _found_repo(repos: Iterable[Path], sha: str) -> Path | None:
     """The first repository that holds the commit."""
     return next((repo for repo in repos if subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
-        capture_output=True, check=False).returncode == 0), None)
+        capture_output=True, check=False, timeout=git_step_timeout()).returncode == 0), None)
 
 
 @dataclass(frozen=True)
@@ -3219,7 +3225,7 @@ def unadded_merges(repo: Path, tip: str) -> list[str]:
         return []
     # Opus read point 5: a stale origin/main would add entries for merges that main already has.
     fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
-                             capture_output=True, text=True, check=False)
+                             capture_output=True, text=True, check=False, timeout=git_step_timeout())
     if fetched.returncode:
         detail = " ".join((fetched.stderr or fetched.stdout).splitlines())
         raise ChangeReviewError(f"git fetch origin main failed: {detail}; main did not move")
@@ -6859,7 +6865,7 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--slices", type=int)
     try:
         return _run(cast(CommandLine, parser.parse_args(argv)))
-    except (ChangeReviewError, OSError, Refusal, ValueError, csv.Error) as error:
+    except (ChangeReviewError, OSError, Refusal, ValueError, csv.Error, subprocess.TimeoutExpired) as error:
         print(error, file=sys.stderr)
         return 1
 
