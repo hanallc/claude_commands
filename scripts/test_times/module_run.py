@@ -277,10 +277,12 @@ def live_config_hash(source: Path, digests: dict[Path, tuple[conf.ConfigurationS
         contents = conf.read_bytes(source)
         if contents.stamp != stamp or conf.file_stamp(source) != stamp:
             return UnknownModuleInput.UNKNOWN
-        has_override = conf.may_have_host_override(contents.data.decode("utf-8"))
+        # Match the line endings returned by a text read.
+        text = contents.data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        has_override = conf.may_have_host_override(text)
     except (OSError, ValueError):
         return UnknownModuleInput.UNKNOWN
-    digest = UnknownModuleInput.UNKNOWN if has_override else sha256(contents.data).hexdigest()
+    digest = UnknownModuleInput.UNKNOWN if has_override else sha256(text.encode("utf-8")).hexdigest()
     digests[source] = (stamp, digest)
     return digest
 
@@ -558,7 +560,7 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
                 if code.co_filename.endswith("/lib/conf.py"):
                     if code.co_name == "_read_repository":
                         return "fixture"
-                    if code.co_name == "_read_config_input":
+                    if code.co_name == "_read_file" and frame.f_locals.get("recording") is True:
                         kind = "config"
                 elif code.co_name == "read_text" and code.co_filename.endswith("/lib/conf_reads.py"):
                     kind = "config"

@@ -245,7 +245,7 @@ conf_reads.record('disabled')
     def test_one_read_serves_many_settings_and_a_new_read_observes_changes(self) -> None:
         self.write("# range: 0..\nfraction=2.5\n# whole: 1..\ncount=3\n"
                    + "label=first\nnames=alpha beta\n# one of: small, large\nsize=small\n")
-        with mock.patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as opened:
             settings = conf.read("example")
             self.assertEqual([call.args[0] for call in opened.call_args_list], [self.path])
             self.assertEqual(settings.number("fraction"), 2.5)
@@ -597,8 +597,6 @@ conf_reads.record('disabled')
         self.assertEqual(raced.stamp, conf.file_stamp(second))
 
     def test_warm_repository_fixture_needs_no_new_reads_or_parses(self) -> None:
-        conf_reads.unresolved_input()
-        self.enterContext(mock.patch.dict(os.environ, {conf_reads.CONF_INPUT_SCOPE: ""}))
         log = self.root / "shift-reads"
         self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(str(log)))
         del os.environ["CONF_DIR"]

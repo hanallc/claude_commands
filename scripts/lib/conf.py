@@ -433,16 +433,6 @@ def read_bytes(source: Path) -> ConfigurationBytes:
         return ConfigurationBytes(stream.read(), stamp)
 
 
-def _read_config_input(stem: str, source: Path, *, report_changes: bool = False) -> ConfigurationBytes:
-    if report_changes:
-        with source.open("rb") as stream:
-            snapshot = ConfigurationBytes(stream.read(), _file_stamp(stream.fileno()))
-    else:
-        snapshot = read_bytes(source)
-    conf_reads.record_input(stem, source, snapshot.data)
-    return snapshot
-
-
 def _live_stem(file: str | Path) -> str | Path:
     """Use the stem of an active .conf path for repository recovery."""
     if isinstance(file, Path) and file.suffix == ".conf" and file.expanduser().parent.resolve() == directory().resolve():
@@ -464,16 +454,11 @@ def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], Configu
         if fixture_stem is not None:
             settings, stamp = _read_repository(fixture_stem, source)
             return ConfigRead(file, source, settings.copy(), repository_allowed, stamp)
-        if load is not None or recording:
-            if load is not None:
-                if recording:
-                    conf_reads.unresolved_input()
-                snapshot = load(source)
-            else:
-                stem = file if isinstance(file, str) else file.stem
-                snapshot = _read_config_input(stem, source, report_changes=_report_changes.get())
-            if load is not None or _report_changes.get():
-                stamp = snapshot.stamp
+        if load is not None:
+            if recording:
+                conf_reads.unresolved_input()
+            snapshot = load(source)
+            stamp = snapshot.stamp
             contents = snapshot.data.decode("utf-8")
         elif _report_changes.get():
             with source.open(encoding="utf-8") as stream:
@@ -488,6 +473,9 @@ def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], Configu
             conf_reads.unresolved_input()
         return ConfigRead(file, source, _UnreadableFile(str(error), isinstance(error, (FileNotFoundError, NotADirectoryError))),
                           repository_allowed, stamp)
+    if recording and load is None:
+        stem = file if isinstance(file, str) else file.stem
+        conf_reads.record_input(stem, source, contents)
     return ConfigRead(file, source, _read_settings(contents, source), repository_allowed, stamp)
 
 
@@ -599,14 +587,12 @@ _repository_fixtures_lock = Lock()
 
 # Implicit fallbacks use fixture rules in tests. Explicit reads use the stored file.
 def _read_repository(stem: str, source: Path) -> tuple[dict[str, Setting], ConfigurationStamp | UnstampedConfiguration]:
-    if conf_reads.input_enabled():
-        snapshot = _read_config_input(stem, source)
-        contents = snapshot.data.decode("utf-8")
-        if conf_reads.shift_reads_enabled():
-            return _fixture_settings(stem, source, contents), snapshot.stamp
-        return _read_settings(contents, source), UnstampedConfiguration.UNSTAMPED
     if not conf_reads.shift_reads_enabled():
-        return _read_settings(source.read_text(encoding="utf-8"), source), UnstampedConfiguration.UNSTAMPED
+        contents = source.read_text(encoding="utf-8")
+        if conf_reads.input_enabled():
+            conf_reads.record_input(stem, source, contents)
+        return _read_settings(contents, source), UnstampedConfiguration.UNSTAMPED
+    conf_reads.unresolved_input()
     with source.open(encoding="utf-8") as stream:
         stamp = _file_stamp(stream.fileno())
         key = (stem, source, stamp)

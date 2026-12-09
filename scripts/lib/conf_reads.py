@@ -82,7 +82,7 @@ def lookup_policy() -> ConfigLookupPolicy:
 
 
 class ConfigInput(NamedTuple):
-    """Identify the source and bytes of one config read."""
+    """Identify the source and text of one config read."""
 
     stem: str
     location: Literal["live", "repository"]
@@ -136,7 +136,7 @@ def unresolved_input(*, recovery: bool = False) -> None:
         _append(log, "@recovery" if recovery else "@unknown")
 
 
-def record_input(stem: str, source: Path, data: bytes) -> None:
+def record_input(stem: str, source: Path, text: str) -> None:
     from hashlib import sha256
 
     log = _destination()
@@ -155,7 +155,8 @@ def record_input(stem: str, source: Path, data: bytes) -> None:
     else:
         _append(log, "@unknown")
         return
-    _append(log, INPUT_PREFIX + json.dumps(ConfigInput(stem, location, path, sha256(data).hexdigest(), lookup_policy())))
+    digest = sha256(text.encode("utf-8")).hexdigest()
+    _append(log, INPUT_PREFIX + json.dumps(ConfigInput(stem, location, path, digest, lookup_policy())))
 
 
 def shifted_original(mark: str, value: str) -> str:
@@ -281,18 +282,15 @@ def read_text(path: str | os.PathLike[str]) -> str:
     """Read config text and record its input when enabled."""
     stem = os.path.basename(path).removesuffix(".conf")
     record(stem, deferred=True)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeError):
+        unresolved_input()
+        raise
     if input_enabled():
-        try:
-            source = Path(path)
-            data = source.read_bytes()
-            text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        except (OSError, UnicodeError):
-            unresolved_input()
-            raise
-        record_input(stem, source, data)
-        return text
-    with open(path, encoding="utf-8") as handle:
-        return handle.read()
+        record_input(stem, Path(path), text)
+    return text
 
 
 class ModuleReadLog:

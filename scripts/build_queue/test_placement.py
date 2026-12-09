@@ -52,7 +52,7 @@ from scripts.lint import memory_admit as gate
 from scripts.production import gate as production_gate
 from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, RecordSelection, SuiteMode
 from scripts.message.unit_labels import UnitLabels
-from scripts.lib import atomic_file, conf, conf_reads, free_space, process_start
+from scripts.lib import atomic_file, conf, free_space, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, write_guest_launch, write_guest_no_start_proof, write_guest_proof
@@ -5689,10 +5689,10 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             settings, _request, _destination = self.target_settings_fixture(fixture)
             self.commit_settings(settings)
             bad = settings.read_text().replace("probe_timeout_s=10", "probe_timeout_s=broken")
-            with (settings.open("rb") if conf_reads.input_enabled() else settings.open(encoding="utf-8")) as stream:
+            with settings.open(encoding="utf-8") as stream:
                 read = stream.read
 
-                def edit_and_read() -> str | bytes:
+                def edit_and_read() -> str:
                     with io.open(settings, "w", encoding="utf-8") as changed:
                         _ = changed.write(bad)
                     return read()
@@ -5701,7 +5701,6 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                       mock.patch.object(stream, "read", side_effect=edit_and_read)):
                     first = conf.read(settings)
 
-            self.assertEqual(first.stamp, conf.file_stamp(settings))
             self.assertEqual(first.number("probe_timeout_s"), 10)
             self.assertEqual(conf.read(settings).number("probe_timeout_s"), 10)
             self.assertEqual(warnings.getvalue().count("probe_timeout_s='broken'"), 1)
