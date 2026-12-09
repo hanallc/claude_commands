@@ -6535,7 +6535,7 @@ print('200', end='')
                        crash_on_retry_save: bool = False,
                        lower_limit_on_resume: bool = False, lost_log: str = '',
                        mismatches: tuple[str, ...] = (), first_fault: str = '',
-                       corrupt_pass: str = '') -> tuple[cloud_gate.CloudDeclined | cloud_gate.CloudCompleted,
+                       corrupt_pass: str = '', guest_error: str = '') -> tuple[cloud_gate.CloudDeclined | cloud_gate.CloudCompleted,
                                                                list[Path], list[FakeGateAws]]:
         values = cloud_gate.settings()
         size = machines.listed('cpu', values)[0]
@@ -6599,6 +6599,10 @@ print('200', end='')
             if first_result <= len(folders) < first_result + len(mismatches):
                 row[mismatches[len(folders) - first_result]] = 'unrelated'
                 fake.log = 'fixture/test_two.py exit=0 seconds=3.50\n'
+            if guest_error and len(folders) == first_result:
+                row = {key: row[key] for key in ('attempt', 'commit', 'tree')}
+                row.update(verdict='error', error=guest_error, log_error='The log PUT timed out')
+                fake.has_log = False
             fake.result = row
             fault = first_fault if not folders else ''
             worker_now = now
@@ -6681,6 +6685,13 @@ print('200', end='')
                 controller += 1
             outcome = cloud_gate.run(self.repo, mode=gate.SuiteMode.GATE, full=True,
                 module_time_limit_s=values.number('module_time_limit_s'), service=service)
+            if guest_error:
+                self.assertEqual(len(folders), 1)
+                controller += 1
+                fresh = cloud_gate.run(self.repo, mode=gate.SuiteMode.GATE, full=True,
+                    module_time_limit_s=values.number('module_time_limit_s'), service=service)
+                assert isinstance(fresh, cloud_gate.CloudCompleted), fresh
+                self.assertTrue(fresh.run.passed)
         self.assertTrue(all(len(set(rows)) == 1 for rows in admissions.values()))
         self.assertTrue(self.admission.callers_released())
         reservations = book.read_snapshot().gate_reservations
@@ -6708,6 +6719,19 @@ print('200', end='')
         for folder in folders:
             self.assertEqual(cloud_gate.read(folder / 'request.json')['modules'],
                              ['scripts/fixture/test_one.py', 'scripts/fixture/test_two.py'])
+
+    def test_guest_error_ends_the_gate_red_without_a_retry(self) -> None:
+        error = 'Fixture startup failed before the tests ran'
+        outcome, folders, fakes = self.run_spot_route(0, guest_error=error)
+        assert isinstance(outcome, cloud_gate.CloudCompleted), outcome
+        self.assertFalse(outcome.run.passed)
+        job, = outcome.run.jobs
+        self.assertEqual((job.kind, job.returncode, job.output), (gate.GateJobKind.RUNNER_FAILURE, 1, error))
+        folder, fresh = folders
+        self.assertNotEqual(folder, fresh)
+        self.assertEqual([len(fake.launches) for fake in fakes], [1, 1])
+        self.assertTrue(all(fake.terminated for fake in fakes))
+        self.assertEqual(cloud_gate.read(folder / 'outcome.json')['status'], 'complete')
 
     def test_launch_token_confirmation_allows_the_existing_machine_retry(self) -> None:
         outcome, folders, _ = self.run_spot_route(0, first_fault='token')
