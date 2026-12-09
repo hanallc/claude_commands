@@ -169,7 +169,12 @@ fi
 ''')
         token_clock = root / "token-clock"
         _ = token_clock.write_text("0\n")
+        # The fixture advances the saved wait. Host load must add no time to it.
+        client_clock = self.fixture.home / ".claude/scripts/build_queue/system_clock.py"
+        _ = client_clock.write_text(client_clock.read_text().replace(
+            "return time.monotonic()", "return 1000.0"))
         self.fixture.environment.update({"BUILDLOG_OFF": "0", "BASH_ENV": str(startup),
+                                         "BUILDLOG_ADMISSION_CODE_VERSION": admission_client.LOADED_ADMISSION_CODE_VERSION,
                                          "UNIT_TOKEN_CLOCK_FILE": str(token_clock)})
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
         admission = caller_admission(self.fixture, root, self.fixture.environment)

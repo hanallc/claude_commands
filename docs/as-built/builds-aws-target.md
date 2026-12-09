@@ -18,7 +18,7 @@ GPU trial boxes then import the prepared GPU system and reboot.
 The ledger reserves spending before launch and records confirmed termination.
 The configuration files remain the source for cap values.
 
-The spending guard reads `notification_recipient` and `notification_timeout_s` for each limit notice it attempts to send.
+The spending guard reads the duty from `notification_recipient` and the time limit from `notification_timeout_s` for each notice.
 The ledger keeps the recipient and timeout from when the guard created the notice.
 Each notice names the day or month that reached the limit.
 A refused gate booking also saves and sends the notice, after the ledger lock is released.
@@ -660,6 +660,9 @@ The handler requests poweroff and keeps the boot session exit status even if it 
 Cloud gates and paired trials use this boot script.
 GPU size trials use their own boot script and prepared system.
 The live `gate_box.GUEST` program contains the bootstrap code.
+The launcher writes the bootstrap from the installed main code, so an older candidate checkout also gets it.
+The launcher loads `sitecustomize.py` and `runtime_test_proof.py` from the installed `scripts/lib/python_startup` package.
+It embeds both sources in the bootstrap before the clone.
 For an ordinary public-clone gate, the boot script downloads the guest and request before it starts the source copy.
 The guest starts the public clone and optional bundle download and fetch as `gate-trial` in the private box directory.
 The copy uses the pinned Git while the boot script links and binds the profile and checks `bwrap` and tool versions.
@@ -671,6 +674,7 @@ A tool check error cancels the copy before the guest starts the failure uploads.
 A copy that exits before it writes a record reports its exit status.
 The guest joins the copy before it sets the base ref, checks out and verifies the tree, and sets the origin URL.
 It records `source ready` after these steps.
+After the clone and checkout, the guest loads both embedded startup sources as one package.
 When a timing file is available, the public-clone guest starts its download before it joins the source copy.
 The candidate reads and checks the downloaded JSON after the bootstrap verifies the source and finds the entry point.
 If the early download fails, the candidate uses the original timing URL.
@@ -684,6 +688,11 @@ A paired trial uses the changed candidate's entry point to supervise both verifi
 A candidate without the entry point publishes `candidate predates guest entry point` through the existing boot error link.
 The controller reports the failure to the queue.
 The result fields and transfer links keep their existing format.
+
+A guest result with verdict `error` for the current attempt ends the gate red and reports the error text.
+The controller launches no retry box for that result.
+It marks the result as consumed so a new gate run can launch.
+If the result is missing or names another attempt, the controller treats the box as lost.
 
 ### Current files for a gate run
 
@@ -808,7 +817,7 @@ Spend shows a late change only when it puts a day over the daily limit, and name
 nate, 2026-12-01 (List 1085): the other late changes need no action, so they go lower on the page and closed.
 The history keeps earlier differences when the newest read returns to the first settled amount.
 The watch sends one message for each read that finds changes that it has yet to report.
-The message goes to the session in `cost_explorer_change_recipient=bob`.
+The message goes to the holder of the duty in `cost_explorer_change_recipient`.
 It uses the page wording and includes one line for each changed day.
 It checks all saved days, including days outside the query range.
 After a successful send, each charge file records the reported amount.
@@ -1285,12 +1294,19 @@ Missing or stale prices follow fresh prices.
 `capacity_cooldown_seconds=1800` sets the cooldown for placement evidence.
 The launch worker ranks fresh offers by price and skips offers that this launch already tried.
 `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow` affect one region, type, and zone.
-Placement reports AWS unavailable while every deployed variant with current Spot quota room has a zone refusal in its cooldown window.
-The window includes the recorded refusal time through that time plus `capacity_cooldown_seconds`.
+The worker records one cooldown per attempt when EC2 reports a Spot stop code.
+During polling, the worker uses the first Spot stop code that EC2 reports.
+Resumed batch cleanup also uses the Spot stop code in the saved booking.
+The worker logs a cooldown write failure and continues to check the result file.
+A notice in the box log can start a retry before EC2 reports the stop.
+New launches skip all machine types in that zone during the cooldown.
+Each retry checks the current cooldown for unused variants in the saved list.
+Placement reports AWS unavailable while every deployed variant with current Spot quota room is in a zone cooldown.
+The window starts at the recorded refusal or interruption time and ends after `capacity_cooldown_seconds`.
 Placement reads this evidence from `cloud-gate-launches.jsonl`.
 `MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded` affect all variants in one region and Spot quota class.
 The launch walk skips the remaining variants in that pool after a quota refusal.
-A resumed walk reads the full launch history because workers can append older rows late.
+A resumed walk uses the launch history index because workers can append older rows late.
 It rebuilds its skipped pools from quota refusals for the same attempt.
 A zone refusal advances to the next variant.
 The ledger keeps the latest refusal time for each pool when writes arrive out of order.
@@ -1298,14 +1314,20 @@ The ledger clears the refusal early only when a valid launch reply confirms a re
 The request must use the same pool. The ledger stores refusal times in whole seconds.
 The existing cooldown still applies after token recovery, a retry after an uncertain send, or box termination.
 The worker logs launch evidence before it reads the instance ID.
-Ranking and the AWS page use the spending reader's index of `cloud-gate-launches.jsonl`.
-The single journal cache replaces `cloud-gate-launches.append`.
+Launch ranking and cap pricing read and publish the index of `cloud-gate-launches.jsonl`.
+They read the latest committed version of `cloud-gate-launches.index.sqlite` through SQLite WAL without taking the update lock.
+The updater skips a write if `cloud-gate-launches.index.lock` is busy.
+Reports and the AWS page read the checkpointed database when it is present and valid.
+They read newer rows from the journal and scan the journal if they cannot use the checkpoint.
+Reports and the AWS page never write to the state directory when reading launch history.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
-An unchanged journal needs no row decoding.
-The reader keeps up to 4 KiB from the end of the journal in memory.
-When the same file grows, the reader checks that the old tail ends at a newline and still matches.
-If it matches, the reader decodes only the new rows.
-The reader decodes the full journal if the file did not grow, the file identity changed, or the tail check failed.
+The index stores the file identity, end offset, and the offset and SHA-256 digest of the last complete indexed row.
+When the same file grows, the reader verifies that row before it decodes the new rows.
+The reader reads the source journal after a replacement, truncation, failed match, or index damage.
+Cap pricing defers index updates while it holds `cost-ledger.lock`.
+The same call tries the update after it releases the ledger lock.
+The updater publishes a rebuilt index by switching the link to the new database.
+The launch row records the time for the ranking history read as `read_launch_history` in `local_steps`.
 `launch.json` saves the ranked region, type, subnet, and zone list before the first launch step.
 Resumed launches keep that list and their offset-based ClientToken values.
 Older files with only `variant` retain configured order.
@@ -1825,6 +1847,8 @@ The guest adds `--locked` and `--offline`. It sets `RUSTDOCFLAGS=-D warnings` fo
 The box refuses repair flags and path overrides such as `--manifest-path`, `--config` and `--target-dir`.
 
 The Hana GPU worker selects a box from the configured types and regions for the step.
+The Builds page can read `--box-type` and `--region` from older `run-hana-gpu` commands.
+`run-hana-gpu` ignores both options when it runs the assignment.
 `gpu_size_trial.py archive-run` uses the region in the archive receipt.
 `--outside-daily-limit "<nate's words>"` excludes the booking from `daily_limit_usd`. The month and trial caps still count the booking.
 

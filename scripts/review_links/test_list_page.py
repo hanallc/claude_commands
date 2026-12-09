@@ -18,7 +18,7 @@ from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
-from http.client import HTTPConnection
+from http.client import HTTPConnection, IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import product
 from pathlib import Path
@@ -54,7 +54,7 @@ from scripts.review_links.setting_controls_test_support import assert_shared_swi
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
                                                          STATE_CHIPS, LAYOUT_PROOF_FONT, without_scripts,
-                                                         AWAIT_STUDIO_FORM, closes_idle_firefox,
+                                                         AWAIT_STUDIO_FORM, closes_idle_firefox, complete_studio_detail,
                                                          load_tests as load_tests)
 from scripts.statusline import counts_row, rebuild_row
 from scripts.worktree import worktree_records, worktrees
@@ -993,12 +993,13 @@ if(example.filterOn){
         item = self.add("Check the Studio view", number=41)
         root = self.root / "reviews"
         markup = self.render_card_fixture(root, include_counts=False).decode()
-        org_markup = org_chart.fragment(root, OWNER.id)
+        org_markup = page_frame.complete_detail(org_chart.fragment(root, OWNER.id).encode()).decode()
         setup = '''<script>
 localStorage.setItem('studio-view','org-chart');
 const studioTestFetch=window.fetch.bind(window);
+let cutChart=false;
 window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-chart')
- ? Promise.resolve({ok:true,text:async()=>ORG_MARKUP})
+ ? Promise.resolve({ok:true,text:async()=>cutChart ? ORG_MARKUP.slice(0,-1) : ORG_MARKUP})
  : studioTestFetch(path,options);
 </script>'''.replace('ORG_MARKUP', json.dumps(org_markup).replace('<', r'\u003c'))
         probe = r'''<script>
@@ -1020,8 +1021,16 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
   check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') && !shown('org-chart'),
    'List restores the rows and controls.');
   checkActiveView('list');
+  const oldChart=chart.firstElementChild;
+  cutChart=true;
   button('org-chart').click();
   await new Promise(resolve=>setTimeout(resolve,0));
+  check(oldChart && chart.firstElementChild===oldChart,'A cut read keeps the displayed chart and queue.');
+  cutChart=false;
+  button('list').click();
+  button('org-chart').click();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  check(chart.firstElementChild!==oldChart,'A complete read installs the chart.');
   check(parts.every(hidden) && !hidden(chart) && localStorage.getItem('studio-view')==='org-chart',
    'Org chart hides the rows and saves the view.');
   checkActiveView('org-chart');
@@ -1404,6 +1413,91 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
                  .replace("FRESH", json.dumps(fresh).replace("</", "<\\/"))
                  .replace("CLOSED", json.dumps(closed_body).replace("</", "<\\/")))
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial, open_number=4)
+
+    def test_studio_detail_build_failure_returns_unavailable(self) -> None:
+        item = self.add("Report a detail build failure")
+        query = urlencode({"item": f"{MORTY.id}/{item.id}", "detail": "1"})
+        with (self.studio_review_server() as origin,
+              patch.object(list_page, "render_item_detail", side_effect=OSError("The fixture could not render.")),
+              closing(HTTPConnection(urlsplit(origin).netloc, timeout=TEST_HANG_GUARD_SECS)) as connection):
+            connection.request("GET", f"{studio_page.PAGE_PATH}?{query}")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 503)
+            body = response.read()
+            self.assertIn(b"The Studio page is not available.", body)
+            self.assertTrue(body.endswith(list_page.STUDIO_DETAIL_END.encode()))
+
+    def test_studio_detail_write_failure_logs_the_started_response(self) -> None:
+        item = self.add("Report a detail write failure")
+        key = f"{MORTY.id}/{item.id}"
+        query = urlencode({"item": key, "detail": "1"})
+        sizes: list[int] = []
+
+        class DisconnectDuringBody(serve.ReviewLinksHandler):
+            @override
+            def send_encoded_response(self, status: int, content: bytes, content_type: str,
+                                      headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+                write = self.wfile.write
+
+                def disconnect(data: bytes) -> int:
+                    if data.startswith(b"HTTP/"):
+                        return write(data)
+                    sizes.append(len(data))
+                    raise BrokenPipeError("The fixture disconnected.")
+
+                with patch.object(self.wfile, "write", disconnect):
+                    super().send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
+
+        errors = io.StringIO()
+        with (patch.object(serve, "ReviewLinksHandler", DisconnectDuringBody), redirect_stderr(errors),
+              self.studio_review_server() as origin,
+              closing(HTTPConnection(urlsplit(origin).netloc, timeout=TEST_HANG_GUARD_SECS)) as connection):
+            connection.request("GET", f"{studio_page.PAGE_PATH}?{query}")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            with self.assertRaises(IncompleteRead) as failure:
+                _ = response.read()
+            self.assertEqual(failure.exception.partial, b"")
+        self.assertEqual(len(sizes), 1)
+        self.assertRegex(errors.getvalue(), re.escape(f"Detail write failed for {key}: render ")
+                         + r"\d+\.\d{3}" + re.escape(f" s, body {sizes[0]} bytes: The fixture disconnected."))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_rejects_a_cut_detail_and_installs_a_complete_detail(self) -> None:
+        _ = self.add("Check the complete item", number=1, evidence="https://example.invalid/failure")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const read=window.fetch.bind(window);
+ let cut=true,reads=0;
+ window.fetch=async(url,options)=>{
+  const response=await read(url,options);
+  if(new URL(url,location.href).searchParams.get('detail')!=='1') return response;
+  reads++;
+  if(!cut || !response.ok) return response;
+  const text=await response.text();
+  const end=text.indexOf('<div class="list-item-fields">');
+  if(end<0) throw new Error('The fixture has no item fields.');
+  return new Response(text.slice(0,end),{status:200});
+ };
+ const item=row(1),toggle=item.querySelector('.list-toggle');
+ const detail=()=>recordDetails(item);
+ const notice=()=>detail().querySelector('p[data-list-loading].record-row-status');
+ const inlineNotice=()=>document.querySelector('[data-record-inline-view] [data-record-error]:not([hidden])');
+ toggle.click();
+ await until(()=>notice() || detail().querySelector('.list-panel'));
+ check(notice()?.textContent==='The item could not load. Close and open it to try again.' &&
+   inlineNotice()?.textContent===notice().textContent && inlineNotice().getClientRects().length &&
+   !detail().querySelector('.list-panel') && reads===1,
+   'A cut 200 response shows the existing error and installs no detail.');
+ cut=false;
+ toggle.click();
+ toggle.click();
+ await readyDetail(item);
+ check(!notice() && detail().querySelector('.item-links a')?.href==='https://example.invalid/failure' &&
+   detail().querySelector('[data-feedback-form]') && reads===2,
+   'A complete response installs the evidence and the form.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_reads_detail_on_open_and_retains_the_draft(self) -> None:
@@ -2185,8 +2279,21 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
   'A link in an open item still opens the closed item.');
  close();
  check(!row(3),'The page has not loaded the closed item named only in prose.');
- recordDetails(row(2)).querySelector('[data-description-text] a').click();
+ const prose=recordDetails(row(2)).querySelector('[data-description-text] a');
  const overlay=dialog.querySelector('[data-list-linked-overlay]');
+ const read=window.fetch.bind(window);
+ window.fetch=async(url,options)=>{
+  const response=await read(url,options);
+  if(new URL(url,location.href).searchParams.get('reveal')!=='1') return response;
+  return new Response((await response.text()).slice(0,-1),{status:response.status});
+ };
+ prose.click();
+ await until(()=>overlay.querySelector('[role=status]')?.textContent==='The List item is unavailable.' || opened());
+ check(!opened() && overlay.querySelector('[role=status]')?.textContent==='The List item is unavailable.',
+  'A cut row response shows the existing error and installs no row.');
+ close();
+ window.fetch=read;
+ prose.click();
  await until(()=>opened()?.dataset.number==='3' || overlay.querySelector('[role=status]')?.textContent!=='Loading the item…');
  check(opened()?.dataset.number==='3','The prose link opens the closed item in the dialog.');
  if(opened()){
@@ -2323,7 +2430,7 @@ let sendCounts;
 window.fetch=()=>new Promise(resolve=>{
  sendCounts=()=>resolve({ok:true,text:async()=>COUNTS});
 });
-</script>""".replace("COUNTS", json.dumps(counts))
+</script>""".replace("COUNTS", json.dumps(complete_studio_detail(counts)))
         self.browser_actions(markup, setup, r"""
 <script>
 (async()=>{
@@ -2435,6 +2542,12 @@ window.fetch=()=>new Promise(resolve=>{
  check(status.dataset.state==='Live' && status.querySelector('[data-status-age]').textContent==='1 min ago' &&
   renderTime.textContent==='render 0.20 s','The successful read keeps the original data time and the status live.');
  unchanged=false;
+ const cut=FRESH_PAGE.lastIndexOf('<tbody data-list-item');
+ refreshMarkup=FRESH_PAGE.slice(0,cut);
+ await refreshPage();
+ check(document.querySelector('[data-list]')===originalTable && originalRow.isConnected &&
+  !document.querySelector('[data-number="2"]') && status.dataset.state==='Failed',
+  'A cut refresh retains the current table and shows the existing failure.');
  const search=document.querySelector('#list-search');
  search.focus();search.value='item';search.dispatchEvent(new Event('input'));
  search.setSelectionRange(1,3);
@@ -5222,7 +5335,8 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_change_thumb_down_saves_and_clears_item_words(self) -> None:
-        with self.studio_linked_changes_fixture() as (item, page, _status, deliveries):
+        with (self.studio_linked_changes_fixture() as (item, page, _status, deliveries),
+              self.delay_change_delivery_until_report(('C3', 'C4'))):
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
  const itemWords=()=>recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
@@ -5253,20 +5367,30 @@ window.fetch=()=>new Promise(resolve=>{
   const previousDraft=changeDraft();
   edit(changeDraft(),'Keep the words in the change card.');
   edit(itemWords(),sent);
-  let releaseReceipt,receiveReceipt;
+  let releaseReceipt,receiveReceipt,confirmReceipt,sawPending=false;
   const delayReceipt=new Promise(resolve=>{releaseReceipt=resolve;});
   const receiptReady=new Promise(resolve=>{receiveReceipt=resolve;});
+  const receiptApplied=new Promise(resolve=>{confirmReceipt=resolve;});
+  const form=itemWords().form,capture=form.captureWords;
+  form.captureWords=()=>{
+   const draft=capture();
+   return {...draft,clear:()=>{draft.clear();confirmReceipt();}};
+  };
+  const changeRow='sdlc/C'+number;
   window.fetch=async(url,options)=>{
-   const response=await fetchPage(url,options);
-   if(url===reviewSaveFailurePath && options.body.get('row')==='sdlc/C'+number){
-    // Under load the first check can reach the server before the save is recorded; the page checks again.
+   if(url===reviewSaveFailurePath && options.body.get('row')===changeRow){
+    const response=await fetchPage(url,{...options,headers:{'X-Fixture-Change':'C'+number}});
     const receipt=await response.clone().json();
+    if(receipt?.outcome==='pending') sawPending=true;
     if(['saved','refused','missing','undone'].includes(receipt?.outcome)){
      receiveReceipt(receipt);
      await delayReceipt;
     }
-   }else if((url===reviewPagePath || url.startsWith(SEND_HOLD_PATH+'/')) && response.ok &&
-            (await response.clone().json()).words_saved===true){
+    return response;
+   }
+   const response=await fetchPage(url,options);
+   if(url===studioCardPath && options?.method==='POST' && options.body.get('row')===changeRow && response.ok &&
+      (await response.clone().json()).words_saved===true){
     return Response.json(null);
    }
    return response;
@@ -5278,12 +5402,15 @@ window.fetch=()=>new Promise(resolve=>{
    check(itemWords().value===sent,'Keep the item words until the receipt arrives.');
    if(newer) edit(itemWords(),newer);
    const receipt=await receiptReady;
+   check(sawPending,'The first report found delivery pending.');
    check(receipt?.outcome==='saved' && receipt.words_saved,'The server saved the submitted words.');
+   releaseReceipt();
+   if(receipt?.outcome==='saved' && receipt.words_saved) await receiptApplied;
   }finally{
    releaseReceipt();
+   form.captureWords=capture;
    window.fetch=fetchPage;
   }
-  await paint();
   await refreshList();
   await ready(()=>thumb(number,'not works').getAttribute('aria-pressed')==='true','the saved verdict');
   await openChange(number);
@@ -6716,6 +6843,224 @@ window.fetch=()=>new Promise(resolve=>{
   'Close restores the row position in the updated table.');
  check(bounds.top>=0 && bounds.bottom<=innerHeight,'The source link is visible.');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_rejects_a_cut_review_card(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        key = review_items.investigation_record_key(review)
+        item = self.add("Open the linked Review", number=1)
+        _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+        for number in range(2, 34):
+            _ = self.add(f"Earlier item {number}", number=number)
+        respond = serve.ReviewLinksHandler.send_encoded_response
+
+        def cut_card(handler: serve.ReviewLinksHandler, status: int, body: bytes, media: str,
+                     headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+            if urlsplit(handler.path).path == list_page.STUDIO_CARD_PATH and status == 200:
+                body = body[:-1]
+            respond(handler, status, body, media, headers, prepared, cache_gzip=cache_gzip)
+
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            with patch.object(serve.ReviewLinksHandler, "send_encoded_response", cut_card):
+                self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ const notice=()=>row(1).querySelector('[data-record-link-notice]:not([hidden])');
+ await until(link);
+ const sort=document.querySelector('#list-sort-0');
+ if(sort.closest('th').getAttribute('aria-sort')!=='descending') sort.click();
+ if(sort.closest('th').getAttribute('aria-sort')!=='descending') sort.click();
+ await paint();
+ link().scrollIntoView({block:'center',behavior:'instant'});
+ check(scrollY>document.querySelector('.page-top').getBoundingClientRect().height,'The source row is below the top of Studio.');
+ link().click();
+ const frame=dialog.querySelector('iframe');
+ check(frame && getComputedStyle(frame).visibility==='hidden','The Review card stays hidden during the load.');
+ await until(()=>notice() || getComputedStyle(frame).visibility==='visible');
+ const bounds=notice()?.getBoundingClientRect();
+ check(!dialog.open && notice()?.textContent==='The item could not load. Close and open it to try again.' &&
+   bounds.top>=0 && bounds.bottom<=innerHeight && !dialog.querySelector('iframe'),
+   'A cut Review card shows the existing load error near the source row.');
+ check(document.activeElement===link(),'The load failure returns focus to the Review link.');
+ Object.defineProperty(frame,'contentWindow',{get(){throw new Error('The failed iframe still has a reference.');}});
+""")
+                _ = self.add("Item from the next Studio refresh", number=34)
+                self.studio_review_check(r"""
+ const notice=()=>row(1).querySelector('[data-record-link-notice]:not([hidden])');
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await until(()=>row(34));
+ await paint();
+ check(!dialog.open && notice() && document.querySelector('[data-page-status]').dataset.state!=='Failed',
+  'Studio refresh preserves the load error and leaves the removed iframe alone.');
+""")
+            self.studio_review_check(r"""
+ const link=row(1).querySelector('a[data-list-review-card]');
+ const card=await open(link);
+ const frame=dialog.querySelector('iframe');
+ check(card.querySelector('.review-box')?.dataset.key===KEY && getComputedStyle(frame).visibility==='visible',
+  'The complete Review card is visible after the next open.');
+ check(row(1).querySelector('[data-record-link-notice]').hidden,'Opening the card clears the load error.');
+ close();
+""".replace("KEY", json.dumps(key)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_shows_the_missing_review_card(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", number=1)
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            for message in ("This item is no longer on the list.", "This item is not in the current snapshot."):
+                with (self.subTest(message=message),
+                      patch.object(review_page.ReviewSnapshot, "linked_card", side_effect=LookupError(message))):
+                    self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ await until(link);
+ const doc=await open(link());
+ const error=doc.querySelector('#review-card-failure');
+ check(dialog.open && error?.textContent===MESSAGE && error.getClientRects().length &&
+   getComputedStyle(dialog.querySelector('iframe')).visibility==='visible' &&
+   document.querySelector('[data-review-refresh-error]').hidden,
+   'A complete 404 shows the server message.');
+ close();
+""".replace("MESSAGE", json.dumps(message)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_reports_a_cut_review_card_after_it_hides(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", number=1)
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        send = serve.ReviewLinksHandler.send_encoded_response
+
+        def cut_card(handler: serve.ReviewLinksHandler, status: int, body: bytes, media: str,
+                     headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+            if urlsplit(handler.path).path == list_page.STUDIO_CARD_PATH and status == 200:
+                body = body.partition(b'</title>')[0] + b'</title>'
+            send(handler, status, body, media, headers, prepared, cache_gzip=cache_gzip)
+
+        with (patch.object(serve.ReviewLinksHandler, "send_encoded_response", cut_card),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ const notice=()=>row(1).querySelector('[data-record-link-notice]:not([hidden])');
+ await until(link);
+ link().click();
+ const frame=dialog.querySelector('iframe');
+ frame.dispatchEvent(new Event('review-card-sending'));
+ check(!dialog.open && frame.hidden && frame.isConnected,'The frame hides before the response completes.');
+ await until(()=>notice() || frame.style.visibility!=='hidden');
+ check(!dialog.open && !frame.isConnected && notice()?.getClientRects().length &&
+   notice()?.textContent==='The item could not load. Close and open it to try again.',
+   'The page reports the failed load of the hidden frame.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_clears_a_hidden_source_review_failure_after_recovery_or_close(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", the_list.ItemState.NEW, number=1)
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        _ = self.add("Keep Working available", the_list.ItemState.WORKING, number=2)
+        send = serve.ReviewLinksHandler.send_encoded_response
+        cut = True
+
+        def cut_card(handler: serve.ReviewLinksHandler, status: int, body: bytes, media: str,
+                     headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+            if cut and urlsplit(handler.path).path == list_page.STUDIO_CARD_PATH and status == 200:
+                body = body[:-1]
+            send(handler, status, body, media, headers, prepared, cache_gzip=cache_gzip)
+
+        controls = r"""
+ const notice=document.querySelector('[data-review-refresh-error]');
+ const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ const error='The item could not load. Close and open it to try again.';
+ const failed=()=>!notice.hidden && notice.textContent===error;
+ async function failWithHiddenSource(){
+  link().click();
+  const frame=dialog.querySelector('iframe');
+  frame.dispatchEvent(new Event('review-card-sending'));
+  show('working');
+  check(row(1).hidden && !recordIsOpen(row(1)),'The filter hides and closes the source before Review loads.');
+  await until(()=>!frame.isConnected || frame.style.visibility!=='hidden');
+  check(!frame.isConnected && failed(),'The page reports the cut Review card.');
+ }
+"""
+        with (patch.object(serve.ReviewLinksHandler, "send_encoded_response", cut_card),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(controls + r"""
+ await until(link);
+ await failWithHiddenSource();
+""")
+            _ = self.add("A row from the refreshed Studio page", number=3)
+            self.studio_review_check(controls + r"""
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await until(()=>row(3));
+ check(failed(),'A Studio refresh keeps the failure when the Review card remains unavailable.');
+ show('all');
+ await failWithHiddenSource();
+ show('all');
+ await openRow(row(1));
+ check(failed(),'Opening the source keeps the failure while the Review card still cannot load.');
+ row(1).querySelector('.list-toggle').click();
+ check(!recordIsOpen(row(1)) && notice.hidden,'Closing the source item clears its Review load failure.');
+""")
+            self.studio_review_check(controls + r"""
+ await failWithHiddenSource();
+ show('all');
+""")
+            cut = False
+            self.studio_review_check(controls + r"""
+ const loading=open(link());
+ check(failed(),'The prior failure stays visible until the Review response completes.');
+ const card=await loading;
+ check(card.querySelector('.review-box') && notice.hidden,'A complete Review load clears the failure.');
+ close();
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_shows_the_review_card_while_its_image_loads(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", number=1)
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        release_image = threading.Event()
+        respond = serve.ReviewLinksHandler.send_encoded_response
+        get = serve.ReviewLinksHandler.do_GET
+
+        def add_image(handler: serve.ReviewLinksHandler, status: int, body: bytes, media: str,
+                      headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+            if urlsplit(handler.path).path == list_page.STUDIO_CARD_PATH and status == 200:
+                body = body.replace(b'</body>', b'<img src="/slow-proof.png" alt="Proof"></body>', 1)
+            respond(handler, status, body, media, headers, prepared, cache_gzip=cache_gzip)
+
+        def serve_image(handler: serve.ReviewLinksHandler) -> None:
+            if handler.path == '/slow-proof.png':
+                _ = release_image.wait(TEST_HANG_GUARD_SECS)
+                handler.send_response(204)
+                handler.end_headers()
+            else:
+                get(handler)
+
+        with (patch.object(serve.ReviewLinksHandler, "send_encoded_response", add_image),
+              patch.object(serve.ReviewLinksHandler, "do_GET", serve_image),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            try:
+                self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ await until(link);
+ link().click();
+ const frame=dialog.querySelector('iframe');
+ let loaded=false;
+ frame.addEventListener('load',()=>{loaded=true;});
+ await until(()=>getComputedStyle(frame).visibility==='visible');
+ const doc=frame.contentDocument;
+ check(doc.querySelector('.review-box') && !doc.querySelector('img[alt="Proof"]').complete && !loaded,
+  'The card is visible before the image and iframe finish loading.');
+""")
+            finally:
+                release_image.set()
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_refresh_reads_the_current_linked_review(self) -> None:
@@ -8946,6 +9291,7 @@ document.body.append(result);
         ):
             with self.subTest(query=query, expected=expected), patch.object(list_page, "counts_strip",
                     side_effect=AssertionError("The List read the counts.")):
+                response = complete_studio_detail(response)
                 markup = self.render_card_fixture(self.root / "reviews", defer_counts=True, review_records=lookup).decode()
                 self.assertIn("Show this row first", markup)
                 self.assertEqual("Checking linked reviews…" in markup, bool(expected))
@@ -8994,15 +9340,16 @@ window.fetch=async (url,options)=>{
         markup = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', markup, count=1)
         setup = r'''<script>
 const snapshot=SNAPSHOT;
-let countRequests=0,countMarkup='<aside class="list-counts">2 changes</aside>',countStatus=200;
+let countRequests=0,countMarkup='<aside class="list-counts">2 changes</aside>',countStatus=200,cutCounts=false;
 window.fetch=async url=>{
  if(new URL(url,location.href).searchParams.has('counts')){
   countRequests++;
-  return {ok:countStatus===200,text:async()=>countMarkup};
+  return {ok:countStatus===200,text:async()=>cutCounts ? countMarkup : countMarkup+DETAIL_END};
  }
  return {ok:true,text:async()=>snapshot};
 };
-</script>'''.replace('SNAPSHOT', json.dumps(markup).replace('<', r'\u003c'))
+</script>'''.replace('DETAIL_END', json.dumps(list_page.STUDIO_DETAIL_END)).replace(
+            'SNAPSHOT', json.dumps(markup).replace('<', r'\u003c'))
         probe = '''<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -9036,6 +9383,10 @@ window.fetch=async url=>{
   countMarkup='';
   await refresh();
   check(counts()==='' && countRequests===7,'A successful empty response clears the footer when the row is closed.');
+  cutCounts=true;
+  countMarkup='<aside class="list-counts">Partial counts</aside>';
+  await refresh();
+  check(counts()==='' && countRequests===8,'A cut counts-only response leaves the footer alone.');
  }catch(error){failures.push(String(error));}
  const result=document.createElement('p');result.id='probe-results';result.textContent=JSON.stringify(failures);
  document.body.append(result);
@@ -9128,7 +9479,7 @@ window.fetch=(url,options)=>{
  check(counts.url.endsWith('?counts=1') && !summary(2),'The counts-only request starts before the new row appears.');
  await refresh();
  check(requests.length===4 && !counts.signal.aborted,'A refresh with the same rows keeps the active request.');
- counts.finish('<aside>Counts from the old snapshot</aside>');
+ counts.finish('<aside>Counts from the old snapshot</aside>'+DETAIL_END);
  await new Promise(resolve=>setTimeout(resolve,0));
  check(footer().textContent==='New counts','The newer snapshot skips the old counts when the rows did not change.');
  check(requests.length===5 && requests[4].url.endsWith('?counts=1'),
@@ -9136,7 +9487,7 @@ window.fetch=(url,options)=>{
  page=UPDATED_PAGE;
  await refresh();
  check(summary(2).textContent==='Checking linked reviews…','The new linked row waits for current status.');
- requests[4].finish('<aside>Counts before linked status</aside>');
+ requests[4].finish('<aside>Counts before linked status</aside>'+DETAIL_END);
  await new Promise(resolve=>setTimeout(resolve,0));
  check(footer().textContent==='New counts' && requests.length===6 &&
   requests[5].url.endsWith('?counts=1&linked-reviews=1'),'The latest snapshot requests counts and linked status.');
@@ -9153,10 +9504,11 @@ window.fetch=(url,options)=>{
  const result=document.createElement('p');
  result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
 })();
-</script>""".replace("UPDATED_PAGE", json.dumps(refreshed).replace("</", "<\\/")).replace(
+</script>""".replace("DETAIL_END", json.dumps(list_page.STUDIO_DETAIL_END)).replace(
+            "UPDATED_PAGE", json.dumps(refreshed).replace("</", "<\\/")).replace(
             "COUNTS_ONLY_PAGE", json.dumps(counts_only).replace("</", "<\\/")).replace(
-            "FIRST_UPDATES", json.dumps(first_updates).replace("</", "<\\/")).replace(
-            "CURRENT_UPDATES", json.dumps(current_updates).replace("</", "<\\/"))
+            "FIRST_UPDATES", json.dumps(complete_studio_detail(first_updates)).replace("</", "<\\/")).replace(
+            "CURRENT_UPDATES", json.dumps(complete_studio_detail(current_updates)).replace("</", "<\\/"))
         self.browser_actions(markup, setup, probe)
 
     def test_counts_show_only_rebuilds(self) -> None:
@@ -13706,7 +14058,7 @@ document.body.append(result);
  check(closedRowReads===0,'The Working chip reads no Closed rows.');
  show('all');await settle();
  check(closedRowReads===0,'All reads no Closed rows before the reader reaches the end.');
- const failFirst=FAIL_FIRST;
+ const firstFailure=FIRST_FAILURE,failFirst=Boolean(firstFailure);
  if(failFirst){
   refreshMarkup=FIRST_PAGE;
   const initial=document.querySelector('[data-list]');
@@ -13715,7 +14067,7 @@ document.body.append(result);
   check(!initial.isConnected,'The full refresh sets the baseline for the unchanged read.');
  }
  const rows=closedRowsMarkup;
- if(failFirst) closedRowsMarkup=undefined;
+ if(failFirst) closedRowsMarkup=firstFailure==='cut' ? rows.slice(0,-1) : undefined;
  document.querySelector('[data-closed-rows-end]').scrollIntoView();
  if(failFirst){
   for(let tries=0;tries<50 && !closedRowReads;tries++) await new Promise(resolve=>setTimeout(resolve,20));
@@ -13741,9 +14093,9 @@ document.body.append(result);
  }
  check(count()==='41 of 41 items shown · 0 need you','All shows every item after the read: '+count());
 '''
-        for fail_first in (False, True):
-            with self.subTest(fail_first=fail_first):
-                self.browser_action_sequence(steps.replace("FAIL_FIRST", json.dumps(fail_first)).replace(
+        for first_failure in ("", "refused", "cut"):
+            with self.subTest(first_failure=first_failure):
+                self.browser_action_sequence(steps.replace("FIRST_FAILURE", json.dumps(first_failure)).replace(
                     "FIRST_PAGE", json.dumps(markup).replace("</", "<\\/")),
                     add_item=False, markup=markup, closed_rows=closed_rows)
 
@@ -14314,7 +14666,7 @@ document.body.append(result);
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "The question was saved."}, source="morty")
         saved = self.render_card_fixture(root, include_counts=False, review_records=published).decode()
         deferred = self.render_card_fixture(root, defer_counts=True, review_records={}).decode()
-        updates = list_page.render_review_updates(root, staff.snapshot(), published)
+        updates = complete_studio_detail(list_page.render_review_updates(root, staff.snapshot(), published))
         changed = self.render_card_fixture(root, include_counts=False, review_records={
             change.key: replace(change, state=review_items.ReviewState.DONE)}).decode()
         steps = r'''

@@ -698,7 +698,8 @@ The cleanup records completion only when the worker cleanup returns zero.
 A later quota pass retries a failed cleanup.
 It ends a recorded pass as `canceled`, even when the worker's pane is already closed.
 It closes the pane of a stopped worker when the close checks permit. Claude workers are not touched.
-Each affected director gets one stop report. A worker that is not proved stopped, or a pass that is not canceled, also goes to `faults_to`.
+Each affected director gets one stop report.
+The duty in `faults_to` receives alerts when a worker stop or pass cancellation remains unconfirmed.
 A live detached run without the stopped account's `CODEX_HOME` can continue. The report names its result file and its log.
 Its result goes to the director: `send.deliver_worker_text` sends the text for a stopped or closed worker to the holder and starts no worker.
 No command starts workers when the flag goes off; the next assign of a director starts its worker.
@@ -1229,6 +1230,7 @@ A key that arrives through committed settings becomes shared unless the fixed li
 Unknown keys on one machine therefore do not block promotion on another machine.
 
 `NoticeHistory` stores `pending` or `accepted` per machine and key in `settings.local-key-notices.json`.
+`settings.conf` names the duty for local settings notices in `local_key_notice_to`.
 The filter records a pending notice but sends nothing.
 The normal refresh sends the notice later to the destination in `config/settings.conf`.
 Only the machine and key name enter the notice; the setting value stays local.

@@ -8270,6 +8270,11 @@ def link_published_change(destination: investigation.ListDestination, key: str) 
         _ = _change(destination.keeper, identity, edit, ReviewLinksChanged("Linked reviews", keys), "change review")
 
 
+def unlink_published_change(destination: investigation.ListDestination, key: str) -> None:
+    """List 2607 point 7: a withdrawn change leaves its work item and keeps the item state."""
+    _ = _unlink_reviews(destination.keeper, f"L{destination.number}", (key,), source="change review", open_only=False)
+
+
 def change_item_records() -> dict[str, ScannedListRow]:
     """Read each List number once and reject duplicate numbers."""
     result: dict[str, ScannedListRow] = {}

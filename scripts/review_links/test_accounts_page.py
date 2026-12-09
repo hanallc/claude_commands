@@ -43,7 +43,7 @@ from scripts.production import staff
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import assert_shared_switches, copy_console_config_fixture
-from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_state, run_out, usage_store
+from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_alert, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
 
@@ -1880,7 +1880,7 @@ window.fetch=(url,options)=>options?.method==='POST'
   button.click();document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
   check(panel.hidden,'an outside click closes the panel');
   // A refresh that starts while the panel is open must not bring the alert back after the clear.
-  const old='<!doctype html>'+document.documentElement.outerHTML;
+  const old='<!doctype html>'+document.documentElement.outerHTML+studioDetailEnd;
   button.click();holdRefresh=true;document.dispatchEvent(new Event('visibilitychange'));
   // The fetch stub runs during dispatch. Click Clear before Firefox can resize the frame and close the panel.
   check(heldRefresh,'a refresh is in flight while the panel is open');
@@ -5119,7 +5119,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 with patch.object(stop_resume, "detach", return_value=home / "workers.log") as detach:
                     self.assertEqual(post({"group": "workers", "move_now": "claude4"})[0], 200)
                 detach.assert_called_once_with(["console-group-move", "workers", "claude4"], "move",
-                                               program=Path(accounts.__file__), initiator=moves.MoveInitiator.CONSOLE)
+                                               program=Path(quota_alert.__file__), initiator=moves.MoveInitiator.CONSOLE)
                 self.assertEqual(next_moves.read_next_moves(), before_hand_move)
             finally:
                 server.shutdown()
@@ -6297,7 +6297,7 @@ window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
   check(pending.length===2,'two refreshes overlap');
   const response=(board,seconds,finished)=>({ok:true,text:async()=>
    `<div data-accounts>${board}</div><p data-page-status data-page-facts data-render-seconds="${seconds}" `+
-   `data-read-at="${finished}" data-render-median="1.10" data-render-count="2"></p>`});
+   `data-read-at="${finished}" data-render-median="1.10" data-render-count="2"></p>`+studioDetailEnd});
   pending[1](response('newer board',1.2,210));await flush();
   const latest=()=>state()==='Live' && line().textContent.includes('4 s ago') && line().textContent.includes('render 1.20 s');
   check(document.querySelector('[data-accounts]').textContent==='newer board','the newer response updates the board');

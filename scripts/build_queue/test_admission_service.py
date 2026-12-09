@@ -1927,6 +1927,55 @@ class PlacementStatusTests(unittest.TestCase):
             finally:
                 release.set()
 
+    def test_a_probe_does_not_replace_a_reading_published_after_it_started(self) -> None:
+        """A slow probe answers busy after a newer reading arrived; the newer reading stays."""
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, local_candidate
+
+        class PublishedDue(dict[placement.HostEvidenceKey, float]):
+            def __init__(self, due: dict[placement.HostEvidenceKey, float], published: threading.Event) -> None:
+                super().__init__(due)
+                self.published: threading.Event = published
+
+            @override
+            def __setitem__(self, key: placement.HostEvidenceKey, value: float) -> None:
+                super().__setitem__(key, value)
+                self.published.set()
+
+        with PlacementFixture() as fixture:
+            entered, release, published, done = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+            fixture.server.background_local_evidence = True
+            calls: list[float] = []
+
+            def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+                calls.append(fixture.clock.now())
+                if len(calls) > 1:
+                    _ = done.wait(test_hang_guard.TEST_HANG_GUARD_SECS)
+                entered.set()
+                if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
+                    raise AssertionError("the test did not release the probe")
+                return placement.FreshHostEvidence(key, calls[0], "", placement.TemporaryExclusion("busy"))
+
+            fixture.server.host_probe = probe
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+            try:
+                waiting, = fixture.server.handle_request(request)
+                self.assertIsInstance(waiting, wire.PlacementWait)
+                self.assertTrue(entered.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
+                key, = fixture.server.host_readers
+                worker = fixture.server.host_readers[key].worker
+                with worker.lock:
+                    worker.due = PublishedDue(worker.due, published)
+                fixture.clock.advance(1)
+                newer = placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
+                fixture.server.publish_host_evidence(newer)
+                release.set()
+                self.assertTrue(published.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
+                self.assertEqual(worker.evidence(key), newer)
+            finally:
+                release.set()
+                done.set()
+
     def test_saved_attempt_status_is_read_only_for_current_closed_and_unknown(self) -> None:
         from scripts.build_queue import admission_wire as status_wire, placement
         from scripts.build_queue.placement_test_support import placement_request
@@ -8338,6 +8387,7 @@ class AwsGateReportingTests(unittest.TestCase):
 
         The queue now applies AWS first (List 2521) from the live switch at each pass, so the request keeps natedev.
         """
+        from scripts.build_queue import memory_feed
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
         from scripts.build_targets.gate_targets import AWS_FIRST_REASON
 
@@ -8350,6 +8400,13 @@ class AwsGateReportingTests(unittest.TestCase):
             assert isinstance(waiting, wire.PlacementWait), waiting
             self.assertIn(placement.CandidateEligibility(local.destination, placement.TemporaryExclusion(AWS_FIRST_REASON)),
                           fixture.server.placement_eligibility[request.episode])
+            # nate, Dec 9 15:38: the waiting row says what the gate waits for, then why natedev does not take it.
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply), view
+            row, = view.reading.view.waiting
+            self.assertEqual(memory_feed.aws_first_lines(row)[1:],
+                             (f"{local.destination.target} take Claude gates only while AWS is off.",))
+            self.assertTrue(memory_feed.aws_first_lines(row)[0].startswith("Waits for an AWS slot"))
 
             _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.{scaler.destination.target}=off\n")
             _ = fixture.run_pass()
