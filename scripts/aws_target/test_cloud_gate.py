@@ -445,6 +445,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertNotIn('arguments', cloud_gate.read(self.folder / 'launch.json'))
         booking, = self.book.gate_claim_reservations(attempt)
         self.assertIsInstance(booking.state, ledger.GateAbsent)
+        self.assertEqual(booking.region, worker.box_region)
 
     def test_confirmed_scaler_decline_closes_the_booking_without_a_terminal_report(self) -> None:
         assignment = aws_gate_assignment().assignment
@@ -4304,6 +4305,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(names[:2], ['reconcile', 'read_snapshot'])
         self.assertIn('reserve_gate', names)
         self.assertIn('launch_access', names)
+        launch_step, = (step for step in steps if step.name == 'prepare_gate_launch')
+        calls = [call for batch in reversed(tuple(ledger.offline_gate_aws_cli_calls(self.state))) for call in batch.calls]
+        credentials, = (call for call in calls if call.operation == 'export-credentials')
+        launch, = (call for call in calls if call.operation == 'run-instances')
+        self.assertLessEqual(credentials.ended_at, launch_step.started_at)
+        self.assertLessEqual(launch_step.ended_at, launch.started_at)
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual(steps[0].ended_at - steps[0].started_at, 3)
         self.assertTrue(all(ledger.GATE_LOCAL_STEPS_FIELD not in row for row in self.book.launches()))
@@ -4319,7 +4326,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         acquired = 0
         held = False
         at_upload: list[int] = []
-        at_launch: list[int] = []
+        before_launch = (0, 0)
+        at_launch: list[tuple[int, int, int]] = []
 
         def record_lock(handle: int | TextIOWrapper, operation: int) -> None:
             nonlocal acquired, held
@@ -4332,19 +4340,24 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     held = False
 
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal before_launch
             self.assertFalse(held)
             if 'put-object' in arguments:
                 at_upload.append(acquired)
+            if 'export-credentials' in arguments:
+                before_launch = (launchable.call_count, save.call_count)
             if 'run-instances' in arguments:
-                at_launch.append(acquired)
+                at_launch.append((acquired, launchable.call_count - before_launch[0], save.call_count - before_launch[1]))
             return self.fake(arguments, **options)
 
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
-        with mock.patch.object(fcntl, 'flock', side_effect=record_lock):
+        with (mock.patch.object(fcntl, 'flock', side_effect=record_lock),
+              mock.patch.object(self.book, 'require_gate_launchable', wraps=self.book.require_gate_launchable) as launchable,
+              mock.patch.object(ledger, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as save):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
         self.assertEqual(at_upload, [1, 1, 1])
-        self.assertEqual(at_launch, [2])
+        self.assertEqual(at_launch, [(2, 1, 1)])
 
     def test_worker_records_elapsed_time_when_the_wall_clock_goes_back(self) -> None:
         started_at = self.now

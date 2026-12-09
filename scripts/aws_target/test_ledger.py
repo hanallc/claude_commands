@@ -84,6 +84,34 @@ class LedgerTests(CostFixture):
             self.assertEqual(events, ['clock', 'acquire', 'clock', 'work', 'release', 'clock'])
         self.assertEqual(samples, [ledger.GateCostLedgerLock('reconcile', 2, 5)])
 
+    def test_gate_launch_saves_region_cap_and_copy_updates_with_one_write(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        booking = ledger.GateReservation('launch', self.start, self.start + 3600, Decimal(1), Decimal(0))
+        copy = ledger.GpuClosureCopy('copy', ledger.GateTrialBudget('trial', Decimal(2)), 'bucket', 'key',
+            ledger.GpuBundleTransfer(100, Decimal('.10')), self.start, COUNTED_IN_DAILY_LIMIT,
+            state=ledger.GpuClosureCopyPending(100))
+        for daily, monthly, reason in (('2', '2', ''), ('.5', '2', 'daily_limit'), ('2', '.5', 'monthly_limit')):
+            with self.subTest(reason=reason):
+                self.costs({'daily_limit_usd': daily, 'monthly_limit_usd': monthly})
+                with self.book.transaction() as state:
+                    state.gate_reservations = [booking]
+                    state.gpu_closure_copies = [copy]
+                with (mock.patch.object(Path, 'read_text', autospec=True, side_effect=Path.read_text) as read,
+                      mock.patch.object(ledger, 'write_text_atomic', wraps=write_text_atomic) as save):
+                    with self.book.gate_launch_transaction(booking.attempt, 'us-east-2') as launch:
+                        self.assertEqual(launch.check_launch_booking(self.settings, booking.attempt, self.start), reason)
+                        save.assert_not_called()
+                    self.assertEqual(read.call_args_list.count(mock.call(self.book.path)), 1)
+                    save.assert_called_once()
+                    self.assertEqual(save.call_args.args[0], self.book.path)
+                state = self.book.read_snapshot()
+                saved, = state.gate_reservations
+                self.assertEqual(saved.region, 'us-east-2')
+                self.assertEqual(saved.state, ledger.GateAbsent(self.start) if reason else booking.state)
+                settled, = state.gpu_closure_copies
+                self.assertEqual(settled.state, ledger.GpuClosureCopyCompleted(self.start))
+
     def test_gate_lock_report_reads_only_the_last_block_when_it_reaches_an_old_row(self) -> None:
         old_rows = b'{"time": 1}\n' * 12_000
         recent_row = b'{"time": 2, "cost_ledger_locks": [{"step": "charges", "wait_s": 1, "hold_s": 2}]}\n'

@@ -3338,13 +3338,9 @@ _gate_lock_measurement: ContextVar[tuple[CostLedger, str, list[GateCostLedgerLoc
 
 
 @dataclass(frozen=True)
-class GateBookingTransaction:
-    """Run local booking steps with the ledger lock already held."""
+class GateLaunchTransaction:
+    """Check or close a launch booking under the ledger lock."""
 
-    saved_charges: Callable[[Path], None]
-    reserve_gate: Callable[[Path, GateReservation], GateReserved | GateCapReached | GateAttemptEnded]
-    gate_owner: Callable[[str, GateWorkerOwner, float], None]
-    gate_region: Callable[[str, str], None]
     close_gate: Callable[[str, int], None]
     _recheck_gate_booking: Callable[[Path, str, int], str]
 
@@ -3353,6 +3349,16 @@ class GateBookingTransaction:
         if reason:
             self.close_gate(attempt, now)
         return reason
+
+
+@dataclass(frozen=True)
+class GateBookingTransaction:
+    """Run local booking steps with the ledger lock already held."""
+
+    saved_charges: Callable[[Path], None]
+    reserve_gate: Callable[[Path, GateReservation], GateReserved | GateCapReached | GateAttemptEnded]
+    gate_owner: Callable[[str, GateWorkerOwner, float], None]
+    check_launch_booking: Callable[[Path, str, int], str]
 
 
 class CostLedger:
@@ -3856,6 +3862,9 @@ class CostLedger:
     def _recheck_gate_booking(self, state: LedgerEvidence, settings_path: Path, attempt: str, now: int) -> str:
         if self.reconcile_gpu_closure_copies(state, now):
             self._save(state)
+        return self._gate_booking_cap(state, settings_path, attempt, now)
+
+    def _gate_booking_cap(self, state: LedgerEvidence, settings_path: Path, attempt: str, now: int) -> str:
         booking = self._launchable_gate(state, attempt)
         if not isinstance(booking.state, GateLaunchPending) or booking.expires <= now:
             raise LedgerUnavailable('The gate booking cannot launch a box')
@@ -3872,11 +3881,27 @@ class CostLedger:
                 _ = self._recover_saved_bills(state, read_settings(conf.read(settings_path)))
 
             def close_gate(attempt: str, now: int) -> None:
-                self._resolve_gate(state, attempt, GateAbsent(now))
+                if self._update_gate_resolution(state, attempt, GateAbsent(now)):
+                    self._save(state)
 
+            launch = GateLaunchTransaction(close_gate, partial(self._recheck_gate_booking, state))
             yield GateBookingTransaction(saved_charges, partial(self._reserve_gate, state),
-                partial(self._set_gate_owner, state), partial(self._set_gate_region, state), close_gate,
-                partial(self._recheck_gate_booking, state))
+                partial(self._set_gate_owner, state), launch.check_launch_booking)
+
+    @contextmanager
+    def gate_launch_transaction(self, attempt: str, region: str) -> Generator[GateLaunchTransaction]:
+        """Save the launch region and any cap check updates together."""
+        with self.transaction() as state:
+            self._set_gate_region(state, attempt, region)
+
+            def close_gate(attempt: str, now: int) -> None:
+                _ = self._update_gate_resolution(state, attempt, GateAbsent(now))
+
+            def recheck_gate_booking(settings_path: Path, attempt: str, now: int) -> str:
+                _ = self.reconcile_gpu_closure_copies(state, now)
+                return self._gate_booking_cap(state, settings_path, attempt, now)
+
+            yield GateLaunchTransaction(close_gate, recheck_gate_booking)
 
     @contextmanager
     def locked_snapshot(self) -> Generator[LedgerEvidence]:
@@ -3996,11 +4021,11 @@ class CostLedger:
         """Retain the region before AWS can accept a launch."""
         with self._locked() as state:
             self._set_gate_region(state, attempt, region)
+            self._save(state)
 
     def _set_gate_region(self, state: LedgerEvidence, attempt: str, region: str) -> None:
         booking = self._launchable_gate(state, attempt)
         state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, region=region)
-        self._save(state)
 
     def gate_owner(self, attempt: str, owner: GateWorkerOwner, *, now: float = 0) -> None:
         """Save the worker identity before an attempt can launch a box."""
@@ -4049,16 +4074,17 @@ class CostLedger:
                      lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available') -> None:
         """Preserve termination and clear quota refusals only with a later launch send."""
         with self._locked(lock_wait=lock_wait) as state:
-            self._resolve_gate(state, attempt, outcome, instance_type=instance_type, expected_owner=expected_owner,
-                               cleanup=cleanup, launch_sent_at=launch_sent_at, observation=observation,
-                               instance_not_found=instance_not_found)
+            if self._update_gate_resolution(state, attempt, outcome, instance_type=instance_type,
+                    expected_owner=expected_owner, cleanup=cleanup, launch_sent_at=launch_sent_at,
+                    observation=observation, instance_not_found=instance_not_found):
+                self._save(state)
 
-    def _resolve_gate(self, state: LedgerEvidence, attempt: str, outcome: GateRunning | GateAbsent | GateTerminated, *,
-                      instance_type: str = '',
-                      expected_owner: GateWorkerOwner | GateOwnerUnknown | NoGateCleanupOwnerCheck = NO_GATE_CLEANUP_OWNER_CHECK,
-                      cleanup: GateCleanupTargets | GateCleanupNotStarted = GATE_CLEANUP_NOT_STARTED,
-                      launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND,
-                      observation: GateRuntimeObservation | None = None, instance_not_found: bool = False) -> None:
+    def _update_gate_resolution(self, state: LedgerEvidence, attempt: str,
+                                outcome: GateRunning | GateAbsent | GateTerminated, *, instance_type: str = '',
+                                expected_owner: GateWorkerOwner | GateOwnerUnknown | NoGateCleanupOwnerCheck = NO_GATE_CLEANUP_OWNER_CHECK,
+                                cleanup: GateCleanupTargets | GateCleanupNotStarted = GATE_CLEANUP_NOT_STARTED,
+                                launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND,
+                                observation: GateRuntimeObservation | None = None, instance_not_found: bool = False) -> bool:
         if isinstance(expected_owner, NoGateCleanupOwnerCheck):
             booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)
         else:
@@ -4067,7 +4093,7 @@ class CostLedger:
             if isinstance(cleanup, GateCleanupTargets) and (booking.region != cleanup.region
                     or not booking.state.confirms(cleanup.instances)):
                 raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
-            return
+            return False
         termination_observed_at = outcome.at if isinstance(outcome, GateTerminated) else None
         running_started_at: int | None = None
         instance_last_seen_at: int | None = None
@@ -4125,7 +4151,7 @@ class CostLedger:
                                         if row.pool != pool or launch_sent_at < row.at + 1]
         state.clear_expired_quota_refusals(now, cooldown)
         self.price_gates(state, self.read_bills(), now)
-        self._save(state)
+        return True
 
     def observe(self, observation: InstanceObservation, *, confirms_transition: bool = False) -> None:
         if observation.state == "unknown":

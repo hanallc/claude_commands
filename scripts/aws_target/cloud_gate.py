@@ -1735,9 +1735,8 @@ class GateWorker:
                         with ExitStack() as access, ExitStack() as hold:
                             launch_booking = None
                             if retry == 0:
-                                _ = hold.enter_context(self._cli_timing.cost_ledger_step('prepare_gate_launch'))
-                                launch_booking = hold.enter_context(self.book.gate_booking_transaction())
-                                launch_booking.gate_region(attempt, self.box_region)
+                                _ = hold.enter_context(self._cli_timing.step('prepare_gate_launch'))
+                                launch_booking = hold.enter_context(self.book.gate_launch_transaction(attempt, self.box_region))
                                 self.size_vcpus = vcpus
                                 if not fresh_assignment and self.clock() >= expires:
                                     launch_booking.close_gate(attempt, int(self.clock()))
