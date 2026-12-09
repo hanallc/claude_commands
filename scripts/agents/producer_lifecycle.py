@@ -5,6 +5,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -342,7 +343,7 @@ def _machinery_stop(row: staff.StaffRow) -> None:
     shutdown_record.remove_started([row.id])
 
 
-def retire(reference: str, *, to: str | None) -> int:
+def retire(reference: str, *, to: str | None, duty_to: str | None = None) -> int:
     """Record each required handoff before removing the producer."""
     with staff.slot_operation("producer-lifecycle", reference):
         record = staff.initial_snapshot()
@@ -364,6 +365,9 @@ def retire(reference: str, *, to: str | None) -> int:
             if row is None or row.kind != "producer" or row.name != name or row.worktree != expected_worktree:
                 raise ValueError(f"{reference}: the producer changed before retirement")
             _require_local(row)
+            if staff.hand_over_retirement_duties(record, row, duty_to, list_to=to):
+                row = replace(row, duties=())
+                record = staff.authority_snapshot()
             if not requires_handoff(row):
                 _machinery_stop(row)
                 return _finish_retirement(row)
