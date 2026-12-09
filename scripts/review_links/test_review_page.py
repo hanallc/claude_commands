@@ -5494,9 +5494,8 @@ STEPS
  const reply=Promise.withResolvers(),url=win.location.href,realFetch=win.fetch.bind(win);
  let reads=0;
  // Count only card reads. The page can send other requests while the replacement shows.
- const seen=[];
- win.fetch=(target,options)=>{seen.push(String(target)+' '+(options?.method||'GET'));return target!==url ? realFetch(target,options)
-  : ++reads===1 ? reply.promise : Promise.resolve(fresh());};
+ win.fetch=(target,options)=>target!==url ? realFetch(target,options)
+  : ++reads===1 ? reply.promise : Promise.resolve(fresh());
  refresh();
  const toggle=original.querySelector('[data-later-toggle]');
  toggle.click();
@@ -5505,7 +5504,11 @@ STEPS
  const time=picker.querySelector('[data-later-time]');
  time.value='14:';
  time.dispatchEvent(new win.Event('input',{bubbles:true}));
- reply.resolve(fresh());
+ // The first read must end while the picker is open. Under load the body read can take more than two frames.
+ const first=fresh(),body=first.text.bind(first),bodyRead=Promise.withResolvers();
+ first.text=async()=>{const text=await body();bodyRead.resolve();return text;};
+ reply.resolve(first);
+ await bodyRead.promise;
  await frames();
  if(form()!==original || picker.hidden || time.value!=='14:')
   throw new Error('The refresh replaced the open picker or changed its partial time.');
@@ -5515,7 +5518,7 @@ STEPS
  oldCard.animate=(...args)=>{fades++;return animate(...args);};
  toggle.click();
  await until(()=>revision()==='fresh-revision','the refresh after the picker closes',doc.body);
- check(reads===2,'Closing the picker reads the current card. DEBUG url='+url+' seen='+JSON.stringify(seen));
+ check(reads===2,'Closing the picker reads the current card.');
  check(fades===0,'Automatic replacement leaves no fade that can block typing.');
 """)
 
