@@ -14,7 +14,7 @@ from typing import BinaryIO, Literal, TypedDict, cast
 
 from scripts.accounts import accounts, moves, role_map
 from scripts.herdr.herdr import complete_transcript_lines_from_end, complete_transcript_offset
-from scripts.lib import atomic_file, conf
+from scripts.lib import atomic_file, build_folder_lock, conf, file_lock
 from scripts.whoami import run_out
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
@@ -110,6 +110,35 @@ def _percent(value: object) -> float | None:
     return None
 
 
+def _valid_account_state(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    account = cast(dict[str, object], value)
+    if _time(account.get("hour")) is None or "weekly" not in account:
+        return False
+    weekly = account["weekly"]
+    if weekly is None:
+        return True
+    if not isinstance(weekly, dict):
+        return False
+    window = cast(dict[str, object], weekly)
+    return (_time(window.get("at")) is not None and _percent(window.get("left")) is not None
+            and "reset" in window and (window["reset"] is None or _time(window["reset"]) is not None))
+
+
+def _valid_state(fields: dict[str, object]) -> bool:
+    days = fields.get("retention_days")
+    saved_accounts = fields.get("accounts")
+    entries = fields.get("role_entries")
+    roles = fields.get("explicit_roles")
+    return (isinstance(fields.get("trimmed_on"), str) and type(days) is int and days > 0
+            and isinstance(fields.get("role_versions"), list)
+            and isinstance(saved_accounts, dict)
+            and all(_valid_account_state(value) for value in cast(dict[str, object], saved_accounts).values())
+            and isinstance(entries, dict) and all(isinstance(at, str) for at in cast(dict[str, object], entries).values())
+            and isinstance(roles, dict) and all(isinstance(label, str) for label in cast(dict[str, object], roles).values()))
+
+
 def _decode_row(line: bytes) -> tuple[_LogRecord, datetime] | None:
     try:
         value = cast(object, json.loads(line))
@@ -119,20 +148,24 @@ def _decode_row(line: bytes) -> tuple[_LogRecord, datetime] | None:
         return None
     fields = cast(dict[str, object], value)
     at = _time(fields.get("at"))
-    if at is None or fields.get("kind") not in ("forecast", "roles", "empty", "reset", "state"):
+    kind = fields.get("kind")
+    if at is None or kind not in ("forecast", "roles", "empty", "reset", "state"):
+        return None
+    if kind == "state" and not _valid_state(fields):
         return None
     return cast(_LogRecord, cast(object, fields)), at
 
 
 def _last_state(log: BinaryIO) -> tuple[_StateRecord | None, int]:
-    end = complete_transcript_offset(log)
+    complete_end = complete_transcript_offset(log)
+    end = complete_end
     for line in complete_transcript_lines_from_end(log):
         if (decoded := _decode_row(line)) is not None:
             record, _ = decoded
             if record["kind"] == "state":
                 return record, end
         end -= len(line) + 1
-    return None, 0
+    return None, complete_end
 
 
 def _retained_rows(log: BinaryIO, end: int, cutoff: datetime) -> list[bytes]:
@@ -364,10 +397,14 @@ def sample(reading: accounts.StatusReading) -> None:
     if not reading.rows and not reading.explicit_role_assignments and not path.exists():
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Lock the directory so atomic replacement keeps the same lock for each writer.
+    account_config = accounts.read_account_settings()
+    seconds = account_config.whole("forecast_log.lock_wait_seconds")
+    timing = build_folder_lock.ProbeTiming(seconds, file_lock.LOCK_RETRY_SECONDS)
+    # Lock the directory to keep the lock during file replacement.
     descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        _sample(path, reading, accounts.read_account_settings())
+        if not build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, timing):
+            raise TimeoutError(f"{path.parent}: forecast log lock still held after {seconds} s")
+        _sample(path, reading, account_config)
     finally:
         os.close(descriptor)

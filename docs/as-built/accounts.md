@@ -72,8 +72,10 @@ Only a newer reading can add an event.
 The first pass each UTC day removes rows older than `forecast_log.retention_days`.
 The default is 35 days.
 Other passes read from the end of the log and append new rows.
-The recorder skips invalid JSON rows when it reads the log.
-The last complete `state` row records each account's last weekly reading and the progress of the role events.
+The recorder skips invalid JSON and invalid `state` rows.
+The last valid `state` row records each account's last weekly reading and the progress of the role events.
+If the log contains no valid `state` row, the recorder keeps the complete rows within the retention period.
+`forecast_log.lock_wait_seconds` limits the wait for the directory lock to five seconds by default.
 The recorder stores account labels and role names. It makes no new account request.
 A file or data error prints one diagnostic. It leaves the result of the notes part unchanged.
 

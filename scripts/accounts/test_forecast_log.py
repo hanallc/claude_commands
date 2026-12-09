@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import tempfile
@@ -15,6 +16,7 @@ from unittest.mock import Mock, patch
 
 from scripts.accounts import accounts, forecast_log, moves
 from scripts.accounts.home_test_support import scratch_accounts_config
+from scripts.lib import build_folder_lock
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami import agent_accounts, run_out, usage_store
 
@@ -283,6 +285,51 @@ class ForecastLogTests(unittest.TestCase):
         self.sample(NOW + timedelta(days=1))
         self.assertEqual([line["at"] for line in self.lines("forecast")], [NOW.isoformat()])
         self.assertEqual([line["at"] for line in self.lines("empty")], [NOW.isoformat()])
+
+    def test_recovery_without_a_valid_state_keeps_complete_rows_within_retention(self) -> None:
+        _ = write_config_fixture(self.config, "forecast_log.retention_days=2\n")
+        self.sample(NOW, _row("claude1", 0))
+        path = forecast_log.log_path()
+        forecast, empty, state = path.read_bytes().splitlines(keepends=True)
+        damaged = cast(dict[str, object], json.loads(state))
+        damaged["accounts"] = {"claude1": {"hour": NOW.isoformat()}}
+        old = json.dumps({"kind": "reset", "at": (NOW - timedelta(days=3)).isoformat(), "account": "claude1"})
+        for invalid_state in (b"", (json.dumps(damaged) + "\n").encode()):
+            with self.subTest(invalid_state=bool(invalid_state)):
+                _ = path.write_bytes(old.encode() + b"\n" + forecast + invalid_state + empty + b'{"kind":"state",')
+                self.sample(NOW + timedelta(minutes=1), _row("codex1", 40))
+                self.sample(NOW + timedelta(minutes=2), _row("codex1", 40))
+                self.assertTrue(path.read_bytes().startswith(forecast + empty))
+                self.assertEqual([line["account"] for line in self.lines("forecast")], ["claude1", "codex1"])
+                self.assertEqual(len(self.lines("state")), 1)
+                self.assertEqual(self.lines("reset"), [])
+
+    def test_directory_lock_uses_the_configured_time_limit(self) -> None:
+        _ = write_config_fixture(self.config, "forecast_log.lock_wait_seconds=3\n")
+        self.sample(NOW, _row("claude1", 40))
+        path = forecast_log.log_path()
+        before = path.read_bytes()
+        at = NOW + timedelta(hours=1)
+        flock = fcntl.flock
+
+        def check_nonblocking(descriptor: int, operation: int) -> None:
+            self.assertEqual(operation, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flock(descriptor, operation)
+
+        sleep = Mock()
+        clock = Mock(monotonic=Mock(side_effect=[0, 2.96875, 3]), sleep=sleep)
+        holder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (patch.object(fcntl, "flock", new=check_nonblocking), patch.object(build_folder_lock, "time", clock),
+                  self.assertRaisesRegex(TimeoutError, "forecast log lock still held after 3 s")):
+                self.sample(at, _row("claude1", 0, read_at=at))
+        finally:
+            os.close(holder)
+        sleep.assert_called_once_with(0.03125)
+        self.assertEqual(path.read_bytes(), before)
+        self.sample(at, _row("claude1", 0, read_at=at))
+        self.assertEqual([line["at"] for line in self.lines("empty")], [at.isoformat()])
 
     def test_concurrent_samples_publish_one_forecast_and_one_event(self) -> None:
         with ThreadPoolExecutor(max_workers=2) as pool:
