@@ -356,15 +356,17 @@ The [launch environment](nix-shell-launch.md) describes shared Nix setup and acc
 `agents move ROLE ROLE` swaps the selected accounts of two distinct Claude roles.
 The command accepts `units`, `showrunners`, and `producers`.
 Natedev acquires both role move locks in name order.
-Natedev holds both locks until the command records the result for both roles.
+The authority registers both move batches when it saves the swap.
+Natedev keeps both role claims while either Mac batch has a live lease.
+The claims stay active if the SSH connection closes.
 The command applies the normal group move checks to both destinations before it writes either selection.
-The authority replaces `groups.json` in one write and appends each selection to `roles.jsonl`.
+The authority saves both history entries in an intent before it replaces `groups.json` in one write.
+The next role map writer appends any missing entries for the published swap before it changes a selection.
 Each member move uses its role's saved selection ID and target.
 
 The initiating machine saves the unfinished members before it starts each role move.
 The command uses a saved swap only while both selection IDs remain current.
-A retry restores missing history entries by selection ID before it moves any members.
-A role with an incomplete member list stays pending.
+A role stays pending if the staff record or Claude session registry is unreadable.
 A retry uses the saved targets and skips members that completed.
 The command removes its retry record after both roles finish.
 
