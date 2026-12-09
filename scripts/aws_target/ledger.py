@@ -3342,7 +3342,7 @@ def _gpu_recorded_lock(path: Path, label: str, clock: Callable[[], float], trial
 
 _gate_lock_measurement: ContextVar[tuple[CostLedger, str, list[GateCostLedgerLock]] | None] = ContextVar(
     'gate_lock_measurement', default=None)
-_locked_gate_index_updates: ContextVar[dict[Path, Callable[[], None]] | None] = ContextVar(
+_locked_gate_index_updates: ContextVar[dict[Path, Callable[[], bool]] | None] = ContextVar(
     'locked_gate_index_updates', default=None)
 
 
@@ -3433,7 +3433,7 @@ class CostLedger:
                         measurement[1], acquired_at - waiting_at, released_at - acquired_at))
                 if outer_updates is None:
                     for update in updates.values():
-                        update()
+                        _ = update()
 
     def _save(self, state: LedgerEvidence) -> None:
         document = _encode(state)
@@ -3495,9 +3495,13 @@ class CostLedger:
         return tuple(_ordinary_launch_rows(path.read_text())) if path.exists() else ()
 
     def price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int,
-                    *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None) -> None:
-        index = GateSpendingReader(self.directory).read_launch_history().index if launch_index is None else launch_index
-        launches, gate_counts = index.rows, index.counts
+                    *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None,
+                    publish_index: bool = False) -> None:
+        if launch_index is None:
+            reader = GateSpendingReader(self.directory)
+            history = reader.read_pricing_launch_history() if publish_index else reader.read_launch_history()
+            launch_index = history.index
+        launches, gate_counts = launch_index.rows, launch_index.counts
         needs_root = (any(isinstance(row.state, GateTerminated) for row in state.gate_reservations)
                       and any(row.usage_type.endswith('EBS:VolumeUsage.gp3') and row.quantity > 0
                               for reading in readings for row in reading.usage_types))
@@ -3843,12 +3847,12 @@ class CostLedger:
         if isinstance(request.trial, GateTrialBudget):
             if request.mode != 'gpu-size-trial' or not request.trial.trial_id or request.trial.limit_usd <= 0:
                 raise LedgerUnavailable('The GPU trial budget is invalid')
-            self.price_gates(state, self.read_bills(), request.at)
+            self.price_gates(state, self.read_bills(), request.at, publish_index=True)
             limit, total = _gpu_trial_budget(state, request.trial, settings.box_minimum_seconds)
             request = replace(request, trial=GateTrialBudget(request.trial.trial_id, limit))
             if total + trial_gate_cost(request, settings.box_minimum_seconds) > limit:
                 return GateCapReached('gpu_size_trial_limit_usd')
-        breach = self._book_gate(state, settings, request)
+        breach = self._book_gate(state, settings, request, publish_index=True)
         if isinstance(breach, LimitBreach):
             record_limit_event(state, settings, breach.period, breach.key, breach.count, breach.limit, request.at)
         self._save(state)
@@ -3861,11 +3865,13 @@ class CostLedger:
         _ = self.reconcile_gpu_closure_copies(snapshot, request.at)
         return breach_reason(self._book_gate(snapshot, read_settings(settings_path), request))
 
-    def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation
+    def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation, *,
+                   publish_index: bool = False,
                    ) -> LimitBreach | WithinLimits:
         costs = _charges(state, settings, request.at, current_window=True, require_fresh=False)
         state.gate_reservations.append(request)
-        breach = self.reservation_breach(state, settings, request.at, costs, daily_limit=request.daily_limit)
+        breach = self.reservation_breach(state, settings, request.at, costs, daily_limit=request.daily_limit,
+                                         publish_index=publish_index)
         if isinstance(breach, LimitBreach):
             _ = state.gate_reservations.pop()
         return breach
@@ -3889,7 +3895,8 @@ class CostLedger:
         settings = read_settings(settings_path)
         prior = replace(state, gate_reservations=[row for row in state.gate_reservations if row is not booking])
         costs = _charges(prior, settings, now, current_window=True, require_fresh=False)
-        return self.reservation_cap(replace(state), settings, now, costs, daily_limit=booking.daily_limit)
+        return breach_reason(self.reservation_breach(replace(state), settings, now, costs,
+                                                     daily_limit=booking.daily_limit, publish_index=True))
 
     @contextmanager
     def gate_booking_transaction(self) -> Generator[GateBookingTransaction]:
@@ -3974,9 +3981,10 @@ class CostLedger:
         return breach_reason(self.reservation_breach(state, settings, now, costs, daily_limit=daily_limit))
 
     def reservation_breach(self, state: LedgerEvidence, settings: SpendingSettings, now: int, costs: CostEstimate, *,
-                           daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> LimitBreach | WithinLimits:
+                           daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                           publish_index: bool = False) -> LimitBreach | WithinLimits:
         readings = self.read_bills()
-        self.price_gates(state, readings, now)
+        self.price_gates(state, readings, now, publish_index=publish_index)
         complete_days = self.read_complete_day_amounts(settings, now)
         return self.priced_reservation_breach(state, settings, now, _fixed_reserve(state, settings, costs, readings, now),
                                               readings, complete_days, daily_limit=daily_limit)
@@ -4817,7 +4825,7 @@ class _GateJournalMark:
 class _CachedGateJournal:
     history: _SpendingFileRead[GateLaunchHistory]
     mark: _GateJournalMark
-    update_deferred: bool = False
+    needs_publication: bool = False
 
 
 class _GateJournalIndex:
@@ -4903,30 +4911,32 @@ def _rebuild_gate_journal(index_path: Path, current: _CachedGateJournal) -> None
 
 
 def _publish_gate_journal(path: Path, index_path: Path, current: _CachedGateJournal,
-                          base: _GateJournalMark | None, rows: tuple[dict[str, object], ...]) -> None:
+                          base: _GateJournalMark | None, rows: tuple[dict[str, object], ...]) -> bool:
     """Publish the read result if the index and journal still permit the update."""
     updates = _locked_gate_index_updates.get()
     if updates is not None:
         updates[path] = partial(_publish_gate_journal, path, index_path, current, base, rows)
-        return
+        return False
     try:
         with exclusive(path.with_suffix('.index.lock'), wait=False) as lock:
             if lock is LockResult.BUSY or _spending_file_version(path) != current.mark.version:
-                return
+                return False
             if base is not None:
                 try:
                     with closing(sqlite3.connect(index_path.resolve(), timeout=0)) as connection:
                         index = _GateJournalIndex(connection)
                         if index.mark() == base:
                             index.save(current.mark, base.version.size, rows)
-                    return
+                            return True
+                    return False
                 except sqlite3.DatabaseError as error:
                     if not _gate_index_needs_rebuild(error):
-                        return
+                        return False
             _rebuild_gate_journal(index_path, current)
+            return True
     except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
         # Keep the journal result if publication fails.
-        return
+        return False
 
 
 class _GateLaunchCache(local):
@@ -4992,15 +5002,20 @@ class GateSpendingReader:
             raise LedgerUnavailable(f"ledger evidence is unavailable: {error}") from error
 
     def read_launch_history(self) -> GateLaunchHistory:
-        """Read the journal for reports that need no cost ledger snapshot."""
+        """Read the journal without publishing its index."""
         saved = self._read_launch_history()
+        return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
+
+    def read_pricing_launch_history(self) -> GateLaunchHistory:
+        """Read the journal and prepare an index update for launch pricing."""
+        saved = self._read_launch_history(publish_index=True)
         return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
 
     def read_ranking_launch_history(self, expires: int, clock: Callable[[], float]) -> GateLaunchHistory:
         """Read the journal again after growth until the gate request expires."""
         while True:
             try:
-                saved = self._read_launch_history(for_ranking=True)
+                saved = self._read_launch_history(for_ranking=True, publish_index=True)
             except _GateLaunchJournalGrew:
                 if clock() >= expires:
                     raise
@@ -5022,7 +5037,7 @@ class GateSpendingReader:
             yield from reversed(saved.value.window(since, through))
 
     def _read_launch_history(
-        self, *, keep_snapshot_on_append: bool = False, for_ranking: bool = False,
+        self, *, keep_snapshot_on_append: bool = False, for_ranking: bool = False, publish_index: bool = False,
     ) -> _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing:
         path = self._book.launch_history_path.absolute()
         versions = _gate_launch_cache.versions
@@ -5033,10 +5048,10 @@ class GateSpendingReader:
         saved = versions.get(path)
         updates = _locked_gate_index_updates.get()
         if (saved is not None and saved.history.version == version
-                and (not saved.update_deferred or (updates is not None and path in updates))):
+                and (not publish_index or not saved.needs_publication or (updates is not None and path in updates))):
             return saved.history
         current = self._refresh_launch_history(path, version, saved,
-            keep_snapshot_on_append=keep_snapshot_on_append, for_ranking=for_ranking, locked=updates is not None)
+            keep_snapshot_on_append=keep_snapshot_on_append, for_ranking=for_ranking, publish_index=publish_index)
         if saved is None and len(versions) == 4:
             del versions[next(iter(versions))]
         versions[path] = current
@@ -5044,16 +5059,18 @@ class GateSpendingReader:
 
     @staticmethod
     def _refresh_launch_history(path: Path, version: _SpendingFileVersion, saved: _CachedGateJournal | None, *,
-                                keep_snapshot_on_append: bool, for_ranking: bool, locked: bool) -> _CachedGateJournal:
+                                keep_snapshot_on_append: bool, for_ranking: bool, publish_index: bool) -> _CachedGateJournal:
         index_path = path.with_suffix('.index.sqlite')
         base = None
-        publish = True
+        publish = publish_index
         prior, start = _EMPTY_GATE_HISTORY, 0
         changed = f'{path.name} changed during the spending check'
         with path.open('rb') as stream:
             try:
-                with closing(sqlite3.connect(index_path.resolve().as_uri() + '?mode=ro', uri=True,
-                                             timeout=0)) as connection:
+                database = index_path.resolve()
+                options = '?mode=ro' if publish_index else '?mode=ro&immutable=1'
+                index_version = None if publish_index else _spending_file_version(database)
+                with closing(sqlite3.connect(database.as_uri() + options, uri=True, timeout=0)) as connection:
                     # Read the mark and segments from the same committed version.
                     _ = connection.execute('BEGIN')
                     index = _GateJournalIndex(connection)
@@ -5061,11 +5078,15 @@ class GateSpendingReader:
                     if mark is not None and (mark.version == version or mark.append_matches(stream, version)):
                         history = (saved.history.value if saved is not None and saved.mark == mark
                                    else index.history(mark))
-                        saved = _CachedGateJournal(_SpendingFileRead(mark.version, history), mark)
-                        base = mark
+                        # Immutable reads use the checkpoint without creating WAL files. Discard a concurrent checkpoint.
+                        if index_version is None or index_version == _spending_file_version(database):
+                            saved = _CachedGateJournal(_SpendingFileRead(mark.version, history), mark)
+                            base = mark
+            except OSError:
+                pass
             except sqlite3.DatabaseError as error:
-                publish = (_gate_index_needs_rebuild(error) or error.sqlite_errorcode
-                           in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY_ROLLBACK))
+                publish = publish and (_gate_index_needs_rebuild(error) or error.sqlite_errorcode
+                                       in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY_ROLLBACK))
             except (ValueError, TypeError, KeyError, ArithmeticError):
                 # Rebuild a damaged index from the journal.
                 pass
@@ -5074,8 +5095,8 @@ class GateSpendingReader:
                     current_path = _spending_file_version(path)
                     if current_path == version:
                         if publish and base is None:
-                            _publish_gate_journal(path, index_path, saved, None, ())
-                            return replace(saved, update_deferred=locked)
+                            written = _publish_gate_journal(path, index_path, saved, None, ())
+                            return replace(saved, needs_publication=not written)
                         return saved
                     if isinstance(current_path, _SpendingFileVersion) and current_path.grew_from(version):
                         if for_ranking:
@@ -5106,9 +5127,9 @@ class GateSpendingReader:
                 raise SpendingInputsChanged(changed)
         rows = tuple(_ordinary_launch_rows(content.decode()))
         current = _CachedGateJournal(_SpendingFileRead(version, prior.with_appended_rows(rows)),
-                                    _GateJournalMark.from_read(version, start, content), update_deferred=locked)
-        if publish:
-            _publish_gate_journal(path, index_path, current, base, rows)
+                                    _GateJournalMark.from_read(version, start, content), needs_publication=True)
+        if publish and _publish_gate_journal(path, index_path, current, base, rows):
+            return replace(current, needs_publication=False)
         return current
 
     def _read_bills(self) -> tuple[tuple[ChargeRead, ...], tuple[tuple[str, _ChargeReadHistory], ...]]:

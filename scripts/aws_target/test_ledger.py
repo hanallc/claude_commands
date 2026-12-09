@@ -3423,7 +3423,7 @@ class SpotPriceEvidenceTests(CostFixture):
         first = {'time': 10, 'attempt': 'first', 'result': 'launched'}
         appended = dict(first, time=20, attempt='second')
         store.append_line(path, first)
-        _ = ledger.GateSpendingReader(self.state).read_launch_history()
+        _ = ledger.GateSpendingReader(self.state).read_ranking_launch_history(60, lambda: 30)
         store.append_line(path, appended)
         lock_path = path.with_suffix('.index.lock')
         with (ThreadPoolExecutor(max_workers=1) as pool, lock_path.open('a') as lock,
@@ -3438,6 +3438,27 @@ class SpotPriceEvidenceTests(CostFixture):
         self.assertEqual(snapshot.records, expected)
         self.assertEqual(set(snapshot.index.rows), {'first', 'second'})
 
+    def test_cold_report_reader_leaves_valid_and_damaged_launch_indexes_untouched(self) -> None:
+        path = ledger.CostLedger(self.state).launch_history_path
+        index_path = path.with_suffix('.index.sqlite')
+        row = {'time': 10, 'attempt': 'first', 'result': 'launched'}
+        store.append_line(path, row)
+        reader = ledger.GateSpendingReader(self.state)
+        _ = reader.read_ranking_launch_history(60, lambda: 30)
+        database = index_path.resolve()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            saved = database.read_bytes()
+            paths = set(self.state.rglob('*'))
+            self.assertEqual(pool.submit(reader.read_launch_history).result().records, (row,))
+            self.assertEqual(set(self.state.rglob('*')), paths)
+            self.assertEqual(database.read_bytes(), saved)
+        damaged = b'damaged launch index'
+        _ = database.write_bytes(damaged)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            self.assertEqual(pool.submit(reader.read_launch_history).result().records, (row,))
+            self.assertEqual(set(self.state.rglob('*')), paths)
+            self.assertEqual(database.read_bytes(), damaged)
+
     def test_cap_pricing_publishes_index_updates_after_ledger_unlock(self) -> None:
         book = ledger.CostLedger(self.state)
         path = book.launch_history_path
@@ -3445,9 +3466,12 @@ class SpotPriceEvidenceTests(CostFixture):
         first = {'time': 10, 'attempt': 'first', 'result': 'launched'}
         second = dict(first, time=20, attempt='second')
         store.append_line(path, first)
+        reader = ledger.GateSpendingReader(self.state)
+        self.assertEqual(reader.read_launch_history().records, (first,))
+        self.assertFalse(index.exists())
 
         with book.locked_snapshot() as state:
-            book.price_gates(state, (), 30)
+            book.price_gates(state, (), 30, publish_index=True)
             self.assertFalse(index.exists())
 
         original_size = path.stat().st_size
@@ -3455,8 +3479,9 @@ class SpotPriceEvidenceTests(CostFixture):
         with closing(sqlite3.connect(index.resolve())) as connection:
             self.assertEqual(connection.execute('SELECT size FROM source').fetchone(), (original_size,))
         store.append_line(path, second)
+        self.assertEqual(reader.read_launch_history().records, (first, second))
         with book.locked_snapshot() as state:
-            book.price_gates(state, (), 30)
+            book.price_gates(state, (), 30, publish_index=True)
             with closing(sqlite3.connect(index.resolve())) as connection:
                 self.assertEqual(connection.execute('SELECT size FROM source').fetchone(), (original_size,))
 
@@ -3468,7 +3493,8 @@ class SpotPriceEvidenceTests(CostFixture):
         index_path = path.with_suffix('.index.sqlite')
         first = {'time': 10, 'attempt': 'first', 'result': 'launched'}
         store.append_line(path, first)
-        _ = ledger.GateSpendingReader(self.state).read_launch_history()
+        reader = ledger.GateSpendingReader(self.state)
+        _ = reader.read_ranking_launch_history(60, lambda: 30)
         inode = index_path.stat().st_ino
         error = sqlite3.DatabaseError('damaged index')
         error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT_INDEX
@@ -3481,7 +3507,7 @@ class SpotPriceEvidenceTests(CostFixture):
 
         with (mock.patch.object(sqlite3, 'connect', side_effect=open_index),
               ThreadPoolExecutor(max_workers=1) as pool):
-            snapshot = pool.submit(ledger.GateSpendingReader(self.state).read_launch_history).result()
+            snapshot = pool.submit(reader.read_ranking_launch_history, 60, lambda: 30).result()
 
         self.assertEqual(snapshot.records, (first,))
         self.assertNotEqual(index_path.stat().st_ino, inode)
@@ -3492,11 +3518,12 @@ class SpotPriceEvidenceTests(CostFixture):
         index = path.with_suffix('.index.sqlite')
         old = {'time': 10, 'attempt': 'old', 'result': 'launched', 'instance_type': 'm7a.4xlarge'}
         new = dict(old, time=20, attempt='new', instance_type='c7a.4xlarge')
+        reader = ledger.GateSpendingReader(self.state)
         with ThreadPoolExecutor(max_workers=1) as pool:
             for change in ('replace', 'cut', 'database', 'segment'):
                 with self.subTest(change=change):
                     write_text_atomic(path, json.dumps(old) + '\n' + json.dumps(new) + '\n')
-                    previous = ledger.GateSpendingReader(self.state).read_launch_history()
+                    previous = reader.read_ranking_launch_history(60, lambda: 30)
                     if change == 'replace':
                         write_text_atomic(path, json.dumps(new) + '\n')
                     elif change == 'cut':
@@ -3507,7 +3534,7 @@ class SpotPriceEvidenceTests(CostFixture):
                         with closing(sqlite3.connect(index)) as connection, connection:
                             connection.execute('UPDATE segments SET rows = ?', (b'{"time": 15}\n',)).close()
                     expected = tuple(reversed(ledger.all_gate_launches(self.state)))
-                    snapshot = pool.submit(ledger.GateSpendingReader(self.state).read_launch_history).result()
+                    snapshot = pool.submit(reader.read_ranking_launch_history, 60, lambda: 30).result()
                     self.assertEqual(snapshot.records, expected)
                     self.assertEqual(set(snapshot.launches), {row['attempt'] for row in expected})
                     self.assertEqual(previous.records, (old, new))
