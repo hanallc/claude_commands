@@ -660,6 +660,9 @@ The handler requests poweroff and keeps the boot session exit status even if it 
 Cloud gates and paired trials use this boot script.
 GPU size trials use their own boot script and prepared system.
 The live `gate_box.GUEST` program contains the bootstrap code.
+The launcher writes the bootstrap from the installed main code, so an older candidate checkout also gets it.
+The launcher loads `sitecustomize.py` and `runtime_test_proof.py` from the installed `scripts/lib/python_startup` package.
+It embeds both sources in the bootstrap before the clone.
 For an ordinary public-clone gate, the boot script downloads the guest and request before it starts the source copy.
 The guest starts the public clone and optional bundle download and fetch as `gate-trial` in the private box directory.
 The copy uses the pinned Git while the boot script links and binds the profile and checks `bwrap` and tool versions.
@@ -671,6 +674,7 @@ A tool check error cancels the copy before the guest starts the failure uploads.
 A copy that exits before it writes a record reports its exit status.
 The guest joins the copy before it sets the base ref, checks out and verifies the tree, and sets the origin URL.
 It records `source ready` after these steps.
+After the clone and checkout, the guest loads both embedded startup sources as one package.
 When a timing file is available, the public-clone guest starts its download before it joins the source copy.
 The candidate reads and checks the downloaded JSON after the bootstrap verifies the source and finds the entry point.
 If the early download fails, the candidate uses the original timing URL.
@@ -684,6 +688,11 @@ A paired trial uses the changed candidate's entry point to supervise both verifi
 A candidate without the entry point publishes `candidate predates guest entry point` through the existing boot error link.
 The controller reports the failure to the queue.
 The result fields and transfer links keep their existing format.
+
+A guest result with verdict `error` for the current attempt ends the gate red and reports the error text.
+The controller launches no retry box for that result.
+It marks the result as consumed so a new gate run can launch.
+If the result is missing or names another attempt, the controller treats the box as lost.
 
 ### Current files for a gate run
 
