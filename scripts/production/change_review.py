@@ -3121,12 +3121,16 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
     """
     from scripts.production import delivery_store
 
+    recorded = [sha for sha in _git(repo, "rev-list", "--first-parent", tip, "^origin/main", "--").split()
+                if delivery_store.records_for_merge(sha)]
+    if not recorded or list_path(production, record=record) is None:
+        # A production with no Change review line has no list for the change; the merge goes on as before.
+        return []
     have = entry_keys()
     # A merge whose items all have a row already (a rerun, or the unit's lines) adds nothing.
-    pending = [sha for sha in _git(repo, "rev-list", "--first-parent", tip, "^origin/main", "--").split()
+    pending = [sha for sha in recorded
                if any(not entry_added(have, saved.item, sha) for saved in delivery_store.records_for_merge(sha))]
-    if not pending or list_path(production, record=record) is None:
-        # A production with no Change review line has no list for the change; the merge goes on as before.
+    if not pending:
         return []
     written = list_ready_rows(repo, production, merge_branch, record=record,
                               selection=AddBeforePush(tuple(reversed(pending))))
