@@ -1327,6 +1327,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         fake.describe_errors = [AwsUnavailable('Could not connect to the endpoint')]
 
                 def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+                    if '--max-keys' in arguments:
+                        return subprocess.CompletedProcess(list(arguments), 0, '{}', '')
                     if (attempt == 'spot-boot-log-timeout' and self.now > started and 'get-object' in arguments
                             and arguments[arguments.index('--key') + 1].endswith('/gate.log')):
                         fake.read_timeouts = ['get-object']
@@ -1338,6 +1340,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                             fake.state = 'shutting-down'
                             fake.state_reason = {'Code': 'Server.SpotInstanceTermination'}
                         if attempt == 'ec2-recovered' and elapsed == 15:
+                            self.assertIn('describe-instances', fake.commands[-2])
                             return subprocess.CompletedProcess(list(arguments), 255, '', 'Could not connect to the endpoint')
                     return reply
 
@@ -1349,10 +1352,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     outcome = worker.execute(folder, request, self.deployment)
                 self.assertTrue(fake.terminated)
                 self.assertFalse(fake.read_timeouts)
-                reads = {'time-limit': 4, 'spot-deadline': 3, 'spot-list-timeout': 3,
-                         'list-timeout': 4, 'ec2-recovered': 10}
                 self.assertEqual(sum('list-objects-v2' in command for command in fake.commands),
-                                 reads.get(attempt, 2 if stopped else 3))
+                                 9 if attempt == 'ec2-recovered' else 2 if stopped else 3)
                 if attempt == 'spot-boot-log-timeout':
                     stop.assert_not_called()
                     self.assertEqual(outcome, {'status': 'box-failed', 'reason': 'fixture boot failed'})
@@ -1483,7 +1484,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 (id, started_at, step, vcpus, max_jobs, status, aborted, selection, wall_s, modules_run)
                 VALUES ('normal', '2026-01-01', 'gate', 32, 32, 0, 0, 'full', 1, 1)""").close()
         for arrival in ('before-poll', 'at-stop', 'at-stop-log-timeout', 'at-stop-first-list-timeout',
-                        'at-spot-notice', 'ec2-timeout', 'at-deadline',
+                        'at-stop-first-result-timeout', 'at-spot-notice', 'ec2-timeout', 'at-deadline',
                         'ec2-outage-limit', 'boot-and-result', 'box-lifetime', 'rounded-lifetime', 'box-time-limit'):
             with self.subTest(arrival=arrival):
                 _ = journal.write_bytes(startup_history)
@@ -1519,17 +1520,20 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     if arrival == 'boot-and-result':
                         fake.boot_error = 'fixture boot failed'
                         fake.log += 'fixture boot failed\n'
-                    if arrival in ('at-stop', 'at-stop-log-timeout', 'at-stop-first-list-timeout'):
+                    if arrival in ('at-stop', 'at-stop-log-timeout', 'at-stop-first-list-timeout',
+                                   'at-stop-first-result-timeout'):
                         fake.state = 'shutting-down'
                         fake.state_reason = {'Code': 'Server.SpotInstanceTermination'}
+                    if arrival == 'at-stop-first-result-timeout':
+                        fake.has_result = True
+                        fake.read_timeouts = ['get-object']
                     if arrival == 'at-stop-log-timeout':
                         fake.log += 'fixture/test_ok.py exit=0 seconds=1.00\n'
                     if arrival == 'at-spot-notice':
                         fake.log += gate_box.SPOT_NOTICE_PREFIX + '{"action": "terminate"}\n'
 
                 def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
-                    if (arrival == 'at-stop-first-list-timeout' and pauses and not fake.has_result
-                            and 'list-objects-v2' in arguments):
+                    if arrival == 'at-stop-first-list-timeout' and pauses and '--max-keys' in arguments:
                         fake.read_timeouts = ['list-objects-v2']
                     if (arrival == 'at-stop-log-timeout' and pauses and 'get-object' in arguments
                             and arguments[arguments.index('--key') + 1].endswith('/gate.log')
@@ -1564,9 +1568,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     outcome = worker.execute(folder, request, self.deployment)
                 self.assertEqual(pauses, [poll_s])
                 self.assertFalse(fake.describe_errors)
-                if arrival not in ('at-stop-first-list-timeout', 'at-spot-notice'):
-                    self.assertEqual(sum('list-objects-v2' in command for command in fake.commands),
-                                     3 if arrival in ('at-stop', 'at-stop-log-timeout', 'at-deadline') else 2)
+                self.assertEqual(sum('--max-keys' in command for command in fake.commands), 2)
                 self.assertTrue(fake.terminated)
                 if arrival == 'box-time-limit':
                     stop.assert_called_once_with(limit_stops.ConfigLimit('gate', 'gate_time_limit_factor'), 2.0, 'gate commit')
@@ -1587,7 +1589,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     continue
                 self.assertTrue(run.passed, run.time_limit_report)
                 self.assertEqual(run.time_limit_report, '')
-                if arrival in ('at-stop', 'at-stop-log-timeout'):
+                if arrival.startswith('at-stop'):
                     listing = next(i for i, command in reversed(list(enumerate(fake.commands))) if 'list-objects-v2' in command)
                     self.assertTrue(all('describe-instances' in command for command in fake.commands[listing - 2:listing]))
 
@@ -2874,6 +2876,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             if 'describe-instances' in arguments and not self.fake.terminated:
                 self.advance(2)
+            if '--max-keys' in arguments:
+                self.assertEqual(options['timeout'], 2)
             if self.fake.has_result and ('list-objects-v2' in arguments or 'get-object' in arguments):
                 self.advance(.125)
             if 'terminate-instances' in arguments:
@@ -2963,16 +2967,16 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                          {key: value for key, value in official.items() if key not in ('ImageId', 'ClientToken', 'UserData', 'TagSpecifications')})
 
     def test_poll_read_timeout_retries_and_completes(self) -> None:
-        self.fake.read_timeouts = ['list-objects-v2', 'get-object']
+        self.fake.read_timeouts = ['list-objects-v2', 'list-objects-v2', 'get-object', 'get-object']
         self.assertEqual(self.execute()['status'], 'complete')
-        self.assertEqual(sum('list-objects-v2' in command for command in self.fake.commands), 3)
+        self.assertEqual(sum('list-objects-v2' in command for command in self.fake.commands), 5)
         reads = [command[command.index('--key') + 1] for command in self.fake.commands if 'get-object' in command]
         self.assertEqual(reads, ['artifacts/attempt/' + name
-                                for name in ('result.json', 'result.json', 'gate.log')])
+                                for name in ('result.json', 'result.json', 'result.json', 'gate.log')])
         self.assertEqual(len(self.fake.launches), 1)
         self.assertTrue(self.fake.terminated)
 
-    def test_a_successful_second_s3_list_with_a_fresh_log_clears_the_first_error(self) -> None:
+    def test_a_failed_probe_keeps_polling_when_the_regular_list_finds_a_fresh_log(self) -> None:
         self.fake.has_result = False
         started = self.now
         started_next_poll = started + cloud_gate.settings().whole('instance_check_s')
@@ -2984,7 +2988,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 if 'describe-instances' in arguments and not fresh_log:
                     self.fake.log += 'fixture progress\n'
                     fresh_log = True
-                elif 'list-objects-v2' in arguments and not fresh_log:
+                elif '--max-keys' in arguments and not fresh_log:
                     return subprocess.CompletedProcess(list(arguments), 255, '', 'An error occurred (AccessDenied)')
             return self.fake(arguments, **options)
 
@@ -3020,7 +3024,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         failed = 0
         def outage(arguments: list[str]) -> bool:
             nonlocal failed
-            if 'list-objects-v2' not in arguments or failed == 3:
+            if 'list-objects-v2' not in arguments or '--max-keys' in arguments or failed == 3:
                 return False
             failed += 1
             self.fake.has_result = failed == 3
@@ -3050,7 +3054,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         return False
                     if 'describe-instances' in arguments:
                         instance_checks.append(self.now - started)
-                    if operation not in arguments:
+                    if operation not in arguments or '--max-keys' in arguments:
                         return False
                     failed_checks.append(self.now - started)
                     return True
@@ -3058,8 +3062,6 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 with redirect_stdout(StringIO()), mock.patch.object(time, 'monotonic', side_effect=lambda: self.now):
                     outcome = self.outage_worker(outage).execute(self.folder, request, self.deployment)
                 expected_checks = list(range(0, 181, interval))
-                if operation == 'list-objects-v2':
-                    expected_checks.append(180)
                 self.assertEqual(failed_checks, expected_checks)
                 self.assertEqual(instance_checks, list(range(0, 181, 30)))
                 self.assertEqual(outcome['status'], 'machine-lost')
@@ -4012,7 +4014,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             if 'list-objects-v2' in arguments:
                 self.assertEqual(arguments[arguments.index('--prefix') + 1], 'artifacts/attempt/')
                 self.assertEqual(arguments[arguments.index('--bucket') + 1], 'fixture-bucket')
-                polls.setdefault(elapsed, []).append('list-objects-v2')
+                polls.setdefault(elapsed, []).append('result probe' if '--max-keys' in arguments else 'list-objects-v2')
             elif 'get-object' in arguments:
                 polls[elapsed].append(arguments[arguments.index('--key') + 1].rsplit('/', 1)[-1])
             elif 'describe-instances' in arguments and self.fake.launches and not self.fake.terminated:
@@ -4039,12 +4041,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
               mock.patch.object(progress_profile, 'publish_counter', wraps=progress_profile.publish_counter) as publish):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
         self.assertEqual(polls, {
-            0: ['list-objects-v2', 'describe-instances'],
-            2: ['list-objects-v2', 'gate.log'],
-            4: ['list-objects-v2'],
-            6: ['list-objects-v2', 'describe-instances', 'gate.log'],
-            8: ['list-objects-v2'],
-            10: ['list-objects-v2', 'result.json', 'gate.log'],
+            0: ['result probe', 'describe-instances', 'list-objects-v2'],
+            2: ['result probe', 'list-objects-v2', 'gate.log'],
+            4: ['result probe', 'list-objects-v2'],
+            6: ['result probe', 'describe-instances', 'list-objects-v2', 'gate.log'],
+            8: ['result probe', 'list-objects-v2'],
+            10: ['result probe', 'result.json', 'gate.log'],
         })
         started_counter = progress_profile.ProgressCounter('modules', 0, 1)
         finished_counter = progress_profile.ProgressCounter('modules', 1, 1)
@@ -4907,7 +4909,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             reply = self.fake(arguments, **options)
             if ('describe-instances' in arguments and not self.fake.has_result
                     and not self.fake.terminated and self.now - started >= 30):
-                self.assertIn('list-objects-v2', self.fake.commands[-2])
+                self.assertIn('--max-keys', self.fake.commands[-2])
                 self.fake.has_result = True
                 self.advance(2)
             if 'terminate-instances' in arguments:
@@ -4933,7 +4935,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             if 'list-objects-v2' in arguments:
                 self.fake.has_result = elapsed >= 602
             reply = self.fake(arguments, **options)
-            if 'list-objects-v2' in arguments and elapsed == 599.25:
+            if 'list-objects-v2' in arguments and '--max-keys' not in arguments and elapsed == 599.25:
                 self.advance(1.7)
             return reply
 
@@ -5003,7 +5005,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.now += seconds
             elapsed = self.now - started
             if elapsed < 60:
-                self.fake.read_timeouts = ['list-objects-v2']
+                self.fake.read_timeouts = ['list-objects-v2', 'list-objects-v2']
             elif elapsed >= 70:
                 self.fake.log += 'heartbeat\n'
                 self.fake.has_result = elapsed >= 80
@@ -7393,7 +7395,7 @@ print('200', end='')
                                      {'status': 'box-failed', 'reason': reason})
                 if fakes[0].boot_error:
                     calls = fakes[0].commands
-                    self.assertEqual(sum('list-objects-v2' in call for call in calls), 1)
+                    self.assertEqual(sum('list-objects-v2' in call and '--max-keys' not in call for call in calls), 1)
                     self.assertEqual([call[call.index('--key') + 1] for call in calls if 'get-object' in call],
                                      [f'artifacts/{folders[0].name}/{name}' for name in ('boot-error.json', 'gate.log')])
                     self.assertEqual((folders[0] / 'gate.log').read_text(), fakes[0].log)
