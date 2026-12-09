@@ -52,6 +52,31 @@ Herdr upkeep handles producer recovery, layout saves and detection rules.
 It reads its interval and process limit from `config/herdr_upkeep.conf`.
 Neither job collects recovery snapshots or a desktop session note.
 
+## Weekly forecast log
+
+The notes part passes its saved account status to `scripts/accounts/forecast_log.py` before the fault watch runs.
+The first notes pass in each UTC hour records one `forecast` row per account.
+The row records the weekly percent left, the read time, the usage rate, the reset time and the predicted empty time.
+The recorder uses the same reading and usage rate as the Accounts page.
+An unavailable value is `null`.
+
+The recorder compares the saved weekly reading with the last reading it sampled for that account.
+Only a newer reading can add an event.
+
+1. `empty` marks the first weekly reading at zero in an episode. It uses the time of that reading.
+2. `reset` marks a refill of at least one percentage point or a later boundary after the prior boundary passes.
+   It uses the prior boundary when the new boundary confirms a reset. Otherwise it uses the refill read time.
+3. `roles` records effective assignments using the role fallback rules. It uses the journal move time or the confirmed restoration time.
+
+`~/.local/state/accounts/forecast_log.jsonl` stores all timestamps in UTC.
+The first pass each UTC day removes rows older than `forecast_log.retention_days`.
+The default is 35 days.
+Other passes read from the end of the log and append new rows.
+The recorder skips invalid JSON rows when it reads the log.
+The last complete `state` row records each account's last weekly reading and the progress of the role events.
+The recorder stores account labels and role names. It makes no new account request.
+A file or data error prints one diagnostic. It leaves the result of the notes part unchanged.
+
 ## Producer folder sizes
 
 `Part.FOLDER_SIZE` checks active producers' recorded folders below `producer_folder_root`.
