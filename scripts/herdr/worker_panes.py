@@ -1545,7 +1545,7 @@ def can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, *,
             completion = _completed_turn(worker.row, state.dispatch_id)
     elif state is ReleasedWorkerPass.ENDED:
         passed = worker_pass(worker.row, directory)
-        if passed.get("status") == "canceled":
+        if passed.get("status") in ("canceled", "interrupted"):
             if isinstance(worker, OpenWorker) and not worker.status.idle:
                 return Kept(f"agent state is {worker.status.value}")
             return CloseAllowed()
