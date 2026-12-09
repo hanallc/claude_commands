@@ -3177,7 +3177,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertNotIn(b"generation", stale.body)
         item, = the_list.records(keeper.id)
         self.assertEqual((item.owner, item.producer, item.unit), (unit.id, producer.id, unit.name))
-        self.assertIs(item.requested_by, the_list.RequestedBy.NATE)
+        self.assertEqual(item.requested_by, caller.id)
         self.assertIn(caller.name, "\n".join(event.source for event in item.log))
         author = cast(dict[str, object], json.loads((self.submission_draft_folder(draft) / "list-filing.json").read_text()))
         self.assertEqual(author["author"], caller.id)
@@ -7786,6 +7786,7 @@ addEventListener('DOMContentLoaded', async () => {
 
             def add_after_intervening_item(keeper: staff.StaffId, title: str, *, owner: the_list.ItemOwner,
                                           source: str, changes: the_list.ItemChanges,
+                                          requested_by: the_list.ListRequester,
                                           new_item_draft_id: review_submissions.ListDraftOrigin,
                                           assignee_copy: the_list.ScheduledAssigneeCopy | the_list.NoScheduledAssigneeCopy,
                                           before_save: Callable[[int], None] | None) -> the_list.ListItem:
@@ -7793,6 +7794,7 @@ addEventListener('DOMContentLoaded', async () => {
                     other = add(keeper, "Intervening item", owner=owner, source=source, changes={})
                     intervening.append(other.id)
                 return add(keeper, title, owner=owner, source=source, changes=changes,
+                           requested_by=requested_by,
                            new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save)
 
             with self.subTest(allocation="intervening item"):
