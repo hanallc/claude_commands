@@ -433,10 +433,6 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 .row-heading { display: flex; min-width: 0; gap: 4px; align-items: baseline; line-height: var(--row-line); }
 .row-label .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-label .owner { color: var(--ink-2); }
-.row-label:has(> .row-item) { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 4px; }
-.row-label > .row-item { grid-area: 2 / 1; color: var(--ink-2); font-size: 0.75rem; white-space: nowrap; }
-.row-label:has(> .row-item) > .owner { grid-area: 2 / 2; }
-.row-label > :is(.row-heading, .wait-note) { grid-column: 1 / -1; }
 /* A small line never wraps, such as the job start of a CI row. In a pane too narrow for it, it ends in an ellipsis,
    and the row hover gives the full text. */
 .row-label :is(.owner, .wait-note), .wrow.trial-wait > .wait-note { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -2630,12 +2626,10 @@ function unitName(text) {
   return globalThis.staffNames?.unit(text) ?? esc(text);
 }
 // A row starts with its unit, or else with its owner in its staff color (plain ink when the owner has no staff entry).
-function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = "", item},
+function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = ""},
                   note = "", waitReason = "", candidateReasons = "") {
-  const itemText = item && (item.source === "MISSING" ? "no item" : item.item || "no item");
   return `<span class="row-label"><span class="row-heading"><span class="name">${unit ? unitName(unit) : staffName(name)}${esc(nameSuffix)}</span></span>` +
     `<span class="owner">${owner ? staffName(owner) : esc(failureNote)}</span>` +
-    (itemText ? `<span class="row-item">${esc(itemText)}</span>` : "") +
     (waitReason ? `<span class="wait-note" data-inline-wait-reason="">${esc(waitReason)}</span>` : "") +
     candidateReasons.split("\n").filter(Boolean).map(line => `<span class="wait-note" data-candidate-reasons="">${esc(line)}</span>`).join("") +
     (note ? `<span class="wait-note">${esc(note)}</span>` : "") + '</span>';
@@ -4629,7 +4623,7 @@ function renderWalk(d) {
     const memoryNote = !recorded(r.used) ? unsampledState(r) : "";
     const trialWait = r.trial_wait?.text || "";
     const rowClass = r.kind === "cloud" ? " cloud-work" : trialWait ? " trial-wait" : "";
-    return `<div class="wrow${rowClass}" data-tip="row:${r.key}" data-run="${r.key}" data-motion-key="${r.run_key ?? r.key}">${rowLabel({...labels, item: r.item})}` +
+    return `<div class="wrow${rowClass}" data-tip="row:${r.key}" data-run="${r.key}" data-motion-key="${r.run_key ?? r.key}">${rowLabel(labels)}` +
       (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, memoryNote)) +
       (trialWait ? `<span class="wait-note">${esc(trialWait)}</span>` : "") + `</div>`;
   });
@@ -4676,7 +4670,7 @@ function renderWalk(d) {
     const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
     const candidateReasons = w.wait_lines?.join("\n") || w.candidate_reasons || "";
     const reason = showReason && !w.wait_lines && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
-    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel({...labels, item: w.item}, note, reason, candidateReasons)}` +
+    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason, candidateReasons)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
   });
@@ -4931,9 +4925,7 @@ function fitWalkDetails(reading) {
   const roomWidth = context.measureText(`Free ${room.text}`).width + 8;
   const textWidth = Math.ceil(Math.max(roomWidth, ...labels.map(([label, text, handle]) => {
     context.font = canvasFont(label);
-    const item = label.matches(".owner") ? label.nextElementSibling : null;
-    const itemWidth = item?.matches(".row-item") ? context.measureText(item.textContent).width + (text ? 4 : 0) : 0;
-    return context.measureText(text).width + itemWidth + handle;
+    return context.measureText(text).width + handle;
   }))) + 1;
   const rem = parseFloat(getComputedStyle(root).fontSize);
   // Keep extra Step width proportional to the panel so the cap can move beside the table.

@@ -402,25 +402,26 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 - JSON of `merge_group` (key absent when the row is not a merge group; never an empty array):
   `{"id": "g-…", "subset": "g-…/s3", "changes": 7, "active": 4, "merged": 2, "sent_back": 1, "pending": 4, "members": [{"item": "L2467", "title": "…", "commit": "…", "outcome": "pending"}]}`.
 - Source: the group record (read only) and `land_runs.LandRecord` (:28), which gains `group_id`. Child build and test rows of a test run carry `subset` and their member item (Phase 7).
-- Tooltip (`stepTooltip`, `memory_live.html:2879`): "Merge group of N changes"; during a bisect "Bisecting A of N changes: M merged, R sent back".
+- The feed gives the tooltip data. The tooltip text on the page moves to Phase 9, because the Builds page stays as it is until nate approves the List 2626 mockups (dwight, Dec 9).
+- Close the Phase 7 open minor: when all three standing keys are set, the admission service refuses a direct build request without an item. A hand-made path still records `MISSING` while a key is unset. Add a test for each case.
 
 **Files:**
 - `scripts/production/land_runs.py` — `group_id`.
 - `scripts/build_queue/memory_feed.py` — `merge_group`.
-- `scripts/build_queue/memory_live.html` — tooltip text only.
+- `scripts/build_queue/admission_service.py` — the refusal of a direct request without an item.
 - `scripts/build_queue/test_memory_feed.py` — `merge_group` JSON for a waiting group, a running bisect, a finished group; a row without a group has no key; memory grouping unchanged.
-- `scripts/build_queue/test_memory_hover.py` — tooltip text.
+- `scripts/build_queue/test_admission_records.py` — the refusal with all three keys set, and `MISSING` with a key unset.
 
 **Workers:** 2 writers + 1 tester.
-- `impl` — `scripts/build_queue/memory_feed.py`, `scripts/build_queue/memory_live.html`.
-- `impl2` — `scripts/production/land_runs.py`.
+- `impl` — `scripts/build_queue/memory_feed.py`.
+- `impl2` — `scripts/production/land_runs.py`, `scripts/build_queue/admission_service.py`.
 - `test` — opens as `test`; writes the cases in the two test modules.
 
 **State:** `land_results.jsonl` rows gain `group_id`.
 
 **Constraints from prior phases:** Phase 2: group record counts, `group_id`, `subset_id`. Phase 6: claimed rows carry `claimed_by`. Phase 7: rows carry `item: ItemRef`.
 
-**Acceptance gate:** `test_memory_feed.py`, `test_memory_hover.py` and `test_land_runs.py` pass through the queued test command; `basedpyright` reports 0/0/0.
+**Acceptance gate:** `test_memory_feed.py`, `test_admission_records.py` and `test_land_runs.py` pass through the queued test command; `basedpyright` reports 0/0/0.
 
 ### Phase 9 — Builds page group icon, group table and item overlay  · status: todo
 **Depends on:** Phase 8; nate's approval of the three List 2626 mockups. Owner: builds under List 2626, unless sdlc gives it to code-off.
@@ -432,12 +433,15 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 **Spec:**
 - nate's words: "click on one to get the standard overlay of hte item that we escape out of back tot he queue".
 - Build exactly the approved mockups of List 2626: the icon (waiting and running), the table, and the item overlay from the table. Copy their sizes, colors and text into this Spec when nate approves them. Do not dispatch before that. The mockups show the one-Escape return.
+- Each running and waiting row shows its List item under the owner, or "no item" when the item is `MISSING` (moved from Phase 7; the feed already gives `item`).
+- The step tooltip says "Merge group of N changes"; during a bisect "Bisecting A of N changes: M merged, R sent back" (moved from Phase 8).
 - The table: one row per `merge_group.members` entry: item number, short title and outcome. During a bisect, the table header says "Bisecting A of N changes".
 - A table row is an item link with `ItemLinkTarget.review_dialog` (`item_links.py:111`) and opens `LIST_ITEM_DIALOG` (`page_frame.py:1026`). Opening it closes the table.
 - One Escape in the item overlay closes it and returns focus to the merge row's icon in the queue. Escape in the table also returns to the icon. A feed refresh keeps the open table or overlay and the focus.
 
 **Files:**
-- `scripts/build_queue/memory_live.html` — icon, table dialog, item link wiring.
+- `scripts/build_queue/memory_live.html` — row item text, step tooltip, icon, table dialog, item link wiring.
+- `scripts/build_queue/test_memory_hover.py` — the row item text and the tooltip text.
 - `scripts/build_queue/test_memory_feed.py` — browser proof: open the icon, click a table row, one Escape returns focus to the icon in the queue; refresh with the table open.
 
 **Workers:** 1 writer + 1 tester; one page file.
@@ -446,6 +450,6 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 **State:** none.
 
-**Constraints from prior phases:** Phase 8: rows carry `merge_group`; the tooltip text exists.
+**Constraints from prior phases:** Phase 7: rows carry `item`. Phase 8: rows carry `merge_group`; the feed gives the tooltip data.
 
 **Acceptance gate:** `test_memory_feed.py` passes through the queued test command; a dark desktop proof picture matches the approved mockups.
