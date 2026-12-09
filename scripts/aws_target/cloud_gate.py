@@ -434,6 +434,12 @@ def instance_state_reason(instance: dict[str, object]) -> str:
     return code if isinstance(code, str) else ''
 
 
+def instance_stop_reason(instance: dict[str, object]) -> str:
+    reason = ledger.mapping(instance.get('StateReason', {}))
+    detail = ': '.join(ledger.text(reason, key) for key in ('Code', 'Message') if reason.get(key))
+    return 'The instance stopped without a final result' + (f' ({detail})' if detail else '')
+
+
 def runtime_observation(row: dict[str, object], at: int, *,
                         state_field: str = 'State') -> ledger.GateRuntimeObservation | None:
     fields = row.get(state_field)
@@ -495,6 +501,11 @@ def _saved_gate_job(record: dict[str, object]) -> StepJob | GateJobNotRecorded:
 
 def append_launch(directory: Path, row: dict[str, object], *, gate_job: StepJob | GateJobNotRecorded) -> None:
     """Append one launch event with the queue's job record."""
+    _ = write_launch_row(directory, row, gate_job=gate_job)
+
+
+def write_launch_row(directory: Path, row: dict[str, object], *, gate_job: StepJob | GateJobNotRecorded) -> bool:
+    """Write a launch row. Return False for a duplicate Spot cooldown."""
     journal = 'cpu-gate-trial-launches.jsonl' if row.get('mode') == CPU_TRIAL_MODE else 'cloud-gate-launches.jsonl'
     path = directory / journal
     directory.mkdir(parents=True, exist_ok=True)
@@ -503,9 +514,10 @@ def append_launch(directory: Path, row: dict[str, object], *, gate_job: StepJob 
             result = run_cost.SPOT_INTERRUPTED_RESULT.encode()
             for event in store.streamed_rows(path, lambda line: result in line):
                 if event.get('result') == run_cost.SPOT_INTERRUPTED_RESULT and event.get('attempt') == row['attempt']:
-                    return
+                    return False
         with store.locked_append(path) as handle:
             store.append_locked(handle, {**row, 'gate_job': snapshot_codec.snapshot_value(gate_job)})
+    return True
 
 
 class _GateAttemptCliTimings:
@@ -561,9 +573,9 @@ class _GateAttemptCliTimings:
         if steps:
             row[ledger.GATE_LOCAL_STEPS_FIELD] = [
                 {'name': step.name, 'started_at': step.started_at, 'ended_at': step.ended_at} for step in steps]
-        append_launch(self.directory, row, gate_job=self.gate_job)
-        del self._pending[:len(calls)]
-        del self._steps[:len(steps)]
+        if write_launch_row(self.directory, row, gate_job=self.gate_job):
+            del self._pending[:len(calls)]
+            del self._steps[:len(steps)]
 
 
 @dataclass(frozen=True)
@@ -806,6 +818,7 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
         if isinstance(reservation.state, (ledger.GateAbsent, ledger.GateTerminated)):
             continue
         if isinstance(reservation.cleanup, ledger.GateCleanupPending):
+            worker.record_spot_cooldown(reservation.attempt, reservation.owner, reservation.termination_reason_code)
             boxes.append(GateTermination(reservation.attempt, reservation.cleanup.targets, reservation.owner))
             continue
         try:
@@ -2065,18 +2078,21 @@ class GateWorker:
                                 fill_launch_time(launch_path, launch, launch_time)
                             if observation := runtime_observation(observed, int(self.clock())):
                                 record_gate_runtime(self.book, attempt, instance, observation)
+                                if observation.reason_code in SPOT_INTERRUPTION_CODES:
+                                    interruption_code = observation.reason_code
+                                    self.record_spot_cooldown(attempt, owner, interruption_code)
+                                    stop_reason = instance_stop_reason(observed)
                             if state not in ('pending', 'running'):
                                 reply = regional_api.call('describe-instances', '--instance-ids', instance)
                                 stopped, _ = gate_instance(reply, instance)
                                 if observation := runtime_observation(stopped, int(self.clock())):
                                     record_gate_runtime(self.book, attempt, instance, observation)
-                                reason = ledger.mapping(stopped.get('StateReason', {}))
-                                stop_code = str(reason.get('Code', ''))
-                                if stop_code in SPOT_INTERRUPTION_CODES:
-                                    interruption_code = stop_code
-                                    self.record_spot_cooldown(attempt, owner, stop_code)
-                                detail = ': '.join(ledger.text(reason, key) for key in ('Code', 'Message') if reason.get(key))
-                                stop_reason = 'The instance stopped without a final result' + (f' ({detail})' if detail else '')
+                                if not stop_reason:
+                                    stop_code = instance_state_reason(stopped)
+                                    if stop_code in SPOT_INTERRUPTION_CODES:
+                                        interruption_code = stop_code
+                                        self.record_spot_cooldown(attempt, owner, stop_code)
+                                    stop_reason = instance_stop_reason(stopped)
                             ec2_outage.reset()
                         except subprocess.TimeoutExpired:
                             pass
@@ -2163,7 +2179,7 @@ class GateWorker:
                         transfer_error = error
                     if expired:
                         break
-                    if ec2_error is not None:
+                    if ec2_error is not None and not interruption_code:
                         raise ec2_error
                     if stop_reason:
                         if notice_code:
