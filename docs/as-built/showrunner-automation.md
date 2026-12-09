@@ -252,7 +252,8 @@ Use `/set_model` to update a role's live sessions during a turn or while idle.
 Otherwise, the showrunner starts single and batch merges with `detached_runs.py start --session-dir "<STATE_DIR>"`.
 The showrunner also uses this start command for child handoffs.
 The run continues across an account move. Stop the run with `detached_runs.py stop --reason "<why>" <record>`.
-`--as-built` merges a unit's closing documentation commit without tests or a review-ledger row.
+`--as-built` merges a unit's closing documentation commit without a review-ledger row.
+The docs-only rule determines when this commit runs the gate.
 It requires an earlier code checkpoint merge for that phase.
 It accepts only `.md` paths and requires a change to or deletion of the unit's plan.
 Its subject is `Merge <unit> phase <N> as-built (<short>) into <branch>`.
@@ -348,12 +349,20 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   3. *conflicts*: `merge-tree --write-tree --name-only` exit 1 is held, asking the unit to merge the merge branch and send a new hash.
   4. *other units*: overlap of this change's paths with each other unit's branch diff and its worktree's `status --short`, printed as data, never a stop.
   5. *merge*: `<scratch>/merge_<short>.msg` (subject `Merge <unit> phase <N>[ shrink] (<short>) into <merge branch>`, body `--delivers` or `Phase plan shrink.`, then trailers), `merge --no-ff -q -F`.
-  6. *test*: `prepare_checkpoint` merges `origin/main` before test selection.
-     For a docs-only checkpoint, the merge skips the tests and reports the number of changed paths.
-     Git compares the exact checkpoint to its merge base with the destination before the checkpoint merge.
-     The docs-only rule requires every changed path to be a regular Markdown file under `docs/` or a `README.md`. No `*test*.py` file in the checkpoint or the destination may name the path. Any other file brings back the tests.
-     Git checks both paths in a rename. A batch skips tests when every checkpoint meets this rule.
-     Main changes that join the merge do not affect this decision. The push and promotion checks still apply.
+  6. *test*: The merge classifies each checkpoint before it checks for the gate executable.
+     Git compares the checkpoint with its merge base with the destination.
+     Each changed path must be a regular Markdown file under `docs/` or a `README.md`.
+     No `*test*.py` file in the checkpoint or destination can name the path.
+     Git checks both paths in a rename.
+     Shrink, as-built, and child hand-off checkpoints use the same rule.
+     A batch skips the gate when every checkpoint meets the rule.
+     The merge reports the number of changed Markdown files.
+     It runs the role terms audit and model name scan directly in the prepared checkout.
+     The role terms audit uses `scripts/production/role_terms.toml` when the repository has that file.
+     The model name scan uses `scripts/agents/test_no_old_model_names.py`.
+     The scans require no queue admission. A scan failure stops publication.
+     Main changes do not affect gate selection.
+     Run the scans once per tree, including a new tree from a main merge or validation fix.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
      Packages run through `verify.sh test`, and changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.
@@ -375,7 +384,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A remaining `$VAR` or an unavailable executable refuses the command by name.
      Output enters `<scratch>/merge_<short>_test.log` with `<name>_EXIT=<rc>` lines.
      A command that cannot start has exit 127.
-     A shrink runs no tests.
+     A retry reuses a green result for the same commit if the gate included all required closing checkpoints.
+     If the gate executable is missing, the batch records a test failure for each row.
   7. *red*: run each failed command once alone.
      A gate rerun uses `copies.py run` with the same commit.
      If every nextest `FAIL` row names a Known flaky test, run only those tests again.

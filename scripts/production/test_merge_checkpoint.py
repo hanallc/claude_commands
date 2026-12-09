@@ -39,11 +39,13 @@ from scripts.production import production_doc
 
 from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, scratch
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.test_names import NAMES_TOML
 from scripts.lint.memory_test_support import write_config_fixture
 
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, REAL_MERGE_TESTS, STARTED, STUB, TRIAL, MergeCheckpointFixture, configure_test_environment,
 )
+from scripts.production.test_roles_audit import WORKER_TERMS
 
 MAC_RECOVERY = ("{ [ ! -f scripts/lib/waiting_rows.py ] || "
                 + "scripts/lib/py scripts/lib/waiting_rows.py fast-forward HEAD; }")
@@ -651,8 +653,8 @@ done
                                   result.process.stdout)
                 else:
                     self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
-                    # The main change is docs/main.md, so every changed path is a document.
                     self.assertIn("test: skipped — docs-only", result.process.stdout)
+                    self.assertIn("Markdown scans: ok — model name scan", result.process.stdout)
                     tree = self.git("ls-tree", "-r", "--name-only", "HEAD")
                     self.assertIn("docs/as-built/alpha.md", tree)
                     self.assertNotIn("docs/plans/alpha.md", tree)
@@ -1684,7 +1686,7 @@ raise SystemExit(1)
 
     def test_docs_only_checkpoint_pushes_and_promotes_without_tests(self) -> None:
         self.promotions = str(self.promote)
-        self.production_doc()
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
         _ = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
         _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
         checkpoint = self.checkpoint("docs/accounts.md", "# Accounts\n")
@@ -1694,7 +1696,8 @@ raise SystemExit(1)
 
         output = result.process.stdout
         self.assertEqual(result.process.returncode, 0, output + result.process.stderr)
-        self.assertEqual(output.count("test: skipped — docs-only (3 Markdown paths no test names)"), 1)
+        self.assertEqual(output.count("test: skipped — docs-only (3 Markdown files)"), 1)
+        self.assertEqual(output.count("Markdown scans: ok — model name scan"), 1)
         self.assertEqual(self.events("checkpoint-test"), [])
         self.assertEqual(self.events("verify.sh"), [])
         self.assertIn("tests skipped for docs-only checkpoint", self.log.read_text())
@@ -1712,6 +1715,132 @@ raise SystemExit(1)
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
         self.assertEqual(self.events("checkpoint-test"), [[]])
         self.assertNotIn("test: skipped", result.process.stdout)
+
+    def add_markdown_scan_policy(self) -> None:
+        _ = self.checkpoint("config/names.toml", NAMES_TOML, push=False)
+        policy = self.checkpoint("scripts/production/role_terms.toml", WORKER_TERMS, push=False)
+        _ = self.git("merge", "--ff-only", policy)
+        _ = self.git("push", "origin", "production", "production:main")
+
+    def test_accounts_markdown_runs_both_scans_without_merge_tests(self) -> None:
+        self.add_markdown_scan_policy()
+        checkpoint = self.checkpoint("docs/accounts.md", "# Accounts\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertIn("test: skipped — docs-only (1 Markdown file)", result.process.stdout)
+        self.assertIn("Markdown scans: ok — role terms audit and model name scan", result.process.stdout)
+
+    def test_docs_only_checkpoint_stops_when_the_role_terms_audit_fails(self) -> None:
+        self.add_markdown_scan_policy()
+        published = self.git("rev-parse", "production", cwd=self.origin)
+        checkpoint = self.checkpoint("docs/accounts.md", "Dispatch Codex " + "seats.\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 1, result.process.stdout + result.process.stderr)
+        self.assertIn("red: failed — role terms audit: docs/accounts.md:1:", result.process.stdout)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+
+    def test_docs_only_checkpoint_scans_the_tree_after_main_settings_move(self) -> None:
+        self.add_markdown_scan_policy()
+        published = self.git("rev-parse", "production", cwd=self.origin)
+        checkpoint = self.checkpoint("docs/accounts.md", "Ask a worker for help.\n")
+        names = NAMES_TOML.replace('worker = ["worker"]', 'worker = ["helper", "worker"]')
+        scan = cast("Callable[[Path], None] | None", getattr(merge_checkpoint, "scan_markdown", None))
+        scanned: list[str] = []
+
+        def scan_then_move_main(checkout: Path) -> None:
+            scanned.append(self.git("rev-parse", "HEAD^{tree}", cwd=checkout))
+            assert scan is not None
+            scan(checkout)
+            _ = self.push_main_change("config/names.toml", names, "tune(names): rename the worker role")
+
+        with mock.patch.object(merge_checkpoint, "scan_markdown", side_effect=scan_then_move_main, create=True):
+            result = self.run_checkpoint(checkpoint)
+
+        output = result.process.stdout
+        self.assertEqual(result.process.returncode, 1, output + result.process.stderr)
+        self.assertEqual(len(set(scanned)), 2)
+        self.assertEqual(output.count("Markdown scans: ok — role terms audit and model name scan"), 1)
+        self.assertIn("red: failed — role terms audit: docs/accounts.md:1: retired 'worker'", output)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+
+    def test_docs_only_handoff_scans_with_a_missing_merge_test_program(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
+        _ = self.child_production()
+        checkpoint = self.checkpoint("docs/accounts.md", "# Accounts\n")
+
+        result = self.run_handoff(checkpoint)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("test: skipped — docs-only (1 Markdown file)", result.stdout)
+        self.assertEqual(result.stdout.count("Markdown scans: ok — model name scan"), 1)
+        self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), checkpoint)
+
+    def test_docs_only_checkpoint_scans_the_tree_after_a_validation_fix(self) -> None:
+        self.push = "validate_and_push"
+        self.production_doc()
+        published = self.git("rev-parse", "production", cwd=self.origin)
+        checkpoint = self.checkpoint("docs/accounts.md", "# Accounts\n")
+        self.executable(self.bin / "validate_and_push.sh", STUB + '''
+import subprocess
+assert "--validate-only" in args
+Path("docs/accounts.md").write_text("Use /ag" + "ent.\\n")
+subprocess.run(["git", "commit", "-am", "Apply a validation fix"], check=True, timeout=TEST_HANG_GUARD_SECS)
+''')
+
+        result = self.run_checkpoint(checkpoint)
+
+        output = result.process.stdout
+        self.assertEqual(result.process.returncode, 1, output + result.process.stderr)
+        self.assertEqual(output.count("Markdown scans: ok — model name scan"), 1)
+        self.assertIn("red: failed — model name scan: docs/accounts.md:1:", output)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+
+    def add_plan_reader(self) -> None:
+        fixture = self.checkpoint("scripts/test_plan.py", 'PLAN = "docs/plans/sdlc-phases-design.md"\n', push=False)
+        _ = self.git("merge", "--ff-only", fixture)
+        _ = self.git("push", "origin", "production", "production:main")
+
+    def test_a_shrink_of_a_plan_that_a_test_reads_runs_merge_tests(self) -> None:
+        self.add_plan_reader()
+        checkpoint = self.checkpoint("docs/plans/sdlc-phases-design.md", "# Updated design\n",
+                                     subject="shrink(sdlc-phases-design): phase 2 — Complete the phase")
+
+        result = self.run_checkpoint(checkpoint, "--shrink", review=False)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        self.assertNotIn("test: skipped", result.process.stdout)
+
+    def test_a_shrink_retry_publishes_the_tested_commit_without_running_tests_again(self) -> None:
+        self.add_plan_reader()
+        published = self.git("rev-parse", "production", cwd=self.origin)
+        checkpoint = self.checkpoint("docs/plans/sdlc-phases-design.md", "# Updated design\n",
+                                     subject="shrink(sdlc-phases-design): phase 2 — Complete the phase")
+        hook = self.origin / "hooks/pre-receive"
+        self.executable(hook, "#!/bin/sh\nexit 1\n")
+
+        failed = self.run_checkpoint(checkpoint, "--shrink", review=False).process
+
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertIn("push: failed", failed.stdout)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+        tested = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        hook.unlink()
+
+        retry = self.run_checkpoint(checkpoint, "--shrink", review=False).process
+
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn(f"test: ok — a test run ended green on {tested}", retry.stdout)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tested)
 
     def test_python_path_in_plan_folder_runs_merge_tests(self) -> None:
         _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")

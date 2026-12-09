@@ -1009,20 +1009,112 @@ raise SystemExit(1)
         self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), commit)
 
     def test_docs_only_batch_pushes_without_tests(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
         alpha = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
-        beta = self.beta_checkpoint("docs/as-built/beta.md", "# As built\n")
+        beta = self.beta_checkpoint("doc/README.md", "# As built\n")
         main = self.push_main_change("scripts/main.py", "VALUE = 1\n")
         rows = [self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)]
 
         result = self.land_batch(rows)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout.count("test: skipped — docs-only (2 Markdown paths no test names)"), 1)
+        self.assertEqual(result.stdout.count("test: skipped — docs-only (2 Markdown files)"), 1)
+        self.assertEqual(result.stdout.count("Markdown scans: ok — model name scan"), 1)
         self.assertEqual(self.events("checkpoint-test"), [])
         tip = self.git("rev-parse", "production", cwd=self.origin)
         for commit in (alpha, beta, main):
             self.assertEqual(self.git("merge-base", commit, tip), commit)
         self.assertFalse(self.batch_record().exists())
+
+    def test_docs_only_batch_stops_when_the_model_name_scan_fails(self) -> None:
+        published = self.git("rev-parse", "production", cwd=self.origin)
+        alpha = self.checkpoint("docs/accounts.md", "# Accounts\n")
+        beta = self.beta_checkpoint("doc/README.md", "Use /ag" + "ent.\n")
+
+        result = self.land_batch([self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)])
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("red: failed — model name scan: doc/README.md:1:", result.stdout)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+
+    def test_a_missing_batch_test_program_records_a_failure_for_each_row(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
+        published = self.git("rev-parse", "production", cwd=self.origin)
+        alpha = self.checkpoint()
+        beta = self.beta_checkpoint("src/beta.txt", "Beta change\n")
+
+        result = self.land_batch([self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)])
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("test: failed — Merge tests entry `missing-checkpoint-gate`", result.stdout)
+        self.assertIn("send alpha:", result.stdout)
+        self.assertIn("send beta:", result.stdout)
+        with patch.dict("os.environ", self.env):
+            records = land_runs.last_results()
+        for checkpoint in (alpha, beta):
+            record = records[checkpoint]
+            self.assertEqual((record["landed"], record["step"], record["state"]), (False, "test", "failed"))
+            self.assertIn("missing-checkpoint-gate", record["detail"])
+        self.assertFalse(self.batch_record().exists())
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+
+    def test_a_batch_retry_reuses_green_only_if_the_record_includes_the_shrink_tests(self) -> None:
+        for legacy in self.batch_cases((False, True)):
+            with self.subTest(legacy=legacy):
+                fixture = self.checkpoint("scripts/test_plan.py",
+                                          'PLAN = "docs/plans/sdlc-phases-design.md"\n', push=False)
+                _ = self.git("merge", "--ff-only", fixture)
+                _ = self.git("push", "origin", "production", "production:main")
+                published = self.git("rev-parse", "production", cwd=self.origin)
+                alpha = self.checkpoint("docs/plans/sdlc-phases-design.md", "# Updated design\n",
+                                        subject="shrink(sdlc-phases-design): phase 2 — Complete the phase")
+                beta = self.beta_checkpoint("src/beta.txt", "Beta change\n")
+                rows = [self.batch_line("alpha", "2", alpha, "--shrink"), self.batch_line("beta", "2", beta)]
+                hook = self.origin / "hooks/pre-receive"
+                self.executable(hook, "#!/bin/sh\nexit 1\n")
+
+                failed = self.land_batch(rows)
+
+                self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+                self.assertIn("push: failed", failed.stdout)
+                self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+                self.assertEqual(self.events("checkpoint-test"), [[]])
+                tested = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
+                hook.unlink()
+                if legacy:
+                    record = self.batch_record()
+                    saved = record.read_text(encoding="utf-8")
+                    _ = record.write_text(saved.replace(f"green\t{tested}\tclosing-tests\n", f"green\t{tested}\n"),
+                                          encoding="utf-8")
+
+                retry = self.land_batch(rows)
+
+                self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                if legacy:
+                    self.assertIn("batch: restart", retry.stdout)
+                    self.assertEqual(self.events("checkpoint-test"), [[], []])
+                else:
+                    self.assertIn(f"test: ok — a batch test run ended green on {tested}", retry.stdout)
+                    self.assertEqual(self.events("checkpoint-test"), [[]])
+                    self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tested)
+                self.assertFalse(self.batch_record().exists())
+
+    def test_as_built_batch_with_a_markdown_symlink_runs_merge_tests(self) -> None:
+        path = "docs/as-built/alpha.md"
+        link = self.unit / path
+        link.parent.mkdir(parents=True)
+        link.symlink_to("../../README.md")
+        _ = self.git("add", path, cwd=self.unit)
+        _ = self.git("commit", "-m", "docs(alpha): as-built", cwd=self.unit)
+        alpha = self.git("rev-parse", "HEAD", cwd=self.unit)
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+
+        result = self.land_batch([self.batch_line("alpha", "2", alpha, "--as-built")])
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        self.assertNotIn("test: skipped", result.stdout)
 
     def test_a_stale_batch_with_a_pruned_checkpoint_allows_new_rows(self) -> None:
         tree = self.git("rev-parse", "HEAD^{tree}")
@@ -1946,7 +2038,7 @@ if "--validate-only" in args:
                 def test_then_move_main(
                         reference: merge_checkpoint.MergeRequest, paths: tuple[str, ...],
                         requests: Iterable[merge_checkpoint.MergeRequest],
-                        paths_for_row: Callable[[merge_checkpoint.MergeRequest], tuple[str, ...]],
+                        paths_for_row: Callable[[merge_checkpoint.MergeRequest], tuple[str, ...] | None],
                         log: Path, rollback: merge_checkpoint.BatchGateRun,
                 ) -> str:
                     result = test(reference, paths, requests, paths_for_row, log, rollback)
@@ -1974,9 +2066,10 @@ if "--validate-only" in args:
                     signal.raise_signal(signal.SIGTERM)
                     self.fail("SIGTERM did not stop the batch")
 
-                def push_then_stop(request: merge_checkpoint.MergeRequest, log_folder: Path, tested_tip: str) -> str:
+                def push_then_stop(request: merge_checkpoint.MergeRequest, log_folder: Path, tested_tip: str,
+                                   *, markdown: merge_checkpoint.MarkdownScans | None = None) -> str:
                     nonlocal origin_stalled
-                    _ = publish(request, log_folder, tested_tip)
+                    _ = publish(request, log_folder, tested_tip, markdown=markdown)
                     origin_stalled = True
                     if interruption == "confirmed push":
                         self.assertTrue(merge_checkpoint.CHECKPOINT_PUBLISHED.get())
