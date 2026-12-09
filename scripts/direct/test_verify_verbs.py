@@ -59,7 +59,8 @@ class VerifyVerbTests(VerifyLintCacheFixture):
         ])
         self.assertEqual([line.split()[0] for line in flags.splitlines()], [
             "--test", "--name", "--check", "--saved", "--tree",
-            "--filter", "--gpu-tests", "--run-ignored", "--features", "--no-cache", "--attached",
+            "--filter", "--gpu-tests", "--run-ignored", "--features", "--no-cache",
+            "--lib", "--test-harness", "--locked", "--attached",
             "--target", "--macos", "--this-host", "--session-dir",
         ])
 
@@ -75,6 +76,9 @@ class VerifyVerbTests(VerifyLintCacheFixture):
                 self.assertTrue(result.stdout.startswith(f"Usage: verify {command}"), result.stdout)
                 self.assertNotIn("Commands:", result.stdout)
                 self.assertGreater(len(result.stdout.splitlines()), 3)
+                if command == "build":
+                    self.assertIn("verify build <package> (--bin <name> | --lib)", result.stdout)
+                    self.assertIn("--test-harness --release [--locked] [--attached]", result.stdout)
                 for line in result.stdout.splitlines():
                     self.assertLess(len(line), 80, line)
 

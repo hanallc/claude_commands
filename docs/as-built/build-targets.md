@@ -692,6 +692,7 @@ No package selects the whole workspace.
 | --- | --- |
 | `check [<package>]` | Workspace check; a package owns feature names without a slash. |
 | `build [<package>]` | Workspace build; a package owns feature names without a slash. |
+| `build <package> (--bin <name> \| --lib) --test-harness --release [--locked] [--attached]` | Build one release unit-test harness. |
 | `test [<package>] [--test <name>]` | Workspace or package tests; an optional integration target uses `--test`. |
 | `lint [<package>] [--check]` | Workspace judgment and scoped local formatting. |
 | `doc [<package>]` | Workspace rustdoc against staged content. |
@@ -699,6 +700,10 @@ No package selects the whole workspace.
 | `final [<package>] [--saved] [--tree <tree>]` | Workspace check and selected tests, or a saved-pass query. |
 | `test,lint,doc [<package>]` | Run a comma list of `test`, `lint`, and `doc` in the given order. |
 | `check + lint + test hana + test hana_diegetic + doc --macos "Mac-only docs"` | Run a step list in the given order. |
+
+The harness build uses the queue, memory admission, and Cargo token on this Linux host.
+It runs `cargo test --no-run` and prints `binary: <path>` for the one runnable test executable.
+Verify sends Cargo diagnostics to standard error and keeps the step log.
 
 A comma list accepts one optional package and no verb flags. A lone `+` cannot be the package.
 A step list uses a lone `+` between `check`, `test`, `lint`, and `doc` steps.

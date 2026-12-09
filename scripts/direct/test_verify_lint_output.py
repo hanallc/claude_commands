@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 from typing import final
@@ -20,8 +21,9 @@ class InvokeOutputTests(unittest.TestCase):
         source = (SCRIPTS / "lint" / "invoke.sh").read_text(encoding="utf-8")
         return shell_function(source, name)
 
-    def shell(self, script: str, root: Path) -> subprocess.CompletedProcess[str]:
+    def shell(self, script: str, root: Path, **overrides: str) -> subprocess.CompletedProcess[str]:
         environment = {**verify_test_environment(), "HOME": str(root), "TMPDIR": str(root)}
+        environment.update(overrides)
         return subprocess.run(
             ["bash", "-c", script], cwd=root, env=environment,
             capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
@@ -61,6 +63,26 @@ sweep_after_step() { :; }
                     script += f'\nexport PATH="$PWD/bin:$PATH"\nif run_once bash -c "exit {status}"; then result=0; else result=$?; fi\nexit "$result"\n'
                     result = self.shell(script, root)
                     self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+
+    def test_inherited_artifact_path_does_not_capture_ordinary_output(self) -> None:
+        invoke = shlex.quote(str(SCRIPTS / "lint/invoke.sh"))
+        script = f'set -euo pipefail\nsource {invoke}\n' + r'''
+buildlog_exec_with_progress printf 'ordinary\n'
+capture_artifacts() {
+    local BUILD_TEST_ARTIFACTS_FILE="$PWD/captured"
+    buildlog_exec_with_progress printf 'artifact\n'
+}
+capture_artifacts
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inherited = root / "inherited"
+            _ = inherited.write_text("original\n", encoding="utf-8")
+            result = self.shell(script, root, CONF_DIR=str(root), BUILD_TEST_ARTIFACTS_FILE=str(inherited))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(inherited.read_text(encoding="utf-8"), "original\n")
+            self.assertEqual(result.stdout, "ordinary\n")
+            self.assertEqual((root / "captured").read_text(encoding="utf-8"), "artifact\n")
 
     def test_clippy_fix_preserves_extra_lints_and_run_status(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

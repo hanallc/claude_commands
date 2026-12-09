@@ -33,6 +33,9 @@
 #   --run-ignored only   test: run only ignored tests, with optional filters
 #   --features <list>    check, test, doc, build: enable Cargo features
 #   --no-cache           test, lint: ignore saved results
+#   --lib                build --test-harness: select the library
+#   --test-harness       build: compile one release unit-test harness
+#   --locked             build --test-harness: require the current lockfile
 #   --attached           build: stay in the foreground; never detach
 #   --target <name>      select one configured target with producer permission
 #   --macos "<reason>"   require macOS for movable steps
@@ -157,12 +160,17 @@
 # Help build:
 # Usage: verify build [<package>] [--bin <name> | --example <name>]
 #                     [--release] [--features <list>] [--attached]
+#        verify build <package> (--bin <name> | --lib)
+#                     --test-harness --release [--locked] [--attached]
 #
 # Build binaries on an eligible target.
 # Use --macos or --this-host to specify a step requirement.
 # --bin selects one binary. --example selects one example.
 # Enable the example's required features when building an example.
 # --release selects the release profile.
+# --test-harness builds one unit-test executable on this Linux host.
+# --lib selects the library for --test-harness.
+# --locked requires Cargo to use the current lockfile for the harness.
 # Names without a slash in --features belong to the named package.
 # Without a package, pass feature names unchanged.
 # For a debug build, also add workspace.metadata.dev.features.
@@ -1421,7 +1429,8 @@ STEP_COPIES_SCRIPT="$VERIFY_START_DIR/../copies/copies.py"
 # on, in addition to the tree. A change to one of them makes the record stale.
 # fix_return.py places the lint copy, and that place can decide whether lint passes.
 lint_code_files() {
-    LINT_CODE_FILES=("${BASH_SOURCE[0]}" "$BUILD_HELPER_ROOT/lint/invoke.sh"
+    LINT_CODE_FILES=("$BUILD_HELPER_ROOT/lint/cargo_artifacts.py"
+        "${BASH_SOURCE[0]}" "$BUILD_HELPER_ROOT/lint/invoke.sh"
         "$BUILD_HELPER_ROOT/lint/prebuild.py" "$BUILD_HELPER_ROOT/lib/dev_shell.py" "${FIX_RETURN_SCRIPT:-}"
         "${CONF_DIR:-$HOME/.claude/config}/lint.conf")
 }
@@ -1939,9 +1948,9 @@ set_gate_metadata() {
 METADATA_READY=0
 load_metadata() {
     [[ "$METADATA_READY" == 0 ]] || return 0
-    local values features="" kind="" name="" valid=1
+    local values features=""
     local requests=() words=("${ARGS[@]:1}")
-    local package="${ARGS[0]:-}" index word
+    local package="${ARGS[0]:-}" index
     if [[ "${CHECK_UNTESTED_EXAMPLES:-0}" == 1 ]]; then
         requests+=("untested-examples:$EXAMPLE_SCOPE")
     fi
@@ -1966,26 +1975,9 @@ load_metadata() {
             requests+=("test-targets:$package:$features")
             ;;
         build)
-            # Match take_build_args without emitting its usage error early:
-            # the existing member check still wins over malformed arguments.
-            while [[ ${#words[@]} -gt 0 ]]; do
-                word=${words[0]}
-                case "$word" in
-                    --bin|--example)
-                        if [[ -n "$kind" || -z "${words[1]:-}" || "${words[1]:-}" == --* ]]; then
-                            valid=0; break
-                        fi
-                        kind=${word#--}; name=${words[1]}; words=("${words[@]:2}")
-                        ;;
-                    --release) words=("${words[@]:1}") ;;
-                    --features)
-                        if [[ -z "${words[1]:-}" ]]; then valid=0; break; fi
-                        words=("${words[@]:2}")
-                        ;;
-                    *) valid=0; break ;;
-                esac
-            done
-            if [[ "$valid" == 1 ]]; then requests+=("build-targets:$package:$kind:$name"); fi
+            if [[ "$BUILD_OPTIONS_VALID" == 1 && "$BUILD_TEST_HARNESS" == 0 ]]; then
+                requests+=("build-targets:$package:$BUILD_SELECTOR:$BUILD_TARGET_NAME")
+            fi
             ;;
     esac
     if [[ -z "${GATE_METADATA:-}" ]]; then set_gate_metadata || exit 2; fi
@@ -2099,44 +2091,48 @@ merge_dev_features() {
     printf '%s' "$out"
 }
 
-# `build` arguments: at most one of --bin or --example, --release, and
-# --features in any order. An example's required features join the list.
 BUILD_ARGS=()
 BUILD_BINARIES=()
 BUILD_PROFILE_DIR=debug
 BUILD_TARGET_DIR=""
-take_build_args() {
-    local kind="" name="" features="" line words
+BUILD_SELECTOR="" BUILD_TARGET_NAME="" BUILD_FEATURES=""
+BUILD_OPTIONS_VALID=1 BUILD_TEST_HARNESS=0 BUILD_LOCKED=0
+
+parse_build_options() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --bin|--example)
-                if [[ -n "$kind" || -z "${2:-}" || "${2:-}" == --* ]]; then
-                    usage
-                    exit 2
-                fi
-                kind=${1#--}
-                name=$2
+                [[ -z "$BUILD_SELECTOR" && -n "${2:-}" && "$2" != --* ]] || return 2
+                BUILD_SELECTOR=${1#--}
+                BUILD_TARGET_NAME=$2
                 shift 2
                 ;;
-            --release)
-                BUILD_PROFILE_DIR=release
+            --lib)
+                [[ -z "$BUILD_SELECTOR" ]] || return 2
+                BUILD_SELECTOR=lib
                 shift
                 ;;
+            --test-harness) BUILD_TEST_HARNESS=1; shift ;;
+            --locked) BUILD_LOCKED=1; shift ;;
+            --release) BUILD_PROFILE_DIR=release; shift ;;
             --features)
-                if [[ -z "${2:-}" ]]; then
-                    usage
-                    exit 2
-                fi
-                features=$2
+                [[ -n "${2:-}" ]] || return 2
+                BUILD_FEATURES=$2
                 shift 2
                 ;;
-            *)
-                usage
-                exit 2
-                ;;
+            *) return 2 ;;
         esac
     done
-    words="$BUILD_TARGETS"
+    if [[ "$BUILD_TEST_HARNESS" == 1 ]]; then
+        [[ -n "$VERIFY_PACKAGE" && "$BUILD_PROFILE_DIR" == release && -z "$BUILD_FEATURES" &&
+            ( "$BUILD_SELECTOR" == bin || "$BUILD_SELECTOR" == lib ) ]]
+    else
+        [[ "$BUILD_SELECTOR" != lib && "$BUILD_LOCKED" == 0 ]]
+    fi
+}
+
+take_build_args() {
+    local features="$BUILD_FEATURES" line
     while IFS= read -r line; do
         case "$line" in
             "select "*) BUILD_ARGS+=("${line#select }") ;;
@@ -2144,7 +2140,7 @@ take_build_args() {
             "binary "*) BUILD_BINARIES+=("${line#binary }") ;;
             "target "*) BUILD_TARGET_DIR="${line#target }" ;;
         esac
-    done <<< "$words"
+    done <<< "$BUILD_TARGETS"
     if [[ "$BUILD_PROFILE_DIR" == release ]]; then
         BUILD_ARGS+=(--release)
     else
@@ -2152,6 +2148,13 @@ take_build_args() {
     fi
     if [[ -n "$features" ]]; then
         BUILD_ARGS+=(--features "$(qualify_features "$PKG" "$features")")
+    fi
+}
+
+print_binary_path() {
+    printf 'binary: %s\n' "$1"
+    if [[ "${2:-0}" == 1 ]]; then
+        echo "verify.sh: ${1} is in a numbered copy; the next build in that copy can replace it." >&2
     fi
 }
 
@@ -2165,17 +2168,28 @@ print_built_binaries() {
     for binary in "${BUILD_BINARIES[@]}"; do
         path="${target}/${BUILD_PROFILE_DIR}/${binary}"
         if [[ "$STEP_RAN_ON_MAC" == 1 ]]; then
-            printf 'binary: %s:%s/%s/%s\n' "$BUILDLOG_TARGET" "$REMOTE_BUILD_TARGET_DIR" "$BUILD_PROFILE_DIR" "$binary"
+            print_binary_path "$BUILDLOG_TARGET:$REMOTE_BUILD_TARGET_DIR/$BUILD_PROFILE_DIR/$binary"
         elif [[ -x "$path" ]]; then
-            echo "binary: $path"
-            if [[ "$copy" == 1 ]]; then
-                echo "verify.sh: ${path} is in a numbered copy; the next build in that copy can replace it." >&2
-            fi
+            print_binary_path "$path" "$copy"
         else
             echo "verify.sh: cargo build passed but made no ${path}" >&2
             exit 1
         fi
     done
+}
+
+run_test_harness() {
+    local path copy=0 BUILD_TEST_ARTIFACTS_FILE
+    local -a command=(cargo test --no-run --release -p "$PKG" "--$BUILD_SELECTOR")
+    if [[ "$BUILD_SELECTOR" == bin ]]; then command+=("$BUILD_TARGET_NAME"); fi
+    if [[ "$BUILD_LOCKED" == 1 ]]; then command+=(--locked); fi
+    command+=(--message-format=json-render-diagnostics)
+    BUILD_TEST_ARTIFACTS_FILE="$(mktemp "$HOLD_WAIT_DIR/cargo-artifacts.XXXXXX")" || return $?
+    run "${command[@]}" >&2 || return $?
+    path="$(verify_helper --stdin "$BUILD_HELPER_ROOT/lint/cargo_artifacts.py" \
+        "$BUILD_TEST_ARTIFACTS_FILE" "$PKG" "$BUILD_SELECTOR" "$BUILD_TARGET_NAME" <<< "$GATE_METADATA")" || return $?
+    if [[ -s "$STEP_COPY_TARGET_FILE" ]]; then copy=1; fi
+    print_binary_path "$path" "$copy"
 }
 
 # A stop during a Mac fix return leaves a record in the git folder (fix_return.py).
@@ -2397,6 +2411,18 @@ VERIFY_STEP_COUNT=$(verify_step_count "$CMD")
 
 parse_routing_arguments "$@"
 parse_command_arguments "${ARGS[@]}"
+if [[ "$CMD" == build ]]; then
+    parse_build_options ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"} || BUILD_OPTIONS_VALID=0
+    if [[ "$BUILD_TEST_HARNESS" == 1 ]]; then
+        [[ "$BUILD_OPTIONS_VALID" == 1 ]] || { command_help build >&2; exit 2; }
+        if [[ "$OSTYPE" != linux* || "$NEEDS_MACOS" == 1 || ( -n "$PINNED_TARGET" && "$PINNED_TARGET" != natedev ) ]]; then
+            printf 'verify.sh: --test-harness requires this Linux host.\n' >&2
+            exit 2
+        fi
+        NEEDS_THIS_HOST=1
+        LOCAL_REASON="${LOCAL_REASON:-the test harness runs on this host}"
+    fi
+fi
 set -- ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}
 if [[ "$CMD" == final && -z "$VERIFY_PACKAGE" && -z "$PINNED_TARGET" && "${NEEDS_MACOS:-0}" == 0 && "${NEEDS_THIS_HOST:-0}" == 0 ]]; then
     if [[ -n "$GPU_TEST_MODE" ]]; then
@@ -3735,7 +3761,8 @@ route_compiling_step() {
     fi
     buildlog_begin "$@" || true
     BUILDLOG_PLACEMENT_PREPARED=1
-    if [[ "${STEP_WRITES_TREE:-0}" == 0 || "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then
+    if [[ "${BUILD_TEST_HARNESS:-0}" == 0 &&
+            ( "${STEP_WRITES_TREE:-0}" == 0 || "${HANA_GPU_LOCAL_LINT:-0}" == 1 ) ]]; then
         shift
         if [[ "$command" == env ]]; then
             while [[ "${1:-}" == *=* || "${1:-}" == -u ]]; do
@@ -4313,6 +4340,10 @@ route_test() {
             continue
         fi
         (( placement_status == 0 )) || return "$placement_status"
+        if [[ "${BUILD_TEST_HARNESS:-0}" == 1 && "$PLACEMENT_PROVIDER" != local ]]; then
+            build_check_record_failure 'the test harness requires a local placement'
+            return 2
+        fi
         if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu && "${PLACEMENT_COMMAND[0]:-}" == cargo
                 && "${PLACEMENT_COMMAND[1]:-}" == nextest ]]; then
             require_nextest
@@ -6204,9 +6235,14 @@ case "$CMD" in
     build)
         PKG="$VERIFY_PACKAGE"
         require_member "$PKG"
-        take_build_args "$@"
-        run cargo build --workspace "${BUILD_ARGS[@]}"
-        print_built_binaries
+        [[ "$BUILD_OPTIONS_VALID" == 1 ]] || { usage; exit 2; }
+        if [[ "$BUILD_TEST_HARNESS" == 1 ]]; then
+            run_test_harness
+        else
+            take_build_args
+            run cargo build --workspace "${BUILD_ARGS[@]}"
+            print_built_binaries
+        fi
         ;;
     test)
         start_tree_watch

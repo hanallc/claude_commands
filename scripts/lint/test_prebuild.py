@@ -83,12 +83,20 @@ class SelectionTests(unittest.TestCase):
     def test_artifact_comes_from_the_package_not_the_target_name(self) -> None:
         entry = prebuild.Prebuild("agora-server", "wasm32-unknown-unknown", "A", frozenset({"hana"}))
         renamed = ('{"reason":"compiler-artifact","package_id":"path+file:///w/agora-server#0.1.0",'
-                   + '"target":{"name":"server","kind":["cdylib"]},"filenames":["/t/server.wasm"],"executable":null}')
+                   + '"target":{"name":"server","kind":["cdylib"]},'
+                   + '"filenames":["/t/server.wasm","/t/server.d","/t/server.rlib","/t/server.rmeta"],'
+                   + '"executable":null}')
         self.assertEqual(prebuild.find_artifact(entry, renamed), prebuild.ArtifactFound("/t/server.wasm"))
         second = renamed.replace('"server"', '"other"').replace("/t/server.wasm", "/t/other.wasm")
         found = prebuild.find_artifact(entry, renamed + "\n" + second)
         self.assertIsInstance(found, prebuild.ArtifactMissing)
         self.assertEqual(prebuild.find_artifact(entry, ""), prebuild.ArtifactMissing("made no cdylib or bin artifact"))
+
+    def test_bin_prefers_the_executable_to_filenames(self) -> None:
+        entry = prebuild.Prebuild("tool", "native", "A", frozenset({"hana"}))
+        message = ('{"reason":"compiler-artifact","package_id":"path+file:///w/tool#0.1.0",'
+                   + '"target":{"kind":["bin"]},"filenames":["/t/other"],"executable":"/t/tool"}')
+        self.assertEqual(prebuild.find_artifact(entry, message), prebuild.ArtifactFound("/t/tool"))
 
     def test_declaration_errors(self) -> None:
         rows = (
