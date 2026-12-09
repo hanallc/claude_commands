@@ -4224,8 +4224,7 @@ class AccountsTests(unittest.TestCase):
         with (patch.object(accounts, "group_move_members", new=members),
               patch.object(accounts, "move_sessions", new=move),
               patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=())),
-              patch.object(role_map, "_atomic_write",
-                           wraps=cast(Callable[[Path, str], None], getattr(role_map, "_atomic_write"))) as write,
+              patch.object(atomic_file, "write_locked_atomic", wraps=atomic_file.write_locked_atomic) as write,
               redirect_stdout(output), redirect_stderr(error)):
             self.assertEqual(shutdown.main(["move", "units", "showrunners"]), 0)
         self.assertEqual(output.getvalue(), "units: moved from claude1 to claude3.\n"
