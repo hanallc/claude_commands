@@ -31,13 +31,12 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import fake_unit_host, staff, test_holds, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.herdr import herdr_types
-from scripts.agents import member_launch, pane_record, restart, stop_resume
+from scripts.agents import member_launch, pane_record, remote, restart, stop_resume
 from scripts.agents.stop_results import SourceReleased
 from scripts.production.staff_test_support import (
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_session, fixture_worker,
 )
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib import models_registry, process_start, unit_runs
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.message import sessions
@@ -2935,6 +2934,89 @@ class WorkerPaneTests(StaffTestCase):
                 released.assert_not_called()
                 self.assertEqual((self.staff_state(), self.world.foreground, len(self.world.launches), self.world.stops), before)
 
+    def test_restored_family_change_launches_with_catch_up_and_keeps_the_receipt(self) -> None:
+        _ = write_config_fixture(self.root / "conf/machines.conf")
+        row = self.worker("i1716-00e4a339-3b-review", family="claude")
+        row = staff.publish_owner(row, row.current_session, "claude", remote.local_machine(),
+                                  started_at=datetime.now(timezone.utc))
+        run = self.run_state()
+        context = run / "catch-up.md"
+        content = b"Saved catch-up context.\n"
+        _ = context.write_bytes(content)
+        completion = "restored-assignment"
+        opening = f"Read the catch-up context in {json.dumps(str(context))}."
+        line = (f"{opening} Read the unchanged prompt file {json.dumps(str(run / 'prompt.md'))}. "
+                f"End your final reply with this line alone: DONE {completion}\n")
+        passed: dict[str, object] = {
+            "instance_id": completion, "worker_id": row.id, "kind": "review", "status": "active", "started_at": 2,
+            "delivery": {"line": line, "completion_id": completion, "reply_file": str(run / "reply.md")},
+        }
+        pass_recorder.set_assignment_delivery_state(passed, completion, pass_recorder.AssignmentDeliveryState.ACCEPTED)
+        state: dict[str, object] = {"owner_staff_id": self.parent.id, "pass": {row.name: passed}}
+        pass_recorder.write_state(run, state)
+        refused = self.start(row.name, "review")
+        assert isinstance(refused, worker_panes.StartRefused), refused
+        self.assertEqual(refused.detail, "submitted pass awaits completion")
+        self.assertEqual(self.world.launches, [])
+
+        source = worker_admission.transcript_source(row, staff.ClaudeBackend())
+        source.unlink()
+        missing = self.start(row.name, "review")
+        assert isinstance(missing, worker_panes.StartRefused), missing
+        missing_transcript = "completion evidence is unavailable: no source transcript found"
+        self.assertEqual(missing.detail, missing_transcript)
+
+        recovery = {"completion_id": completion, "catch_up_file": str(context),
+                    "artifact_hashes": {str(context): sha256(content).hexdigest()}}
+        passed["assignment_recovery"] = {**recovery, "artifact_hashes": {str(context): "0" * 64}}
+        other_completion = "earlier-assignment"
+        earlier = {**passed, "instance_id": other_completion, "started_at": 1,
+                   "delivery": {"line": line.replace(completion, other_completion), "completion_id": other_completion},
+                   "assignment_recovery": {**recovery, "completion_id": other_completion}}
+        pass_recorder.set_assignment_delivery_state(earlier, other_completion, pass_recorder.AssignmentDeliveryState.ACCEPTED)
+        pass_recorder.write_state(run, {**state, "pass": {row.name: passed, "earlier": earlier}})
+        damaged = self.start(row.name, "review")
+        assert isinstance(damaged, worker_panes.StartRefused), damaged
+        self.assertEqual(damaged.detail, missing_transcript)
+        self.assertEqual(self.world.launches, [])
+
+        passed["assignment_recovery"] = recovery
+        pass_recorder.write_state(run, state)
+        saved_pass = pass_recorder.state_path(run).read_bytes()
+        self.assertEqual(worker_panes.can_close(worker_panes.ClosedWorker(row)),
+                         worker_panes.Kept(missing_transcript))
+        self.world.outcome = herdr.PromptNotSubmitted("pane is starting; prompt retained", state="not_sent")
+
+        with (patch.object(stop_resume, "release_source", return_value=SourceReleased()) as release,
+              patch.object(worker_admission, "extract_transcript", side_effect=AssertionError("read the full transcript")),
+              patch.object(worker_panes, "first_turn_session", wraps=worker_panes.first_turn_session) as identify,
+              patch.object(herdr, "launch_prepared_agent", side_effect=self.world.launch) as launch):
+            opened = self.start(row.name, "review")
+
+        assert isinstance(opened, worker_panes.OpenWorker), opened
+        self.assertEqual(opened.row.id, row.id)
+        self.assertNotEqual(opened.row.current_session, row.current_session)
+        release.assert_called_once_with(row, staff.ClaudeBackend())
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[5], herdr.OpeningPrompt(opening))
+        identify.assert_called_once_with(self.world, opened.pane, opened.terminal)
+        entries = pane_launch.read(pane_launch.record_directory() / f"{self.world.session}.json")
+        self.assertEqual(entries[opened.pane].get("staff_id"), opened.row.id)
+        self.assertEqual(pane_launch.agent_kind(entries[opened.pane]), "codex")
+        self.assertEqual(herdr.pane_session(self.world.locations[opened.pane]), opened.row.current_session)
+        probe, catch_up = self.prompts()
+        self.assertIn("Reply with ready. Do not use tools.", probe[3])
+        self.assertIn(opening, catch_up[3])
+        self.assertEqual(catch_up[4:], ("--wait", "--until", "working", "--until", "blocked", "--timeout", "90000"))
+        self.assertEqual(pass_recorder.state_path(run).read_bytes(), saved_pass)
+
+    def test_worker_launch_without_a_family_handoff_has_no_opening(self) -> None:
+        with patch.object(herdr, "launch_prepared_agent", side_effect=self.world.launch) as launch:
+            opened = self.start()
+        self.assertIsInstance(opened, worker_panes.OpenWorker)
+        launch.assert_called_once()
+        self.assertIsInstance(cast(object, launch.call_args.args[5]), herdr.NoOpeningPrompt)
+
     def test_family_change_publication_failure_stops_the_destination_and_retries(self) -> None:
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PANE_RECORD_DIR": str(self.root / "switch-pane-records")})))
 
@@ -4018,42 +4100,6 @@ class WorkerPaneTests(StaffTestCase):
                                  models_registry.launch_settings("direct", "impl", family).model)
                 self.assertEqual(environment["CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"], str(target))
                 self.assertEqual(environment.get("CARGO_BERTH_SESSION_ID"), f"{self.parent.current_session}.phase-earlier")
-
-    def test_group_account_move_keeps_saved_document_job_settings(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-        from scripts.accounts import pane_moves
-
-        for role in ("designer", "reviewer"):
-            with self.subTest(role=role), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
-                name = f"i1716-00e4a339-6-{role}-move"
-                identity = staff.native_id(fixture_runtime_id(name))
-                claim = staff.DesignWorkerClaim(identity, role)
-                row = staff.ensure_worker(identity, name, fixture.owner.id, design_claim=claim)
-                fixture.world.add(row, "w1:p1", family="claude", live=True)
-                dispatch_role = "astra-designer" if role == "designer" else "astra-reviewer"
-                fixture.dispatch(row, role=dispatch_role)
-                _ = write_registry(fixture.root / "conf/models.conf", {
-                    "roles": {"worker.implement.model": "codex:gpt-test:high", f"{role}.model": "codex:gpt-test:high"},
-                    "design_roles.claude": {role: "opus:high"},
-                }, update=True)
-                source = {"CLAUDE_CONFIG_DIR": str(fixture.root / ".claude1")}
-                saved = ["--model", "sonnet", "--effort", "medium"]
-                # The i1716- name takes the test-role continuation check; this test covers launch settings only.
-                with (patch.object(restart, "session_launch", return_value=("claude", source, saved)),
-                      patch.object(pane_moves, "_continue_pass", return_value=True)):
-                    result = fixture.move("claude2")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                (family, arguments, environment), = fixture.world.requests
-                self.assertEqual(family, "claude")
-                self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
-                self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
-                self.assertEqual(arguments[arguments.index("--effort") + 1], "medium")
-                self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(fixture.root / ".claude2"))
-                moved = staff.by_id(row.id)
-                assert moved is not None
-                self.assertEqual(moved.role, staff.KnownWorkerRole(dispatch_role))
-                self.assertEqual((moved.current_session, moved.design_claim), (row.current_session, claim))
 
     @staticmethod
     def select_codex_account(label: str) -> None:

@@ -5,6 +5,7 @@ import os
 import json
 import fcntl
 import io
+from hashlib import sha256
 import subprocess
 import sys
 import warnings
@@ -23,7 +24,7 @@ from scripts.lib import unit_runs
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.direct import claude_worker
+from scripts.direct import claude_worker, pass_record
 from scripts.message import sessions
 from scripts.production import fake_unit_host, session_staff, staff, worker_admission, showrunners
 from scripts.production.staff_test_support import (
@@ -32,6 +33,7 @@ from scripts.production.staff_test_support import (
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.agents import remote, stop_resume
+from scripts.agents.stop_results import SourceReleased
 
 
 def record_destination_stop(identities: list[str], identity: str) -> worker_admission.DestinationStopped:
@@ -40,6 +42,31 @@ def record_destination_stop(identities: list[str], identity: str) -> worker_admi
 
 
 class RecordedDirectorAdmissionTests(StaffTestCase):
+    def test_document_job_caller_admission_tracks_the_current_test_parent(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-5a"
+        producer = fixture_member("producer", name=f"{prefix}-producer")
+        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-unit", parent=showrunner.id)
+        worker = fixture_worker(f"{prefix}-worker", director.id)
+        live = fixture_member("showrunner", name="live-review-parent")
+        started = datetime.now(timezone.utc)
+        for caller in (producer, showrunner, director):
+            with self.subTest(kind=caller.kind):
+                self.assertIsInstance(caller.run, staff.NoRun)
+                self.assertEqual(worker_admission.document_job_caller(staff.snapshot(), caller.current_session), caller)
+                owned = staff.publish_owner(caller, caller.current_session, "claude", "natedev", started_at=started)
+                native = staff.native_id(fixture_runtime_id(f"{caller.name}-successor"))
+                moved = staff.publish_owner(owned, native, "codex", "natedev", started_at=started)
+                snapshot = staff.snapshot()
+                self.assertEqual(worker_admission.document_job_caller(snapshot, native), moved)
+                with self.assertRaises(worker_admission.AdmissionRefused):
+                    _ = worker_admission.document_job_caller(snapshot, caller.current_session)
+
+        for caller in (worker, live):
+            with self.subTest(rejected=caller.name), self.assertRaises(worker_admission.AdmissionRefused):
+                _ = worker_admission.document_job_caller(staff.snapshot(), caller.current_session)
+        self.assertEqual(worker_admission.parent(staff.snapshot(), staff_id=live.current_session), live)
+
     def test_missing_run_owner_and_caller_report_what_is_missing(self) -> None:
         _ = self.tree()
         run = self.root / "ownerless-run"
@@ -131,10 +158,16 @@ class WorkerAdmissionTests(StaffTestCase):
         _ = staff.update_current_session(worker.current_session, staff.native_id(
             fixture_runtime_id("i1716-gomez-2-worker-replacement")))
         roles: tuple[staff.WorkerRole, ...] = ("astra-designer", "astra-reviewer")
+        job_reason = "document jobs keep their family\nThe saved launch and document access rules use that family."
         cases = [(stale, "worker owner changed")]
         for role in roles:
             job = fixture_worker(f"i1716-gomez-2-{role}", parent.id)
-            cases.append((staff.set_worker_role(job.id, staff.KnownWorkerRole(role)), "document jobs keep their family"))
+            cases.append((staff.set_worker_role(job.id, staff.KnownWorkerRole(role)), job_reason))
+        name = f"i1716-{uuid4().hex[:8]}-bound-job"
+        native = staff.native_id(fixture_runtime_id(name))
+        bound = staff.publish_document_job(parent, native, name, staff.SessionHome(self.root),
+            staff.NativeOwnerStart("codex", "natedev", datetime.now(timezone.utc)), "a" * 64, "reviewer")
+        cases.append((staff.set_worker_role(bound.id, staff.KnownWorkerRole("test")), job_reason))
         before = self.staff_state()
         for row, reason in cases:
             with self.subTest(name=row.name), self.assertRaisesRegex(worker_admission.AdmissionRefused, reason):
@@ -286,6 +319,42 @@ class WorkerAdmissionTests(StaffTestCase):
 
 
 class FamilyHandoffTests(StaffTestCase):
+    def test_restored_cross_family_workers_skip_full_transcript_extract(self) -> None:
+        families: tuple[staff.NativeFamily, ...] = ("claude", "codex")
+        for family in families:
+            with self.subTest(family=family):
+                name = f"i1716-{uuid4().hex[:8]}-3b-review"
+                allowed, _, _ = self.source(family, worker_name=name)
+                assert isinstance(allowed.slot, worker_admission.ExistingWorkerSlot)
+                row = allowed.slot.row
+                completion = str(uuid4())
+                context = allowed.run / "catch-up.md"
+                content = b"Saved catch-up context.\n"
+                _ = context.write_bytes(content)
+                recorded: dict[str, object] = {"worker_id": row.id, "status": "active",
+                    "assignment_recovery": {"completion_id": completion, "catch_up_file": str(context),
+                                            "artifact_hashes": {str(context): sha256(content).hexdigest()}}}
+                pass_record.set_assignment_delivery_state(recorded, completion, pass_record.AssignmentDeliveryState.ACCEPTED)
+                pass_record.write_state(allowed.run, {"pass": {"review": recorded}})
+                destination = "codex" if family == "claude" else "claude"
+                identity = fixture_runtime_id(f"{name}-{destination}")
+                backend = staff.CodexBackend(self.root / "destination-codex") if destination == "codex" else staff.ClaudeBackend()
+                fixture_session(identity, backend)
+
+                def start(handoff: worker_admission.FamilyHandoff) -> str:
+                    assert isinstance(handoff, worker_admission.CatchUpHandoff)
+                    self.assertEqual(handoff.context, context)
+                    self.assertEqual(handoff.opening(), f"Read the catch-up context in {json.dumps(str(context))}.")
+                    return identity
+
+                with (mock.patch.object(worker_admission, "extract_transcript",
+                                        side_effect=AssertionError("the restored worker read the full transcript")),
+                      mock.patch.object(stop_resume, "release_source", return_value=SourceReleased())):
+                    published = worker_admission.switch_worker(allowed, destination, start=start,
+                        dispatch=worker_admission.DispatchOwner.TURN_SUBMISSION,
+                        cleanup=lambda _identity: worker_admission.NoDestinationToStop())
+                self.assertEqual(published.row.current_session, identity)
+
     def test_claude_transcript_entries_ignore_api_request_blobs(self) -> None:
         for kind, expected in (("api-request-blob", ""), ("user", "user:\nThe request"),
                                ("assistant", "assistant:\nThe request")):

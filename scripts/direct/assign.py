@@ -63,6 +63,12 @@ class AssignmentOperation(StrEnum):
 @final
 class Arguments(argparse.Namespace):
     role: str = ""
+    request_id: str = ""
+    profile_name: str = ""
+    document: list[str] = []
+    prior_finding: list[str] = []
+    ruling: list[str] = []
+    nate_decision: list[str] = []
     target: str = "staff-worker"
     policy: str = ""
     design_role: str = ""
@@ -87,6 +93,8 @@ class Arguments(argparse.Namespace):
     image: list[str] = []
     operation: AssignmentOperation = AssignmentOperation.DISPATCH
     completion_actions: str = "{}"
+    resume_pass: str = ""
+    dispatch_id: str = ""
     launch_configuration: models_registry.LaunchModelConfiguration | None = None
 
 
@@ -130,13 +138,30 @@ def absolute_reply_file(value: str) -> str:
     return value
 
 
+def recovery_options_allowed() -> bool:
+    """Check the local caller before adding the recovery options."""
+    from scripts.production import staff
+    from scripts.production.development_roles import is_test_role
+
+    try:
+        session = staff.runtime_id()
+        row = staff.local_by_current_session(session) if session else None
+    except (OSError, ValueError, staff.StaffRefused):
+        return False
+    return row is not None and row.kind in ("unit", "showrunner") and is_test_role(row.name)
+
+
 def parse_arguments() -> Arguments:
     if any(argument.partition("=")[0] == "--summary" for argument in sys.argv[1:]):
         print("assign: --summary was renamed to --reply-file; give an absolute path to the reply file", file=sys.stderr)
         raise SystemExit(2)
     parser = argparse.ArgumentParser(prog="assign.sh", allow_abbrev=False)
     _ = parser.add_argument("--role", required=True,
-                            choices=("implement", "test", "fix", "review", "research", "propose"))
+                            choices=("implement", "test", "fix", "review", "research", "propose", "designer", "reviewer"))
+    for option in ("request-id", "profile-name"):
+        _ = parser.add_argument("--" + option, default="")
+    for option in ("document", "prior-finding", "ruling", "nate-decision"):
+        _ = parser.add_argument("--" + option, action="append", default=[])
     _ = parser.add_argument("--operation", type=AssignmentOperation, choices=tuple(AssignmentOperation),
                             default=AssignmentOperation.DISPATCH)
     _ = parser.add_argument("--target", choices=("staff-worker", "consultation-pane", "durable-design-role"), default="staff-worker")
@@ -151,12 +176,23 @@ def parse_arguments() -> Arguments:
         _ = parser.add_argument("--" + option, default="")
     _ = parser.add_argument("--reply-file", type=absolute_reply_file, default=argparse.SUPPRESS)
     _ = parser.add_argument("--completion-actions", default="{}")
+    recovery_flags = ("--resume-pass", "--dispatch-id")
+    if any(argument.partition("=")[0] in recovery_flags for argument in sys.argv[1:]) and recovery_options_allowed():
+        for option in recovery_flags:
+            _ = parser.add_argument(option, default="")
     _ = parser.add_argument("--prompt", default="")
     _ = parser.add_argument("--cwd", default=str(Path.cwd()))
     _ = parser.add_argument("--lens", choices=PHASE_REVIEW_LENSES, default="")
     _ = parser.add_argument("--pass", dest="pass_number", type=int, default=1)
     _ = parser.add_argument("--image", action="append", default=[])
     args = parser.parse_args(namespace=Arguments())
+    if args.role in ("designer", "reviewer"):
+        if not args.request_id.strip() or not args.prompt or args.new_worker or args.to or args.parent or args.policy:
+            parser.error("a document job requires --request-id and --prompt and chooses its own worker address")
+        if args.target != "staff-worker" or args.operation is not AssignmentOperation.DISPATCH or args.model or args.effort:
+            parser.error("a document job uses its configured profile and the staff dispatch route")
+    elif args.request_id or args.profile_name or args.document or args.prior_finding or args.ruling or args.nate_decision:
+        parser.error("document job options require --role designer or --role reviewer")
     if args.role in ("research", "propose"):
         parser.error(f"{args.role} is not available until Phase 6")
     if args.target != "staff-worker" and not args.policy:
@@ -168,7 +204,15 @@ def parse_arguments() -> Arguments:
             parser.error("durable-design-role requires --parent and an Astra policy")
         if not (args.to or args.new_worker or (args.design_role and not args.prompt)):
             parser.error("durable-design-role requires --to or --new-worker")
-    if not args.prompt and args.target == "staff-worker":
+    if args.resume_pass or args.dispatch_id:
+        try:
+            args.resume_pass = str(uuid.UUID(args.resume_pass))
+        except ValueError:
+            parser.error("--resume-pass must be the saved pass UUID")
+        if (not args.resume_pass or args.dispatch_id not in (args.resume_pass, f"{args.resume_pass}-2")
+                or not args.session_dir or args.target != "staff-worker" or args.operation is not AssignmentOperation.DISPATCH):
+            parser.error("A restored assignment requires --session-dir, --resume-pass and the saved --dispatch-id")
+    if not args.prompt and not args.resume_pass and args.target == "staff-worker":
         parser.error("--prompt is required")
     if args.operation == AssignmentOperation.ASTRA_REVIEW and not args.new_worker:
         parser.error("astra-review requires --new-worker")
@@ -1350,6 +1394,56 @@ def assignment_launch_kind(args: Arguments, env: dict[str, str]) -> Literal["cla
     return None
 
 
+def execute_restored_assignment(args: Arguments, env: dict[str, str]) -> int:
+    from scripts.direct import pass_record, phase_reservation, progress_history
+    from scripts.herdr import worker_panes
+    from scripts.production import worker
+    from scripts.worktree.worktree_records import resolve_saved_path
+
+    run = Path(args.session_dir).expanduser().resolve()
+    restored = progress_history.restored_assignment(run, args.resume_pass, args.dispatch_id)
+    if isinstance(restored, progress_history.NoVerifiedRevision):
+        refuse(restored.reason)
+    if isinstance(restored, progress_history.UncertainDispatch):
+        print(f"assign.sh: {restored.reason}", file=sys.stderr)
+        return worker.ExitCode.UNCERTAIN
+    record = restored.record
+    role = "impl" if args.role == "implement" else args.role
+    phase = object_map(record.get("phase"))
+    phase_id = text(phase.get("id"))
+    if record.get("kind") != role or (args.phase and args.phase != phase_id):
+        refuse("The requested role or phase differs from the restored assignment")
+    if restored.delivery_state is pass_record.AssignmentDeliveryState.ACCEPTED:
+        return worker.DispatchSubmission.SUBMITTED
+    delivery = pass_record.dispatch_delivery(record)
+    launcher = pass_record.string_list(record.get("launcher_command"))
+    command = [PYTHON, str(SCRIPTS / "../production/worker.py"), "assign", role, str(restored.prompt),
+        "--session-dir", str(run), "--phase", phase_id, "--slot", restored.key.slot,
+        "--name", restored.action.worker_name, "--kind", text(record.get("dispatch_kind")),
+        "--lens", text(record.get("lens")), "--fix-pass", str(pass_record.integer(record.get("fix_pass"))),
+        "--reply", delivery.reply_file, "--early-ready", delivery.early_ready,
+        "--launcher-command", json.dumps(launcher),
+        "--completion-actions", json.dumps(asdict(delivery.actions)),
+        "--new-pass-instance-id", restored.key.instance_id, "--dispatch-id", restored.key.completion_id]
+    options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    for option in ("model", "effort", "cwd", "fix-cause"):
+        _ = options.add_argument(f"--{option}", default="")
+    saved, _ = options.parse_known_args(launcher, namespace=Arguments())
+    if role == "fix" and saved.fix_cause:
+        command += ["--fix-cause", saved.fix_cause]
+    if saved.model or saved.effort:
+        _, model, effort, _ = resolve_model(saved, role, env)
+        command += ["--model", model, "--effort", effort]
+    worker_env = dict(env)
+    _ = worker_env.pop(worker_panes.CLAIMED_WORKING_DIR_ENV, None)
+    if role != "review" and phase_id != pass_record.AS_BUILT_PHASE:
+        directory = phase_reservation.phase_directory(run, phase_id)
+        requested = resolve_saved_path(Path(saved.cwd or args.cwd).expanduser().absolute()).resolve()
+        claimed = phase_reservation.claimed_launch_directory(directory, requested)
+        worker_env[worker_panes.CLAIMED_WORKING_DIR_ENV] = str(claimed.resolve())
+    return call(command, worker_env, check=False).returncode
+
+
 def main() -> int:
     require_live_director()
     args = parse_arguments()
@@ -1357,6 +1451,10 @@ def main() -> int:
     from scripts.herdr import worker_panes
     from scripts.whoami import quota_state
 
+    if args.role in ("designer", "reviewer"):
+        return execute_document_job(args, args.role)
+    if args.resume_pass:
+        return submission_result(execute_restored_assignment(args, dict(os.environ)))
     if quota_state.no_worker_mode():
         refuse(quota_state.NO_WORKER_START)
     env = dict(os.environ)
@@ -1383,6 +1481,75 @@ def main() -> int:
     run, phase = prepare_run(args, cwd, prompt, env)
     role = "impl" if args.role == "implement" else cast("staff.WorkerRole", args.role)
     return submission_result(execute_herdr(args, run, phase, prompt, role, paths, env))
+
+
+def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
+    from scripts.agents import remote
+    from scripts.astra import astra_work
+    from scripts.herdr import herdr_types
+    from scripts.production import document_job, staff, worker_admission
+
+    try:
+        record = staff.snapshot()
+        parent = worker_admission.document_job_caller(record, staff.runtime_id())
+        identity = astra_work.document_job_id(parent.id, args.request_id)
+        folder = astra_work.job_folder(identity)
+        checkout = Path(args.cwd).expanduser().resolve()
+        prompt_path = Path(args.prompt).expanduser().resolve()
+        paths_file = os.path.abspath(Path(args.paths).expanduser()) if args.paths else ""
+        if not checkout.is_dir():
+            raise ValueError("--cwd must be a directory")
+        prompt_bytes = prompt_path.read_bytes()
+        paths_bytes = Path(paths_file).read_bytes() if paths_file else b""
+        prompt = prompt_bytes.decode("utf-8")
+        plans = tuple(path.strip() for path in paths_bytes.decode("utf-8").splitlines() if path.strip())
+        allowed = tuple(dict.fromkeys(str(astra_work.job_path(checkout, path)) for path in plans))
+        if role == "reviewer" and allowed or role == "designer" and not allowed:
+            raise ValueError("A designer requires named plan paths. A reviewer has read-only access.")
+        named = tuple(dict.fromkeys(str(astra_work.job_path(checkout, path)) for path in args.document))
+        inputs = {path: astra_work.job_revision(checkout, path) for path in named if path not in allowed}
+        request = (role, args.profile_name, str(checkout),
+                   (str(prompt_path), hashlib.sha256(prompt_bytes).hexdigest()),
+                   (paths_file, hashlib.sha256(paths_bytes).hexdigest()),
+                   [(path, inputs[path].digest if path in inputs else "output") for path in named],
+                   args.prior_finding, args.ruling, args.nate_decision)
+        request_digest = hashlib.sha256(json.dumps(request).encode()).hexdigest()
+        try:
+            local = astra_work.read_document_job(folder)
+        except FileNotFoundError:
+            saved_host = staff.document_job_host(parent.id, identity, request_digest)
+            if isinstance(saved_host, staff.DocumentJobHost):
+                saved = staff.document_job_reply(parent.id, identity)
+                if isinstance(saved, staff.DocumentJobReply):
+                    print(saved.text.rstrip())
+                    return document_job.outcome_exit_code(saved.status)
+                if not staff.same_worktree_host(saved_host.host, remote.local_machine()):
+                    print(f"Document job {identity} is recorded on {saved_host.host} at {folder}.")
+                    return 0
+            revisions = dict(inputs)
+            for path in allowed:
+                revisions[path] = astra_work.job_revision(checkout, path)
+            documents = tuple(revisions[path] for path in dict.fromkeys((*named, *allowed)))
+            brief = astra_work.DocumentBrief(parent.id, args.request_id, role, args.profile_name, str(checkout), prompt,
+                documents, allowed, tuple(args.prior_finding), tuple(args.ruling), tuple(args.nate_decision), request_digest)
+            host = staff.reserve_document_job_host(parent, identity, brief.digest, remote.local_machine(),
+                                                   request_digest=request_digest, plan_paths=allowed)
+            if not staff.same_worktree_host(host, remote.local_machine()):
+                print(f"Document job {identity} is recorded on {host} at {folder}.")
+                return 0
+            job = document_job.open_document_job(folder, brief, parent)
+        else:
+            if local.brief.request_digest != request_digest:
+                raise ValueError("The saved document job has different inputs.")
+            job = (document_job.start_document_job(folder, parent) if (folder / "brief.md").is_file()
+                   else document_job.open_document_job(folder, local.brief, parent))
+        if isinstance(job.outcome, astra_work.DocumentJobOutcome):
+            print(job.outcome.reply.rstrip())
+            return document_job.outcome_exit_code(job.outcome.status)
+        print(f"Document job {job.id} is pending. Receipt at {folder}.")
+        return 0
+    except (OSError, ValueError, staff.StaffRefused, worker_admission.AdmissionRefused, herdr_types.HerdrFailure) as error:
+        refuse(str(error))
 
 
 if __name__ == "__main__":

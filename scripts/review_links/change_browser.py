@@ -310,7 +310,7 @@ def change_receiver_controls(receivers: Mapping[str, page_frame.SendReceiver]) -
 def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnapshot | None = None, *,
             names: staff_names.StaffNames | None = None) -> str:
     page, row = change.page, change.row
-    shown = change_review.display_id(row, change.tab)
+    shown = change_page.item_number(row) or row.get('Change', '')
     anomaly = f"<p>{html.escape(change.anomaly)}</p>" if change.anomaly else ""
     question = change_page.question_html(change.question, names=names)
     attributes = (f'hidden data-type="changes" data-key="{html.escape(change.key)}" '
@@ -320,7 +320,7 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
         content = f'''<h1>{html.escape(row.get('Change', ''))}</h1>
 <h2>Proof</h2>{change_page.review_html(row.get(change_review.CHECK, ''))}
 {anomaly}{question}<p>{html.escape(page.reason)}</p>
-{change_page.change_details(row, shown)}'''
+{change_page.change_details(row)}'''
     else:
         form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows).replace(
             '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting else ""
@@ -331,7 +331,7 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
 <h2>{'Proof' if row.get(change_review.KIND) == 'Read only' else 'How to check'}</h2>
 {change_page.review_html(row.get(change_review.CHECK, ''))}
 {anomaly}{question}<p role="status" data-save-state hidden></p>{controls}{form}
-{change_page.change_details(row, shown, validating=change.slots.validation_requested)}'''
+{change_page.change_details(row, validating=change.slots.validation_requested)}'''
     return f'<section {attributes}>' + change_page.change_content(row, content) + '</section>'
 
 

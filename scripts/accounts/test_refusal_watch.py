@@ -1073,7 +1073,7 @@ class RefusalWatchTests(unittest.TestCase):
 
                 @contextmanager
                 def failed_workers_notice_save() -> Generator[quota_alert.State]:
-                    state = quota_alert.State(episodes={}, fallback=quota_alert.NoCodexQuotaFallback(),
+                    state = quota_alert.State(episodes={},
                         workers_move_notices={head.id: "delivered"})
                     yield state
                     raise OSError("fixture workers notice save failed")
@@ -3802,7 +3802,10 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.cli("--assume-refused", "probe", "five-hour", "--reset-in", "19")
         routing: moves.RoutedToClaude = {"kind": "routed to claude", "at": NOW.isoformat(),
             "tool": "codex", "fallback_at": NOW.isoformat(), "owner": "codex1", "cause": "refusal", "why": "Codex refused work for quota", "moved": ["direct"]}
-        moves.append_routing(routing)
+        path = moves.store_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as output:
+            _ = output.write(json.dumps(routing) + "\n")
         WatchTime.at = NOW + timedelta(minutes=19)
         # The continuation uses the wait receipt after the command ends.
         self.live = [live for live in self.live if live["sessionId"] == "probe"]

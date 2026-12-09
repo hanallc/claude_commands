@@ -260,6 +260,8 @@ Brain's preview conditions (2026-12-07 17:10) must pass before brain takes go it
 
 **Follow-up (minor).** A fresh assignment with explicit options reads the registry again after a catalog refresh.
 
+**Follow-up (publication).** `save_compact_window` (`scripts/lib/models_registry.py:1376–1393`) adds a new role `compact_window` row with no format comment until a catalog sync runs. Put the comment in that writer before the role configuration is published again (brain, 2026-12-08).
+
 **Old readers the 6b migration removes** (brain's list from the gomez 38dde6dc7e review; line numbers at that tip). Remove them in the last 6b step, after both hosts record proof of the new pair (spec 10). The compatible reader stays until then. gomez Phase 11 already removes the setting-less `[roles]` row reader and can move some lines.
 1. `scripts/lib/registry_rows.py:113-123` `role_row_key` (old `[roles]` row, `[role_service_tiers]`, `[compact_windows]`), `:175-182` `role_write_address` with `role_first=False`, and `:213`.
 2. `scripts/lib/models_registry.py:1272-1374`, the `COMPACT_WINDOWS` code and its old writer at `:1373-1374`; `:1856`; `approved_roles` at `:62` and `:1882-1886`.
@@ -444,13 +446,14 @@ gomez phase 2 supplies the controller shared with the watchdog. Its ancestors pu
 #### Work Order
 
 **Goal:** Recover an exhausted member through the existing account policy and one move claim.
+The Linux quota stop reads the native session identity once per leader for the ownership check.
 
 **Test roles.** Unit director and workers with simulated quota exhaustion and account capacity. Include two active test producers on separate native Claude and Codex accounts. Include a designer, a reviewer and an ordinary `worker.review` on local and peer fixtures.
 
 **Spec:**
 
 1. For continuing members, keep account selection, scheduled moves, numbered pins, credits-off stops and same-family worker fallback. Try an eligible same-family move before stopping. Recheck credits, capacity and the admitted claim immediately before stop. Keep the existing authorized no-worker behavior. Record unfinished work and restart it after an admitted hand move.
-2. Resolve mixed pools and role eligibility from the registry and current owner. Nate selected manual family changes on December 5. After same-family recovery fails, retain the family until an operator selects another. Resume a continuing member’s pending claim after host loss. Show pending, failed and completed members separately.
+2. Resolve mixed pools and role eligibility from the registry and current owner. Nate selected manual family changes on December 5. After same-family recovery fails, retain the family until an operator selects another. After the loss of the member host, a pending native group move resumes; a pending pane move or family switch waits for the next run of the same command, by hand or by its caller, and that run completes it (brain, 2026-12-08). Host loss means loss of the member’s host: natedev holds the staff authority and the admission record, so with natedev lost no claim can resume (brain, 2026-12-08). Show pending, failed and completed members separately.
 3. Count each producer under its observed native account on the Accounts status board. Match the verified session and host to the current staff owner. Use the Claude process configuration or the Codex process home. Remove the shared family filters at `scripts/accounts/accounts.py:8303–8306,8378–8380`. Deduplicate by current owner and native session. Report missing native account evidence separately. Preserve the existing lifecycle status for inactive members.
 4. Read the verified job binding for Claude and Codex sessions. Pugsley phase 2 removed its writer, and pugsley phase 5 adds it back. Count active jobs under `designer` or `reviewer`. Count an ordinary `worker.review` under `workers`. Attribute each session once to its observed numbered account, model and effort. Ignore saved profiles and finished job bindings.
 5. Follow Nate’s item 248 rule at `docs/accounts.md:222–224` and `65d542baf8`. Use local evidence for every displayed assigned role count, model count and session name. Peer failure never changes those values. Keep peer data only as optional metadata for an existing `spare` row. Preserve the blank spare display and existing Problems and local-read error rules.
@@ -477,6 +480,14 @@ gomez phase 2 supplies the controller shared with the watchdog. Its ancestors pu
 **Constraints from prior phases:** Fixture work can run beside Phases 5–7. The integrated job-count gate runs after pugsley phase 5, which restores the job binding writer. Integrated acceptance needs Phase 6’s manual-family policy revision, because Phase 1 still permits automatic switching for installed assignments (`scripts/whoami/quota_alert.py:1239`). Run the saved-family checks against that revision. The registry-reader deployment proof (Phase 6) and the peer-count decoder rollout record (this phase) are separate gates. `accounts.py` already keeps displayed counts, models and names local; keep that as a regression check. Use gomez phase 1’s family-scoped pins and gomez phase 2’s admitted claim. A watchdog observes pugsley phase 1’s generation before acting. These are on `familyplan-worktree` before this phase starts: pugsley phase 1; gomez phases 1 and 2.
 
 **Acceptance gate:** Compare preview with actual recipients. Test zero weekly allowance, credits off, no capacity, a hand move, a stop race, quota refusal and unknown peer reach. Verify the saved family through exhaustion, recovery and the next authorized launch under the Phase 6 policy. Keep both live producers in the expected counts and models at `scripts/accounts/test_status_board.py:288–292`. Change the default from Claude to Codex with both producers active. Require each producer once under its observed account before and after the change. Read the status and Models tables on each fixture job’s launch host. Swap hosts and families. Check local counts, models and names with a fresh, stale, unreadable or absent peer. A peer-only job adds zero displayed roles, counts or names. Test peer payloads through the decoder separately. Restart after either decoder revision changes and require the legacy format until both revisions are verified again. Read twice and require stable totals. End one job and require only its count to fall. Run `./scripts/lib/py -m unittest scripts.accounts.test_next_moves scripts.accounts.test_unit_watchdog scripts.accounts.test_accounts scripts.accounts.test_status_board` and the affected gate.
+
+**Follow-up (Phase 8c, todo).** Protect admitted move claims on the Mac stop path. Phase 8b keeps main's Mac Codex stop without a staff ownership or move claim lookup (familyplan, 2026-12-08). The 8b closure review found three faults in the per-process check:
+
+1. A slow Mac recovery move can use up the shared identity deadline. The next leader is then killed without a check of its admitted claim (`scripts/production/codex_hard_stop.py:1252`).
+2. One identity read can use the rest of the Mac request lease, so the stop sends no signal where main sends some (`scripts/production/codex_hard_stop.py:565`).
+3. The login is read once per group of processes. With slow reads, fewer leaders get a signal than on main (`scripts/production/codex_hard_stop.py:1260`).
+
+The Mac stop must send main's signals, in main's order, under every identity read failure, before it withholds a signal for a claim.
 
 ### Phase 9 — Make `/default_models` give one answer in both formats  · status: done
 

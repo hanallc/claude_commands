@@ -457,15 +457,7 @@ def urgent_usage_read(notes: list[Note], selection: ClaudeAccountsInUse, workers
                     return True
             except ValueError:
                 pass
-    # A fallback can restore workers as soon as its reset passes.
-    from scripts.whoami import quota_alert
-    try:
-        saved = cast(object, json.loads(quota_alert.STATE.read_text(encoding="utf-8")))
-        return isinstance(saved, dict) and bool(cast(dict[str, object], saved).get("switch"))
-    except FileNotFoundError:
-        return False
-    except (OSError, ValueError):
-        return True
+    return False
 
 
 def claude_note_logins(notes: Iterable[AgentNote]) -> dict[str, str]:

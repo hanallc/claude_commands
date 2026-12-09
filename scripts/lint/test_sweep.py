@@ -507,6 +507,11 @@ class DepInfoTests(SweepCase):
 
 
 class AllMachineSweepTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        # The live Mac switch must not decide a test. A test that needs it off patches it again.
+        _ = self.enterContext(mock.patch.object(sweep, "_mac_switched_off", return_value=False))
+
     def process(self, status: int = 0, stdout: str = "", stderr: str = "") -> mock.MagicMock:
         process = mock.MagicMock()
         cast(mock.Mock, process.__enter__).return_value = process
@@ -648,6 +653,19 @@ class AllMachineSweepTests(unittest.TestCase):
         assert command.call_args is not None
         mac_argv = cast(list[str], command.call_args.args[0])
         self.assertEqual(mac_argv[4], "/fixture/installed/scripts/mac_test/mac_queue_run.py")
+
+    def test_a_mac_off_by_its_switch_is_skipped_with_one_line_and_no_alert(self) -> None:
+        with (mock.patch.object(sweep, "sweep_unused_folders", return_value=0) as local,
+              mock.patch.object(sweep, "_mac_switched_off", return_value=True),
+              mock.patch.object(subprocess, "Popen") as command,
+              mock.patch.object(subprocess, "run") as sender,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(sweep.main(["--unused-folders", "--all-machines"]), 0)
+        local.assert_called_once()
+        command.assert_not_called()
+        sender.assert_not_called()
+        self.assertEqual(output.getvalue().strip(),
+                         "Nightly build folder sweep on Mac skipped: the Mac is off by its switch (enabled.mac=off).")
 
     def test_mac_failure_sends_one_alert_with_queue_output_and_returns_one(self) -> None:
         queue = self.process(2, "queue refused\n", "Mac queue\n")

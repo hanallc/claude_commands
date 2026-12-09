@@ -299,65 +299,112 @@ nate, 18:43 EST Dec 7 (brain tab): "implement the showrunner setting and make th
 
 **Binds later work:** the 6b publication runs the migration on the live file. Phase 5 item 9 holds the three Phase 9 minors.
 
-### Phase 10 — Restore evidence before a test-role switch publishes its owner  · status: todo
+### Phase 10 — Restore evidence before a test-role switch publishes its owner  · status: done
 
-**Depends on:** Phase 9; pugsley phase 3b (`scripts/backup/state_backup_peer.py`, tip from pugsley)
+familyplan 19:28 and 20:35 EST Dec 7, from pugsley's phase 3b review: a stopped or remote source stays fenced until the switch restores its evidence. pugsley 3b (b9ba36045c) is merged in 1ccbd54215.
 
-familyplan 19:28 and 20:35 EST Dec 7, from pugsley's phase 3b review: a stopped or remote source stays fenced until the switch restores its evidence.
+#### As-built
 
-#### Work Order
-
-**Goal:** A test-role profile switch calls pugsley's restore entry after the destination is proved and before the owner is published, and a group switch keeps every member claim until the group finishes.
-
-**Test roles.** `i1716-` units and workers in private registries and staff files. Live roles take the 0f87c0ce99 path with no new read, check or wait.
-
-**Spec:**
-
-1. In `stop_resume.py` after `DESTINATION_PROVED` (near 1620) and before owner publication, call `state_backup_peer.restore_for_switch(member=<the switching member's current staff id>, destination=<proved staff id>, native_start=<native session id from the start proof>, account_home=<destination account home>)`.
-2. On `state_backup.BackupRefused`, publish no owner. The switch stays pending with the error text; the fence stays. Retry calls the entry again.
-3. For a live role the entry returns at once; add no other change on the live path.
-4. `set_model.py` group switch (near 1364): keep each member's switch claim until the whole group finishes, then clear all claims of that revision together. A failed group keeps the claims for recovery. A member whose switch already published keeps its claim until the group ends.
-5. Tests: the call order (proved, restored, published); a refusal leaves the owner and the fence; Retry after a refusal; a three-member group where member 2 fails keeps all claims; a full group clears them together; a live role makes no call that changes state.
+- A test-role switch in `stop_resume.py` calls `state_backup_peer.restore_for_switch(member, destination, native_start=<encoded start proof>, account_home)` after `DESTINATION_PROVED`. The entry imports the revision and publishes the owner; the switch publication after it is idempotent. On `BackupRefused` the switch stays pending, publishes no owner and keeps the fence; Retry calls the entry again. Live roles skip the call.
+- A group switch in `set_model.py` keeps each member claim while any member is pending. At a terminal group result, `moves.finish_profile_switch_group` clears the claims of all confirmed and rolled-back members under one lock and keeps pending requests. Retry of a saved result repeats the cleanup with no new write.
+- The Berth and shutdown CLI fixtures pass a native start proof and a private peer revision to the real restore entry.
 
 **Files:**
 
-- `scripts/agents/stop_resume.py`, `scripts/agents/set_model.py` — impl.
-- `scripts/agents/test_stop_resume.py`, `scripts/agents/test_set_model.py` — test.
+- `scripts/agents/stop_resume.py`, `scripts/agents/set_model.py`, `scripts/accounts/moves.py` — the code.
+- `scripts/agents/test_stop_resume.py`, `scripts/agents/test_set_model.py`, `scripts/accounts/test_moves.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/direct/test_phase_reservation.py` — tests.
 
-**Workers:** 2 writers
+**Binds later work:**
 
-- `impl` — hub: `scripts/agents/stop_resume.py`. Own the files marked impl.
-- `test` — opens as impl. Own the files marked test.
-
-**Constraints from prior phases:** merge pugsley's 3b tip first. Live roles keep the 0f87c0ce99 behavior. Add no new check or refusal for live roles.
-
-**Acceptance gate:** The five test groups in Spec 5 pass. Run the affected gate.
+- pugsley 3c (pugsley-w3c) fixes three restore entry defects: worker-only groups, a unit switch into its own open run, and a row lock held during import. gomez merges that tip.
+- Minor, deferred: after a restore refusal, Retry with a missing destination pane and stop proof rolls back and releases the fence (`stop_resume.py:1617`).
 
 ### Phase 11 — Repair the phase 9 producer review  · status: done
 
-**Depends on:** Phase 9 (38dde6dc7e)
+familyplan 21:29 EST Dec 7, brain review of 38dde6dc7e: "fix these and only these".
 
-familyplan 21:29 EST Dec 7, brain review of 38dde6dc7e: not go yet; one live fault and three fixes, "fix these and only these".
+#### As-built
 
-#### Work Order
-
-**Goal:** Close brain's four Phase 9 findings with no other change.
-
-**Spec:**
-
-1. F1 (blocks, live fault) `scripts/agents/models_config.sh:709-735` `_agents_resolve_task_from_table`: with no `[roles]` section, a resolve in a loaded table now starts `models_registry.py role-profile` for each role task row. `/default_models` with no arguments and `agents_resolve_print` (`progress_history.py:2658`) run two processes; base 0f87c0ce99 runs none. Run the `role-profile` call only when `_models_config_roles_configured` is true. On a file with no `[roles]`, the process count and output must equal base. Add a process-count test for both commands on an installed file.
-2. F2 These routes do not use the one `roles_configured` test: `scripts/production/staff.py:4799`, `scripts/lib/registry_rows.py:213` (`"roles" in parse_registry`), `scripts/agents/models_config.sh:865` and `:1578` (`has_section role_service_tiers`). Use the one function (Python: the one Python function; shell: `_models_config_roles_configured`). impl owns the Python; test owns the shell.
-3. F3 `scripts/lib/registry_rows.py:116-118` `role_row_key`: a wrong setting name reads as an instance (`unit.compact_windw=300000` becomes a model row of instance `compact_windw`). Cause: the old setting-less `[roles]` row reader. No installed file has that form. Remove that reader in this phase; `parse_role_key` then refuses a bad key. Keep only the readers of the sections the live file holds until 6b (the installed sections) plus the role-first `[roles]` form. Add the refusal test for `unit.compact_windw`.
-4. F4 Docs state `[roles]` as live: `docs/as-built/accounts.md:263-264` and `:328-329`, `docs/as-built/shutdown-and-restart.md:579` and `:595-602`, `docs/as-built/agent-registry.md:37-66`. main keeps `[producer_defaults]` and `[compact_windows]` until 6b. State both forms with the condition: the installed sections are live now; the `[roles]` form applies after the 6b publication.
+- With no `[roles]` section, every shell resolve, fresh or from a loaded table, runs the 0f87c0ce99 path: same output, exit status and processes, no `role-profile` call. With `[roles]`, a fresh resolve gets the table and the role profile from one `models_registry.py shell --launch` helper.
+- One roles-configured check: `models_registry.roles_configured` in Python, `_models_config_roles_configured` in Bash.
+- The setting-less `[roles]` row reader is removed. `parse_role_key` refuses a bad setting such as `unit.compact_windw`. A legacy key decoder remains only for saved receipts in `staff.py`.
+- `docs/as-built/accounts.md`, `docs/as-built/agent-registry.md` and `docs/as-built/shutdown-and-restart.md` state the installed sections as live and the `[roles]` form as the form after the 6b publication.
 
 **Files:**
 
-- `scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`, `scripts/production/staff.py`, `docs/as-built/accounts.md`, `docs/as-built/shutdown-and-restart.md`, `docs/as-built/agent-registry.md`, `scripts/agents/set_model.py` — impl.
-- `scripts/agents/models_config.sh`, `scripts/agents/default_models.sh`, `scripts/agents/test_models_config.sh`, `scripts/lib/test_models_registry.py`, `scripts/agents/test_set_model.py`, `scripts/production/test_staff_operation.py` — test.
+- `scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`, `scripts/production/staff.py`, `scripts/agents/set_model.py`, `scripts/agents/models_config.sh`, `scripts/agents/default_models.sh` and the three docs — the fixes.
+- `scripts/agents/test_models_config.sh`, `scripts/lib/test_models_registry.py` and the modules whose private fixtures moved to `.model` keys — tests.
 
-**Workers:** 2 writers
+**Binds later work:** brain's list of old readers for 6b went to wednesday for its 6b section.
 
-- `impl` — hub: `scripts/lib/registry_rows.py`. Own the files marked impl.
-- `test` — opens as impl. Own the files marked test.
+### Phase 12 — Make the preview key equal the written key  · status: done
 
-**Acceptance gate:** Installed-format process count and output equal 0f87c0ce99; `unit.compact_windw` is refused; both shell suites and the affected gate pass.
+familyplan 22:20 EST Dec 7: brain's go for Phases 9 and 11 (natemerge order 21) with two notes, no block.
+
+#### As-built
+
+- `scripts/agents/set_model.py` `_preview_key` takes the key from the prepared write. The preview key always equals the written key: a first named row is `<key>.model` on an installed file and on a `[roles]` file; a role default on an installed file keeps its installed key.
+- The installed `designer` dry-run JSON and preview ID equal 0f87c0ce99.
+- No `models.conf` copy on natedev (7979 checked Dec 7 22:25 EST) has a `[roles]` row.
+
+**Files:**
+
+- `scripts/agents/set_model.py` — the fix.
+- `scripts/agents/test_set_model.py` — the three preview cases.
+
+### Phase 13 — Repair the phase 10 producer review  · status: done
+
+familyplan 00:00 EST Dec 8, brain review of 164c5c13a5: "NOT go alone". Built on pugsley 3c-3f (merged in 2e06219dae, ddcf79adde, 62c3782ea3, bc0705c860).
+
+#### As-built
+
+- A test-role `set_model` switch calls `state_backup_peer.export_for_switch(operation, members)` through `stop_resume.export_profile_switch`. A single member exports after `STOPPED` and before the destination starts. A group partitions its test workers by unit director; each partition stops every member, exports once, then starts each destination. Live roles make no call.
+- Retry from a journal at `PANE_RESERVED` or `DESTINATION_PROVED` with no recorded export exports first.
+- A group submission saves `group_parents` before the first admission. Each partition's operation ID comes from the submission operation and the parent, so Retry reuses the admitted claims. There is one progress format.
+- An admission refusal for one member gives a pending result for that member only. No SWITCH claim exists without a journal.
+- Three real peer tests run `set_model` to a completed switch for a unit, a worker group across two directors and a producer with no run, with no replaced recovery helpers. The other switch tests replace the recovery helpers.
+
+**Files:**
+
+- `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py` — the code.
+- `scripts/agents/test_set_model.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_shutdown_cli.py` — tests.
+
+**Binds later work:** none. Phase 14 closed the paused-worker minor.
+
+### Phase 14 — Complete the test-role switch before the pilot  · status: done
+
+familyplan 00:04 PST Dec 8, showrunner order after brain's go for bddea0c034. Built on pugsley 3g d9d709ffe8 (merged in 8e3d437e5b). Checkpoint 530ceb9c7e.
+
+#### As-built
+
+- A test-role switch calls `state_backup_peer.preflight_for_switch(members=...)` before the fence and the first stop: a single member before admission, a group once per partition. A `BackupRefused` refuses the switch with its reason. It stops no member and writes no claim or fence. Retry at `STOPPED` or later skips the preflight.
+- A pending member does not hold its group down. Ready workers export and start; only the pending member waits.
+- Retry of the same submission completes a worker paused between its stop and its export. A later switch for it is admitted. A completed worker stays complete if it pauses later.
+- Retry reads main's `rollback_rows` progress and main's journals (no `exported` field). A switch that main started finishes by main's rules: no preflight, no export, no fence of a published successor.
+- `stop_resume._admit_profile_switch` is private.
+- `state_backup_peer._local_switch_recovery` notes that an operation has one revision. A test shows export and restore give the same host answer for a same-host and a cross-host switch.
+
+**Files:**
+
+- `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py` — the code.
+- `scripts/agents/test_set_model.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/backup/test_state_backup.py` — tests.
+
+**Binds later work:** deferred minor: a worker that pauses after staging and before the group export can still start, because the pause write does not share the export lock.
+
+### Phase 15 — Clean up after the phase 14 review  · status: done
+
+familyplan 01:21 PST Dec 8, brain notes on 530ceb9c7e ("reviewed, go"). Checkpoint 0f242fffe5.
+
+#### As-built
+
+- Deferred recovery removes the old journal and work file after the claim points to the new operation.
+- `moves.replace_admitted_member_move_request` replaces the admitted request under the claim lock. `stop_resume` calls no private `moves` function.
+- The profile switch journal types live in `scripts/agents/profile_switch_journal.py`. `stop_resume` and `state_backup_peer` import them from there, so the two modules have no import cycle.
+- A test covers deferred recovery from `STOPPED`.
+
+**Files:**
+
+- `scripts/accounts/moves.py`, `scripts/agents/stop_resume.py`, `scripts/agents/profile_switch_journal.py`, `scripts/backup/state_backup_peer.py` (one import line), `docs/as-built/staff-accessors.md` — the code and its accessor entry.
+- `scripts/agents/test_stop_resume.py`, `scripts/accounts/test_moves.py` — tests.
+
+**Binds later work:** deferred minor: a power loss right after the old journal removal can restore the old files, and Retry does not repeat the cleanup.

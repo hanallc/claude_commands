@@ -105,13 +105,12 @@ printf '%s\\n' "$MAC_ONLY" "$MAC_REASON" "$LOCAL_ONLY" "$NO_CACHE" "$PINNED_TARG
             "--local": ("Linux API", ()),
             "--env": ("COLOR", ("--mac", "macOS graphics")),
             "--fetch": ("target/shots", ("--mac", "macOS graphics")),
-            "--box-type": ("g6.2xlarge", ("--target", "hana-gpu")),
-            "--region": ("eu-west-3", ("--target", "hana-gpu")),
             "--outside-daily-limit": ("Nate approved this run", ("--target", "hana-gpu")),
             "--gpu-tests": ("only", ()),
         }
         command_options = {
             "--tree", "--test", "--name", "--run-ignored", "--features", "--filter", "--bin", "--example",
+            "--box-type", "--region",
         }
         self.assertEqual(verify_value_options(), routing_options.keys() | command_options)
         script = parser + r'''

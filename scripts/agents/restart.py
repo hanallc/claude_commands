@@ -121,6 +121,60 @@ class DirectorSwitchAdmission:
 
 
 @dataclass(frozen=True)
+class ProfileSwitchPane:
+    session: str
+    pane: str
+    terminal: str
+
+    def verify(self, client: herdr.Herdr) -> None:
+        if client.session != self.session:
+            raise ValueError("the Herdr session does not match the saved switch")
+        herdr.forget_pane_evidence(self.session, self.pane)
+        try:
+            terminal = client.command_terminal(self.pane)
+        except herdr_types.HerdrFailure as error:
+            if isinstance(client.pane_row(self.pane), herdr.NoPane):
+                raise herdr_types.HerdrFailure(f"{self.pane}: the saved pane is missing", "pane_not_found") from error
+            raise
+        if terminal != self.terminal:
+            raise ValueError("the terminal does not match the saved switch")
+
+    def observe(self, client: herdr.Herdr, family: staff.NativeFamily, *, native: str = "") -> herdr.ForegroundLaunch:
+        self.verify(client)
+        foreground = client.foreground_launch(self.pane, family)
+        self.verify(client)
+        if native and foreground.process.current_identity != native:
+            raise ValueError("the destination native ID does not match the saved switch")
+        return foreground
+
+
+class UnreservedProfileStart(Enum):
+    UNRESERVED = "unreserved"
+
+
+@dataclass(frozen=True)
+class NewProfileDestination:
+    pane: ProfileSwitchPane
+    marker: str
+    record_start: Callable[[staff.StaffId], None]
+
+
+@dataclass(frozen=True)
+class SavedProfileDestination:
+    pane: ProfileSwitchPane
+    native: str
+
+
+@dataclass(frozen=True)
+class ProfileSourceRecovery:
+    pane: ProfileSwitchPane
+    native: str
+
+
+type ProfileStart = UnreservedProfileStart | NewProfileDestination | SavedProfileDestination | ProfileSourceRecovery
+
+
+@dataclass(frozen=True)
 class ProfileSwitchLaunch:
     member: staff.StaffRow
     settings: models_registry.LaunchSettings
@@ -131,6 +185,7 @@ class ProfileSwitchLaunch:
     environment: dict[str, str]
     arguments: tuple[str, ...]
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission
+    start: ProfileStart = UnreservedProfileStart.UNRESERVED
 
     @property
     def home(self) -> staff.SessionHome:
@@ -293,13 +348,36 @@ def retain_profile_berth(launch: ProfileSwitchLaunch, handoff: phase_reservation
 
 
 def profile_switch_pane(launch: ProfileSwitchLaunch, client: herdr.Herdr) -> str:
-    """Find the unique pane reserved for this operation, or create it once."""
-    panes = [pane["pane_id"] for pane in client.panes() if pane.get("label") == launch.title]
-    if len(panes) > 1:
-        raise ValueError("more than one pane matches the profile switch")
-    if panes:
-        return panes[0]
+    """Open a pane for this operation."""
     return herdr.open_tab(client.session, launch.workspace, launch.title, str(launch.directory), launch.environment)
+
+
+def find_open_profile_switch_pane(client: herdr.Herdr, title: str) -> ProfileSwitchPane | None:
+    """Find the shell that opened for this saved reservation."""
+    matches = [row for row in client.panes() if row.get("label") == title]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError("the switch reservation matches more than one pane")
+    row = matches[0]
+    pane = row["pane_id"]
+    if not (terminal := row.get("terminal_id")):
+        raise ValueError("the switch reservation has no terminal")
+    if row["session_id"] is not None or not isinstance(client.pane_activity(pane), herdr.PaneAtShell):
+        raise ValueError("the switch reservation does not have an empty shell")
+    return ProfileSwitchPane(client.session, pane, terminal)
+
+
+def verify_unstarted_profile_pane(client: herdr.Herdr, pane: str, terminal: str) -> None:
+    """Check that an old reservation can roll back without a destination stop."""
+    if not pane:
+        return
+    row = client.pane_row(pane)
+    if isinstance(row, herdr.NoPane):
+        return
+    if row["session_id"] is not None or not herdr.check_target(
+            "", action="close", place=herdr.HerdrPlace(client.session, pane), terminal=terminal, pane_info=row, client=client):
+        raise ValueError("the old switch reservation has no proof of an empty shell")
 
 
 def process_account_home(environment: Mapping[str, str], variable: str, kind: str) -> Path:
@@ -315,9 +393,9 @@ def claude_pane_profile(client: herdr.Herdr, pane: str, terminal: str, identity:
 
 
 def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
-                             settings: models_registry.LaunchSettings) -> None:
+                             settings: models_registry.LaunchSettings, *, terminal: str = "") -> None:
     """Check the model and effort the verified pane shows now."""
-    terminal = client.command_terminal(pane)
+    terminal = terminal or client.command_terminal(pane)
     process = client.native_pane_process(pane, settings.kind, operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
     if process.current_identity != identity:
         raise herdr_types.HerdrFailure(f"{pane}: the conversation changed", "wrong_target")
@@ -347,32 +425,61 @@ def claude_account_model(model: str, home: Path, timeout: float) -> str:
 
 def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: herdr.Herdr, *,
                               started_at: datetime) -> ProvedSwitchDestination:
-    """Start in the reserved pane only when its original shell still owns it."""
+    """Bind a new launch or verify the native ID saved for this pane."""
     from scripts.agents import remote
 
+    start = launch.start
+    if isinstance(start, UnreservedProfileStart) or start.pane.pane != pane:
+        raise ValueError("the launch pane does not match the saved switch")
+    start.pane.verify(client)
+    arguments = launch.arguments
+    marker = ""
+    if isinstance(start, NewProfileDestination) and launch.settings.kind == "codex":
+        # An unselected profile records the launch in argv without changing the active profile.
+        marker = f"profiles.profile_switch_{start.marker}.model={json.dumps(launch.settings.model)}"
+        arguments = ("-c", marker, *arguments)
     if isinstance(client.pane_activity(pane), herdr.PaneAtShell):
         environment = herdr.prepare_session_environment("", str(launch.directory), launch.environment,
                                                           herdr.NO_ENVIRONMENT_REMOVALS)
         if isinstance(environment, nix_env.Refused):
             raise ValueError(str(environment))
-        terminal = client.command_terminal(pane)
+        if isinstance(start, SavedProfileDestination):
+            arguments = resume_proved_profile_destination(launch, start.native).arguments
         configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label(launch.account.label, launch.settings.kind),
             member_launch.ModelId(launch.settings.model), member_launch.Effort(launch.settings.effort), launch.home.path)
-        started = herdr.launch_prepared_agent(client.session, herdr.ExistingPane(pane, terminal), environment,
-            launch.settings.kind, list(launch.arguments), herdr.NoOpeningPrompt(),
+        start.pane.verify(client)
+        if isinstance(start, (SavedProfileDestination, ProfileSourceRecovery)):
+            current = staff.authority_snapshot()
+            if staff.switch_native_conflicts(current.all_rows, launch.member.id, start.native):
+                raise ValueError(f"{start.native}: the native conversation belongs to another member")
+        started = herdr.launch_prepared_agent(client.session, herdr.ProfileSwitchPaneLaunch(pane, start.pane.terminal), environment,
+            launch.settings.kind, list(arguments), herdr.NoOpeningPrompt(),
             int(conf.read("shutdown").number("start_seconds") * 1000), agent=launch.member.id, client=client,
             configured=configured)
         if isinstance(started.outcome, herdr.AgentNotStarted) and isinstance(client.pane_activity(pane), herdr.PaneAtShell):
             raise ProfileDestinationNotStarted(started.outcome.reason)
         if isinstance(started.outcome, herdr.PromptNotSubmitted):
             raise ValueError(started.outcome.reason)
-    native = client.foreground_launch(pane, launch.settings.kind)
+        if started.pane != pane:
+            raise ValueError("the launch pane does not match the saved switch")
+    expected = "" if isinstance(start, NewProfileDestination) else start.native
+    native = start.pane.observe(client, launch.settings.kind, native=expected)
     identity = staff.native_id(native.process.current_identity)
+    if isinstance(start, NewProfileDestination):
+        if launch.settings.kind == "codex":
+            options = iter(native.arguments[1:])
+            proved = any(option == "-c" and value == marker for option, value in
+                         (herdr.codex_option(arg, options) for arg in options))
+        else:
+            proved = identity == start.marker and ("--session-id", start.marker) in zip(native.arguments, native.arguments[1:])
+        if not proved:
+            raise ValueError("the destination process does not match this switch launch")
+        start.record_start(identity)
     try:
         pane_record.verify_native_profile(launch.settings, native.arguments, native.process.environment, launch.home.path)
         if _switch_permissions(native.arguments) != _switch_permissions(launch.arguments):
             raise ValueError("the destination has different role permissions")
-        verify_live_pane_profile(client, pane, identity, launch.settings)
+        verify_live_pane_profile(client, pane, identity, launch.settings, terminal=start.pane.terminal)
     except ValueError as error:
         raise ProfileDestinationRejected(identity, str(error)) from error
     return ProvedSwitchDestination(identity, pane,
@@ -416,7 +523,7 @@ def resume_proved_profile_destination(launch: ProfileSwitchLaunch, identity: str
     return replace(launch, arguments=("--resume", identity, *launch.arguments[:index], *launch.arguments[index + 2:]))
 
 
-def _codex_profile_prompt(client: herdr.Herdr, pane: str, row: staff.StaffRow, home: Path, text: str,
+def _codex_profile_prompt(client: herdr.Herdr, pane: ProfileSwitchPane, row: staff.StaffRow, home: Path, text: str,
                            timeout: float) -> herdr.PromptSubmitOutcome:
     prompt = script_prompt(text)
 
@@ -431,7 +538,8 @@ def _codex_profile_prompt(client: herdr.Herdr, pane: str, row: staff.StaffRow, h
     if not received():
         deadline = time.monotonic() + operation_deadline.remaining(timeout)
         with operation_deadline.within(deadline):
-            client.prompt(pane, prompt, target=row.current_session)
+            pane.verify(client)
+            client.prompt(pane.pane, prompt, target=row.current_session)
         while not received():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -473,9 +581,13 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
         f"{command}\n{run}Check build, push and acceptance receipts before issuing work.\n" +
         "Use the saved dispatch and message IDs. Continue the last unfinished authorized work.")
     timeout = conf.read("shutdown").number("start_seconds")
+    if isinstance(launch.start, UnreservedProfileStart) or launch.start.pane.pane != pane:
+        raise ValueError("the continuation pane does not match the saved switch")
+    saved_pane = launch.start.pane
     if launch.settings.kind == "codex":
-        return _codex_profile_prompt(client, pane, published, launch.home.path, text, timeout)
+        return _codex_profile_prompt(client, saved_pane, published, launch.home.path, text, timeout)
     opening = herdr.OpeningPrompt(text, herdr.SessionTranscript(launch.home.path, published.current_session))
+    saved_pane.verify(client)
     return client.submit_opening_prompt(pane, opening, since, int(timeout * 1000))
 
 
