@@ -1808,7 +1808,7 @@ class GateWorker:
                             if retry == 0:
                                 _ = hold.enter_context(self._cli_timing.step('prepare_gate_launch'))
                                 launch_booking = hold.enter_context(self.book.gate_launch_transaction(
-                                    attempt, self.box_region, month=(self.settings_path, lambda: int(self.clock()))))
+                                    attempt, self.box_region, spending=(self.settings_path, lambda: int(self.clock()))))
                                 self.size_vcpus = vcpus
                                 if not fresh_assignment and self.clock() >= expires:
                                     launch_booking.close_gate(attempt, int(self.clock()))
@@ -2027,7 +2027,7 @@ class GateWorker:
             with ExitStack() as hold:
                 _ = hold.enter_context(self._cli_timing.cost_ledger_step('prepare_gate_booking'))
                 booking = hold.enter_context(self.book.gate_booking_transaction(
-                    month=(self.settings_path, lambda: int(self.clock()))))
+                    spending=(self.settings_path, lambda: int(self.clock()))))
                 if new_launch and previous is None:
                     if not paired:
                         with step('charges'):

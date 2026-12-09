@@ -233,16 +233,14 @@ def stage_ledger_assets(settings: BackupSettings, source: int, staged: Path, man
     if history is None:
         return
     name, digest = history
-    for asset in (name, ledger.LEDGER_MONTH_PATTERN):
-        relative = PurePosixPath(asset)
-        if (not any(matches(relative.parts, pattern) for pattern in settings.include)
-                or any(matches(relative.parts, pattern) for pattern in settings.exclude)):
-            raise BackupRefused(f'{asset} is required by the cost ledger but is outside the backup patterns')
-        try:
-            manifest['files'][asset] = stage_named_file(staged, source, relative)
-        except FileNotFoundError as error:
-            if asset == name:
-                raise BackupRefused('The cost ledger history is missing') from error
+    relative = PurePosixPath(name)
+    if (not any(matches(relative.parts, pattern) for pattern in settings.include)
+            or any(matches(relative.parts, pattern) for pattern in settings.exclude)):
+        raise BackupRefused(f'{name} is required by the cost ledger but is outside the backup patterns')
+    try:
+        manifest['files'][name] = stage_named_file(staged, source, relative)
+    except FileNotFoundError as error:
+        raise BackupRefused('The cost ledger history is missing') from error
     if manifest['files'][name] != digest:
         raise BackupRefused('The cost ledger history does not match its manifest')
 
@@ -262,8 +260,7 @@ def snapshot(settings: BackupSettings, staged_files: Path) -> BackupManifest:
             ]
             for name in names:
                 relative = PurePosixPath(folder, name)
-                if len(relative.parts) == 1 and (fnmatchcase(name, ledger.LEDGER_HISTORY_PATTERN)
-                                                or name == ledger.LEDGER_MONTH_PATTERN):
+                if len(relative.parts) == 1 and fnmatchcase(name, ledger.LEDGER_HISTORY_PATTERN):
                     continue
                 if (temporary_target(name) is not None
                         or not any(matches(relative.parts, pattern) for pattern in settings.include)

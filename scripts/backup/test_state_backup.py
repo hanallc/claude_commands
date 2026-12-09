@@ -343,11 +343,10 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
 
     def allow_split_ledger(self) -> None:
         self.replace_setting('state_backup.conf', 'include.patterns = cost-ledger.json',
-            f'include.patterns = cost-ledger.json {ledger.LEDGER_HISTORY_PATTERN} {ledger.LEDGER_MONTH_PATTERN}')
+            f'include.patterns = cost-ledger.json {ledger.LEDGER_HISTORY_PATTERN}')
 
     def test_backup_requires_patterns_and_copies_the_referenced_history(self) -> None:
         name, content = self.put_split_ledger()
-        self.put(ledger.LEDGER_MONTH_PATTERN, b'{}\n')
         self.put(f'cost-ledger-history-{"0" * 64}.json', b'unreferenced')
         result = self.command('run')
         self.assertNotEqual(result.returncode, 0)
@@ -355,7 +354,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.allow_split_ledger()
 
         last = self.backup()
-        self.assertEqual(set(last['manifest']['files']), {'cost-ledger.json', name, ledger.LEDGER_MONTH_PATTERN})
+        self.assertEqual(set(last['manifest']['files']), {'cost-ledger.json', name})
         destination = self.root / 'restore'
         result = self.command('restore', str(self.mac_folder / last['archive']), '--into', str(destination))
         self.assertEqual(result.returncode, 0, result.stderr)
