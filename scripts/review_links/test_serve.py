@@ -420,12 +420,13 @@ class ReviewLinksServerTests(unittest.TestCase):
             self.test_accounts_http_retries_one_account_move_and_reloads_native_proof.__name__,
             self.test_accounts_http_waits_for_combined_worker_move_authority.__name__,
         )
-        accounts_browser = self._testMethodName in (
+        concurrent_profile_switch = self._testMethodName == self.test_accounts_http_serves_another_page_during_a_family_switch.__name__
+        profile_form = concurrent_profile_switch or self._testMethodName in (
             self.test_served_accounts_form_submits_a_named_profile.__name__,
             self.test_served_accounts_form_retries_named_removal_after_failed_receipt_write.__name__,
             self.test_served_accounts_form_retries_pending_removal_after_reload.__name__,
         )
-        if worker_move or accounts_browser or self._testMethodName in (
+        if worker_move or profile_form or self._testMethodName in (
             self.test_accounts_post_saves_and_clears_a_producers_next_move.__name__,
             self.test_accounts_http_profile_actions_use_current_registry_after_reload.__name__,
             self.test_accounts_http_recovers_the_published_family_switch_on_a_second_listener.__name__,
@@ -439,8 +440,16 @@ class ReviewLinksServerTests(unittest.TestCase):
                 "HOME": str(temporary / "home"),
                 "XDG_CONFIG_HOME": str(temporary / "home" / ".config"),
             })))
-            if worker_move or accounts_browser:
+            if worker_move or profile_form:
                 self.accounts_form_config(configuration)
+            if concurrent_profile_switch:
+                with (configuration / "console.conf").open("a", encoding="utf-8") as settings:
+                    _ = settings.write(
+                        "page.accounts.label=Accounts\npage.accounts.title=Accounts\npage.accounts.icon=users\n"
+                        + "page.accounts.url=python:scripts.review_links.accounts_page:page_url\n"
+                        + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
+                with (configuration / "review_links.conf").open("a", encoding="utf-8") as settings:
+                    _ = settings.write("# range: 0..\nframe_retry_seconds=2\n")
             if worker_move:
                 with (configuration / "accounts.conf").open("a", encoding="utf-8") as settings:
                     _ = settings.write("# whole: 1..\nremote_group_registration_expiry_seconds=600\n"

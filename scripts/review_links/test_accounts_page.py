@@ -5271,7 +5271,8 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             with self.subTest(source=source):
                 self.assert_shared_move_form(source.format(role="designer"), profiles)
 
-    def pilot_form_fixture(self, *, duplicate_names: bool = False, include_workers_choice: bool = False) -> str:
+    def pilot_form_fixture(self, *, duplicate_names: bool = False, include_workers_choice: bool = False,
+                           delay_move_data: bool = False) -> str:
         codex1 = replace(status_row("codex1"), tool="codex", weekly_left_percent=74)
         entries: tuple[next_moves.NextMove, ...] = (claude_move("units", "claude2"),)
         if include_workers_choice:
@@ -5309,6 +5310,8 @@ const capacity={'claude:opus':claudeCapacity,'claude:sonnet':claudeCapacity,'cod
  'claude:fable':[{label:'claude2',left:'60.0%',fable:'68%',picked:true}]};
 const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
+let releaseMoveData;
+const moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 function getRows({scope,target}){
  const family=target.account?.startsWith('codex') ? 'codex' : 'claude';
  return (scope.role ? members.filter(member=>member.role===scope.role &&
@@ -5322,7 +5325,10 @@ function getRows({scope,target}){
   }));
 }
 window.fetch=async(path,options)=>{
- if(path===location.pathname+'?view=move-data') return reply({members,roles,profiles,model_labels:labels,capacity,receipts,accounts:[]});
+ if(path===location.pathname+'?view=move-data'){
+  if(moveDataGate) await moveDataGate;
+  return reply({members,roles,profiles,model_labels:labels,capacity,receipts,accounts:[]});
+ }
  if(options?.method!=='POST') return {ok:true,text:async()=>fresh};
  if(options.headers['Content-Type']==='application/x-www-form-urlencoded'){
   accountPosts.push(Object.fromEntries(new URLSearchParams(options.body)));
@@ -5351,7 +5357,7 @@ window.fetch=async(path,options)=>{
 };
 </script>""".replace("ROLES", json.dumps(roles)).replace(
             "MEMBER_NAMES", json.dumps(["report", "report" if duplicate_names else "release"])
-        ).replace("PAGE", json.dumps(html).replace("</", "<\\/"))
+        ).replace("DELAY_MOVE_DATA", json.dumps(delay_move_data)).replace("PAGE", json.dumps(html).replace("</", "<\\/"))
         return html.replace("<script>", script + "<script>", 1)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
@@ -5387,6 +5393,12 @@ window.fetch=async(path,options)=>{
   visible(timingNote) && timingNote.textContent==='A profile change moves now.';
  try{
   await flush();
+  openNext().click();await flush();
+  check(!dialog.open && !openRole(),'Next waits for the pilot roster.');
+  releaseMoveData();await flush();
+  check(dialog.open && visible(family) && title.textContent==='Move units' && openRole(),
+   'An early Next opens the pilot form when the roster arrives.');
+  cancel.click();
   const baseline=openNext().outerHTML;
   for(const [launch,timing,fields] of [
    [openNext,'now',{group:'units',move_now:'claude2'}],
@@ -5403,6 +5415,8 @@ window.fetch=async(path,options)=>{
    check([when('now'),when('reset'),when('percent'),percent,measure('all-models'),measure('fable')]
     .every(input=>visible(input) && !input.matches(':disabled')) && !visible(timingNote),
     'An unchanged profile keeps every timing choice available.');
+   check(visible(preview) && preview.querySelectorAll('[data-move-member-id]').length===14,
+    'An unchanged group form lists its pilot members.');
    if(timing==='clear') field('[name=target][value=""]').click();
    else {
     field('[name=target][value=claude2]').click();
@@ -5470,12 +5484,21 @@ window.fetch=async(path,options)=>{
   key(dialog,'Escape');await flush();
   check(!submits.length && !dialog.open && document.activeElement===openRole(),'Cancel restores focus without a submit.');
   openNext().click();
+  field('[name=target][value=claude3]').click();
+  percent.value='37';measure('fable').click();
   change(field('[data-pilot-effort]'),'medium');await flush();
   check(nowOnly() && requests.at(-1).target.profile==='claude:opus:medium',
    'An effort change from Next shows only Now and its note.');
   change(field('[data-pilot-effort]'),'high');await flush();
   check(visible(when('reset')) && visible(when('percent')) && !visible(timingNote),
    'Restoring the profile restores the timing choices.');
+  check(field('[name=target]:checked')?.value==='claude3' && when('percent').checked &&
+   percent.value==='37' && measure('fable').checked,'Restoring the profile keeps unsaved account and quota choices.');
+  field('[name=target][value=claude2]').click();when('reset').click();
+  change(field('[data-pilot-effort]'),'medium');await flush();
+  change(field('[data-pilot-effort]'),'high');await flush();
+  check(field('[name=target]:checked')?.value==='claude2' && when('reset').checked,
+   'Restoring the profile keeps the unsaved reset choice.');
   cancel.click();
 
   const memberMove=id=>find('[data-move-selected-member="'+id+'"][data-move-profile-entry=change]');
@@ -5553,6 +5576,11 @@ window.fetch=async(path,options)=>{
   check(workerPreview.scope.role==='impl' && Object.keys(workerPreview.target).join(',')==='account' &&
    workerPreview.target.account==='codex1' && workerRows.join(',')==='test-worker,codex-override' &&
    !submit.disabled,'The account preview includes the same-family override.');
+  const retained=id=>preview.querySelector('[data-move-member-id="'+id+'"] p')?.textContent;
+  check(field('[data-move-hint]').textContent==='Save moves 2 workers · implement to codex1.' &&
+   retained('test-worker')==='Keeps Codex · gpt-6.2-sol · high' &&
+   retained('codex-override')==='Keeps Codex · gpt-6.2-astra · xhigh',
+   'The account summary names the account and each row keeps its profile.');
   submit.click();await flush();await flush();
   check(!dialog.open && submits.at(-1).request_id===workerPreview.request_id &&
    overridden.account==='codex1' && overridden.profile==='codex:astra:xhigh' && otherFamily.account==='claude2',
@@ -5563,11 +5591,30 @@ window.fetch=async(path,options)=>{
    'The controller preview detects an unchanged account for the role.');
   submit.click();
   check(!dialog.open && submits.length===beforeNoChange,'An unchanged account sends no move.');
+
+  const unitRole=roles.find(role=>role.role==='unit');
+  unitRole.profile='codex:sol:high';
+  Object.assign(members[0],{profile:unitRole.profile,family:'codex',account:'codex1'});
+  document.dispatchEvent(new Event('visibilitychange'));await flush();
+  const beforeCodexPosts=accountPosts.length;
+  for(const launch of [openNext,openRole]){
+   launch().click();await flush();
+   check(family.value==='codex' && model.value==='gpt-6.2-sol' && accountChoices().join(',')==='codex1,codex2' &&
+    when('now').checked && !visible(when('percent')) && !visible(when('reset')),
+    'An unchanged Codex pilot uses Codex destinations and Now.');
+   field('[name=target][value=codex2]').click();await flush();
+   check(requests.at(-1).scope.role==='unit' && JSON.stringify(requests.at(-1).target)==='{"account":"codex2"}' &&
+    !submit.disabled,'An unchanged Codex pilot previews a scoped account move.');
+   if(launch===openNext){submit.click();await flush();}
+   else cancel.click();
+  }
+  check(accountPosts.length===beforeCodexPosts && submits.at(-1).scope.role==='unit' &&
+   submits.at(-1).target.account==='codex2','A Codex pilot move uses the scoped submit request.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        page = self.pilot_form_fixture(duplicate_names=True, include_workers_choice=True)
+        page = self.pilot_form_fixture(duplicate_names=True, include_workers_choice=True, delay_move_data=True)
         page = page.replace("</body>", probe + "</body>")
         reset = json.dumps((AT + timedelta(days=1)).isoformat())
         self.assertEqual(firefox_probe_results(page.replace("RESET", reset).encode()), [[]])
