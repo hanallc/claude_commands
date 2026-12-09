@@ -331,7 +331,7 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                             if outcome == "publisher exits before writing":
                                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                                 self.assertIn(f"change review: failed — {review}:", result.stdout)
-                                self.assertTrue(all(change_review.record_entry(row.get(change_review.CHECK, "")) for row in change_review.pending(review)))
+                                self.assert_entries_added(review, *self.git("rev-list", "--first-parent", "-n", "2", "HEAD").split())
                                 result = self.land_batch(batch)
                     finally:
                         sys.meta_path[:] = [finder for finder in sys.meta_path
@@ -510,7 +510,7 @@ with open(sys.argv[1], "a") as lock:
                 report = f"change review: failed — {review}: {reason}"
                 self.assertIn(report, failed.stdout)
                 self.assertLess(failed.stdout.index("publisher output"), failed.stdout.index(report))
-                self.assertTrue(all(change_review.record_entry(row.get(change_review.CHECK, "")) for row in change_review.pending(review)))
+                self.assert_entries_added(review, *self.git("rev-list", "--first-parent", "-n", "2", "HEAD").split())
                 completed = self.checkout / self.git("rev-parse", "--git-path", "checkpoint-completed")
                 self.assertEqual(list(completed.glob("*/promotion")), [])
                 if outcome == "deadline":

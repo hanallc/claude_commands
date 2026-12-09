@@ -450,8 +450,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             receipt, = self.receipts()
             self.assertEqual(receipt["source_checkpoint"], checkpoint)
             self.assertEqual(receipt["merge_commit"], merge_head)
-            self.assertTrue(all(change_review.record_entry(row[change_review.CHECK]) for row in change_review.pending(review)),
-                            "a failed promotion adds only the entry that its merge added before main moved")
+            self.assert_entries_added(review, merge_head)
             notices = self.events("style_sync.py")
             self.assertEqual(len(notices), 1, "promotion retries must not duplicate the publication notice")
             self.assertIn(merge_head, notices[0])

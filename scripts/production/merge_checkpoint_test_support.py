@@ -812,6 +812,19 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.assertEqual(self.events("review_regime.py"), [])
         self.assertIn("send alpha:", result.process.stdout)
 
+    def assert_entries_added(self, review: Path, *merges: str) -> None:
+        """List 2607: To review holds exactly one record entry for each delivery record of the merges."""
+        from scripts.production import delivery_store
+
+        # The children write the records and lists under the fixture environment, never the live state.
+        with mock.patch.dict(os.environ, self.env):
+            expected = [(record.item, merge) for merge in merges for record in delivery_store.records_for_merge(merge)]
+            keys = change_review.entry_keys()
+        rows = change_review.pending(review) if review.exists() else []
+        self.assertEqual(len(rows), len(expected), rows)
+        self.assertTrue(all(change_review.record_entry(row.get(change_review.CHECK, "")) for row in rows), rows)
+        self.assertEqual([pair for pair in expected if not change_review.entry_added(keys, *pair)], [])
+
     def receipts(self) -> list[dict[str, object]]:
         path = self.root / "history" / "merge_receipts.jsonl"
         return [cast(dict[str, object], json.loads(line)) for line in path.read_text().splitlines()] if path.exists() else []

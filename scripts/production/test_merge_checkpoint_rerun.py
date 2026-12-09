@@ -166,7 +166,7 @@ with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.e
         if stop == "tests":
             self.assertFalse(review.exists())
         else:
-            self.assertTrue(all(change_review.record_entry(row.get(change_review.CHECK, "")) for row in change_review.pending(review)))
+            self.assert_entries_added(review, merge)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), merge)
         if stop == "tests":
             self.assertEqual(self.showrunner_state(), showrunner)
@@ -458,7 +458,7 @@ with patch.object(change_review, "publication_changes", side_effect=staff.StaffU
         self.assertIn("retry after the repair", result.stdout)
         self.assertEqual(self.git("rev-parse", "HEAD"), merge)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), merge)
-        self.assertTrue(all(change_review.record_entry(row.get(change_review.CHECK, "")) for row in change_review.pending(review)))
+        self.assert_entries_added(review, merge)
 
     def test_handoff_reports_the_review_list_when_publication_fails(self) -> None:
         review, checkpoint = self.review_checkpoint("A change | Open it | Result")
