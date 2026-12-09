@@ -693,7 +693,6 @@ A guest result with verdict `error` for the current attempt ends the gate red an
 The controller launches no retry box for that result.
 It marks the result as consumed so a new gate run can launch.
 If the result is missing or names another attempt, the controller treats the box as lost.
-It retries within the same budget as a Spot interruption.
 
 ### Current files for a gate run
 
