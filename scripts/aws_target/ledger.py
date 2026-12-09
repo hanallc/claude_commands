@@ -3808,7 +3808,7 @@ class CostLedger:
             _gate_lock_measurement.reset(token)
 
     @contextmanager
-    def _locked(self, *, lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available'
+    def _locked(self, *, lock_wait: LedgerLockDeadline | Literal['until available', 'no wait'] = 'until available'
                 ) -> Generator[LedgerEvidence]:
         self.directory.mkdir(parents=True, exist_ok=True)
         with (self.directory / "cost-ledger.lock").open("a") as lock:
@@ -4338,7 +4338,7 @@ class CostLedger:
     @contextmanager
     def gate_booking_transaction(self) -> Generator[GateBookingTransaction]:
         """Share one ledger lock across local steps before a gate launch."""
-        notice: tuple[Path, int] | None = None
+        notices: list[tuple[Path, int]] = []
         with self._locked() as state:
             def saved_charges(settings_path: Path) -> None:
                 _ = self._recover_saved_bills(state, read_settings(conf.read(settings_path)))
@@ -4348,22 +4348,21 @@ class CostLedger:
                     self._save(state)
 
             def recheck_gate_booking(settings_path: Path, attempt: str, now: int) -> str:
-                nonlocal notice
                 reason, notice_pending = self._recheck_gate_booking(state, settings_path, attempt, now)
                 if notice_pending:
-                    notice = settings_path, now
+                    notices.append((settings_path, now))
                 return reason
 
             launch = GateLaunchTransaction(close_gate, recheck_gate_booking)
             yield GateBookingTransaction(saved_charges, partial(self._reserve_gate, state),
                 partial(self._set_gate_owner, state), launch.check_launch_booking)
-        if notice is not None:
-            self.start_limit_notice_delivery(*notice, daemon=False)
+        for settings_path, now in notices:
+            self.start_limit_notice_delivery(settings_path, now, daemon=False)
 
     @contextmanager
     def gate_launch_transaction(self, attempt: str, region: str) -> Generator[GateLaunchTransaction]:
         """Save the launch region and any cap check updates together."""
-        notice: tuple[Path, int] | None = None
+        notices: list[tuple[Path, int]] = []
         with self.transaction() as state:
             self._set_gate_region(state, attempt, region)
 
@@ -4371,7 +4370,6 @@ class CostLedger:
                 _ = self._update_gate_resolution(state, attempt, GateAbsent(now))
 
             def recheck_gate_booking(settings_path: Path, attempt: str, now: int) -> str:
-                nonlocal notice
                 _ = self.reconcile_gpu_closure_copies(state, now)
                 try:
                     reason, notice_pending = self._gate_booking_cap(state, settings_path, attempt, now)
@@ -4379,12 +4377,12 @@ class CostLedger:
                     # Close the booking and save the copy settlements together.
                     return str(error)
                 if notice_pending:
-                    notice = settings_path, now
+                    notices.append((settings_path, now))
                 return reason
 
             yield GateLaunchTransaction(close_gate, recheck_gate_booking)
-        if notice is not None:
-            self.start_limit_notice_delivery(*notice, daemon=False)
+        for settings_path, now in notices:
+            self.start_limit_notice_delivery(settings_path, now, daemon=False)
 
     @contextmanager
     def locked_snapshot(self) -> Generator[LedgerEvidence]:
@@ -4545,7 +4543,7 @@ class CostLedger:
                      launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND,
                      observation: GateRuntimeObservation | None = None,
                      instance_not_found: bool = False,
-                     lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available') -> None:
+                     lock_wait: LedgerLockDeadline | Literal['until available', 'no wait'] = 'until available') -> None:
         """Preserve termination and clear quota refusals only with a later launch send."""
         with self._locked(lock_wait=lock_wait) as state:
             if self._update_gate_resolution(state, attempt, outcome, instance_type=instance_type,
