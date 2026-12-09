@@ -64,13 +64,15 @@ The recorder compares the saved weekly reading with the last reading it sampled 
 Only a newer reading can add an event.
 
 1. `empty` marks the first weekly reading at zero in an episode. It uses the time of that reading.
-2. `reset` marks a later reset boundary or a refill of at least one percentage point. It uses the prior boundary or the refill read time.
+2. `reset` marks a refill of at least one percentage point or a later boundary after the prior boundary passes.
+   It uses the prior boundary when the new boundary confirms a reset. Otherwise it uses the refill read time.
 3. `roles` records effective assignments using the role fallback rules. It uses the journal move time or the confirmed restoration time.
 
 `~/.local/state/accounts/forecast_log.jsonl` stores all timestamps in UTC.
 The first pass each UTC day removes rows older than `forecast_log.retention_days`.
 The default is 35 days.
 Other passes read from the end of the log and append new rows.
+The recorder skips invalid JSON rows when it reads the log.
 The last complete `state` row records each account's last weekly reading and the progress of the role events.
 The recorder stores account labels and role names. It makes no new account request.
 A file or data error prints one diagnostic. It leaves the result of the notes part unchanged.

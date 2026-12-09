@@ -110,12 +110,27 @@ def _percent(value: object) -> float | None:
     return None
 
 
+def _decode_row(line: bytes) -> tuple[_LogRecord, datetime] | None:
+    try:
+        value = cast(object, json.loads(line))
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    fields = cast(dict[str, object], value)
+    at = _time(fields.get("at"))
+    if at is None or fields.get("kind") not in ("forecast", "roles", "empty", "reset", "state"):
+        return None
+    return cast(_LogRecord, cast(object, fields)), at
+
+
 def _last_state(log: BinaryIO) -> tuple[_StateRecord | None, int]:
     end = complete_transcript_offset(log)
     for line in complete_transcript_lines_from_end(log):
-        record = cast(_LogRecord, json.loads(line))
-        if record["kind"] == "state":
-            return record, end
+        if (decoded := _decode_row(line)) is not None:
+            record, _ = decoded
+            if record["kind"] == "state":
+                return record, end
         end -= len(line) + 1
     return None, 0
 
@@ -124,8 +139,10 @@ def _retained_rows(log: BinaryIO, end: int, cutoff: datetime) -> list[bytes]:
     kept: list[bytes] = []
     _ = log.seek(0)
     for line in log.read(end).splitlines(keepends=True):
-        record = cast(_LogRecord, json.loads(line))
-        if record["kind"] != "state" and datetime.fromisoformat(record["at"]) >= cutoff:
+        if (decoded := _decode_row(line)) is None:
+            continue
+        record, at = decoded
+        if record["kind"] != "state" and at >= cutoff:
             kept.append(line)
     return kept
 
@@ -223,13 +240,13 @@ def _weekly_events(label: str, old: _WeeklyValue | None, current: _WeeklyValue,
     left = current["left"]
     old_reset = _time(old["reset"]) if old is not None else None
     reset = _time(current["reset"])
-    reset_moved = old_reset is not None and reset is not None and reset > old_reset
+    boundary = old_reset if old_reset is not None and old_reset <= at and reset is not None and reset > old_reset else None
     events: list[_EmptyRecord | _ResetRecord] = []
-    if reset_moved or (old is not None and left - old["left"] >= 1):
-        event_at = old_reset if reset_moved and old_reset is not None and old_reset <= at else at
+    if boundary is not None or (old is not None and left - old["left"] >= 1):
+        event_at = boundary if boundary is not None else at
         if event_at >= cutoff:
             events.append(_ResetRecord(kind="reset", at=_utc(event_at), account=label))
-    if left == 0 and (old is None or old["left"] != 0 or reset_moved):
+    if left == 0 and (old is None or old["left"] != 0 or boundary is not None):
         events.append(_EmptyRecord(kind="empty", at=current["at"], account=label))
     return events
 

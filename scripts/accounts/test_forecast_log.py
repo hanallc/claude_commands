@@ -101,10 +101,22 @@ class ForecastLogTests(unittest.TestCase):
         self.sample(empty + timedelta(minutes=1), _row("claude1", None))
         self.sample(empty + timedelta(minutes=2), _row("claude1", 0, read_at=empty))
         refill = empty + timedelta(minutes=3)
-        self.sample(refill, _row("claude1", 2, read_at=refill))
-        self.sample(refill + timedelta(minutes=1), _row("claude1", 2.5, read_at=refill + timedelta(minutes=1)))
+        later_reset = RESET + timedelta(microseconds=250000)
+        self.sample(refill, _row("claude1", 2, read_at=refill, reset=later_reset))
+        self.sample(refill + timedelta(minutes=1), _row("claude1", 2.5, read_at=refill + timedelta(minutes=1),
+                                                       reset=later_reset))
         self.assertEqual(self.lines("empty"), [{"kind": "empty", "at": empty.isoformat(), "account": "claude1"}])
         self.assertEqual(self.lines("reset"), [{"kind": "reset", "at": refill.isoformat(), "account": "claude1"}])
+
+    def test_fractional_reset_changes_before_the_boundary_add_no_event(self) -> None:
+        self.sample(NOW, _row("claude1", 4), _row("codex1", 0))
+        for seconds in (1, 2):
+            at = NOW + timedelta(seconds=seconds)
+            reset = RESET + timedelta(microseconds=seconds * 250000)
+            self.sample(at, _row("claude1", 4, read_at=at, reset=reset),
+                        _row("codex1", 0, read_at=at, reset=reset))
+        self.assertEqual(self.lines("reset"), [])
+        self.assertEqual(self.lines("empty"), [{"kind": "empty", "at": NOW.isoformat(), "account": "codex1"}])
 
     def test_reset_uses_the_prior_boundary_even_when_both_reads_show_empty(self) -> None:
         self.sample(NOW, _row("codex1", 0))
@@ -253,6 +265,24 @@ class ForecastLogTests(unittest.TestCase):
         self.sample(empty, _row("claude1", 0, read_at=empty))
         self.assertEqual(self.lines("empty"), [{"kind": "empty", "at": empty.isoformat(), "account": "claude1"}])
         self.assertEqual(self.lines("state")[-1]["at"], empty.isoformat())
+
+    def test_a_bad_json_line_after_the_last_state_allows_the_next_sample(self) -> None:
+        self.sample(NOW, _row("claude1", 4))
+        with forecast_log.log_path().open("ab") as output:
+            _ = output.write(b'{"kind":"state",\n')
+        at = NOW + timedelta(minutes=2)
+        self.sample(at, _row("claude1", 0, read_at=at))
+        self.assertEqual([line["at"] for line in self.lines("forecast")], [NOW.isoformat()])
+        self.assertEqual([line["at"] for line in self.lines("empty")], [at.isoformat()])
+
+    def test_daily_trim_skips_a_bad_json_line_between_saved_rows(self) -> None:
+        self.sample(NOW, _row("claude1", 0))
+        path = forecast_log.log_path()
+        first, remaining = path.read_bytes().split(b"\n", 1)
+        _ = path.write_bytes(first + b'\n{"kind":\n' + remaining)
+        self.sample(NOW + timedelta(days=1))
+        self.assertEqual([line["at"] for line in self.lines("forecast")], [NOW.isoformat()])
+        self.assertEqual([line["at"] for line in self.lines("empty")], [NOW.isoformat()])
 
     def test_concurrent_samples_publish_one_forecast_and_one_event(self) -> None:
         with ThreadPoolExecutor(max_workers=2) as pool:
