@@ -7131,7 +7131,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertLess(panel.index('class="list-item-fields"'), panel.index('class="item-links"'))
         self.assertLess(panel.index('class="item-links"'), panel.index('<form>'))
         self.assertIn(f'<a class="item-url" href="{html.escape(external)}"', panel)
-        questions = list_page.panel_questions(entry, NOW, frozenset({"Q1"}), names)
+        questions = list_page.panel_questions(entry, entry.item.questions, NOW, frozenset({"Q1"}), names)
         self.assertIn(f'<a class="item-url" href="{review}" target="_blank" rel="noopener">', questions)
         empty = the_list.add(MORTY.id, "No addresses", owner=OWNER.id, source="nate", changes={})
         empty_panel = self.render_item_links_panel(
@@ -12196,6 +12196,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         # List 2495: an unread answer names who answered.
         self.assertRegex(panel, r'<h3>Answer from <span[^>]*>[^<]+</span> <span class="question-unread">Unread</span></h3>'
                          + re.escape(answer_time + '<p>The &lt;filter&gt; changed.</p>'))
+        self.assertLess(panel.index('data-question="Q1"'), panel.index('<h3>Latest status'))
 
         current = the_list.load(MORTY.id, item.id)
         _ = list_page.submit(root, urlencode(self.fields(current, "read")))
@@ -12203,7 +12204,11 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         read = without_scripts(self.render_card_fixture(root).decode())
         self.assertIn('data-unread="true"', read)
         panel, log = read.split('<ol class="list-log">', 1)
-        self.assertNotIn('data-question="Q1"', panel)
+        self.assertEqual(panel.count('data-question="Q1"'), 1)
+        self.assertLess(panel.index('data-question="Q1"'), panel.index('<h3>Latest status'))
+        self.assertRegex(panel, r'<h3>Answer from <span[^>]*>morty</span></h3>'
+                         + re.escape(answer_time + '<p>The &lt;filter&gt; changed.</p>'))
+        self.assertNotIn('What changed in &lt;List&gt;?', panel)
         self.assertNotIn('class="question-unread"', panel)
         log = re.sub(r'<span class="staff-name"[^>]*>(.*?)</span>', r'\1', log)
         question_row = ('<li class="question" data-log-index="Q1-asked">' + asked_time
@@ -12226,6 +12231,24 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                                         staff_names.read(), frozenset()).markup
         self.assertIn('<li class="question" data-log-index="Q1-answered">' + answer_time, legacy_log)
         self.assertEqual(legacy_log.count('12:35 EST'), 1)
+
+    def test_open_item_shows_the_latest_read_answer_above_status(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check the saved answers")
+        first = question_record.Question("Q1", (NOW - timedelta(days=3)).isoformat(), "Did the full gate pass?",
+                                         question_record.Answer("The full gate passed.", (NOW - timedelta(hours=1)).isoformat()))
+        second = question_record.Question("Q2", (NOW - timedelta(days=2)).isoformat(), "Did the focused test pass?",
+                                          question_record.Answer("The focused test passed.", (NOW - timedelta(days=1)).isoformat()))
+        item = replace(item, questions=(first, second))
+        self.assertFalse(the_list.unread_answer_ids(item))
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                              status=change_page.DeliveryStatus(root), review_records={}).decode()
+        panel, log = detail.split('<ol class="list-log">', 1)
+        self.assertLess(panel.index('data-question="Q1"'), panel.index('<h3>Latest status'))
+        self.assertIn('The full gate passed.', panel)
+        self.assertNotIn('The focused test passed.', panel)
+        self.assertIn('The full gate passed.', log)
+        self.assertIn('The focused test passed.', log)
 
     def test_stale_mark_read_keeps_the_newer_answer_in_the_panel(self) -> None:
         root = self.root / "reviews"

@@ -343,37 +343,6 @@ def registered_showrunners(
     return ShowrunnerDiscovery(found, tuple(failures))
 
 
-def running_for_wrap(child: Showrunner, membership: staff.StaffSnapshot) -> bool:
-    """Check current native liveness for a registered child."""
-    if child["socket"]:
-        return True
-    address = child.get("address", "")
-    if not address.startswith("staff:"):
-        return False
-    owner = staff.resolve_owner(membership, staff.StaffId(address.removeprefix("staff:")))
-    if not isinstance(owner, staff.StaffOwner):
-        return False
-    if staff.worktree_host(owner.host) != staff.worktree_host(remote.local_machine()):
-        from scripts.message import roster
-
-        peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
-        if any(staff.worktree_host(entry.machine) == staff.worktree_host(owner.host)
-               and (entry.thread == roster.CodexThread(owner.native_session) if owner.family == "codex"
-                    else entry.session == roster.ClaudeSession(owner.native_session)) for entry in peer.entries):
-            return True
-        if peer.problems:
-            raise OSError(peer.problems[0])
-        return False
-    if owner.family == "claude":
-        return False
-    from scripts.herdr import herdr
-
-    observed = herdr.read_conversation(owner.native_session, "codex")
-    if isinstance(observed, herdr.UnknownConversation):
-        raise OSError(observed.reason)
-    return isinstance(observed, herdr.LiveConversation)
-
-
 def production_of(session_id: str, state_dir: Path | None = None, *,
                   record: staff.StaffSnapshot | None = None) -> Path | None:
     """Read the current session's production document from staff."""

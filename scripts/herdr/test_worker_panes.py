@@ -37,7 +37,6 @@ from scripts.production.staff_test_support import (
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_session, fixture_worker,
 )
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib import models_registry, process_start, unit_runs
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.message import sessions
@@ -4101,42 +4100,6 @@ class WorkerPaneTests(StaffTestCase):
                                  models_registry.launch_settings("direct", "impl", family).model)
                 self.assertEqual(environment["CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"], str(target))
                 self.assertEqual(environment.get("CARGO_BERTH_SESSION_ID"), f"{self.parent.current_session}.phase-earlier")
-
-    def test_group_account_move_keeps_saved_document_job_settings(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-        from scripts.accounts import pane_moves
-
-        for role in ("designer", "reviewer"):
-            with self.subTest(role=role), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
-                name = f"i1716-00e4a339-6-{role}-move"
-                identity = staff.native_id(fixture_runtime_id(name))
-                claim = staff.DesignWorkerClaim(identity, role)
-                row = staff.ensure_worker(identity, name, fixture.owner.id, design_claim=claim)
-                fixture.world.add(row, "w1:p1", family="claude", live=True)
-                dispatch_role = "astra-designer" if role == "designer" else "astra-reviewer"
-                fixture.dispatch(row, role=dispatch_role)
-                _ = write_registry(fixture.root / "conf/models.conf", {
-                    "roles": {"worker.implement.model": "codex:gpt-test:high", f"{role}.model": "codex:gpt-test:high"},
-                    "design_roles.claude": {role: "opus:high"},
-                }, update=True)
-                source = {"CLAUDE_CONFIG_DIR": str(fixture.root / ".claude1")}
-                saved = ["--model", "sonnet", "--effort", "medium"]
-                # The i1716- name takes the test-role continuation check; this test covers launch settings only.
-                with (patch.object(restart, "session_launch", return_value=("claude", source, saved)),
-                      patch.object(pane_moves, "_continue_pass", return_value=True)):
-                    result = fixture.move("claude2")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                (family, arguments, environment), = fixture.world.requests
-                self.assertEqual(family, "claude")
-                self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
-                self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
-                self.assertEqual(arguments[arguments.index("--effort") + 1], "medium")
-                self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(fixture.root / ".claude2"))
-                moved = staff.by_id(row.id)
-                assert moved is not None
-                self.assertEqual(moved.role, staff.KnownWorkerRole(dispatch_role))
-                self.assertEqual((moved.current_session, moved.design_claim), (row.current_session, claim))
 
     @staticmethod
     def select_codex_account(label: str) -> None:

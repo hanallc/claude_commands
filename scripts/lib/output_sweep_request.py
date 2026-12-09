@@ -68,17 +68,24 @@ def origin_urls(checkout: Path, *, push: bool) -> list[str]:
 
 
 def _submit_repository_sweep(repository: Path) -> None:
-    script = Path(__file__).resolve().parents[1] / "lint/sweep.py"
-    command = [sys.executable, "-u", str(script), "--unused-folders", "--repo", str(repository)]
+    scripts = Path(__file__).resolve().parents[1]
+    _submit_detached([sys.executable, "-u", str(scripts / "lint/sweep.py"), "--unused-folders", "--repo", str(repository)])
+    # The second end event of a round branch: its commit is now on main. tips.py reads the repository from its cwd.
+    _submit_detached([sys.executable, "-u", str(scripts / "worktree/tips.py"), "landed"], cwd=repository)
+
+
+def _submit_detached(command: list[str], *, cwd: Path | None = None) -> None:
+    """Start the command apart from the caller."""
     if sys.platform == "linux":
-        _ = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--", *command],
+        place = [f"--working-directory={cwd}"] if cwd is not None else []
+        _ = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet", *place, "--", *command],
                            check=True, timeout=build_folders.repository_git_timeout())
     else:
         folder = Path.home() / removal_guard.LIST_DIRECTORY
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (folder / "unused-folders.log").open("a", encoding="utf-8") as log:
             _ = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
-                                 stderr=subprocess.STDOUT, start_new_session=True, cwd=repository)
+                                 stderr=subprocess.STDOUT, start_new_session=True, cwd=cwd)
 
 
 def submit_unused_folder_sweep(source: Path) -> None:
