@@ -705,6 +705,25 @@ class GroupMoveLockTests(unittest.TestCase):
             self.assertIsInstance(moves.member_pin(member, "units", test_pin=True), moves.FollowMemberGroup)
             self.assertEqual(moves.member_pin(member, "workers", test_pin=True), note_file.NumberedAccountLabel("codex", 1))
 
+    def test_profile_pin_admits_its_codex_destination_without_changing_the_pool(self) -> None:
+        member = staff.StaffId(fixture_runtime_id("i1716-fixture-director"))
+        at = datetime.now(timezone.utc).isoformat()
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at))
+            self.assertEqual(moves.member_move_revision("workers", member=member, target="codex1"), "")
+            self.assertTrue(moves.pin_member(member, "workers", "codex1", test_pin=True,
+                                             action=moves.MemberPinAction.PROFILE))
+            revision = moves.member_move_revision("workers", member=member, target="codex1")
+            self.assertTrue(revision)
+            admission = moves.AccountSelectionAdmission("workers")
+            request = moves.MemberMoveRequest("fixture", revision, "codex1")
+            self.assertGreater(moves.admit_authority_member_move(member, admission, request, "codex2"), 0)
+            self.assertTrue(moves.pin_member(member, "workers", "codex1", test_pin=True, expected_revision=revision))
+            self.assertEqual(moves.member_pin(member, "workers", test_pin=True), note_file.NumberedAccountLabel("codex", 1))
+            self.assertEqual(role_map.read_role_map().workers, "codex2")
+            role_map.write_role_map(role_map.RoleMapChange("workers", "codex3", "Fixture pool changed.", at))
+            self.assertEqual(moves.member_move_revision("workers", member=member, target="codex1"), "")
+
     def test_stopping_a_batch_keeps_recovery_on_its_original_destination(self) -> None:
         at = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
         failure = moves.MemberMoveFailed(at, timedelta(), "The start failed.", "claude5", stopped=True)
@@ -2540,6 +2559,37 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         self.assertEqual(fixture.world.launches, [])
         self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
         launch = member_launch.configured_launch(worker.id)
+        self.assertEqual((launch.account.label, launch.model, launch.effort), ("codex2", "gpt-test", "high"))
+
+    def test_queued_profile_uses_the_now_controller_and_reuses_its_receipt(self) -> None:
+        from scripts.accounts import next_moves
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+        from scripts.agents import member_launch
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        worker = fixture.worker("i1716-fixture-queued-worker", live=False)
+        fixture.dispatch(worker, status="completed")
+        registry = self.profile_registry(fixture, "claude")
+        now = datetime.now(timezone.utc)
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", now.isoformat()))
+        _ = staff.set_hold(worker.id, staff.Paused(now.isoformat(), "", "Fixture pause."))
+        choice = accounts.PickReason("codex2", accounts.NoWindow(), accounts.NoWindow(), "picked", has_room=True)
+        entry = next_moves.ProfileNextMove("queued-fixture", registry, moves.ProfileMoveScope("worker", worker.id),
+            moves.ProfileMoveTarget("gpt-test", "high", "codex2"), "codex", next_moves.TargetReset(now), now,
+            started=True)
+        with (patch.object(next_moves, "next_moves_file", return_value=fixture.root / "next_moves.json"),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("codex2", (choice,))),
+              patch.object(stop_resume, "stop", side_effect=AssertionError("The fixture worker is paused.")),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)})):
+            with next_moves.next_moves_lock():
+                next_moves.write_next_moves((), profiles=(entry,))
+            self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 0)
+            saved = moves.profile_submission_for_request(entry.controller_request)
+            self.assertIsNotNone(saved)
+            with patch.object(accounts, "preview_move", side_effect=AssertionError("A retry made a new preview.")):
+                self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 0)
+            self.assertEqual(moves.profile_submission_for_request(entry.controller_request), saved)
+            launch = member_launch.configured_launch(worker.id)
         self.assertEqual((launch.account.label, launch.model, launch.effort), ("codex2", "gpt-test", "high"))
 
     def test_profile_account_move_uses_native_proof_and_keeps_completed_work(self) -> None:

@@ -2125,6 +2125,98 @@ def apply_move(preview_id: str, request_id: str, *, scope: moves.ProfileMoveScop
     return controller.apply_move(preview_id, request_id, scope=scope, target=target, digest=digest, family=family, pilot=pilot)
 
 
+def queued_profile_due(entry: next_moves.ProfileNextMove, now: datetime, rows: Iterable[StatusRow],
+                       *, stale_after: timedelta) -> bool:
+    trigger = entry.trigger
+    if isinstance(trigger, next_moves.TargetReset):
+        return now >= trigger.at
+    row = next((row for row in rows if row.label == trigger.source), None)
+    if row is None:
+        return False
+    if trigger.measure is next_moves.QuotaMeasure.FABLE:
+        observation = row.fable_observation_time
+        return (isinstance(observation, FableObservationTime) and timedelta(0) <= now - observation.at <= stale_after
+                and isinstance(observation.reset, datetime) and now < observation.reset
+                and isinstance(row.fable_left_percent, (int, float)) and row.fable_left_percent <= trigger.percent)
+    return (isinstance(row.read_at, datetime) and timedelta(0) <= now - row.read_at <= stale_after
+            and isinstance(row.resets_at, datetime) and now < row.resets_at
+            and isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= trigger.percent)
+
+
+def profile_account_reset(row: StatusRow, now: datetime) -> datetime | None:
+    """Find the next saved weekly reset for a profile destination."""
+    reset = row.resets_at if isinstance(row.resets_at, datetime) else row.stored_weekly_reset
+    return reset if isinstance(reset, datetime) and now < reset else None
+
+
+def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
+    """Resume a recorded submission or make a fresh preview at the trigger."""
+    if not moves.is_profile_pilot_registry(entry.registry):
+        raise ValueError("Use the configured pilot registry to run this move.")
+    request = entry.controller_request
+    saved = moves.profile_submission_for_request(request)
+    if saved is None:
+        preview = preview_move(entry.scope, entry.target, request, pilot=True)
+        if not preview["eligible"] or preview["profile"]["family"] != entry.family:
+            raise ValueError(preview["reason"] or "The queued profile is unavailable.")
+        preview_id = preview["preview_id"]
+    else:
+        preview_id = saved.preview_id
+    _ = apply_move(preview_id, request, scope=entry.scope, target=entry.target,
+                   family=entry.family, pilot=True)
+    saved = moves.profile_submission_for_request(request)
+    return saved is not None and bool(saved.result)
+
+
+def _run_queued_profile_move(entry: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
+    # The child selects the pilot registry without changing the watcher's configuration.
+    environment = {**os.environ, "MODELS_CONFIG_FILE": str(entry.registry),
+                   moves.PROFILE_PILOT_REGISTRY_ENV: str(entry.registry)}
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "run-queued-profile", entry.id],
+        env=environment, text=True, capture_output=True, check=False)
+
+
+def run_queued_profile_moves(now: datetime, *, dry_run: bool = False,
+                             account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS
+                             ) -> list[str]:
+    """Run due profile entries without holding the account queue lock during publication."""
+    entries = next_moves.read_profile_next_moves()
+    if not entries:
+        return []
+    settings = read_account_settings(account_config)
+    stale_after = timedelta(minutes=settings.whole("usage_stale_minutes"))
+    rows: tuple[StatusRow, ...] = ()
+    if any(not entry.started and isinstance(entry.trigger, next_moves.ProfilePercent) for entry in entries):
+        rows = read_status(source=StoredUsageOnly(), include_upcoming_move_lines=False, account_config=settings).rows
+    due = [entry for entry in entries if entry.started or queued_profile_due(entry, now, rows, stale_after=stale_after)]
+    if dry_run:
+        return [f"{entry.scope.role}: would run profile move to {entry.target.account}" for entry in due]
+    if not due:
+        return []
+    lines: list[str] = []
+    with next_moves.profile_moves_run_lock() as locked:
+        if locked is file_lock.LockResult.BUSY:
+            return []
+        for entry in due:
+            with next_moves.next_moves_lock():
+                if entry not in next_moves.read_profile_next_moves():
+                    continue
+                if not entry.started:
+                    started = replace(entry, started=True)
+                    next_moves.update_profile_next_move(entry, started)
+                    entry = started
+            result = _run_queued_profile_move(entry)
+            if result.returncode == 0:
+                with next_moves.next_moves_lock():
+                    next_moves.update_profile_next_move(entry, None)
+                lines.append(f"{entry.scope.role}: ran profile move to {entry.target.account}")
+            else:
+                reason = result.stderr.strip() or "The profile move is pending."
+                lines.append(f"{entry.scope.role}: {reason}")
+    return lines
+
+
 def check_profile_switch_account(family: member_launch.Family, label: str) -> AccountSelection:
     """Check the frozen account on the launch host without repairing its files."""
     now = datetime.now(timezone.utc)
@@ -9956,6 +10048,17 @@ def shared_recovery_move(row: staff.StaffRow) -> moves.PendingMoveRequest | move
 @role_map.role_map_command
 def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
+    if argv[:1] == ["run-queued-profile"]:
+        from scripts.production import staff
+
+        if len(argv) != 2 or not role_map.is_role_map_host():
+            return 2
+        try:
+            entry = next((entry for entry in next_moves.read_profile_next_moves() if entry.id == argv[1]), None)
+            return 0 if entry is not None and entry.started and _apply_queued_profile_move(entry) else 1
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(str(error), file=sys.stderr)
+            return 1
     if argv[:1] == ["member-move-claim"]:
         from scripts.production import staff
 

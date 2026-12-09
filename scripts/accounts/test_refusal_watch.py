@@ -148,6 +148,41 @@ class WatchTime(datetime):
 
 
 @final
+class QueuedProfileWatchTests(unittest.TestCase):
+    def test_watcher_runs_the_due_profile_without_consuming_the_account_entry(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        queue = home / "next_moves.json"
+        settings = home / "accounts.conf"
+        _ = settings.write_text("# whole: 1..\nusage_stale_minutes=20\n", encoding="utf-8")
+        entry = next_moves.ProfileNextMove("profile-fixture", home / "pilot.conf", moves.ProfileMoveScope("unit"),
+            moves.ProfileMoveTarget("sol", "high", "codex2"), "codex", next_moves.TargetReset(NOW), NOW)
+        account = next_moves.ClaudeGroupMove("account-fixture", "units", 5, 0, "claude2", NOW)
+
+        def publish(_: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, started=True),))
+            self.assertEqual(next_moves.read_next_moves(), (account,))
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        with (patch.object(socket, "gethostname", return_value="natedev"),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(refusal_watch, "state_root", return_value=home),
+              patch.object(next_moves, "next_moves_file", return_value=queue),
+              patch.object(refusal_watch, "renew_expired_logins", return_value=[]),
+              patch.object(refusal_watch, "_run", return_value=["Account pass."]),
+              patch.object(accounts, "_run_queued_profile_move", side_effect=publish) as controller):
+            with next_moves.next_moves_lock():
+                next_moves.write_next_moves((account,), profiles=(entry,))
+            output = refusal_watch.run(NOW, dry_run=True, recover_units=False, account_config=conf.read(settings))
+            self.assertIn("unit: would run profile move to codex2", output)
+            controller.assert_not_called()
+            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+            output = refusal_watch.run(NOW, recover_units=False, account_config=conf.read(settings))
+            controller.assert_called_once_with(replace(entry, started=True))
+            self.assertEqual(output, ["Account pass.", "unit: ran profile move to codex2"])
+            self.assertEqual(next_moves.read_profile_next_moves(), ())
+            self.assertEqual(next_moves.read_next_moves(), (account,))
+
+
 class RefusalWatchTests(unittest.TestCase):
     home: Path = Path()
     owners: list[inventory.Session] = []

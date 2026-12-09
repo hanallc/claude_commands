@@ -698,8 +698,13 @@ def _profile_preview(request: ModelRequest, role: Role, owner: models_registry.P
             if pilot and request.account and before_family != destination.kind:
                 account = _pilot_profile_account(request.account, destination, configuration)
             else:
-                account = preserved_account or accounts.profile_preview_account(
-                    routes, desired.kind, group, requested=request.account, claude_worker=role.kind == "worker").label
+                try:
+                    account = preserved_account or accounts.profile_preview_account(
+                        routes, desired.kind, group, requested=request.account, claude_worker=role.kind == "worker").label
+                except accounts.AccountsError:
+                    if not pilot or not request.account:
+                        raise
+                    account = _pilot_profile_account(request.account, destination, configuration)
         except accounts.AccountsError as error:
             reason = str(error)
     preview = ModelPreview(
@@ -890,6 +895,7 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     model, effort, account, remove_override = desired.model, desired.effort, desired.account, desired.remove_override
     configuration = models_registry.preview_snapshot({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
     pilot_role = pilot and not member
+    pilot_workers = pilot_role and selection.role == "worker"
     if pilot_role and not moves.is_profile_pilot_registry(configuration.path):
         raise ValueError("Use the configured pilot registry to change a role default.")
     saved_members = (frozenset(item["owner"] for item in saved_preview.get("members", ()))
@@ -943,12 +949,14 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
                                              _member_preview(enrolled, actual.settings, target, preview)))
     elif group_scope:
         for row in role_rows(record, role):
-            if not moves.is_test_profile_member(row, profile_role if pilot_role else "worker"):
+            if not moves.is_test_profile_member(row, profile_role if pilot_role and not pilot_workers else "worker"):
                 continue
-            member_role = profile_role if pilot_role else "worker"
+            member_role = profile_role if pilot_role and not pilot_workers else "worker"
             member_owner = models_registry.resolve_profile_owner(member_role, row.id, record)
             current = models_registry.resolve_owned_profile(member_owner, configuration)
-            if pilot_role and (current.key == member_owner.key if saved_members is None else row.id not in saved_members):
+            if saved_members is not None and row.id not in saved_members:
+                continue
+            if pilot_role and not pilot_workers and saved_members is None and current.key == member_owner.key:
                 continue
             member_edit = models_registry.prepare_profile_edit(member_role, member_owner, "", configuration,
                 models_registry.role_profile(target.kind, model, effort))
@@ -963,8 +971,8 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
             preview["preview_id"] = sha256(json.dumps((preview["preview_id"], binding), sort_keys=True).encode()).hexdigest()
         else:
             preview["members"] = []
-            preview["eligible"] = pilot_role
-            preview["reason"] = "" if pilot_role else "no eligible test worker"
+            preview["eligible"] = pilot_role and not pilot_workers
+            preview["reason"] = "" if preview["eligible"] else "no eligible test worker"
         if pilot_role and members:
             preview["eligible"] = all(item.result["eligible"] for item in members)
             preview["reason"] = next((item.result["reason"] for item in members if not item.result["eligible"]), "")
@@ -1560,7 +1568,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
         _ = _publish_named_edit(member.edit, member.profile_role)
         if target.account:
             group = role_map.member_account_role(moves.member_group(row), settings.kind)
-            action = moves.MemberPinAction.PROFILE if prepared.pilot and test_switch else moves.MemberPinAction.MOVE
+            action = moves.MemberPinAction.PROFILE if prepared.pilot else moves.MemberPinAction.MOVE
             if not moves.pin_member(row.id, group, expected["account"], test_pin=True, action=action):
                 result["status"], result["reason"] = "pending", "the destination account changed"
                 return result
@@ -1591,6 +1599,12 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
             return result
         proof = _profile_account_proof(row, settings)
         if target.account and proof.account != expected["account"]:
+            if prepared.pilot and settings.kind == "codex":
+                selection = moves.member_move_revision("workers", member=row.id)
+                if not selection or not moves.pin_member(row.id, "workers", expected["account"], test_pin=True,
+                                                         action=moves.MemberPinAction.PROFILE, expected_revision=selection):
+                    result["status"], result["reason"] = "pending", "the destination account changed"
+                    return result
             moved = accounts.move_profile_account(row, prepared.record, expected["account"], operation.id,
                                                   expected.get("actual_account", ""))
             if isinstance(moved, accounts.SessionIdlePaneClosed):
@@ -1843,7 +1857,7 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
             terminal = code == 0
         else:
             code = 0
-        if pilot_role and terminal and code == 0:
+        if pilot_role and scope.role != "worker" and terminal and code == 0:
             _save_pilot_role_default(prepared, target, preview)
             if not prepared.members:
                 report["status"] = "scheduled"

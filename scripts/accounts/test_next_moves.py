@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 import math
 import os
 from pathlib import Path
+from subprocess import CompletedProcess
 from typing import cast, override
 from unittest.mock import ANY, patch
 
@@ -68,6 +69,84 @@ class NextMovesTests(unittest.TestCase):
         self.assertFalse(next_moves.has_same_family_move(queue, "workers", "claude"))
         self.assertFalse(next_moves.has_same_family_move(queue, "workers", "codex"))
         self.assertTrue(next_moves.has_same_family_move((claude, codex, switch), "workers", "codex"))
+
+    def profile_entry(self, trigger: next_moves.ProfilePercent | next_moves.TargetReset) -> next_moves.ProfileNextMove:
+        return next_moves.ProfileNextMove("profile-fixture", self.home / "pilot.conf", moves.ProfileMoveScope("unit"),
+                                          moves.ProfileMoveTarget("sol", "high", "codex2"), "codex", trigger, NOW)
+
+    def run_profile_queue(self, now: datetime) -> list[str]:
+        settings = self.home / "accounts.conf"
+        _ = settings.write_text("# whole: 1..\nusage_stale_minutes=20\n", encoding="utf-8")
+        return accounts.run_queued_profile_moves(now, account_config=conf.read(settings))
+
+    def test_profile_percent_uses_the_saved_measure_and_runs_at_the_threshold(self) -> None:
+        reset = NOW + timedelta(days=1)
+        row = accounts.StatusRow("claude1", "claude", str(self.home / ".claude1"), "fixture@example.invalid",
+                                 (), 9, reset, 0, "", False, NOW, agent_accounts.UsageReadOutcome.OK, NOW,
+                                 fable_left_percent=3, fable_observation_time=accounts.FableObservationTime(NOW, reset))
+        for measure in (next_moves.QuotaMeasure.ALL_MODELS, next_moves.QuotaMeasure.FABLE):
+            with self.subTest(measure=measure):
+                entry = self.profile_entry(next_moves.ProfilePercent("claude1", 5, measure))
+                next_moves.add_profile_next_move(entry)
+                fresh = accounts.StatusReading((row,), (), (), timezone.utc, NOW)
+                with (patch.object(accounts, "read_status", return_value=fresh) as status,
+                      patch.object(accounts, "_run_queued_profile_move", return_value=CompletedProcess([], 0, "", "")) as run):
+                    _ = self.run_profile_queue(NOW)
+                    if measure is next_moves.QuotaMeasure.ALL_MODELS:
+                        run.assert_not_called()
+                        self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+                        status.return_value = replace(fresh, rows=(replace(row, weekly_left_percent=5),))
+                        _ = self.run_profile_queue(NOW)
+                    run.assert_called_once_with(replace(entry, started=True))
+                self.assertEqual(next_moves.read_profile_next_moves(), ())
+
+    def test_profile_reset_runs_at_the_destination_reset(self) -> None:
+        at = NOW + timedelta(minutes=15)
+        entry = self.profile_entry(next_moves.TargetReset(at))
+        next_moves.add_profile_next_move(entry)
+        with patch.object(accounts, "_run_queued_profile_move", return_value=CompletedProcess([], 0, "", "")) as run:
+            _ = self.run_profile_queue(NOW)
+            run.assert_not_called()
+            _ = self.run_profile_queue(at)
+            run.assert_called_once_with(replace(entry, started=True))
+        self.assertEqual(next_moves.read_profile_next_moves(), ())
+
+    def test_profile_percent_refuses_fable_from_codex(self) -> None:
+        with self.assertRaisesRegex(next_moves.NextMoveError, "requires a Claude source"):
+            _ = next_moves.ProfilePercent("codex1", 5, next_moves.QuotaMeasure.FABLE)
+
+    def test_cancel_profile_move_keeps_the_account_entries(self) -> None:
+        account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        with next_moves.next_moves_lock():
+            next_moves.write_next_moves((account,))
+        next_moves.add_profile_next_move(entry)
+        next_moves.cancel_profile_next_move(entry.registry, entry.id)
+        self.assertEqual(next_moves.read_profile_next_moves(), ())
+        self.assertEqual(next_moves.read_next_moves(), (account,))
+
+    def test_profile_queue_survives_reload_and_legacy_edits(self) -> None:
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+        with patch.object(accounts, "_run_queued_profile_move", return_value=CompletedProcess([], 1, "", "")):
+            _ = self.run_profile_queue(NOW)
+        started = replace(entry, started=True)
+        saved = next_moves.next_moves_file().read_bytes()
+        restarted = self.home / "restart" / "next_moves.json"
+        restarted.parent.mkdir()
+        _ = restarted.write_bytes(saved)
+        account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
+        with patch.object(next_moves, "next_moves_file", return_value=restarted):
+            with next_moves.next_moves_lock():
+                next_moves.write_next_moves((account,))
+            self.assertEqual(next_moves.read_profile_next_moves(), (started,))
+            with self.assertRaisesRegex(next_moves.NextMoveError, "has started"):
+                next_moves.cancel_profile_next_move(started.registry, started.id)
+            with patch.object(accounts, "_run_queued_profile_move", return_value=CompletedProcess([], 0, "", "")) as run:
+                _ = self.run_profile_queue(NOW - timedelta(minutes=1))
+                run.assert_called_once_with(started)
+            self.assertEqual(next_moves.read_profile_next_moves(), ())
+            self.assertEqual(next_moves.read_next_moves(), (account,))
 
     def test_legacy_log_defaults_to_all_models_and_fable_round_trips(self) -> None:
         legacy = {"id": "old", "group": "units", "at_percent": 7, "to": "claude2", "added_at": NOW.isoformat()}
@@ -129,6 +208,8 @@ class NextMovesTests(unittest.TestCase):
     def test_workers_keep_their_existing_target_form(self) -> None:
         with self.assertRaisesRegex(next_moves.NextMoveError, "workers entries cannot use --else"):
             _ = next_moves.add_next_move("workers", 1, "codex2", fallback_targets=("claude4",))
+        with self.assertRaisesRegex(next_moves.NextMoveError, "workers entries cannot use a Fable measure"):
+            _ = next_moves.add_next_move("workers", 1, "claude2", measure=next_moves.QuotaMeasure.FABLE)
         self.assertEqual(next_moves.read_next_moves(), ())
 
     def test_cli_add_and_mac_forward_keep_the_ordered_fallback(self) -> None:

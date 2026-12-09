@@ -159,6 +159,17 @@ def _pin_family(group: role_map.Role) -> AccountFamily:
     return "codex" if group == "workers" else "claude"
 
 
+def _test_member_pin_matches(path: Path, group_map: dict[str, object], member: str,
+                             selection: MemberPinSelection, target: str) -> bool:
+    pins = _member_pins(path, group_map, role_map.TEST_MEMBER_PINS)
+    raw = role_map.member_family_pins(pins.get(member)).get(_pin_family(selection.role))
+    if not isinstance(raw, dict):
+        return False
+    pin = cast(dict[str, object], raw)
+    return (pin.get("profile") is True
+            and (pin.get("group"), pin.get("selection"), pin.get("label")) == (selection.role, selection.revision, target))
+
+
 def _pin_label(label: object, group: role_map.Role) -> NumberedAccountLabel:
     parsed = parse_account_label(label if isinstance(label, str) else "")
     family = _pin_family(group)
@@ -221,7 +232,7 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
         clear = group == "workers" and action is MemberPinAction.MOVE
         if clear and label != selection.label:
             if test_pin:
-                return False
+                return _test_member_pin_matches(path, group_map, staff_id, selection, label)
             raise ValueError(f"{label} is not the configured worker account {selection.label}")
         pin = role_map.StoredMemberPin(group=selection.role, selection=selection.revision, label=label)
         if test_pin:
@@ -232,7 +243,8 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
             if clear:
                 _ = family_pins.pop(family, None)
             else:
-                family_pins[family] = {**pin, "written_at_ns": time.time_ns()}
+                family_pins[family] = {**pin, "written_at_ns": time.time_ns(),
+                                       **({"profile": True} if action is MemberPinAction.PROFILE else {})}
             if family_pins:
                 test_pins[staff_id] = family_pins
             else:
@@ -332,8 +344,11 @@ def member_move_revision(group: role_map.Role, *, member: str = "", target: str 
         arguments = ("member-pin-read", member, group, "test-role", "revision")
         return role_map.ssh_role_map((*arguments, target) if target else arguments).strip()
     with _member_selection_lock() as path:
-        selection = _pin_selection(path, _member_pin_document(path), group)
-        return "" if target and selection.label != target else _pin_revision(selection)
+        group_map = _member_pin_document(path)
+        selection = _pin_selection(path, group_map, group)
+        if target and selection.label != target and not _test_member_pin_matches(path, group_map, member, selection, target):
+            return ""
+        return _pin_revision(selection)
 
 
 @contextmanager
@@ -566,12 +581,14 @@ def admit_authority_member_move(member: staff.StaffId, admission: AccountSelecti
             return prior.generation
         if isinstance(prior, MemberMoveClaim) and prior.request.driver is ProfileFamilyMove.SWITCH:
             return 0
-        selection = _pin_selection(path, _member_pin_document(path), admission.group)
+        group_map = _member_pin_document(path)
+        selection = _pin_selection(path, group_map, admission.group)
         selected = selection.revision
         revision = _pin_revision(selection)
         selection_id = cast(dict[str, object], selected).get("move_id") if isinstance(selected, dict) else ""
         if (not request.revision or request.revision not in (revision, selection_id)
-                or (admission.group == "workers" and request.account != selection.label)):
+                or (admission.group == "workers" and request.account != selection.label
+                    and not _test_member_pin_matches(path, group_map, member, selection, request.account))):
             return 0
         claim = _admit_member_move(member, replace(claims, pending=request, admitted=NoAdmittedMemberMove.NONE),
                                    request, request.revision, source)
@@ -897,15 +914,30 @@ def _profile_submission_path(request_id: str) -> Path:
     return store_file().parent / "profile-move-requests" / f"{key}.json"
 
 
-def read_profile_submission(request_id: str, inputs: str, preview_id: str, *, digest: bool = False
-                            ) -> ProfileSubmission | None:
-    """Find a saved submission and check that its request binds the same inputs."""
+def queued_profile_request_id(registry: Path, entry_id: str) -> str:
+    identity = json.dumps(("queued profile move", str(registry), entry_id))
+    return sha256(identity.encode()).hexdigest()
+
+
+def profile_submission_for_request(request_id: str) -> ProfileSubmission | None:
+    """Read the controller receipt for a queued or bound request."""
     fields = _read_stop_document(_profile_submission_path(request_id))
     if not fields:
         return None
     saved = _decode_profile_submission(fields)
+    if saved.request_id != request_id:
+        raise ValueError("The profile move receipt belongs to a different request.")
+    return saved
+
+
+def read_profile_submission(request_id: str, inputs: str, preview_id: str, *, digest: bool = False
+                            ) -> ProfileSubmission | None:
+    """Find a saved submission and check that its request binds the same inputs."""
+    saved = profile_submission_for_request(request_id)
+    if saved is None:
+        return None
     saved_id = profile_preview_digest(saved.preview_id) if digest else saved.preview_id
-    if (saved.request_id, saved.inputs, saved_id) != (request_id, inputs, preview_id):
+    if (saved.inputs, saved_id) != (inputs, preview_id):
         raise ValueError("the request ID already belongs to a different submission or preview")
     return saved
 

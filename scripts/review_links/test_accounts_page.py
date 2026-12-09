@@ -808,6 +808,8 @@ class AccountsPageTests(unittest.TestCase):
             self.test_move_form_classifies_live_workers_with_an_unreadable_claude_registry.__name__,
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
+            self.test_changed_profile_submits_each_when_choice.__name__,
+            self.test_workers_next_schedules_a_test_group_profile_change.__name__,
             self.test_live_next_does_not_wait_for_pilot_data.__name__,
             self.test_default_accounts_render_omits_private_move_markup.__name__,
         ):
@@ -5273,7 +5275,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assert_shared_move_form(source.format(role="designer"), profiles)
 
     def pilot_form_fixture(self, *, duplicate_names: bool = False, include_workers_choice: bool = False,
-                           delay_move_data: bool = False) -> str:
+                           delay_move_data: bool = False, pilot_workers: bool = False) -> str:
         codex1 = replace(status_row("codex1"), tool="codex", weekly_left_percent=74)
         entries: tuple[next_moves.NextMove, ...] = (claude_move("units", "claude2"),)
         if include_workers_choice:
@@ -5288,11 +5290,17 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(*entries))
         unit = staff.StaffRow(staff.StaffId("test-unit-0"), "unit", "i1716-fixture-unit", staff.StaffRoot(),
                               current_session=staff.StaffId("fixture-unit-session"))
+        roster = (unit,)
+        if pilot_workers:
+            worker = staff.StaffRow(staff.StaffId("test-worker"), "worker", "i1716-fixture-worker", staff.ReportsTo(unit.id),
+                                    current_session=staff.StaffId("fixture-worker-session"),
+                                    role=staff.KnownWorkerRole("impl"))
+            roster = (unit, worker)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: os.environ["MODELS_CONFIG_FILE"]}),
               patch.object(accounts, "account_for_unscoped_launch",
                            return_value=accounts.NamedAccount("claude2", self.review_root.parent / "fixture-home/.claude2"))):
-            content = accounts_page.page(document_jobs=staff.StaffSnapshot((unit,)), serve_move_form=True)
+            content = accounts_page.page(document_jobs=staff.StaffSnapshot(roster), serve_move_form=True)
             html = accounts_page.AccountsRender(content, 0.5, 200).with_recent_times((0.5,)).decode()
         roles = [dict(role=role, group=group, name=name, editable=True,
                      profile="claude:opus:high" if group in ("units", "showrunners", "producers") else "codex:sol:high")
@@ -5320,7 +5328,7 @@ let releaseMoveData, failMoveData=false;
 const moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 function getRows({scope,target}){
  const family=target.account?.startsWith('codex') ? 'codex' : 'claude';
- return (scope.role ? members.filter(member=>member.role===scope.role &&
+ return (scope.role ? members.filter(member=>(scope.role==='worker' ? member.group==='workers' : member.role===scope.role) &&
    (target.profile ? !member.override : member.family===family)) :
   members.filter(member=>member.id===scope.member)).map(member=>({
    member_id:member.id,name:member.name,actual_profile:member.profile,
@@ -5349,6 +5357,7 @@ window.fetch=async(path,options)=>{
   return reply(data);
  }
  submits.push(request);
+ if(request.when) return reply({state:'scheduled'});
  if(rejectSubmit){rejectSubmit=false;throw new Error('Fixture connection closed.');}
  if(delaySubmit) await new Promise(resolve=>{respondSubmit=resolve;});
  const result=getRows(request);
@@ -5428,10 +5437,8 @@ window.fetch=async(path,options)=>{
    .map(value=>value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4);
   return 0.2126*channels[0]+0.7152*channels[1]+0.0722*channels[2];
  };
- const nowOnly=()=>when('now').checked && visible(when('now')) &&
-  !visible(when('reset')) && !visible(when('percent')) && !visible(percent) &&
-  !visible(measure('all-models')) && !visible(measure('fable')) &&
-  visible(timingNote) && timingNote.textContent==='A profile change moves now.';
+ const everyWhen=()=>[when('now'),when('reset'),when('percent'),percent,measure('all-models'),measure('fable')]
+  .every(input=>visible(input) && !input.matches(':disabled')) && !visible(timingNote);
  try{
   await flush();
   openNext().click();await flush();
@@ -5499,17 +5506,17 @@ window.fetch=async(path,options)=>{
   choose('snt46');choose('op55');choose('sont');
   check(model.value==='claude-sonnet-4-6' && submit.disabled,'Fuzzy search accepts partial model names on the keyboard.');
   previews[1]();await flush();previews[0]();await flush();delayPreview=false;
-  check(nowOnly(),'A model change shows only Now and its note.');
+  check(everyWhen(),'A model change offers every timing choice.');
   check(!submit.disabled && !preview.hidden && field('[data-move-preview-count]').textContent==='14 members move',
    'A late preview has no effect on the selected profile.');
   check(field('[data-move-preview-rows]').scrollHeight>field('[data-move-preview-rows]').clientHeight &&
    visible(field('[data-move-scroll-cue]')),'The member list scrolls and shows its cue.');
   frameElement.style.width='390px';frameElement.style.height='490px';await flush();
   check(submit.getBoundingClientRect().bottom<=innerHeight,'The footer stays visible in a narrow viewport.');
-  check(visible(field('[data-move-accounts]')) && !requests.at(-1).target.account,
-   'A model change keeps the capacity list and omits the unchanged account.');
+  check(visible(field('[data-move-accounts]')) && requests.at(-1).target.account==='claude1',
+   'A model change keeps the capacity list and includes the chosen account.');
   change(family,'codex');choose('g62sl');await flush();
-  check(nowOnly(),'A family change shows only Now and its note.');
+  check(everyWhen(),'A family change offers every timing choice.');
   const quotas=[...dialog.querySelectorAll('[data-move-choices] .move-all')].map(row=>row.textContent);
   check(accountChoices().join(',')==='codex1,codex2' && quotas.join(',')==='74.0%,42.0%' &&
    field('[name=target]:checked')?.value==='codex1' && !submit.disabled &&
@@ -5528,8 +5535,8 @@ window.fetch=async(path,options)=>{
   field('[name=target][value=claude3]').click();
   percent.value='37';measure('fable').click();
   change(field('[data-pilot-effort]'),'medium');await flush();
-  check(nowOnly() && requests.at(-1).target.profile==='claude:opus:medium',
-   'An effort change from Next shows only Now and its note.');
+  check(everyWhen() && requests.at(-1).target.profile==='claude:opus:medium',
+   'An effort change from Next offers every timing choice.');
   change(field('[data-pilot-effort]'),'high');await flush();
   check(visible(when('reset')) && visible(when('percent')) && !visible(timingNote),
    'Restoring the profile restores the timing choices.');
@@ -5558,7 +5565,7 @@ window.fetch=async(path,options)=>{
    'Member Move offers Keep current account.');
   keepAccount?.click();choose('sonnt');await flush();
   check(title.textContent==='Move report' && !submit.disabled && requests.at(-1).scope.member==='test-unit-1' &&
-   !requests.at(-1).target.account,'Member Move previews only the changed fields for the selected member.');
+   requests.at(-1).target.account==='claude1','Member Move previews the chosen profile and current account.');
   rejectSubmit=true;submit.click();await flush();
   check(dialog.open && !submit.disabled && visible(field('[data-move-error]')),'An unknown result permits a retry.');
   delaySubmit=true;submit.click();submit.click();
@@ -5642,8 +5649,7 @@ window.fetch=async(path,options)=>{
    launch().click();await flush();
    check(family.value==='codex' && model.value==='gpt-6.2-sol' && accountChoices().join(',')==='codex1,codex2' &&
     when('now').checked && !visible(when('percent')) && !visible(when('reset')) &&
-    visible(timingNote) && timingNote.textContent==='The queue schedules Codex moves only for the workers group.',
-    'An unchanged Codex pilot uses Codex destinations and explains why only Now is available.');
+    !visible(timingNote),'An unchanged Codex pilot keeps its account-only move.');
    field('[name=target][value=codex2]').click();await flush();
    check(requests.at(-1).scope.role==='unit' && JSON.stringify(requests.at(-1).target)==='{"account":"codex2"}' &&
     !submit.disabled,'An unchanged Codex pilot previews a scoped account move.');
@@ -5660,6 +5666,88 @@ window.fetch=async(path,options)=>{
         page = page.replace("</body>", probe + "</body>")
         reset = json.dumps((AT + timedelta(days=1)).isoformat())
         self.assertEqual(firefox_probe_results(page.replace("RESET", reset).encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_changed_profile_submits_each_when_choice(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
+ const account='codex1', profile='codex:sol:high';
+ const summary='Save moves 14 units to Codex · gpt-6.2-sol · high · codex1';
+ const reset=FIXTURE_RESET;
+ const cases=[
+  ['reset','all-models',{reset},' when codex1 resets.'],
+  ['percent','all-models',{source:'claude1',percent:7,measure:'all-models'},' when claude1 has 7% left of all models.'],
+  ['percent','fable',{source:'claude1',percent:7,measure:'fable'},' when claude1 has 7% left of Fable.'],
+  ['now','all-models',undefined,' now.'],
+ ];
+ try{
+  await flush();
+  for(const [when,measure,expected,words] of cases){
+   document.querySelector('[data-next-button][data-move-group=units]').click();
+   const family=field('[data-pilot-family]');
+   family.value='codex';family.dispatchEvent(new Event('change',{bubbles:true}));
+   const model=field('[data-pilot-model]');
+   model.value='g62sl';model.dispatchEvent(new Event('input',{bubbles:true}));
+   model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+   field('[name=target][value=codex1]').click();
+   const percent=field('[name=percent]');
+   percent.value='7';
+   field('[name=measure][value='+measure+']').click();
+   field('[name=when][value='+when+']').click();
+   await flush();
+   check(field('[data-move-hint]').textContent===summary+words,'Show the '+when+' summary.');
+   field('[data-move-submit]').click();await flush();
+   const applied=submits.at(-1);
+   check(!dialog.open && applied?.target.profile===profile && applied?.target.account===account &&
+    JSON.stringify(applied.when)===JSON.stringify(expected),'Send the '+when+' profile request.');
+  }
+  check(submits.length===4 && !accountPosts.length,'Use only the profile requests.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture()
+        reset = json.dumps((AT + timedelta(days=1)).isoformat())
+        page = page.replace("</body>", probe.replace("FIXTURE_RESET", reset) + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_workers_next_schedules_a_test_group_profile_change(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
+ try{
+  await flush();
+  document.querySelector('[data-next-button][data-move-group=workers]').click();
+  check(field('#move-title').textContent==='Move workers','Next opens the test workers form.');
+  const family=field('[data-pilot-family]');
+  family.value='claude';family.dispatchEvent(new Event('change',{bubbles:true}));
+  const model=field('[data-pilot-model]');
+  model.value='fbl51';model.dispatchEvent(new Event('input',{bubbles:true}));
+  model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+  const fable=field('[name=measure][value=fable]');
+  check(fable.disabled && !fable.getClientRects().length && field('[name=measure][value=all-models]').checked,
+   'A Codex source offers only all models.');
+  field('[name=when][value=reset]').click();
+  await flush();
+  field('[data-move-submit]').click();await flush();
+  const submit=submits.at(-1);
+  check(!dialog.open && submit?.scope.role==='worker' && submit?.target.account==='claude2' &&
+   submit?.target.profile==='claude:fable:medium' && submit?.when.reset===FIXTURE_RESET &&
+   !accountPosts.length,'The reset request includes the test group profile and account.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(include_workers_choice=True, pilot_workers=True)
+        reset = json.dumps((AT + timedelta(days=1)).isoformat())
+        page = page.replace("</body>", probe.replace("FIXTURE_RESET", reset) + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     def assert_shared_move_form(self, source: str, profiles: str) -> None:
         self.write_login_notes("claude1", "claude2", "codex1", "codex2")
@@ -5832,8 +5920,9 @@ window.fetch=async(path,options)=>{
   const added=row(producer,desired,producer.account,'producer.'+producer.id,'add-rev');
   previewRows=[added];openMember(producer);selectModel('fable');await flush();
   const addPreview=previews.at(-1);
-  check(same(addPreview.scope,{group:'producers',member:producer.id}) && same(addPreview.target,{profile:desired}),
-   'The member preview omits the unchanged account.');
+  check(same(addPreview.scope,{group:'producers',member:producer.id}) &&
+   same(addPreview.target,{profile:desired,account:producer.account}),
+   'The member preview includes the current account with the new profile.');
   const producerPending={...added,operation_id:prefix+'-producer-op',state:'pending'};
   resultRows=[producerPending];await send(addPreview);
   check(addPreview.request_id!==accountPreview.request_id && results().includes(failure.name) &&

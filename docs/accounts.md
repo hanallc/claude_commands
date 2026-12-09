@@ -80,16 +80,21 @@ Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener
 Select **Next** in the Accounts table or **Move** on the matching Role profiles line.
 Both controls open the same form for the pilot group after the pilot data loads.
 Outside the pilot, **Next** opens the account form without waiting for pilot data.
+The workers line opens the pilot form when every active worker is a test worker.
 Select **Move** on a test member line to move that member.
 Select the family, search for a model, and select the effort.
 The account list shows capacity for the selected model and selects the account that the Accounts picker chooses.
 If the picker uses a fallback because it has no fresh readings, the dialog selects that fallback.
 For Fable, the list shows the Fable percent left.
-Keep a Claude group profile unchanged to use the group's account timing.
-Move now, at a reset, or at a percent of the all models or Fable quota.
-A Codex pilot group uses Now and lists Codex destinations.
-The queue schedules moves to Codex accounts only for the aggregate workers group.
-A family, model, or effort change moves now.
+Keep the profile unchanged to use the existing account move choices.
+A profile move saves the family, model, effort, and destination account together.
+Choose Now, the destination account's weekly reset, or a percent of the all models or Fable quota.
+At a percent, the form names the account whose quota starts the move.
+Fable timing is available only when the source account is Claude.
+The queue can store a profile move to a Codex account for any pilot group.
+The queue runs the saved change through the same controller as Now.
+Open **Queued profile moves** to see a pending request after a restart.
+Select **Cancel move** to remove its profile change and account move together before the move starts.
 If you restore the original profile, the form restores your account and timing choices.
 Review the test members and select **Save**.
 For a scoped account move, each member keeps its own profile.
