@@ -445,7 +445,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
     def test_a_gate_leaves_an_unused_reservation_to_its_caller(self) -> None:
         argv = ["--repo", str(self.checkout), "--merge-branch", "integration", "--unit-branch", "unit-phase",
                 "--checkpoint", "checkpoint", "--previous-checkpoint", "previous", "--unit", "fixture",
-                "--phase", "phase-2", "--production", "quiet"]
+                "--phase", "l2", "--production", "quiet"]
         waits: list[placement.AssignmentState] = []
         with placement_fixture.PlacementFixture() as queue, mock.patch.dict(os.environ):
             def wait_until_free() -> None:

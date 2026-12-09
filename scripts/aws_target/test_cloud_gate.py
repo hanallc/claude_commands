@@ -6186,13 +6186,13 @@ print('200', end='')
             'subnets': [{'id': 'fixture-subnet', 'zone': 'fixture-zone'}]})
         book = ledger.CostLedger(self.state)
         common = ['--repo', str(repo), '--merge-branch', 'fixture', '--unit', 'fixture']
-        merge = [*common, '--unit-branch', 'unit', '--phase', '1', '--checkpoint', tip, '--previous-checkpoint', base]
+        merge = [*common, '--unit-branch', 'unit', '--phase', 'l1', '--checkpoint', tip, '--previous-checkpoint', base]
         nightly = [*common, '--nightly', '--nightly-copy-commit', base]
         for command in (merge, nightly):
             for status in (GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS):
                 with (self.subTest(nightly=command is nightly, status=status),
                       PlacementFixture() as fixture,
-                      mock.patch.dict(os.environ, {'HOME': str(self.root)})):
+                      mock.patch.dict(os.environ, {'HOME': str(self.root), 'UNIT_HISTORY_DIR': str(self.root / 'history')})):
                     assignment, binding, sidecar = assigned_cloud_fixture(fixture, book, ('gate.py', *command))
                     assignment_file = fixture.root / 'assignment.json'
                     admission_wire.write_assignment(assignment_file, wire.Assignment(assignment))

@@ -2360,7 +2360,7 @@ gate.run_gate_suites = fail_suites
         self.assertEqual(self.git(self.checkout, "rev-list", "--parents", "-n", "1", "HEAD").split(),
                          [head, self.base, self.checkpoint])
         message = self.git(self.checkout, "log", "-1", "--format=%B")
-        self.assertIn(f"Merge fixture phase-2 ({self.checkpoint}) into integration", message)
+        self.assertIn(f"Merge fixture l2 ({self.checkpoint}) into integration", message)
         self.assertIn("Fixture checkpoint gate.", message)
         starts = [row for row in self.module_events() if row["event"] == "start"]
         self.assertCountEqual([(row["suite"], row["module"]) for row in starts],
@@ -2413,7 +2413,7 @@ gate.run_gate_suites = fail_suites
 
         arguments = ["--repo", str(self.checkout), "--merge-branch", "integration",
                      "--unit-branch", "unit-phase", "--checkpoint", self.checkpoint,
-                     "--previous-checkpoint", self.base, "--unit", "fixture", "--phase", "phase-2",
+                     "--previous-checkpoint", self.base, "--unit", "fixture", "--phase", "l2",
                      "--body", "Fixture checkpoint gate.",
                      "--main-repo", str(self.main),
                      "--ssh", str(self.bin / "ssh"), "--production", "quiet"]

@@ -144,7 +144,7 @@ ITEM_TRAILER = "Delivery: List 1"
 def fixture_review_message(message: str) -> str:
     if "Change-Review:" in message:
         return message
-    return message + "\n\nChange-Review: none — fixture"
+    return message + "\n\nChange-Review: none — fixture\nChange-Review-Item: L1"
 
 
 STUB = '''#!/usr/bin/env python3
