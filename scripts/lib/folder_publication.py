@@ -457,8 +457,21 @@ def publication_test_run() -> Path | None:
     return run.resolve() if run is not None else None
 
 
+_active_gate_suites: ContextVar[tuple[Path, ...]] = ContextVar("active_gate_suites", default=())
+
+
+@contextmanager
+def use_gate_suite_publications(suite: Path) -> Generator[None]:
+    """Keep direct module names in the account namespace for the suite's lifetime."""
+    token = _active_gate_suites.set((*_active_gate_suites.get(), suite))
+    try:
+        yield
+    finally:
+        _active_gate_suites.reset(token)
+
+
 def paths_are_live_test_runs(paths: Collection[Path]) -> bool:
-    """Tell if every name is a test-runs folder below the live build root, or a direct child of one."""
+    """Check if each name belongs to the shared test runs or an active suite."""
     if not paths:
         return False
     live = live_build_root()
@@ -481,7 +494,8 @@ def paths_are_live_test_runs(paths: Collection[Path]) -> bool:
         # Only the folder, a run folder or a removal stage; a fixture inside a run keeps the strict rule.
         return bool(marks) and (len(parts) - marks[-1] <= 2 or (marks[-1] == 0 and gate_level(parts)))
 
-    return all(run_level(path) for path in paths)
+    suites = _active_gate_suites.get()
+    return all(run_level(path) or (path.parent in suites and run_level(path.parent)) for path in paths)
 
 
 def publication_state(roots: Collection[Path], *, paths: Collection[Path] = ()) -> Path:
