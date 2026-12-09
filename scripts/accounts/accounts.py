@@ -26,9 +26,9 @@ import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter
-from contextvars import Context, ContextVar
+from contextvars import Context, ContextVar, copy_context
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from enum import Enum, auto
@@ -542,6 +542,8 @@ class CommandLine(argparse.Namespace):
     as_json: bool = False
     stored: bool = False
     change: str = ""
+    hold_swap: bool = False
+    resume_swap: bool = False
     server: str = ""
     direction: McpDirection = "off"
     counts_lock: int = -1
@@ -2457,7 +2459,7 @@ def group_member_admission(intent: moves.SelectedGroupMove, batch_id: str) -> Ge
 def _restore_group_selection(group: ClaudeGroup, restore: moves.PendingGroupRestore) -> tuple[str, str]:
     """Restore the prior selection while this move owns the current selection."""
     path = role_map.groups_file()
-    with file_lock.exclusive(path.with_suffix(".lock")):
+    with role_map.group_map_write_lock():
         current = read_role_map(fresh=True).groups
         _mark_stopped_group_history(group, {restore.selection})
         if moves.selection_id(current, group) != restore.selection:
@@ -3428,6 +3430,7 @@ class GroupMoveMembers:
     running_sessions: frozenset[str]
     busy: frozenset[staff.StaffId] = frozenset()
     inactive: tuple[staff.StaffRow, ...] = ()
+    staff_unreadable: bool = False
 
 
 @settings_report_scope()
@@ -3435,10 +3438,12 @@ def group_move_members(group: ClaudeGroup) -> GroupMoveMembers:
     """Use staff rows for membership and the registry for live accounts."""
     from scripts.production import staff
 
+    staff_unreadable = False
     try:
         membership = staff.local_snapshot()
     except staff.StaffUnreadable:
         membership = staff.StaffSnapshot(())
+        staff_unreadable = True
     rows = (eligible_producers(membership, "claude") if group == "producers"
             else membership.find(kind="unit" if group == "units" else "showrunner"))
     candidates: dict[str, staff.StaffRow] = {row.current_session: row for row in rows}
@@ -3461,7 +3466,8 @@ def group_move_members(group: ClaudeGroup) -> GroupMoveMembers:
             unresolved.append(row)
         else:
             inactive.append(row)
-    return GroupMoveMembers(live, tuple(unresolved), observed.claude_registry_unreadable, running, busy, tuple(inactive))
+    return GroupMoveMembers(live, tuple(unresolved), observed.claude_registry_unreadable, running, busy,
+                            tuple(inactive), staff_unreadable or observed.staff_unreadable)
 
 
 def session_account_label(session: ListedSession | LiveGroupMember) -> str:
@@ -4047,6 +4053,7 @@ def set_role(role: str, label: str) -> None:
 @dataclass(frozen=True)
 class MoveRefused:
     reason: str
+    quota_summary: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -4519,7 +4526,9 @@ def _move_target(target: str, now: datetime, *, repair: bool = True) -> NamedAcc
         refuse_default(target)
         prepared = _prepared_account(target, now, resume=True, repair=repair)
         if isinstance(prepared, AccountRefused):
-            return MoveRefused(prepared.reason.partition("\n")[0])
+            line = prepared.reason.partition("\n")[0]
+            summary = f"{target} has 0% weekly usage left." if _CLAUDE_WEEKLY_CREDIT_LINE.fullmatch(line.encode()) else ""
+            return MoveRefused(line, quota_summary=summary)
         destination = NamedAccount(target, claude_account_dir(target))
     except AccountsError as error:
         return MoveRefused(str(error).partition("\n")[0])
@@ -4594,7 +4603,8 @@ def claude_move_usage_refusal(label: str, reading: FreshReading, now: datetime) 
         return TargetCanWork()
     reset = (block.reset.at.astimezone(user_zone()).strftime("%a %-I:%M %p")
              if isinstance(block.reset, KnownReset) else "unknown")
-    return MoveRefused(f"accounts: {label} is out of usage ({block.window_name} {block.left:g}% left, resets {reset})")
+    return MoveRefused(f"accounts: {label} is out of usage ({block.window_name} {block.left:g}% left, resets {reset})",
+                       f"{label} has {block.left:g}% {block.window_name} usage left.")
 
 
 def check_move_target(target: str, now: datetime, *, repair: bool = True, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> MoveTargetReady | MoveRefused:
@@ -4612,7 +4622,7 @@ def check_move_target(target: str, now: datetime, *, repair: bool = True, accoun
         if isinstance(usage, MoveRefused):
             chosen = pick("claude", now, exclude=frozenset({destination.label}), keep=NoKeep(), account_config=account_config)
             room = f"{chosen.label} has room" if isinstance(chosen, PickedAccount) else no_room_line("claude", chosen)
-            return MoveRefused(f"{usage.reason}; {room}")
+            return replace(usage, reason=f"{usage.reason}; {room}")
         return MoveTargetReady(destination, ())
     windows = ((reading.weekly, reading.five_hour) if isinstance(reading, StaleReading) else ())
     times = [window.at for window in windows if isinstance(window, ReadingWindow)]
@@ -4730,8 +4740,6 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
                initiator: moves.MoveInitiator = moves.MoveInitiator.HAND
                ) -> GroupMoveStarted | GroupMoveStartFailed | GroupMoveDryRun | MoveRefused:
     """Select the group after target checks, then stop and resume each owner."""
-    from scripts.production import development_roles, staff
-
     account_config = read_account_settings(account_config)
     del alerts
     target = note_file.canonical_label(target)
@@ -4764,53 +4772,644 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
         except (GroupMoveBusy, GroupMoveTargetRefused) as error:
             return _record_hand_refusal(group, target, MoveRefused(str(error)), dry_run=dry_run,
                                         group=group, initiator=initiator)
-        members = group_move_members(group)
-        stopped = members.without_live_account
-        selected = [member for member in members.live if not session_on_account(member.session, target)
-                    or (not dry_run and member.row.id in members.busy)]
-        selected_rows = (*(member.row for member in selected), *stopped)
-        ids = tuple(row.current_session for row in selected_rows)
-        if members.claude_registry_unreadable:
-            notices = (f"{group}: member list is incomplete because the Claude session registry is unreadable",)
+        result = _run_group_move(group, target, reason, intent, account_config, initiator, target_notices,
+                                 dry_run=dry_run)
+    if isinstance(intent, moves.SelectedGroupMove) and isinstance(result, GroupMoveExecution):
+        cleanup = _group_move_pin_cleanup(intent, result.test_members, now)
+        if cleanup:
+            return replace(result.result, stderr="\n".join(filter(None, (result.result.stderr, cleanup))))
+    return result.result if isinstance(result, GroupMoveExecution) else result
+
+
+def _group_move_pin_cleanup(intent: moves.SelectedGroupMove, members: tuple[staff.StaffId, ...],
+                            now: datetime) -> str:
+    if not members:
+        return ""
+    return _start_test_group_pin_cleanup(intent.group, intent.selection_id, members,
+                                         before=int(now.timestamp() * 1_000_000_000))
+
+
+@dataclass(frozen=True)
+class GroupMoveExecution:
+    result: GroupMoveStarted | GroupMoveStartFailed
+    unfinished: tuple[staff.StaffId, ...]
+    test_members: tuple[staff.StaffId, ...]
+    notices: tuple[str, ...]
+    discovery_pending: bool
+    handed_off: tuple[staff.StaffId, ...]
+
+
+def _run_group_move(
+    group: ClaudeGroup, target: str, reason: str, intent: moves.FollowGroupAccount,
+    account_config: conf.ConfigRead, initiator: moves.MoveInitiator, target_notices: tuple[str, ...], *,
+    dry_run: bool = False, pending: tuple[staff.StaffId, ...] | None = None,
+    before_move: Callable[[tuple[staff.StaffId, ...], bool], None] | None = None,
+) -> GroupMoveExecution | GroupMoveDryRun:
+    from scripts.production import development_roles, staff
+
+    members = group_move_members(group)
+    stopped = members.without_live_account
+    selected = [member for member in members.live if not session_on_account(member.session, target)
+                or (not dry_run and member.row.id in members.busy)]
+    selected_rows = (*(member.row for member in selected), *stopped)
+    ids = tuple(row.current_session for row in selected_rows)
+    discovery_pending = members.claude_registry_unreadable or (before_move is not None and members.staff_unreadable)
+    if members.claude_registry_unreadable:
+        notices = (f"{group}: member list is incomplete because the Claude session registry is unreadable",)
+    else:
+        notices = (f"{group}: no live session moves",) if not ids and before_move is None else ()
+    if before_move is not None and members.staff_unreadable:
+        notices += (f"{group}: member list is incomplete because the staff record is unreadable",)
+    notices += tuple(f"{row.name}: saved account is unknown; resume on {target}"
+                     for row in stopped if (pending is None or row.id in pending)
+                     and not isinstance(row.home, staff.SessionHome))
+    if group == "showrunners" and not discovery_pending:
+        if TYPE_CHECKING:
+            from scripts.agents import inventory
         else:
-            notices = (f"{group}: no live session moves",) if not ids else ()
-        notices += tuple(f"{row.name}: saved account is unknown; resume on {target}"
-                         for row in stopped if not isinstance(row.home, staff.SessionHome))
-        if group == "showrunners" and not members.claude_registry_unreadable:
-            if TYPE_CHECKING:
-                from scripts.agents import inventory
+            inventory = import_module("scripts.agents.inventory")
+        notices += tuple(
+            f"{runner.name}: no session runs under the id its update timer names; "
+            + f"in any Claude session on {socket.gethostname().split('.', 1)[0]}, inside that showrunner's own session: ~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py register --production {shlex.quote(runner.name)}"
+            for runner in inventory.showrunner_registrations().entries if runner.session_id not in members.running_sessions)
+    if dry_run:
+        return GroupMoveDryRun(ids, (*target_notices, f"{group}: would select {target}",
+            *(move_preview_line(item.session, target) for item in selected),
+            *(f"{row.name}: {row.current_session} · resume on {target} (from {claude_config_label(row.home.path)})"
+              for row in stopped if isinstance(row.home, staff.SessionHome)), *notices))
+    rows = (*(member.row for member in members.live), *stopped)
+    if pending is not None:
+        available = {row.id: row for row in (*rows, *members.inactive)}
+        rows = tuple(available[identity] for identity in pending if identity in available)
+        ids = tuple(row.current_session for row in rows)
+    if before_move is not None:
+        before_move(tuple(row.id for row in rows) if pending is None else pending, discovery_pending)
+    outcomes = move_sessions(tuple(row.id for row in rows), target, why=reason, account_config=account_config,
+                             intent=intent, staff_members=rows, user_command=True, initiator=initiator) if rows else ()
+    reported = [(row, result) for row, result in zip(rows, outcomes)
+                if not isinstance(result, stop_results.ClaudeUp)
+                or result.start_state != stop_results.ClaudeStartState.ALREADY_RUNNING]
+    ids = tuple(dict.fromkeys((*ids, *(row.current_session for row, _ in reported))))
+    names = {result.session_id: row.name for row, result in reported}
+    results = tuple(result for _, result in reported)
+    output_notices = (*target_notices, *notices) if before_move is None else ()
+    stdout, stderr, code = _move_output(results, output_notices, names=names)
+    outcome = GroupMoveStartFailed if code else GroupMoveStarted
+    result = outcome(ids, target, stdout, stderr, code, outcomes=results)
+    finished = {row.id for row, result in zip(rows, outcomes) if isinstance(result, stop_results.ClaudeUp)}
+    attempted = tuple(row.id for row in rows) if pending is None else pending
+    unfinished = tuple(identity for identity in attempted if identity not in finished)
+    cleanup_rows = (*rows, *members.inactive) if pending is None else rows
+    test_members = tuple(row.id for row in cleanup_rows if development_roles.is_test_role(row.name))
+    handed_off = tuple(row.id for row, outcome in zip(rows, outcomes)
+                       if isinstance(outcome, stop_results.MoveHandedOff) and not isinstance(outcome, moves.MoveInProgress))
+    return GroupMoveExecution(result, unfinished, test_members, notices, discovery_pending, handed_off)
+
+
+@dataclass(frozen=True)
+class SwapDiscoveryPending:
+    """The registry has not supplied a complete member list."""
+
+
+@dataclass(frozen=True)
+class SwapMembersPending:
+    members: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SwapLegComplete:
+    """The member list is complete and no member needs a move."""
+
+
+SwapLegState = SwapDiscoveryPending | SwapMembersPending | SwapLegComplete
+
+
+@dataclass(frozen=True)
+class SwapBatchNotStarted:
+    """The leg has no batch to recover."""
+
+
+@dataclass(frozen=True)
+class SwapBatchStarted:
+    id: str
+
+
+@dataclass(frozen=True)
+class RoleSwapLeg:
+    group: ClaudeGroup
+    source: str
+    target: str
+    revision: str
+    selection: str
+    reason: str
+    state: SwapLegState = field(default_factory=SwapDiscoveryPending)
+    batch: SwapBatchNotStarted | SwapBatchStarted = field(default_factory=SwapBatchNotStarted)
+
+    def change(self, now: datetime) -> RoleMapChange:
+        return RoleMapChange(self.group, self.target, self.reason, now.isoformat(), self.selection)
+
+    def document(self) -> dict[str, object]:
+        fields = cast(dict[str, object], asdict(self))
+        del fields["state"]
+        fields["batch"] = self.batch.id if isinstance(self.batch, SwapBatchStarted) else ""
+        fields["pending"] = (self.state.members if isinstance(self.state, SwapMembersPending)
+                             else () if isinstance(self.state, SwapLegComplete) else None)
+        return fields
+
+
+RoleSwap = tuple[RoleSwapLeg, RoleSwapLeg]
+
+
+def _read_role_swap(path: Path) -> RoleSwap | None:
+    try:
+        raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return None
+    return _decode_role_swap(raw)
+
+
+def _decode_role_swap(raw: object) -> RoleSwap:
+    if isinstance(raw, list):
+        match cast(list[object], raw):
+            case [first, second]:
+                return _decode_role_swap_leg(first), _decode_role_swap_leg(second)
+            case _:
+                pass
+    raise ValueError("The saved role swap is invalid.")
+
+
+def _decode_role_swap_leg(raw: object) -> RoleSwapLeg:
+    if isinstance(raw, dict):
+        match cast(dict[str, object], raw):
+            case {"group": str(name), "source": str(source), "target": str(target),
+                  "revision": str(revision), "selection": str(selection), "reason": str(reason),
+                  "pending": pending, "batch": str(batch)} if (group := moves.claude_move_group(name)) is not None:
+                if batch and not re.fullmatch(r"[a-f0-9]{32}", batch):
+                    raise ValueError("The saved role swap batch is invalid.")
+                saved_batch = SwapBatchStarted(batch) if batch else SwapBatchNotStarted()
+                if pending is None:
+                    return RoleSwapLeg(group, source, target, revision, selection, reason, batch=saved_batch)
+                if isinstance(pending, list) and all(isinstance(row, str) for row in cast(list[object], pending)):
+                    state = SwapMembersPending(tuple(cast(list[str], pending))) if pending else SwapLegComplete()
+                    return RoleSwapLeg(group, source, target, revision, selection, reason, state, saved_batch)
+            case _:
+                pass
+    raise ValueError("The saved role swap is invalid.")
+
+
+def _role_swap_current(plan: RoleSwap, groups: StoredGroupSelections) -> bool:
+    return all(moves.selection_id(groups, leg.group) == leg.selection for leg in plan)
+
+
+def _claim_swap_role(scope: ExitStack, group: ClaudeGroup, wait: moves.HandMoveWait | moves.ForwardedHandMove) -> None:
+    try:
+        _ = scope.enter_context(claim_group_selection(group, wait=wait))
+    except GroupMoveBusy as error:
+        raise GroupMoveTargetRefused(f"a move for {group} is already in progress.") from error
+
+
+def _publish_role_swap(plan: RoleSwap, now: datetime, *, resume: bool = False,
+                       registrations: tuple[str, str] | None = None,
+                       initiator: moves.MoveInitiator = moves.MoveInitiator.HAND,
+                       first_claim: str = "") -> bool:
+    """Save both selections with the role claims held on the host."""
+    first, second = plan
+    with ExitStack() as admission:
+        ordered = sorted(plan, key=lambda item: item.group)
+        for leg in ordered:
+            _ = admission.enter_context(moves.group_admission_lock(leg.group))
+        if first_claim:
+            path = _swap_hold_path(ordered[0].group)
+            if (file_lock.probe_existing_exclusive(path) is not file_lock.LockAvailability.HELD
+                    or path.read_text(encoding="ascii") != first_claim):
+                raise AccountsError("The first role lock for the swap was released.")
+        groups = read_role_map(fresh=True).groups
+        current = _role_swap_current(plan, groups)
+        if current:
+            if not role_map.recover_role_swap_history(((first.group, first.selection), (second.group, second.selection))):
+                return False
+        else:
+            if resume or any(moves.group_revision(groups, leg.group) != leg.revision for leg in plan):
+                return False
+            sources = tuple(_previous_group_account(groups, leg.group) for leg in plan)
+            if sources != (first.source, second.source) or sources != (second.target, first.target):
+                return False
+        for index, leg in enumerate(plan):
+            if not current:
+                moves.save_selection_progress(leg.group, leg.selection, groups, leg.source)
+            if isinstance(leg.state, SwapLegComplete) or not isinstance(leg.batch, SwapBatchStarted):
+                continue
+            batch_id = leg.batch.id
+            if moves.group_stop_request(leg.group, batch_id, leg.selection) is not None:
+                raise moves.GroupAdmissionClosed(moves.USER_STOP_REASON)
+            if registrations is None:
+                previous = moves.read_previous_selection(leg.group, leg.selection)
+                startup = moves.HandMoveWait(leg.group, leg.target, initiator, batch_id)
+                _ = startup.stage(leg.selection, previous=previous, revision=moves.group_revision(groups, leg.group))
             else:
-                inventory = import_module("scripts.agents.inventory")
-            notices += tuple(
-                f"{runner.name}: no session runs under the id its update timer names; "
-                + f"in any Claude session on {socket.gethostname().split('.', 1)[0]}, inside that showrunner's own session: ~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py register --production {shlex.quote(runner.name)}"
-                for runner in inventory.showrunner_registrations().entries if runner.session_id not in members.running_sessions)
-        if dry_run:
-            return GroupMoveDryRun(ids, (*target_notices, f"{group}: would select {target}",
-                *(move_preview_line(item.session, target) for item in selected),
-                *(f"{row.name}: {row.current_session} · resume on {target} (from {claude_config_label(row.home.path)})"
-                  for row in stopped if isinstance(row.home, staff.SessionHome)), *notices))
-        rows = (*(member.row for member in members.live), *stopped)
-        # Only the user's move command calls move_group.
-        results = move_sessions(tuple(row.id for row in rows), target, why=reason, account_config=account_config,
-                                intent=intent, staff_members=rows, user_command=True,
-                                initiator=initiator) if rows else ()
-        reported = [(row, result) for row, result in zip(rows, results)
-                    if not isinstance(result, stop_results.ClaudeUp)
-                    or result.start_state != stop_results.ClaudeStartState.ALREADY_RUNNING]
-        ids = tuple(dict.fromkeys((*ids, *(row.current_session for row, _ in reported))))
-        names = {result.session_id: row.name for row, result in reported}
-        results = tuple(result for _, result in reported)
-        stdout, stderr, code = _move_output(results, (*target_notices, *notices), names=names)
-        outcome = GroupMoveStartFailed if code else GroupMoveStarted
-        result = outcome(ids, target, stdout, stderr, code, outcomes=results)
-    if isinstance(intent, moves.SelectedGroupMove):
-        test_ids = tuple(row.id for row in (*rows, *members.inactive) if development_roles.is_test_role(row.name))
-        if test_ids:
-            cleanup = _start_test_group_pin_cleanup(group, intent.selection_id, test_ids, before=int(now.timestamp() * 1_000_000_000))
+                moves.register_remote_group_batch(leg.group, batch_id, leg.selection, registrations[index])
+        if not current:
+            role_map.write_role_swap((first.change(now), second.change(now)), resolve_legacy_group_source=_legacy_group_source)
+    return True
+
+
+def _swap_hold_path(group: ClaudeGroup) -> Path:
+    return moves.store_file().parent / f"swap-hold-{group}.lock"
+
+
+def _hold_swap_role(group: ClaudeGroup, batch: str, ticket: str) -> None:
+    with ExitStack() as claim:
+        _claim_swap_role(claim, group, moves.ForwardedHandMove(batch))
+        try:
+            with moves.group_admission_lock(group):
+                path = _swap_hold_path(group)
+                lock = file_lock.take_exclusive(path)
+                if not isinstance(lock, file_lock.ExclusiveLock):
+                    raise AccountsError(f"The swap lock for {group} is already held.")
+                _ = claim.callback(lock.release)
+                os.ftruncate(lock.descriptor, 0)
+                _ = os.pwrite(lock.descriptor, ticket.encode("ascii"), 0)
+            print("held", flush=True)
+            _ = sys.stdin.buffer.read(1)
+        finally:
+            # A selector that verified this claim must finish before the lock can close.
+            with moves.group_admission_lock(group):
+                claim.close()
+
+
+def _forwarded_swap_wait(leg: RoleSwapLeg) -> moves.ForwardedHandMove:
+    return moves.ForwardedHandMove(leg.batch.id if isinstance(leg.batch, SwapBatchStarted) else "")
+
+
+def _accept_role_swap(options: CommandLine) -> int:
+    if not role_map.is_role_map_host():
+        raise AccountsError(f"accounts: role map belongs on {role_map.ROLE_MAP_HOST}")
+    try:
+        raw = cast(object, json.loads(options.change))
+        if not isinstance(raw, list):
+            raise ValueError("The role swap request is invalid.")
+        arguments = cast(list[object], raw)
+        if options.action == "role-swap-hold":
+            match arguments:
+                case [str(name), str(batch), str(ticket)] if ((group := moves.claude_move_group(name)) is not None
+                        and (not batch or re.fullmatch(r"[a-f0-9]{32}", batch)) and re.fullmatch(r"[a-f0-9]{32}", ticket)):
+                    _hold_swap_role(group, batch, ticket)
+                    return 0
+                case _:
+                    raise ValueError("The role swap request is invalid.")
+        if options.action == "role-swap-plan":
+            match arguments:
+                case [str(first_name), str(second_name), str(why)]:
+                    first = moves.claude_move_group(first_name)
+                    second = moves.claude_move_group(second_name)
+                    if first is not None and second is not None and first != second:
+                        plan = _new_role_swap(first, second, role_map.read_authoritative_role_map().groups, why)
+                        print(json.dumps([leg.document() for leg in plan]))
+                        return 0
+                case _:
+                    pass
+            raise ValueError("The role swap request is invalid.")
+        registrations = None
+        first_claim = ""
+        match arguments:
+            case [str(stamp), first_leg, second_leg, str(first_batch), str(second_batch), str(ticket)] if (
+                    options.hold_swap and re.fullmatch(r"[a-f0-9]{32}", ticket)):
+                registrations = first_batch, second_batch
+                first_claim = ticket
+            case [str(stamp), first_leg, second_leg] if not options.hold_swap:
+                pass
+            case _:
+                raise ValueError("The role swap request is invalid.")
+        plan = _decode_role_swap_leg(first_leg), _decode_role_swap_leg(second_leg)
+        now = datetime.fromisoformat(stamp)
+        if (now.tzinfo is None or plan[0].group == plan[1].group
+                or any(not _label_is(leg.target, "claude") or not re.fullmatch(r"[a-f0-9]{32}", leg.selection)
+                       for leg in plan)):
+            raise ValueError("The role swap request is invalid.")
+        with ExitStack() as claims:
+            ordered = sorted(plan, key=lambda item: item.group)
+            for leg in ordered[-1:] if first_claim else ordered:
+                _claim_swap_role(claims, leg.group, _forwarded_swap_wait(leg))
+            selected = _publish_role_swap(plan, now, resume=options.resume_swap, registrations=registrations,
+                                          first_claim=first_claim)
+            print("selected" if selected else "changed", flush=True)
+            if selected and options.hold_swap:
+                _ = sys.stdin.buffer.read(1)
+    except moves.QuotaCheckHolds:
+        raise GroupHeldByQuotaCheck() from None
+    except (OSError, ValueError) as error:
+        raise AccountsError(str(error)) from error
+    return 0
+
+
+def _request_role_swap(plan: RoleSwap, now: datetime, claims: Mapping[ClaudeGroup, ExitStack], registrations: list[str], *,
+                       account_config: conf.ConfigRead, resume: bool) -> bool:
+    first, second = sorted(plan, key=lambda leg: leg.group)
+    waiting = False
+    while True:
+        ticket = uuid4().hex
+        first_request = json.dumps([first.group, _forwarded_swap_wait(first).batch_id, ticket])
+        request = [now.isoformat(), *(leg.document() for leg in plan), *registrations, ticket]
+        arguments = ("role-swap-select", json.dumps(request), "--hold-swap")
+        if resume:
+            arguments = (*arguments, "--resume-swap")
+        try:
+            with ExitStack() as first_hold, ExitStack() as second_hold:
+                held = first_hold.enter_context(role_map.hold_role_map_command(("role-swap-hold", first_request)))
+                if held != "held":
+                    raise AccountsError("The role map host did not confirm the first role lock.")
+                response = second_hold.enter_context(role_map.hold_role_map_command(arguments))
+                if response == "changed":
+                    return False
+                if response != "selected":
+                    raise AccountsError("The role map host did not confirm the swap.")
+                _ = claims[first.group].enter_context(first_hold.pop_all())
+                _ = claims[second.group].enter_context(second_hold.pop_all())
+                return True
+        except role_map.RemoteCommandRefused as error:
+            if str(error) != moves.QUOTA_CHECK_HOLDS_REASON:
+                raise
+            if not waiting:
+                print("Swap waits for the quota check to end.", file=sys.stderr, flush=True)
+                waiting = True
+            time.sleep(account_config.number("role_map_busy_retry_seconds"))
+
+
+def _next_role_swap_batch(leg: RoleSwapLeg) -> RoleSwapLeg:
+    if isinstance(leg.state, SwapLegComplete):
+        return leg
+    batch_id = leg.selection if isinstance(leg.batch, SwapBatchNotStarted) else uuid4().hex
+    return replace(leg, batch=SwapBatchStarted(batch_id))
+
+
+def _select_role_swap(plan: RoleSwap, now: datetime, claims: Mapping[ClaudeGroup, ExitStack], *, local: bool,
+                      initiator: moves.MoveInitiator, account_config: conf.ConfigRead,
+                      resume: bool = False) -> RoleSwap | None:
+    plan = _next_role_swap_batch(plan[0]), _next_role_swap_batch(plan[1])
+    startups: list[moves.HandMoveWait] = []
+    registrations: list[str] = []
+    with ExitStack() as attempts, ExitStack() as unconfirmed:
+        role_claims: dict[ClaudeGroup, ExitStack] = {leg.group: attempts.enter_context(ExitStack()) for leg in plan}
+        for leg in plan:
+            if isinstance(leg.state, SwapLegComplete) or not isinstance(leg.batch, SwapBatchStarted):
+                registrations.append("")
+                continue
+            startup = moves.HandMoveWait(leg.group, leg.target, initiator, leg.batch.id)
+            startups.append(startup)
+            if local:
+                _ = role_claims[leg.group].callback(_finish_group_startup, startup)
+            else:
+                _ = unconfirmed.callback(startup.discard_startup)
+                _ = startup.stage(leg.selection, revision=leg.revision)
+                registrations.append(_encode_local_group_batch(moves.read_tracked_move(startup.batch_id)))
+        selected = (_publish_role_swap(plan, now, resume=resume, initiator=initiator) if local else
+                    _request_role_swap(plan, now, role_claims, registrations, account_config=account_config, resume=resume))
+        if not selected:
+            return None
+        _ = unconfirmed.pop_all()
+        if not local:
+            for startup in startups:
+                _ = role_claims[startup.group].callback(_finish_group_startup, startup)
+        for group, scope in role_claims.items():
+            _ = claims[group].enter_context(scope.pop_all())
+        return plan
+
+
+def _save_role_swap(path: Path, plan: RoleSwap) -> None:
+    atomic_file.write_text_atomic(path, json.dumps([leg.document() for leg in plan]), new_file_mode=0o600)
+
+
+def _new_role_swap(first: ClaudeGroup, second: ClaudeGroup, groups: StoredGroupSelections, why: str) -> RoleSwap:
+    first_source = _previous_group_account(groups, first)
+    second_source = _previous_group_account(groups, second)
+    if not _label_is(first_source, "claude"):
+        raise GroupMoveTargetRefused(group_configuration_line(first))
+    if not _label_is(second_source, "claude"):
+        raise GroupMoveTargetRefused(group_configuration_line(second))
+    reason = why or f"{first} and {second} swapped by hand"
+    return (RoleSwapLeg(first, first_source, second_source, moves.group_revision(groups, first), uuid4().hex, reason),
+            RoleSwapLeg(second, second_source, first_source, moves.group_revision(groups, second), uuid4().hex, reason))
+
+
+def _swap_target(leg: RoleSwapLeg, now: datetime, dry_run: bool, account_config: conf.ConfigRead) -> MoveTargetReady:
+    target = check_move_target(leg.target, now, repair=not dry_run, account_config=account_config)
+    if isinstance(target, MoveRefused):
+        raise GroupMoveTargetRefused(target.quota_summary or target.reason)
+    return target
+
+
+def _settle_role_swap_leg(leg: RoleSwapLeg) -> RoleSwapLeg:
+    if isinstance(leg.state, SwapLegComplete) or isinstance(leg.batch, SwapBatchNotStarted):
+        return leg
+    try:
+        record = moves.read_tracked_move(leg.batch.id)
+    except FileNotFoundError:
+        return leg
+    if record.progress.active and moves.group_batch_live(record):
+        raise GroupMoveTargetRefused(f"a move for {leg.group} is already in progress.")
+    if isinstance(leg.state, SwapDiscoveryPending):
+        return leg
+    done = {row.member.reference for row in record.progress.members
+            if isinstance(row.state, (moves.MemberAlreadyOnTarget, moves.MemberMoved))}
+    pending = tuple(identity for identity in leg.state.members if identity not in done)
+    return replace(leg, state=SwapMembersPending(pending) if pending else SwapLegComplete())
+
+
+def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[ClaudeGroup, tuple[str, ...]],
+                   account_config: conf.ConfigRead, initiator: moves.MoveInitiator, claims: Mapping[ClaudeGroup, ExitStack]) -> int:
+    from scripts.production import staff
+
+    progress = list(plan)
+    progress_lock = Lock()
+    handed_off = False
+    active: set[ClaudeGroup] = set()
+    _save_role_swap(path, plan)
+
+    def save_state(index: int, leg: RoleSwapLeg) -> None:
+        with progress_lock:
+            progress[index] = leg
+            if all(isinstance(item.state, SwapLegComplete) for item in progress):
+                path.unlink(missing_ok=True)
+            else:
+                _save_role_swap(path, (progress[0], progress[1]))
+
+    def run_leg(index: int) -> None:
+        nonlocal handed_off
+        leg = plan[index]
+        claim = claims[leg.group]
+        try:
+            if isinstance(leg.state, SwapLegComplete):
+                return
+            assert isinstance(leg.batch, SwapBatchStarted)
+            batch_id = leg.batch.id
+            startup = moves.HandMoveWait(leg.group, leg.target, initiator, batch_id)
+            _ = claim.enter_context(keep_group_batch_registered(leg.group, batch_id))
+            if group_batch_stop_requested(leg.group, batch_id, leg.selection):
+                raise moves.GroupAdmissionClosed(moves.USER_STOP_REASON)
+            groups = role_map.read_authoritative_role_map().groups
+            if moves.selection_id(groups, leg.group) != leg.selection:
+                raise moves.GroupAdmissionClosed("The group selection changed before the stop.")
+            checked = notices[leg.group] if leg.group in notices else _swap_target(leg, now, False, account_config).notices
+            intent = moves.SelectedGroupMove(leg.group, leg.selection, batch_id)
+            pending = tuple(map(staff.StaffId, leg.state.members)) if isinstance(leg.state, SwapMembersPending) else None
+
+            def remember(rows: tuple[staff.StaffId, ...], incomplete_discovery: bool) -> None:
+                state = (SwapMembersPending(rows) if rows and (pending is not None or not incomplete_discovery)
+                         else SwapDiscoveryPending())
+                save_state(index, replace(leg, state=state))
+
+            result = _run_group_move(leg.group, leg.target, leg.reason, intent, account_config, initiator, (),
+                                     pending=pending, before_move=remember)
+            assert isinstance(result, GroupMoveExecution)
+            _finish_group_startup(startup)
+            if result.discovery_pending and pending is None:
+                state = SwapDiscoveryPending()
+            else:
+                state = SwapMembersPending(result.unfinished) if result.unfinished else SwapLegComplete()
+            save_state(index, replace(leg, state=state))
+            _ = sys.stderr.write(result.result.stderr)
+            if result.handed_off:
+                with progress_lock:
+                    handed_off = True
+                    if not isinstance(state, SwapDiscoveryPending) and set(result.unfinished) <= set(result.handed_off):
+                        active.add(leg.group)
+                _ = sys.stdout.write(result.result.stdout)
+            for notice in (*checked, *result.notices):
+                print(notice, file=sys.stderr)
+            cleanup = _group_move_pin_cleanup(intent, result.test_members, now)
             if cleanup:
-                result = replace(result, stderr="\n".join(filter(None, (result.stderr, cleanup))))
-    return result
+                print(cleanup, file=sys.stderr)
+        except (AccountsError, OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"{leg.group}: {error}", file=sys.stderr)
+        finally:
+            claim.close()
+
+    caller_group = None
+    if caller := os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        try:
+            row = staff.local_snapshot().by_current_session(caller)
+        except staff.StaffUnreadable:
+            row = None
+        if row is not None and row.kind in ("unit", "showrunner", "producer"):
+            caller_group = moves.member_group(row)
+    caller_leg = next((index for index, leg in enumerate(plan) if leg.group == caller_group
+                       and not isinstance(leg.state, SwapLegComplete)), None)
+    if caller_leg is None:
+        with ThreadPoolExecutor(max_workers=len(plan)) as pool:
+            jobs = [pool.submit(copy_context().run, run_leg, index) for index in range(len(plan))]
+            for job in jobs:
+                job.result()
+    else:
+        detach = cast(Callable[[], AbstractContextManager[None]],
+                      import_module("scripts.agents.stop_resume").detached_moves)
+        # Start the other role outside the caller's process before the move can stop the caller.
+        with detach():
+            run_leg(1 - caller_leg)
+        run_leg(caller_leg)
+
+    incomplete = {leg.group for leg in progress if not isinstance(leg.state, SwapLegComplete)}
+    try:
+        final_groups = role_map.read_authoritative_role_map().groups
+    except role_map.RoleMapUnavailable as error:
+        final_groups = None
+        if incomplete - active:
+            print(error, file=sys.stderr)
+    for leg in progress:
+        if isinstance(leg.state, SwapLegComplete):
+            print(f"{leg.group}: moved from {leg.source} to {leg.target}.", flush=True)
+        elif final_groups is not None and moves.selection_id(final_groups, leg.group) != leg.selection:
+            selected = group_label(_group_accounts(final_groups), leg.group)
+            selection = f"selected {selected}" if isinstance(selected, str) else "no account selected"
+            print(f"{leg.group}: {selection}. The swap target was {leg.target}.", file=sys.stderr)
+            incomplete.add(leg.group)
+            active.discard(leg.group)
+        elif leg.group in active:
+            print(f"{leg.group}: selected {leg.target}. The move is active.", flush=True)
+        else:
+            print(f"{leg.group}: selected {leg.target}. The move is incomplete.", file=sys.stderr)
+    if incomplete - active:
+        if final_groups is not None and _role_swap_current(plan, final_groups):
+            retry = f"Run agents move {plan[0].group} {plan[1].group} to retry."
+            if handed_off:
+                print("Wait for the active move to finish. " + retry, file=sys.stderr)
+            else:
+                print("Both selections remain. " + retry, file=sys.stderr)
+        return 1
+    return 0
+
+
+def _swap_roles(first: ClaudeGroup, second: ClaudeGroup, *, dry_run: bool, why: str,
+                account_config: conf.ConfigRead, initiator: moves.MoveInitiator) -> int:
+    ordered = sorted((first, second))
+    path = moves.store_file().parent / ("swap-" + "-".join(ordered) + ".json")
+    local = role_map.is_role_map_host()
+    attempted: RoleSwap | None = None
+    try:
+        with ExitStack() as first_claim, ExitStack() as second_claim:
+            claims: dict[ClaudeGroup, ExitStack] = {first: first_claim, second: second_claim}
+            groups = role_map.read_authoritative_role_map().groups
+            if not dry_run:
+                for group in ordered:
+                    other = second if group == first else first
+                    wait = moves.HandMoveWait(group, _previous_group_account(groups, other), initiator)
+                    _claim_swap_role(claims[group], group, wait)
+                groups = role_map.read_authoritative_role_map().groups
+                saved = _read_role_swap(path)
+                if saved is not None and _role_swap_current(saved, groups):
+                    attempted = saved
+                    settled = _settle_role_swap_leg(saved[0]), _settle_role_swap_leg(saved[1])
+                    if all(isinstance(leg.state, SwapLegComplete) for leg in settled):
+                        path.unlink(missing_ok=True)
+                    else:
+                        now = datetime.now(timezone.utc)
+                        selected = _select_role_swap(settled, now, claims, local=local, initiator=initiator,
+                                                     account_config=account_config, resume=True)
+                        if selected is not None:
+                            return _run_role_swap(path, selected, now, {}, account_config, initiator, claims)
+                        groups = role_map.read_authoritative_role_map().groups
+                    attempted = None
+            while True:
+                now = datetime.now(timezone.utc)
+                if local:
+                    plan = _new_role_swap(first, second, groups, why)
+                else:
+                    response = role_map.ssh_role_map(("role-swap-plan", json.dumps([first, second, why])))
+                    plan = _decode_role_swap(cast(object, json.loads(response)))
+                notices: dict[ClaudeGroup, tuple[str, ...]] = {
+                    leg.group: _swap_target(leg, now, dry_run, account_config).notices for leg in plan}
+                if dry_run:
+                    for leg in plan:
+                        preview = _run_group_move(leg.group, leg.target, leg.reason, moves.FollowGroupAccount(leg.group),
+                                                  account_config, initiator, notices[leg.group], dry_run=True)
+                        assert isinstance(preview, GroupMoveDryRun)
+                        print("\n".join(preview.lines))
+                    return 0
+                _save_role_swap(path, plan)
+                attempted = plan
+                selected = _select_role_swap(plan, now, claims, local=local, initiator=initiator, account_config=account_config)
+                if selected is not None:
+                    return _run_role_swap(path, selected, now, notices, account_config, initiator, claims)
+                attempted = None
+                groups = role_map.read_authoritative_role_map().groups
+    except (AccountsError, OSError, ValueError, subprocess.SubprocessError) as error:
+        if attempted is not None:
+            try:
+                groups = role_map.read_authoritative_role_map().groups
+            except role_map.RoleMapUnavailable as unavailable:
+                print(f"Swap unconfirmed: {unavailable}", file=sys.stderr)
+                return 1
+            if _role_swap_current(attempted, groups):
+                print(f"Both selections remain. The move is incomplete: {error}", file=sys.stderr)
+                print(f"Run agents move {first} {second} to retry.", file=sys.stderr)
+                return 1
+            if any(moves.selection_id(groups, leg.group) == leg.selection for leg in attempted):
+                print("Swap unconfirmed: one of the saved selections is no longer current.", file=sys.stderr)
+                return 1
+        if not dry_run and isinstance(error, role_map.RoleMapUnavailable):
+            print(f"Swap unconfirmed: {error}", file=sys.stderr)
+            return 1
+        print(f"Swap refused: {error}", file=sys.stderr)
+        return 1
 
 
 def session_on_account(session: ListedSession | LiveGroupMember, label: str) -> bool:
@@ -8288,6 +8887,7 @@ class LocalRoleSessions:
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
     running_since: dict[Path, datetime] = field(default_factory=dict)
     native_account_problems: tuple[str, ...] = ()
+    staff_unreadable: bool = False
 
 
 def _model_fields(value: object) -> dict[str, object]:
@@ -8670,9 +9270,11 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     launches: dict[str, pane_launch.PaneLaunch] = {}
     session_lines: list[str] = []
     native_account_problems: list[str] = []
+    staff_unreadable = False
     try:
         membership = staff.local_snapshot()
     except staff.StaffUnreadable as error:
+        staff_unreadable = True
         if not isinstance(error.__cause__, FileNotFoundError):
             print(f"accounts: unit counts are incomplete: {error}", file=sys.stderr)
         membership = staff.StaffSnapshot(())
@@ -8764,6 +9366,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             current_staff = staff.local_snapshot()
         except staff.StaffUnreadable:
             current_staff = staff.StaffSnapshot(())
+            staff_unreadable = True
         for member in recorded_members:
             current = current_staff.by_id(member.id)
             if current is None or (current.current_session, current.ownership) != (member.current_session, member.ownership):
@@ -9032,7 +9635,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     return LocalRoleSessions(counts, members, tuple(str(path) for path in sorted(inputs)),
                              tuple(session_lines), (), bool(registry.unreadable), frozenset(live), models, names,
                              frozenset(running_claude_folders), live_claude_accounts, running_since,
-                             tuple(native_account_problems))
+                             tuple(native_account_problems), staff_unreadable)
 
 
 def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSessions) -> tuple[tuple[StatusRow, ...], tuple[str, ...]]:
@@ -9584,6 +10187,12 @@ def _parser() -> argparse.ArgumentParser:
     _ = exec_command.add_argument("--bare", action="store_true", help="launch claude or codex with the current account")
     _ = exec_command.add_argument("label")
     _ = exec_command.add_argument("claude_args", nargs=argparse.REMAINDER)
+    for action in ("role-swap-plan", "role-swap-hold", "role-swap-select"):
+        role_swap = commands.add_parser(action, help=argparse.SUPPRESS)
+        _ = role_swap.add_argument("change")
+        if action == "role-swap-select":
+            _ = role_swap.add_argument("--hold-swap", action="store_true", help=argparse.SUPPRESS)
+            _ = role_swap.add_argument("--resume-swap", action="store_true", help=argparse.SUPPRESS)
     move_command = commands.add_parser("move")
     _ = move_command.add_argument("session")
     _ = move_command.add_argument("label", nargs="?", default="")
@@ -10079,6 +10688,8 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
             return 0
         if options.action in _GROUP_MOVE_COMMANDS:
             return _group_move_command(options, account_config)
+        if options.action in ("role-swap-plan", "role-swap-hold", "role-swap-select"):
+            return _accept_role_swap(options)
         if options.action in ("role-map-read", "role-map-write"):
             if not role_map.is_role_map_host():
                 raise AccountsError(f"accounts: role map belongs on {role_map.ROLE_MAP_HOST}")
@@ -10139,6 +10750,10 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 # Only the workers branch reads the hidden --cause and --user-command.
                 if not options.label or options.source or options.target or options.cause or options.user_command:
                     raise AccountsError(f"move {'|'.join(CLAUDE_GROUPS)} requires <claudeN>")
+                other = moves.claude_move_group(options.label)
+                if other is not None and other != options.session:
+                    return _swap_roles(options.session, other, dry_run=options.dry_run, why=options.why,
+                                       account_config=account_config, initiator=move_initiator)
                 moved = move_group(options.session, options.label, dry_run=options.dry_run, why=options.why,
                                    alerts=options.alerts, account_config=account_config, initiator=move_initiator)
             else:
