@@ -89,11 +89,27 @@ class MergeGroupRecordTests(unittest.TestCase):
         self.assertEqual((saved.counts.changes, saved.counts.active, saved.counts.merged,
                           saved.counts.sent_back, saved.counts.pending), (2, 0, 0, 0, 2))
 
-    def test_create_refuses_approved_rows_with_the_same_commit(self) -> None:
+    def test_create_claims_both_rows_with_the_same_commit(self) -> None:
         duplicate = Row(_B.unit, _B.phase, _A.commit)
-        with self.assertRaisesRegex(ValueError, "Each group member needs a distinct commit"):
-            _ = self._create(_A, duplicate)
-        self.assertFalse(self.groups.exists())
+        record = self._create(_A, duplicate)
+        self.assertEqual(record.counts.changes, 2)
+        saved = load(record.begin(Step.GATING).group_id)
+        assert isinstance(saved.progress, Gating)
+        self.assertEqual(saved.progress.run.rows, (_A.commit,))
+        green = bisect.GateResult(_TIP, _TREE, (_X,), {_X: bisect.PASSED})
+        plan = saved.start_plan(green)
+        published = load(saved.update(plan=plan).group_id)
+        action = self._action(published)
+        assert isinstance(action, bisect.Publish)
+        self.assertEqual(action.rows, (_A.commit,))
+        members = published.members_for_run_rows(action.rows)
+        self.assertEqual([member.row for member in members], [_A, duplicate])
+        for member in members:
+            published = published.set_outcome(member.row, bisect.Outcome.MERGED, published_tip=action.commit,
+                                              entry_receipts=(member.item,))
+        done = load(published.group_id)
+        self.assertEqual(done.counts.merged, 2)
+        self.assertEqual([member.entry_receipts for member in done.members], [("L2467",), ("L2468",)])
 
     def test_each_tip_step_resumes_from_the_saved_tip(self) -> None:
         record = self._create(_A, _B)
@@ -196,8 +212,9 @@ class MergeGroupRecordTests(unittest.TestCase):
         plan = bisect.start((_A.commit,), {}, _MAIN, _SCOPE, result, group_id=retry.group_id)
         evidence = Evidence(retry.subset_id, _MAIN, bisect.Purpose.BISECT, result)
         retried = load(retry.update(plan=plan, evidence=(incomplete, evidence)).group_id)
-        self.assertEqual(retried.ledger[0].run_id, incomplete.subset_id)
-        self.assertEqual(evidence.subset_id, incomplete.subset_id)
+        self.assertEqual(retried.ledger[0].run_id, evidence.subset_id)
+        self.assertNotEqual(evidence.subset_id, incomplete.subset_id)
+        self.assertEqual(retried.next_subset_id, f"{record.group_id}/s3")
         key = FailureKey(retried.ledger[0].run_id, _TREE, _X, "X")
         self.assertEqual(retried.missing_failure_items, {key})
         ready = retried.begin(Step.ADDING_ENTRIES, tip=_TIP, failure_items=(FailureItem(key, "L2501"),))
@@ -229,6 +246,56 @@ class MergeGroupRecordTests(unittest.TestCase):
         receipt = FailureItem(key, "L2501")
         ready = retried.begin(Step.ADDING_ENTRIES, tip=_TIP, failure_items=(receipt,))
         self.assertEqual(load(ready.group_id).failure_items, (receipt,))
+
+    def test_two_red_gates_before_the_plan_need_separate_receipts(self) -> None:
+        record = self._create(_A).begin(Step.GATING)
+        red = bisect.GateResult(_TIP, _TREE, (_X,), {_X: bisect.Failed(frozenset({"X"}))})
+        first = Evidence(record.subset_id, _MAIN, bisect.Purpose.BISECT, red)
+        saved = load(record.update(evidence=(first,)).group_id)
+        retry = saved.begin(Step.GATING)
+        second = Evidence(retry.subset_id, _MAIN, bisect.Purpose.BISECT, red)
+        saved = load(retry.update(evidence=(first, second)).group_id)
+        self.assertIsNone(saved.plan)
+        self.assertEqual([gate.subset_id for gate in saved.evidence], [f"{saved.group_id}/s1", f"{saved.group_id}/s2"])
+        self.assertEqual([(entry.run_id, entry.attempt) for entry in saved.ledger],
+                         [(first.subset_id, 1), (second.subset_id, 2)])
+
+        keys = [FailureKey(gate.subset_id, _TREE, _X, "X") for gate in saved.evidence]
+        receipts = tuple(FailureItem(key, f"L{2501 + index}") for index, key in enumerate(keys))
+        with self.assertRaisesRegex(ValueError, "required failure receipts"):
+            _ = saved.begin(Step.DONE, failure_items=receipts[:1])
+        planned = load(saved.update(plan=saved.start_plan(red)).group_id)
+        self.assertEqual(planned.ledger, saved.ledger)
+        self.assertEqual(planned.next_subset_id, f"{saved.group_id}/s3")
+        with self.assertRaisesRegex(ValueError, "required failure receipts"):
+            _ = planned.update(failure_items=receipts[:1]).close()
+        done = load(saved.group_id).begin(Step.DONE, failure_items=receipts)
+        self.assertEqual(load(done.group_id).step, Step.DONE)
+
+    def test_ledger_only_gate_reserves_its_id_and_needs_its_own_receipt(self) -> None:
+        record = self._create(_A).begin(Step.GATING)
+        failed = bisect.Failed(frozenset({"X"}))
+        first = bisect.LedgerEntry(record.subset_id, bisect.Purpose.BISECT, (_A.commit,), _MAIN, _MAIN,
+                                  _TIP, _TREE, _X, 1, failed)
+        saved = load(record.update(ledger=(first,)).group_id)
+        self.assertEqual(saved.evidence, ())
+        second_id = f"{saved.group_id}/s2"
+        self.assertEqual(saved.next_subset_id, second_id)
+        retry = saved.begin(Step.GATING, subset_id=second_id)
+        result = bisect.GateResult(_TIP, _TREE, (_X,), {_X: failed})
+        second = Evidence(retry.subset_id, _MAIN, bisect.Purpose.BISECT, result)
+        saved = load(retry.update(plan=retry.start_plan(result), evidence=(second,)).group_id)
+        self.assertEqual([(entry.run_id, entry.attempt) for entry in saved.ledger], [(first.run_id, 1), (second_id, 2)])
+        self.assertEqual(saved.next_subset_id, f"{saved.group_id}/s3")
+
+        first_receipt = FailureItem(FailureKey(first.run_id, _TREE, _X, "X"), "L2501")
+        second_receipt = FailureItem(FailureKey(second_id, _TREE, _X, "X"), "L2502")
+        with self.assertRaisesRegex(ValueError, "required failure receipts"):
+            _ = saved.begin(Step.DONE, failure_items=(first_receipt,))
+        with self.assertRaisesRegex(ValueError, "required failure receipts"):
+            _ = saved.begin(Step.DONE, failure_items=(second_receipt,))
+        done = saved.begin(Step.DONE, failure_items=(first_receipt, second_receipt))
+        self.assertEqual(load(done.group_id).step, Step.DONE)
 
     def test_each_write_refuses_a_stale_revision(self) -> None:
         stale = self._create(_A)
@@ -322,6 +389,72 @@ class MergeGroupRecordTests(unittest.TestCase):
         assert record.plan is not None
         return bisect.next_action(record.plan)
 
+    def test_recovery_observes_a_saved_main_failure_once_before_retrying(self) -> None:
+        red = bisect.GateResult(_TIP, _TREE, (_X,), {_X: bisect.Failed(frozenset({"X"}))})
+        record = self._start_plan(self._create(_A), red).begin(Step.GATING)
+        main = bisect.Run(bisect.Purpose.MAIN, _MAIN, ())
+        failed = bisect.GateResult(_MAIN, _MAIN, (_X,), {_X: bisect.Failed(frozenset({"X"}))})
+        evidence = Evidence(record.subset_id, _MAIN, bisect.Purpose.MAIN, failed)
+        saved = load(record.update(evidence=(*record.evidence, evidence)).group_id)
+        self.assertEqual(saved.resume_action(), ResumeAction.USE_GATE_RESULT)
+        self.assertEqual([entry.attempt for entry in saved.ledger if entry.tree == _MAIN], [1])
+
+        assert saved.plan is not None
+        observed = load(saved.update(plan=bisect.observe(saved.plan, main, evidence.result)).group_id)
+        assert observed.plan is not None
+        self.assertIsNone(observed.plan.hold)
+        self.assertEqual(self._action(observed), main)
+        self.assertEqual(observed.resume_action(), ResumeAction.CONTINUE_PLAN)
+        self.assertEqual([entry.attempt for entry in observed.ledger if entry.tree == _MAIN], [1])
+        retry = observed.begin(Step.GATING)
+        self.assertNotEqual(retry.subset_id, evidence.subset_id)
+        self.assertEqual(retry.resume_action(), ResumeAction.RUN_GATE)
+        retried = load(retry.update(plan=bisect.observe(observed.plan, main, failed)).group_id)
+        assert retried.plan is not None
+        self.assertIs(retried.plan.hold, bisect.Hold.MAIN_RED)
+        self.assertEqual([entry.attempt for entry in retried.ledger if entry.tree == _MAIN], [1, 2])
+
+    def test_retry_saves_under_the_requested_id_after_a_partial_planned_gate(self) -> None:
+        failed = bisect.Failed(frozenset({"X"}))
+        red = bisect.GateResult(_TIP, _TREE, (_X,), {_X: failed})
+        record = self._start_plan(self._create(_A), red).begin(Step.GATING)
+        main = bisect.Run(bisect.Purpose.MAIN, _MAIN, ())
+        partial = bisect.GateResult(_MAIN, _MAIN, (_X, _Y),
+                                    {_X: failed, _Y: bisect.NoVerdict("Runner unavailable.")})
+        first = Evidence(record.subset_id, _MAIN, main.purpose, partial)
+        saved = load(record.update(evidence=(*record.evidence, first)).group_id)
+        self.assertEqual(saved.resume_action(), ResumeAction.RUN_GATE)
+        retry_id = f"{saved.group_id}/s3"
+        self.assertEqual(saved.next_subset_id, retry_id)
+        retry = load(saved.begin(Step.GATING, subset_id=retry_id).group_id)
+        assert retry.plan is not None
+        self.assertEqual(retry.subset_id, bisect.next_run_id(retry.plan))
+        self.assertEqual(self._action(retry), main)
+        green = bisect.GateResult(_MAIN, _MAIN, (_X, _Y), {_X: bisect.PASSED, _Y: bisect.PASSED})
+        second = Evidence(retry.subset_id, _MAIN, main.purpose, green)
+        saved = load(retry.update(plan=bisect.observe(retry.plan, main, green), evidence=(*retry.evidence, second)).group_id)
+        self.assertEqual(saved.evidence[-2:], (first, second))
+        self.assertEqual([(entry.run_id, entry.command, entry.attempt) for entry in saved.ledger if entry.tree == _MAIN],
+                         [(first.subset_id, _X, 1), (retry_id, _X, 2), (retry_id, _Y, 1)])
+        self.assertEqual(saved.next_subset_id, f"{saved.group_id}/s4")
+
+    def test_main_move_after_filing_hold_runs_main_even_when_the_tree_matches(self) -> None:
+        red = bisect.GateResult(_TIP, _TREE, (_X,), {_X: bisect.Failed(frozenset({"X"}))})
+        record = self._start_plan(self._create(_A), red)
+        main_tree = "6" * 40
+        record = self._gate(record, bisect.Run(bisect.Purpose.MAIN, _MAIN, ()),
+                            bisect.GateResult(_MAIN, main_tree, (_X,), {_X: bisect.PASSED}))
+        hold = Hold(HoldReason.FILING_FAILED, (), Release.RESEND)
+        saved = load(record.update(hold=hold).group_id)
+        resumed = load(saved.resume_plan(_NEW_MAIN, _NEW_TIP, _SCOPE).group_id)
+        new_main = bisect.Run(bisect.Purpose.MAIN, _NEW_MAIN, ())
+        self.assertEqual(self._action(resumed), new_main)
+        self.assertEqual(resumed.resume_action(tree=main_tree, commands=(_X,)), ResumeAction.RUN_GATE)
+        result = bisect.GateResult(_NEW_MAIN, main_tree, (_X,), {_X: bisect.PASSED})
+        saved = self._gate(resumed, new_main, result)
+        self.assertEqual([(entry.main, entry.commit) for entry in saved.ledger if entry.tree == main_tree],
+                         [(_MAIN, _MAIN), (_NEW_MAIN, _NEW_MAIN)])
+
     def test_foreign_move_keeps_ledger_and_requires_a_gate_on_the_new_tip(self) -> None:
         red = bisect.GateResult(_TIP, _TREE, (_X,), {_X: bisect.Failed(frozenset({"X"}))})
         record = self._start_plan(self._create(_A, _B), red)
@@ -406,6 +539,44 @@ class MergeGroupRecordTests(unittest.TestCase):
         self.assertEqual(resumed.progress, Gating(bisect.next_run_id(plan), next_run))
         self.assertEqual(resumed.ledger, saved.ledger)
         self.assertIsNone(resumed.hold)
+
+    def test_saved_partial_subset_uses_the_only_search_run(self) -> None:
+        row_c = Row("gamma", "gamma-phase", "c" * 40)
+        row_d = Row("delta", "delta-phase", "d" * 40)
+        failed = bisect.Failed(frozenset({"X"}))
+        red = bisect.GateResult(_TIP, _TREE, (_X,), {_X: failed})
+        record = self._start_plan(self._create(_A, _B, row_c, row_d), red, subset_run_limit=1)
+        for _ in range(16):
+            run = self._action(record)
+            assert isinstance(run, bisect.Run)
+            if run.purpose is bisect.Purpose.SUBSET:
+                break
+            tip = "-".join(run.rows) or _MAIN
+            result = bisect.GateResult(tip, tip, (_X,), {_X: failed if run.rows else bisect.PASSED})
+            record = self._gate(record, run, result)
+        else:
+            self.fail("The plan did not request a subset gate.")
+
+        record = record.begin(Step.GATING)
+        tip = "-".join(run.rows)
+        partial = bisect.GateResult(tip, tip, (_X, _Y), {_X: failed, _Y: bisect.NoVerdict("Runner unavailable.")})
+        evidence = Evidence(record.subset_id, run.base_commit, run.purpose, partial)
+        saved = load(record.update(evidence=(*record.evidence, evidence)).group_id)
+        assert saved.plan is not None
+        self.assertEqual(saved.plan.search.runs_used, 1)
+        self.assertIs(saved.plan.stop, bisect.Hold.SEARCH_LIMIT)
+        self.assertIsNone(self._action(saved))
+        self.assertEqual(saved.resume_action(), ResumeAction.CONTINUE_PLAN)
+        self.assertEqual(saved.evidence[-1], evidence)
+        with self.assertRaisesRegex(ValueError, "Resume the subset search"):
+            _ = saved.begin(Step.GATING)
+
+        resumed = load(saved.resume_plan(_MAIN, _MAIN, _SCOPE).group_id)
+        assert resumed.plan is not None
+        self.assertEqual(resumed.plan.search.runs_used, 1)
+        self.assertEqual(self._action(resumed), run)
+        self.assertNotEqual(resumed.subset_id, evidence.subset_id)
+        self.assertEqual(resumed.resume_action(), ResumeAction.RUN_GATE)
 
     def test_same_tree_resume_needs_the_intermittent_receipt_before_publication(self) -> None:
         partial = bisect.GateResult(_TIP, _TREE, (_X, _Y),
