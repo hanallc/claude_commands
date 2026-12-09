@@ -3342,7 +3342,8 @@ def _gpu_recorded_lock(path: Path, label: str, clock: Callable[[], float], trial
 
 _gate_lock_measurement: ContextVar[tuple[CostLedger, str, list[GateCostLedgerLock]] | None] = ContextVar(
     'gate_lock_measurement', default=None)
-_cost_ledger_locked: ContextVar[bool] = ContextVar('cost_ledger_locked', default=False)
+_locked_gate_index_updates: ContextVar[dict[Path, Callable[[], None]] | None] = ContextVar(
+    'locked_gate_index_updates', default=None)
 
 
 @dataclass(frozen=True)
@@ -3415,19 +3416,24 @@ class CostLedger:
             else:
                 fcntl.flock(lock, fcntl.LOCK_EX)
             acquired_at = time.monotonic() if measure else 0.0
-            token = _cost_ledger_locked.set(True)
+            outer_updates = _locked_gate_index_updates.get()
+            updates = {} if outer_updates is None else outer_updates
+            token = _locked_gate_index_updates.set(updates)
             try:
                 state = self._read() if self.path.exists() else LedgerEvidence()
                 yield state
             except (KeyError, TypeError, ArithmeticError, UnicodeError) as error:
                 raise LedgerUnavailable(f"ledger evidence is invalid: {error}") from error
             finally:
-                _cost_ledger_locked.reset(token)
+                _locked_gate_index_updates.reset(token)
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 if measurement is not None and measure:
                     released_at = time.monotonic()
                     measurement[2].append(GateCostLedgerLock(
                         measurement[1], acquired_at - waiting_at, released_at - acquired_at))
+                if outer_updates is None:
+                    for update in updates.values():
+                        update()
 
     def _save(self, state: LedgerEvidence) -> None:
         document = _encode(state)
@@ -4797,6 +4803,7 @@ class _GateJournalMark:
         return cls(version, start + offset, sha256(memoryview(content)[offset:]).digest())
 
     def append_matches(self, stream: BinaryIO, version: _SpendingFileVersion) -> bool:
+        # migrate_gate_words uses a staged file and atomic replacement, which changes the file identity.
         if not 0 <= self.last_row_offset < self.version.size or not version.grew_from(self.version):
             return False
         _ = stream.seek(self.last_row_offset)
@@ -4898,6 +4905,10 @@ def _rebuild_gate_journal(index_path: Path, current: _CachedGateJournal) -> None
 def _publish_gate_journal(path: Path, index_path: Path, current: _CachedGateJournal,
                           base: _GateJournalMark | None, rows: tuple[dict[str, object], ...]) -> None:
     """Publish the read result if the index and journal still permit the update."""
+    updates = _locked_gate_index_updates.get()
+    if updates is not None:
+        updates[path] = partial(_publish_gate_journal, path, index_path, current, base, rows)
+        return
     try:
         with exclusive(path.with_suffix('.index.lock'), wait=False) as lock:
             if lock is LockResult.BUSY or _spending_file_version(path) != current.mark.version:
@@ -5020,11 +5031,12 @@ class GateSpendingReader:
             _ = versions.pop(path, None)
             return version
         saved = versions.get(path)
-        locked = _cost_ledger_locked.get()
-        if saved is not None and saved.history.version == version and (locked or not saved.update_deferred):
+        updates = _locked_gate_index_updates.get()
+        if (saved is not None and saved.history.version == version
+                and (not saved.update_deferred or (updates is not None and path in updates))):
             return saved.history
         current = self._refresh_launch_history(path, version, saved,
-            keep_snapshot_on_append=keep_snapshot_on_append, for_ranking=for_ranking, locked=locked)
+            keep_snapshot_on_append=keep_snapshot_on_append, for_ranking=for_ranking, locked=updates is not None)
         if saved is None and len(versions) == 4:
             del versions[next(iter(versions))]
         versions[path] = current
@@ -5035,7 +5047,7 @@ class GateSpendingReader:
                                 keep_snapshot_on_append: bool, for_ranking: bool, locked: bool) -> _CachedGateJournal:
         index_path = path.with_suffix('.index.sqlite')
         base = None
-        publish = not locked
+        publish = True
         prior, start = _EMPTY_GATE_HISTORY, 0
         changed = f'{path.name} changed during the spending check'
         with path.open('rb') as stream:
@@ -5052,8 +5064,8 @@ class GateSpendingReader:
                         saved = _CachedGateJournal(_SpendingFileRead(mark.version, history), mark)
                         base = mark
             except sqlite3.DatabaseError as error:
-                publish = publish and (_gate_index_needs_rebuild(error) or error.sqlite_errorcode
-                                       in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY_ROLLBACK))
+                publish = (_gate_index_needs_rebuild(error) or error.sqlite_errorcode
+                           in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY_ROLLBACK))
             except (ValueError, TypeError, KeyError, ArithmeticError):
                 # Rebuild a damaged index from the journal.
                 pass
@@ -5063,7 +5075,7 @@ class GateSpendingReader:
                     if current_path == version:
                         if publish and base is None:
                             _publish_gate_journal(path, index_path, saved, None, ())
-                            return replace(saved, update_deferred=False)
+                            return replace(saved, update_deferred=locked)
                         return saved
                     if isinstance(current_path, _SpendingFileVersion) and current_path.grew_from(version):
                         if for_ranking:

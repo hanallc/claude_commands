@@ -1308,6 +1308,7 @@ The index stores the file identity, end offset, and the offset and SHA-256 diges
 When the same file grows, the reader verifies that row before it decodes the new rows.
 The reader reads the source journal after a replacement, truncation, failed match, or index damage.
 Cap pricing defers index updates while it holds `cost-ledger.lock`.
+The same call tries the update after it releases the ledger lock.
 The updater publishes a rebuilt index by switching the link to the new database.
 The launch row records the time for the ranking history read as `read_launch_history` in `local_steps`.
 `launch.json` saves the ranked region, type, subnet, and zone list before the first launch step.

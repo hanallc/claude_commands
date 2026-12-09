@@ -3438,31 +3438,28 @@ class SpotPriceEvidenceTests(CostFixture):
         self.assertEqual(snapshot.records, expected)
         self.assertEqual(set(snapshot.index.rows), {'first', 'second'})
 
-    def test_ledger_lock_defers_index_rebuild_and_append(self) -> None:
+    def test_cap_pricing_publishes_index_updates_after_ledger_unlock(self) -> None:
         book = ledger.CostLedger(self.state)
         path = book.launch_history_path
         index = path.with_suffix('.index.sqlite')
-        reader = ledger.GateSpendingReader(self.state)
         first = {'time': 10, 'attempt': 'first', 'result': 'launched'}
         second = dict(first, time=20, attempt='second')
         store.append_line(path, first)
 
         with book.locked_snapshot() as state:
             book.price_gates(state, (), 30)
-            self.assertEqual(reader.read_launch_history().records, (first,))
             self.assertFalse(index.exists())
 
-        self.assertEqual(reader.read_launch_history().records, (first,))
-        self.assertTrue(index.exists())
         original_size = path.stat().st_size
+        self.assertTrue(index.exists())
+        with closing(sqlite3.connect(index.resolve())) as connection:
+            self.assertEqual(connection.execute('SELECT size FROM source').fetchone(), (original_size,))
         store.append_line(path, second)
         with book.locked_snapshot() as state:
             book.price_gates(state, (), 30)
-            self.assertEqual(reader.read_launch_history().records, (first, second))
             with closing(sqlite3.connect(index.resolve())) as connection:
                 self.assertEqual(connection.execute('SELECT size FROM source').fetchone(), (original_size,))
 
-        self.assertEqual(reader.read_launch_history().records, (first, second))
         with closing(sqlite3.connect(index.resolve())) as connection:
             self.assertEqual(connection.execute('SELECT size FROM source').fetchone(), (path.stat().st_size,))
 
