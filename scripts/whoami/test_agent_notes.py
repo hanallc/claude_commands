@@ -1568,8 +1568,7 @@ class AgentNotesTests(unittest.TestCase):
         _ = agent_notes.write_note(workers, {"role": ("worker",)}, stamp={"date_modified": "fixture"})
         stamp = self.now.isoformat(timespec="seconds")
         episode: quota_alert.Episode = {"since": stamp, "last": {}}
-        state: quota_alert.State = {"episodes": {"codex1": episode.copy()},
-                                    "fallback": quota_alert.NoCodexQuotaFallback()}
+        state: quota_alert.State = {"episodes": {"codex1": episode.copy()}}
         workers_report = Report("Codex", problem="Account unavailable", source=CodexHomeSource(selected))
         spare_report = Report("Codex", email="spare@example.com", source=CodexHomeSource(default),
             quotas=[Quota("Weekly", 95, self.future)], credit_balance="23")

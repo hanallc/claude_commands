@@ -3429,12 +3429,14 @@ Before launch, the row shows the latest capacity round and its recorded outcome 
 A latest round with the outcome `stop time reached`, `budget stop` or `launched` shows no capacity wait.
 The hover shows `Waits for` once, with the wait text, and puts each record path and key on its own `Details` line.
 The feed reads the GPU type from the selected attempt in `online.json` or a running booking for the trial.
-Before selection, it uses a single type in the trial's `request.json` or the runner's `--box-type` value.
+Before selection, it uses a single type in the trial's `request.json`.
+The feed can also show the box type from an older saved command.
 After launch, `launch.json` supplies the actual instance type when it has that field.
 The feed reads `launched_at` and `spot_price` from the box's `launch.json`.
 The Cost cell uses the saved hourly price and increases while the box runs on the live page.
 
-Before a CPU gate selects a box, the feed shows the pin or the only eligible configured type.
+Before a CPU gate selects a box, the feed shows the only eligible configured type when there is one.
+For an older saved gate command, the feed can show its box type.
 When the gate records a selection, the feed shows that type from the linked `launch.json`.
 For a legacy gate, the feed links the worker to the run by its sidecar and process start time.
 For the kept Hana CPU box, the feed reads the type from the setup record for the assigned instance.

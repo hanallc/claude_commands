@@ -5953,7 +5953,6 @@ def main(arguments: Sequence[str]) -> int:
     _ = archive_run.add_argument('--repo', type=Path, required=True)
     _ = archive_run.add_argument('--archive-result', type=Path, required=True, help='The successful archive command output')
     _ = archive_run.add_argument('--instance-types', required=True, help='A comma-separated list of permitted GPU types')
-    _ = archive_run.add_argument(REGION_FLAG, help='The GPU box region. It must match the bucket region.')
     args = parser.parse_args(arguments)
     command = cast(str | None, args.command)
     try:
@@ -5977,8 +5976,7 @@ def main(arguments: Sequence[str]) -> int:
                 if type(receipt.get('exit_code')) is not int or receipt['exit_code'] != 0 or receipt.get('archive_upload_error') != '':
                     raise ValueError('The Hana archive receipt does not show a successful upload')
                 stored = StoredHanaArchive.from_fields(receipt)
-                region = cast(str | None, args.region)
-                request = HanaGpuRequest(HANA_ARCHIVE_RUN_ARGUMENTS, types, Pinned(region or stored.archive_region),
+                request = HanaGpuRequest(HANA_ARCHIVE_RUN_ARGUMENTS, types, Pinned(stored.archive_region),
                                          step=ArchiveRunStep(stored))
                 commit = stored.commit
             else:

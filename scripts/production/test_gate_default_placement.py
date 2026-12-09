@@ -1199,7 +1199,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 ('mac-linux', 'natedev'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),)))
             self.assertEqual(run.call_args.args[0], clone)
             self.assertEqual(run.call_args.kwargs['target'], gate.MacLinuxAssignment(assignment.assignment))
-            publish.assert_called_once()
+            publish.assert_not_called()
+            self.assertFalse((repo / 'nightly-red').exists())
 
     def test_nightly_keeps_placement_status_through_cleanup(self) -> None:
         with TemporaryDirectory() as directory:

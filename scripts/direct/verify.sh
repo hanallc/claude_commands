@@ -83,9 +83,8 @@
 # --local "<reason>" runs on natedev for a test that cannot pass on macOS.
 # --target <name> selects one configured target, including natedev.
 # The command waits for that target without a fallback.
-# With --target hana-gpu, --box-type <type> and --region <region> pin the box,
-# and --outside-daily-limit "<nate's words>" puts the run outside
-# daily_limit_usd.
+# With --target hana-gpu, --outside-daily-limit "<nate's words>" puts the run
+# outside daily_limit_usd.
 #
 # A manual run without a worker session always runs the tests.
 # UNIT_RUN_DIR, UNIT_SESSION_DIR or --session-dir enables saved results.
@@ -300,7 +299,7 @@ parse_routing_arguments() {
                 fi
                 PINNED_TARGET=$2
                 ;;
-            --box-type|--region|--outside-daily-limit)
+            --outside-daily-limit)
                 if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
                     printf 'verify.sh: %s needs a value.\n' "$1" >&2
                     exit 2
@@ -394,7 +393,7 @@ parse_routing_arguments() {
         fi
     fi
     if [[ ${#GPU_RUN_FLAGS[@]} -gt 0 && "$PINNED_TARGET" != hana-gpu ]]; then
-        echo 'verify.sh: --box-type, --region and --outside-daily-limit need --target hana-gpu.' >&2
+        echo 'verify.sh: --outside-daily-limit needs --target hana-gpu.' >&2
         exit 2
     fi
     if [[ -n "$PINNED_TARGET" ]]; then
@@ -409,6 +408,7 @@ parse_routing_arguments() {
 
 
 # The queue reads this case pattern to find the options that take a value.
+# The pattern includes the old box flags for saved commands on the Builds page.
 verify_option_takes_value() {
     case "$1" in
         --tree|--test|--name|--run-ignored|--features|--filter|--gpu-tests|--bin|--example|--target|--env|--fetch|--mac|--local|--box-type|--region|--outside-daily-limit)
@@ -4025,12 +4025,6 @@ placement_once() {
     fi
     if [[ -n "${PINNED_TARGET:-}" ]]; then
         placement_args+=(--target "$PINNED_TARGET")
-        if [[ "$PINNED_TARGET" == hana-gpu ]]; then
-            local gpu_flag
-            for ((gpu_flag = 0; gpu_flag < ${#GPU_RUN_FLAGS[@]}; gpu_flag += 2)); do
-                [[ "${GPU_RUN_FLAGS[gpu_flag]}" != --region ]] || placement_args+=(--region "${GPU_RUN_FLAGS[gpu_flag+1]}")
-            done
-        fi
     elif [[ "${STEP_FORCE_MAC:-0}" != 0 ]]; then
         placement_args+=(--target mac)
     fi

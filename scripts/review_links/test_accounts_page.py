@@ -43,7 +43,7 @@ from scripts.production import staff
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import assert_shared_switches, copy_console_config_fixture
-from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_state, run_out, usage_store
+from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_alert, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
 
@@ -628,8 +628,18 @@ MOVE_DIALOG_PROBE = '''<script>
   if(document.readyState!=='complete') await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
   frameElement.style.width='800px';frameElement.style.height='560px';await flush();
   const state=()=>document.querySelector('[data-page-status]').dataset.state;
+  starts('workers');
+  check(dialog.open && dialog.querySelector('#move-title').textContent==='Next move of workers' &&
+   button('workers').closest('tr').dataset.accountRow==='codex1','the Codex workers row opens the same dialog');
+  check(!target('codex1') && target('codex2') && target('claude2').checked,
+   'the workers line offers Codex and Claude targets');
+  check(!target('~/.codex') && !target('codex3') && !target('claude4'),
+   'the workers line excludes unnumbered accounts and accounts without a readable login note');
+  check(percent.value==='2.5' && when('percent').checked,'the dialog reads the saved workers percent');
+  key('Escape');
   starts('units');
   check(dialog.open && button('units').getAttribute('aria-haspopup')==='dialog','Enter opens a dialog');
+  check(Boolean(target('claude4')),'the units line offers a Claude account without a readable login note');
   check(dialog.querySelector('#move-title').textContent==='Next move of units' &&
    dialog.querySelector('[data-move-current]').textContent==='The units run on claude1 now.','the form names the role and account');
   check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked && when('percent').checked,
@@ -719,7 +729,7 @@ MOVE_DIALOG_PROBE = '''<script>
   save.click();saves[9].reject(new TypeError('fixture network error'));await flush();
   check(dialog.open && error.textContent===saveFailure,'a Clear network error shows the save message');
   save.click();
-  freshPage=EMPTY_PAGE;
+  freshPage=CLAUDE_ROUTE_PAGE;
   reply(10,true,{state:'saved'});await flush();await flush();
   starts('units');
   check(percent.value==='0' && measure('all-models').checked && target('').checked && whenSet.disabled,
@@ -727,6 +737,27 @@ MOVE_DIALOG_PROBE = '''<script>
   const edge=dialog.getBoundingClientRect();
   check(edge.left>=7.5 && edge.top>=7.5 && edge.right<=innerWidth-7.5 && edge.bottom<=innerHeight-7.5,
    'the dialog stays inside the viewport');
+  cancel.click();
+  starts('workers');
+  check(button('workers').closest('tr').dataset.accountRow==='claude2' &&
+   dialog.querySelector('[data-move-current]').textContent==='The workers run on claude2 now.',
+   'the workers control follows the Claude account');
+  check(target('codex1') && !target('claude2') && target('').checked,
+   'the former Codex account is a target and the queue is empty');
+  check(button('workers').closest('.next-cell').querySelector('span').textContent==='none',
+   'the Claude workers row shows none for an empty queue');
+  check(target('').parentElement.textContent==='No next move','the Claude workers dialog shows No next move');
+  cancel.click();
+  freshPage=CODEX_ROUTE_PAGE;
+  document.dispatchEvent(new Event('visibilitychange'));await flush();await flush();
+  starts('workers');
+  check(dialog.open && button('workers').closest('tr').dataset.accountRow==='codex1',
+   'the Codex workers row opens the dialog with an empty queue');
+  check(button('workers').closest('.next-cell').querySelector('span').textContent==='auto',
+   'the Codex workers row shows auto for an empty queue');
+  check(target('codex2') && target('claude2'),'the dialog offers Codex and Claude targets');
+  check(target('').checked && target('').parentElement.textContent==='auto',
+   'the Codex workers dialog selects auto for an empty queue');
   cancel.click();
   freshPage=UNAVAILABLE_PAGE;
   document.dispatchEvent(new Event('visibilitychange'));await flush();await flush();
@@ -775,6 +806,11 @@ class AccountsPageTests(unittest.TestCase):
             "MODELS_CONFIG_FILE": str(registry),
             "HOME": str(scratch / "fixture-home"), "AGENT_NOTES_DIR": str(scratch / "agents"),
         })))
+
+    def write_login_notes(self, *labels: str) -> None:
+        note_file.notes_dir().mkdir(exist_ok=True)
+        for label in labels:
+            _ = note_file.note_path(label).write_text(f"---\nlogin: {label}@example.invalid\n---\n", encoding="utf-8")
 
     def test_page_reads_move_progress_above_accounts_and_uses_the_configured_wait(self) -> None:
         move = move_progress_fixture()
@@ -3018,7 +3054,7 @@ window.fetch=(url,options)=>{
             return [(style, label, html.unescape(tip)) for style, label, tip in cast(list[tuple[str, str, str]], re.findall(
                 r'<tr class="auto-pair"((?: style="[^"]+")?) data-account-row="([^"]+)">.*?'
                 + r'<td class="left next-cell"><span class="next-muted" id="pair-auto-\2" tabindex="0" '
-                + r'aria-describedby="pair-auto-\2-tip" data-tip>auto</span><span id="pair-auto-\2-tip" hidden>([^<]+)</span></td>',
+                + r'aria-describedby="pair-auto-\2-tip" data-tip>(?:auto|none)</span><span id="pair-auto-\2-tip" hidden>([^<]+)</span>',
                 table, re.S))]
 
         def words(now: str, mode: str) -> str:
@@ -3403,6 +3439,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         ), (), (), timezone.utc, AT)
 
     def test_fable_left_estimates_and_shares_the_text_with_move_targets(self) -> None:
+        self.write_login_notes("claude1", "claude2")
         for earlier_left, expected in ((43, "41.7%"), (47, "41.1%")):
             with self.subTest(earlier_left=earlier_left):
                 markup = accounts_page.board(self._fable_rate_fixture(earlier_left))
@@ -4686,25 +4723,36 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                              accounts_page.Refused(".natedev is a host override, not a model color."))
             run.assert_not_called()
 
-    def test_board_marks_the_selected_claude_group_lines_and_lists_the_claude_targets(self) -> None:
+    def test_board_marks_selected_claude_group_lines_and_lists_the_claude_targets(self) -> None:
+        self.write_login_notes("claude1", "claude2", "codex1")
+        _ = note_file.note_path("claude4").write_text("---\nlogin: null\n---\n", encoding="utf-8")
         rows = (replace(status_row("claude1"), selected_roles=("units",)),
                 replace(status_row("claude2"), weekly_left_percent=12.4, fable_left_percent=8.4, resets_at=AT),
-                replace(status_row("codex1"), tool="codex", selected_roles=("units",)))
+                replace(status_row("codex1"), tool="codex", selected_roles=("units",)),
+                replace(status_row("codex3"), tool="codex", roles=()),
+                replace(status_row("~/.codex"), tool="codex", folder="~/.codex", roles=()),
+                replace(status_row("claude4"), roles=()))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
-        markup = accounts_page.board(reading)
+        with patch.object(accounts, "has_move_target", wraps=accounts.has_move_target) as check_note:
+            markup = accounts_page.board(reading)
+        check_note.assert_not_called()
         self.assertIn('data-move-account="claude1" data-move-group="units"', markup)
         self.assertEqual(markup.count("data-move-group="), 1)
         # A reset at the reading time has passed, so claude2 offers no reset.
         targets = json.dumps([["claude1", "60.0%", "#af875f", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"],
-                              ["claude2", "12.4%", "#b294bb", "warning", "8%", "error", "", ""]])
+                              ["claude2", "12.4%", "#b294bb", "warning", "8%", "error", "", ""],
+                              ["claude4", "60.0%", "", "success", "—", "default",
+                               "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"]])
         self.assertIn('data-move-percent="0"', markup)
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
+        self.assertIn('data-workers-targets="[]"', markup)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "next_move_percent=2.5\n")
         self.assertIn('data-move-percent="2.5"', accounts_page.board(reading))
 
     def test_table_and_dialog_round_a_weekly_reset_to_the_same_minute(self) -> None:
+        self.write_login_notes("claude1", "claude2")
         reset = AT + timedelta(days=1, microseconds=-400_000)
         rows = (replace(status_row("claude1"), selected_roles=("units",)),
                 replace(status_row("claude2"), resets_at=reset))
@@ -4714,6 +4762,26 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn("Mon 11-16 15:00 UTC", markup)
         self.assertNotIn("Mon 14:59", markup)
         self.assertNotIn("11-16 14:59", markup)
+
+    def test_workers_line_shows_the_selected_claude_target_in_the_next_cell(self) -> None:
+        rows = (
+            replace(status_row("claude1"), selected_roles=("units",)),
+            status_row("claude2"),
+            replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",)),
+            replace(status_row("codex2"), tool="codex"),
+        )
+        worker_move = next_moves.WorkersMove("workers-fixture", 1,
+            next_moves.WorkersToClaude(next_moves.ClaudeWorkersTarget("claude2")), AT)
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
+            first_next_moves=first_moves(worker_move))
+        markup = accounts_page.board(reading)
+        self.assertEqual(markup.count('aria-label="Choose the next account for workers"'), 1)
+        self.assertIn('data-next-target="claude2" data-move-account="codex1" data-move-group="workers"', markup)
+        self.assertIn('data-next-target="" data-move-account="claude1" data-move-group="units"', markup)
+
+        consumed = accounts_page.board(replace(reading, first_next_moves=accounts.FirstNextMoveEntries()))
+        self.assertIn('data-next-target="" data-move-account="codex1" data-move-group="workers"', consumed)
+        self.assertNotIn('data-next-target="claude2" data-move-account="codex1" data-move-group="workers"', consumed)
 
     def test_selected_claude_producers_have_an_editable_next_cell(self) -> None:
         rows = (replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",)),
@@ -4754,16 +4822,15 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 cells = cast(list[str], re.findall(r'<td class="left next-cell">(.*?)</td>', account_table, re.S))
                 self.assertEqual(len(cells), 6)
                 units, showrunners, unselected, spare, workers, codex_spare = cells
-                # With no Claude target for workers, the spare Codex account takes workers in turn and reads auto.
-                workers_auto = isinstance(first, accounts.FirstNextMoveEntries) and "workers" not in first.entries
-                for cell in (unselected, spare, *(() if workers_auto else (codex_spare,))):
+                spare_auto = isinstance(first, accounts.FirstNextMoveEntries) and "workers" not in first.entries
+                for cell in (unselected, spare, *(() if spare_auto else (codex_spare,))):
                     self.assertIn('title="Not the selected account for a role"', cell)
                     self.assertIn('lucide-minus', cell)
                 for cell, group in ((units, "units"), (showrunners, "showrunners")):
                     self.assertIn(f'aria-label="Choose the next account for {group}"', cell)
                     self.assertIn('aria-haspopup="dialog" aria-expanded="false"', cell)
                     self.assertIn('lucide-chevron-down', cell)
-                self.assertNotIn('<button', workers)
+                self.assertIn('aria-label="Choose the next account for workers"', workers)
                 if isinstance(first, accounts.NextMovesUnavailable):
                     for cell in (showrunners, units, workers):
                         self.assertIn('>unavailable</span>', cell)
@@ -4776,13 +4843,14 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     else:
                         self.assertIn('>none</span>', units)
                         for cell in (workers, codex_spare):
-                            self.assertIn('hidden>codex1 and codex2 alternate when available.', cell)
                             self.assertIn('>auto</span>', cell)
+                            self.assertIn('hidden>codex1 and codex2 alternate when available.', cell)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser contrast")
     def test_muted_next_cells_meet_the_contrast_floors_in_both_themes(self) -> None:
         rows = (replace(status_row("claude1"), selected_roles=("units",)), status_row("claude2"),
-                replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",)))
+                replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",)),
+                replace(status_row("codex2"), tool="codex", roles=("spare",), role_counts=(accounts.NoRoleCount(),)))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=accounts.FirstNextMoveEntries())
         boards = accounts_page.board(reading) + accounts_page.board(replace(
             reading, first_next_moves=accounts.NextMovesUnavailable("fixture unavailable")))
@@ -4837,16 +4905,14 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     self.assertEqual(accounts_page.clear_next_move(group), accounts_page.Saved())
                     before = next_moves.next_moves_file().read_bytes()
                     self.assertEqual(accounts_page.clear_next_move(group), accounts_page.Refused("The group has no next move."))
-                    self.assertEqual(accounts_page.clear_next_move("workers"), accounts_page.Refused("Choose units, showrunners, or producers."))
                     self.assertEqual(next_moves.next_moves_file().read_bytes(), before)
-                    next_moves.remove_next_move("workers", next_moves.FIRST_GROUP_POSITION)
+                    self.assertEqual(accounts_page.clear_next_move("workers"), accounts_page.Saved())
+                    self.assertEqual(next_moves.read_next_moves(), ())
             with patch.object(next_moves, "read_next_moves", side_effect=next_moves.NextMoveError("fixture damaged log")):
                 self.assertEqual(accounts_page.clear_next_move("units"), accounts_page.SaveFailed("fixture damaged log"))
 
     def test_next_move_save_checks_the_group_and_account_then_sets_the_submitted_threshold(self) -> None:
         with patch.object(next_moves, "set_first_next_move") as setter:
-            self.assertEqual(accounts_page.save_next_move_settings("workers", "claude2", "2.5", "fable"),
-                             accounts_page.Refused("Choose units, showrunners, or producers."))
             with patch.object(accounts, "claude_account_dir", side_effect=accounts.AccountsError("accounts: claude9 has no note")):
                 self.assertEqual(accounts_page.save_next_move_settings("units", "claude9", "2.5", "fable"),
                                  accounts_page.Refused("accounts: claude9 has no note"))
@@ -5039,6 +5105,22 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 status, body = post({"group": "producers", "clear": "first"})
                 self.assertEqual((status, json.loads(body)), (400, {"reason": "The group has no next move."}))
                 self.assertEqual(next_moves.read_next_moves(), (later, other))
+
+                for target in ("claude4", "codex2"):
+                    with self.subTest(worker_target=target), patch.object(accounts, "_codex_move_target",
+                            return_value=accounts.SelectableCodexAccount(home / ".codex2", "fixture@example.invalid", "codex2")):
+                        self.assertEqual(post({"group": "workers", "to": target, "percent": "2.5",
+                                               "measure": "all-models"})[0], 200)
+                        unit, runner, worker_move = next_moves.read_next_moves()
+                        self.assertEqual((unit, runner), (later, other))
+                        assert isinstance(worker_move, next_moves.WorkersMove), worker_move
+                        self.assertEqual((next_moves.target_label(worker_move), worker_move.at_percent), (target, 2.5))
+                before_hand_move = next_moves.read_next_moves()
+                with patch.object(stop_resume, "detach", return_value=home / "workers.log") as detach:
+                    self.assertEqual(post({"group": "workers", "move_now": "claude4"})[0], 200)
+                detach.assert_called_once_with(["console-group-move", "workers", "claude4"], "move",
+                                               program=Path(quota_alert.__file__), initiator=moves.MoveInitiator.CONSOLE)
+                self.assertEqual(next_moves.read_next_moves(), before_hand_move)
             finally:
                 server.shutdown()
                 worker.join(TEST_HANG_GUARD_SECS)
@@ -5071,27 +5153,84 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assertIsNone(re.search(rf'<[a-z][^>]*\s{attribute}\b', markup))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_saving_unchanged_legacy_workers_choice_keeps_the_queue_entry(self) -> None:
+        self.write_login_notes("claude2", "codex1")
+        queue = next_moves.next_moves_file()
+        queue.parent.mkdir(parents=True)
+        saved = json.dumps([{"id": "legacy", "group": "workers", "to": "claude",
+                             "at_percent": 2.5, "added_at": AT.isoformat()}]).encode()
+        _ = queue.write_bytes(saved)
+        default = accounts.NamedAccount("claude2", self.review_root.parent / "fixture-home/.claude2")
+        rows = (replace(status_row("claude2"), roles=()),
+                replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",)))
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
+            first_next_moves=first_moves(*next_moves.read_next_moves()))
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts, "account_for_unscoped_launch", return_value=default)):
+            initial = accounts_page.page().decode()
+        setup = MENU_SETUP.replace("FRESH_PAGE", json.dumps(initial).replace("</", "<\\/"))
+        probe = '''<script>
+(async()=>{
+ const failures=[], check=(ok,label)=>{if(!ok) failures.push(label);};
+ try{
+  const button=document.querySelector('[data-move-group="workers"]');
+  check(button.dataset.nextTarget==='claude','the board retains the legacy target');
+  button.click();
+  const dialog=document.querySelector('[data-move-dialog]');
+  const selected=dialog.querySelector('[name="target"]:checked');
+  check(selected?.value==='claude2','the default Claude account is selected');
+  check(dialog.querySelector('[name="percent"]').value==='2.5','the saved percent is present');
+  dialog.querySelector('[data-move-submit]').click();
+  check(!dialog.open && saves.length===0,'Save closes the dialog without changing the queue');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        page = initial.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>").encode()
+        self.assertEqual(firefox_probe_results(page), [[]])
+        self.assertEqual(queue.read_bytes(), saved)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_dialog_edits_each_role_and_contains_the_keyboard_focus(self) -> None:
+        self.write_login_notes("claude1", "claude2", "claude3", "codex1", "codex2")
+        _ = note_file.note_path("claude4").write_text("---\nlogin: null\n---\n", encoding="utf-8")
+        runners_row = replace(status_row("claude2"), roles=("showrunners",), selected_roles=("showrunners",))
+        workers_row = replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",))
         rows = (replace(status_row("claude1"), selected_roles=("units",)),
-                replace(status_row("claude2"), roles=("showrunners",), selected_roles=("showrunners",)),
+                runners_row,
                 replace(status_row("claude3"), weekly_left_percent=accounts.StatusUnavailable("unavailable"),
                         resets_at=accounts.StatusUnavailable("unavailable")),
-                replace(status_row("codex1"), tool="codex"))
+                workers_row,
+                replace(status_row("codex2"), tool="codex"),
+                replace(status_row("codex3"), tool="codex", roles=()),
+                replace(status_row("~/.codex"), tool="codex", folder="~/.codex", roles=()),
+                replace(status_row("claude4"), roles=()))
         units = next_moves.ClaudeGroupMove("unit-fixture", "units", 4.5, 0, "claude2", AT,
                                          measure=next_moves.QuotaMeasure.FABLE)
         runners = next_moves.ClaudeGroupMove("runner-fixture", "showrunners", 0, 0, "claude1", AT,
                                            at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))
+        workers = next_moves.WorkersMove("workers-fixture", 2.5,
+            next_moves.WorkersToClaude(next_moves.ClaudeWorkersTarget("claude2")), AT)
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
-            first_next_moves=first_moves(units, runners))
+            first_next_moves=first_moves(units, runners, workers))
         with patch.object(accounts, "read_status", return_value=reading):
             content = accounts_page.page()
         initial = accounts_page.AccountsRender(content, 0.5, 200).with_recent_times((0.5,)).decode()
-        with patch.object(accounts, "read_status", return_value=replace(reading, first_next_moves=accounts.FirstNextMoveEntries())):
+        claude_workers = replace(runners_row, roles=("showrunners", "workers"),
+            selected_roles=("showrunners", "workers"), role_counts=(*runners_row.role_counts, accounts.NoRoleCount()))
+        codex_spare = replace(workers_row, roles=("spare",), selected_roles=(), role_counts=(accounts.NoRoleCount(),))
+        routed_rows = {"claude2": claude_workers, "codex1": codex_spare}
+        claude_route = replace(reading, first_next_moves=accounts.FirstNextMoveEntries(), rows=tuple(
+            routed_rows.get(row.label, row) for row in rows))
+        with patch.object(accounts, "read_status", return_value=claude_route):
             empty = accounts_page.page().decode()
+        codex_route = replace(reading, first_next_moves=accounts.FirstNextMoveEntries())
+        with patch.object(accounts, "read_status", return_value=codex_route):
+            codex_empty = accounts_page.page().decode()
         unreadable = replace(reading, first_next_moves=accounts.NextMovesUnavailable("fixture read error"))
         with patch.object(accounts, "read_status", return_value=unreadable):
             unavailable = accounts_page.page().decode()
-        probe = (MOVE_DIALOG_PROBE.replace("EMPTY_PAGE", json.dumps(empty).replace("</", "<\\/"))
+        probe = (MOVE_DIALOG_PROBE.replace("CODEX_ROUTE_PAGE", json.dumps(codex_empty).replace("</", "<\\/"))
+                 .replace("CLAUDE_ROUTE_PAGE", json.dumps(empty).replace("</", "<\\/"))
                  .replace("UNAVAILABLE_PAGE", json.dumps(unavailable).replace("</", "<\\/")))
         setup = MENU_SETUP.replace("FRESH_PAGE", json.dumps(initial).replace("</", "<\\/"))
         page = initial.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>").encode()
@@ -5104,6 +5243,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assert_shared_move_form(source.format(role="designer"), profiles)
 
     def assert_shared_move_form(self, source: str, profiles: str) -> None:
+        self.write_login_notes("claude1", "claude2", "codex1", "codex2")
         prefix = f"i1716-{uuid4().hex}-4"
         registry = self.review_root.parent / "staff.json"
         _ = registry.write_text(staff.StaffSnapshot(()).encode(), encoding="utf-8")
