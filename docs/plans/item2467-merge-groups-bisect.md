@@ -37,7 +37,7 @@ Source: /home/natepiano/rust/hanadocs/dwight/review-ready/merge-batch-bisect-pro
 - **Invariants:**
   - Only rows with a stored producer go, bound to the row's exact commit, enter a group. A `--bump` row runs alone and is never in a group.
   - Publish only an exact tip that passed the full merge gate, under the main push lock (`tested_main_push`). A probe result never authorizes a merge.
-  - Each change gets its own List item entry through `change_review.add_change` (List 2607) before main moves. A failed add stops the merge. A sent-back change gets its own sent-back entry. There is never one entry for the whole group.
+  - Each change gets its own List item entry through `change_review.add_change` (List 2607) before main moves. A failed add stops the merge. A sent-back change gets its own sent-back entry in the group record, not in the delivery store. There is never one entry for the whole group.
   - Each group has one durable group record. It is written before each action. A resume never repeats a done action, never duplicates an entry, and never loses a pending row.
   - Tests never write live state: each test uses private state folders and the private Git seed.
   - A load red never blames a change. Each load red files a blocking List item at once with the test, the log, and an owner unit. A test is never skipped or quarantined (R5, R12).
@@ -130,13 +130,14 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
   - `Hold`: `reason` (`MAIN_RED`, `HELD_PROBE`, `ENTRY_FAILED`, `FOREIGN_MOVE`), the blocking items, and the release condition (all items closed, or the operator resend). Resume after a hold: fetch `origin/main`, integrate it into the merge branch through `merge_main` (`merge_checkpoint.py:1530`), replace the pinned main commit with the fetched main, and set the base to the new merge branch tip. All probe evidence is invalid. `MERGED` rows stay merged; the planner starts again from the undecided rows.
   - `failure_items`: for each initial failure that is intermittent or `UNREPRODUCED`, the receipt of its blocking item. The record cannot reach `DONE` while one is missing.
   - `contains`: the ancestry input of Phase 1.
+  - `returns`: the sent-back entries of Phase 5.
   - Counts: `changes` (all rows), `active` (rows in the current red set), `merged`, `sent_back`, `pending`. Rows are changes; there are no other units.
 - Functions: `create(members, pinned) -> GroupRecord` (step `CLAIMED`), `load(group_id)`, `begin(step)`, `set_outcome(row, …)`, `close()`. `close` moves the file to `groups/done/` and keeps the newest 300 done files.
 - Resume rules (used by Phase 5):
   - `CLAIMED` → start the group gate.
   - `GATING` or `PROBING` → run it again if its evidence is missing or invalid.
   - `ADDING_ENTRIES` → call `add_change` again (List 2607 keys entries by item and merge hash).
-  - `PUSHING` → read `origin/<merge branch>`: if it holds the tip, go to `PUSHED`; else gate again.
+  - `PUSHING` → read `origin/<merge branch>`: if it holds the tip, go to `PUSHED`; else call `change_review.remove_changes(merge, production)` (List 2607) for the entries of that tip, then gate again.
   - `PUSHED` or `PROMOTING` → run the promotion again (existing promotion marker rule).
   - `PROMOTED` or `COMPLETING` → finish the completion of each row that has no completion record.
   - `RETURNING` → send the return notice and entry of each row that has no receipt.
@@ -261,7 +262,7 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
      4. `COMPLETING(tip)`, `finish_checkpoint` and the land result for each row of the part.
      5. Then `PUBLISHED(tip)` with the real published commit to the planner. Keep every main-change check of `tested_main_push`.
   4. Exclusion: before a row is `SENT_BACK` or `NEEDS_REBASE`, check that no published tip contains its commit (`batch_ancestor`, as `require_drop_absent` :3063 does). If one does, stop the group with that fact.
-  5. `SENT_BACK`: record `RETURNING(row)`; add a sent-back entry on the row's own List item with the failures and the log path (use the List 2607 entry store; ask devtools through sdlc for the sent-back entry kind; write no second store); send `send <unit>:` with the same facts; land result `state` `returned`; remove the row from the line.
+  5. `SENT_BACK`: record `RETURNING(row)`; store the sent-back entry (row, item, failures, log path, time) in the group record's `returns` list (devtools, List 2607: a sent-back change gets no delivery record and no new `DeliveryKind`); send `send <unit>:` with the same facts, and the unit writes its List status; land result `state` `returned`; remove the row from the line.
   6. `NEEDS_REBASE`: the same as `SENT_BACK`, with the entry text "passes alone; fails with <rows> now on main; rebase on main and send again". The row is not blamed.
   7. `HELD_WITH_ANCESTOR`: `send <unit>:` names the sent-back ancestor; the row stays in the line with `held_on` entry `ancestor:<commit>`, released when the row's commit changes.
   8. `MAIN_RED` or `HELD`: store the `Hold` (reason, items, release condition) in the group record. Each undecided row gets `send <unit>:` "held, not blamed: <reason>" and stays in the line, claimed by the group. Land result `state` `held`. When the release condition holds, the merge unit resumes the group with the Phase 2 resume rule (fetch main, integrate it, new pinned main, all evidence invalid).
