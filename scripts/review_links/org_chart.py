@@ -90,7 +90,8 @@ def chart(members: staff.StaffSnapshot, counts: Mapping[str, int], owners: Colle
                  if not isinstance(row.retirement, staff.RetiredProducer)}
 
     def person(row: staff.StaffRow) -> Person:
-        return Person(row, counts.get(row.id, 0))
+        current = page_frame.owner_row(members, row.id) or row
+        return Person(current, counts.get(current.id, 0))
 
     def producer_of(identity: staff.StaffId) -> staff.StaffId | NoProducer:
         found = producer_map.producer_for(identity, members)

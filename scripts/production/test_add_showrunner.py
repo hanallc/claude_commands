@@ -63,7 +63,7 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         _ = staff.rename(owner.id, "row-name")
         _ = fixture_member("showrunner", name="demo", runtime_id=fixture_runtime_id("decoy-showrunner"))
         models = self.root / "models.conf"
-        _ = write_config_fixture(models, "[compact_windows]\nshowrunner=250k\n")
+        _ = write_config_fixture(models, "[roles]\nshowrunner.compact_window=250k\n")
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models), "MODELS_LAUNCH_CONFIGURATION": ""}),
               patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", return_value=
               herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))) as launch):
@@ -87,7 +87,7 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         self.assertIsNone(staff.initial_snapshot().by_path("demo"))
         identity = fixture_runtime_id("fresh-Claude-showrunner")
         backend = ClaudeBackendFixture(identity, self.root / "claude-account")
-        models = write_registry(self.root / "models.conf", {"compact_windows": {"showrunner": "250k"}})
+        models = write_registry(self.root / "models.conf", {"roles": {"showrunner.compact_window": "250k"}})
         with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=backend.launch)):
             with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models), "MODELS_LAUNCH_CONFIGURATION": ""}):
                 outcome = add_showrunner.launch(child, "fixture", "high", None, self.root,
@@ -138,7 +138,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         workers.parent.mkdir(parents=True, exist_ok=True)
         _ = workers.write_text('{"workers":"codex2"}')
         registry = write_registry(self.root / "director-models.conf",
-            {"roles": {"showrunner": "claude:opus:high", f"showrunner.{name}": "codex:gpt-test:medium"}})
+            {"roles": {"showrunner.model": "claude:opus:high",
+                       f"showrunner.{name}.model": "codex:gpt-test:medium"}})
         self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
         pid, pane = 199101, "w1:p1"
         arguments: list[str] = []
@@ -714,7 +715,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
     def test_new_showrunner_launches_on_picked_default_account_and_attaches_it(self) -> None:
         registry = write_registry(self.root / "director-models.conf", {
             "production.claude": {"showrunner": "opus:high"},
-            "roles": {"showrunner.kid": "codex:gpt-test:medium"},
+            "roles": {"showrunner.kid.model": "codex:gpt-test:medium"},
         })
         self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
         self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")

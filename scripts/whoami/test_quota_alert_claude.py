@@ -792,7 +792,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         registry = conf.path("models")
         before = (registry.read_bytes(), registry.stat().st_mtime_ns, self.assignments())
         self.set_claude_activity("claude1")
-        with (mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": support.manual_role_name("unit")}),
+        with (support.manual_quota_role(support.manual_role_name("unit")),
               mock.patch.object(quota_alert, "observe_workers_home",
                                 side_effect=AssertionError("account selection read twice")) as select,
               mock.patch.object(quota_alert, "_save_codex_readings", wraps=quota_alert._save_codex_readings) as save):  # pyright: ignore[reportPrivateUsage]

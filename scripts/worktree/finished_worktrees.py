@@ -1,9 +1,11 @@
 """Make a worktree after checking for finished worktrees."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
 from enum import Enum
+import fcntl
 import os
 from pathlib import Path
 import platform
@@ -12,7 +14,7 @@ import subprocess
 import sys
 
 from scripts.agents.remote import local_machine
-from scripts.lib import build_folders, finished_output, git_files, merged_branch, process_start, removal_guard
+from scripts.lib import build_folder_lock, build_folders, finished_output, git_files, merged_branch, process_start, removal_guard
 from scripts.production import staff
 from scripts.worktree import worktree_records, worktrees
 
@@ -198,10 +200,13 @@ def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot
 
 class WorktreeKeepReason(Enum):
     UNIT_HOME = "the worktree is a unit home"
+    MERGE_GATE = "the worktree is the gate checkout of a merge checkpoint"
+    LOCK_HELD = "a process holds the checkout lock"
     UNSTARTED = "the worktree has no recorded commit of its own"
     AWAITING_MAIN = "the worktree has commits outside origin/main"
     ANCESTRY_UNAVAILABLE = "Git could not check whether the worktree is on origin/main"
     DIRTY = "the worktree has tracked or untracked changes"
+    IGNORED_FILES = "the worktree has ignored files that no build or tool makes again"
     STATUS_UNAVAILABLE = "Git could not check the worktree status"
     PROCESS_SCAN_UNAVAILABLE = "the process scan is unavailable"
     IN_USE = "a process works in the checkout"
@@ -242,6 +247,9 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         if any(home.is_relative_to(path) for home in homes):
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNIT_HOME))
             continue
+        if (in_use := gate_or_lock_keep(path)) is not None:
+            rows.append(KeptWorktree(path, in_use))
+            continue
         if keep_unstarted and unstarted(path):
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNSTARTED))
             continue
@@ -258,6 +266,8 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
             rows.append(KeptWorktree(path, WorktreeKeepReason.STATUS_UNAVAILABLE))
         elif status.stdout:
             rows.append(KeptWorktree(path, WorktreeKeepReason.DIRTY))
+        elif isinstance(worktrees.ignored_files_check(path), worktrees.Kept):
+            rows.append(KeptWorktree(path, WorktreeKeepReason.IGNORED_FILES))
         else:
             clean_landed.append(path)
     if not clean_landed:
@@ -270,6 +280,32 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
     return tuple(rows)
 
 
+def gate_or_lock_keep(path: Path) -> WorktreeKeepReason | None:
+    """Keep the gate checkout of a merge checkpoint and a checkout whose lock a process holds."""
+    if (git_files.at(path).git_dir / worktrees.CHECKPOINT_GATE_OWNER).exists():
+        return WorktreeKeepReason.MERGE_GATE
+    if checkout_lock_held(path):
+        return WorktreeKeepReason.LOCK_HELD
+    return None
+
+
+@contextmanager
+def hold_checkout_lock(path: Path) -> Generator[None]:
+    """Hold the lock beside the checkout through its removal; raise BlockingIOError when a process holds it."""
+    with build_folder_lock.hold_named_lock(path, path.parent, mode=fcntl.LOCK_EX, create=False,
+                                           busy=BlockingIOError(WorktreeKeepReason.LOCK_HELD.value),
+                                           changed=BlockingIOError(WorktreeKeepReason.LOCK_HELD.value)):
+        yield
+
+
+def checkout_lock_held(path: Path) -> bool:
+    """Tell if a process holds the lock beside the checkout; a lock that cannot be read counts as held."""
+    try:
+        return build_folder_lock.probe(path, path.parent, lambda: build_folder_lock.NO_WAIT) == "held"
+    except (OSError, ValueError):
+        return True
+
+
 def occupied(path: Path, directories: ProcessDirectoriesRead) -> bool:
     """Tell if a process works in the checkout; a removed working folder reads "<path> (deleted)"."""
     deleted_paths = tuple(Path(str(cwd).removesuffix(" (deleted)"))
@@ -279,7 +315,7 @@ def occupied(path: Path, directories: ProcessDirectoriesRead) -> bool:
 
 @dataclass(frozen=True)
 class UncommittedWork:
-    """The checkout holds uncommitted or untracked files, so nate decides what happens to them."""
+    """The checkout holds uncommitted, untracked or kept ignored files; the producer and the showrunner decide."""
 
     path: Path
     reason: str
@@ -309,18 +345,27 @@ def output_lease_use(output: Path) -> str:
         return lease if isinstance(lease, str) else ""
 
 
-def check_finish(path: Path, record: worktree_records.WorktreeRecord,
+def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard: bool = False,
                  ) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | None:
-    """Run every check before the first removal, so a refusal changes nothing."""
-    dirty = worktrees.dirty_check(path, all_untracked=True)
-    if isinstance(dirty, worktrees.Kept):
-        return UncommittedWork(path, dirty.reason)
+    """Run every check before the first removal, so a refusal changes nothing.
+
+    Discard skips the checks of the work: uncommitted files and commits that are not on main.
+    """
+    if not discard:
+        dirty = worktrees.dirty_check(path, all_untracked=True)
+        if isinstance(dirty, worktrees.Kept):
+            return UncommittedWork(path, dirty.reason)
+        if isinstance(ignored := worktrees.ignored_files_check(path), worktrees.Kept):
+            return UncommittedWork(path, ignored.reason)
     repo = Path(record.repo)
     snapshot = worktrees.staff_record()
     if kept := worktrees.check_landed_record(record, snapshot, worktree_records.worktree_branches(repo),
-                                             keep_without_own_work=False):
+                                             keep_without_own_work=False, discard=discard):
         return kept
-    found = worktrees.main_cleanup_tips(record, merged_branch.AdvertisedHeads())
+    if (in_use := gate_or_lock_keep(path)) is not None:
+        return worktrees.Kept(path, in_use.value)
+    heads = merged_branch.AdvertisedHeads()
+    found = worktrees.discard_cleanup_tips(record, heads) if discard else worktrees.main_cleanup_tips(record, heads)
     if isinstance(found, (worktrees.Kept, worktrees.NotOnMain)):
         return found
     if reason := (worktrees.origin_retention(f"refs/heads/{record.branch}")
@@ -336,13 +381,19 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord,
     return None
 
 
-def remove_checkout(path: Path, record: worktree_records.WorktreeRecord) -> worktrees.Kept | None:
-    """Remove the checkout under its publication names; Git refuses a checkout with changes."""
+def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, *,
+                    discard: bool = False) -> worktrees.Kept | None:
+    """Remove the checkout under its publication names; Git refuses a checkout with changes unless discard."""
     names = worktrees.checkout_publication_names(path, record.layout)
     with build_folders.hold_publication_names(names), worktrees.move_lock():
         if reason := build_folders.publication_removal_use(names):
             return worktrees.Kept(path, reason)
-        result = worktrees.git(Path(record.repo), "worktree", "remove", str(path), check=False)
+        try:
+            with hold_checkout_lock(path):
+                result = worktrees.git(Path(record.repo), "worktree", "remove", *(("--force",) if discard else ()),
+                                       str(path), check=False)
+        except BlockingIOError:
+            return worktrees.Kept(path, WorktreeKeepReason.LOCK_HELD.value)
         if result.returncode:
             return worktrees.Kept(path, "git worktree remove: " + removal_guard.single_line(
                 result.stderr or result.stdout or f"exit {result.returncode}"))
@@ -356,9 +407,11 @@ def remove_output(output: Path) -> str:
     return result.reason if isinstance(result, removal_guard.Kept) else ""
 
 
-def finish(path: Path) -> worktrees.Ended | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
+def finish(path: Path, *, discard: bool = False,
+           ) -> worktrees.Ended | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
     """Remove a finished worktree, its build output, its local branch and its origin branch.
 
+    Discard also drops uncommitted work and branch commits that are not on main.
     A rerun after a stop continues from the first part that is still present.
     """
     record_path = worktree_records.record_file(path)
@@ -370,20 +423,21 @@ def finish(path: Path) -> worktrees.Ended | worktrees.Kept | worktrees.NotOnMain
     if Path(record.path).resolve() != path:
         return worktrees.Kept(path, f"the worktree record names {record.path}")
     if os.path.lexists(path):
-        if (refusal := check_finish(path, record)) is not None:
+        if (refusal := check_finish(path, record, discard=discard)) is not None:
             return refusal
-        if (kept := remove_checkout(path, record)) is not None:
+        if (kept := remove_checkout(path, record, discard=discard)) is not None:
             return kept
     if (output := output_folder(record)) is not None and (reason := remove_output(output)):
         return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
     return worktrees.finish_absent_record(worktrees.PendingWorktreeEnd(record, record_path, revision),
-                                          merged_branch.AdvertisedHeads(), keep_without_own_work=False)
+                                          merged_branch.AdvertisedHeads(), keep_without_own_work=False,
+                                          discard=discard)
 
 
-def finish_command(path: Path) -> int:
+def finish_command(path: Path, *, discard: bool = False) -> int:
     """Run `worktrees.py finish`: print one line and return its exit code."""
     try:
-        result = finish(path.expanduser().resolve())
+        result = finish(path.expanduser().resolve(), discard=discard)
     except (worktree_records.Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused,
             subprocess.SubprocessError) as error:
         print(f"{path} kept: {removal_guard.single_line(error)}", file=sys.stderr)
@@ -393,7 +447,8 @@ def finish_command(path: Path) -> int:
             print(f"finished {ended}: removed the checkout, its build output and branch {branch} here and on origin")
             return FinishExit.FINISHED.value
         case UncommittedWork(path=kept, reason=reason):
-            print(f"{kept} kept: {reason}. Ask nate what to do with this work.")
+            print(f"{kept} kept: {reason}. The producer and the showrunner decide; "
+                  + "finish --discard drops the work and both branches.")
             return FinishExit.UNCOMMITTED_WORK.value
         case worktrees.NotOnMain(path=kept, reason=reason, pushed=True):
             print(f"{kept} kept: the branch is on origin and not on main: {reason}. Send this line to bob.")

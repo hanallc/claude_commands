@@ -23,6 +23,7 @@ from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
 from scripts.production import unit_lookup
 from scripts.message import sessions
 from scripts.lib import atomic_file, build_folders, main_push_lock
+from scripts.lib.models_registry import LaunchSettings
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_main_checkout_fixture
@@ -31,7 +32,7 @@ from scripts.production.production_doc import Refusal, read_production
 from scripts.production import staff, unit_config
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch, write_pilot_account
-from scripts.whoami import agent_accounts
+from scripts.whoami import agent_accounts, quota_state
 from scripts.worktree import worktree_records, worktrees
 
 
@@ -57,7 +58,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         _ = self.enterContext(patch.object(agent_accounts, "codex_email_on_disk", side_effect=pilot_login))
         self.env.update(config_environment(self.root / "config"))
         registry = write_registry(self.root / "pilot-models.conf", {
-            "roles": {f"showrunner.{prefix}-{case}": PILOT_PROFILE for case in cases},
+            "roles": {f"showrunner.{prefix}-{case}.model": PILOT_PROFILE for case in cases},
         })
         cache = self.root / "pilot-models-cache.json"
         _ = cache.write_text(json.dumps({"models": [{"slug": "gpt-6-astra", "visibility": "list",
@@ -92,6 +93,8 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
 
         def foreground(_pane: str) -> pane_launch.CurrentLaunch:
             if starting:
+                (claim,) = (Path(self.env["SHOWRUNNER_STATE_DIR"]) / "pending-codex").glob("*.json")
+                self.assertEqual(add_unit.read_opening(claim)["pane"], pane)
                 raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
             entry = pane_launch.launch(pane, foreground_identity, str(doc.parent), environment, arguments, kind="codex")
             entry.update(pid=foreground_pid, proc_start=foreground_started)
@@ -382,6 +385,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                 self.assertEqual(role_map.read_role_map(fresh=True).workers, "codex2")
         intent = add_unit.unit_intent_path(production, pilot.name)
         opening = add_unit.opening_record(production, pilot.name)
+        profile_key = f"unit.{pilot.name}.model"
         registry_checkout = pilot.registry.parent.parent
         staff_before = self.staff.staff_file.read_bytes()
 
@@ -405,9 +409,10 @@ class AddUnitRerunTests(AddUnitTestCase):
                     self.assertEqual(self.herdr_calls(), [])
 
         assert_authority_refuses(None, self.git("--git-dir", str(pilot.remote), "rev-parse", "main"))
-        with patch.object(add_unit, "reserve_admission", side_effect=OSError("interrupted before enrollment")):
+        with patch.object(quota_state, "no_worker_mode", side_effect=intent.is_file):
             interrupted = pilot_cli(self, pilot.name, *options)
-        self.assertIn("interrupted before enrollment", interrupted.stderr)
+        self.assertEqual(interrupted.returncode, 2, interrupted.stdout + interrupted.stderr)
+        self.assertIn("pilot start deferred: no-worker mode", interrupted.stderr)
         saved = cast(dict[str, object], json.loads(intent.read_text()))
         saved_intent = intent.read_bytes()
         commit = self.git("--git-dir", str(pilot.remote), "rev-parse", "main")
@@ -415,8 +420,8 @@ class AddUnitRerunTests(AddUnitTestCase):
                          (pilot.parent.id, pilot.name, "codex2", PILOT_PROFILE, commit))
         self.assertIs(saved["pilot_expected_absent"], True)
         self.assertEqual(saved["pilot_publication"], "confirmed")
-        self.assertEqual(saved["key"], f"unit.{pilot.name}")
-        self.assertIn(f"unit.{pilot.name}={PILOT_PROFILE}",
+        self.assertEqual(saved["key"], profile_key)
+        self.assertIn(f"{profile_key}={PILOT_PROFILE}",
                       self.git("--git-dir", str(pilot.remote), "show", f"{commit}:config/models.conf"))
         self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
         self.assertFalse(worktree.exists())
@@ -448,7 +453,7 @@ class AddUnitRerunTests(AddUnitTestCase):
 
         published_text = pilot.registry.read_text()
         with self.subTest(problem="a local draft masks a changed shared profile"):
-            _ = write_registry(pilot.registry, {"roles": {f"unit.{pilot.name}": "codex:astra:high"}}, update=True)
+            _ = write_registry(pilot.registry, {"roles": {profile_key: "codex:astra:high"}}, update=True)
             _ = self.git("commit", "-qam", "Change the shared pilot profile", cwd=registry_checkout)
             _ = self.git("push", "origin", "main", cwd=registry_checkout)
             changed = self.git("--git-dir", str(pilot.remote), "rev-parse", "main")
@@ -469,6 +474,8 @@ class AddUnitRerunTests(AddUnitTestCase):
         environment: dict[str, str] = {}
         starts: list[herdr.ExistingPane] = []
         starting = True
+        capacity_lost = False
+        verify_director = add_unit.verify_codex_director
 
         def start(host: str, destination: herdr.ExistingPane, prepared: herdr.PreparedAgentEnvironment,
                   kind: str, options: list[str], prompt: object, timeout_ms: int, *, agent: str,
@@ -492,6 +499,13 @@ class AddUnitRerunTests(AddUnitTestCase):
             entry.update(pid=pid, proc_start="pilot-start")
             return entry
 
+        def verify_then_lose_capacity(place: herdr.HerdrPlace, home: Path, folder: Path,
+                                      settings: LaunchSettings) -> add_unit.VerifiedDirectorPane:
+            nonlocal capacity_lost
+            verified = verify_director(place, home, folder, settings)
+            capacity_lost = True
+            return verified
+
         def submit(_pane: str, prompt: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitted:
             self.assertEqual(prompt.transcript, herdr.SessionTranscript(pilot.account_home, identity))
             self.assertEqual(add_unit.read_opening(opening)["session_id"], identity)
@@ -512,6 +526,8 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
                   herdr.EnvironmentThread(identity), "pilot-start", environment)),
               patch.object(pane_record, "process_arguments", side_effect=process_arguments),
+              patch.object(add_unit, "verify_codex_director", side_effect=verify_then_lose_capacity),
+              patch.object(quota_state, "no_worker_mode", side_effect=lambda: capacity_lost),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit) as submitted):
             pending = pilot_cli(self, pilot.name, *options)
             self.assertIn("identity is unavailable", pending.stderr)
@@ -522,6 +538,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             submitted.assert_not_called()
             starting = False
             resumed = pilot_cli(self, pilot.name, *options)
+            self.assertTrue(capacity_lost)
             self.assertEqual(resumed.returncode, 0, resumed.stderr)
             opened.assert_called_once()
             submitted.assert_called_once()
@@ -553,10 +570,10 @@ class AddUnitRerunTests(AddUnitTestCase):
             fields = cast(dict[str, object], json.loads(initial_intent))
             self.assertEqual(fields["pilot_publication"], "pending")
             self.assertNotIn("profile_commit", fields)
-            self.assertIn(["roles", "unit", "claude:opus:high"], cast(list[object], fields["pilot_preconditions"]))
+            self.assertIn(["roles", "unit.model", "claude:opus:high"], cast(list[object], fields["pilot_preconditions"]))
             self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), commit)
 
-            _ = write_registry(pilot.registry, {"roles": {"unit": "claude:sonnet:high"}}, update=True)
+            _ = write_registry(pilot.registry, {"roles": {"unit.model": "claude:sonnet:high"}}, update=True)
             _ = self.git("commit", "-qam", "Change the shared unit default", cwd=registry_checkout)
             _ = self.git("push", "origin", "main", cwd=registry_checkout)
             changed_default = pilot.registry.read_bytes()

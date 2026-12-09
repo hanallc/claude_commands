@@ -16,6 +16,7 @@ from scripts.lib import conf
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import producer_map, refused_actions, staff, the_list, update_registration
 from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
+from scripts.review_links.for_you_rows import ForYouRow, machine_location
 
 PAGE_PATH = "/console/for-you.html"
 CLEAR_PATH = "/console/for-you-clear"
@@ -24,14 +25,14 @@ PARTIAL_READ = "At least one record could not be read."
 REFUSAL_HEADING = re.compile(r"(?m)^(Why the unit ran the command|Answers)$")
 
 
-def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
+def requester_fields(row: ForYouRow, names: staff_names.StaffNames,
                      targets: Mapping[int, item_links.ItemLinkTarget]) -> list[tuple[str, str]]:
     """Render the requester roles and the link to the action's List item."""
     fields = [(member.kind.capitalize(), names.html(member.id, member.name)) for member in row.requester_chain]
     if not fields:
         fields.append(('Requester', html.escape(row.requested_by or 'Not recorded')))
     if isinstance(row.item, ActionListItem):
-        label = f'item {row.item.number}'
+        label = f'#{row.item.number}'
         target = targets.get(row.item.number)
         if target is not None:
             href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
@@ -40,7 +41,7 @@ def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
     return fields
 
 
-def _item_targets(rows: tuple[for_you.ForYouRow, ...],
+def _item_targets(rows: tuple[ForYouRow, ...],
                   members: staff.StaffSnapshot) -> Mapping[int, item_links.ItemLinkTarget]:
     """Read only the List items that the open actions name."""
     numbers = {row.item.number for row in rows if isinstance(row.item, ActionListItem)}
@@ -54,7 +55,7 @@ def _item_targets(rows: tuple[for_you.ForYouRow, ...],
     return item_links.item_link_targets(items, members, folder_aliases=aliases)
 
 
-def question_link(row: for_you.ForYouRow, *, label: str = '', control: str = '') -> str:
+def question_link(row: ForYouRow, *, label: str = '', control: str = '') -> str:
     if not row.question_href and row.key.startswith("question/"):
         minutes = refused_actions.retry_minutes()
         off = "The retry is off." if minutes is refused_actions.RetryState.OFF else ""
@@ -139,7 +140,7 @@ def refusal_content(title: str, refusal: update_registration.RefusalCard, *, too
             + tools + '</div></div>')
 
 
-def _requested_time(row: for_you.ForYouRow, zone: tzinfo | None) -> str:
+def _requested_time(row: ForYouRow, zone: tzinfo | None) -> str:
     if row.created_at:
         zone = zone or user_zone()
         if (moment := row.request_time(zone)) is not None:
@@ -152,7 +153,7 @@ def _requested_time(row: for_you.ForYouRow, zone: tzinfo | None) -> str:
     return "Not recorded"
 
 
-def card(row: for_you.ForYouRow, *,
+def card(row: ForYouRow, *,
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
          targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
          producers: producer_map.ProducerMapSnapshot | None = None, zone: tzinfo | None = None) -> str:
@@ -218,7 +219,7 @@ def card(row: for_you.ForYouRow, *,
         body += f'</div><div>{delivery_status or question_link(row)}{metadata}{close}</div>'
     else:
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
-                 or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
+                 or ("Run " + machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
         close_line = html.escape(row.card_kind.close_line(row.machine))
         body += (f'<div class="for-you-close"><span>{close_line}</span>'
                  + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div></div>'

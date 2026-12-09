@@ -43,6 +43,7 @@ from scripts.production import development_roles, staff
 
 # The launch environment a resume must give back. Credentials never enter the record.
 BERTH_SESSION_ENV = "CARGO_BERTH_SESSION_ID"
+BERTH_BOUND_ENV = "UNIT_BERTH_BOUND"
 CODE_MODE_ENV = "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"
 KEPT_NAMES = frozenset({"ENABLE_TOOL_SEARCH", BERTH_SESSION_ENV, PROBE_ENV, CODE_MODE_ENV})
 # Claude flags whose value the resume repeats; every other argument stays out of the record.
@@ -1135,6 +1136,8 @@ def launch(pane_id: str, session_id: str, cwd: str, environment: Mapping[str, st
         "ended": False,
         "written_at": datetime.now(timezone.utc).isoformat(),
     }
+    if environment.get(BERTH_BOUND_ENV) == "1" and environment.get("UNIT_RUN_DIR"):
+        entry["environment"].update({BERTH_BOUND_ENV: "1", "UNIT_RUN_DIR": environment["UNIT_RUN_DIR"]})
     if kind == "codex":
         policy: list[str] = []
         options = iter(arguments[1:])

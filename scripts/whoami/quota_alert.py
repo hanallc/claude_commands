@@ -12,6 +12,7 @@ try:
 except FileNotFoundError:
     pass
 
+import argparse
 import fcntl
 import asyncio
 import copy
@@ -30,7 +31,7 @@ import time
 import uuid
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import Enum
@@ -44,10 +45,10 @@ from scripts.production import codex_hard_stop, development_roles
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.message import send_result, send_budget, session_send
-from scripts.agents import remote
+from scripts.agents import remote, stop_results
 from scripts.whoami import mac_fallback_token, note_file, token_expiry
 
-from scripts.lib import conf, file_lock, models_registry  # noqa: E402
+from scripts.lib import conf, file_lock, models_registry, registry_rows  # noqa: E402
 
 from scripts.lib.user_zone import user_zone
 from scripts.alerts import switch
@@ -92,6 +93,8 @@ READ_CURRENT_CODEX_READINGS = ReadCurrentCodexReadings()
 UNKNOWN_REFUSAL_WINDOW = refusals.UnknownWindow()
 QUEUED_WORKERS_OUTCOME = "workers wait for their queued move"
 QUOTA_TEST_ROLE = "QUOTA_TEST_ROLE"
+# The role map requires an end time. Use its last representable instant for an operator route.
+OPERATOR_CLAUDE_ROUTE_END = datetime.max.replace(tzinfo=timezone.utc)
 
 
 def quota_test_role() -> str:
@@ -337,8 +340,6 @@ SESSIONS = Path.home() / ".claude" / "sessions"
 PROTOCOL = Path.home() / ".claude" / "docs" / "quota_alerts.md"
 AGENTS = Path(__file__).resolve().parent.parent / "agents" / "models_config.sh"
 # The same override models_config.sh reads; edit_registry() passes it on explicitly.
-# The session whose user is shown a switch on their next prompt.
-OWNER = "natedev"
 NO_WORKER_MODE_SENDER = "quota-alert"
 WORKER_STOP_UNIT = "codex-worker-stop"
 NO_WORKER_MODE_FYI = "FYI, no action:"
@@ -353,75 +354,8 @@ class Episode(TypedDict):
     push: NotRequired[str]
     # UTC ISO time of the successful Codex-refusal user message.
     refusal_push: NotRequired[str]
-    # Why the editor refused the switch to Claude this Codex episode opened with.
-    switch_failed: NotRequired[str]
     # Recipient -> UTC ISO time of the last attempt, delivered or not.
     last: dict[str, str]
-
-
-@dataclass(frozen=True)
-class NoCodexQuotaFallback:
-    """No assignments are owed back to Codex."""
-
-
-@dataclass(frozen=True)
-class NoFallbackHold:
-    """Ordinary refusal recovery follows account readiness immediately."""
-
-
-@dataclass(frozen=True)
-class CreditsOffHold:
-    """Keep future work on Claude until a known refill or explicit account change."""
-    until: datetime
-
-
-@dataclass(frozen=True)
-class ScheduledMoveHold:
-    """A requested Claude route lasts until this source account's weekly reset."""
-    until: datetime
-
-    def __post_init__(self) -> None:
-        if self.until.utcoffset() is None:
-            raise ValueError("scheduled hold needs a zone")
-
-
-NO_FALLBACK_HOLD = NoFallbackHold()
-DEFAULT_CLAUDE_ACCOUNT = next_moves.DefaultClaudeAccount()
-
-
-@dataclass(frozen=True)
-class AccountCodexQuotaFallback:
-    owner: agent_accounts.KnownCodexAccount
-    at: str
-    moved: tuple[str, ...]
-    hold: CreditsOffHold | ScheduledMoveHold | NoFallbackHold = NO_FALLBACK_HOLD
-    claude_account: next_moves.ClaudeWorkersTarget | next_moves.DefaultClaudeAccount = DEFAULT_CLAUDE_ACCOUNT
-
-
-@dataclass(frozen=True)
-class PendingClaudeSwitch:
-    """Assignments selected for a switch whose registry outcome is not yet saved."""
-
-    owner: agent_accounts.KnownCodexAccount
-    at: str
-    assignment_keys: tuple[str, ...]
-    hold: CreditsOffHold | ScheduledMoveHold | NoFallbackHold
-    claude_account: next_moves.ClaudeWorkersTarget | next_moves.DefaultClaudeAccount
-    cause: Literal["credits off", "refusal", "auto"]
-    why: str
-    description: str
-
-
-@dataclass(frozen=True)
-class UnknownOwnerCodexQuotaFallback:
-    """A fallback saved before its refusing account was recorded."""
-
-    at: str
-    moved: tuple[str, ...]
-
-
-CodexQuotaFallback = NoCodexQuotaFallback | AccountCodexQuotaFallback | UnknownOwnerCodexQuotaFallback
-NO_CODEX_QUOTA_FALLBACK = NoCodexQuotaFallback()
 
 
 class KnownRefusalNotice(TypedDict):
@@ -429,8 +363,6 @@ class KnownRefusalNotice(TypedDict):
     login: str
     label: str
     push: NotRequired[str]
-    switch_failed: NotRequired[str]
-    failure_pushes: NotRequired[list[str]]
 
 
 class UnknownRefusalNotice(TypedDict):
@@ -440,38 +372,9 @@ class UnknownRefusalNotice(TypedDict):
 RefusalNotice = KnownRefusalNotice | UnknownRefusalNotice
 
 
-class RestorationNoticeIdentity(TypedDict):
-    fallback_at: str
-    kind: Literal["routed back", "routing not restored"]
-
-
-@dataclass(frozen=True)
-class RestorationOutcomeOwed:
-    """A finished restore whose journal row and OWNER notice are not yet saved."""
-
-    routing: moves.RoutedBack | moves.RoutingNotRestored
-    notice: str
-
-
-class StoredRestorationOutcome(TypedDict):
-    routing: moves.RoutedBack | moves.RoutingNotRestored
-    notice: str
-
-
 class ZeroEpisodeNotice(TypedDict):
     id: str
     values: dict[str, str]
-
-
-type LegacyFamilyChange = Literal[
-    "switch", "pending_switch", "pending_routing", "restoration_owed", "restoration_notice", "unseen", "scheduled",
-]
-
-
-class ClosedFamilyChange(TypedDict):
-    kind: LegacyFamilyChange
-    identity: str
-    disposition: Literal["closed under manual family selection"]
 
 
 class CodexZeroEpisode(TypedDict):
@@ -556,9 +459,15 @@ class MacTokenLoginClaim(PreviousMacTokenLoginClaim, TokenDeliveryAttempt):
     pass
 
 
+class PendingClaudeWorkersMove(TypedDict):
+    request: moves.RequestedMove
+    phase: Literal["preparing", "routing", "recording"]
+    previous_route: NotRequired[role_map.WorkersClaudeRouteDocument]
+    failure: NotRequired[moves.FailedMove]
+    unmoved_workers: NotRequired[list[str]]
+
+
 class State(TypedDict):
-    closed_family_changes: NotRequired[dict[str, ClosedFamilyChange]]
-    workers_recovery_due: NotRequired[Literal[True]]
     # Account label ("codex1") -> its open episode.
     episodes: dict[str, Episode]
     claude_expiry: NotRequired[dict[str, ClaudeExpiryAttempt]]
@@ -566,13 +475,7 @@ class State(TypedDict):
     mac_token_login_claim: NotRequired[MacTokenLoginClaim]
     codex_zero: NotRequired[dict[str, CodexZeroEpisode]]
     refusal_notices: NotRequired[dict[str, RefusalNotice]]
-    fallback: CodexQuotaFallback
-    pending_switch: NotRequired[PendingClaudeSwitch]
-    restoration_owed: NotRequired[RestorationOutcomeOwed]
-    restoration_notice: NotRequired[RestorationNoticeIdentity]
-    # One line per switch or switch-back the user has not been shown in OWNER.
-    unseen: NotRequired[list[str]]
-    pending_routing: NotRequired[moves.RoutedToClaude]
+    pending_claude_workers_move: NotRequired[PendingClaudeWorkersMove]
     pending_move_failures: NotRequired[list[moves.FailedMove]]
     workers_move_notices: NotRequired[dict[str, str]]
     no_worker_mode: NotRequired[bool]
@@ -583,18 +486,7 @@ class State(TypedDict):
     weekly_zero_stop_accounts: NotRequired[dict[str, WeeklyZeroStopAccount]]
 
 
-class StoredFallback(TypedDict):
-    at: str
-    moved: list[str]
-    owner: NotRequired[agent_accounts.StoredCodexAccount]
-    credits_off_until: NotRequired[str]
-    scheduled_move_until: NotRequired[str]
-    claude_account: NotRequired[str]
-
-
 class StoredState(TypedDict):
-    closed_family_changes: NotRequired[dict[str, ClosedFamilyChange]]
-    workers_recovery_due: NotRequired[Literal[True]]
     episodes: dict[str, Episode]
     claude_expiry: NotRequired[dict[str, ClaudeExpiryAttempt | PreviousClaudeExpiryDelivery]]
     token_expiry_alerts: NotRequired[dict[str, TokenExpiryAttempt]]
@@ -602,12 +494,7 @@ class StoredState(TypedDict):
     mac_token_login_claim: NotRequired[MacTokenLoginClaim | PreviousMacTokenLoginClaim]
     codex_zero: NotRequired[dict[str, CodexZeroEpisode]]
     refusal_notices: NotRequired[dict[str, RefusalNotice]]
-    switch: NotRequired[StoredFallback]
-    pending_switch: NotRequired[StoredPendingClaudeSwitch]
-    restoration_owed: NotRequired[StoredRestorationOutcome]
-    restoration_notice: NotRequired[RestorationNoticeIdentity]
-    unseen: NotRequired[list[str]]
-    pending_routing: NotRequired[moves.RoutedToClaude]
+    pending_claude_workers_move: NotRequired[PendingClaudeWorkersMove]
     pending_move_failures: NotRequired[list[moves.FailedMove]]
     workers_move_notices: NotRequired[dict[str, str]]
     no_worker_mode: NotRequired[bool]
@@ -618,83 +505,17 @@ class StoredState(TypedDict):
     weekly_zero_stop_accounts: NotRequired[dict[str, WeeklyZeroStopAccount]]
 
 
-class StoredPendingClaudeSwitch(TypedDict):
-    switch: StoredFallback
-    cause: Literal["credits off", "refusal", "auto"]
-    why: str
-    description: NotRequired[str]
-
-
-def _read_fallback(value: object) -> CodexQuotaFallback:
-    if not isinstance(value, dict):
-        return NoCodexQuotaFallback()
-    record = cast(dict[str, object], value)
-    at, moved = record.get("at"), record.get("moved")
-    if not isinstance(at, str) or not isinstance(moved, list):
-        return NoCodexQuotaFallback()
-    entries = tuple(item for item in cast(list[object], moved) if isinstance(item, str))
-    owner = record.get("owner")
-    if isinstance(owner, dict):
-        fields = cast(dict[str, object], owner)
-        home, login, label = fields.get("home"), fields.get("login"), fields.get("label")
-        if isinstance(home, str) and isinstance(login, str) and isinstance(label, str):
-            hold: CreditsOffHold | ScheduledMoveHold | NoFallbackHold = NO_FALLBACK_HOLD
-            until = record.get("credits_off_until")
-            if isinstance(until, str):
-                parsed = datetime.fromisoformat(until)
-                if parsed.tzinfo is not None:
-                    hold = CreditsOffHold(parsed)
-            scheduled = record.get("scheduled_move_until")
-            if isinstance(scheduled, str):
-                hold = ScheduledMoveHold(datetime.fromisoformat(scheduled))
-            target = record.get("claude_account")
-            destination = (next_moves.ClaudeWorkersTarget(target) if isinstance(target, str)
-                           else next_moves.DefaultClaudeAccount())
-            return AccountCodexQuotaFallback(agent_accounts.KnownCodexAccount(Path(home), login, note_file.canonical_label(label)), at, entries, hold, destination)
-    return UnknownOwnerCodexQuotaFallback(at, entries)
-
-
-def _stored_fallback(fallback: AccountCodexQuotaFallback | UnknownOwnerCodexQuotaFallback) -> StoredFallback:
-    record = StoredFallback(at=fallback.at, moved=list(fallback.moved))
-    if isinstance(fallback, AccountCodexQuotaFallback):
-        if isinstance(fallback.claude_account, next_moves.ClaudeWorkersTarget):
-            record["claude_account"] = fallback.claude_account.label
-        if isinstance(fallback.hold, CreditsOffHold):
-            record["credits_off_until"] = fallback.hold.until.isoformat()
-        if isinstance(fallback.hold, ScheduledMoveHold):
-            record["scheduled_move_until"] = fallback.hold.until.isoformat()
-        record["owner"] = agent_accounts.StoredCodexAccount(home=str(fallback.owner.home),
-            login=fallback.owner.login, label=fallback.owner.label)
-    return record
-
-
-def _close_family_change(state: State, kind: LegacyFamilyChange, identity: str) -> None:
-    _ = state.setdefault("closed_family_changes", {}).setdefault(
-        f"{kind}:{identity}", ClosedFamilyChange(kind=kind, identity=identity,
-                                                  disposition="closed under manual family selection"))
-
-
-def _close_saved_family_changes(state: State, saved: StoredState) -> bool:
-    """Keep a receipt for each legacy state record and discard its pending action."""
-    legacy: tuple[LegacyFamilyChange, ...] = (
-        "switch", "pending_switch", "pending_routing", "restoration_owed", "restoration_notice", "unseen",
-    )
+def _drop_legacy_routing(saved: StoredState) -> bool:
+    """Remove old family state without interpreting its routing instructions."""
     fields = cast(dict[str, object], cast(object, saved))
-    changed = False
-    for kind in legacy:
-        if kind in fields:
-            identity = hashlib.sha256(json.dumps(fields[kind], sort_keys=True).encode()).hexdigest()
-            _close_family_change(state, kind, identity)
-            changed = True
-    fallback = saved.get("switch") or saved.get("pending_switch", {}).get("switch")
-    if fallback and ("credits_off_until" in fallback
-                     or any(episode["credits"] == "off" for episode in saved.get("codex_zero", {}).values())):
-        state["workers_recovery_due"] = True
-    for entry in (*saved.get("episodes", {}).values(), *saved.get("refusal_notices", {}).values()):
-        notice = cast(dict[str, object], cast(object, entry))
+    legacy = ("switch", "pending_switch", "pending_routing", "restoration_owed", "restoration_notice",
+              "unseen", "closed_family_changes", "workers_recovery_due", "queued_claude_move")
+    changed = any(key in fields for key in legacy)
+    for notice in (*saved.get("episodes", {}).values(), *saved.get("refusal_notices", {}).values()):
+        record = cast(dict[str, object], cast(object, notice))
         for key in ("switch_failed", "failure_pushes"):
-            if key in notice:
-                del notice[key]
+            if key in record:
+                del record[key]
                 changed = True
     return changed
 
@@ -721,66 +542,13 @@ def _stored_state(state: State) -> StoredState:
         saved["codex_zero"] = state["codex_zero"]
     if "refusal_notices" in state:
         saved["refusal_notices"] = state["refusal_notices"]
-    if "unseen" in state:
-        saved["unseen"] = state["unseen"]
-    if "pending_routing" in state:
-        saved["pending_routing"] = state["pending_routing"]
+    if "pending_claude_workers_move" in state:
+        saved["pending_claude_workers_move"] = state["pending_claude_workers_move"]
     if "pending_move_failures" in state:
         saved["pending_move_failures"] = state["pending_move_failures"]
     if "workers_move_notices" in state:
         saved["workers_move_notices"] = state["workers_move_notices"]
-    if "restoration_owed" in state:
-        owed = state["restoration_owed"]
-        routing = owed.routing.copy()
-        if isinstance(routing["owner"], moves.UnknownFallbackOwner):
-            routing["owner"] = "unknown"
-        saved["restoration_owed"] = StoredRestorationOutcome(routing=routing, notice=owed.notice)
-    if "restoration_notice" in state:
-        saved["restoration_notice"] = state["restoration_notice"]
-    fallback = state["fallback"]
-    if not isinstance(fallback, NoCodexQuotaFallback):
-        saved["switch"] = _stored_fallback(fallback)
-    if "pending_switch" in state:
-        pending = state["pending_switch"]
-        saved["pending_switch"] = StoredPendingClaudeSwitch(switch=_stored_fallback(AccountCodexQuotaFallback(
-            pending.owner, pending.at, pending.assignment_keys, pending.hold, pending.claude_account)),
-            cause=pending.cause, why=pending.why, description=pending.description)
-    if "closed_family_changes" in state:
-        saved["closed_family_changes"] = state["closed_family_changes"]
-    if "workers_recovery_due" in state:
-        saved["workers_recovery_due"] = state["workers_recovery_due"]
     return saved
-
-
-@dataclass(frozen=True)
-class NoRestorationAccount:
-    """A description assembled outside an actual Codex account restoration."""
-
-
-NO_RESTORATION_ACCOUNT = NoRestorationAccount()
-
-
-class SwitchBack(NamedTuple):
-    moved: list[str]
-    # Re-assigned by someone since the switch, so left alone.
-    kept: list[str]
-    # "key (why)" for each the editor refused.
-    failed: list[str]
-    restored_account: agent_accounts.KnownCodexAccount | NoRestorationAccount = NO_RESTORATION_ACCOUNT
-
-    def describe(self) -> str:
-        parts = [f"moved back from Claude to Codex: {', '.join(self.moved)}" if self.moved else "",
-                 f"left alone, re-assigned since the switch: {', '.join(self.kept)}" if self.kept else "",
-                 f"could not move back: {', '.join(self.failed)}" if self.failed else ""]
-        return "; ".join(part for part in parts if part)
-
-
-@dataclass(frozen=True)
-class NoCodexFallbackRestoration:
-    """Nothing is owed, or the selected account cannot yet work."""
-
-
-CodexFallbackRestoration = NoCodexFallbackRestoration | SwitchBack
 
 
 class AgentNote(Protocol):
@@ -854,14 +622,14 @@ def recipients(config: Config, here: str | None = None) -> list[str]:
     from scripts.production import staff
 
     membership = staff.snapshot()
-    manual = bool(quota_test_role())
+    test_role = quota_test_role()
     names = [*config["always"], *(runner["name"] for runner in showrunners_now() if runner["session"])]
     excluded = send.staff_named(here, membership) if here and not here.startswith("uds:") else None
     found: list[str] = []
     identities: set[str] = set()
     for target in names:
         member = send.staff_named(target, membership) if not target.startswith("uds:") else None
-        if manual and (not isinstance(member, staff.StaffRow) or not development_roles.is_test_role(member.name)):
+        if test_role and (not isinstance(member, staff.StaffRow) or not development_roles.is_test_role(member.name)):
             continue
         if isinstance(member, staff.StaffRow):
             if isinstance(excluded, staff.StaffRow) and member.id == excluded.id:
@@ -937,33 +705,34 @@ def _worker_mode_text(active: bool) -> str:
     return quota_state.no_worker_notice() if active else conf.read("accounts").text("no_worker_mode_off")
 
 
-def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> None:
+def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> bool:
     """Announce the mode after the state lock closes.
 
     Each producer in `no_worker_mode_fyi` gets one copy marked as information only.
     """
     def notice() -> list[str]:
         text = _worker_mode_text(active)
-        return [*(("--here",) if manual else ()), "--from", NO_WORKER_MODE_SENDER, "--showrunners", text, "--units", text]
+        return [*(("--here",) if test_role else ()), "--from", NO_WORKER_MODE_SENDER, "--showrunners", text, "--units", text]
 
-    manual = bool(quota_test_role())
+    test_role = quota_test_role()
     # A local retry broadcast selects only recorded test roles.
-    environment = (f"BROADCAST_DELIVERY_ID={uuid.uuid4().hex}",) if manual else ()
-    if manual:
-        _ = _start_detached("no-worker mode broadcast", "production/broadcast.py", notice, environment=environment)
+    environment = (f"BROADCAST_DELIVERY_ID={uuid.uuid4().hex}",) if test_role else ()
+    if test_role:
+        started = _start_detached("no-worker mode broadcast", "production/broadcast.py", notice, environment=environment)
     else:
-        _ = _start_detached("no-worker mode broadcast", "production/broadcast.py", notice)
+        started = _start_detached("no-worker mode broadcast", "production/broadcast.py", notice)
     try:
         producers = conf.read("accounts").text("no_worker_mode_fyi").split()
     except conf.Unusable as error:
         print(f"quota-alert: no-worker mode FYI failed: {' '.join(str(error).split())}")
         producers = []
     for producer in producers:
-        if manual and not development_roles.is_test_role(producer):
+        if test_role and not development_roles.is_test_role(producer):
             continue
         _ = _start_detached(f"no-worker mode FYI to {producer}", "message/send.py", _fyi(producer, active))
     if active and stop_on_entry:
         _start_worker_stop(["stop"])
+    return started
 
 
 def _start_worker_stop(arguments: list[str]) -> None:
@@ -1018,29 +787,23 @@ def _start_no_worker_mode(state: State, readiness: agent_accounts.CodexWorkReadi
 
 
 @contextmanager
-def state_file(*, stop_on_mode_entry: bool = True, check_stop_due: bool = True) -> Generator[State]:
+def state_file(*, stop_on_mode_entry: bool = True, check_stop_due: bool = True,
+               announce_mode_change: bool = True) -> Generator[State]:
     """The state under an exclusive lock, written back on exit.
 
     alert() holds it only around its reads, writes and registry edits, never across
-    a relay. Holding it across an edit is what makes a switch happen once.
+    a relay. Hold it during queued edits to save their result.
     """
     STATE.parent.mkdir(parents=True, exist_ok=True)
     with open(STATE.with_name(f".{STATE.name}.lock"), "w", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state: State
         migrated = False
-        manual = bool(quota_test_role())
         try:
             saved = cast(StoredState, json.loads(STATE.read_text(encoding="utf-8")))
-            fallback = NO_CODEX_QUOTA_FALLBACK if manual else _read_fallback(saved.get("switch"))
-            state = State(episodes={note_file.canonical_label(label): episode for label, episode in saved.get("episodes", {}).items()},
-                          fallback=fallback)
-            if "closed_family_changes" in saved:
-                state["closed_family_changes"] = saved["closed_family_changes"]
-            if "workers_recovery_due" in saved:
-                state["workers_recovery_due"] = saved["workers_recovery_due"]
-            if manual:
-                migrated = _close_saved_family_changes(state, saved)
+            migrated = _drop_legacy_routing(saved)
+            state = State(episodes={})
+            state["episodes"] = {note_file.canonical_label(label): episode for label, episode in saved.get("episodes", {}).items()}
             old_mac_prefix = token_expiry.LEGACY_MAC_EXPIRY_ID + "/"
             token_attempts = dict(saved.get("token_expiry_alerts", {}))
             for slot, attempt in saved.get("mac_token_alerts", {}).items():
@@ -1077,8 +840,6 @@ def state_file(*, stop_on_mode_entry: bool = True, check_stop_due: bool = True) 
                 for notice in state["refusal_notices"].values():
                     if notice["kind"] == "known":
                         notice["label"] = note_file.canonical_label(notice["label"])
-            if not manual and "unseen" in saved:
-                state["unseen"] = saved["unseen"]
             if "workers_move_notices" in saved:
                 state["workers_move_notices"] = saved["workers_move_notices"]
             if "no_worker_mode" in saved:
@@ -1091,27 +852,12 @@ def state_file(*, stop_on_mode_entry: bool = True, check_stop_due: bool = True) 
                 state["weekly_zero_stop_reports"] = saved["weekly_zero_stop_reports"]
             if "weekly_zero_stop_accounts" in saved:
                 state["weekly_zero_stop_accounts"] = saved["weekly_zero_stop_accounts"]
-            if not manual and "pending_routing" in saved:
-                state["pending_routing"] = saved["pending_routing"]
+            if "pending_claude_workers_move" in saved:
+                state["pending_claude_workers_move"] = saved["pending_claude_workers_move"]
             if "pending_move_failures" in saved:
                 state["pending_move_failures"] = saved["pending_move_failures"]
-            if not manual and "restoration_owed" in saved:
-                owed = saved["restoration_owed"]
-                routing = owed["routing"].copy()
-                if routing["owner"] == "unknown":
-                    routing["owner"] = moves.UnknownFallbackOwner()
-                state["restoration_owed"] = RestorationOutcomeOwed(routing, owed["notice"])
-            if not manual and "restoration_notice" in saved:
-                state["restoration_notice"] = saved["restoration_notice"]
-            if not manual and "pending_switch" in saved:
-                pending = saved["pending_switch"]
-                intent = _read_fallback(pending["switch"])
-                if isinstance(intent, AccountCodexQuotaFallback):
-                    state["pending_switch"] = PendingClaudeSwitch(intent.owner, intent.at, intent.moved,
-                        intent.hold, intent.claude_account, pending["cause"], pending["why"],
-                        pending.get("description", f"{pending['why']} ({intent.owner.label})"))
         except (OSError, ValueError):
-            state = State(episodes={}, fallback=NoCodexQuotaFallback())
+            state = State(episodes={})
         before = json.dumps(_stored_state(state), sort_keys=True)
         mode_before = state.get("no_worker_mode", False)
         for episode in state["episodes"].values():
@@ -1122,7 +868,8 @@ def state_file(*, stop_on_mode_entry: bool = True, check_stop_due: bool = True) 
             _write_state(state)
         mode_after = state.get("no_worker_mode", False)
     if mode_after != mode_before:
-        _broadcast_worker_mode(mode_after, stop_on_entry=stop_on_mode_entry)
+        if announce_mode_change:
+            _ = _broadcast_worker_mode(mode_after, stop_on_entry=stop_on_mode_entry)
     elif repeat_stop:
         _start_worker_stop(["stop", "--repeat"])
 
@@ -1215,28 +962,14 @@ def close_recovered(state: State, notes: list[AgentNote], threshold: float,
     return closed
 
 
-def local_time(stamp: str) -> str:
-    return datetime.fromisoformat(stamp).astimezone(user_zone()).strftime("%Y-%m-%d %H:%M")
-
-
 def registry_assignments() -> dict[str, str]:
     """Read the family for each assignment and canonical role profile."""
-    rows = models_registry.parse_registry(models_registry.registry_text())
-    assignments = rows.get("assignments", {}).copy()
-    for key, value in rows.get("roles", {}).items():
-        assignments[key] = value.partition(":")[0]
+    rows = registry_rows.configuration_rows(models_registry.registry_text())
+    assignments = {row.key: row.value for row in rows if row.section == "assignments" and row.key}
+    for row in rows:
+        if row.section == "roles" and row.key.endswith(".model"):
+            assignments[row.key.removesuffix(".model")] = row.value.partition(":")[0]
     return assignments
-
-
-def codex_work(assignments: dict[str, str], *, switchable_only: bool = False) -> list[str]:
-    """Find Codex work that can use Claude."""
-    sections = models_registry.parse_registry(models_registry.registry_text())
-    profiles = sections.get("roles", {})
-    installed = sections.get("assignments", {})
-    return [key for key, family in assignments.items()
-            if family == "codex"
-            and ((f"{key.partition('.')[0]}.claude" in sections and (not switchable_only or installed.get(key) == "codex"))
-                 or (not switchable_only and key in profiles and key.startswith("worker.")))]
 
 
 def edit_registry(editor: str, *args: str) -> str | None:
@@ -1266,150 +999,6 @@ def edit_registry(editor: str, *args: str) -> str | None:
 
 
 @dataclass(frozen=True)
-class CodexWorkMovedToClaude:
-    account: str
-    assignments: tuple[str, ...]
-
-    def log_line(self) -> str:
-        return f"switched to claude for {self.account}: {', '.join(self.assignments)}"
-
-
-@dataclass(frozen=True)
-class NoWorkOnCodex:
-    account: str
-
-    def log_line(self) -> str:
-        return f"switch to claude for {self.account}: nothing was on codex"
-
-
-@dataclass(frozen=True)
-class CodexWorkSwitchFailed:
-    account: str
-    cause: str
-
-    def log_line(self) -> str:
-        return f"switch to claude for {self.account} failed: {self.cause}"
-
-
-CodexWorkSwitch = CodexWorkMovedToClaude | NoWorkOnCodex | CodexWorkSwitchFailed
-
-
-def _complete_pending_claude_switch(state: State, pending: PendingClaudeSwitch) -> CodexWorkSwitch:
-    try:
-        current = registry_assignments()
-    except OSError as error:
-        return CodexWorkSwitchFailed(pending.owner.label, str(error))
-    moved = tuple(key for key in pending.assignment_keys if current.get(key) == "claude")
-    return _record_claude_switch(state, pending, moved)
-
-
-def _record_claude_switch(state: State, pending: PendingClaudeSwitch, moved: tuple[str, ...]) -> CodexWorkSwitch:
-    if moved:
-        previous = state["fallback"]
-        owed_keys = previous.moved if not isinstance(previous, NoCodexQuotaFallback) else ()
-        state["fallback"] = AccountCodexQuotaFallback(pending.owner, pending.at, tuple(dict.fromkeys((*moved, *owed_keys))),
-            pending.hold, pending.claude_account)
-        state["pending_routing"] = moves.RoutedToClaude(kind="routed to claude", at=pending.at,
-            tool="codex", fallback_at=pending.at, owner=pending.owner.label, moved=list(moved),
-            cause=pending.cause, why=pending.why)
-        if isinstance(pending.claude_account, next_moves.ClaudeWorkersTarget):
-            state["pending_routing"]["claude_account"] = pending.claude_account.label
-        restoration = (f"and stay there until the source weekly reset at {local_time(pending.hold.until.isoformat())}."
-                       if isinstance(pending.hold, ScheduledMoveHold) else "and move back when Codex recovers.")
-        state.setdefault("unseen", []).append(
-            f"{pending.description}: {', '.join(moved)} moved to Claude at {local_time(pending.at)}, " + restoration)
-    del state["pending_switch"]
-    _write_state(state)
-    _ = _retry_pending_move_journal(state)
-    return (CodexWorkMovedToClaude(pending.owner.label, moved) if moved
-            else NoWorkOnCodex(pending.owner.label))
-
-
-def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_accounts.KnownCodexAccount, *,
-                     hold: CreditsOffHold | ScheduledMoveHold | NoFallbackHold = NO_FALLBACK_HOLD,
-                     why: str = "Codex refused work for quota",
-                     claude_account: next_moves.ClaudeWorkersTarget | next_moves.DefaultClaudeAccount = DEFAULT_CLAUDE_ACCOUNT) -> CodexWorkSwitch:
-    """Move Codex assignments to Claude and report what the registry confirms."""
-    if "pending_switch" in state:
-        return _complete_pending_claude_switch(state, state["pending_switch"])
-    episode = state["episodes"].get(note.label)
-    account = f"{note.label} at {percent(note)}, resets {note.get('resets')}"
-    cause: Literal["credits off", "refusal", "auto"] = (
-        "auto" if isinstance(hold, ScheduledMoveHold) else
-        "credits off" if isinstance(hold, CreditsOffHold) else "refusal")
-    reason = why if cause == "auto" else "credits off" if cause == "credits off" else "Codex refused work for quota"
-    trigger = reason
-    moved: list[str] = []
-    previous_route: role_map.WorkersClaudeAccount = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
-    route_written = False
-    confirmed = False
-    try:
-        if isinstance(claude_account, next_moves.ClaudeWorkersTarget):
-            if not isinstance(hold, ScheduledMoveHold):
-                raise ValueError("named Claude workers route needs a weekly reset")
-            route = role_map.NamedWorkersClaudeAccount(claude_account.label, hold.until)
-        else:
-            route = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
-        on_codex = codex_work(registry_assignments(), switchable_only=True)
-        if on_codex:
-            previous_route = role_map.read_role_map().workers_claude
-            role_map.write_role_map(role_map.WorkersClaudeRouteChange(route, reason, stamp))
-            route_written = True
-            state["pending_switch"] = PendingClaudeSwitch(owner, stamp, tuple(on_codex), hold,
-                claude_account, cause, reason, f"{trigger} ({account})")
-            _write_state(state)
-        error = edit_registry("agents_set_all_assignments", "claude") if on_codex else None
-        # The registry, not the exit status, says what moved: one mv writes the whole switch.
-        moved = [key for key, family in registry_assignments().items() if key in on_codex and family == "claude"]
-        confirmed = True
-    except (OSError, ValueError) as failure:
-        error = str(failure)
-    if confirmed and not moved and route_written:
-        try:
-            role_map.write_role_map(role_map.WorkersClaudeRouteChange(previous_route, "Claude switch did not move work", stamp))
-        except (OSError, ValueError) as failure:
-            rollback_error = f"route rollback failed: {failure}"
-            error = f"{error}; {rollback_error}" if error else rollback_error
-    if not moved and error:
-        if confirmed:
-            _ = state.pop("pending_switch", None)
-            _write_state(state)
-        if episode is not None:
-            episode["switch_failed"] = error
-        notice = state.get("refusal_notices", {}).get(str(owner.home))
-        if notice is not None and notice["kind"] == "known":
-            notice["switch_failed"] = error
-        state.setdefault("unseen", []).append(
-            f"{trigger} ({account}), and the automatic switch to Claude failed at "
-            + f"{local_time(stamp)}: {error}")
-        return CodexWorkSwitchFailed(note.label, error)
-    if not moved:
-        _ = state.pop("pending_switch", None)
-        return NoWorkOnCodex(note.label)
-    if "pending_switch" in state:
-        _ = _record_claude_switch(state, state["pending_switch"], tuple(moved))
-    return CodexWorkMovedToClaude(note.label, tuple(moved))
-
-
-def _complete_restoration_outcome(state: State) -> bool:
-    if "restoration_owed" not in state:
-        return True
-    owed = state["restoration_owed"]
-    try:
-        moves.append_routing(owed.routing)
-    except OSError as error:
-        print(f"account moves: cannot record restored workers routing: {error}")
-        return False
-    identity = RestorationNoticeIdentity(fallback_at=owed.routing["fallback_at"], kind=owed.routing["kind"])
-    if state.get("restoration_notice") != identity:
-        state.setdefault("unseen", []).append(owed.notice)
-        state["restoration_notice"] = identity
-    del state["restoration_owed"]
-    _write_state(state)
-    return True
-
-
-@dataclass(frozen=True)
 class WorkersRecoveryReady:
     readings: CodexAlertPassReadings
 
@@ -1419,8 +1008,7 @@ class WorkersRecoveryPending:
     readings: CodexAlertPassReadings
 
 
-def _same_family_workers_recovery(readings: CodexAlertPassReadings, now: datetime, entries: Sequence[moves.MoveEntry], *,
-                                  policy_fallback: bool = False) -> WorkersRecoveryReady | WorkersRecoveryPending:
+def _same_family_workers_recovery(readings: CodexAlertPassReadings, now: datetime, entries: Sequence[moves.MoveEntry]) -> WorkersRecoveryReady | WorkersRecoveryPending:
     """Check the selected account and move workers to another Codex account if needed."""
     if isinstance(readings.workers, NoWorkersHome):
         return WorkersRecoveryPending(readings)
@@ -1433,8 +1021,7 @@ def _same_family_workers_recovery(readings: CodexAlertPassReadings, now: datetim
             return WorkersRecoveryPending(readings)
         from scripts.accounts import accounts
 
-        chosen = (accounts.pick("codex", now, keep=accounts.KeepAccount(readings.workers.label), prefer_weekly_room=True)
-                  if policy_fallback else accounts.pick("codex", now, keep=accounts.KeepAccount(readings.workers.label)))
+        chosen = accounts.pick("codex", now, keep=accounts.KeepAccount(readings.workers.label))
         if isinstance(chosen, accounts.NoAccountWithRoom):
             return WorkersRecoveryPending(readings)
         if chosen.dir != readings.workers.home:
@@ -1442,8 +1029,6 @@ def _same_family_workers_recovery(readings: CodexAlertPassReadings, now: datetim
             recovery_request: moves.RequestedMove = {"kind": "requested", "scope": "group", "at": now.isoformat(),
                 "tool": "codex", "subject": "workers", "move_id": move_id, "from": readings.workers.label,
                 "to": chosen.label, "why": "Codex has room again", "window": "unknown"}
-            if policy_fallback:
-                recovery_request["cause"] = "credits off"
             moves.append_move(recovery_request)
             try:
                 _swap_quota_workers(chosen.label, why=recovery_request["why"], cause=recovery_request.get("cause", "refusal"),
@@ -1466,89 +1051,7 @@ def _same_family_workers_recovery(readings: CodexAlertPassReadings, now: datetim
     return WorkersRecoveryReady(readings)
 
 
-def switch_back(
-    state: State, now: datetime, readings: CodexAlertPassReadings, *,
-    journal: Sequence[moves.MoveEntry] | moves.ReadCurrentMoveJournal = moves.READ_CURRENT_MOVE_JOURNAL,
-) -> CodexFallbackRestoration:
-    """Restore owed assignments when the selected account can work on allowance or credits."""
-    if not _complete_restoration_outcome(state):
-        return NoCodexFallbackRestoration()
-    if "pending_switch" in state:
-        _ = _complete_pending_claude_switch(state, state["pending_switch"])
-        if "pending_switch" in state:
-            return NoCodexFallbackRestoration()
-    if isinstance(readings.workers, NoWorkersHome):
-        return NoCodexFallbackRestoration()
-    entries = moves.read_moves() if isinstance(journal, moves.ReadCurrentMoveJournal) else journal
-    _finish_workers_transitions(now, entries)
-    _room_again(now, entries)
-    fallback = state["fallback"]
-    if isinstance(fallback, NoCodexQuotaFallback) and not state.get("no_worker_mode", False):
-        return NoCodexFallbackRestoration()
-    if (isinstance(fallback, AccountCodexQuotaFallback) and isinstance(fallback.hold, ScheduledMoveHold)
-            and now < fallback.hold.until):
-        return NoCodexFallbackRestoration()
-    selected = readings.selected_account
-    policy_fallback = isinstance(fallback, AccountCodexQuotaFallback) and isinstance(fallback.hold, CreditsOffHold)
-    if (isinstance(fallback, AccountCodexQuotaFallback) and isinstance(fallback.hold, CreditsOffHold)
-            and now < fallback.hold.until
-            and isinstance(agent_accounts.codex_credits_setting(fallback.owner.label), agent_accounts.CreditsOff)
-            and (not isinstance(selected, agent_accounts.KnownCodexAccount)
-                 or selected.home == fallback.owner.home and selected.login.casefold() == fallback.owner.login.casefold())):
-        owner_report = selected_codex_report(readings, now)
-        if (owner_report.problem or owner_report.quota_problem or owner_report.weekly_remaining is None
-                or not math.isfinite(owner_report.weekly_remaining) or owner_report.weekly_remaining <= 0):
-            return NoCodexFallbackRestoration()
-
-    recovery = _same_family_workers_recovery(readings, now, entries, policy_fallback=policy_fallback)
-    if isinstance(recovery, WorkersRecoveryPending):
-        return NoCodexFallbackRestoration()
-    selected = recovery.readings.selected_account
-    if isinstance(fallback, NoCodexQuotaFallback):
-        _ = state.pop("no_worker_mode", None)
-        return NoCodexFallbackRestoration()
-    restored_account = selected if isinstance(selected, agent_accounts.KnownCodexAccount) else NO_RESTORATION_ACCOUNT
-    role_map.write_role_map(role_map.WorkersClaudeRouteChange(
-        role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, "Codex recovered", now.isoformat()))
-    failed_keys: list[str] = []
-    try:
-        current = registry_assignments()
-    except OSError as error:
-        failed_keys = list(fallback.moved)
-        back = SwitchBack([], [], [f"{key} ({error})" for key in fallback.moved], restored_account)
-    else:
-        back = SwitchBack([], [], [], restored_account)
-        for key in fallback.moved:
-            if current.get(key) != "claude":
-                back.kept.append(key)
-            elif error := edit_registry("agents_set_assignment", key, "codex"):
-                failed_keys.append(key)
-                back.failed.append(f"{key} ({error})")
-            else:
-                back.moved.append(key)
-    state["fallback"] = replace(fallback, moved=tuple(failed_keys)) if failed_keys else NoCodexQuotaFallback()
-    if not failed_keys:
-        _ = state.pop("no_worker_mode", None)
-    if not failed_keys and isinstance(fallback, AccountCodexQuotaFallback):
-        _ = state.get("refusal_notices", {}).pop(str(fallback.owner.home), None)
-    stamp = now.isoformat(timespec="seconds")
-    owner = (fallback.owner.label if isinstance(fallback, AccountCodexQuotaFallback) and fallback.owner.label != "default"
-             else moves.UnknownFallbackOwner())
-    if back.failed:
-        routing = moves.RoutingNotRestored(kind="routing not restored", at=stamp, tool="codex",
-            fallback_at=fallback.at, owner=owner, restored=back.moved, kept=back.kept,
-            failed=back.failed, outcome="partial" if back.moved else "failed")
-    else:
-        routing = moves.RoutedBack(kind="routed back", at=stamp, tool="codex",
-            fallback_at=fallback.at, owner=owner, restored=back.moved, kept=back.kept)
-    state["restoration_owed"] = RestorationOutcomeOwed(routing,
-        f"Codex recovered at {local_time(stamp)}: {back.describe()}.")
-    _write_state(state)
-    _ = _complete_restoration_outcome(state)
-    return back
-
-
-def _recover_manual_workers(
+def _recover_workers(
     state: State, now: datetime, readings: CodexAlertPassReadings, *,
     journal: Sequence[moves.MoveEntry] | moves.ReadCurrentMoveJournal = moves.READ_CURRENT_MOVE_JOURNAL,
 ) -> CodexAlertPassReadings:
@@ -1558,41 +1061,18 @@ def _recover_manual_workers(
     entries = moves.read_moves() if isinstance(journal, moves.ReadCurrentMoveJournal) else journal
     _finish_workers_transitions(now, entries)
     _room_again(now, entries)
-    if not (state.get("no_worker_mode") or state.get("workers_recovery_due")):
+    if not state.get("no_worker_mode"):
         return readings
     recovery = _same_family_workers_recovery(readings, now, entries)
     if isinstance(recovery, WorkersRecoveryReady):
         _ = state.pop("no_worker_mode", None)
-        _ = state.pop("workers_recovery_due", None)
     return recovery.readings
-
-
-def _readings_after_restoration(readings: CodexAlertPassReadings, back: CodexFallbackRestoration) -> CodexAlertPassReadings:
-    from scripts.accounts.accounts import CodexWorkersAccount
-
-    if isinstance(back, SwitchBack) and isinstance(back.restored_account, agent_accounts.KnownCodexAccount):
-        account = back.restored_account
-        return CodexAlertPassReadings(CodexWorkersAccount(agent_accounts.codex_home_role_label(account.home), account.home),
-            account, readings.checked_homes)
-    return readings
 
 
 def claude_roles(note: AgentNote, selection: ClaudeAccountsInUse) -> tuple[str, ...]:
     """Roles come from the account configuration written on the note."""
     del selection
     return note.get_list("role") if note.tool == "claude" else ()
-
-
-def credit_line(note: AgentNote) -> str:
-    """The credits Codex reports for the account, which carry work once its weekly allowance is used up."""
-    name = note.label
-    balance = note.get("credit_balance")
-    if balance == "unlimited":
-        return f"Credits on {name}: unlimited."
-    try:
-        return f"Credits left on {name}: {float(balance or ''):,.0f}."
-    except ValueError:
-        return f"No credit balance is reported for {name}."
 
 
 _ROLE_GROUPS = {"unit": "units", "unit directors": "units", "units": "units",
@@ -1649,8 +1129,7 @@ def claude_next_move_push(note: AgentNote, selection: ClaudeAccountsInUse) -> Qu
                                        roles=push_roles(claude_roles(note, selection)), remaining=percent(note, whole=True)))
 
 
-def codex_next_move_push(note: AgentNote, fallback: CodexQuotaFallback = NO_CODEX_QUOTA_FALLBACK,
-                         now: datetime | None = None, *,
+def codex_next_move_push(note: AgentNote, now: datetime | None = None, *,
                          history: moves.RecordedAutoEntries | moves.UnreadableMoveJournal | moves.ReadCurrentMoveJournal
                          = moves.READ_CURRENT_MOVE_JOURNAL) -> QuotaNotice:
     from scripts.notify.push_texts import render
@@ -1660,15 +1139,15 @@ def codex_next_move_push(note: AgentNote, fallback: CodexQuotaFallback = NO_CODE
     if left is None or not 0 < left <= 2:
         return QuotaStatusNote(note.label, "no Codex account-move reminder outside 0–2% weekly usage left")
     at = now or datetime.now(timezone.utc)
-    if (isinstance(fallback, AccountCodexQuotaFallback) and isinstance(fallback.hold, ScheduledMoveHold)
-            and at < fallback.hold.until):
-        return QuotaStatusNote(note.label, "scheduled move to Claude is held until the weekly reset")
     if isinstance(history, moves.ReadCurrentMoveJournal):
-        history = moves.recorded_auto_entries()
+        evidence = moves.read_replay_evidence()
+        if isinstance(evidence, moves.MoveReplayEvidence):
+            history, _ = _workers_request_replay(evidence.history, evidence.entries)
+        else:
+            history = evidence
     try:
-        queued = [entry for entry in next_moves.read_next_moves() if isinstance(entry, next_moves.WorkersMove)
-                  and (not quota_test_role() or not isinstance(entry.to, next_moves.WorkersToClaude))
-                  and (not isinstance(history, moves.RecordedAutoEntries) or entry.id not in history.entry_ids)]
+        queued = [entry for entry in _queued_workers_entries(next_moves.read_next_moves())
+                  if not isinstance(history, moves.RecordedAutoEntries) or entry.id not in history.entry_ids]
     except next_moves.NextMoveError as error:
         return QuotaStatusNote(note.label, str(error))
     if queued:
@@ -1682,7 +1161,7 @@ def codex_next_move_push(note: AgentNote, fallback: CodexQuotaFallback = NO_CODE
     elif credits_allowed:
         outcome_title = "paid credits next"
     else:
-        outcome_title = "workers wait next" if quota_test_role() else "units work alone next"
+        outcome_title = "units work alone next"
     return UserPush(note.label, render("quota.codex_next_move", account=note.label,
                                       remaining=percent(note, whole=True), outcome_title=outcome_title))
 
@@ -1701,9 +1180,6 @@ def run_workers_next_moves(readings: CodexAlertPassReadings, now: datetime) -> C
 def _retry_pending_move_journal(state: State) -> bool:
     """Keep durable retries until the journal can prove the routing or refusal."""
     try:
-        if "pending_routing" in state:
-            moves.append_routing(state["pending_routing"])
-            del state["pending_routing"]
         failures = state.get("pending_move_failures", [])
         while failures:
             moves.append_move(failures[0])
@@ -1756,13 +1232,18 @@ class TargetPreparationRefused:
 
 
 @dataclass(frozen=True)
+class ClaudePaneMoveFailed:
+    workers: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class TargetIsCurrentAccount:
     """The head targets the account already selected for this group."""
 
 
 BlockedHeadReason = (TargetReadingUnavailable | TargetAccountUnavailable | TargetAtOrBelowThreshold
                      | TargetUnresolvedRefusal | TargetPreparationRefused | TargetIsCurrentAccount
-                     | TargetLoginRenewalFailed | TargetHeldByShutdown)
+                     | TargetLoginRenewalFailed | TargetHeldByShutdown | ClaudePaneMoveFailed)
 
 
 def blocked_next_move_reason_key(reason: BlockedHeadReason) -> str:
@@ -1780,6 +1261,11 @@ def blocked_next_move_line(group: str, target: str, _entry_id: str, reason: Bloc
                 f"({reason.detail}). {claude_login.step(target)}")
     if isinstance(reason, TargetIsCurrentAccount):
         return f"{group} 1 → {target} due, {target} is already the current account"
+    if isinstance(reason, ClaudePaneMoveFailed):
+        changed = f"The worker family changed to Claude on {target}."
+        if reason.workers:
+            return f"{changed} These workers did not move: {', '.join(reason.workers)}."
+        return f"{changed} The pane move failed. Worker status is unknown."
     if isinstance(reason, TargetReadingUnavailable):
         detail = ("no reading" if isinstance(reason.last_read, NoTargetReading)
                   else f"no fresh reading since {reason.last_read.astimezone(user_zone()):%H:%M}")
@@ -1805,95 +1291,67 @@ def notify_blocked_next_move(group: str, target: str, entry_id: str, reason: Blo
 def workers_entry_pending() -> bool:
     """Read the queued workers entries for this pass."""
     try:
-        return any(isinstance(entry, next_moves.WorkersMove)
-                   and (not quota_test_role() or not isinstance(entry.to, next_moves.WorkersToClaude))
-                   for entry in next_moves.read_next_moves())
+        return bool(_queued_workers_entries(next_moves.read_next_moves()))
     except (OSError, next_moves.NextMoveError) as error:
         print(f"account moves: anomaly: cannot read workers entries: {error}")
         return False
 
 
-def _discard_queued_family_changes(entries: tuple[next_moves.NextMove, ...]) -> tuple[next_moves.NextMove, ...]:
-    """Close the old Claude requests before the next account move can run."""
-    kept: list[next_moves.NextMove] = []
-    closed: list[str] = []
-    for entry in entries:
-        if isinstance(entry, next_moves.WorkersMove) and isinstance(entry.to, next_moves.WorkersToClaude):
-            closed.append(entry.id)
-        else:
-            kept.append(entry)
-    if not closed:
-        return entries
-    with state_file() as state:
-        for entry_id in closed:
-            _close_family_change(state, "scheduled", entry_id)
-            _ = state.get("workers_move_notices", {}).pop(entry_id, None)
-    remaining = tuple(kept)
-    next_moves.write_next_moves(remaining)
-    return remaining
+def _queued_workers_entries(entries: tuple[next_moves.NextMove, ...]) -> list[next_moves.WorkersMove]:
+    allow_claude = True
+    if quota_test_role():
+        home = Path.home().resolve()
+        allow_claude = (role_map.is_role_map_host() and next_moves.next_moves_file().resolve().is_relative_to(home)
+                        and models_registry.registry_path().resolve().is_relative_to(home))
+    return [entry for entry in entries if isinstance(entry, next_moves.WorkersMove)
+            and (allow_claude or not isinstance(entry.to, next_moves.WorkersToClaude))]
 
 
 def _workers_head_blocked(entry: next_moves.WorkersMove, reason: BlockedHeadReason,
                           now: datetime) -> None:
+    _workers_move_blocked(next_moves.target_label(entry), entry.id, reason, now)
+
+
+def _workers_move_blocked(target: str, entry_id: str, reason: BlockedHeadReason, now: datetime) -> None:
     fingerprint = blocked_next_move_reason_key(reason)
     with state_file() as state:
         notices = state.setdefault("workers_move_notices", {})
-        if notices.get(entry.id) == fingerprint:
+        if notices.get(entry_id) == fingerprint:
             return
-        _ = notices.pop(entry.id, None)
-    target = next_moves.target_label(entry)
-    print(blocked_next_move_line("workers", target, entry.id, reason))
-    if notify_blocked_next_move("workers", target, entry.id, reason, now):
+        _ = notices.pop(entry_id, None)
+    print(blocked_next_move_line("workers", target, entry_id, reason))
+    if notify_blocked_next_move("workers", target, entry_id, reason, now):
         with state_file() as state:
-            state.setdefault("workers_move_notices", {})[entry.id] = fingerprint
+            state.setdefault("workers_move_notices", {})[entry_id] = fingerprint
 
 
 def _workers_request_replay(history: moves.RecordedAutoEntries, rows: Sequence[moves.MoveEntry]
                             ) -> tuple[moves.RecordedAutoEntries, dict[str, moves.RecordedMoveRequest]]:
-    """A request without a result stays due, also when its role write is done: the move was cut."""
+    """Use queue IDs for operator moves and retain replay for earlier requests."""
     pending: dict[str, moves.RecordedMoveRequest] = {}
     completed: set[str] = set()
-    for index, row in enumerate(rows):
-        if (row["kind"] != "requested" or row["tool"] != "codex" or row["subject"] != "workers"
-                or row.get("cause") != "auto" or not row["why"].startswith("auto: ")):
+    outcomes: dict[str, moves.ConfirmedMove | moves.FailedMove] = {}
+    for row in rows:
+        if (row["kind"] == "confirmed" or row["kind"] == "failed") and row["subject"] == "workers":
+            outcomes[row["move_id"]] = row
+    for row in rows:
+        if row["kind"] != "requested" or row["subject"] != "workers":
             continue
-        entry_id = row["why"].removeprefix("auto: ")
-        later_rows = [later for later in rows[index + 1:] if later["move_id"] == row["move_id"]]
-        if later_rows:
-            if any(later["kind"] == "confirmed" or later["kind"] == "failed"
-                   and later["reason"].startswith("superseded by ") for later in later_rows):
-                completed.add(entry_id)
+        if row.get("request_id") and (row.get("cause") == "by hand"
+                                     or row["tool"] == "codex" and row.get("cause") == "auto"):
+            entry_id = row.get("request_id", "")
+        elif row["tool"] == "codex" and row.get("cause") == "auto" and row["why"].startswith("auto: "):
+            entry_id = row["why"].removeprefix("auto: ")
         else:
+            continue
+        outcome = outcomes.get(row["move_id"])
+        if outcome is None:
             pending[entry_id] = row
+        elif (outcome["kind"] == "confirmed" or outcome["reason"].startswith("superseded by ")
+              or row["tool"] == "claude" and outcome.get("request_id") == entry_id):
+            completed.add(entry_id)
     return (moves.RecordedAutoEntries((history.entry_ids | completed) - (pending.keys() - completed)),
             {key: request for key, request in pending.items() if key not in completed})
-
-
-def _start_workers_request(entry: next_moves.WorkersMove, request: moves.RecordedMoveRequest,
-                           label: str, now: datetime, journal: Sequence[moves.MoveEntry]) -> bool | None:
-    """Write the role and start detached moves; keep the entry until the moves end.
-
-    False: the swap was refused and the entry stays. None: the refusal is not in the journal yet.
-    """
-    from scripts.accounts import accounts
-
-    try:
-        _swap_quota_workers(label, why=request["why"], cause="auto", worker_move_journal=journal)
-    except accounts.WorkerMovesStartFailed as error:
-        _workers_head_blocked(entry, TargetPreparationRefused(str(error)), now)
-        return False
-    except (accounts.AccountsError, OSError) as error:
-        failure = moves.FailedMove(kind="failed", at=now.isoformat(timespec="seconds"), tool="codex",
-            subject="workers", move_id=request["move_id"], reason=str(error))
-        # Save the refusal before attempting the journal append. A retry
-        # must record it before requested rows can consume log entries.
-        with state_file() as state:
-            state.setdefault("pending_move_failures", []).append(failure)
-        with state_file() as state:
-            journal_ready = _retry_pending_move_journal(state)
-        _workers_head_blocked(entry, TargetPreparationRefused(str(error)), now)
-        return False if journal_ready else None
-    return True
 
 
 class WorkerSwapOptions(TypedDict, total=False):
@@ -1954,11 +1412,233 @@ def _resume_quota_worker_moves(journal: Sequence[moves.MoveEntry]) -> None:
             if request is None:
                 return
             accounts._queue_worker_moves(target, journal)  # pyright: ignore[reportPrivateUsage]
-        _launch_quota_worker_move(target, request["why"] if request else "retry workers move", "auto")
+        why = request["why"] if request else "retry workers move"
+        _launch_quota_worker_move(target, why, "auto")
+
+
+@dataclass(frozen=True)
+class ScheduledWorkersMove:
+    entry_id: str
+    now: datetime
+    source: str
+    journal: list[moves.MoveEntry]
+    pending_requests: Mapping[str, moves.RecordedMoveRequest]
+
+
+type WorkersMoveTarget = next_moves.CodexWorkersTarget | next_moves.ClaudeWorkersTarget | next_moves.WorkersToClaude
+
+
+def _worker_family() -> str:
+    assignments = registry_assignments()
+    return assignments.get("direct", assignments.get("worker.implement", ""))
+
+
+def _set_worker_family(family: Literal["codex", "claude"]) -> None:
+    if _worker_family() == family:
+        return
+    from scripts.accounts import accounts
+
+    if error := edit_registry("agents_set_assignment", "direct", family, "--include-roles"):
+        raise accounts.AccountsError(error)
+
+
+def _claude_workers_route(label: str) -> role_map.WorkersClaudeAccount:
+    if label == "claude":
+        return role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
+    return role_map.NamedWorkersClaudeAccount(label, OPERATOR_CLAUDE_ROUTE_END)
+
+
+def _claude_workers_failure(request: moves.RequestedMove, reason: str, *, retire_entry: bool) -> moves.FailedMove:
+    failure = moves.FailedMove(kind="failed", at=request["at"], tool="claude", subject="workers",
+                               move_id=request["move_id"], reason=reason)
+    if retire_entry and "request_id" in request:
+        failure["request_id"] = request["request_id"]
+    return failure
+
+
+def _unmoved_claude_workers(outcomes: Sequence[accounts.SessionMoveOutcome]) -> list[str]:
+    from scripts.accounts import accounts
+    from scripts.production import staff
+
+    members = [outcome.session_id for outcome in outcomes
+               if isinstance(outcome, (stop_results.ResumePending, moves.MoveWaitingForRow))
+               or isinstance(outcome, accounts.SessionMoveRefused) and outcome.returncode != 0]
+    if not members:
+        return []
+    try:
+        record = staff.local_snapshot()
+        return [record.qualified_name(row) if (row := record.by_member_reference(member)) else member
+                for member in members]
+    except (OSError, ValueError, staff.StaffRefused, RecursionError):
+        return members
+
+
+class QueuedClaudeWorkersMoveFailed(ValueError):
+    """The move recorded its failure and attempted the blocked notice."""
+
+
+def _complete_claude_workers_move(*, superseded_by: str = "",
+                                 notice_at: datetime | None = None) -> moves.FailedMove | None:
+    from scripts.accounts import accounts
+
+    with state_file() as state:
+        pending = state.get("pending_claude_workers_move")
+        if pending is None:
+            return None
+        request = pending["request"]
+        label = str(request["to"])
+        if superseded_by and pending["phase"] != "recording":
+            pending["failure"] = _claude_workers_failure(request, f"superseded by {superseded_by}", retire_entry=True)
+            pending["phase"] = "recording"
+        if pending["phase"] == "preparing":
+            try:
+                route = _claude_workers_route(label)
+                role_map.write_role_map(role_map.WorkersClaudeRouteChange(route, request["why"], request["at"]))
+                try:
+                    _set_worker_family("claude")
+                except (accounts.AccountsError, OSError, ValueError) as error:
+                    previous: role_map.WorkersClaudeAccount = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
+                    if "previous_route" in pending:
+                        saved = pending["previous_route"]
+                        previous = role_map.NamedWorkersClaudeAccount(saved["label"], datetime.fromisoformat(saved["until"]))
+                    try:
+                        role_map.write_role_map(role_map.WorkersClaudeRouteChange(previous, request["why"], request["at"]))
+                    except (OSError, ValueError) as rollback:
+                        raise accounts.AccountsError(f"{error}. Route rollback failed: {rollback}") from error
+                    raise
+            except (accounts.AccountsError, OSError, ValueError) as error:
+                pending["failure"] = _claude_workers_failure(request, str(error), retire_entry=False)
+                pending["phase"] = "recording"
+            else:
+                pending["phase"] = "routing"
+
+    # The pane mover takes the workers run lock. Release quota state first.
+    if pending["phase"] == "routing" and label != "claude":
+        try:
+            result = accounts.move_workers(label, why=request["why"], follow_role=True, cause="by hand",
+                                           user_command=True)
+            if isinstance(result, accounts.MoveRefused):
+                raise accounts.AccountsError(result.reason)
+            if isinstance(result, accounts.GroupMoveStartFailed):
+                pending["unmoved_workers"] = _unmoved_claude_workers(result.outcomes)
+                raise accounts.AccountsError(result.stderr or "Claude workers could not move")
+        except Exception as error:
+            _ = pending.setdefault("unmoved_workers", [])
+            pending["failure"] = _claude_workers_failure(request, str(error) or type(error).__name__, retire_entry=True)
+
+    with state_file() as state:
+        state["pending_claude_workers_move"] = pending
+        pending["phase"] = "recording"
+        _write_state(state)
+        # The move ID lets append_move skip a request saved before an interruption.
+        moves.append_move(request)
+        failure = pending.get("failure")
+        moves.append_move(failure if failure is not None else moves.ConfirmedMove(
+            kind="confirmed", at=request["at"], tool="claude", subject="workers", move_id=request["move_id"]))
+    if failure is not None and notice_at is not None and not failure["reason"].startswith("superseded by "):
+        if "unmoved_workers" in pending or "request_id" in failure:
+            reason = ClaudePaneMoveFailed(tuple(pending.get("unmoved_workers", [])))
+        else:
+            reason = TargetPreparationRefused(failure["reason"])
+        _workers_move_blocked(label, request.get("request_id", request["move_id"]), reason, notice_at)
+    with state_file() as state:
+        del state["pending_claude_workers_move"]
+    return failure
+
+
+def _move_workers_now(target: WorkersMoveTarget, initiator: str | ScheduledWorkersMove) -> None:
+    from scripts.accounts import accounts
+
+    queue = initiator if isinstance(initiator, ScheduledWorkersMove) else None
+    now = queue.now if queue is not None else datetime.now(timezone.utc)
+    why = f"nate: queued workers move {queue.entry_id}" if queue is not None else initiator
+    if not isinstance(why, str) or not why.strip():
+        raise ValueError("name the worker move initiator")
+    label = (target.label if not isinstance(target, next_moves.WorkersToClaude) else
+             target.account.label if isinstance(target.account, next_moves.ClaudeWorkersTarget) else "claude")
+    family = "codex" if isinstance(target, next_moves.CodexWorkersTarget) else "claude"
+    if family == "claude" and label != "claude":
+        _ = accounts.claude_workers_account(label)
+    routes = role_map.read_role_map()
+    source = (queue.source if queue is not None else routes.workers) or "workers"
+    if _worker_family() == "claude" and isinstance(routes.workers_claude, role_map.NamedWorkersClaudeAccount):
+        source = routes.workers_claude.label
+    cause = "auto" if queue is not None and family == "codex" else "by hand"
+    request = moves.RequestedMove(kind="requested", scope="group", at=now.isoformat(), tool=family, subject="workers",
+        move_id=uuid.uuid4().hex, cause=cause, why=why, window="weekly" if queue is not None else "unknown",
+        **{"from": source, "to": label})
+    if queue is not None:
+        request["request_id"] = queue.entry_id
+    if family == "claude":
+        with state_file() as state:
+            pending = PendingClaudeWorkersMove(request=request, phase="preparing")
+            if isinstance(routes.workers_claude, role_map.NamedWorkersClaudeAccount):
+                route = routes.workers_claude
+                pending["previous_route"] = role_map.WorkersClaudeRouteDocument(label=route.label, until=route.until.isoformat())
+            state["pending_claude_workers_move"] = pending
+        if (failure := _complete_claude_workers_move(notice_at=queue.now if queue is not None else None)) is not None:
+            if queue is not None:
+                raise QueuedClaudeWorkersMoveFailed(failure["reason"])
+            raise accounts.AccountsError(failure["reason"])
+        return
+
+    previous_family = _worker_family()
+    pending_request = queue.pending_requests.get(queue.entry_id) if queue is not None else None
+    if pending_request is None:
+        moves.append_move(request)
+        if queue is not None:
+            queue.journal.append(request)
+    else:
+        request_id = pending_request["move_id"]
+        request["move_id"] = request_id
+        why = pending_request["why"]
+        cause = "by hand" if pending_request.get("cause") == "by hand" else "auto"
+    journal = queue.journal if queue is not None else moves.READ_CURRENT_MOVE_JOURNAL
+    try:
+        _set_worker_family("codex")
+        _swap_quota_workers(label, why=why, cause=cause, worker_move_journal=journal)
+    except accounts.WorkerMovesStartFailed:
+        # The role and pending pane moves are saved before the start.
+        role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+            role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, why, now.isoformat()))
+        raise
+    except (accounts.AccountsError, OSError) as error:
+        with state_file() as state:
+            state.setdefault("pending_move_failures", []).append(moves.FailedMove(
+                kind="failed", at=now.isoformat(), tool="codex", subject="workers",
+                move_id=request["move_id"], reason=str(error)))
+        if previous_family == "claude":
+            _set_worker_family("claude")
+        with state_file() as state:
+            if not _retry_pending_move_journal(state):
+                raise OSError("cannot record the refused workers move") from error
+        raise
+    role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+        role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, why, now.isoformat()))
+
+
+def move_workers_now(target: WorkersMoveTarget | str, initiator: str | ScheduledWorkersMove) -> None:
+    """Apply an operator workers move and record its source."""
+    if isinstance(target, str):
+        label = note_file.canonical_label(target)
+        target = (next_moves.CodexWorkersTarget(label) if label.startswith("codex") else
+                  next_moves.WorkersToClaude() if label == "claude" else next_moves.ClaudeWorkersTarget(label))
+    if isinstance(initiator, ScheduledWorkersMove):
+        # The queue pass already holds this lock.
+        _move_workers_now(target, initiator)
+    else:
+        with next_moves.next_moves_lock():
+            if not initiator.strip():
+                raise ValueError("name the worker move initiator")
+            _ = _complete_claude_workers_move(superseded_by=initiator)
+            with state_file() as state:
+                if not _retry_pending_move_journal(state):
+                    raise OSError("cannot record the previous workers move")
+            _move_workers_now(target, initiator)
 
 
 def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> WorkersNextMovePass:
-    """Run at most one workers entry, locking the log before fallback state."""
+    """Run at most one workers entry, locking the queue before quota state."""
     from scripts.accounts import accounts
 
     history: moves.RecordedAutoEntries | moves.UnreadableMoveJournal = moves.RecordedAutoEntries(frozenset())
@@ -1967,14 +1647,13 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
         evidence = moves.read_replay_evidence()
         if isinstance(evidence, moves.UnreadableMoveJournal):
             return WorkersNextMovePass(readings, evidence)
-        return WorkersNextMovePass(readings, evidence.history, evidence.entries)
+        history, _ = _workers_request_replay(evidence.history, evidence.entries)
+        return WorkersNextMovePass(readings, history, evidence.entries)
     try:
         with next_moves.next_moves_lock():
+            if (failure := _complete_claude_workers_move(notice_at=now)) is not None:
+                print(f"account moves: workers move failed: {failure['reason']}")
             with state_file() as state:
-                if "pending_switch" in state:
-                    _ = _complete_pending_claude_switch(state, state["pending_switch"])
-                    if "pending_switch" in state:
-                        return WorkersNextMovePass(readings, moves.UnreadableMoveJournal())
                 journal_ready = _retry_pending_move_journal(state)
             if not journal_ready:
                 return WorkersNextMovePass(readings, moves.UnreadableMoveJournal())
@@ -1985,9 +1664,7 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
             journal = list(evidence.entries)
             history, pending_requests = _workers_request_replay(history, journal)
             entries = next_moves.read_next_moves()
-            if quota_test_role():
-                entries = _discard_queued_family_changes(entries)
-            workers = [entry for entry in entries if isinstance(entry, next_moves.WorkersMove)]
+            workers = _queued_workers_entries(entries)
             try:
                 _resume_quota_worker_moves(journal)
             except accounts.WorkerMovesStartFailed as error:
@@ -2004,7 +1681,8 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
             if not workers:
                 return WorkersNextMovePass(readings, history, journal)
             head = workers[0]
-            kept = tuple(entry for entry in entries if entry.id not in history.entry_ids)
+            recorded_workers = {entry.id for entry in workers if entry.id in history.entry_ids}
+            kept = tuple(entry for entry in entries if entry.id not in recorded_workers)
             if kept != entries:
                 next_moves.write_next_moves(kept)
             if head.id in history.entry_ids:
@@ -2014,11 +1692,6 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
             cut = pending_requests.get(head.id)
             if cut is not None and role_map.read_role_map().workers == cut["to"]:
                 return WorkersNextMovePass(readings, history, journal)
-            with state_file() as state:
-                fallback = state["fallback"]
-                if (isinstance(fallback, AccountCodexQuotaFallback)
-                        and isinstance(fallback.hold, ScheduledMoveHold) and now < fallback.hold.until):
-                    return WorkersNextMovePass(readings, history, journal)
             owner = readings.selected_account
             report = selected_codex_report(readings, now)
             if (not isinstance(owner, agent_accounts.KnownCodexAccount)
@@ -2031,36 +1704,14 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
             for entry in (head,):
                 if report.weekly_remaining > entry.at_percent:
                     continue
-                if next_moves.target_label(entry) == owner.label:
+                # A move from Claude can return to the mapped Codex account.
+                if next_moves.target_label(entry) == owner.label and _worker_family() == "codex":
                     _workers_head_blocked(entry, TargetIsCurrentAccount(), now)
                     continue
-                stamp = now.isoformat(timespec="seconds")
-                why = f"auto: {entry.id}"
+                target_readings = readings
                 if isinstance(entry.to, next_moves.WorkersToClaude):
-                    if isinstance(entry.to.account, next_moves.ClaudeWorkersTarget):
-                        try:
-                            _ = accounts.claude_workers_account(entry.to.account.label)
-                        except (accounts.AccountsError, OSError) as error:
-                            _workers_head_blocked(entry, TargetAccountUnavailable(str(error)), now)
-                            continue
                     reset = report.weekly_reset
                     if reset is None or reset.tzinfo is None or reset <= now:
-                        continue
-                    note = CodexQuotaAccountNote(note_file.note_path(owner.label),
-                        {"weekly_remaining_usage": str(report.weekly_remaining), "resets": reset.isoformat()}, owner.label)
-                    with state_file() as state:
-                        fallback = state["fallback"]
-                        if (isinstance(fallback, AccountCodexQuotaFallback)
-                                and isinstance(fallback.hold, ScheduledMoveHold) and now < fallback.hold.until):
-                            continue
-                        result = switch_to_claude(state, note, stamp, owner, hold=ScheduledMoveHold(reset), why=why,
-                                                  claude_account=entry.to.account)
-                        journal_ready = "pending_routing" not in state
-                    if not journal_ready:
-                        return WorkersNextMovePass(readings, moves.UnreadableMoveJournal(), journal)
-                    if isinstance(result, CodexWorkSwitchFailed):
-                        _workers_head_blocked(entry, TargetPreparationRefused(result.cause), now)
-                    if not isinstance(result, CodexWorkMovedToClaude):
                         continue
                 else:
                     try:
@@ -2081,28 +1732,25 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
                                      and isinstance(stored.weekly, refusals.ReadingWindow) else NoTargetReading())
                         _workers_head_blocked(entry, TargetReadingUnavailable(last_read), now)
                         continue
-                    if left <= threshold:
+                    # The same account uses one reading for the trigger and the destination.
+                    # The swap checks its live capacity before it starts.
+                    if left <= threshold and target.label != owner.label:
                         _workers_head_blocked(entry, TargetAtOrBelowThreshold(left, threshold), now)
                         continue
                     refusal = held_refusals.get(refusals.key("codex", target.login))
                     if refusal is not None and not refusals.resolved(refusal, _reading_for_account(readings, identity, now), now):
                         _workers_head_blocked(entry, TargetUnresolvedRefusal(), now)
                         continue
-                    if entry.id in pending_requests:
-                        request = pending_requests[entry.id]
-                    else:
-                        move_id = uuid.uuid4().hex
-                        new_request: moves.RequestedMove = {"kind": "requested", "scope": "group",
-                            "at": stamp, "tool": "codex", "subject": "workers", "move_id": move_id,
-                            "cause": "auto", "why": why, "from": owner.label, "to": target.label, "window": "weekly"}
-                        moves.append_move(new_request)
-                        journal.append(new_request)
-                        request = new_request
-                    finished = _start_workers_request(entry, request, target.label, now, journal)
-                    if finished is None:
-                        return WorkersNextMovePass(readings, moves.UnreadableMoveJournal(), journal)
-                    if not finished:
-                        continue
+                try:
+                    move_workers_now(entry.to, ScheduledWorkersMove(entry.id, now, owner.label, journal, pending_requests))
+                except QueuedClaudeWorkersMoveFailed:
+                    continue
+                except (accounts.AccountsError, ValueError) as error:
+                    _workers_head_blocked(entry, TargetPreparationRefused(str(error)), now)
+                    continue
+                except OSError:
+                    return WorkersNextMovePass(readings, moves.UnreadableMoveJournal(), journal)
+                if isinstance(entry.to, next_moves.CodexWorkersTarget):
                     return WorkersNextMovePass(target_readings, history, journal)
                 next_moves.write_next_moves(tuple(saved for saved in kept if saved.id != entry.id))
                 with state_file() as state:
@@ -2111,24 +1759,6 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
     except (OSError, next_moves.NextMoveError, accounts.AccountsError) as error:
         print(f"account moves: workers pass failed: {error}")
     return WorkersNextMovePass(readings, history, journal)
-
-
-def refusal_push(note: AgentNote, switch: CodexQuotaFallback, failed: str | None, already: bool) -> QuotaNotice:
-    """The one direct user message sent when Codex refuses this episode."""
-    from scripts.notify.push_texts import render
-
-    if not isinstance(switch, NoCodexQuotaFallback):
-        verb = "had already moved" if already else "moved"
-        outcome = f"New work {verb} to Claude, the other coding assistant"
-    elif failed:
-        outcome = "New work could not move to Claude, the other coding assistant"
-    else:
-        outcome = "No delegated work needed to move to Claude, the other coding assistant"
-    name = note.label
-    credits = credit_line(note).replace(f" on {name}", "")
-    if not isinstance(switch, NoCodexQuotaFallback) or not failed:
-        return QuotaStatusNote(name, f"Codex refused work on {name}. {credits} {outcome}.")
-    return UserPush(name, render("quota.codex_refused", account=name))
 
 
 @dataclass(frozen=True)
@@ -2344,16 +1974,14 @@ def _credits_destination(chosen: accounts.PickedAccount | accounts.NoAccountWith
         return (f"When credits run out, workers move to {chosen.label} ({chosen.weekly_left:g}% weekly usage left)."
                 if not accounts.codex_destination_uses_credits(chosen, now) else
                 f"When credits run out, workers move to {chosen.label} and spend its own paid credits.")
-    if quota_test_role():
-        candidates = [chosen.earliest_reset.at] if isinstance(chosen.earliest_reset, accounts.EarliestReset) else []
-        if source_reset:
-            reset = datetime.fromisoformat(source_reset)
-            if reset.tzinfo is not None and reset > now:
-                candidates.append(reset)
-        waiting = "When credits run out, workers wait for Codex capacity."
-        return (f"{waiting} Earliest reset {reset_display(refusals.KnownReset(min(candidates)))}."
-                if candidates else waiting)
-    return f"When they run out, Codex work moves to Claude, the other coding assistant, until {reset_display(chosen.earliest_reset)}."
+    candidates = [chosen.earliest_reset.at] if isinstance(chosen.earliest_reset, accounts.EarliestReset) else []
+    if source_reset:
+        reset = datetime.fromisoformat(source_reset)
+        if reset.tzinfo is not None and reset > now:
+            candidates.append(reset)
+    waiting = "When credits run out, workers wait for Codex capacity."
+    return (f"{waiting} Earliest reset {reset_display(refusals.KnownReset(min(candidates)))}."
+            if candidates else waiting)
 
 
 @dataclass(frozen=True)
@@ -2387,10 +2015,10 @@ def run_weekly_zero_cleanup(home: Path, token: str,
 
 def _weekly_zero_stop_due(state: State, owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime],
                           credit_accounts: frozenset[str]) -> bool:
-    tracked = state.setdefault("weekly_zero_stop_accounts", {})
-    home = str(owner.home)
     now = clock()
     reading = refusals.stored_reading("codex", owner.login, now)
+    tracked = state.setdefault("weekly_zero_stop_accounts", {})
+    home = str(owner.home)
     if owner.label in credit_accounts:
         _ = tracked.pop(home, None)
         return False
@@ -2537,16 +2165,20 @@ def enforce_claude_credit_use(notes: Sequence[AgentNote], selection: ClaudeAccou
         run_moves = cast(PreparedClaudeMoveRunner, import_module("scripts.accounts.refusal_watch").run_auto_moves)
         log.extend(run_moves(now, moved_groups=frozenset(accounts.CLAUDE_GROUPS) - due,
             source_readings={evidence.label: evidence.source for evidence in exhausted.values()}))
+    recoveries: list[tuple[ClaudeStopTarget, codex_hard_stop.ClaudeMoveProtection, tuple[ProcessLifetime, ...]]] = []
     if targets:
         local_labels = frozenset(target.identity.label for target in targets)
         with _claim_groups(_groups_on_accounts(local_labels)) as busy:
             protection = _claude_move_protection(busy)
-            with state_file(stop_on_mode_entry=False) as state:
-                for target in targets:
-                    if target.stop_is_due(clock()):
-                        _stop_claude_account(state, target, clock, protection.protects)
+            for target in targets:
+                if target.stop_is_due(clock()):
+                    if deferred := _stop_claude_account(protection.protects, target, clock):
+                        recoveries.append((target, protection, deferred))
     if mac_available:
         log.extend(_stop_exhausted_claude_on_mac(exhausted.values(), clock))
+    for target, protection, deferred in recoveries:
+        if target.stop_is_due(clock()):
+            _ = _stop_claude_account(protection.protects, target, clock, recovery=deferred)
     return log
 
 
@@ -2696,35 +2328,31 @@ def _worker_processes(leaders: dict[ProcessLifetime, PendingWorkerOwner]) -> dic
     return owners
 
 
-def _capture_account_workers(home: Path, locks: ExitStack,
-                             sessions: set[str], *, include_unknown: bool
+def _capture_account_workers(home: Path, sessions: set[str], *, include_unknown: bool, locks: ExitStack | None = None
                              ) -> list[codex_hard_stop.WorkerCleanupTarget]:
     from scripts.herdr import worker_panes
     from scripts.production import staff
 
-    initial = staff.local_snapshot()
+    current = staff.local_snapshot()
     recorded_home = staff.SessionHome(home)
-    candidates = [row for row in initial.find(kind="worker")
+    candidates = [row for row in current.find(kind="worker")
                   if row.current_session in sessions or (include_unknown and row.home == recorded_home)]
     if not candidates:
         return []
-    for row in candidates:
-        try:
-            locks.enter_context(worker_panes.worker_id_lock(row.id))
-        except OSError:
-            # The worker lock may be busy. Capture the pass ID for the later check.
-            continue
-    current = staff.local_snapshot()
+    if locks is not None:
+        for row in candidates:
+            try:
+                locks.enter_context(worker_panes.worker_id_lock(row.id))
+            except OSError:
+                # Cleanup checks the saved pass ID again.
+                continue
+        current = staff.local_snapshot()
     scanned = worker_panes.parent_run_index(current)
-    targets: list[codex_hard_stop.WorkerCleanupTarget] = []
     with staff.supplied_snapshot(current):
-        for candidate in candidates:
-            row = current.by_id(candidate.id)
-            if (row is not None and row.current_session == candidate.current_session
-                    and row.parent == candidate.parent and row.name == candidate.name
-                    and row.home == candidate.home):
-                targets.append(_worker_cleanup_target(row, current, scanned))
-    return targets
+        return [_worker_cleanup_target(row, current, scanned) for candidate in candidates
+                if (row := current.by_id(candidate.id)) is not None
+                and row.current_session == candidate.current_session and row.parent == candidate.parent
+                and row.name == candidate.name and row.home == candidate.home]
 
 
 class WorkerCleanupResolution(Enum):
@@ -2776,9 +2404,12 @@ def _matching_cleanup(cleanups: dict[str, WeeklyZeroStopCleanup], home: Path, le
     return uuid.uuid4().hex
 
 
-def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime]) -> bool:
-    """Stop the natedev Codex processes of an account at zero; return True when the stop is complete."""
+def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime], *,
+                        recovery: tuple[ProcessLifetime, ...] = ()) -> codex_hard_stop.HardStopReport | None:
+    """Stop the natedev Codex processes of an account at zero."""
     from scripts.accounts import accounts
+    from scripts.herdr import worker_panes
+    from scripts.production import staff
 
     state: State | None = None
     captured: dict[ProcessLifetime, tuple[str, WeeklyZeroStopCleanup]] = {}
@@ -2787,14 +2418,13 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
     with ExitStack() as locks:
         def save_request(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
             nonlocal state
-            state = locks.enter_context(state_file(stop_on_mode_entry=False))
-            if (agent_accounts.codex_account(owner.home) != owner or not _weekly_zero_stop_due(
-                    state, owner, clock, agent_accounts.codex_credit_accounts())):
-                raise AccountStopDeferred
-            if locks.enter_context(accounts.hold_workers_move_for_stop()) is not file_lock.LockResult.ACQUIRED:
-                raise AccountStopDeferred
-
-            cleanups = state.setdefault("weekly_zero_stop_cleanups", {})
+            if not recovery:
+                state = locks.enter_context(state_file(stop_on_mode_entry=False))
+                if (agent_accounts.codex_account(owner.home) != owner or not _weekly_zero_stop_due(
+                        state, owner, clock, agent_accounts.codex_credit_accounts())):
+                    raise AccountStopDeferred
+                if locks.enter_context(accounts.hold_workers_move_for_stop()) is not file_lock.LockResult.ACQUIRED:
+                    raise AccountStopDeferred
             exits: dict[ProcessLifetime, list[PendingProcessExit]] = {}
             for process in processes:
                 lifetime = process.member.lifetime
@@ -2805,11 +2435,26 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
             known_sessions = {session.session for session in sessions.values()
                               if isinstance(session, codex_hard_stop.RecordedCodexSession)}
             try:
-                targets = _capture_account_workers(owner.home, locks, known_sessions, include_unknown=any(
-                    isinstance(session, codex_hard_stop.CodexSessionUnreadable) for session in sessions.values()))
+                targets = _capture_account_workers(owner.home, known_sessions, include_unknown=any(
+                    isinstance(session, codex_hard_stop.CodexSessionUnreadable) for session in sessions.values()),
+                    locks=None if recovery else locks)
             except (OSError, ValueError) as error:
                 print(f"quota-alert: cannot capture workers for {owner.label}: {error}", flush=True)
                 targets = []
+            if recovery:
+                state = locks.enter_context(state_file(stop_on_mode_entry=False))
+                if (agent_accounts.codex_account(owner.home) != owner or not _weekly_zero_stop_due(
+                        state, owner, clock, agent_accounts.codex_credit_accounts())):
+                    raise AccountStopDeferred
+                if locks.enter_context(accounts.hold_workers_move_for_stop()) is not file_lock.LockResult.ACQUIRED:
+                    raise AccountStopDeferred
+                for target in targets:
+                    try:
+                        locks.enter_context(worker_panes.worker_id_lock(staff.StaffId(target["worker"])))
+                    except OSError:
+                        continue
+            assert state is not None
+            cleanups = state.setdefault("weekly_zero_stop_cleanups", {})
             for leader, members in exits.items():
                 identity = PendingProcessExit(pid=leader.pid, start=leader.start)
                 session = sessions[leader]
@@ -2834,6 +2479,7 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
             _write_state(state)
 
         def save_signals(signalled: tuple[ProcessLifetime, ...]) -> None:
+            nonlocal state
             assert state is not None
             cleanups = state.get("weekly_zero_stop_cleanups", {})
             accepted = set(signalled)
@@ -2857,14 +2503,18 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
                     else:
                         cleanups[token] = earlier
             _write_state(state)
+            if recovery:
+                locks.close()
+                state = None
 
         try:
-            report = codex_hard_stop.stop_live(owner.home, before_signal=save_request, after_signals=save_signals)
+            report = codex_hard_stop.stop_live(owner.home, before_signal=save_request, after_signals=save_signals,
+                                               recovery=recovery)
         except AccountStopDeferred:
-            return False
-        except (OSError, ValueError) as error:
+            return None
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"quota-alert: hard stop failed for {owner.label}: {error}", flush=True)
-            return False
+            return None
         if state is None:
             state = locks.enter_context(state_file(stop_on_mode_entry=False))
         cleanups = state.get("weekly_zero_stop_cleanups", {})
@@ -2878,7 +2528,7 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
             _write_state(state)
 
     _log_account_stop(owner.label, report)
-    return not report.unverified and not report.failures and not report.awaiting_exit
+    return report
 
 
 def _stop_codex_on_mac(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime]) -> bool:
@@ -2927,35 +2577,44 @@ def _log_account_stop(label: str, report: codex_hard_stop.HardStopReport) -> Non
         print(f"quota-alert: {label}: pid {failure.pid}: {failure.reason}", flush=True)
 
 
-def _stop_claude_account(state: State, target: ClaudeStopTarget, clock: Callable[[], datetime],
-                         move_guard: Callable[[codex_hard_stop.AccountProcess], bool]) -> None:
+def _stop_claude_account(move_guard: Callable[[codex_hard_stop.AccountProcess], bool], target: ClaudeStopTarget,
+                         clock: Callable[[], datetime], *,
+                         recovery: tuple[ProcessLifetime, ...] = ()) -> tuple[ProcessLifetime, ...]:
     owner = target.identity
-    cleanups = state.setdefault("weekly_zero_stop_cleanups", {})
     token = uuid.uuid4().hex
+    state: State | None = None
+    with ExitStack() as locks:
+        def save_request(processes: tuple[codex_hard_stop.AccountStopProcess, ...]) -> None:
+            nonlocal state
+            state = locks.enter_context(state_file(stop_on_mode_entry=False))
+            if not target.stop_is_due(clock()):
+                raise PermissionError("the Claude account no longer needs a stop")
+            exits = [PendingProcessExit(pid=process.member.lifetime.pid, start=process.member.lifetime.start)
+                     for process in processes]
+            state.setdefault("weekly_zero_stop_cleanups", {})[token] = WeeklyZeroStopCleanup(
+                home=str(owner.home), agent="claude", workers=[], awaiting_exit=exits)
+            _write_state(state)
 
-    def save_request(processes: tuple[codex_hard_stop.AccountStopProcess, ...]) -> None:
-        if not target.stop_is_due(clock()):
-            raise PermissionError("the Claude account no longer needs a stop")
-        exits = [PendingProcessExit(pid=process.member.lifetime.pid, start=process.member.lifetime.start)
-                 for process in processes]
-        cleanups[token] = WeeklyZeroStopCleanup(home=str(owner.home), agent="claude", workers=[], awaiting_exit=exits)
-        _write_state(state)
-
-    try:
-        report = codex_hard_stop.stop_live(target.config, agent="claude", before_signal=save_request, move_guard=move_guard)
-    except (OSError, ValueError) as error:
-        print(f"quota-alert: hard stop failed for {owner.label}: {error}", flush=True)
-        return
-    _log_account_stop(owner.label, report)
-    if (request := cleanups.get(token)) is None:
-        return
-    if not report.killed:
-        del cleanups[token]
-        return
-    confirmed = set(report.killed) - {process.pid for process in report.awaiting_exit}
-    request["awaiting_exit"] = [entry for entry in request["awaiting_exit"] if entry["pid"] not in confirmed]
-    if not request["awaiting_exit"]:
-        request["completed"] = True
+        try:
+            report = codex_hard_stop.stop_live(target.config, agent="claude", before_signal=save_request,
+                                               move_guard=move_guard, recovery=recovery)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"quota-alert: hard stop failed for {owner.label}: {error}", flush=True)
+            return ()
+        _log_account_stop(owner.label, report)
+        if state is None:
+            state = locks.enter_context(state_file(stop_on_mode_entry=False))
+        cleanups = state.get("weekly_zero_stop_cleanups", {})
+        if (request := cleanups.get(token)) is None:
+            return report.deferred
+        if not report.killed:
+            del cleanups[token]
+            return report.deferred
+        confirmed = set(report.killed) - {process.pid for process in report.awaiting_exit}
+        request["awaiting_exit"] = [entry for entry in request["awaiting_exit"] if entry["pid"] not in confirmed]
+        if not request["awaiting_exit"]:
+            request["completed"] = True
+        return report.deferred
 
 
 def _pending_worker_owner(request: WeeklyZeroStopCleanup) -> PendingWorkerOwner:
@@ -3034,10 +2693,18 @@ def _weekly_zero_state(readings: CodexAlertPassReadings,
         exhausted = _exhausted_codex_accounts(state, readings, clock, credit_accounts)
 
     # Keep an account tracked until each stop reports done, so a stale reading still retries.
-    stopped = [owner for owner in exhausted if _stop_codex_account(owner, clock)]
+    local = {owner: _stop_codex_account(owner, clock) for owner in exhausted}
+    incomplete: set[agent_accounts.KnownCodexAccount] = set()
     if exhausted and accounts.is_mac_stop_authority():
-        on_mac = [owner for owner in exhausted if _stop_codex_on_mac(owner, clock)]
-        stopped = [owner for owner in stopped if owner in on_mac]
+        incomplete.update(owner for owner in exhausted if not _stop_codex_on_mac(owner, clock))
+    for owner, report in local.items():
+        if report is None or report.unverified or report.failures or report.awaiting_exit:
+            incomplete.add(owner)
+        if report is not None and report.deferred:
+            later = _stop_codex_account(owner, clock, recovery=report.deferred)
+            if later is None or later.unverified or later.failures or later.awaiting_exit:
+                incomplete.add(owner)
+    stopped = [owner for owner in exhausted if owner not in incomplete]
     if stopped:
         _end_weekly_zero_tracking(stopped)
 
@@ -3084,7 +2751,7 @@ def _weekly_zero_state(readings: CodexAlertPassReadings,
 
 
 def _zero_open_notice(label: str, report: Report, credits: agent_accounts.CodexCreditsSetting,
-                      now: datetime, *, state: State, owner: agent_accounts.KnownCodexAccount,
+                      now: datetime, *, state: State,
                       workers_queued: bool) -> ZeroEpisodeNotice | WorkersMovedWithoutNotice:
     from scripts.accounts import accounts
     reset = report.weekly_reset
@@ -3098,8 +2765,7 @@ def _zero_open_notice(label: str, report: Report, credits: agent_accounts.CodexC
         chosen = _zero_destination(label, now, prefer_weekly_room=True, included_only=True)
     stamp = now.isoformat(timespec="seconds")
     move_failed = False
-    if (isinstance(chosen, accounts.PickedAccount) and not workers_queued
-            and isinstance(state["fallback"], NoCodexQuotaFallback)):
+    if isinstance(chosen, accounts.PickedAccount) and not workers_queued:
         move_id = uuid.uuid4().hex
         request: moves.RequestedMove = {"kind": "requested", "scope": "group", "at": stamp, "tool": "codex",
             "subject": "workers", "move_id": move_id, "from": label, "to": chosen.label,
@@ -3146,34 +2812,8 @@ def _zero_open_notice(label: str, report: Report, credits: agent_accounts.CodexC
             if isinstance(window, accounts.ReadingWindow) and isinstance(window.reset, accounts.KnownReset) and window.reset.at > now:
                 candidates.append(window.reset.at)
     until = min(candidates)
-    if quota_test_role():
-        _ = _start_no_worker_mode(state, codex_can_work(report, now, credits), chosen)
-        return ZeroEpisodeNotice(id="quota.codex_workers_stay", values={"account": label, "wait_until": until.isoformat()})
-    note = CodexQuotaAccountNote(note_file.note_path(label), {"weekly_remaining_usage": "0", "resets": reset.isoformat()}, label)
-    switched = switch_to_claude(state, note, stamp, owner, hold=CreditsOffHold(until))
     _ = _start_no_worker_mode(state, codex_can_work(report, now, credits), chosen)
-    if isinstance(switched, CodexWorkSwitchFailed):
-        return ZeroEpisodeNotice(id="quota.codex_refused", values={"account": label})
-    return ZeroEpisodeNotice(id="quota.codex_workers_stay", values={"account": label, "outcome": _self_actualize_outcome()})
-
-
-def _self_actualize_outcome() -> str:
-    """Give the workers-stay outcome when no-worker mode starts."""
-    return f"we're in self-actualize mode; worker work moves to {_units_account()}"
-
-
-def _units_account() -> str:
-    """Name the Claude account of the units group. Never raise: unknown gives generic words."""
-    from scripts.accounts import accounts
-
-    try:
-        label = accounts.group_label(accounts.group_accounts(), "units")
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        return "the units account"
-    parsed = note_file.parse_account_label(label) if isinstance(label, str) else None
-    if isinstance(parsed, note_file.NumberedAccountLabel) and parsed.tool == "claude":
-        return parsed.label
-    return "the units account"
+    return ZeroEpisodeNotice(id="quota.codex_workers_stay", values={"account": label, "wait_until": until.isoformat()})
 
 
 @dataclass(frozen=True)
@@ -3183,7 +2823,7 @@ class WorkersWaitObservation:
     now: datetime
 
 
-def _manual_workers_stay(wait_until: str, observation: WorkersWaitObservation, *,
+def _workers_stay_outcome(wait_until: str, observation: WorkersWaitObservation, *,
                          workers_queued: bool) -> str:
     if workers_queued:
         return QUEUED_WORKERS_OUTCOME
@@ -3230,8 +2870,6 @@ def _credits_forecast_notice(label: str, reading: CodexHomeReading, now: datetim
     observed = run_out.read_credit_readings(run_out.READINGS_LOG).get(note_file.canonical_label(label), [])
     lookback = timedelta(minutes=conf.read("accounts").whole("rate.lookback_minutes"))
     empty = run_out.credit_forecast(observed, current, now, lookback=lookback).empty
-    destination = ("" if balance_text == "unlimited" or quota_test_role()
-                   else _credits_destination(_zero_destination(label, now), now))
     horizon = "run-out unknown"
     if empty is run_out.RunOutWithoutTime.UNLIMITED_CREDITS:
         horizon = "have no limit"
@@ -3254,7 +2892,7 @@ def _credits_forecast_notice(label: str, reading: CodexHomeReading, now: datetim
             if isinstance(usage, run_out.CreditsUsed) and usage.used == 0:
                 horizon = "use is zero"
                 forecast = f"{balance:,.0f} credits left; none used in the last hour."
-    return ZeroEpisodeNotice(id="quota.codex_credits_forecast", values={"account": label, "horizon": horizon, "forecast": forecast, "destination": destination})
+    return ZeroEpisodeNotice(id="quota.codex_credits_forecast", values={"account": label, "horizon": horizon, "forecast": forecast, "destination": ""})
 
 
 def _current_notice(label: str, notice: ZeroEpisodeNotice, credit_accounts: frozenset[str],
@@ -3263,21 +2901,10 @@ def _current_notice(label: str, notice: ZeroEpisodeNotice, credit_accounts: froz
     values = dict(notice["values"])
     if "file" in values:
         values["file"] = note_file.note_name(label)
-    manual = bool(quota_test_role())
-    saved_wait = notice["id"] == "quota.codex_workers_stay" and "wait_until" in values
-    if saved_wait or manual and notice["id"] in ("quota.codex_workers_stay", "quota.codex_refused"):
-        # Legacy zero episodes used the refusal template for a failed family edit.
-        outcome = _manual_workers_stay(values.get("wait_until", observation.weekly_reset), observation,
-                                       workers_queued=workers_queued)
+    if notice["id"] in ("quota.codex_workers_stay", "quota.codex_refused"):
+        outcome = _workers_stay_outcome(values.get("wait_until", observation.weekly_reset), observation,
+                                        workers_queued=workers_queued)
         return ZeroEpisodeNotice(id="quota.codex_workers_stay", values={"account": label, "outcome": outcome})
-    if notice["id"] == "quota.codex_workers_stay":
-        # An episode saved before the one-line text also holds reset, reason and fallback, and old outcome words.
-        outcome = values["outcome"]
-        if outcome == "work could not move":
-            return ZeroEpisodeNotice(id="quota.codex_refused", values={"account": values["account"]})
-        outcome = {"work moves to Claude": _self_actualize_outcome(),
-                   "workers wait for their next entry": QUEUED_WORKERS_OUTCOME}.get(outcome, outcome)
-        values = {"account": values["account"], "outcome": outcome}
     if notice["id"] == "quota.paid_credits":
         from scripts.notify.push_catalog import remaining_credit_accounts
 
@@ -3287,7 +2914,7 @@ def _current_notice(label: str, notice: ZeroEpisodeNotice, credit_accounts: froz
             return ZeroEpisodeNotice(id="quota.paid_credits_queued", values=values)
     if workers_queued and notice["id"] == "quota.codex_credits_forecast":
         values["destination"] = "When credits run out, workers wait for the account move you queued."
-    elif manual and notice["id"] == "quota.codex_credits_forecast":
+    elif notice["id"] == "quota.codex_credits_forecast":
         values["destination"] = ("" if values["horizon"] == "have no limit" else
                                  _credits_destination(_zero_destination(label, observation.now), observation.now,
                                                       source_reset=observation.weekly_reset))
@@ -3295,7 +2922,6 @@ def _current_notice(label: str, notice: ZeroEpisodeNotice, credit_accounts: froz
 
 
 def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: Callable[[], datetime]) -> list[str]:
-    from scripts.accounts import accounts
     from scripts.notify.push_texts import render
 
     del config
@@ -3303,7 +2929,6 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
     identity = readings.selected_account
     pushes: list[tuple[QuotaNote, Literal["phone", "forecast_phone"], str]] = []
     log: list[str] = []
-    manual = bool(quota_test_role())
     with _weekly_zero_state(readings, clock) as (state, credit_accounts):
         now = clock()
         selected = _selected_codex_reading(readings, now)
@@ -3313,10 +2938,6 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
         at_zero = (not report.problem and not report.quota_problem and report.weekly_remaining == 0
                    and reset is not None and reset.tzinfo is not None and reset > now)
         workers_queued = workers_entry_pending()
-        fallback = state["fallback"]
-        if (isinstance(fallback, AccountCodexQuotaFallback) and isinstance(fallback.hold, ScheduledMoveHold)
-                and now < fallback.hold.until):
-            return log
         episodes = state.setdefault("codex_zero", {})
         for label, episode in list(episodes.items()):
             if (datetime.fromisoformat(episode["weekly_reset"]) <= now
@@ -3340,7 +2961,7 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
 
         if not existing_episode:
             assert reset is not None
-            notice = _zero_open_notice(label, report, setting, now, state=state, owner=identity,
+            notice = _zero_open_notice(label, report, setting, now, state=state,
                                       workers_queued=workers_queued)
             if isinstance(notice, WorkersMovedWithoutNotice):
                 return log
@@ -3354,9 +2975,8 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
             log.append(f"quota zero {label}: {rendered.title}" + (f"\n{rendered.body}" if rendered.body else ""))
         episode = episodes[label]
         if (at_zero and existing_episode
-                and isinstance(setting, agent_accounts.CreditsOn) and not workers_queued
-                and isinstance(state["fallback"], NoCodexQuotaFallback)):
-            reconsidered = _zero_open_notice(label, report, setting, now, state=state, owner=identity,
+                and isinstance(setting, agent_accounts.CreditsOn) and not workers_queued):
+            reconsidered = _zero_open_notice(label, report, setting, now, state=state,
                                             workers_queued=False)
             if isinstance(reconsidered, WorkersMovedWithoutNotice):
                 del episodes[label]
@@ -3367,7 +2987,7 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
         if (at_zero and isinstance(setting, agent_accounts.CreditsOff)
                 and (episode["credits"] == "on"
                      or episode.get("credits_off_fallback") == "waiting_for_next_entry" and not workers_queued)):
-            changed = _zero_open_notice(label, report, setting, now, state=state, owner=identity,
+            changed = _zero_open_notice(label, report, setting, now, state=state,
                                        workers_queued=workers_queued)
             assert not isinstance(changed, WorkersMovedWithoutNotice)
             episode["credits"] = "off"
@@ -3378,10 +2998,9 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
             episode["forecast_at"] = stamp
             _ = episode.pop("forecast_phone", None)
             _ = episode.pop("forecast_notice", None)
-            if manual:
-                if episode["phone"] == "due":
-                    episode["notice"] = changed
-                changed = current_notice(changed, queued=workers_queued)
+            if episode["phone"] == "due":
+                episode["notice"] = changed
+            changed = current_notice(changed, queued=workers_queued)
             result = render(changed["id"], **changed["values"])
             log.append(f"quota credits off {label}: {result.posted_body or result.posted_title}")
 
@@ -3392,16 +3011,11 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
                 _zero_destination(label, now, prefer_weekly_room=True, included_only=True),
                 report.weekly_reset or datetime.fromisoformat(episode["weekly_reset"]))
         if episode["phone"] == "due":
-            saved_notice = episode["notice"]
-            if not manual and "wait_until" not in saved_notice["values"]:
-                episode["notice"] = current_notice(saved_notice)
             notice = current_notice(episode["notice"], queued=workers_queued)
-            if notice["id"] != "quota.codex_refused" or (
-                    not workers_queued and isinstance(accounts.pick("codex", now), accounts.NoAccountWithRoom)):
-                rendered = render(notice["id"], **notice["values"])
-                if manual and existing_episode and notice["id"] == "quota.codex_workers_stay":
-                    log.append(f"quota zero {label}: {rendered.title}")
-                pushes.append((QuotaNote(label, rendered), "phone", episode["since"]))
+            rendered = render(notice["id"], **notice["values"])
+            if existing_episode and notice["id"] == "quota.codex_workers_stay":
+                log.append(f"quota zero {label}: {rendered.title}")
+            pushes.append((QuotaNote(label, rendered), "phone", episode["since"]))
         fresh_forecast: ZeroEpisodeNotice | None = None
         if (at_zero and isinstance(selected, CodexHomeReading) and episode["credits"] == "on"
                 and now - datetime.fromisoformat(episode["forecast_at"]) >= timedelta(hours=1)):
@@ -3409,7 +3023,7 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
             current = current_notice(notice, queued=workers_queued)
             rendered = render(current["id"], **current["values"])
             forecast_log = f"quota credits forecast {label}: {rendered.title}\n{rendered.body}"
-            if manual and current["values"]["destination"]:
+            if current["values"]["destination"]:
                 forecast_log += f"\n{current['values']['destination']}"
             log.append(forecast_log)
             episode["forecast_at"] = stamp
@@ -3418,12 +3032,10 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
                 episode["forecast_notice"] = notice
                 fresh_forecast = current
         if episode.get("forecast_phone") == "due" and "forecast_notice" in episode:
-            if not manual:
-                episode["forecast_notice"] = current_notice(episode["forecast_notice"])
-            notice = fresh_forecast if manual and fresh_forecast is not None else current_notice(
+            notice = fresh_forecast if fresh_forecast is not None else current_notice(
                 episode["forecast_notice"], queued=workers_queued)
             rendered = render(notice["id"], **notice["values"])
-            if manual and fresh_forecast is None and notice["values"]["destination"]:
+            if fresh_forecast is None and notice["values"]["destination"]:
                 log.append(f"quota credits forecast {label}: {notice['values']['destination']}")
             pushes.append((QuotaNote(label, rendered), "forecast_phone", episode["since"]))
     for push, field, since in pushes:
@@ -3683,12 +3295,7 @@ def _alert_for_saved_readings(notes: list[AgentNote], now: datetime, selection: 
     with state_file() as state:
         episodes = state["episodes"]
         _ = close_recovered(state, notes, threshold, selection, now, codex_readings)
-        if quota_test_role():
-            back = NoCodexFallbackRestoration()
-            codex_readings = _recover_manual_workers(state, now, codex_readings, journal=workers_pass.journal)
-        else:
-            back = switch_back(state, now, codex_readings, journal=workers_pass.journal)
-            codex_readings = _readings_after_restoration(codex_readings, back)
+        codex_readings = _recover_workers(state, now, codex_readings, journal=workers_pass.journal)
         for note in [*low([note for note in notes if note.tool != "codex"], threshold, now=now),
                      *_low_codex_notes(notes, threshold, codex_readings, now)]:
             name = note.label
@@ -3707,13 +3314,11 @@ def _alert_for_saved_readings(notes: list[AgentNote], now: datetime, selection: 
                 episode["reached_zero"] = True
             if episode.get("push") == "due":
                 push = (claude_next_move_push(note, selection) if note.tool == "claude"
-                        else codex_next_move_push(note, state["fallback"], now, history=workers_history))
+                        else codex_next_move_push(note, now, history=workers_history))
                 if isinstance(push, UserPush):
                     pushes.append(push)
                 else:
                     log.append(f"quota status {name}: {push.text}")
-    if isinstance(back, SwitchBack):
-        log.append(f"switch to claude undone: {back.describe()}")
     expiry_threshold = _claude_expiry_threshold() if _claude_quota_sender() else NoClaudeExpiryThreshold.UNAVAILABLE
     with ThreadPoolExecutor() as pool:
         push_futures = [pool.submit(tell_user, push.rendered) for push in pushes]
@@ -3735,21 +3340,6 @@ def _alert_for_saved_readings(notes: list[AgentNote], now: datetime, selection: 
         log.extend(future.result())
     log.extend(token_alerts(now))
     return log
-
-
-@dataclass
-class CodexQuotaAccountNote:
-    path: Path
-    fields: dict[str, str]
-    label: str
-    tool: str = "codex"
-
-    def get(self, key: str) -> str | None:
-        return self.fields.get(key)
-
-    def get_list(self, key: str) -> tuple[str, ...]:
-        del key
-        return ()
 
 
 def _low_codex_notes(notes: list[AgentNote], threshold: float,
@@ -3786,9 +3376,8 @@ REFUSAL_TIME_UNKNOWN = RefusalTimeUnknown()
 @dataclass(frozen=True)
 class RefusalNoticeDelivery:
     lines: list[str]
-    quota_notice: QuotaNotice
+    push: UserPush
     notice: KnownRefusalNotice
-    failures_to_stamp: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -3877,32 +3466,32 @@ def blocked(notes: list[AgentNote], refusing_account: agent_accounts.RefusingCod
             refused_at: RefusedAt | RefusalTimeUnknown = REFUSAL_TIME_UNKNOWN,
             stopped: StoppedWorker | StoppedWorkerUnknown = STOPPED_WORKER_UNKNOWN,
             ) -> RefusalRecordedAndRouted | RefusalNotHandled:
-    manual = bool(quota_test_role())
+    del notes
+    test_role = quota_test_role()
     now = now or datetime.now(timezone.utc)
     readings = resolve_codex_readings(selection, now=now)
-    routed = _route_refusal(notes, refusing_account, now, readings=readings, window=window, refused_at=refused_at)
+    routed = _route_refusal(refusing_account, now, readings=readings, window=window, refused_at=refused_at)
     if isinstance(routed, RefusalNotHandled):
         return routed
     if not isinstance(stopped, StoppedWorker):
         return RefusalRecordedAndRouted(routed.lines)
     key = (RelayOnceKey(f"quota-refusal:{stopped.worker}:{refused_at.at.astimezone(timezone.utc).isoformat()}")
-           if manual and isinstance(refused_at, RefusedAt) else None)
+           if test_role and isinstance(refused_at, RefusedAt) else None)
     error = relay(f"session:{stopped.session_id}", stopped_worker_relay(stopped.worker, routed.outcome), key)
     prefix = f"quota relay {stopped.worker} -> {stopped.session_id}: "
     if not error:
         return RefusalRecordedAndRouted([f"{prefix}sent", *routed.lines])
-    if manual and error.startswith("QUEUED:"):
+    if test_role and error.startswith("QUEUED:"):
         return RefusalRecordedAndRouted([f"{prefix}{error}", *routed.lines])
     return RefusalNotHandled([f"{prefix}not delivered: {error}", *routed.lines])
 
 
-def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.RefusingCodexAccount,
+def _route_refusal(refusing_account: agent_accounts.RefusingCodexAccount,
                    now: datetime, *, readings: CodexAlertPassReadings, window: refusals.RefusalWindow,
                    refused_at: RefusedAt | RefusalTimeUnknown) -> RoutedRefusal | RefusalNotHandled:
     """Record a provider refusal and apply the current quota policy."""
     from scripts.accounts import accounts
 
-    manual = bool(quota_test_role())
     refusal_time = refused_at.at if isinstance(refused_at, RefusedAt) else now
     _save_codex_readings(readings, now)
     _finish_workers_transitions(now)
@@ -3917,7 +3506,7 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
                 return RoutedRefusal([f"Codex refusal at {home}: unknown account already reported"], outcome)
             notices[home] = UnknownRefusalNotice(kind="unknown")
         text = (f"Codex refused work for quota at {home}; refusing account unknown: "
-                + f"{refusing_account.reason}." + ("" if manual else " Nothing switched to Claude."))
+                + f"{refusing_account.reason}.")
         return RoutedRefusal([text], outcome)
     name = refusing_account.label
     reading = refusals.stored_reading("codex", refusing_account.login, now)
@@ -3938,35 +3527,34 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
         if isinstance(held_window, refusals.ReadingWindow):
             reset = held_window.reset
     refusals.write_refusal(refusals.AccountRefusal("codex", refusing_account.login, window, reset, refusal_time))
-    note = next((note for note in notes if note.tool == "codex"
-                 and (note.get("login") or "").casefold() == refusing_account.login.casefold()),
-                CodexQuotaAccountNote(note_file.note_path(name), {}, name))
     pending_head = workers_entry_pending()
     selected = readings.selected_account
     account_status = ("the outgoing account" if isinstance(selected, agent_accounts.KnownCodexAccount)
                       else "an account whose worker selection is unknown")
     transition_line = ""
     no_room = ""
-    no_codex_destination = False
     source_reset = reset
-    if manual and isinstance(reset, refusals.KnownReset) and reset.at <= now:
+    if isinstance(reset, refusals.KnownReset) and reset.at <= now:
         source_reset = refusals.NoResetKnown()
     next_reset = source_reset
     with state_file() as state:
-        if "pending_switch" in state:
-            _ = _complete_pending_claude_switch(state, state["pending_switch"])
-        current_workers = readings.workers if manual else accounts.role_account("workers")
-        owns_role = (not isinstance(current_workers, NoWorkersHome) and current_workers.home == refusing_account.home
-                     and isinstance(selected, agent_accounts.KnownCodexAccount) and selected.home == refusing_account.home
-                     and selected.login.casefold() == refusing_account.login.casefold()
-                     and not isinstance(readings.workers, NoWorkersHome)
-                     and selected.home == readings.workers.home)
-        if owns_role and not isinstance(readings.workers, NoWorkersHome):
+        workers = readings.workers
+        owns_role = (not isinstance(workers, NoWorkersHome) and workers.home == refusing_account.home
+                     and isinstance(selected, agent_accounts.KnownCodexAccount) and selected.home == workers.home
+                     and selected.login.casefold() == refusing_account.login.casefold())
+        if owns_role and not isinstance(workers, NoWorkersHome):
+            try:
+                mapped = role_map.read_role_map(fresh=True).workers
+                owns_role = mapped == workers.label or (mapped == "default" and workers.home == Path.home() / ".codex")
+            except role_map.RoleMapUnavailable:
+                # The saved reading can outlive a move. Require current ownership before changing the workers role.
+                owns_role = False
+        if owns_role and not isinstance(workers, NoWorkersHome):
             readiness = codex_can_work(selected_codex_report(readings, now), now,
-                                       agent_accounts.codex_credits_setting(readings.workers.label))
+                                       agent_accounts.codex_credits_setting(workers.label))
             entries = moves.read_moves()
-            if manual and pending_head:
-                spare = accounts.pick("codex", now, exclude=frozenset({readings.workers.label}), keep=accounts.NoKeep())
+            if pending_head:
+                spare = accounts.pick("codex", now, exclude=frozenset({workers.label}), keep=accounts.NoKeep())
                 if isinstance(spare, accounts.NoAccountWithRoom):
                     next_reset = _earlier_future_reset(source_reset, spare.earliest_reset, now)
             if (isinstance(source_reset, refusals.KnownReset) and (pending_head
@@ -3984,18 +3572,17 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
             elif pending_head:
                 if isinstance(next_reset, refusals.KnownReset):
                     outcome = WorkersWaitForReset(reset_display(next_reset))
-                return RoutedRefusal([f"workers wait for their queued move; {name} refusal recorded" if manual else
-                                      f"workers next entry is pending; {name} refusal recorded without a fallback move"], outcome)
+                return RoutedRefusal([f"workers wait for their queued move; {name} refusal recorded"], outcome)
             else:
                 if isinstance(readiness, CodexWorkAvailable):
                     line = f"{name} refused work; its allowance or paid credits can still serve workers."
-                    return RoutedRefusal([line if manual else line + " Nothing switched to Claude."], outcome)
-                chosen = accounts.pick("codex", now, exclude=frozenset({readings.workers.label}), keep=accounts.NoKeep())
+                    return RoutedRefusal([line], outcome)
+                chosen = accounts.pick("codex", now, exclude=frozenset({workers.label}), keep=accounts.NoKeep())
                 if isinstance(chosen, accounts.PickedAccount):
                     move_id = uuid.uuid4().hex
                     reason = f"{name} refused ({window_name} limit until {reset_display(reset)})"
                     request: moves.RequestedMove = {"kind": "requested", "scope": "group", "at": stamp, "tool": "codex",
-                        "subject": "workers", "move_id": move_id, "from": readings.workers.label, "to": chosen.label,
+                        "subject": "workers", "move_id": move_id, "from": workers.label, "to": chosen.label,
                         "why": reason, "window": journal_window}
                     if isinstance(reset, refusals.KnownReset):
                         request["reset"] = reset.at.isoformat()
@@ -4007,13 +3594,10 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
                             moves.append_move(moves.FailedMove(kind="failed", at=stamp, tool="codex", subject="workers",
                                 move_id=move_id, reason=str(error)))
                         no_room = f"workers could not move from {name} to {chosen.label}: {error}"
-                        if not manual:
-                            no_room += "; using Claude fallback"
                     else:
                         transition_line = f"workers moved from {name} to {chosen.label}: {reason}"
                         outcome = WorkersMoved(chosen.label)
                 else:
-                    no_codex_destination = True
                     closed = {entry["move_id"] for entry in entries if entry["kind"] == "room again"}
                     pending = any(entry["tool"] == "codex" and entry["subject"] == "workers" and entry["kind"] == "no room"
                                   and entry["move_id"] not in closed for entry in entries)
@@ -4022,13 +3606,11 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
                             move_id=uuid.uuid4().hex, earliest_reset=chosen.earliest_reset.at.isoformat()
                             if isinstance(chosen.earliest_reset, accounts.EarliestReset) else ""))
                     no_room = accounts.no_room_line("codex", chosen)
-                    if manual:
-                        next_reset = _earlier_future_reset(source_reset, chosen.earliest_reset, now)
+                    next_reset = _earlier_future_reset(source_reset, chosen.earliest_reset, now)
                     if _start_no_worker_mode(state, readiness, chosen):
                         outcome = NO_WORKER_MODE_STARTED
         if pending_head and not transition_line:
-            return RoutedRefusal([f"workers wait for their queued move; {name} refusal recorded" if manual else
-                                      f"workers next entry is pending; {name} refusal recorded without a fallback move"], outcome)
+            return RoutedRefusal([f"workers wait for their queued move; {name} refusal recorded"], outcome)
         if transition_line:
             delivery: WorkersTransitionDelivery | RefusalNoticeDelivery = WorkersTransitionDelivery(transition_line)
         else:
@@ -4042,75 +3624,32 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
                       and previous["login"].casefold() == refusing_account.login.casefold()
                       else KnownRefusalNotice(kind="known", login=refusing_account.login, label=name))
             notices[home] = notice
-            if manual:
-                if not owns_role:
-                    log = [f"{name} refused work for quota on {account_status}"]
-                    if "push" not in notice:
-                        notice["push"] = stamp
-                    return RoutedRefusal(log, outcome)
-                log = [no_room] if no_room else []
-                status = "Codex workers are paused." if state.get("no_worker_mode", False) else "The affected work is waiting."
-                if isinstance(next_reset, refusals.KnownReset) and next_reset.at > now:
-                    status += f" Earliest reset {reset_display(next_reset)}."
-                log.append(f"{name} refused work for quota. {status}")
-                if "push" in notice or episode is not None and "refusal_push" in episode:
-                    return RoutedRefusal(log, outcome)
-                from scripts.notify.push_texts import render
+            if not owns_role:
+                log = [f"{name} refused work for quota on {account_status}"]
+                if "push" not in notice:
+                    notice["push"] = stamp
+                return RoutedRefusal(log, outcome)
+            log = [no_room] if no_room else []
+            status = "Codex workers are paused." if state.get("no_worker_mode", False) else "The affected work is waiting."
+            if isinstance(next_reset, refusals.KnownReset) and next_reset.at > now:
+                status += f" Earliest reset {reset_display(next_reset)}."
+            log.append(f"{name} refused work for quota. {status}")
+            if "push" in notice or episode is not None and "refusal_push" in episode:
+                return RoutedRefusal(log, outcome)
+            from scripts.notify.push_texts import render
 
-                push = UserPush(name, render("quota.codex_refused", account=name, outcome=status))
-                delivery = RefusalNoticeDelivery(log, push, notice, ())
-            else:
-                fallback = state["fallback"]
-                try:
-                    already = (not isinstance(fallback, NoCodexQuotaFallback)
-                               and not codex_work(registry_assignments()))
-                except OSError:
-                    already = False
-                log: list[str] = [no_room] if owns_role else []
-                if owns_role and not already:
-                    if episode is not None:
-                        _ = episode.pop("switch_failed", None)
-                    _ = notice.pop("switch_failed", None)
-                    log.append(switch_to_claude(state, note, stamp, refusing_account).log_line())
-                    fallback = state["fallback"]
-                elif owns_role:
-                    log.append(f"{name} refused work for quota; assignments already use Claude")
-                else:
-                    log.append(f"{name} refused work for quota on {account_status}; nothing switched")
-                moved = owns_role and not already and isinstance(fallback, AccountCodexQuotaFallback)
-                failed = None
-                if owns_role:
-                    failed = notice.get("switch_failed") or (episode.get("switch_failed") if episode is not None else None)
-                    push = refusal_push(note, fallback, failed, already)
-                    if isinstance(push, UserPush) and not no_codex_destination:
-                        return RoutedRefusal(log, outcome)
-                else:
-                    text = f"Codex refused work on {name}, {account_status}. Nothing switched to Claude."
-                    status = QuotaStatusNote(name, text)
-                    if "push" not in notice:
-                        log.append(f"quota status {status.name}: {status.text}")
-                        notice["push"] = stamp
-                    return RoutedRefusal(log, outcome)
-                new_failure = owns_role and not already and failed is not None and failed not in notice.get("failure_pushes", [])
-                if not moved and not new_failure and ("push" in notice or episode is not None and "refusal_push" in episode):
-                    return RoutedRefusal(log, outcome)
-                delivery = RefusalNoticeDelivery(log, push, notice, (failed,) if failed is not None else ())
+            push = UserPush(name, render("quota.codex_refused", account=name, outcome=status))
+            delivery = RefusalNoticeDelivery(log, push, notice)
     if isinstance(delivery, WorkersTransitionDelivery):
         return RoutedRefusal([delivery.text], outcome)
     log = delivery.lines
-    quota_notice = delivery.quota_notice
-    if isinstance(quota_notice, QuotaStatusNote):
-        log.append(f"quota status {quota_notice.name}: {quota_notice.text}")
-    else:
-        push_delivery = tell_user(quota_notice.rendered)
-        log.append(f"quota refusal {name} -> user: {_push_outcome(push_delivery)}")
-        if not isinstance(push_delivery, PushSent):
-            return RefusalNotHandled(log) if manual else RoutedRefusal(log, outcome)
+    push_delivery = tell_user(delivery.push.rendered)
+    log.append(f"quota refusal {name} -> user: {_push_outcome(push_delivery)}")
+    if not isinstance(push_delivery, PushSent):
+        return RefusalNotHandled(log)
     with state_file() as state:
         notices = state.setdefault("refusal_notices", {})
         delivery.notice["push"] = stamp
-        if delivery.failures_to_stamp:
-            delivery.notice.setdefault("failure_pushes", []).extend(delivery.failures_to_stamp)
         notices[home] = delivery.notice
         if name in state["episodes"]:
             state["episodes"][name]["refusal_push"] = stamp
@@ -4128,25 +3667,19 @@ def refresh(notes: list[AgentNote], here: str | None, now: datetime | None = Non
     codex_readings = resolve_codex_readings(codex_readings, now=now)
     _save_codex_readings(codex_readings, now)
     threshold = load_config()["threshold_percent"]
-    if quota_test_role():
-        with state_file(check_stop_due=False) as state:
-            closed = close_recovered(state, notes, threshold, selection, now, codex_readings)
-        lines = [f"{name}: alert closed" for name in closed]
-        lines += [f"{note.label}: {percent(note)} left, resets {note.get('resets')}"
-                  for note in notes if note_file.in_use(note)]
-        return [*lines, "notes refreshed; nobody was told"]
-    with state_file() as state:
+    with state_file(check_stop_due=False, announce_mode_change=False) as state:
         mode_before = state.get("no_worker_mode", False)
         closed = close_recovered(state, notes, threshold, selection, now, codex_readings)
-        back = switch_back(state, now, codex_readings)
-        codex_readings = _readings_after_restoration(codex_readings, back)
+        _ = _recover_workers(state, now, codex_readings)
         workers_back = mode_before and not state.get("no_worker_mode", False)
     lines = [f"{name}: alert closed" for name in closed]
-    lines += [f"switch to claude undone: {back.describe()}"] if isinstance(back, SwitchBack) else []
-    lines += _alert_for_saved_readings(notes, now, selection, codex_readings, clock)
     lines += [f"{note.label}: {percent(note)} left, resets {note.get('resets')}"
               for note in notes if note_file.in_use(note)]
-    return [*lines, "notes refreshed; workers-back notice sent" if workers_back else "notes refreshed; nobody was told"]
+    if not workers_back:
+        return [*lines, "notes refreshed; nobody was told"]
+    notice_started = _broadcast_worker_mode(False, stop_on_entry=False)
+    return [*lines, "notes refreshed; workers-back notice sent" if notice_started else
+            "notes refreshed; workers-back notice could not start"]
 
 
 def current_session() -> str | None:
@@ -4169,36 +3702,31 @@ def current_session() -> str | None:
     return None
 
 
-def notice(here: Callable[[], str | None] = current_session) -> str | None:
-    """The switches OWNER's user has not been shown, now marked seen; None when none are due here.
-
-    It runs on every prompt of every session in /etc/nixos, so the session lookup,
-    which walks the process tree, comes after a read of the state without its lock.
-    """
-    try:
-        if not cast(State, json.loads(STATE.read_text(encoding="utf-8"))).get("unseen"):
-            return None
-    except (OSError, ValueError):
-        return None
-    if here() != OWNER:
-        return None
-    with state_file() as state:
-        return " ".join(state.pop("unseen", [])) or None
+class ConsoleMoveArguments(argparse.Namespace):
+    log: Path = Path()
+    label: str = ""
 
 
-def main() -> None:
-    match sys.argv[1:2]:
-        case ["notice"] if len(sys.argv) == 2:
-            if text := notice():
-                print(json.dumps({"systemMessage": text, "hookSpecificOutput": {
-                    "hookEventName": "UserPromptSubmit",
-                    "additionalContext": f"The user was just shown this quota notice: {text} Mention it to them in "
-                                         + "one line before anything else this turn; the gap it leaves is theirs "
-                                         + "to address.",
-                }}))
-        case _:
-            sys.exit(f"usage: {Path(__file__).name} notice")
+@role_map.role_map_command
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser()
+    command = parser.add_subparsers(required=True).add_parser("console-group-move")
+    _ = command.add_argument("--log", type=Path, required=True)
+    _ = command.add_argument("--requester", default="", help=argparse.SUPPRESS)
+    _ = command.add_argument("group", choices=("workers",))
+    _ = command.add_argument("label")
+    options = parser.parse_args(argv, namespace=ConsoleMoveArguments())
+    label = note_file.canonical_label(options.label)
+    with (options.log.open("a", encoding="utf-8") as output,
+          redirect_stdout(output), redirect_stderr(output)):
+        try:
+            move_workers_now(label, initiator=f"nate: {moves.MoveInitiator.CONSOLE.value}")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(error, file=sys.stderr)
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main(sys.argv[1:]))
+

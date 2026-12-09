@@ -241,7 +241,8 @@ class ProducerQuestionTests(RegistrationFixture):
         runner = staff.snapshot().by_id(self.owner_id)
         assert runner is not None
         settings = self.root / "config" / "review_links.conf"
-        _ = write_config_fixture(settings, f"unrouted_alert_recipient={runner.name}\n")
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, runner.id)
+        _ = write_config_fixture(settings, "unrouted_alert_recipient=unrouted-alerts\n")
         self.file_question()
         status = change_page.DeliveryStatus(self.root / "links")
         browser = change_page.ReviewBrowser("producer-test", kind="questions")

@@ -1,7 +1,8 @@
 """Test AWS CLI error codes and the prices that the AWS page shows."""
 import ast
 from collections.abc import Sequence
-from contextlib import redirect_stderr
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -13,12 +14,13 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from types import SimpleNamespace
 from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.alerts import switch
-from scripts.aws_target import aws_target, ledger, plan_identity, price_days, run_cost, spot_table
+from scripts.alerts import active, switch
+from scripts.aws_target import aws_target, aws_trial, deploy, key_refusal, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
@@ -28,6 +30,43 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.fixture_conf_keys import python_key_reads
 
+
+
+class GateLockReportTests(CostFixture):
+    def test_cli_reports_median_and_p90_from_the_requested_hours(self) -> None:
+        now = 100_000
+        field = ledger.GATE_COST_LEDGER_LOCKS_FIELD
+        rows: list[dict[str, object]] = [
+            {'time': now - 7200, field: [{'step': 'prepare_gate_booking', 'wait_s': 100, 'hold_s': 100}]}]
+        rows.extend(
+            {'time': now - 1800, field: [{'step': 'prepare_gate_booking', 'wait_s': number, 'hold_s': number * 2}]}
+            for number in range(1, 11))
+        rows.extend((
+            {'time': now, field: [{'step': 'prepare_gate_launch', 'wait_s': 0, 'hold_s': 0.5},
+                                  {'step': 'prepare_gate_launch', 'wait_s': 'nan', 'hold_s': 1}]},
+            {'time': now + 1, field: [{'step': 'prepare_gate_launch', 'wait_s': 100, 'hold_s': 100}]},
+            {'time': now - 1, field: [{'step': 'reserve_gate', 'wait_s': 1, 'hold_s': 2}]},
+            {'time': now - 1, 'local_steps': [{'name': 'gate_owner'}]},
+        ))
+        journal = ledger.CostLedger(self.state).launch_history_path
+        _ = journal.write_text(''.join(json.dumps(row) + '\n' for row in rows) + '{incomplete')
+        args = ['aws_target.py', 'gate-lock-timings', '--directory', str(self.state), '--hours', '0.5']
+        with (mock.patch.object(sys, 'argv', args), mock.patch.object(aws_target, 'time', SimpleNamespace(time=lambda: now)),
+              mock.patch.object(subprocess, 'run', side_effect=AssertionError('No external command')),
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(aws_target.main(), 0)
+        header, booking, launch, old_reserve = output.getvalue().splitlines()
+        self.assertIn('Wait p90 (s)', header)
+        self.assertIn('Hold median (s)', header)
+        self.assertEqual(booking.split(), ['prepare_gate_booking', '10', '5.500000', '9.000000', '11.000000', '18.000000'])
+        self.assertEqual(launch.split(), ['prepare_gate_launch', '1', '0.000000', '0.000000', '0.500000', '0.500000'])
+        self.assertEqual(old_reserve.split(), ['reserve_gate', '1', '1.000000', '1.000000', '2.000000', '2.000000'])
+
+    def test_cli_reports_an_empty_window(self) -> None:
+        args = ['aws_target.py', 'gate-lock-timings', '--directory', str(self.state)]
+        with mock.patch.object(sys, 'argv', args), redirect_stdout(StringIO()) as output:
+            self.assertEqual(aws_target.main(), 0)
+        self.assertEqual(output.getvalue(), 'No cost-ledger lock samples in the last 24 hours.\n')
 
 
 class ConfigNumberReaderTests(unittest.TestCase):
@@ -297,6 +336,203 @@ class HoursGapPolicyTests(CostFixture):
         notice.assert_not_called()
         self.assertIn('AWS bill settlement unavailable', errors.getvalue())
         self.assertIn('cost_explorer_unchanged_reads', errors.getvalue())
+
+
+class CpuGateImageAlertTests(AwsSettingsFixture):
+    now: int = 1000
+    reads: list[str] = []
+    images: dict[str, str] = {}
+    description: str = ''
+    notices: list[tuple[str, str, float, bool]] = []
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.reads = []
+        self.images = {'us-east-2': 'available', 'eu-west-1': 'pending'}
+        self.notices = []
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            'XDG_STATE_HOME': str(self.root / 'xdg-state')})))
+        self.configure_gate('regions=us-east-2 eu-west-1\npackages=git jq')
+        self.configure('cpu_gate_image_check_interval_s=10\ncpu_gate_image_alert_repeat_s=30')
+        revision = 'fixture-revision'
+        _ = self.enterContext(mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value=revision))
+        self.description = deploy.cpu_gate_image_description({'revision': revision, 'packages': ['git', 'jq']})
+        _ = self.enterContext(mock.patch.object(aws_target, 'send_bob', side_effect=self.keep_notice))
+
+    def keep_notice(self, sender: str, message: str, timeout: float, *, urgent: bool = False) -> bool:
+        self.notices.append((sender, message, timeout, urgent))
+        return True
+
+    def execute(self, arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
+                check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        del capture_output, text, timeout, check
+        region = arguments[4]
+        self.assertEqual(list(arguments[:9]), ['aws', '--profile', 'build-scaler', '--region', region,
+                                               'ec2', 'describe-images', '--owners', 'self'])
+        self.assertEqual(list(arguments[9:]), ['--filters', f'Name=description,Values={self.description}',
+                                               '--output', 'json'])
+        self.assertEqual((env or {}).get('AWS_MAX_ATTEMPTS'), '1')
+        self.reads.append(region)
+        state = self.images[region]
+        if state == 'failed':
+            return subprocess.CompletedProcess(arguments, 1, '',
+                'An error occurred (UnauthorizedOperation) when calling the DescribeImages operation: '
+                + 'Account 123456789012 cannot describe ami-deadbeef')
+        return subprocess.CompletedProcess(arguments, 0, json.dumps({'Images': [
+            {'Description': self.description, 'State': state},
+            {'Description': 'old tools', 'State': 'available'},
+        ]}), '')
+
+    def tick(self, elapsed: int = 0) -> None:
+        self.now += elapsed
+        aws_target.cpu_gate_image_alert_tick(self.settings, self.state, execute=self.execute, clock=lambda: self.now)
+
+    def test_missing_image_alert_waits_for_configured_check_and_repeat_intervals(self) -> None:
+        self.tick()
+        message = ('RED ALERT: CPU gate images are unavailable.\n'
+                   'eu-west-1: no available image for the live package list.\n'
+                   'Gate boxes download their tools at each start. Run the CPU gate image step.')
+        notice = ('AWS CPU gate image check', message, 120, True)
+        self.assertCountEqual(self.reads, self.images)
+        self.assertEqual(self.notices, [notice])
+        number = aws_target.CPU_GATE_IMAGE_ALERT
+        self.assertEqual(active.active()[number], active.ActiveAlert(
+            happened='eu-west-1: no available image for the live package list', since=self.now,
+            action='Run the CPU gate image step.', notice=message, sent_to='bob',
+            clears='All gate regions have current images.'))
+        self.tick(9)
+        self.assertEqual(len(self.reads), 2)
+        self.tick(1)
+        self.assertEqual(len(self.reads), 4)
+        self.assertEqual(self.notices, [notice])
+        self.tick(20)
+        self.assertEqual(self.notices, [notice, notice])
+        self.assertEqual(active.active()[number].since, self.now - 30)
+
+    def test_recovery_sends_one_plain_message(self) -> None:
+        self.tick()
+        self.notices.clear()
+        self.images['eu-west-1'] = 'available'
+        self.tick(10)
+        self.assertEqual(active.active(), {})
+        self.tick(10)
+        self.assertEqual(self.notices, [('AWS CPU gate image check',
+            'CPU gate images are in all 2 gate regions again.', 120, False)])
+
+    def test_repeat_is_due_between_image_checks(self) -> None:
+        self.configure('cpu_gate_image_alert_repeat_s=13')
+        self.configure_targets('enabled.claude-aws=on')
+        self.tick()
+        self.tick(10)
+        self.tick(2)
+        self.assertEqual(len(self.reads), 4)
+        self.assertEqual(len(self.notices), 1)
+
+        with mock.patch.object(subprocess, 'Popen') as start:
+            aws_target.start_cpu_gate_image_check(self.settings, self.state, self.now)
+            start.assert_not_called()
+            aws_target.start_cpu_gate_image_check(self.settings, self.state, self.now + 2)
+            start.assert_called_once()
+        self.tick(2)
+
+        self.assertEqual(len(self.reads), 4)
+        self.assertEqual(self.notices, [self.notices[0]] * 2)
+        self.assertEqual(aws_target.read_cpu_gate_image_alert_state(
+            self.state / aws_target.CPU_GATE_IMAGE_ALERT_STATE).get('last_send'), self.now)
+
+    def test_read_failure_alert_has_a_redacted_reason(self) -> None:
+        self.images['eu-west-1'] = 'failed'
+        self.tick()
+        self.assertEqual(len(self.notices), 1)
+        _, message, _, urgent = self.notices[0]
+        self.assertTrue(urgent)
+        self.assertIn('eu-west-1: read failed (An error occurred (UnauthorizedOperation)', message)
+        self.assertTrue(message.splitlines()[1].endswith(').'))
+        self.assertNotIn('ami-deadbeef', message)
+        self.assertNotIn('123456789012', message)
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].notice, message)
+
+    def test_key_refusal_stops_queued_reads_and_preserves_the_last_result(self) -> None:
+        self.tick()
+        self.reads.clear()
+        self.notices.clear()
+        self.images['eu-west-1'] = 'available'
+        path = self.state / aws_target.CPU_GATE_IMAGE_ALERT_STATE
+        previous_state = aws_target.read_cpu_gate_image_alert_state(path)
+        previous_alert = active.active()[aws_target.CPU_GATE_IMAGE_ALERT]
+        self.now += 10
+
+        def refuse_after_read(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
+                              check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            result = self.execute(arguments, capture_output=capture_output, text=text, timeout=timeout,
+                                  check=check, env=env)
+            key_refusal.write(self.state, key_refusal.KeyRefused('AuthFailure', self.now, off_seen=False))
+            return result
+
+        with mock.patch.object(aws_target, 'ThreadPoolExecutor', return_value=ThreadPoolExecutor(max_workers=1)):
+            aws_target.cpu_gate_image_alert_tick(self.settings, self.state, execute=refuse_after_read,
+                                                 clock=lambda: self.now)
+        self.assertEqual(self.reads, ['us-east-2'])
+        self.assertEqual(aws_target.read_cpu_gate_image_alert_state(path), previous_state)
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT], previous_alert)
+        self.assertEqual(self.notices, [])
+
+    def test_switch_off_silences_the_alert(self) -> None:
+        _ = (self.root / 'alerts.conf').write_text(f'off={aws_target.CPU_GATE_IMAGE_ALERT}\n')
+        self.tick()
+        self.assertCountEqual(self.reads, self.images)
+        self.assertEqual(self.notices, [])
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].sent_to, '—')
+        self.images['eu-west-1'] = 'available'
+        self.tick(10)
+        self.assertEqual(active.active(), {})
+        self.assertEqual(self.notices, [])
+
+    def test_muted_recovery_resets_the_repeat_deadline(self) -> None:
+        self.tick()
+        alert_config = self.root / 'alerts.conf'
+        _ = alert_config.write_text(f'off={aws_target.CPU_GATE_IMAGE_ALERT}\n')
+        self.images['eu-west-1'] = 'available'
+        self.tick(10)
+        self.assertEqual(len(self.notices), 1)
+        self.assertEqual(active.active(), {})
+        self.assertNotIn('last_send', aws_target.read_cpu_gate_image_alert_state(
+            self.state / aws_target.CPU_GATE_IMAGE_ALERT_STATE))
+
+        _ = alert_config.write_text('off=none\n')
+        self.images['eu-west-1'] = 'pending'
+        self.tick(10)
+        self.assertEqual(self.notices, [self.notices[0]] * 2)
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].since, self.now)
+
+    def test_controller_tick_starts_the_check_when_due(self) -> None:
+        self.configure_targets('enabled.claude-aws=on')
+        with (mock.patch.object(aws_target.AccountRefresh, 'tick'),
+              mock.patch.object(subprocess, 'Popen') as start):
+            self.assertEqual(aws_target.controller_tick(self.settings, self.state, clock=lambda: self.now), 0)
+            self.tick()
+            self.assertEqual(aws_target.controller_tick(self.settings, self.state, clock=lambda: self.now), 0)
+        start.assert_called_once_with([sys.executable, str(Path(aws_target.__file__).resolve()), 'cpu-gate-image-check',
+                                       '--settings', str(self.settings), '--directory', str(self.state)],
+                                      stdin=subprocess.DEVNULL, start_new_session=True)
+
+    def test_controller_starts_image_check_before_account_refresh_times_out(self) -> None:
+        self.configure_targets('enabled.claude-aws=on')
+        calls: list[str] = []
+
+        def start(*_args: object, **_kwargs: object) -> None:
+            calls.append('start')
+
+        def timeout() -> None:
+            calls.append('refresh')
+            raise subprocess.TimeoutExpired('fixture refresh', 45)
+
+        with (mock.patch.object(subprocess, 'Popen', side_effect=start),
+              mock.patch.object(aws_target.AccountRefresh, 'tick', side_effect=timeout),
+              redirect_stderr(StringIO())):
+            self.assertEqual(aws_target.controller_tick(self.settings, self.state, clock=lambda: self.now), 1)
+        self.assertEqual(calls, ['start', 'refresh'])
 
 
 class SpotPlacementTests(CostFixture):

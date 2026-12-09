@@ -47,7 +47,7 @@ These model settings do not set the number of style units or tickets.
 
 The switch is rejected if any row in the target family set is invalid.
 
-After migration, the command writes the role profiles in `[roles]`.
+After migration, the command writes `role[.instance].model` in `[roles]`.
 It uses each role's configured pair for the target family.
 It keeps a role and reports it if the role lacks a target pair.
 
@@ -63,7 +63,7 @@ After migration, a bare family name also switches role profiles with a configure
 The sweep keeps each role that lacks a target pair and prints a `# kept …` line after the switch line, for example:
 
 ```text
-# kept [roles] unit on claude: no codex pair for production.director
+# kept [roles] unit.model on claude: no codex pair for production.director
 ```
 
 On success it prints `# switched every function to <family>` followed by the no-argument status output (rows in `task | family | word | agent | effort | tier` form) and the usage block. Render the `# switched …` line as plain text first, then the rows per the Status rules above.
@@ -112,8 +112,9 @@ Render the receipt as plain text, then render the function's rows and usage as d
 
 Writes `codex_service_tier` (or `codex_service_tier.<subtask>`, which beats it) in `[<function>.options]`, for every function with a codex set, one function, or one row. `inherit` deletes the key: a row then follows its function, a function `~/.codex/config.toml`. A wider level clears the row keys beneath it. Claude rows never take a tier — Claude fast mode bills extra usage — so a tier on a function running claude is stored dormant.
 
-After migration, the command writes `[role_service_tiers]` for tasks that the role tables resolve.
-Then `direct.test fast` sets `worker.test=fast`, and `direct.test inherit` removes `worker.test` so the pass follows the worker tier.
+After migration, the command writes `role[.instance].service_tier` in `[roles]`.
+`direct.test fast` sets `worker.test.service_tier=fast`.
+`direct.test inherit` removes that row so the pass follows `worker.service_tier`.
 
 It prints a `# set …` or `# cleared …` line, then `/default_models <function>` output for a function or row, or no-argument status output for every function. Render the `#` line as plain text first, then the rows per the Status rules above.
 
@@ -142,5 +143,5 @@ A family switch within the active family keeps the role's agent and effort.
 A change to another family uses its configured pair or names the role row to edit.
 An agent change within the active family keeps the role's effort.
 An agent change across families uses the target pair's effort when available and the role's effort otherwise.
-Tier edits for tasks with role profiles write `[role_service_tiers]`.
+Role tier edits write `.service_tier` rows in `[roles]`.
 Use `/set_model` to preview a group or change a named profile.

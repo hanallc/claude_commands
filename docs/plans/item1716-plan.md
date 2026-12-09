@@ -119,52 +119,25 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 1 supplies generation checks and owns the preceding changes to `staff.py`.
 
-#### Work Order
+#### As-built
 
-**Goal:** Keep a member’s explicit profile when its name or parent changes.
-
-**Test roles.** Two showrunners, namesake units, two retired units with different profiles, a producer and workers.
-
-**Spec:**
-
-1. Resolve old and new keys from staff IDs, parents and unencoded names. Use wednesday phase 1’s component encoder. Check destination ownership and row absence before either write. Preserve worker ID keys and inherited defaults.
-2. Extend the existing rename transaction. Rename a showrunner row and its qualified child keys in the same registry publication. Use the normal `agents rename OLD NEW` command. Preserve existing rename eligibility and unrelated namesakes.
-3. Protect local and peer reparenting in the authoritative `staff.move` transaction. Make `transfer_unit.py apply` and `verify` recover the same operation. In `staff.change_director`, enumerate the director and every child director that changes parent from one owner snapshot. Include retained units when the showrunner has no override. Preserve the existing demotion eligibility checks and worker parents.
-4. Before either store changes, journal the operation ID and expected staff and registry revisions. For each affected ID, save its generation, old and new role, parent, encoded keys, and exact row values or absence. Validate every destination and the full child set before publication. Use the existing staff write alone when the full set requires no registry edit.
-5. Fence profile reads and conflicting writes for all affected IDs and keys. Return pending for those reads. Publish all row moves in one conditional commit. Record that commit. Apply the saved staff changes in one conditional transaction. Release the fence only when both stores agree for every member. Keep network waits outside filesystem locks.
-6. Recover an open receipt before name lookup, an already-moved check, a transfer notice or tab placement. Use the existing keyed notice once. On collision or conflicting edit, preserve the operator’s rows and report the affected IDs.
-7. Link the demotion journal to the owner receipt before conversion. On restore, use the saved member set and exact inverse changes, including absent overrides. Complete or recover one inverse transaction before relaunch. Replace the separate per-child restore loop. Check the recorded post-demotion state before reversing it. Preserve later edits on conflict. For an older journal, recover only from proven staff IDs and row ownership.
-8. Run `agents rename 'ops#1=on' 'ops=2#on'`. Verify the old encoded showrunner and child keys disappear on disk. Resolve the new keys in a fresh process. Keep a literal percent-escape namesake separate.
-9. Interrupt `transfer_unit.py apply GIVING UNIT RECEIVING` after registry publication and after the parent write. Retry through `apply` and `verify`. Require the new parent key, original triple, one live unit and one notice. Prove the next launch follows the destination row. Test a destination collision, a foreign namesake and the existing parent-only case.
-10. Demote a showrunner with no override and two eligible retired units with different qualified triples. Use the normal demotion command. In the restore case, fail the unit restart and run the printed restore command. In each direction, interrupt after registry publication and after the staff write, before receipt completion. Check pending reads before recovery. Retry twice. From a fresh process, resolve both children by staff ID. Require the expected parents, original triples and no stale keys. Preserve a foreign namesake and the workers’ parents. Reject a collision on the second child before moving either child.
-11. Keep these refusals. Each protects a saved operation.
-    - `run rename on <machine>`: a showrunner rename runs on the document host, for the document checks and log cleanup. A unit rename runs on the worktree host, for the folders and branch.
-    - `restore is pending`: a demotion does not start while a restore journal is open.
-    - `ambiguous profile`: a registry row stays in place until its owner is known.
-    - `multiple pending renames`: recovery does not select one of two open receipts.
-    A resume, restart or native session change is never refused during an open receipt.
-12. Two races stay open after this phase. A launch during a rename publication can read the role default; wednesday phase 5 closes it with the launch read of the named row. A `set_model` write on the Mac during a rename can leave a second row; Phase 8 closes it when it rejects stale writes against earlier revisions.
+- `agents rename OLD NEW` (`scripts/agents/shutdown.py`) moves a showrunner row and its qualified child keys in one registry publication. Keys come from staff IDs, parents and unencoded names through wednesday phase 1's component encoder. Worker ID keys, inherited defaults and literal percent-escape namesakes stay unchanged.
+- `staff.move`, `staff.change_director` and `transfer_unit.py apply`/`verify` journal one operation (ID, expected staff and registry revisions, and each member's generation, roles, parent, keys and exact rows). They fence profile reads for affected IDs (reads return pending), publish all row moves in one conditional commit, and then apply the staff change in one conditional transaction.
+- `change_director` takes the route from the destination name. A live director converted to an `i1716-` name goes through `_profile_edit`.
+- Recovery reads an open receipt before name lookup, the already-moved check, the transfer notice and tab placement. The keyed transfer notice is sent once.
+- `demote_showrunner.py` links its journal to the owner receipt. Restore applies the saved member set and exact inverse changes in one transaction before relaunch.
+- A receipt on disk with notice `started` is unreadable (test roles only).
+- Kept refusals: `run rename on <machine>`, `restore is pending`, `ambiguous profile`, `multiple pending renames`.
 
 **Files:**
+- `scripts/agents/shutdown.py`, `commands/agents.md`, `scripts/agents/test_shutdown_cli.py` — rename entry, usage and regressions.
+- `scripts/production/staff.py`, `scripts/lib/models_registry.py` — owner transaction, receipt and profile-read fence.
+- `scripts/production/transfer_unit.py`, `scripts/production/test_transfer_unit.py` — transfer retry, notice and next-launch regressions.
+- `scripts/production/demote_showrunner.py`, `scripts/production/test_demote_showrunner.py` — demotion and restoration through the saved group receipt.
 
-- `scripts/agents/shutdown.py` — impl owns rename recovery and encoded name selection.
-- `commands/agents.md` — impl owns rename usage.
-- `scripts/agents/test_shutdown_cli.py` — impl owns public rename regressions.
-- `scripts/production/staff.py` — test owns the owner-side parent transaction and its recovery receipt.
-- `scripts/lib/models_registry.py` — test owns the profile-read fence during ownership changes.
-- `scripts/production/transfer_unit.py` — test owns transfer retry, notice and tab reconciliation.
-- `scripts/production/test_transfer_unit.py` — test owns interrupted transfer and next-launch regressions.
-- `scripts/production/demote_showrunner.py` — test owns conversion and restoration through the saved group receipt.
-- `scripts/production/test_demote_showrunner.py` — test owns interrupted demotion and restoration with retained children.
-
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/agents/shutdown.py`. Own the rename entry, documentation and CLI tests.
-- `test` — opens as impl. Own the staff transaction, profile-read fence, transfer, demotion, restoration and their tests.
-
-**Constraints from prior phases:** Use wednesday phase 1’s conditional encoded-row edit and pugsley phase 1’s verified owner generation. Preserve the existing keyed notice and running unit. These are on `familyplan-worktree` before this phase starts: wednesday phase 1 and pugsley phase 1.
-
-**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.agents.test_shutdown_cli scripts.production.test_transfer_unit scripts.production.test_demote_showrunner` and the affected gate. Require each saved triple under its expected key after each retry. Verify both retained children after demotion and restoration. Check zero stale rows, unchanged neighbors and one transfer notice. Test named and inherited units, worker ID keys and a refused producer rename. A failed rename must preserve the original profile.
+**Binds later work:**
+- A launch during a rename publication can read the role default; wednesday phase 5 closes it with the launch read of the named row.
+- A `set_model` write on the Mac during a rename can leave a second row; Phase 8 closes it when it rejects stale writes.
 
 ### Phase 3 — Read since the last compaction  · status: done
 
@@ -199,53 +172,32 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 
 **Ruled out:** A fourth design repair round; the seven open form defects belong to the endpoint work.
 
-### Phase 5 — Connect the Accounts move endpoint  · status: todo
+### Phase 5 — Connect the Accounts move endpoint  · status: done
 
 **Depends on:** Phase 4
 **Waits for:** gomez phase 2 on `familyplan-worktree`.
 
 gomez phase 2 supplies the shared controller. Phase 4 supplies the form, its request fields and its tests.
 
-#### Work Order
+#### As-built
 
-**Goal:** Submit all move actions through the normal Accounts HTTP endpoint.
-
-**Test roles.** Unit director and worker with a member override in two private HTTP deployments.
-
-**Spec:**
-
-1. Wire preview and submit to the gomez phase 2 controller in `serve.py:4246,4296`. Accept account, profile, combined and explicit `remove_override` actions through the Phase 4 form. Preserve current account scheduling and clear-next-move fields.
-   Serve the member, account and profile data through the normal Accounts GET in place of the private fixture adapter (`accounts_page.py:2800`; `serve.py:1899` serves cached HTML). Refresh the data after each submit. Add a selector for a named ad hoc profile such as `reviewer.layout`; the form renders only `designer` and `reviewer` now (`accounts_page.py:2156`).
-2. Validate the action before mutation. For a continuing member, require its ID, preview ID and original request ID. For a named ad hoc profile, use its exact role key and the same request IDs. Allow an idle ad hoc profile to resolve without a staff row. Reject profile or account fields on removal. Return the inherited source, desired and actual values, revision and operation ID.
-   The registry revision is an opaque digest (`ConfigurationSources.revision` is SHA-256), but the form orders integer revisions (`accounts_page.py:3256`). Give the published revision its own type and compare it for equality only. A newer server snapshot supersedes a saved receipt.
-3. Use native proof to clear a continuing member’s pending move. A saved ad hoc profile applies to the next fresh job. Test a stale preview, delayed proof and retry through HTTP.
-   Give the form three submit outcomes: a stale preview that the server did not admit (refuse and clear the preview; `accounts_page.py:3441` now keeps the draft), an admitted request whose reply was lost (retry with the same preview ID and request ID), and a saved result. After a reload, restore pending and earlier results from the authoritative record; `accounts_page.py:2813` seeds receipts once now. Test the two-host integration in isolated deployments. Use a private copy of the published schema for the HTTP proof.
-4. Remove an override through HTTP. Restart the reader and verify the row is absent. Change the role default and verify the next launch inherits it. Confirm an account schedule and another member’s override survive.
-5. Before any build, show Nate a mockup of the changed Accounts page and wait for his approval; this phase changes the live page. The form has one way to add an override and one way to remove one, and one submit label (Move, never Save and Move). Use simple words in place of Eligible, Ineligible, Source key, Revision and Operation. New buttons and selects use the existing page classes. Give `DocumentJobSessions`, `DocumentJobDisplay`, `NextJobProfileRevision`, `_document_role_row` and `_split_document_models` a caller through the Accounts GET, or remove them.
-6. Fix the seven form defects moved from Phase 4 before other form work: Add override label 7 px (9 px floor); the mobile Change and Remove group 6 px right of its row; "The peer is stale" names no unit and no reason; "MOVE TO" in all caps; "Override for" without its colon; the Cancel outline at 1.38:1 (3:1 floor); a proved receipt calls the original account "Current" (use "Before move"; keep "Current" in the preview). First write one table row per control and state (Change, the open member picker and the combined move included). Check each row against every design rule at 1400 × 900 and 390 × 844 and record the measurement or exact words. Remove the process history that Phase 4 left: the adapter comment at `accounts_page.py:2799` and the finding-id prefixes in the `test_accounts_page.py` check messages.
-
-7. Before Phase 6 starts, rename the private design fixture variable `HELD_DESIGN_TEST_ROOT` (`design_roles.py:48`, `codex_hooks.py:1369`) to a name that states its role, and update its tests.
-8. Test that the Accounts page shows the anomaly when a test pin cleanup fails. gomez phase 2 owns the CLI and controller tests.
+- `scripts/review_links/serve.py` sends Accounts JSON preview and submit to the shared controller. The normal Accounts GET serves member, account and named profile data for test roles; the live page keeps its account-only form.
+- `scripts/review_links/console.py` validates each action before mutation: member ID, preview ID and original request ID, the exact role key for a named profile, and no profile or account fields on removal. The published revision is an opaque digest, compared for equality only. Preview and submit have their own request types and share one receipt encoder with the controller.
+- A continuing member's move stays pending until native proof. A combined worker move also waits for the authority to confirm completion. A same-family profile edit publishes its request record in the same commit, so a second listener restores the original operation.
+- After a reload, the form keeps pending moves, Retry removal for a named profile, and a pending worker's destination account.
+- Removing an override makes the next launch use the role default; another member's override and the account schedule stay.
+- The private design fixture variable is `HELD_DESIGN_FIXTURE_STATE_ROOT`.
+- Accounts shows a failed test pin cleanup and its retry command; a successful retry clears it.
 
 **Files:**
+- `scripts/review_links/serve.py`, `scripts/review_links/console.py`, `scripts/review_links/accounts_page.py` — endpoint, validation and form state.
+- `scripts/agents/set_model.py`, `scripts/accounts/accounts.py` — test-member move proof and cleanup log.
+- `scripts/astra/design_roles.py`, `scripts/hooks/codex_hooks.py` — fixture variable.
+- `scripts/review_links/test_serve.py`, `scripts/review_links/test_accounts_page.py`, `scripts/hooks/test_codex_hooks.py` — regressions.
 
-- `scripts/review_links/serve.py` — impl owns routing and field validation.
-- `scripts/review_links/console.py` — impl owns actual and desired state.
-- `scripts/review_links/accounts_page.py` — impl owns the form controls, styles and receipt words.
-- `scripts/review_links/test_accounts_page.py` — test owns shared form and receipt assertions.
-- `scripts/review_links/test_serve.py` — test owns HTTP integration regressions.
-- `docs/as-built/accounts.md` — impl owns the as-built lines for the page options when the form goes live.
-- `scripts/astra/design_roles.py`, `scripts/hooks/codex_hooks.py`, `scripts/hooks/test_codex_hooks.py` — test owns the fixture variable rename.
-
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/review_links/serve.py`. Own endpoint and console integration.
-- `test` — opens as impl. Own the browser checks, control table, and HTTP regression tests.
-
-**Constraints from prior phases:** Use the controller from gomez phase 2 and the shared form from Phase 4. Their request and proof fields form the integration boundary. These are on `familyplan-worktree` before this phase starts: gomez phase 2.
-Phase 4 renders the job rows from the legacy `assignments` and `design_roles` sections (`accounts_page.py:2159`); Phase 8 removes that read. `test_accounts_page.py` imports `assert_shared_switches` from `scripts/review_links/setting_controls_test_support.py`.
-
-**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Exercise every target and the existing account-only submission through HTTP. Test the normal Accounts GET with and without the move controls. Test failed, unconfirmed and proved rows after a reload, including proof for the wrong account, profile or revision. Test an intervening registry edit after a next-job save and after override removal. Test an idle named profile through Accounts and the CLI, and verify that a running job keeps its original profile. Recheck the full control table on one revision through the private HTTP deployments, with evidence for every row. Before any form change, shoot the live Accounts card and move dialog on the phase start revision as the baseline for existing account controls. Name the location of the control table and shots in the checkpoint notice; Phase 6 uses that table.
+**Binds later work:**
+- Phase 10 builds the move form and adds the request record to the family-switch path.
+- The control table and before shots are in the phase 5 run folder (`control_table.md`, `mockup/`).
 
 ### Phase 6 — Run the six-role acceptance pilot  · status: todo
 
@@ -350,6 +302,7 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes
 6. Remove completed profile operation receipts from the `staff.json-profiles` folder and the demotion journals they link. Keep open receipts. Test that recovery still finds an open receipt after the cleanup.
 7. Reject a `set_model` write on the Mac whose base revision is earlier than a rename publication. Test a rename and a Mac `set_model` edit on the same row, and require one row.
 8. Deploy only the reader, callers and generated instructions. Compare the live hashes immediately before and after deployment on each machine. Preserve the current profiles and any later valid publication. Use only test staff for live probes. If a probe fails, restore the compatible executable against the migrated configuration. Verify pugsley phase 5’s two cutover receipts before deployment. Preserve its completed job evidence. Repeat the edit and completion hook checks in private fixtures.
+9. Refuse to start while the role configuration publication lists any host in `pending_hosts`. Today the 6b publication lists the Mac. Test the refusal with a pending host and the start with none.
 
 **Files:**
 
@@ -477,6 +430,31 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.lib.test_models_registry scripts.lib.test_models_registry_fixture scripts.agents.test_models_conf_publish scripts.direct.test_assign_claude_effort` and the affected gate. Run `bash scripts/agents/test_models_config.sh` with private homes. Repeat the wednesday phase 5 launch, pacer and named pin checks with the strict reader. Run the hold-history, hold-wait and token-wait tests. Verify newly recorded task keys through the public recorder. Exercise both CLI entry points and generated help. Run `git grep` across the entire tracked tree for retired sections, task literals, constructed prefixes and command examples. Classify each match, including matches outside this file list. Require zero active old-form writers, readers, instructions or positive fixtures. Keep refusal examples and historical evidence identifiable. Verify both host receipts and zero production member actions.
 
 ### Phase 9 — Write the pilot launch code  · status: done
+
+The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). The Work Order is in `docs/plans/item1716-plan-wednesday.md` Phase 7. It runs on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
+
+### Phase 10 — Build the Accounts move form  · status: todo
+
+**Depends on:** Phase 5
+**Waits for:** nate's approval of the move form mockup (sent to brain).
+
+Phase 5 connects the endpoint and its recovery. This phase changes the live page form. The mockup is `mockup/mockup_5c.png` in the phase 5 run folder.
+
+#### Work Order
+
+**Goal:** Build the approved move form on the Accounts page.
+
+**Spec:**
+
+1. Before any build, show Nate a mockup of the changed Accounts page and wait for his approval; this phase changes the live page. The form has one way to add an override and one way to remove one, and one submit label (Move, never Save and Move). Use simple words in place of Eligible, Ineligible, Source key, Revision and Operation. New buttons and selects use the existing page classes. Give `DocumentJobSessions`, `DocumentJobDisplay`, `NextJobProfileRevision`, `_document_role_row` and `_split_document_models` a caller through the Accounts GET, or remove them.
+2. Fix the seven form defects moved from Phase 4 before other form work: Add override label 7 px (9 px floor); the mobile Change and Remove group 6 px right of its row; "The peer is stale" names no unit and no reason; "MOVE TO" in all caps; "Override for" without its colon; the Cancel outline at 1.38:1 (3:1 floor); a proved receipt calls the original account "Current" (use "Before move"; keep "Current" in the preview). First write one table row per control and state (Change, the open member picker and the combined move included). Check each row against every design rule at 1400 × 900 and 390 × 844 and record the measurement or exact words. Remove the process history that Phase 4 left: the adapter comment at `accounts_page.py:2799` and the finding-id prefixes in the `test_accounts_page.py` check messages.
+3. Publish the request record on the family-switch path, as on the same-family path (`set_model.py:1420`, `stop_resume.py:1545`). A second listener replays an original Claude-to-Codex move and waits for native proof. Add a family switch case to `test_accounts_http_recovers_the_published_profile_on_a_second_listener`.
+
+**Files:** `scripts/review_links/accounts_page.py`, `scripts/review_links/test_accounts_page.py`, `scripts/review_links/test_serve.py`, `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py`, `docs/as-built/accounts.md`.
+
+**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Recheck the full control table at 1400 × 900 against the approved mockup.
+
+### Phase 9 — Write the pilot launch code  · status: todo
 
 The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). The Work Order is in `docs/plans/item1716-plan-wednesday.md` Phase 7. It runs on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
 
