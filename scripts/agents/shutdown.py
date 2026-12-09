@@ -27,7 +27,7 @@ def _usage() -> str:
   agents clone NAME NEW_NAME
   agents retire NAME [--to PRODUCER]
   agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]
-  agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]
+  agents move SESSION_OR_GROUP ACCOUNT_OR_GROUP [--dry-run] [--why TEXT]
   agents reboot [--dry-run]
   agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]
   agents stop SESSION [--dry-run] | --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT]
@@ -868,9 +868,9 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("new")
     _ = command.add_argument("--to-doc")
     _ = command.add_argument("--to-branch")
-    command = commands.add_parser("move", description="Move Claude sessions to <claudeN>.")
+    command = commands.add_parser("move", description="Move Claude sessions to an account or swap two Claude roles.")
     _ = command.add_argument("session", metavar="SESSION_OR_GROUP")
-    _ = command.add_argument("target", metavar="ACCOUNT")
+    _ = command.add_argument("target", metavar="ACCOUNT_OR_GROUP")
     _ = command.add_argument("--dry-run", action="store_true")
     _ = command.add_argument("--why", default="")
     command = commands.add_parser("stop-move", description="Stop a running group move.")

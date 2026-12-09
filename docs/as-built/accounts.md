@@ -351,6 +351,20 @@ Each machine gets one summary line; success requires both updates and version re
 
 The [launch environment](nix-shell-launch.md) describes shared Nix setup and account environment preparation.
 
+### Swap Claude roles
+
+`agents move ROLE ROLE` swaps the selected accounts of two distinct Claude roles.
+The command accepts `units`, `showrunners`, and `producers`.
+Natedev acquires both role move locks in name order.
+The command applies the normal group move checks to both destinations before it writes either selection.
+The authority replaces `groups.json` in one write and appends each selection to `roles.jsonl`.
+Each member move uses its role's saved selection ID and target.
+
+The initiating machine saves the unfinished members before it starts each role move.
+The command uses a saved swap only while both selection IDs remain current.
+A retry uses the saved targets and skips members that completed.
+The command removes its retry record after both roles finish.
+
 ## Moves, refusals, and workers
 
 Account moves use the shared stop and resume API.

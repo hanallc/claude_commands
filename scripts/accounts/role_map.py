@@ -11,7 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -795,55 +795,77 @@ def write_role_map(
             _ = ssh_role_map(("role-map-write", json.dumps(_change_document(change), sort_keys=True)))
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             raise RoleMapWriteRefused(f"accounts: {ROLE_MAP_HOST} refused {change.role} → {change.label}") from error
-    else:
-        history = groups_file().with_name("roles.jsonl")
-        try:
-            with _groups_lock(), worker_names.roles_lock() as state:
-                path = state.file if change.role == "workers" else groups_file()
-                try:
-                    previous = path.read_text(encoding="utf-8") if path.exists() else None
-                    values = _object(path) if previous else {}
-                    _recover_locked_role_history(history)
-                    size = history.stat().st_size if history.exists() else -1
-                    if change.role == "workers":
-                        values = worker_names.configuration(values)
-                    if isinstance(source, UnrecordedSelectionSource):
-                        source = _selected_source(values, change.role, resolve_legacy_group_source)
-                    if change.role == "workers":
-                        values["workers"] = change.label
-                    else:
-                        values[change.role] = _stored_group_selection(change, source)
-                    row = _role_history_entry(change, source)
-                    try:
-                        _atomic_write(path, json.dumps(values, sort_keys=True) + "\n")
-                        history.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                        descriptor = os.open(history, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
-                        with os.fdopen(descriptor, "a", encoding="utf-8") as output:
-                            fcntl.flock(output.fileno(), fcntl.LOCK_EX)
-                            append_journal_line(output.fileno(), json.dumps(row, sort_keys=True), valid_row=lambda _row: True)
-                    except OSError:
-                        if previous is not None:
-                            _atomic_write(path, previous)
-                        else:
-                            path.unlink(missing_ok=True)
-                        if size < 0:
-                            history.unlink(missing_ok=True)
-                        elif history.exists():
-                            with history.open("r+b") as output:
-                                _ = output.truncate(size)
-                        raise
-                except (OSError, ValueError) as error:
-                    raise RoleMapWriteRefused(f"accounts: could not write {change.role} → {change.label} on {ROLE_MAP_HOST}") from error
-        except OSError as error:
-            raise RoleMapWriteRefused(f"accounts: could not write {change.role} → {change.label} on {ROLE_MAP_HOST}") from error
+        _update_command_map(((change, source),))
+        return
+    _write_role_changes((change,), f"{change.role} → {change.label}", resolve_legacy_group_source)
+
+
+def write_role_swap(changes: tuple[RoleMapChange, RoleMapChange], *,
+                    resolve_legacy_group_source: LegacyGroupSourceResolver) -> None:
+    """Write both Claude selections to the host's group map at once."""
+    first, second = changes
+    if (not is_role_map_host() or first.role == second.role
+            or first.role == "workers" or second.role == "workers"):
+        raise RoleMapWriteRefused("accounts: the role swap requires two Claude roles on the role map host")
+    _write_role_changes(changes, f"{first.role} and {second.role}", resolve_legacy_group_source)
+
+
+def _write_role_changes(changes: tuple[RoleMapChange, ...], description: str,
+                        resolve_legacy_group_source: LegacyGroupSourceResolver) -> None:
+    history = groups_file().with_name("roles.jsonl")
+    try:
+        with _groups_lock(), worker_names.roles_lock() as state:
+            workers = changes[0].role == "workers"
+            path = state.file if workers else groups_file()
+            previous = path.read_text(encoding="utf-8") if path.exists() else None
+            values = _object(path) if previous else {}
+            _recover_locked_role_history(history)
+            size = history.stat().st_size if history.exists() else -1
+            if workers:
+                values = worker_names.configuration(values)
+            resolved: list[tuple[RoleMapChange, SelectionSource]] = []
+            for change in changes:
+                source = named_move_source(change.role, change.cause, change.why)
+                if isinstance(source, UnrecordedSelectionSource):
+                    source = _selected_source(values, change.role, resolve_legacy_group_source)
+                resolved.append((change, source))
+            for change, source in resolved:
+                values[change.role] = change.label if workers else _stored_group_selection(change, source)
+            try:
+                _atomic_write(path, json.dumps(values, sort_keys=True) + "\n")
+                history.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                descriptor = os.open(history, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+                with os.fdopen(descriptor, "a", encoding="utf-8") as output:
+                    fcntl.flock(output.fileno(), fcntl.LOCK_EX)
+                    for change, source in resolved:
+                        row = _role_history_entry(change, source)
+                        append_journal_line(output.fileno(), json.dumps(row, sort_keys=True), valid_row=lambda _row: True)
+            except OSError:
+                if previous is not None:
+                    _atomic_write(path, previous)
+                else:
+                    path.unlink(missing_ok=True)
+                if size < 0:
+                    history.unlink(missing_ok=True)
+                elif history.exists():
+                    with history.open("r+b") as output:
+                        _ = output.truncate(size)
+                raise
+    except (OSError, ValueError) as error:
+        raise RoleMapWriteRefused(f"accounts: could not write {description} on {ROLE_MAP_HOST}") from error
+    _update_command_map(resolved)
+
+
+def _update_command_map(changes: Iterable[tuple[RoleMapChange, SelectionSource]]) -> None:
     scope = _command_map.get()
     if isinstance(scope, CommandRoleMap) and isinstance(scope.value, RoleMap):
         groups = scope.value.groups.copy()
         workers = scope.value.workers
-        if change.role == "workers":
-            workers = change.label
-        else:
-            groups[change.role] = _stored_group_selection(change, source)
+        for change, source in changes:
+            if change.role == "workers":
+                workers = change.label
+            else:
+                groups[change.role] = _stored_group_selection(change, source)
         scope.value = RoleMap(groups, workers, scope.value.workers_claude)
 
 
