@@ -35,14 +35,14 @@ def _row(label: str, left: float | None, *, read_at: datetime = NOW, reset: date
 
 class ForecastLogTests(unittest.TestCase):
     history: Path = Path()
+    config: Path = Path()
 
     @override
     def setUp(self) -> None:
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(home)})))
-        config = self.enterContext(scratch_accounts_config())
-        _ = write_config_fixture(config / "accounts.conf",
-                                 "rate.lookback_minutes=60\nrate.last_rise_reach_minutes=180\nforecast_log.retention_days=2\n")
+        self.config = self.enterContext(scratch_accounts_config()) / "accounts.conf"
+        _ = write_config_fixture(self.config, "rate.lookback_minutes=60\nrate.last_rise_reach_minutes=180\n")
         self.history = home / "readings.jsonl"
         _ = self.enterContext(patch.object(run_out, "READINGS_LOG", self.history))
 
@@ -233,6 +233,7 @@ class ForecastLogTests(unittest.TestCase):
         self.assertIsNone(forecast["empty_at"])
 
     def test_trim_keeps_the_boundary_and_removes_older_lines_without_a_forecast(self) -> None:
+        _ = write_config_fixture(self.config, "forecast_log.retention_days=2\n")
         boundary = NOW - timedelta(days=2)
         old = boundary - timedelta(hours=1)
         self.sample(old, _row("claude1", 0, read_at=old))
