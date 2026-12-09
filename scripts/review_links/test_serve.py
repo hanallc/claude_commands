@@ -21565,7 +21565,9 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                 identity = self.request(path)
                 self.assertEqual((identity.status, identity.body), (200, marked))
                 self.assertEqual(identity.headers["content-length"], str(len(marked)))
-                old_etag = identity.headers["etag"].replace("-html-inner-end", "-html-body-end")
+                current_etag = identity.headers["etag"]
+                old_etag = current_etag.replace("-html-body-end", "-html-end")
+                self.assertNotEqual(old_etag, current_etag)
                 self.assertEqual(self.request(path, headers={"If-None-Match": old_etag}).status, 200)
                 encoding = {"Accept-Encoding": "gzip"}
                 reply = self.request(path, headers=encoding)
