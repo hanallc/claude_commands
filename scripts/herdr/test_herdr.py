@@ -7158,8 +7158,7 @@ class HerdrTests(unittest.TestCase):
                     self.configure_herdr(["pane", "process-info", "--pane", "pane-1"],
                                          json.dumps({"result": evidence}))
                     outcome = self.herdr.start_agent("worker", "pane-1", "codex", [], opening, 10_000)
-                self.assertNotIn("anomaly", notes.getvalue())
-                self.assertIn("starting", notes.getvalue())
+                self.assertEqual(notes.getvalue(), "")
                 if isinstance(opening, herdr.NoOpeningPrompt):
                     self.assertIsInstance(outcome, herdr.PromptSubmissionNotRequired)
                 else:
