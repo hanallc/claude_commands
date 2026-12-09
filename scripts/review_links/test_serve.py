@@ -423,9 +423,17 @@ class ReviewLinksServerTests(unittest.TestCase):
         if worker_move or self._testMethodName in (
             self.test_accounts_post_saves_and_clears_a_producers_next_move.__name__,
             self.test_accounts_http_profile_actions_use_current_registry_after_reload.__name__,
+            self.test_accounts_http_recovers_the_published_family_switch_on_a_second_listener.__name__,
+            self.test_accounts_http_recovers_the_published_profile_on_a_second_listener.__name__,
+            self.test_accounts_role_defaults_require_the_configured_pilot_registry.__name__,
+            self.test_accounts_capacity_preselects_the_picker_fallback.__name__,
             self.test_accounts_retries_a_published_switch_before_fencing.__name__,
         ):
             _ = write_accounts_console_config(configuration)
+            _ = cast(object, self.enterContext(patch.dict(os.environ, {
+                "HOME": str(temporary / "home"),
+                "XDG_CONFIG_HOME": str(temporary / "home" / ".config"),
+            })))
             if worker_move:
                 self.accounts_form_config(configuration)
                 with (configuration / "accounts.conf").open("a", encoding="utf-8") as settings:
@@ -19258,6 +19266,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.agents import restart, set_model, stop_resume
         from scripts.herdr import herdr
         from scripts.herdr.test_worker_panes import PaneWorld
+        from scripts.lib import output_sweep_request
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.fixture_test_support import set_up_fixture
         from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
@@ -19295,8 +19304,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 return ""
         _ = self.enterContext(patch.object(moves, "read_peer_profile_publication", side_effect=read_publisher))
         peer_config = reader_root / "config"
-        _ = write_server_config(peer_config)
+        _ = write_accounts_console_config(peer_config)
         self.accounts_form_config(peer_config)
+        for listener_config in (config, peer_config):
+            _ = (listener_config / "main_push_lock.conf").write_text(
+                "# whole: 1..\nrecord_days=3\n", encoding="utf-8")
+            _ = (listener_config / "behavior_check.conf").write_text("enabled=false\n", encoding="utf-8")
+            with (listener_config / "build_folders.conf").open("a", encoding="utf-8") as settings:
+                _ = settings.write("patterns.tool={purpose}{suffix}\n")
         pane = "w1:p1"
         world = PaneWorld()
         self.addCleanup(world.process_directory.cleanup)
@@ -19334,6 +19349,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             return code, output.getvalue()
 
         with ExitStack() as switch_fixture:
+            _ = switch_fixture.enter_context(patch.object(output_sweep_request, "submit_unused_folder_sweep"))
             _ = switch_fixture.enter_context(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
             _ = switch_fixture.enter_context(patch.object(accounts, "read_status", return_value=reading))
             _ = switch_fixture.enter_context(patch.object(accounts, "read_authoritative_role_map", return_value=routes))

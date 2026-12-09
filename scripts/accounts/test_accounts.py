@@ -10749,9 +10749,16 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
 class PaneWorkerMoveLaunchTests(unittest.TestCase):
     def test_group_account_move_keeps_saved_document_job_settings(self) -> None:
+        configuration = FixtureConfiguration((
+            ("accounts.conf", b"# whole: 1..\nrole_map_timeout_seconds=20\n"
+                              + b"# whole: 1..\nremote_group_registration_expiry_seconds=600\n"
+                              + b"# range: 0..\nrole_map_busy_retry_seconds=0\n"
+                              + b"# whole: 1..\ntranscript_chunk_bytes=65536\n"),
+            ("statusline.conf", b""),
+        ))
         for role in ("designer", "reviewer"):
             with self.subTest(role=role), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(configuration=configuration))
                 name = f"i1716-00e4a339-6-{role}-move"
                 identity = staff.native_id(fixture_runtime_id(name))
                 claim = staff.DesignWorkerClaim(identity, role)

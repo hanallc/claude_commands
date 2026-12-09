@@ -27,6 +27,7 @@ from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_case
 
 from scripts.astra import astra_work
 from scripts.hooks import codex_hooks
+from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
@@ -332,6 +333,23 @@ RECOVERY_STUB = STUB.replace(
 )
 
 
+class LiveHookSourceTests(unittest.TestCase):
+    def test_live_sources_exclude_private_hooks_and_staff_instructions(self) -> None:
+        checkout = INSTALLER.resolve().parents[2]
+        source = (checkout / "settings.json").read_text(encoding="utf-8")
+        settings = cast(dict[str, object], json.loads(source))
+        hooks = cast(dict[str, list[dict[str, object]]], settings["hooks"])
+        for groups in hooks.values():
+            for group in groups:
+                for handler in cast(list[dict[str, object]], group["hooks"]):
+                    command = handler.get("command")
+                    if isinstance(command, str):
+                        self.assertNotIn("role-tool claude", command)
+                        self.assertNotIn("--restore-role", command)
+        for path in (checkout / "CLAUDE.md", checkout / "codex/AGENTS-messaging.md"):
+            self.assertNotIn("## Staff assignments", path.read_text(encoding="utf-8"))
+
+
 class CodexHookInstallerTests(unittest.TestCase):
     root: Path = Path()
     home: Path = Path()
@@ -626,6 +644,8 @@ raise SystemExit(codex_hooks.main())
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
         for role_hook in ("shell-checks", "role-tool", "role-start", "role-prompt", "role-stop", "role-end"):
             self.assertIn(f"{role_hook} codex hook: trusted", checked.stdout)
+        _ = subprocess.run(["git", "init", "--quiet", str(self.root)], env=fixture_git_environment(self.root),
+                           capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
         self.environment["STUB_DISABLED_WORKSPACE"] = str(self.root)
         role_tool = self.private_registration("PreToolUse", "role-tool codex")
         for disabled in (False, True):

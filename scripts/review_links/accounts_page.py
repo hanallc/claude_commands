@@ -2243,12 +2243,9 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     with snapshot.share():
         reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
     private_move = serve_move_form or not isinstance(document_jobs, DocumentJobDisplay) or isinstance(profile_revision, int)
-    observed = reading.local_sessions
     record = document_jobs if isinstance(document_jobs, staff.StaffSnapshot) else None
     if record is not None:
         document_jobs = _move_form_document_jobs(reading, record)
-    elif isinstance(document_jobs, DocumentJobDisplay) and isinstance(observed, accounts.LocalRoleSessions) and observed.document_workers:
-        document_jobs = observed
     if isinstance(document_jobs, accounts.LocalRoleSessions):
         reading = replace(reading, rows=tuple(_document_role_row(row, document_jobs, classify_live_workers=record is not None)
                                               for row in reading.rows))

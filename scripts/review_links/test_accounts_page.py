@@ -6140,7 +6140,8 @@ window.accountsMoveAdapter={
 
         def read_status(**_options: object) -> accounts.StatusReading:
             local = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
-            return accounts.StatusReading((with_peer.rows[0], peer_row), without_peer.problems, (), timezone.utc, AT,
+            counted, _ = accounts._count_role_sessions((with_peer.rows[0],), local)  # pyright: ignore[reportPrivateUsage]
+            return accounts.StatusReading((*counted, peer_row), without_peer.problems, (), timezone.utc, AT,
                                           local_sessions=local)
 
         panes = {parent.id: [worker_panes.OpenWorker(member, pane, "", herdr.AgentStatus.WORKING)
@@ -6193,8 +6194,18 @@ window.accountsMoveAdapter={
             visible, = cast(list[str], table.findall(available))
             self.assertEqual([visible], cast(list[str], table.findall(unavailable)))
             self.assertNotIn(peer.name, visible)
-            self.assertEqual([visible], cast(list[str], table.findall(live)))
+            live_table, = cast(list[str], table.findall(live))
+            self.assertNotIn(">designer<", live_table)
+            self.assertNotIn(">reviewer<", live_table)
             self.assertEqual([visible], cast(list[str], table.findall(move_form)))
+
+        live_models = re.search(r'<table aria-label="Models">.*?</table>', live, re.S)
+        assert live_models is not None
+        worker_names = ", ".join(sorted((designer.name, reviewer.name)))
+        self.assertIn(f'id="model-count-{astra.model}-{astra.effort}-workers" tabindex="0"'
+                      + f' aria-label="2: {worker_names}"', live_models[0])
+        for role in ("designer", "reviewer"):
+            self.assertNotIn(f'data-model-sort="{role}"', live_models[0])
 
         incomplete_counts = (
             ("missing worker count", replace(fixture, role_counts=(accounts.NoRoleCount(),))),

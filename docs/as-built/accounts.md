@@ -1360,6 +1360,7 @@ Move results show pending status until the controller can prove the destination 
 
 The account form sends the existing account move request.
 Save can start a move now, schedule it at a percent or reset, or clear the first scheduled move.
+For workers, Save can start a move now, schedule it at a percent, or clear the next choice.
 
 ## Token end dates
 
