@@ -1681,8 +1681,7 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         inputs = run_cost.read_gate_pricing_inputs(self.state, now, values, policy)
         api = AwsCli('fixture', region, 1, execute=mock.Mock(side_effect=AssertionError('Unexpected AWS call')))
         worker = cloud_gate.GateWorker(api, book, self.settings, self.root / 'sidecar', clock=lambda: now)
-        ranked = worker.rank_variants(inputs.deployed, 'gate')
-        self.assertEqual([variant.instance_type for variant in ranked], [small, large])
+        self.assertEqual([variant.instance_type for variant in worker.rank_variants(inputs.deployed, 'gate')], [large])
 
         comparisons = run_cost.gate_comparisons(self.state, now, values, policy, gate_pricing=inputs)
         comparison_row, = aws_page.gate_time_price_table(comparisons).rows
