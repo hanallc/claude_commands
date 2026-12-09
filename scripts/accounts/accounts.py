@@ -2150,6 +2150,21 @@ def profile_account_reset(row: StatusRow, now: datetime) -> datetime | None:
     return reset if isinstance(reset, datetime) and now < reset else None
 
 
+def _profile_reset_usage_ready(entry: next_moves.ProfileNextMove, reset: datetime, *, fable: bool) -> bool:
+    reading = read_status(source=RefreshResetUsage(entry.target.account, reset, fable), include_upcoming_move_lines=False)
+    row = next((row for row in reading.rows if row.label == entry.target.account), None)
+    if (row is None or not isinstance(row.read_at, datetime) or row.read_at < reset
+            or not isinstance(row.weekly_left_percent, (int, float))
+            or profile_account_reset(row, reading.checked_at) is None):
+        return False
+    if not fable:
+        return True
+    window = row.fable_observation_time
+    return (isinstance(window, FableObservationTime) and window.at >= reset
+            and isinstance(window.reset, datetime) and window.reset > reading.checked_at
+            and isinstance(row.fable_left_percent, (int, float)))
+
+
 def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
     """Resume a recorded submission or make a fresh preview at the trigger."""
     if not moves.is_profile_pilot_registry(entry.registry):
@@ -2160,6 +2175,11 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
         configuration = models_registry.preview_snapshot()
         settings = models_registry.requested_model(entry.target.model, entry.target.effort, configuration)
         known = refusals.registry_families(models_registry.parse_registry(configuration.text))
+        if isinstance(entry.trigger, next_moves.TargetReset):
+            fable = settings.kind == "claude" and refusals.model_family(settings.model, known) == refusals.FABLE_FAMILY
+            if not _profile_reset_usage_ready(entry, entry.trigger.at, fable=fable):
+                print(f"{entry.target.account}: waiting for quota after the reset", file=sys.stderr)
+                return False
         capacity = profile_account_capacity(settings.kind, settings.model, known, datetime.now(timezone.utc))
         if not any(choice.label == entry.target.account for choice in capacity.choices):
             raise ValueError(f"{entry.target.account}: no capacity for {settings.model}")
@@ -2193,10 +2213,13 @@ def run_queued_profile_moves(now: datetime, *, dry_run: bool = False,
         return []
     account_config = read_account_settings(account_config)
     stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
+    admitted = {entry.id for entry in entries if next_moves.profile_move_admitted(entry)}
+    pending = [entry for entry in entries if entry.id not in admitted]
     rows: tuple[StatusRow, ...] = ()
-    if any(not entry.started and isinstance(entry.trigger, next_moves.ProfilePercent) for entry in entries):
+    if any(isinstance(entry.trigger, next_moves.ProfilePercent) for entry in pending):
         rows = read_status(source=StoredUsageOnly(), include_upcoming_move_lines=False, account_config=account_config).rows
-    due = [entry for entry in entries if entry.started or queued_profile_due(entry, now, rows, stale_after=stale_after)]
+    due = [entry for entry in entries if entry.id in admitted
+           or queued_profile_due(entry, now, rows, stale_after=stale_after)]
     if dry_run:
         return [f"{entry.scope.role}: would run profile move to {entry.target.account}" for entry in due]
     if not due:
@@ -2216,10 +2239,8 @@ def run_queued_profile_moves(now: datetime, *, dry_run: bool = False,
                     continue
                 if result.returncode == 0:
                     next_moves.update_profile_next_move(current, replace(current, outcome="completed"))
-                elif result.returncode == 3:
+                elif result.returncode == 3 and not next_moves.profile_move_admitted(current):
                     next_moves.update_profile_next_move(current, replace(current, outcome="refused", reason=reason))
-                elif not current.started and moves.profile_submission_for_request(entry.controller_request) is not None:
-                    next_moves.update_profile_next_move(current, replace(current, started=True))
             if result.returncode == 0:
                 lines.append(f"{entry.scope.role}: ran profile move to {entry.target.account}")
             else:
@@ -5904,7 +5925,16 @@ class StoredUsageOnly:
     """Observe saved usage and roles without starting processes or networking."""
 
 
-UsageSource = RefreshStaleUsage | StoredUsageOnly
+@dataclass(frozen=True)
+class RefreshResetUsage:
+    """Refresh the destination if its quota predates the reset."""
+
+    label: str
+    reset: datetime
+    fable: bool
+
+
+UsageSource = RefreshStaleUsage | StoredUsageOnly | RefreshResetUsage
 REFRESH_STALE_USAGE = RefreshStaleUsage()
 
 
@@ -5917,13 +5947,30 @@ def _stored_usage(
     stored = usage_store.load()
     if isinstance(source, StoredUsageOnly):
         return stored
+
+    def needs_refresh(label: str, usage: usage_store.StoredUsage | None) -> bool:
+        if isinstance(source, RefreshResetUsage):
+            if label != source.label:
+                return False
+            read = _read_at(usage)
+            if read is None or read < source.reset:
+                return True
+            if source.fable:
+                window = usage.get("weekly_fable") if usage is not None else None
+                observed = _stored_time(window["at"]) if window is not None else None
+                resets = _stored_time(window["resets"]) if window is not None else None
+                if observed is None or observed < source.reset or resets is None or resets <= now:
+                    return True
+        return _is_stale(usage, now, account_config=account_config)
+
     stale = [
         status.config_dir for status in statuses
-        if status.login and _is_stale(stored.get(usage_store.key("Claude", status.login)), now, account_config=account_config)
+        if status.login and needs_refresh(status.label, stored.get(usage_store.key("Claude", status.login)))
     ]
     stale_codex = [status.home for status in codex
-                   if status.login and (_is_stale(stored.get(usage_store.key("Codex", status.login)), now, account_config=account_config)
-                       or _credit_reading(stored.get(usage_store.key("Codex", status.login),
+                   if status.login and (needs_refresh(status.label, stored.get(usage_store.key("Codex", status.login)))
+                       or isinstance(source, RefreshStaleUsage)
+                       and _credit_reading(stored.get(usage_store.key("Codex", status.login),
                            usage_store.StoredUsage()), now, account_config=account_config).in_use == "stale")]
     if stale or stale_codex:
         with ThreadPoolExecutor() as pool:
@@ -10008,6 +10055,12 @@ def _member_pin_command(arguments: list[str]) -> int:
             if not moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
                                     expected_revision=revision, test_pin=True):
                 print("changed")
+        case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
+              "test-role", "paused-profile", "move" | "profile" as action, "stage" | "publish" as phase,
+              operation] if moves.development_move_member(identity):
+            if not moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
+                                    paused_profile=moves.PausedProfilePin(operation, phase == "stage"), test_pin=True):
+                print("changed")
         case ["member-pin-write", "test-role", "units" | "showrunners" | "producers" as group, "expire" | "expire-stale" as verb,
               selection_id, *members]:
             before, members = _pin_expiry_arguments(members)
@@ -10062,11 +10115,13 @@ def shared_recovery_move(row: staff.StaffRow) -> moves.PendingMoveRequest | move
         moves.LatestMoveRequest(operation, target, explicit_group_scope=True, source_account=source))
 
 
-def _edit_profile_queue(argv: list[str]) -> int:
+def _profile_queue_command(argv: list[str]) -> int:
     if not role_map.is_role_map_host():
         return 2
     try:
-        if argv[0] == "next-profile-write" and len(argv) == 2:
+        if argv == ["next-profile-read"]:
+            print(json.dumps([next_moves.encode_profile_next_move(entry) for entry in next_moves.profile_next_move_status()]))
+        elif argv[0] == "next-profile-write" and len(argv) == 2:
             next_moves.add_profile_next_move(next_moves.decode_profile_next_move(argv[1]))
         elif argv[0] == "next-profile-cancel" and len(argv) == 3:
             next_moves.cancel_profile_next_move(Path(argv[1]), argv[2])
@@ -10092,8 +10147,7 @@ def _run_one_queued_profile(argv: list[str]) -> int:
         return 0 if entry is not None and _apply_queued_profile_move(entry) else 1
     except (ValueError, staff.StaffRefused) as error:
         print(str(error), file=sys.stderr)
-        return 3 if entry is not None and not entry.started and (
-            moves.profile_submission_for_request(entry.controller_request) is None) else 1
+        return 3 if entry is not None and not next_moves.profile_move_admitted(entry) else 1
     except OSError as error:
         print(str(error), file=sys.stderr)
         return 1
@@ -10102,8 +10156,8 @@ def _run_one_queued_profile(argv: list[str]) -> int:
 @role_map.role_map_command
 def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
-    if argv[:1] in (["next-profile-write"], ["next-profile-cancel"]):
-        return _edit_profile_queue(argv)
+    if argv[:1] in (["next-profile-read"], ["next-profile-write"], ["next-profile-cancel"]):
+        return _profile_queue_command(argv)
     if argv[:1] == ["run-queued-profile"]:
         return _run_one_queued_profile(argv)
     if argv[:1] == ["member-move-claim"]:

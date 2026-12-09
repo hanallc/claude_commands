@@ -849,6 +849,26 @@ class AccountsTests(unittest.TestCase):
             "Claude", problem="Account unavailable (claude auth status failed)",
         ))
 
+    def test_reset_refresh_reads_only_the_destination_even_with_a_recent_prereset_reading(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        reset = now - timedelta(seconds=30)
+        before = reset - timedelta(seconds=30)
+        next_reset = now + timedelta(days=7)
+        destinations = (("claude2", "target@example.invalid"), ("claude3", "other@example.invalid"))
+        for label, login in destinations:
+            self.login_directory(label, login)
+        usage_store.write({login: {"weekly": usage_store.StoredWindow(left=0, at=before.isoformat(), resets=reset.isoformat())}
+                           for _, login in destinations})
+        target = self.home / ".claude2"
+        self.live[target] = agent_accounts.Report("Claude", email="target@example.invalid",
+            quotas=[agent_accounts.Quota("Weekly", 10, next_reset)])
+        reading = accounts.read_status(source=accounts.RefreshResetUsage("claude2", reset, False),
+                                      include_upcoming_move_lines=False)
+        self.live_reads.assert_called_once_with(target)
+        self.codex_reads.assert_not_called()
+        row = next(row for row in reading.rows if row.label == "claude2")
+        self.assertEqual((row.weekly_left_percent, row.resets_at), (90, next_reset))
+
     def test_mac_weekly_status_returns_saved_readings_for_exact_logins(self) -> None:
         login = "fixture@example.invalid"
         other = "other@example.invalid"

@@ -2191,6 +2191,43 @@ class SetModelTests(unittest.TestCase):
 
 
 class AccountProfileRetryTests(unittest.TestCase):
+    def test_paused_same_family_move_blocks_resume_until_profile_and_pin_publish(self) -> None:
+        from scripts.accounts.test_moves import ProfileWorkerGroupTests
+        from scripts.agents import member_launch
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fixture = set_up_pane_move(self, folder / "move-templates")
+        worker = fixture.worker("i1716-fixture-paused-publication", live=False)
+        fixture.dispatch(worker, status="completed")
+        registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
+        at = datetime.now(timezone.utc).isoformat()
+        _ = staff.set_hold(worker.id, staff.Paused(at, "", "Fixture pause."))
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
+        self.assertTrue(moves.pin_member(worker.id, "showrunners", "claude1", test_pin=True))
+        scope = set_model.ProfileMoveScope("worker", worker.id)
+        target = set_model.ProfileMoveTarget("opus", "medium", "claude2")
+        request = "paused-profile-publication-fixture"
+        preview = accounts.preview_move(scope, target, request)
+        self.assertTrue(preview["eligible"], preview)
+        before = registry.read_bytes()
+
+        def apply() -> moves.ProfileMoveResult:
+            return accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+
+        with patch.object(set_model, "_publish_named_edit", side_effect=OSError("Fixture publication interrupted.")):
+            with self.assertRaisesRegex(OSError, "publication interrupted"):
+                _ = apply()
+        self.assertEqual(registry.read_bytes(), before)
+        with self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "paused profile move is pending"):
+            _ = member_launch.configured_launch(worker.id)
+        receipt = moves.profile_submission_for_request(request)
+        self.assertIsNotNone(receipt)
+        result = apply()
+        self.assertEqual((result.exit_code, result.report.get("status")), (0, "scheduled"), result.report)
+        launch = member_launch.configured_launch(worker.id)
+        self.assertEqual((launch.account.label, launch.effort), ("claude2", "medium"))
+        self.assertEqual(fixture.world.launches, [])
+
     def test_retry_finishes_the_peer_claim_without_moving_the_worker_again(self) -> None:
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
         from scripts.herdr.test_worker_panes import PaneWorld

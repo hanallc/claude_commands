@@ -809,6 +809,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
             self.test_changed_profile_submits_each_when_choice.__name__,
+            self.test_lost_now_result_blocks_scheduling_until_the_same_request_returns.__name__,
             self.test_workers_next_schedules_a_test_group_profile_change.__name__,
             self.test_live_next_does_not_wait_for_pilot_data.__name__,
             self.test_default_accounts_render_omits_private_move_markup.__name__,
@@ -5799,6 +5800,48 @@ window.fetch=async(path,options)=>{
         reset = json.dumps((AT + timedelta(days=1)).isoformat())
         page = page.replace("</body>", probe.replace("FIXTURE_RESET", reset) + "</body>")
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_lost_now_result_blocks_scheduling_until_the_same_request_returns(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ try{
+  await flush();
+  document.querySelector('[data-next-button][data-move-group=units]').click();
+  const family=field('[data-pilot-family]');
+  family.value='codex';family.dispatchEvent(new Event('change',{bubbles:true}));
+  const model=field('[data-pilot-model]');
+  model.value='g62sl';model.dispatchEvent(new Event('input',{bubbles:true}));
+  model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+  field('[name=target][value=codex1]').click();
+  field('[name=when][value=now]').click();await flush();
+  const fetchMove=window.fetch;
+  let saved;
+  window.fetch=async(path,options)=>{
+   const reply=await fetchMove(path,options);
+   if(!saved && submits.length){saved=submits[0];throw new Error('Fixture lost the Now result.');}
+   return reply;
+  };
+  field('[data-move-submit]').click();await flush();
+  const percent=field('[name=when][value=percent]'), reset=field('[name=when][value=reset]');
+  check(dialog.open && submits.length===1 && saved && !saved.when && !saved.request_id.startsWith('timed-'),
+   'Send Now and keep the draft open after losing the result.');
+  check(percent.matches(':disabled') && reset.matches(':disabled'),'Disable both scheduled timing options.');
+  percent.click();reset.click();
+  dialog.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+  check(dialog.open && field('[name=when][value=now]').checked,'Keep the original Now selection.');
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && submits.length===2 && JSON.stringify(submits[1])===JSON.stringify(saved),
+   'Resolve the unknown result with the same request.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture()
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_workers_next_schedules_a_test_group_profile_change(self) -> None:

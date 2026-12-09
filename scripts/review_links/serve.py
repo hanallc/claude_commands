@@ -4477,7 +4477,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     payload["queued_profiles"] = [
                         {key: value for key, value in next_moves.encode_profile_next_move(entry).items()
                          if key != "registry"}
-                        for entry in next_moves.read_profile_next_moves(include_finished=True)
+                        for entry in next_moves.profile_next_move_status()
                         if entry.registry == registry.resolve() and entry.outcome in ("", "refused")]
         except (OSError, ValueError, staff.StaffRefused, subprocess.TimeoutExpired) as error:
             print(f"review-links Accounts move data: {error}", file=sys.stderr)

@@ -71,7 +71,9 @@ class NextMovesTests(unittest.TestCase):
         self.assertTrue(next_moves.has_same_family_move((claude, codex, switch), "workers", "codex"))
 
     def profile_entry(self, trigger: next_moves.ProfilePercent | next_moves.TargetReset) -> next_moves.ProfileNextMove:
-        return next_moves.ProfileNextMove("profile-fixture", self.home / "pilot.conf", moves.ProfileMoveScope("unit"),
+        registry = self.home / "pilot.conf"
+        registry.touch()
+        return next_moves.ProfileNextMove("profile-fixture", registry, moves.ProfileMoveScope("unit"),
                                           moves.ProfileMoveTarget("sol", "high", "codex2"), "codex", trigger, NOW)
 
     def run_profile_queue(self, now: datetime) -> list[str]:
@@ -128,17 +130,18 @@ class NextMovesTests(unittest.TestCase):
     def test_profile_queue_survives_reload_and_legacy_edits(self) -> None:
         entry = self.profile_entry(next_moves.TargetReset(NOW))
         next_moves.add_profile_next_move(entry)
+
         def run_profile(entry: next_moves.ProfileNextMove) -> CompletedProcess[str]:
-            with next_moves.profile_queue_admission(entry):
-                pass
+            with moves.claim_profile_submission(entry.controller_request, "inputs", "preview-id", "{}",
+                                                admission=next_moves.profile_queue_admission(entry)):
+                self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
             return CompletedProcess([], 1, "", "")
 
         with patch.object(accounts, "_run_queued_profile_move", side_effect=run_profile):
             _ = self.run_profile_queue(NOW)
-        started = replace(entry, started=True)
         saved = next_moves.next_moves_file().read_bytes()
         # Main treats a group it does not know as an opaque record.
-        legacy_fields = next_moves.encode_profile_next_move(started)
+        legacy_fields = next_moves.encode_profile_next_move(entry)
         self.assertEqual(legacy_fields.pop("kind"), "profile")
         with redirect_stderr(io.StringIO()) as notes:
             self.assertEqual(next_moves.decode_next_moves(json.dumps([legacy_fields])), ())
@@ -150,14 +153,54 @@ class NextMovesTests(unittest.TestCase):
         with patch.object(next_moves, "next_moves_file", return_value=restarted):
             with next_moves.next_moves_lock():
                 next_moves.write_next_moves((account,))
-            self.assertEqual(next_moves.read_profile_next_moves(), (started,))
+            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
             with self.assertRaisesRegex(next_moves.NextMoveError, "has started"):
-                next_moves.cancel_profile_next_move(started.registry, started.id)
+                next_moves.cancel_profile_next_move(entry.registry, entry.id)
             with patch.object(accounts, "_run_queued_profile_move", return_value=CompletedProcess([], 0, "", "")) as run:
                 _ = self.run_profile_queue(NOW - timedelta(minutes=1))
-                run.assert_called_once_with(started)
+                run.assert_called_once_with(entry)
             self.assertEqual(next_moves.read_profile_next_moves(), ())
             self.assertEqual(next_moves.read_next_moves(), (account,))
+
+    def test_profile_receipt_resumes_after_the_percent_trigger_clears(self) -> None:
+        entry = self.profile_entry(next_moves.ProfilePercent("claude1", 5, next_moves.QuotaMeasure.ALL_MODELS))
+        next_moves.add_profile_next_move(entry)
+        with moves.claim_profile_submission(entry.controller_request, "inputs", "preview-id", "{}",
+                                            admission=next_moves.profile_queue_admission(entry)):
+            pass
+        self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+        self.assertEqual(next_moves.profile_next_move_status(), (replace(entry, started=True),))
+        with self.assertRaisesRegex(next_moves.NextMoveError, "has started"):
+            next_moves.cancel_profile_next_move(entry.registry, entry.id)
+        with (patch.object(accounts, "read_status", side_effect=AssertionError("The receipt needs no quota.")),
+              patch.object(accounts, "_run_queued_profile_move", return_value=CompletedProcess([], 0, "", "")) as run):
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: ran profile move to codex2"])
+            run.assert_called_once_with(entry)
+
+    def test_profile_admission_locks_queue_before_move_claim(self) -> None:
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+        queue_lock = next_moves.next_moves_lock
+        claim_lock = moves.claim_lock
+        events: list[str] = []
+
+        @contextmanager
+        def queue() -> Generator[None]:
+            events.append("queue")
+            with queue_lock():
+                yield
+
+        @contextmanager
+        def claim() -> Generator[None]:
+            events.append("claim")
+            with claim_lock():
+                yield
+
+        with (patch.object(next_moves, "next_moves_lock", queue), patch.object(moves, "claim_lock", claim),
+              moves.claim_profile_submission(entry.controller_request, "inputs", "preview-id", "{}",
+                                             admission=next_moves.profile_queue_admission(entry))):
+            self.assertEqual(events, ["queue", "claim"])
+        self.assertEqual(events, ["queue", "claim", "claim"])
 
     def test_profile_queue_cancels_before_admission_and_records_a_refusal(self) -> None:
         entry = self.profile_entry(next_moves.TargetReset(NOW))
@@ -188,16 +231,34 @@ class NextMovesTests(unittest.TestCase):
         entry = self.profile_entry(next_moves.TargetReset(NOW))
 
         def ssh(arguments: tuple[str, ...]) -> str:
-            with patch.object(role_map, "is_role_map_host", return_value=True):
+            with (patch.object(role_map, "is_role_map_host", return_value=True),
+                  redirect_stdout(io.StringIO()) as output):
                 self.assertEqual(accounts.main(list(arguments)), 0)
-            return ""
+            return output.getvalue()
 
         with (patch.object(role_map, "is_role_map_host", return_value=False),
               patch.object(role_map, "ssh_role_map", side_effect=ssh) as remote):
             next_moves.add_profile_next_move(entry)
+            self.assertEqual(next_moves.profile_next_move_status(), (entry,))
             next_moves.cancel_profile_next_move(entry.registry, entry.id)
-        self.assertEqual([call.args[0][0] for call in remote.call_args_list], ["next-profile-write", "next-profile-cancel"])
+        self.assertEqual([call.args[0][0] for call in remote.call_args_list],
+                         ["next-profile-write", "next-profile-read", "next-profile-cancel"])
         self.assertEqual(next_moves.read_profile_next_moves(include_finished=True), (replace(entry, outcome="cancelled"),))
+
+    def test_remote_listener_cannot_save_a_registry_the_queue_host_cannot_open(self) -> None:
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+
+        def ssh(arguments: tuple[str, ...]) -> str:
+            with (patch.object(role_map, "is_role_map_host", return_value=True),
+                  patch.object(Path, "is_file", return_value=False), redirect_stderr(io.StringIO()) as error):
+                self.assertEqual(accounts.main(list(arguments)), 1)
+                raise role_map.RemoteCommandRefused(error.getvalue().strip())
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=ssh),
+              self.assertRaisesRegex(next_moves.NextMoveError, "queue host cannot open this pilot registry")):
+            next_moves.add_profile_next_move(entry)
+        self.assertEqual(next_moves.read_profile_next_moves(include_finished=True), ())
 
     def test_legacy_log_defaults_to_all_models_and_fable_round_trips(self) -> None:
         legacy = {"id": "old", "group": "units", "at_percent": 7, "to": "claude2", "added_at": NOW.isoformat()}

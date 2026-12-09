@@ -105,6 +105,9 @@ def _member_pins(path: Path, document: dict[str, object], key: str) -> dict[str,
     return cast(dict[str, object], pins)
 
 
+_PAUSED_PROFILE_PINS = "paused_profile_pins"
+
+
 def _pin_selection(path: Path, groups: dict[str, object], group: role_map.Role) -> MemberPinSelection:
     if group != "workers":
         active = role_map.effective_claude_group(groups, group)
@@ -143,6 +146,8 @@ def _local_member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
     live_pins = _member_pins(path, group_map, role_map.LIVE_MEMBER_PINS)
     pin = live_pins.get(staff_id)
     if test_pin:
+        if staff_id in _member_pins(path, group_map, _PAUSED_PROFILE_PINS):
+            raise ValueError("The paused profile move is pending. Retry the move before resuming the member.")
         test_pins = _member_pins(path, group_map, role_map.TEST_MEMBER_PINS)
         family_pins = role_map.member_family_pins(test_pins.get(staff_id, pin))
         pin = family_pins.get(_pin_family(group))
@@ -204,15 +209,33 @@ def member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
     return _pin_label(result, group) if result else FollowMemberGroup()
 
 
+@dataclass(frozen=True)
+class PausedProfilePin:
+    operation: str
+    stage: bool
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[a-f0-9]{32}", self.operation):
+            raise ValueError("Invalid paused profile move.")
+
+
 def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, test_pin: bool,
-               action: MemberPinAction = MemberPinAction.MOVE, expected_revision: str = "") -> bool:
+               action: MemberPinAction = MemberPinAction.MOVE, expected_revision: str = "",
+               paused_profile: PausedProfilePin | None = None) -> bool:
     """Save a pin and report whether its expected selection was current."""
     label = _pin_label(target, group).label
+    if paused_profile is not None and (not test_pin or action is MemberPinAction.ROLLBACK):
+        raise ValueError("Only a paused test member can stage a profile move.")
     if (test_pin and group == "workers" and action is MemberPinAction.MOVE and expected_revision
             and _profile_switch_owns_account(staff_id, label)):
         action = MemberPinAction.PROFILE
     if not role_map.is_role_map_host():
         arguments = ("member-pin-write", staff_id, group, label)
+        if paused_profile is not None:
+            phase = "stage" if paused_profile.stage else "publish"
+            return role_map.ssh_role_map(
+                (*arguments, "test-role", "paused-profile", action.value, phase, paused_profile.operation)
+            ).strip() != "changed"
         if test_pin:
             try:
                 response = role_map.ssh_role_map((*arguments, "test-role", action.value, expected_revision)).strip()
@@ -230,10 +253,19 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
         if expected_revision and _pin_revision(selection) != expected_revision:
             return False
         clear = group == "workers" and action is MemberPinAction.MOVE
-        if clear and label != selection.label:
+        keep_pin = clear and label != selection.label
+        if keep_pin:
             if test_pin:
-                return _test_member_pin_matches(path, group_map, staff_id, selection, label)
-            raise ValueError(f"{label} is not the configured worker account {selection.label}")
+                if not _test_member_pin_matches(path, group_map, staff_id, selection, label):
+                    return False
+            else:
+                raise ValueError(f"{label} is not the configured worker account {selection.label}")
+        if test_pin and _stage_or_publish_paused_pin(path, group_map, staff_id, group, label, action, paused_profile):
+            return True
+        if keep_pin:
+            if paused_profile is not None:
+                write_text_atomic(path, json.dumps(group_map, sort_keys=True) + "\n")
+            return True
         pin = role_map.StoredMemberPin(group=selection.role, selection=selection.revision, label=label)
         if test_pin:
             test_pins = _member_pins(path, group_map, role_map.TEST_MEMBER_PINS)
@@ -265,6 +297,28 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
             group_map[role_map.LIVE_MEMBER_PINS] = live_pins
         write_text_atomic(path, json.dumps(group_map, sort_keys=True) + "\n")
     return True
+
+
+def _stage_or_publish_paused_pin(path: Path, document: dict[str, object], member: staff.StaffId, group: role_map.Role,
+                                 label: str, action: MemberPinAction, paused: PausedProfilePin | None) -> bool:
+    pending = _member_pins(path, document, _PAUSED_PROFILE_PINS)
+    if paused is None:
+        if member in pending:
+            raise ValueError("The paused profile move is pending.")
+        return False
+    requested = {"operation": paused.operation, "group": group, "label": label, "action": action.value}
+    saved = pending.get(member)
+    if saved is not None and saved != requested:
+        raise ValueError("The member has a different paused profile move.")
+    if paused.stage:
+        pending[member] = requested
+        document[_PAUSED_PROFILE_PINS] = pending
+        write_text_atomic(path, json.dumps(document, sort_keys=True) + "\n")
+        return True
+    if saved is None:
+        raise ValueError("The paused profile move was not staged.")
+    del pending[member]
+    return False
 
 
 def group_has_member_pins(group: role_map.ClaudeGroup) -> bool:
@@ -1050,7 +1104,7 @@ def claim_profile_submission(request_id: str, inputs: str, preview_id: str, prev
     """Claim one submission and release the filesystem lock before executing it."""
     path = _profile_submission_path(request_id)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with claim_lock():
+    with (admission if admission is not None else nullcontext()), claim_lock():
         saved = read_profile_submission(request_id, inputs, preview_id, digest=digest)
         if saved is None:
             saved = ProfileSubmission(request_id, inputs, preview_id, operation_id or uuid4().hex, preview)
@@ -1058,8 +1112,7 @@ def claim_profile_submission(request_id: str, inputs: str, preview_id: str, prev
             if saved.owner is not None and _claim_owner_is_live(saved.owner):
                 raise ValueError("the profile move request is in progress")
             saved = replace(saved, owner=own_claim_owner())
-            with admission if admission is not None else nullcontext():
-                _write_profile_submission(saved)
+            _write_profile_submission(saved)
     try:
         yield saved
     finally:

@@ -2576,12 +2576,25 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         choice = accounts.PickReason("codex2", accounts.NoWindow(), accounts.NoWindow(), "picked", has_room=True)
         entry = next_moves.ProfileNextMove("queued-fixture", registry, moves.ProfileMoveScope("worker", worker.id),
             moves.ProfileMoveTarget("gpt-test", "high", "codex2"), "codex", next_moves.TargetReset(now), now)
+        row = accounts.StatusRow("codex2", "codex", str(fixture.root / ".codex2"), "fixture@example.invalid",
+                                 (), 0, now, 0, "", False, now - timedelta(minutes=1),
+                                 agent_accounts.UsageReadOutcome.OK, now)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, now)
         with (patch.object(next_moves, "next_moves_file", return_value=fixture.root / "next_moves.json"),
+              patch.object(accounts, "read_status", return_value=reading) as read,
               patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ())) as capacity,
               patch.object(stop_resume, "stop", side_effect=AssertionError("The fixture worker is paused.")),
               patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)})):
             with next_moves.next_moves_lock():
                 next_moves.write_next_moves((), profiles=(entry,))
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 1)
+            self.assertIn("waiting for quota after the reset", errors.getvalue())
+            read.assert_called_once_with(source=accounts.RefreshResetUsage("codex2", now, False),
+                                         include_upcoming_move_lines=False)
+            capacity.assert_not_called()
+            self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
+            read.return_value = replace(reading, rows=(replace(row, read_at=now, resets_at=now + timedelta(days=7)),))
             with redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 3)
             self.assertIn("no capacity", errors.getvalue())
@@ -2591,8 +2604,10 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 0)
             saved = moves.profile_submission_for_request(entry.controller_request)
             self.assertIsNotNone(saved)
+            read.reset_mock()
             with patch.object(accounts, "preview_move", side_effect=AssertionError("A retry made a new preview.")):
                 self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 0)
+            read.assert_not_called()
             self.assertEqual(moves.profile_submission_for_request(entry.controller_request), saved)
             launch = member_launch.configured_launch(worker.id)
         self.assertEqual((launch.account.label, launch.model, launch.effort), ("codex2", "gpt-test", "high"))

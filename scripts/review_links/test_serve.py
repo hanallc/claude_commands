@@ -19222,6 +19222,19 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                     self.assertEqual(self.accounts_move_post(request)[0], 409)
             destination.assert_called_with("codex2")
             self.assertEqual(registry.read_bytes(), before)
+            admitted = self.accounts_move_preview(scope, target, scheduled=True)
+            self.assertEqual(self.accounts_move_post({**admitted, "when": {"reset": reset.isoformat()}}),
+                             (200, {"state": "scheduled"}))
+            saved, = next_moves.read_profile_next_moves()
+            with moves.claim_profile_submission(saved.controller_request, "inputs", "preview-id", "{}",
+                                                admission=next_moves.profile_queue_admission(saved)):
+                pass
+            self.assertEqual(next_moves.read_profile_next_moves(), (saved,))
+            listed = cast(list[dict[str, object]], self.accounts_move_data(self.port)["queued_profiles"])
+            self.assertTrue(listed[0]["started"])
+            status, reply = self.accounts_move_post({"action": "cancel-profile-next", "request_id": saved.id})
+            self.assertEqual(status, 400, reply)
+            self.assertIn("started", str(reply["reason"]))
 
     def test_accounts_http_refuses_invalid_json_submissions(self) -> None:
         from scripts.lib.test_models_registry import write_registry

@@ -585,6 +585,15 @@ def read_profile_next_moves(*, include_finished: bool = False) -> tuple[ProfileN
     return tuple(entry for entry in _decode_next_moves(raw).profiles if include_finished or not entry.outcome)
 
 
+def profile_next_move_status() -> tuple[ProfileNextMove, ...]:
+    """Display admission from the queue host without changing the log."""
+    if not role_map.is_role_map_host():
+        return _decode_next_moves(role_map.ssh_role_map(("next-profile-read",))).profiles
+    entries = read_profile_next_moves(include_finished=True)
+    return tuple(replace(entry, started=profile_move_admitted(entry)) if not entry.outcome else entry
+                 for entry in entries)
+
+
 def write_next_moves(entries: tuple[NextMove, ...], *, profiles: tuple[ProfileNextMove, ...] | None = None) -> None:
     """Replace the local log; the caller holds next_moves_lock."""
     _check_log_host()
@@ -622,6 +631,19 @@ def _send_profile_queue_edit(*arguments: str) -> None:
         raise NextMoveError(str(error)) from error
 
 
+def _check_queued_profile_registry(registry: Path) -> None:
+    """Require the queue host to have the pilot registry before accepting a request."""
+    from scripts.lib import models_registry
+
+    if registry.resolve() == registry and registry != models_registry.DEFAULT_PATH.resolve() and registry.is_file():
+        try:
+            with registry.open("rb"):
+                return
+        except OSError:
+            pass
+    raise NextMoveError("The queue host cannot open this pilot registry. Schedule on the pilot console on natedev.")
+
+
 def add_profile_next_move(entry: ProfileNextMove) -> None:
     """Save the whole profile move in one queue entry."""
     if not role_map.is_role_map_host():
@@ -632,6 +654,7 @@ def add_profile_next_move(entry: ProfileNextMove) -> None:
         for saved in current.profiles:
             if matches_profile_next_move(saved, entry):
                 return
+        _check_queued_profile_registry(entry.registry)
         for saved in current.profiles:
             if not saved.outcome and (saved.registry, saved.scope) == (entry.registry, entry.scope):
                 raise NextMoveError("Cancel the queued move before you schedule another one.")
@@ -650,7 +673,7 @@ def cancel_profile_next_move(registry: Path, request_id: str) -> None:
     with next_moves_lock():
         for saved in read_profile_next_moves():
             if (saved.registry, saved.id) == (registry, request_id):
-                if saved.started or moves.profile_submission_for_request(saved.controller_request) is not None:
+                if profile_move_admitted(saved):
                     raise NextMoveError("The queued move has started.")
                 update_profile_next_move(saved, replace(saved, outcome="cancelled"))
                 return
@@ -663,8 +686,11 @@ def profile_queue_admission(entry: ProfileNextMove) -> Generator[None]:
         if entry not in read_profile_next_moves():
             raise NextMoveError("The queued move was cancelled or changed.")
         yield
-        if not entry.started:
-            update_profile_next_move(entry, replace(entry, started=True))
+
+
+def profile_move_admitted(entry: ProfileNextMove) -> bool:
+    """Use the controller receipt or the started flag from an older queue."""
+    return entry.started or moves.profile_submission_for_request(entry.controller_request) is not None
 
 
 def update_profile_next_move(entry: ProfileNextMove, replacement: ProfileNextMove | None) -> None:

@@ -1538,6 +1538,26 @@ def _profile_switch_outcome(result: ProfileMemberResult, switched: stop_resume.P
     return result
 
 
+def _publish_paused_profile(member: PreparedProfileMember, expected: ProfileMemberResult, operation: str, *,
+                            pilot: bool) -> str:
+    row = member.row
+    group = role_map.member_account_role(moves.member_group(row), member.edit.result.settings.kind)
+    action = moves.MemberPinAction.PROFILE if pilot else moves.MemberPinAction.MOVE
+    with staff.row_operation(row.id):
+        current = staff.initial_snapshot().by_id(row.id)
+        if (current is None or not isinstance(current.paused, staff.Paused)
+                or (current.current_session, current.ownership) != (row.current_session, row.ownership)):
+            return "the paused member changed before publication"
+        if not moves.pin_member(row.id, group, expected["account"], test_pin=True, action=action,
+                                paused_profile=moves.PausedProfilePin(operation, stage=True)):
+            return "the destination account changed"
+        _ = _publish_named_edit(member.edit, member.profile_role)
+        if not moves.pin_member(row.id, group, expected["account"], test_pin=True, action=action,
+                                paused_profile=moves.PausedProfilePin(operation, stage=False)):
+            return "the destination account changed"
+    return ""
+
+
 def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMemberResult, prepared: PreparedProfileMove,
                           target: ProfileMoveTarget, operation: ProfileSwitchOperation,
                           rollback_rows: dict[str, ProfileRowRollback], *, submission: moves.ProfileSubmission,
@@ -1576,16 +1596,19 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                                     if claim.request.operation in (operation.id, operation.previous)
                                     else "the member has an admitted move")
                 return result
-        if not target.account or before.kind != settings.kind:
+        if target.account and before.kind == settings.kind:
+            reason = _publish_paused_profile(member, expected, operation.id, pilot=prepared.pilot)
+            if reason:
+                result["status"], result["reason"] = "pending", reason
+                return result
+        else:
             _ = _publish_named_edit(member.edit, member.profile_role)
-        if target.account:
+        if target.account and before.kind != settings.kind:
             group = role_map.member_account_role(moves.member_group(row), settings.kind)
             action = moves.MemberPinAction.PROFILE if prepared.pilot else moves.MemberPinAction.MOVE
             if not moves.pin_member(row.id, group, expected["account"], test_pin=True, action=action):
                 result["status"], result["reason"] = "pending", "the destination account changed"
                 return result
-            if before.kind == settings.kind:
-                _ = _publish_named_edit(member.edit, member.profile_role)
         result["observed_profile"] = expected["actual_profile"]
         result["status"] = "scheduled"
         return result

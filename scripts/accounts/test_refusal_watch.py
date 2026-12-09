@@ -158,14 +158,19 @@ class QueuedProfileWatchTests(unittest.TestCase):
             moves.ProfileMoveTarget("sol", "high", "codex2"), "codex", next_moves.TargetReset(NOW), NOW)
         account = next_moves.ClaudeGroupMove("account-fixture", "units", 5, 0, "claude2", NOW)
 
-        def publish(_: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, started=True),))
+        def publish(request: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
             self.assertEqual(next_moves.read_next_moves(), (account,))
+            with moves.claim_profile_submission(request.controller_request, "inputs", "preview-id", "{}",
+                                                admission=next_moves.profile_queue_admission(request)) as receipt:
+                self.assertTrue(next_moves.profile_move_admitted(request))
+                moves.finish_profile_submission(receipt, "{}")
             return subprocess.CompletedProcess([], 0, "", "")
 
         with (patch.object(socket, "gethostname", return_value="natedev"),
               patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(refusal_watch, "state_root", return_value=home),
+              patch.object(moves, "store_file", return_value=home / "moves.jsonl"),
               patch.object(next_moves, "next_moves_file", return_value=queue),
               patch.object(refusal_watch, "renew_expired_logins", return_value=[]),
               patch.object(refusal_watch, "_run", return_value=["Account pass."]),
@@ -177,7 +182,7 @@ class QueuedProfileWatchTests(unittest.TestCase):
             controller.assert_not_called()
             self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
             output = refusal_watch.run(NOW, recover_units=False, account_config=conf.read(settings))
-            controller.assert_called_once_with(replace(entry, started=True))
+            controller.assert_called_once_with(entry)
             self.assertEqual(output, ["Account pass.", "unit: ran profile move to codex2"])
             self.assertEqual(next_moves.read_profile_next_moves(), ())
             self.assertEqual(next_moves.read_next_moves(), (account,))

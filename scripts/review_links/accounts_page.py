@@ -3336,7 +3336,7 @@ popup.querySelector('[data-color-save]').addEventListener('click',()=>{
 });
 addEventListener('resize',position);addEventListener('scroll',position,{passive:true});
 function closeMoveDialog(){
- if(!moveButton || moveSaving || moveDraft?.unknownSchedule) return;
+ if(!moveButton || moveSaving || moveDraft?.unknownSubmission) return;
  const button=moveButton;
  moveButton=null;moveAccountButton=null;moveDraft=null;movePreviewRequest++;
  moveDialog.close();button.setAttribute('aria-expanded','false');
@@ -4361,7 +4361,7 @@ modelOptions?.addEventListener('click',event=>{
 });
 for(const kind of ['input','change','click']){
  moveWhen.addEventListener(kind,event=>{
-  if(moveSaving || moveDraft?.unknownSchedule) return;
+  if(moveSaving || moveDraft?.unknownSubmission) return;
   if(event.target.closest('[data-move-percent-body]')) moveWhenChoice('percent').checked=true;
   if(!pilotEntry || pilotEntry.groupTiming) updateMoveHint();
   else if(moveWhen.querySelector('[name=when]:checked')?.value!==pilotEntry.timing) refreshPilotMove();
@@ -4390,7 +4390,7 @@ async function submitSharedMove(){
  const draft=moveDraft;
  if(!draft) return;
  const {key,scope,target,preview_id,request_id}=draft;
- const when=draft.unknownSchedule ?? profileWhen();
+ const when=draft.unknownSubmission ? draft.unknownSubmission.when : profileWhen();
  if(!when) moveRequests.set(key,draft);
  moveError.hidden=true;moveSaving=true;moveForm.setAttribute('aria-busy','true');
  const controls=draft.unknownControls ?? [...moveForm.querySelectorAll('fieldset:not(:disabled),button:not(:disabled)')];
@@ -4401,7 +4401,7 @@ async function submitSharedMove(){
   const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when ? {when} : {})});
   if(when){
    if(result.state!=='scheduled') throw new Error('The schedule result is unavailable.');
-   delete draft.unknownSchedule;accepted=true;return;
+   delete draft.unknownSubmission;accepted=true;return;
   }
   const members=result.members ?? [];
   const receipts=members.filter(member=>member.operation_id).map(member=>{
@@ -4416,25 +4416,29 @@ async function submitSharedMove(){
   renderMemberProfiles();
   const failed=members.find(member=>member.state==='failed');
   if(failed || !receipts.length){
+   if(!failed && !result.reason && target.profile && target.account) throw new Error('The move result is unavailable.');
+   delete draft.unknownSubmission;
    reason=failed?.reason || result.reason || '';
    return;
   }
+  delete draft.unknownSubmission;
   draft.accepted=true;
   if(!receipts.some(outstandingReceipt)) moveRequests.delete(key);
   accepted=true;
  }catch(error){
   reason=error?.reason || (moveEndpoint ? 'The move result is unavailable. Try again.' : '');
   if(error?.refused){
-   delete draft.unknownSchedule;
+   delete draft.unknownSubmission;
    moveRequests.delete(key);moveDraft=null;movePreview.hidden=true;refused=true;
    if(pilotEntry) pilotEntry.retry=null;
-  }else if(when){
-   draft.unknownSchedule=when;
+  }else if(when || (target.profile && target.account)){
+   draft.unknownSubmission={when};
    draft.unknownControls=controls;
-   reason='The schedule result is unavailable. Select Save to check the same request.';
+   const action=when ? 'schedule' : 'move';
+   reason='The '+action+' result is unavailable. Select Save to check the same request.';
   }
  }finally{
-  for(const control of controls) control.disabled=Boolean(draft.unknownSchedule) && control!==moveSubmit;
+  for(const control of controls) control.disabled=Boolean(draft.unknownSubmission) && control!==moveSubmit;
   if(refused) moveSubmit.disabled=true;
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){
@@ -4449,7 +4453,7 @@ async function submitSharedMove(){
 }
 async function submitMoveDialog(){
  if(!moveButton || moveSaving || moveSubmit.disabled) return;
- if(moveDraft?.unknownSchedule){await submitSharedMove();return;}
+ if(moveDraft?.unknownSubmission){await submitSharedMove();return;}
  if(pilotEntry && !pilotEntry.groupTiming){
   const selection=pilotSelection();
   if(selection.unchanged || selection.key===moveDraft?.key && unchangedRoleAccount(moveDraft)){
