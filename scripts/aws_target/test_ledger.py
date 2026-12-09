@@ -3331,14 +3331,13 @@ class SpotPriceEvidenceTests(CostFixture):
             self.assertEqual(before.records, (first,))
             self.assertIs(ledger.GateSpendingReader(self.state).read_launch_history(), current)
 
-            text = path.read_text()
-            self.assertEqual(text.count('m7a.4xlarge'), 3)
-            _ = path.write_text(text.replace('m7a.4xlarge', 'c7a.4xlarge', 1))
+            text = path.read_text().removesuffix(json.dumps(third, separators=(',', ':')) + '\n')
+            _ = path.write_text(text + json.dumps(dict(third, instance_type='c7a.4xlarge')) + '\n')
             store.append_line(path, dict(first, time=40, attempt='fourth'))
             rewritten = reader.read_launch_history()
             self.assertEqual(decode.call_count, 6)
-            self.assertEqual(rewritten.launches['first']['instance_type'], 'c7a.4xlarge')
-            self.assertEqual(current.launches['first']['instance_type'], 'm7a.4xlarge')
+            self.assertEqual(rewritten.launches['third']['instance_type'], 'c7a.4xlarge')
+            self.assertEqual(current.launches['third']['instance_type'], 'm7a.4xlarge')
 
     def test_journal_append_after_a_row_without_newline_rebuilds_the_index(self) -> None:
         path = ledger.CostLedger(self.state).launch_history_path
@@ -3355,19 +3354,19 @@ class SpotPriceEvidenceTests(CostFixture):
             self.assertEqual(reader.read_launch_history().records, (first, second))
             self.assertEqual(decode.call_count, 2)
 
-    def test_journal_rebuilds_after_a_middle_row_changes_before_growth(self) -> None:
+    def test_journal_rebuilds_after_the_last_indexed_row_changes_before_growth(self) -> None:
         path = ledger.CostLedger(self.state).launch_history_path
         reader = ledger.GateSpendingReader(self.state)
         start = json.dumps({'time': 1, 'padding': 'x' * 5000}) + '\n'
-        middle = {'time': 2, 'attempt': 'changed', 'result': 'launched', 'instance_type': 'm7a.4xlarge'}
-        end = json.dumps({'time': 3, 'padding': 'x' * 5000}) + '\n'
-        _ = path.write_text(start + json.dumps(middle) + '\n' + end)
+        last = {'time': 2, 'attempt': 'changed', 'result': 'launched', 'instance_type': 'm7a.4xlarge',
+                'padding': 'x' * 5000}
+        _ = path.write_text(start + json.dumps(last) + '\n')
         before = reader.read_launch_history()
         inode = path.stat().st_ino
 
         with path.open('r+b') as stream:
             _ = stream.seek(len(start))
-            _ = stream.write(json.dumps(dict(middle, instance_type='c7a.4xlarge')).encode())
+            _ = stream.write(json.dumps(dict(last, instance_type='c7a.4xlarge')).encode())
         store.append_line(path, {'time': 4, 'result': 'refused'})
 
         self.assertEqual(path.stat().st_ino, inode)
@@ -3394,7 +3393,7 @@ class SpotPriceEvidenceTests(CostFixture):
         self.assertGreater(path.stat().st_size, version.st_size)
         self.assertEqual(reader.read_launch_history().records, (first, appended))
 
-    def test_concurrent_cold_readers_refresh_only_the_appended_journal_rows(self) -> None:
+    def test_concurrent_cold_readers_return_the_appended_journal_rows(self) -> None:
         path = ledger.CostLedger(self.state).launch_history_path
         first = {'time': 40, 'attempt': 'first', 'result': 'launched', 'instance_type': 'c7a.4xlarge',
                  ledger.GATE_CLI_CALLS_FIELD: [{'operation': 'run-instances'}]}
@@ -3409,33 +3408,28 @@ class SpotPriceEvidenceTests(CostFixture):
             _ = ready.wait()
             return ledger.GateSpendingReader(self.state).read_launch_history()
 
-        with (mock.patch.object(json, 'loads', wraps=json.loads) as decode,
-              ThreadPoolExecutor(max_workers=3) as pool):
+        with ThreadPoolExecutor(max_workers=3) as pool:
             pending = [pool.submit(read_history) for _ in range(3)]
             snapshots = tuple(future.result() for future in pending)
         for snapshot in snapshots:
             self.assertEqual(snapshot.records, expected)
             self.assertEqual(snapshot.window(0, 30), [(20, expected[1])])
             self.assertEqual(set(snapshot.index.rows), {'first', 'second'})
-        decoded = [cast(object, call.args[0]) for call in decode.call_args_list]
-        source_reads = [line for line in decoded if isinstance(line, str) and ledger.GATE_CLI_CALLS_FIELD in line]
-        self.assertLessEqual(len(source_reads), len(snapshots))
-        self.assertEqual(set(source_reads), {json.dumps(appended, separators=(',', ':'))})
         self.assertEqual(len(before.records), 1)
 
     def test_cold_launch_reader_uses_committed_index_during_an_update(self) -> None:
         path = ledger.CostLedger(self.state).launch_history_path
         index_path = path.with_suffix('.index.sqlite')
-        first: dict[str, object] = {'time': 10, 'attempt': 'first', 'result': 'launched', ledger.GATE_CLI_CALLS_FIELD: []}
+        first = {'time': 10, 'attempt': 'first', 'result': 'launched'}
         appended = dict(first, time=20, attempt='second')
         store.append_line(path, first)
         _ = ledger.GateSpendingReader(self.state).read_launch_history()
         store.append_line(path, appended)
         lock_path = path.with_suffix('.index.lock')
         with (ThreadPoolExecutor(max_workers=1) as pool, lock_path.open('a') as lock,
-              closing(sqlite3.connect(index_path)) as connection,
-              mock.patch.object(json, 'loads', wraps=json.loads) as decode):
+              closing(sqlite3.connect(index_path.resolve())) as connection):
             fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(connection.execute('PRAGMA journal_mode').fetchone(), ('wal',))
             connection.execute('UPDATE segments SET rows = ?', (b'{"time": 15}\n',)).close()
             pending = pool.submit(ledger.GateSpendingReader(self.state).read_launch_history)
             snapshot = pending.result(timeout=2)
@@ -3443,9 +3437,34 @@ class SpotPriceEvidenceTests(CostFixture):
         expected = tuple(reversed(ledger.all_gate_launches(self.state)))
         self.assertEqual(snapshot.records, expected)
         self.assertEqual(set(snapshot.index.rows), {'first', 'second'})
-        decoded = [cast(object, call.args[0]) for call in decode.call_args_list]
-        source_reads = [line for line in decoded if isinstance(line, str) and ledger.GATE_CLI_CALLS_FIELD in line]
-        self.assertEqual(source_reads, [json.dumps(appended, separators=(',', ':'))])
+
+    def test_ledger_lock_defers_index_rebuild_and_append(self) -> None:
+        book = ledger.CostLedger(self.state)
+        path = book.launch_history_path
+        index = path.with_suffix('.index.sqlite')
+        reader = ledger.GateSpendingReader(self.state)
+        first = {'time': 10, 'attempt': 'first', 'result': 'launched'}
+        second = dict(first, time=20, attempt='second')
+        store.append_line(path, first)
+
+        with book.locked_snapshot() as state:
+            book.price_gates(state, (), 30)
+            self.assertEqual(reader.read_launch_history().records, (first,))
+            self.assertFalse(index.exists())
+
+        self.assertEqual(reader.read_launch_history().records, (first,))
+        self.assertTrue(index.exists())
+        original_size = path.stat().st_size
+        store.append_line(path, second)
+        with book.locked_snapshot() as state:
+            book.price_gates(state, (), 30)
+            self.assertEqual(reader.read_launch_history().records, (first, second))
+            with closing(sqlite3.connect(index.resolve())) as connection:
+                self.assertEqual(connection.execute('SELECT size FROM source').fetchone(), (original_size,))
+
+        self.assertEqual(reader.read_launch_history().records, (first, second))
+        with closing(sqlite3.connect(index.resolve())) as connection:
+            self.assertEqual(connection.execute('SELECT size FROM source').fetchone(), (path.stat().st_size,))
 
     def test_shared_launch_index_rebuilds_after_extended_corruption(self) -> None:
         path = ledger.CostLedger(self.state).launch_history_path

@@ -1301,13 +1301,14 @@ The worker logs launch evidence before it reads the instance ID.
 Ranking, cap pricing, and the AWS page use the spending reader's index of `cloud-gate-launches.jsonl`.
 Workers share the index in `cloud-gate-launches.index.sqlite`.
 Readers use the last committed index without the update lock.
+SQLite WAL lets readers use that version during a commit.
 The updater skips a write if `cloud-gate-launches.index.lock` is busy.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
-The index stores the file identity, end offset, and SHA-256 digest of the indexed journal bytes.
-When the file grows, the reader verifies the digest through the old end offset.
-The reader decodes only the new journal rows if the digest matches and the previous data ends at a newline.
+The index stores the file identity, end offset, and the offset and SHA-256 digest of the last complete indexed row.
+When the same file grows, the reader verifies that row before it decodes the new rows.
 The reader reads the source journal after a replacement, truncation, failed match, or index damage.
-The updater publishes a rebuilt index with one atomic rename.
+Cap pricing defers index updates while it holds `cost-ledger.lock`.
+The updater publishes a rebuilt index by switching the link to the new database.
 The launch row records the time for the ranking history read as `read_launch_history` in `local_steps`.
 `launch.json` saves the ranked region, type, subnet, and zone list before the first launch step.
 Resumed launches keep that list and their offset-based ClientToken values.
