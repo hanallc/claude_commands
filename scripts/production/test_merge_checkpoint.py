@@ -1745,10 +1745,10 @@ raise SystemExit(1)
         self.assertEqual(self.events("checkpoint-test"), [])
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
 
-    def test_docs_only_scans_read_the_commit_after_a_local_edit(self) -> None:
+    def test_docs_only_checkpoint_stops_after_a_local_edit(self) -> None:
         path = "docs/accounts.md"
-        contents = "# Accounts\n"
-        checkpoint = self.checkpoint(path, contents)
+        published = self.git("rev-parse", "production", cwd=self.origin)
+        checkpoint = self.checkpoint(path, "# Accounts\n")
         prepare = merge_checkpoint.prepare_checkpoint
         edited = "Use /ag" + "ent.\n"
 
@@ -1761,11 +1761,25 @@ raise SystemExit(1)
         with mock.patch.object(merge_checkpoint, "prepare_checkpoint", side_effect=prepare_then_edit):
             result = self.run_checkpoint(checkpoint).process
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Markdown scans: ok — model name scan", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("test: failed — Markdown scans: the merge checkout has local changes", result.stdout)
         self.assertEqual(self.events("checkpoint-test"), [])
         self.assertEqual((self.gate_checkout / path).read_text(encoding="utf-8"), edited)
-        self.assertEqual(self.git("show", f"production:{path}", cwd=self.origin), contents.strip())
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+
+    def test_markdown_scans_require_a_clean_checkout_of_the_publication_tree(self) -> None:
+        scans = merge_checkpoint.MarkdownScans()
+        tip = self.git("rev-parse", "HEAD")
+        path = "docs/accounts.md"
+        checkpoint = self.checkpoint(path, "# Accounts\n")
+
+        with mock.patch.object(merge_checkpoint, "scan_markdown") as scan:
+            with self.assertRaisesRegex(checkpoint_gate.Stop, "tree differs from the publication tree"):
+                scans.check(self.checkout, checkpoint)
+            self.write(self.checkout, path, "# Untracked\n")
+            with self.assertRaisesRegex(checkpoint_gate.Stop, "merge checkout has local changes"):
+                scans.check(self.checkout, tip)
+            scan.assert_not_called()
 
     def test_docs_only_checkpoint_scans_the_tree_after_main_settings_move(self) -> None:
         self.add_markdown_scan_policy()
@@ -1775,10 +1789,11 @@ raise SystemExit(1)
         scan = merge_checkpoint.scan_markdown
         scanned: list[str] = []
 
-        def scan_then_move_main(checkout: Path, commit: str) -> None:
-            scanned.append(self.git("rev-parse", f"{commit}^{{tree}}", cwd=checkout))
-            scan(checkout, commit)
+        def scan_then_move_main(checkout: Path) -> str:
+            scanned.append(self.git("rev-parse", "HEAD^{tree}", cwd=checkout))
+            result = scan(checkout)
             _ = self.push_main_change("config/names.toml", names, "tune(names): rename the worker role")
+            return result
 
         with mock.patch.object(merge_checkpoint, "scan_markdown", side_effect=scan_then_move_main):
             result = self.run_checkpoint(checkpoint)

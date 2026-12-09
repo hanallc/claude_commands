@@ -1201,30 +1201,24 @@ def report_docs_tests_skipped(paths: frozenset[str]) -> None:
     checkpoint_gate.report("test", "skipped", f"docs-only ({len(paths)} Markdown {noun})")
 
 
-def scan_markdown(checkout: Path, commit: str) -> None:
-    with tempfile.TemporaryDirectory(prefix="markdown-scan-") as directory:
-        snapshot = Path(directory).resolve() / "checkout"
-        environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-        environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1")
-        for command in (
-            ["git", "-C", str(checkout), "clone", "--shared", "--no-checkout", "--quiet", "--", str(checkout), str(snapshot)],
-            ["git", "-C", str(snapshot), "-c", f"core.hooksPath={os.devnull}", "checkout", "--detach", "--quiet", commit],
-        ):
-            _ = good(subprocess.run(command, env=environment, capture_output=True, text=True, check=False), "test")
-        listed = subprocess.run(["git", "-C", str(snapshot), "ls-files", "--stage", "-z"], env=environment,
-                                capture_output=True, text=True, check=False)
-        for entry in good(listed, "test").split("\0"):
-            if entry.startswith("120000 "):
-                link = snapshot / entry.partition("\t")[2]
-                target = Path(os.path.realpath(link))
-                if not target.is_relative_to(snapshot) or target.is_relative_to(snapshot / ".git"):
-                    link.unlink()
-        command = [PYTHON, str(Path(__file__).resolve()), "--scan-markdown", str(snapshot)]
-        result = subprocess.run(command, env=environment, capture_output=True, text=True, check=False)
+def require_markdown_checkout(checkout: Path, tree: str) -> None:
+    if good(git(checkout, "rev-parse", "HEAD^{tree}"), "test") != tree:
+        raise checkpoint_gate.Stop("test", "failed", "Markdown scans: the merge checkout tree differs from the publication tree",
+                                   "restore the publication tree in the merge checkout and retry")
+    status = good(git(checkout, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all",
+                      "--ignore-submodules=none"), "test")
+    if status:
+        raise checkpoint_gate.Stop("test", "failed", "Markdown scans: the merge checkout has local changes",
+                                   "clear the local changes in the merge checkout and retry")
+
+
+def scan_markdown(checkout: Path) -> str:
+    command = [PYTHON, str(Path(__file__).resolve()), "--scan-markdown", str(checkout)]
+    result = cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, text=True, check=False))
     if result.returncode:
         detail = result.stderr.strip() or f"Markdown content scans exited with status {result.returncode}"
         raise checkpoint_gate.Stop("red", "failed", detail, "repair the Markdown content and send a new checkpoint")
-    checkpoint_gate.report("Markdown scans", "ok", result.stdout.strip())
+    return result.stdout.strip()
 
 
 class MarkdownScans:
@@ -1235,9 +1229,12 @@ class MarkdownScans:
 
     def check(self, checkout: Path, commit: str) -> None:
         tree = good(git(checkout, "rev-parse", f"{commit}^{{tree}}"), "test")
+        require_markdown_checkout(checkout, tree)
         if tree not in self.scanned:
-            scan_markdown(checkout, commit)
+            scans = scan_markdown(checkout)
+            require_markdown_checkout(checkout, tree)
             self.scanned.add(tree)
+            checkpoint_gate.report("Markdown scans", "ok", scans)
 
 
 def _origin_merge_refs(request: MergeRequest) -> list[str]:

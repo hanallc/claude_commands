@@ -357,7 +357,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Shrink, as-built, and child hand-off checkpoints use the same rule.
      A batch skips the gate when every checkpoint meets the rule.
      The merge reports the number of changed Markdown files.
-     If any checkpoint is docs-only, run the role terms audit and model name scan on a private checkout of the publication commit.
+     If any checkpoint is docs-only, run the role terms audit and model name scan in the merge checkout.
+     The checkout must have the publication tree and no tracked or untracked changes.
      A mixed batch runs both scans and the merge test gate.
      The role terms audit uses `scripts/production/role_terms.toml` when the repository has that file.
      The model name scan uses `scripts/agents/test_no_old_model_names.py`.
