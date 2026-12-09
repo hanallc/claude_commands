@@ -1537,13 +1537,13 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                    operation: str, revision: str, original: models_registry.LaunchSettings, *,
                    publish_profile: Callable[[], object], verify_profile: Callable[[], None],
                    restore_profile: Callable[[], None], pin_account: bool = False, retain_claim: bool = False,
-                   legacy_group: bool = False
+                   legacy_group: bool = False, configuration: models_registry.LaunchModelConfiguration | None = None
                    ) -> ProfileSwitchResult:
     """Switch one test owner and confirm its continuation."""
     stopped = stop_profile_switch(row, record, settings, account, operation, revision, original,
                                   publish_profile=publish_profile, verify_profile=verify_profile,
                                   restore_profile=restore_profile, pin_account=pin_account, retain_claim=retain_claim,
-                                  legacy_group=legacy_group)
+                                  legacy_group=legacy_group, configuration=configuration)
     if not isinstance(stopped, ProfileSwitchStopped):
         return stopped
     if stopped.needs_export:
@@ -1579,7 +1579,8 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
                         operation: str, revision: str, original: models_registry.LaunchSettings, *,
                         publish_profile: Callable[[], object], verify_profile: Callable[[], None],
                         restore_profile: Callable[[], None], pin_account: bool, retain_claim: bool, previous_operation: str = "",
-                        preflight_checked: bool = False, legacy_group: bool = False
+                        preflight_checked: bool = False, legacy_group: bool = False,
+                        configuration: models_registry.LaunchModelConfiguration | None = None
                         ) -> ProfileSwitchStopped | ProfileSwitchResult:
     """Save the switch journal, fence the owner and prove the source stopped."""
     from scripts.agents import restart
@@ -1612,7 +1613,7 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
             claim = _admit_profile_switch(source, request)
             return _recover_profile_source(record, original, settings.kind, operation, path, journal, claim,
                                            restore_profile, retain_claim=retain_claim)
-        launch = restart.prepare_profile_switch(row, record, settings, account, operation)
+        launch = restart.prepare_profile_switch(row, record, settings, account, operation, configuration=configuration)
         if journal.needs_preflight and not preflight_checked:
             preflight_profile_switch((row.id,))
         if journal.step is ProfileSwitchStep.ADMITTED:

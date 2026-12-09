@@ -460,8 +460,11 @@ def _edit_cli_family(family: str, reason: str, *, apply: bool, scope: str,
                 if tool == "hand_made":
                     kept.append(key)
                     continue
-                pair = model_edits.get(model_key, model.value)
-                models_registry.check_agent_value(models_registry.registry_path(), f"cli.{tool}", family, pair)
+                for saved_key, setting in settings.items():
+                    host = saved_key.removeprefix(f"{model_key}.")
+                    if saved_key == model_key or (host != saved_key and host and "." not in host):
+                        pair = model_edits.get(saved_key, setting.value)
+                        models_registry.check_agent_value(models_registry.registry_path(), f"cli.{tool}", family, pair)
         if pending is None:
             return False
         changed = False

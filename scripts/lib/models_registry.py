@@ -698,7 +698,9 @@ def _resolve_profile_keys(role: str, keys: tuple[str, ...],
                           snapshot: LaunchModelConfiguration | RegistryEditBase, *,
                           requested_family: Literal["claude", "codex", "assigned"] = "assigned") -> ResolvedProfile:
     launch_task = ROLE_LAUNCH_TASKS[keys[-1]]
-    selected, key, active_family = _select_role_profile(keys, snapshot, requested_family)
+    saved = _role_settings(snapshot)
+    approved = registry_rows.approved_role_form(snapshot.text)
+    selected, key, active_family = _select_role_profile(keys, saved, requested_family, approved=approved)
     if selected is not None:
         profile = selected
     elif active_family:
@@ -721,7 +723,7 @@ def _resolve_profile_keys(role: str, keys: tuple[str, ...],
     settings = _resolve_settings(
         snapshot, '_agents_resolve_pair "$2" "$3" "$4" "$5"',
         [launch_task, profile.family, profile.model_pair(), key], key,
-        role_tier=_profile_launch_tier(snapshot, launch_task, keys))
+        role_tier=_profile_launch_tier(snapshot, launch_task, keys, saved=saved))
     expanded = next((row.value for row in reversed(snapshot.rows)
                      if (row.section, row.key) == ("claude.families", profile.model)), settings.model)
     if profile.family != "claude":
@@ -729,39 +731,43 @@ def _resolve_profile_keys(role: str, keys: tuple[str, ...],
     return ResolvedProfile(profile, key, expanded, snapshot.revision, settings)
 
 
-def _setting_at_profile_keys(snapshot: ConfigurationSources, keys: tuple[str, ...],
-                             setting: registry_rows.RoleSettingName) -> RoleSettingValue | RoleSettingAbsent:
-    saved = {row.key: row.value for row in snapshot.rows if row.section == "roles" and row.key}
+def _role_settings(snapshot: ConfigurationSources) -> dict[str, str]:
+    return {row.key: row.value for row in snapshot.rows if row.section == "roles" and row.key}
+
+
+def _settings_at_profile_keys(saved: Mapping[str, str], keys: tuple[str, ...],
+                              setting: registry_rows.RoleSettingName) -> Generator[RoleSettingValue]:
     if not keys:
-        return RoleSettingAbsent()
+        return
+    if keys[-1].startswith("worker.") and keys[-1] != "worker.model":
+        keys = (*keys, "worker.model")
     for key in keys:
         address = registry_rows.parse_role_key(key)
         selected = address._replace(setting=setting).encoded()
         if selected in saved:
-            return RoleSettingValue(saved[selected], selected)
-    if keys[-1].startswith("worker."):
-        default = registry_rows.RoleKey("worker", (), setting).encoded()
-        if default in saved:
-            return RoleSettingValue(saved[default], default)
-    return RoleSettingAbsent()
+            yield RoleSettingValue(saved[selected], selected)
 
 
 def _profile_setting(keys: tuple[str, ...], snapshot: ConfigurationSources) -> RoleSettingValue | RoleSettingAbsent:
     return _setting_at_profile_keys(snapshot, keys, "model")
 
 
-def _select_role_profile(keys: tuple[str, ...], snapshot: ConfigurationSources, family: str,
+def _setting_at_profile_keys(snapshot: ConfigurationSources, keys: tuple[str, ...],
+                             setting: registry_rows.RoleSettingName) -> RoleSettingValue | RoleSettingAbsent:
+    return next(_settings_at_profile_keys(_role_settings(snapshot), keys, setting), RoleSettingAbsent())
+
+
+def _select_role_profile(keys: tuple[str, ...], saved: Mapping[str, str], family: str, *, approved: bool,
                          ) -> tuple[RoleProfile | None, str, str]:
     active_family = ""
-    for index in range(len(keys)):
-        setting = _profile_setting(keys[index:], snapshot)
-        if isinstance(setting, RoleSettingAbsent):
-            break
+    for setting in _settings_at_profile_keys(saved, keys, "model"):
         profiles = parse_role_profiles(setting.value)
         active_family = active_family or profiles[0].family
         for profile in profiles:
             if family in ("assigned", profile.family):
                 return profile, setting.key, active_family
+        if not approved:
+            break
     return None, "", active_family
 
 
@@ -792,12 +798,15 @@ def _shell_role_profile(configuration: LaunchModelConfiguration, arguments: Argu
             keys = (selected_key, default_key)
     else:
         keys = (default_key,) if default_key else ()
-    profile, key, active_family = _select_role_profile(keys, configuration, arguments.family or "assigned")
+    saved = _role_settings(configuration)
+    approved = registry_rows.approved_role_form(configuration.text)
+    profile, key, active_family = _select_role_profile(keys, saved, arguments.family or "assigned", approved=approved)
     if not active_family:
         assignments = {row.key: row.value for row in configuration.rows if row.section == "assignments" and row.key}
         active_family = assignments.get(task) or assignments.get(task.partition(".")[0], "")
     family, pair = (profile.family, profile.model_pair()) if profile is not None else ("", "")
-    tier = _profile_launch_tier(configuration, task, keys)
+    tier_keys = (default_key,) if not approved and arguments.family and not key and default_key else keys
+    tier = _profile_launch_tier(configuration, task, tier_keys, saved=saved)
     fields = {"task": task, "family": family, "active_family": active_family, "pair": pair, "key": key, "tier": tier}
     return "".join(f"_role_profile_{name}={shlex.quote(value)}\n" for name, value in fields.items())
 
@@ -1221,16 +1230,16 @@ def launch_settings(section: str, key: str, family: Literal["claude", "codex", "
         return _cli_launch_settings(key, family, configuration)
     task = f"{section}.{key}"
     role_key = next((role for role, legacy_task in ROLE_LAUNCH_TASKS.items() if legacy_task == task), "")
-    setting = (_profile_setting((role_key,), configuration)
-               if role_key and roles_configured(configuration) else RoleSettingAbsent())
-    if isinstance(setting, RoleSettingValue):
-        for profile in parse_role_profiles(setting.value):
-            if family not in ("assigned", profile.family):
-                continue
+    if role_key and roles_configured(configuration):
+        keys = (role_key,)
+        saved = _role_settings(configuration)
+        approved = registry_rows.approved_role_form(configuration.text)
+        profile, selected, active_family = _select_role_profile(keys, saved, family, approved=approved)
+        if profile is not None:
             return _resolve_settings(configuration, '_agents_resolve_pair "$2" "$3" "$4" "$5"',
-                                     [task, profile.family, profile.model_pair(), role_key], role_key,
-                                     role_tier=_role_launch_tier(configuration, task, role_key))
-        if registry_rows.approved_role_form(configuration.text):
+                                     [task, profile.family, profile.model_pair(), role_key], selected,
+                                     role_tier=_profile_launch_tier(configuration, task, keys, saved=saved))
+        if approved and active_family:
             raise ValueError(f"{task}: no configured {family} model")
     resolver = 'agents_resolve "$2.$3"' if family == "assigned" else '_agents_resolve_in_family "$2.$3" "$4"'
     resolver_arguments: list[str] = [] if family == "assigned" else [family]
@@ -1808,9 +1817,12 @@ def _role_launch_tier(configuration: ConfigurationSources, task: str, selected: 
     return _legacy_tier({(row.section, row.key): row.value for row in configuration.rows}, task)
 
 
-def _profile_launch_tier(configuration: ConfigurationSources, task: str, keys: tuple[str, ...]) -> str:
-    setting = _setting_at_profile_keys(configuration, keys, "service_tier")
-    if isinstance(setting, RoleSettingValue) and setting.value:
+def _profile_launch_tier(configuration: ConfigurationSources, task: str, keys: tuple[str, ...], *,
+                         saved: Mapping[str, str] | None = None) -> str:
+    if saved is None:
+        saved = _role_settings(configuration)
+    setting = next(_settings_at_profile_keys(saved, keys, "service_tier"), None)
+    if setting is not None and setting.value:
         return setting.value
     return _legacy_tier({(row.section, row.key): row.value for row in configuration.rows}, task)
 
@@ -2204,12 +2216,14 @@ def _migration_worker_hold_settings(configuration: LaunchModelConfiguration, rec
 
 def _role_window_comments(text: str) -> str:
     """Put a format comment before each role compact window."""
-    windows = {row.line for row in registry_rows.records(text)
-               if row.section == "roles" and row.key.endswith(".compact_window")}
     lines: list[str] = []
+    section = ""
     for line in text.splitlines(keepends=True):
-        if line.rstrip("\r\n") in windows and (not lines or not lines[-1].lstrip().startswith(
-                ("# whole:", "# range:", "# text:"))):
+        content = line.partition("#")[0].strip()
+        if content.startswith("[") and content.endswith("]"):
+            section = content
+        if section == "[compact_windows]" and "=" in content and not lines[-1].lstrip().startswith(
+                ("# whole:", "# range:", "# text:")):
             if lines and "=" in lines[-1].partition("#")[0]:
                 lines.append("\n")
             lines.append("# text: auto or a token count\n")

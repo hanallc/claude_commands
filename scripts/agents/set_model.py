@@ -1519,13 +1519,15 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
         result["status"] = "scheduled"
         return result
     if before.kind != settings.kind:
+        configuration = (models_registry.proposed_profile_configuration(member.edit.rows)
+                         if registry_rows.approved_role_form(prepared.configuration.text) else None)
         switch = (partial(stop_resume.stop_profile_switch, previous_operation=operation.previous, preflight_checked=True)
                   if retain_claim else partial(stop_resume.switch_profile, legacy_group=legacy_group))
         switched = switch(row, prepared.record, settings, expected["account"], operation.id,
             expected["revision"], before, publish_profile=lambda: _publish_named_edit(member.edit, member.profile_role),
             verify_profile=lambda: _verify_switch_profile(member, expected, source, remove_override=target.remove_override),
             restore_profile=lambda: _restore_profile_row(rollback_rows[row.id]),
-            pin_account=bool(target.account), retain_claim=retain_claim)
+            pin_account=bool(target.account), retain_claim=retain_claim, configuration=configuration)
         if retain_claim:
             return StagedProfileMember(result, switched)
         assert not isinstance(switched, stop_resume.ProfileSwitchStopped)

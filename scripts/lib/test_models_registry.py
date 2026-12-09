@@ -1641,6 +1641,15 @@ class LaunchSettingsTests(unittest.TestCase):
             return models_registry.producer_launch_settings()
         return models_registry.launch_settings(section, key)
 
+    def forced_worker_shell_settings(self) -> tuple[str, ...]:
+        result = subprocess.run([
+            "bash", "-c", 'source "$1"; _agents_resolve_task direct.test codex worker.staff-one.model worker.test.model ' +
+            '&& printf "%s\\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_SERVICE_TIER"',
+            "settings-test", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"),
+        ], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return tuple(result.stdout.splitlines())
+
     def test_named_tier_applies_when_a_forced_family_uses_the_worker_kind_model(self) -> None:
         _ = write_registry(self.path, {"roles": {
             "worker": "claude:opus:high", "worker.test": "codex:gpt-test:high",
@@ -1650,13 +1659,40 @@ class LaunchSettingsTests(unittest.TestCase):
         launch = models_registry.resolve_profile("worker", "", "", "staff-one", "test",
             models_registry.launch_snapshot(), requested_family="codex")
         self.assertEqual((launch.settings.model, launch.settings.service_tier), ("gpt-test", "fast"))
-        shell = subprocess.run([
-            "bash", "-c", 'source "$1"; _agents_resolve_task direct.test codex worker.staff-one.model worker.test.model ' +
-            '&& printf "%s\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_SERVICE_TIER"',
-            "settings-test", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"),
-        ], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(shell.returncode, 0, shell.stderr)
-        self.assertEqual(tuple(shell.stdout.splitlines()), launch.settings)
+        self.assertEqual(self.forced_worker_shell_settings(), launch.settings)
+
+    def test_legacy_forced_worker_family_uses_the_kind_tier(self) -> None:
+        _ = write_registry(self.path, {
+            "assignments": {"direct": "claude"},
+            "roles": {"worker.staff-one.model": "claude:opus:low"},
+            "role_service_tiers": {"worker.staff-one": "fast", "worker.test": "flex"},
+            "direct.codex": {"test": "gpt-test:high"}, "codex.agents": {"gpt-test": "high"},
+        }, base_text="[test_fixture]\n")
+        self.assertEqual(self.forced_worker_shell_settings(), ("codex", "gpt-test", "high", "flex"))
+
+    def test_forced_worker_family_can_use_the_shared_model_after_two_other_family_rows(self) -> None:
+        _ = write_registry(self.path, {"roles": {
+            "worker": "codex:gpt-test:high", "worker.test": "claude:opus:medium",
+            "worker.staff-one": "claude:opus:low",
+        }, "service_tiers": {"worker.staff-one": "fast", "worker.test": "flex"},
+            "claude.agents": {"opus": "low,medium"}, "codex.agents": {"gpt-test": "high"}},
+            base_text="[test_fixture]\n")
+        snapshot = models_registry.launch_snapshot()
+        launch = models_registry.resolve_profile("worker", "", "", "staff-one", "test",
+            snapshot, requested_family="codex")
+        self.assertEqual((launch.key, launch.settings), ("worker.model", ("codex", "gpt-test", "high", "fast")))
+        self.assertEqual(self.forced_worker_shell_settings(), launch.settings)
+        self.assertEqual(models_registry.launch_settings("direct", "test", family="codex", configuration=snapshot),
+                         ("codex", "gpt-test", "high", "flex"))
+
+    def test_catalog_save_adds_window_comments_only_in_the_window_section(self) -> None:
+        before = ("[roles]\nproducer=claude:opus:high\nproducer.compact_window=claude:opus:low\n\n"
+                  "[compact_windows]\nproducer=300000\n")
+        _ = self.path.write_text(before)
+        saved = models_registry.save_registry(self.path, before, before + "\n[codex.agents]\ngpt-test=high\n",
+                                              "fixture catalog", additive_catalog=True)
+        self.assertEqual(saved.text, before.replace("[compact_windows]\n",
+                         "[compact_windows]\n# text: auto or a token count\n") + "\n[codex.agents]\ngpt-test=high\n")
 
     def test_resume_uses_the_bare_unit_window_when_a_namesake_is_retired(self) -> None:
         from scripts.agents import member_launch, pane_record

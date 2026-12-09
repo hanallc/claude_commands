@@ -329,6 +329,16 @@ done
         self.assertEqual(self.cli.read_text(), cli)
         self.assertEqual(self.registry.read_text(), candidate.models)
 
+    def test_approved_cli_keeps_all_families_if_a_host_model_is_invalid(self) -> None:
+        _ = self.cli.write_text(self.cli.read_text() + "\ninteractive.claude.model.fixture=opus:invalid\n")
+        candidate = self.migrate_default_models_fixture()
+        self.assertIn("interactive.claude.model.fixture=opus:invalid", candidate.cli)
+        result = self.default_models("cli", "claude")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("effort 'invalid'", result.stderr)
+        self.assertEqual(self.cli.read_text(), candidate.cli)
+        self.assertEqual(self.registry.read_text(), candidate.models)
+
     def test_approved_cli_reports_that_hand_made_keeps_claude(self) -> None:
         _ = self.cli.write_text(self.cli.read_text() + "\nhand_made.claude.model=opus:high\n")
         _ = self.migrate_default_models_fixture(cli_family="claude")

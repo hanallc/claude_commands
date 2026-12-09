@@ -1325,8 +1325,10 @@ unit.director=flex
     def test_stopped_main_worker_group_retries_both_directors_with_one_operation(self) -> None:
         self.check_worker_group_switch_claims(roll_back=False, legacy_progress=True)
 
-    def test_approved_named_worker_move_checks_the_first_codex_profile_before_saving(self) -> None:
+    def test_approved_named_worker_move_starts_with_the_first_codex_profile(self) -> None:
         fixture = self.pane_move_fixture()
+        with (fixture.root / "conf/shutdown.conf").open("a") as config:
+            _ = config.write("# range: 1..300\nstart_seconds=2\n")
         at = datetime.now(timezone.utc)
         worker = fixture.worker("i1716-wednesday-candidate-worker", live=False)
         fixture.dispatch(worker, status="completed")
@@ -1340,13 +1342,56 @@ unit.director=flex
         scope = set_model.ProfileMoveScope("workers", worker.id)
         target = set_model.ProfileMoveTarget("gpt-test", "high", "codex2")
         request = worker.name + "-request"
+        home = fixture.account_home("codex2")
+        pane = "w1:p1"
+        self.assertIn(pane, fixture.world.locations)
+
+        def conversation(identity: str, kind: str = "", **_options: object
+                         ) -> herdr.LiveConversation | herdr.StoppedConversation:
+            return fixture.conversation(identity, kind)
+
+        def launch_fixture(name: str, destination: herdr.ProfileSwitchPaneLaunch,
+                           prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
+                           opening: herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str, client: herdr.Herdr,
+                           configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+            self.assertIs(client, fixture.world)
+            prepared = replace(prepared, env={**prepared.env, "HERDR_PANE_ID": destination.pane,
+                                               "HERDR_SESSION": client.session})
+            started = fixture.world.launch(name, destination, prepared, kind, arguments, opening, timeout_ms,
+                                           agent=agent, configured=configured)
+            pid, _, _ = fixture.world.foreground[started.pane]
+            process = fixture.world.processes[pid]
+            fixture.world.locations[started.pane]["agent_session"] = {"value": process.identity.id}
+            fixture.world.processes[pid] = replace(process, identity=herdr.PaneSessionReport(process.identity.id))
+            return started
+
+        def receive_prompt(pane_id: str, prompt: str, *, target: str) -> None:
+            self.assertEqual(pane_id, pane)
+            with (home / "sessions" / f"{target}.jsonl").open("a") as transcript:
+                _ = transcript.write(json.dumps({"type": "event_msg",
+                    "payload": {"type": "user_message", "message": prompt}}) + "\n")
+
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
-              patch.object(stop_resume, "switch_profile", return_value=stop_resume.ProfileSwitchPending("Fixture switch.")) as switch):
+              patch.object(herdr, "open_tab", return_value=pane),
+              patch.object(herdr, "read_conversation", side_effect=conversation),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch_fixture),
+              patch.object(fixture.world, "command_footer", return_value=("gpt-test high",)),
+              patch.object(fixture.world, "prompt", side_effect=receive_prompt) as prompt,
+              patch.object(state_backup_peer, "preflight_for_switch"),
+              patch.object(state_backup_peer, "export_for_switch"),
+              patch.object(state_backup_peer, "restore_for_switch")):
             preview = accounts.preview_move(scope, target, request)
             self.assertTrue(preview["eligible"], preview)
             result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
-        self.assertEqual((result.exit_code, result.report.get("status")), (1, "pending"), result.report)
-        switch.assert_called_once()
+        self.assertEqual((result.exit_code, result.report.get("status")), (0, "confirmed"), result.report)
+        prompt.assert_called_once()
+        current = staff.authority_snapshot().by_id(worker.id)
+        assert current is not None
+        self.assertNotEqual(current.current_session, worker.current_session)
+        self.assertEqual(current.home, staff.SessionHome(home))
+        self.assertIsInstance(fixture.conversation(worker.current_session, "claude"), herdr.StoppedConversation)
+        self.assertIsInstance(fixture.conversation(current.current_session, "codex"), herdr.LiveConversation)
+        self.assertIn(f"worker.{worker.id}=codex:gpt-test:high, claude:opus:high", registry.read_text())
 
     def test_worker_switch_retries_after_a_pause_between_stop_and_export(self) -> None:
         fixture = self.pane_move_fixture()

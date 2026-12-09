@@ -403,9 +403,30 @@ always=director
         reset_registry(APPROVED_WORKER_REGISTRY.replace(", claude:opus:high", ""))
         before = registry_view()
 
-        quota_alert._set_worker_family("claude")  # pyright: ignore[reportPrivateUsage]
-
+        before_route = role_map.read_role_map()
+        output = io.StringIO()
+        with (redirect_stdout(output), patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as route):
+            quota_alert.move_workers_now("claude", "nate")
+        route.assert_not_called()
+        self.assertIn("# kept [roles] worker on codex: no claude pair for direct.impl", output.getvalue())
         self.assertEqual(registry_view(), before)
+        self.assertEqual(role_map.read_role_map(), before_route)
+        self.assertEqual(moves.read_moves(), [])
+        with quota_alert.state_file() as state:
+            self.assertNotIn("pending_claude_workers_move", state)
+
+    def test_approved_moves_keep_claude_without_a_codex_alternate(self) -> None:
+        reset_registry(APPROVED_WORKER_REGISTRY.replace("codex:gpt-6-sol:high, claude:opus:high", "claude:opus:high"))
+        before = registry_view()
+        before_route = role_map.read_role_map()
+        output = io.StringIO()
+        with (redirect_stdout(output), patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as route):
+            quota_alert.move_workers_now("codex2", "nate")
+        route.assert_not_called()
+        self.assertIn("# kept [roles] worker on claude: no codex pair for direct.impl", output.getvalue())
+        self.assertEqual(registry_view(), before)
+        self.assertEqual(role_map.read_role_map(), before_route)
+        self.assertEqual(moves.read_moves(), [])
 
     def test_failed_failure_append_does_not_consume_a_refused_workers_entry(self) -> None:
         """F002: an unrecorded refusal must remain retryable after restart."""
