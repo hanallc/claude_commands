@@ -250,14 +250,6 @@ def credits_forecast_values(given: dict[str, str]) -> TemplateValues:
     return values
 
 
-def codex_refusal_values(given: dict[str, str]) -> TemplateValues:
-    """Use the observed work state when the sender supplies it."""
-    displayed = dict(given)
-    displayed["outcome"] = given.get("outcome",
-        "Moving those jobs to Claude, the other coding assistant, also failed, so the work is paused.")
-    return TemplateValues(displayed, dict(given))
-
-
 def rust_result_values(given: dict[str, str], *, hidden: tuple[str, ...], title: str,
                        short_title: str = "", count_field: str = "") -> TemplateValues:
     """Fit the result in the phone title."""
@@ -483,10 +475,8 @@ ENTRIES = (
     PushText("quota.codex_workers_stay", "quota_alert", "note", "{account} is empty; {outcome}",
         NoActionNeeded(),
         "",
-        (PushExample("no_room", {"account": "codex1", "outcome": "we're in self-actualize mode; worker work moves to claude3"}),
-         PushExample("failed_move", {"account": "codex2", "outcome": "we're in self-actualize mode; worker work moves to claude3"}),
-         PushExample("queued", {"account": "codex1", "outcome": "workers wait for their queued move"}),
-         PushExample("manual_wait", {"account": "codex1", "outcome": "workers wait for Codex capacity"}),
+        (PushExample("queued", {"account": "codex1", "outcome": "workers wait for their queued move"}),
+         PushExample("waiting", {"account": "codex1", "outcome": "workers wait for Codex capacity"}),
          PushExample("manual_no_workers", {"account": "codex1", "outcome": "Codex workers are paused."})),
         purpose="A Codex account ran out; its workers wait or their work moves.", one_line=True),
     PushText("quota.codex_credits_forecast", "quota_alert", "note", "{account} is running on paid credits",
@@ -510,11 +500,7 @@ ENTRIES = (
             "forecast": "No credit balance; the run-out time is unknown.",
             "destination": "When credits run out, workers move to codex2 (97% weekly usage left).",
             "horizon": "run-out unknown"}),
-         PushExample("unknown_use", {"account": "codex2",
-            "forecast": "2,114 credits left; the run-out time is unknown.",
-            "destination": "When they run out, Codex work moves to Claude, the other coding assistant, until Tue 2026-10-20 00:58 AST.",
-            "horizon": "run-out unknown"}),
-         PushExample("manual_wait", {"account": "codex2",
+         PushExample("waiting", {"account": "codex2",
             "forecast": "2,114 credits left; the run-out time is unknown.",
             "destination": "When credits run out, workers wait for Codex capacity.",
             "horizon": "run-out unknown"}),
@@ -528,12 +514,9 @@ ENTRIES = (
         ActionTemplate("At chatgpt.com/codex/settings/usage, add credits for account {account}."),
         "Codex hit its usage limit on account {account} and stopped accepting coding jobs. "
         + "{outcome} Adding credits lets Codex accept jobs again.",
-        (PushExample("typical", {"account": "codex1"}),
-         PushExample("long_account", {"account": "codex999"}),
-         PushExample("manual_wait", {"account": "codex1", "outcome": "The affected work is waiting."}),
+        (PushExample("waiting", {"account": "codex1", "outcome": "The affected work is waiting."}),
          PushExample("manual_no_workers", {"account": "codex2", "outcome": "Codex workers are paused."})),
-        purpose="Reports a Codex quota refusal and the state of the affected work.",
-        expand_values=codex_refusal_values),
+        purpose="Reports a Codex quota refusal and the state of the affected work."),
     PushText("rust.passed", "rust_release", "decision", "{result}",
         ActionTemplate("In the hana session, reply upgrade (recommended) or wait."),
         "",
