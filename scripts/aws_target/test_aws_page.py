@@ -553,7 +553,9 @@ class AwsPageLaunchStateTests(PageCostFixture):
             image_read.assert_called_once()
             self.assertNotIn(size, leaf.read_text())
             self.configure_gate(f'test_machines=g6.2xlarge gpu 8, {size} gpu 16')
-            with conf_reads.record_reads(read_log):
+            conf_reads.unresolved_input()
+            with (mock.patch.dict(os.environ, {conf_reads.CONF_INPUT_SCOPE: ""}),
+                  conf_reads.record_reads(read_log)):
                 self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
             self.assertIn(size, leaf.read_text())
             tables = spot_table.spot_tables(self.state, stamp, cloud_gate.settings(), settings_path=self.settings)

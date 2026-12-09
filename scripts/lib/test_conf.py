@@ -197,6 +197,7 @@ conf.check('example', 'value', 'two')
 import sys
 from scripts.lib import conf_reads
 first, second, source = sys.argv[1:]
+_ = os.environ.pop('CONF_READ_LOG', None)
 with conf_reads.record_reads(first):
     conf_reads.record('first')
     try:
@@ -211,8 +212,7 @@ with conf_reads.record_reads(first):
 assert 'CONF_READ_LOG' not in os.environ
 conf_reads.record('disabled')
 """
-        environment = dict(os.environ)
-        _ = environment.pop("CONF_READ_LOG", None)
+        environment = {**os.environ, conf_reads.CONF_READ_LOG: ""}
         result = subprocess.run([sys.executable, "-c", program, str(first), str(second), str(self.path)],
                                 capture_output=True, text=True, env=environment, check=True)
         self.assertEqual(result.stderr, "")
@@ -232,37 +232,35 @@ conf_reads.record('disabled')
 
     def test_config_read_record_ignores_patched_os_functions(self) -> None:
         log = self.root / "reads"
+        expected = ["example"]
+        if os.environ.get(conf_reads.CONF_INPUT_SCOPE):
+            expected.append("@unknown")
         with conf_reads.record_reads(log), \
                 mock.patch.object(os, "open", side_effect=OSError("fixture open refusal")), \
                 mock.patch.object(os, "write", side_effect=OSError("fixture write refusal")), \
                 mock.patch.object(os, "close", side_effect=OSError("fixture close refusal")):
             conf_reads.record("example")
-        self.assertEqual(log.read_text().splitlines(), ["example"])
+        self.assertEqual(log.read_text().splitlines(), expected)
 
     def test_one_read_serves_many_settings_and_a_new_read_observes_changes(self) -> None:
         self.write("# range: 0..\nfraction=2.5\n# whole: 1..\ncount=3\n"
                    + "label=first\nnames=alpha beta\n# one of: small, large\nsize=small\n")
-        reads: list[Path] = []
-        read_text = Path.read_text
-
-        def counted(source: Path, encoding: str | None = None, errors: str | None = None) -> str:
-            reads.append(source)
-            return read_text(source, encoding=encoding, errors=errors)
-
-        with mock.patch.object(Path, "read_text", autospec=True, side_effect=counted):
+        with mock.patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
             settings = conf.read("example")
-            self.assertEqual(reads, [self.path])
+            self.assertEqual([call.args[0] for call in opened.call_args_list], [self.path])
             self.assertEqual(settings.number("fraction"), 2.5)
             self.assertEqual(settings.whole("count"), 3)
             self.assertEqual(settings.text("label"), "first")
             self.assertEqual(settings.words("names"), ("alpha", "beta"))
             self.assertEqual(settings.text("size"), "small")
-            self.assertEqual(reads, [self.path])
+            self.assertEqual([call.args[0] for call in opened.call_args_list], [self.path])
             self.write("# whole: 1..\ncount=11\n")
+            opened.reset_mock()
             self.assertEqual(settings.whole("count"), 3)
+            opened.assert_not_called()
             changed = conf.read("example")
             self.assertEqual(changed.whole("count"), 11)
-            self.assertEqual(reads, [self.path, self.path])
+            self.assertEqual([call.args[0] for call in opened.call_args_list], [self.path])
 
     def test_bad_live_setting_recovers_from_history_at_use(self) -> None:
         self.history()
@@ -599,6 +597,8 @@ conf_reads.record('disabled')
         self.assertEqual(raced.stamp, conf.file_stamp(second))
 
     def test_warm_repository_fixture_needs_no_new_reads_or_parses(self) -> None:
+        conf_reads.unresolved_input()
+        self.enterContext(mock.patch.dict(os.environ, {conf_reads.CONF_INPUT_SCOPE: ""}))
         log = self.root / "shift-reads"
         self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(str(log)))
         del os.environ["CONF_DIR"]

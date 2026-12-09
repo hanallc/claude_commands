@@ -64,8 +64,10 @@ class LiveRootsGuardTests(unittest.TestCase):
             temporary.mkdir()
             home = root / "home"
             home.mkdir()
+            config_log = root / "config-reads"
             environment = {"PATH": os.environ.get("PATH", os.defpath), **private.environment,
                            **conf_reads.shift_child_environment(), "TMPDIR": str(temporary), "HOME": str(home),
+                           conf_reads.CONF_READ_LOG: str(config_log),
                            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
             with patch.dict(os.environ, environment, clear=True):
                 source = ImmutableGitSeed.create(root, "main", "Copy Tests", "copy@example.invalid",
@@ -193,3 +195,4 @@ print('buildlog fixture stayed in private roots')
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("cleanup stayed in private roots", result.stdout)
             self.assertIn("buildlog fixture stayed in private roots", result.stdout)
+            self.assertIn("copies", config_log.read_text().splitlines())

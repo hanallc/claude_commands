@@ -643,7 +643,7 @@ with patch.object(testing_folders, "start_test_run", start_with_reader):
 
     def test_failed_setup_preserves_the_child_config_log(self) -> None:
         log = self.root / "config-reads"
-        _ = self.environment.pop("CONF_READ_LOG", None)
+        self.environment["CONF_READ_LOG"] = ""
         result = self.invoke(sys.executable, "-c", """
 import os
 import subprocess
@@ -653,6 +653,7 @@ from unittest.mock import patch
 
 from scripts.lib import conf, testing_folders
 
+_ = os.environ.pop("CONF_READ_LOG", None)
 conf.read("before")
 os.environ["CONF_READ_LOG"] = sys.argv[1]
 with patch.object(testing_folders, "start_test_run", side_effect=OSError("setup failed")):
