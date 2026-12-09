@@ -252,7 +252,8 @@ Use `/set_model` to update a role's live sessions during a turn or while idle.
 Otherwise, the showrunner starts single and batch merges with `detached_runs.py start --session-dir "<STATE_DIR>"`.
 The showrunner also uses this start command for child handoffs.
 The run continues across an account move. Stop the run with `detached_runs.py stop --reason "<why>" <record>`.
-`--as-built` merges a unit's closing documentation commit without tests or a review-ledger row.
+`--as-built` merges a unit's closing documentation commit without a review-ledger row.
+The docs-only rule below determines when this commit runs the gate.
 It requires an earlier code checkpoint merge for that phase.
 It accepts only `.md` paths and requires a change to or deletion of the unit's plan.
 Its subject is `Merge <unit> phase <N> as-built (<short>) into <branch>`.
@@ -381,7 +382,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A remaining `$VAR` or an unavailable executable refuses the command by name.
      Output enters `<scratch>/merge_<short>_test.log` with `<name>_EXIT=<rc>` lines.
      A command that cannot start has exit 127.
-     A shrink runs no tests.
+     A shrink runs the gate if it changes a Markdown file that a test reads by exact path.
   7. *red*: run each failed command once alone.
      A gate rerun uses `copies.py run` with the same commit.
      If every nextest `FAIL` row names a Known flaky test, run only those tests again.

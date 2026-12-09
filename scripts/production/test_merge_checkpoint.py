@@ -1789,6 +1789,29 @@ subprocess.run(["git", "commit", "-am", "Apply a validation fix"], check=True, t
         self.assertEqual(self.events("checkpoint-test"), [[]])
         self.assertNotIn("test: skipped", result.process.stdout)
 
+    def test_a_shrink_retry_publishes_the_tested_commit_without_running_tests_again(self) -> None:
+        published = self.git("rev-parse", "production", cwd=self.origin)
+        checkpoint = self.checkpoint("docs/plans/sdlc-phases-design.md", "# Updated design\n",
+                                     subject="shrink(sdlc-phases-design): phase 2 — Complete the phase")
+        hook = self.origin / "hooks/pre-receive"
+        self.executable(hook, "#!/bin/sh\nexit 1\n")
+
+        failed = self.run_checkpoint(checkpoint, "--shrink", review=False).process
+
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertIn("push: failed", failed.stdout)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+        tested = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        hook.unlink()
+
+        retry = self.run_checkpoint(checkpoint, "--shrink", review=False).process
+
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn(f"test: ok — a test run ended green on {tested}", retry.stdout)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tested)
+
     def test_python_path_in_plan_folder_runs_merge_tests(self) -> None:
         _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
         checkpoint = self.checkpoint("docs/plans/alpha.py", "VALUE = 1\n")
