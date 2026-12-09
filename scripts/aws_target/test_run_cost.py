@@ -215,6 +215,63 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
         self.assertEqual(eligible.expired_types, frozenset())
         self.assertEqual(eligible.slow_box_seconds, {(small.instance_type, region): Decimal(1225)})
 
+    def capacity_event(self, at: int, *, result: str = 'refused',
+                       size: str = 'c7a.4xlarge', zone: str = 'us-east-2a') -> None:
+        row = {'time': at, 'attempt': f'capacity-{at}-{size}-{zone}', 'mode': 'gate', 'result': result,
+               'region': 'us-east-2', 'instance_type': size, 'availability_zone': zone,
+               'error_code': 'InsufficientInstanceCapacity' if result == 'refused' else ''}
+        with ledger.CostLedger(self.state).launch_history_path.open('a') as stream:
+            _ = stream.write(json.dumps(row) + '\n')
+
+    def paused_pairs(self, now: int) -> frozenset[tuple[str, str, str]]:
+        values = conf.read(self.root / 'cloud_gate.conf')
+        return run_cost.read_placement_run_history(
+            self.state, now, values, conf.read(self.settings), 'us-east-2').cooling_zones
+
+    def test_capacity_pause_doubles_until_it_reaches_the_limit(self) -> None:
+        self.configure_gate('capacity_pause_first_seconds=60\ncapacity_cooldown_seconds=1800\n')
+        at = 100
+        pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
+        for seconds in (60, 120, 240, 480, 960, 1800, 1800):
+            with self.subTest(seconds=seconds):
+                self.capacity_event(at)
+                self.assertEqual(self.paused_pairs(at + seconds - 1), {pair})
+                self.assertEqual(self.paused_pairs(at + seconds), set())
+                at += seconds + 1
+
+    def test_capacity_launch_resets_only_its_zone_and_type(self) -> None:
+        self.configure_gate('capacity_pause_first_seconds=60\ncapacity_cooldown_seconds=1800\n')
+        pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
+        other_type = ('us-east-2', 'c7a.8xlarge', 'us-east-2a')
+        other_zone = ('us-east-2', 'c7a.4xlarge', 'us-east-2b')
+        self.capacity_event(100)
+        self.capacity_event(110)
+        self.capacity_event(110, size='c7a.8xlarge')
+        self.capacity_event(110, zone='us-east-2b')
+        self.assertEqual(self.paused_pairs(110), {pair, other_type, other_zone})
+        self.capacity_event(115, result='launched')
+        self.assertEqual(self.paused_pairs(115), {other_type, other_zone})
+        self.capacity_event(130)
+        self.assertEqual(self.paused_pairs(189), {pair})
+        self.assertEqual(self.paused_pairs(190), set())
+
+    def test_capacity_events_use_time_order_when_a_launch_row_arrives_late(self) -> None:
+        self.configure_gate('capacity_pause_first_seconds=60\ncapacity_cooldown_seconds=1800\n')
+        self.capacity_event(100)
+        self.capacity_event(200)
+        self.capacity_event(150, result='launched')
+        self.assertEqual(self.paused_pairs(259), {('us-east-2', 'c7a.4xlarge', 'us-east-2a')})
+        self.assertEqual(self.paused_pairs(260), set())
+
+    def test_capacity_pause_uses_a_bounded_window_at_the_latest_refusal(self) -> None:
+        self.configure_gate('capacity_pause_first_seconds=60\ncapacity_cooldown_seconds=1800\n')
+        pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
+        self.capacity_event(99)
+        self.capacity_event(100)
+        self.capacity_event(9100)
+        self.assertEqual(self.paused_pairs(9219), {pair})
+        self.assertEqual(self.paused_pairs(9220), set())
+
     def test_placement_history_reuses_decoded_rows_and_pairs_a_late_launch(self) -> None:
         self.configure_gate('max_gate_minutes=20\n')
         values, policy = conf.read(self.root / 'cloud_gate.conf'), conf.read(self.settings)

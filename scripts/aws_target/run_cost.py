@@ -1,7 +1,7 @@
 """Measure finished cloud gate runs and their billed cost by machine type and kind."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -551,28 +551,57 @@ def finished_runs_by_type(history: GateRunHistory, mode: str) -> Counter[str]:
     return Counter(run.instance_type for run in history.report.runs if run.mode == mode)
 
 
+def _placement_cooldowns(journal: ledger.GateLaunchHistory, now: float, first: int, maximum: int
+                         ) -> tuple[frozenset[tuple[str, str, str]], frozenset[tuple[str, str]]]:
+    """Find paused pairs and zones with a recent Spot interruption."""
+    first = min(first, maximum)
+    refusal_limit = 1 + ((maximum - 1) // first).bit_length()
+    history_seconds = maximum * (refusal_limit - 1)
+    refusals: dict[tuple[str, str, str], deque[float]] = {}
+    interrupted: set[tuple[str, str]] = set()
+    for at, row in journal.time_window(now - maximum - history_seconds, now):
+        result = row.get('result')
+        region = str(row.get('region', ''))
+        zone = str(row.get('availability_zone', ''))
+        if result == SPOT_INTERRUPTED_RESULT and at >= now - maximum:
+            interrupted.add((region, zone))
+        key = (region, str(row.get('instance_type', '')), zone)
+        if not all(key):
+            continue
+        if result == 'launched':
+            _ = refusals.pop(key, None)
+        elif result == 'refused' and row.get('error_code') in ZONE_REFUSALS:
+            if key not in refusals:
+                refusals[key] = deque(maxlen=refusal_limit)
+            refusals[key].append(at)
+
+    paused: set[tuple[str, str, str]] = set()
+    for key, times in refusals.items():
+        latest = times[-1]
+        # Use the latest refusal time so the pause cannot shrink while it is active.
+        count = sum(at >= latest - history_seconds for at in times)
+        seconds = min(maximum, first << (count - 1))
+        if now < latest + seconds:
+            paused.add(key)
+    return frozenset(paused), frozenset(interrupted)
+
+
 def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: float, values: conf.ConfigRead,
                                policy: conf.ConfigRead, home: str) -> PlacementRunHistory:
     """Select recent rows and match their outcomes to launches from any time."""
-    cooldown_start = now - values.whole('capacity_cooldown_seconds')
     end = datetime.fromtimestamp(now, UTC)
     start = end - timedelta(days=policy.whole('run_cost_days'))
     journal = ledger.GateSpendingReader(source).read_launch_history() if isinstance(source, Path) else source
-    rows = journal.window(min(cooldown_start, start.timestamp()), max(now, end.timestamp()))
     span = journal.span(start.timestamp(), end.timestamp())
     saved = _run_history_cache.last
     if saved is not None and saved.journal is journal and saved.span == span and saved.home == home:
         history = saved.history
     else:
+        rows = journal.window(start.timestamp(), end.timestamp())
         history = _gate_history(rows, journal.launches, start, end, home)
         _run_history_cache.last = _RunHistoryRead(journal, span, home, history)
-    recent = [row for at, row in rows if cooldown_start <= at <= now]
-    zones = frozenset(
-        (str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', '')))
-        for row in recent if row.get('result') == 'refused' and row.get('error_code') in ZONE_REFUSALS
-    )
-    interrupted = frozenset((str(row.get('region', '')), str(row.get('availability_zone', '')))
-                            for row in recent if row.get('result') == SPOT_INTERRUPTED_RESULT)
+    zones, interrupted = _placement_cooldowns(journal, now, values.whole('capacity_pause_first_seconds'),
+                                              values.whole('capacity_cooldown_seconds'))
     return PlacementRunHistory(zones, interrupted, history)
 
 

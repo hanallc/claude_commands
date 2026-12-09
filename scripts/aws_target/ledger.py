@@ -4785,6 +4785,14 @@ class GateLaunchHistory:
         ordered = sorted(self._by_time[first:end], key=lambda entry: entry[1])
         return [(at, self.records[position]) for at, position in ordered]
 
+    def time_window(self, since: float, through: float) -> Iterator[tuple[float, Mapping[str, object]]]:
+        """Read the closed window in time order. Keep journal order for equal times."""
+        first = bisect_left(self._by_time, (since, 0))
+        end = bisect_right(self._by_time, (through, len(self.records)))
+        for index in range(first, end):
+            at, position = self._by_time[index]
+            yield at, self.records[position]
+
     def span(self, since: float, before: float) -> tuple[int, int]:
         """Return the time index bounds of the rows timed in [since, before). Equal bounds mean the same rows."""
         return bisect_left(self._by_time, (since, -1)), bisect_left(self._by_time, (before, -1))

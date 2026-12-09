@@ -769,7 +769,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     'instance_type': 'm7a.4xlarge', 'availability_zone': zone, 'error_code': code},
                     gate_job=GATE_JOB_NOT_RECORDED)
             self.assertIn('zone cooldown', self.unavailable_reason())
-            self.advance(30)
+            self.advance(29)
             self.assertIn('zone cooldown', self.unavailable_reason())
             self.advance(1)
             self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
@@ -1879,7 +1879,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(worker.rank_variants(variants, 'gate', prices[:1], live_policy=policy), [])
         self.assertEqual(worker.rank_variants(variants, 'gate', live_policy=policy), [])
 
-    def test_live_offers_in_a_zone_cooldown_keep_price_order_at_the_end(self) -> None:
+    def test_live_offers_in_a_capacity_pause_keep_price_order_at_the_end(self) -> None:
         worker, variants = self.steering_fixture()
         cheapest, dearer, cheaper, next_cheapest = variants[:4]
         for attempt, variant in enumerate((cheapest, next_cheapest)):
@@ -1895,14 +1895,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual(worker.rank_variants(variants, 'gate', prices, live_policy=policy),
                              [cheaper, dearer, cheapest, next_cheapest])
         self.assertEqual(output.getvalue().splitlines(), [
-            f'Cloud gate tries {variant.instance_type} in {variant.zone} last during the zone refusal cooldown.'
+            f'Cloud gate tries {variant.instance_type} in {variant.zone} last during the capacity pause.'
             for variant in (cheapest, next_cheapest)])
 
-        self.advance(cloud_gate.settings().whole('capacity_cooldown_seconds') + 1)
+        self.advance(cloud_gate.settings().whole('capacity_pause_first_seconds'))
         self.assertEqual(worker.rank_variants(variants, 'gate', prices, live_policy=policy),
                          [cheapest, next_cheapest, cheaper, dearer])
 
-    def test_live_launch_uses_the_only_offer_during_its_zone_cooldown(self) -> None:
+    def test_live_launch_uses_the_only_offer_during_its_capacity_pause(self) -> None:
         worker, variants = self.steering_fixture()
         variant = variants[0]
         self.deployment['instance_types'] = [variant.instance_type]
@@ -2110,19 +2110,19 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(ranked[1:4], [variants[0], variants[1], variants[7]])
         self.assertEqual(ranked[-4:], [variants[4], variants[5], variants[10], variants[11]])
 
-    def test_zone_capacity_cooldown_ends_after_the_configured_window(self) -> None:
+    def test_capacity_pause_ends_after_the_configured_first_pause(self) -> None:
         worker, variants = self.steering_fixture()
         self.variant_prices(variants, {('us-west-2', 'm7a.8xlarge', 'us-west-2b'): '.1',
                                       ('us-west-2', 'm7a.8xlarge', 'us-west-2a'): '.2'})
         for code in ('InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'):
             with self.subTest(code=code):
                 _ = (self.state / 'cloud-gate-launches.jsonl').write_text(json.dumps(dict(
-                    time=self.now - 600, result='refused', region='us-west-2', instance_type='m7a.8xlarge',
+                    time=self.now - 30, result='refused', region='us-west-2', instance_type='m7a.8xlarge',
                     availability_zone='us-west-2b', error_code=code)) + '\n')
                 ranked = worker.rank_variants(variants, 'gate')
                 self.assertEqual(ranked[0], variants[6])
                 self.assertEqual(ranked[-1], variants[7])
-        self.advance(1260)
+        self.advance(30)
         self.assertEqual(worker.rank_variants(variants, 'gate')[0], variants[7])
 
     def test_quota_refusal_does_not_cool_a_region_after_a_box_ends(self) -> None:

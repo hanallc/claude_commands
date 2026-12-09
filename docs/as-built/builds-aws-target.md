@@ -1291,9 +1291,16 @@ A region outside the map uses `remote_region_transfer_usd`.
 Equal costs keep configured order.
 Missing or stale prices follow fresh prices.
 
-`capacity_cooldown_seconds=1800` sets the cooldown for placement evidence.
 The launch worker ranks fresh offers by price and skips offers that this launch already tried.
 `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow` affect one region, type, and zone.
+`capacity_pause_first_seconds=60` sets the first pause for that pair.
+Each refusal in the recent streak doubles the pause, up to `capacity_cooldown_seconds=1800`.
+A successful launch in the same pair clears the pause and resets the streak.
+Paused offers keep their price order at the end of the list.
+An offer returns to its usual price order when its pause ends.
+Placement reads journal rows in time order to find pauses.
+The read window is the maximum pause times the number of refusals needed to reach it.
+
 The worker records one cooldown per attempt when EC2 reports a Spot stop code.
 During polling, the worker uses the first Spot stop code that EC2 reports.
 Resumed batch cleanup also uses the Spot stop code in the saved booking.
@@ -1302,7 +1309,7 @@ A notice in the box log can start a retry before EC2 reports the stop.
 New launches skip all machine types in that zone during the cooldown.
 Each retry checks the current cooldown for unused variants in the saved list.
 Placement reports AWS unavailable while every deployed variant with current Spot quota room is in a zone cooldown.
-The window starts at the recorded refusal or interruption time and ends after `capacity_cooldown_seconds`.
+The Spot interruption cooldown starts at the recorded interruption time and lasts for `capacity_cooldown_seconds`.
 Placement reads this evidence from `cloud-gate-launches.jsonl`.
 `MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded` affect all variants in one region and Spot quota class.
 The launch walk skips the remaining variants in that pool after a quota refusal.
