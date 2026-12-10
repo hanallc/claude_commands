@@ -3883,9 +3883,12 @@ An accepted pause hold completes the handoff for that recipient.
 A retry uses Send's saved acceptance result for the same delivery key.
 If Send cannot confirm acceptance, Mockups keeps the draft and returns HTTP 202.
 The card shows the saved words and the pending status after a reload.
+A card with a waiting question also shows its pending feedback.
 A page refresh checks the existing send with its saved delivery key.
 Pending sends have no **Check send** button.
-Mockups shows the wait from the saved answer after a reload or an interrupted reply.
+Send keeps the queue wait in the acceptance record.
+Mockups shows the latest saved answer's wait after a reload or an interrupted reply.
+A repeat guard hold keeps the feedback pending.
 The message system releases the original words with the resume continuation.
 The live picture gets `feedback_at` after the transport accepts the answer for every recipient.
 The page then hides the card unless a new question answer needs review.
@@ -3913,6 +3916,7 @@ Recovery closes unsent questions for removed pictures.
 An open card can still send an answer after deletion.
 The Undo message shows that the send is in progress.
 The send result names the recipients that accepted the answer.
+An automatic check shows the same receipt when Send confirms acceptance.
 If the picture record is unreadable, Mockups shows it as unreadable.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
 On reload, one card groups the saved attempts for a removed picture under one title and set of look-for points.
