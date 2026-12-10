@@ -815,6 +815,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_queued_profile_row_shows_the_pending_reason.__name__,
             self.test_pilot_preview_lists_live_members_of_the_role.__name__,
             self.test_empty_pilot_roster_opens_the_shared_form.__name__,
+            self.test_reopen_after_a_family_switch_reads_the_new_profile.__name__,
             self.test_changed_profile_submits_each_when_choice.__name__,
             self.test_lost_now_result_blocks_scheduling_until_the_same_request_returns.__name__,
             self.test_workers_next_schedules_a_test_group_profile_change.__name__,
@@ -5345,9 +5346,9 @@ const capacity={'claude:opus':claudeCapacity,'claude:sonnet':claudeCapacity,'cod
 const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
 const queuedProfiles=[];
-let loseSchedule=false;
+let loseSchedule=false, updateRoleDefault=false;
 let releaseMoveData, failMoveData=false;
-const moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
+let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 function getRows({scope,target}){
  const family=target.account?.startsWith('codex') ? 'codex' : 'claude';
  return (scope.role ? members.filter(member=>(scope.role==='worker' ? member.group==='workers' : member.role===scope.role) &&
@@ -5392,6 +5393,8 @@ window.fetch=async(path,options)=>{
   if(request.target.account) member.account=request.target.account;
   if(request.target.profile || request.target.remove_override) member.override=Boolean(request.scope.member && !request.target.remove_override);
  }
+ if(updateRoleDefault && request.scope.role && request.target.profile)
+  roles.find(role=>role.role===request.scope.role).profile=request.target.profile;
  const saved=result.map(row=>({...row,state:'saved',operation_id:request.request_id}));
  receipts.push(...saved);
  return reply({members:saved});
@@ -5469,6 +5472,35 @@ window.fetch=async(path,options)=>{
 })();
 </script>"""
         page = self.pilot_form_fixture(empty_units=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_reopen_after_a_family_switch_reads_the_new_profile(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ const next=()=>document.querySelector('[data-next-button][data-move-group=units]');
+ try{
+  await flush();
+  next().click();
+  check(field('[data-pilot-model]').value==='claude-opus-5-5','Open with the original Claude profile.');
+  field('[name=target][value=codex1]').click();await flush();
+  updateRoleDefault=true;
+  moveDataGate=new Promise(resolve=>{releaseMoveData=resolve;});
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && submits.length===1,'Save completes the family switch.');
+  next().click();await flush();
+  check(!dialog.open,'Next waits for the updated profile.');
+  releaseMoveData();await flush();
+  check(dialog.open && field('[data-pilot-model]').value==='gpt-6.2-astra',
+   'Next opens with the new Codex profile.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture()
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")

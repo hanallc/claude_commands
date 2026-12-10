@@ -2998,7 +2998,7 @@ const moveRequests=new Map();
 const moveReceiptKey=receipt=>JSON.stringify([receipt.operation_id,receipt.member_id]);
 const moveReceipts=new Map();
 let moveDraft=null, movePreviewRequest=0;
-let moveDataReading=null;
+let moveDataReading=null, moveDataVersion=0;
 // The open dialog's targets and the group's saved choice.
 let moveButton=null, moveAccountButton=null, moveSaving=false, moveTargets=[];
 let moveSaved={target:'',reset:'',resetText:'',percent:''};
@@ -4037,7 +4037,12 @@ function renderMoveReceipts(board=view){
  restore?.();
 }
 function readMoveReceipts(){
- moveDataReading ??= refreshMoveReceipts().finally(()=>{moveDataReading=null;});
+ if(!moveDataReading){
+  const version=moveDataVersion;
+  moveDataReading=refreshMoveReceipts(version).finally(()=>{
+   if(version===moveDataVersion) moveDataReading=null;
+  });
+ }
  return moveDataReading;
 }
 function renderQueuedProfiles(){
@@ -4083,14 +4088,14 @@ document.addEventListener('click',async event=>{
   button.disabled=false;
  }
 });
-async function refreshMoveReceipts(){
+async function refreshMoveReceipts(version){
  if(moveEndpoint){
   try{
    const response=await fetch(location.pathname+'?view=move-data',{cache:'no-store',signal:pageRequestSignal()});
    if(!response.ok) return;
    const {members,accounts,profiles,receipts,roles,model_labels,capacity,capacity_error,
     queued_profiles=[]}=await response.json();
-   if(moveButton || moveSaving) return;
+   if(version!==moveDataVersion || moveButton || moveSaving) return;
    Object.assign(moveEndpoint,{members,accounts,profiles,roles,model_labels,capacity,capacity_error,
     queued_profiles,ready:true});
    moveReceipts.clear();
@@ -4362,14 +4367,19 @@ document.addEventListener('click',event=>{
 document.addEventListener('click',async event=>{
  let button=event.target instanceof Element ? event.target.closest('[data-next-button],[data-move-profile-entry]') : null;
  if(!button || moveButton) return;
- if(moveEndpoint && !moveEndpoint.ready && isPilotNext(button)){
+ if(moveEndpoint && !moveEndpoint.ready && (isPilotNext(button) || button.hasAttribute('data-move-profile-entry'))){
   await readMoveReceipts();
   if(!button.isConnected){
    const group=button.dataset.moveGroup;
-   button=[...view.querySelectorAll('[data-next-button]')].find(next=>next.dataset.moveGroup===group);
+   button=button.hasAttribute('data-next-button') ?
+    [...view.querySelectorAll('[data-next-button]')].find(next=>next.dataset.moveGroup===group) : findProfileEntry(button.dataset);
   }
  }
  if(button && !moveButton){
+  if(!moveEndpoint?.ready && button.hasAttribute('data-move-profile-entry')){
+   showActionFailure(message,'The Accounts move data could not be read.');
+   return;
+  }
   openMoveDialog(button);
   if(moveEndpoint && !moveEndpoint.ready && isPilotNext(button)){
    showActionFailure(moveError,'The Accounts move data could not be read.');
@@ -4517,6 +4527,10 @@ async function submitSharedMove(){
   if(refused) moveSubmit.disabled=true;
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){
+   if(!when && (target.profile && !target.profile.startsWith(pilotEntry.family+':') ||
+    target.remove_override && membersChangeFamily(draft))){
+    moveEndpoint.ready=false;moveDataReading=null;moveDataVersion++;
+   }
    closeMoveDialog();
    void updates.refresh(true);
   }
@@ -4525,6 +4539,9 @@ async function submitSharedMove(){
    positionMoveDialog();moveSubmit.focus({preventScroll:true});
   }
  }
+}
+function membersChangeFamily({members}){
+ return members.some(({actual_profile,desired_profile})=>actual_profile?.split(':')[0]!==desired_profile?.split(':')[0]);
 }
 async function submitMoveDialog(){
  if(!moveButton || moveSaving || moveSubmit.disabled) return;
