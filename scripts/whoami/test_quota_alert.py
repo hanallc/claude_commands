@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from collections.abc import Generator
 from threading import Event
 from datetime import datetime, timedelta
@@ -1117,6 +1117,23 @@ always=quota-notices
                             "account move blocked"),
             quota_alert.Job("", str(runner.id), text, "account move blocked"),
         ], self.now.isoformat())
+
+    def test_blocked_move_still_notifies_the_showrunner_when_the_duty_has_no_route(self) -> None:
+        missing = fixture_member("producer", name="missing-quota-owner")
+        runner = fixture_member("showrunner", name="runner")
+        _ = write_config_fixture(conf.path("console"), f"owner.default={missing.id}\n")
+        reason = quota_alert.TargetIsCurrentAccount()
+        with (staff.supplied_snapshot(staff.StaffSnapshot((runner,))),
+              mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
+              mock.patch.object(quota_alert, "registered_showrunners", return_value=running(runner.name)),
+              mock.patch.object(quota_alert, "deliver_notice", return_value=True) as deliver,
+              redirect_stderr(StringIO()) as errors):
+            self.assertTrue(quota_alert.notify_blocked_next_move("units", "claude2", "fixture", reason, self.now))
+        text = quota_alert.blocked_next_move_line("units", "claude2", "fixture", reason)
+        deliver.assert_called_once_with([quota_alert.Job("", str(runner.id), text, "account move blocked")],
+                                        self.now.isoformat())
+        message, = errors.getvalue().splitlines()
+        self.assertIn("cannot route quota-notices", message)
 
     def test_low_recovery_closes_the_episode_without_telling_sessions(self) -> None:
         _ = self.alert([self.note("codex1.md", "active", "1")], self.now)

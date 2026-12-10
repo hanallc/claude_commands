@@ -38,7 +38,7 @@ from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, memory_feed, progress_profile
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, FixedSystemReader, GIB, only_admitted,
+    AdmissionFixture, BUILD_QUEUE_ADDRESS, FixedSystemReader, GIB, only_admitted,
 )
 from scripts.buildlog import store
 from scripts.build_targets import mac_linux, target_config
@@ -1432,7 +1432,7 @@ class PlacementTests(unittest.TestCase):
             self.assertIn(scaler_key, startup)
             command = f"-m scripts.build_targets.mac_linux --reconcile-end {shlex.quote(guest.episode)} {int(guest.attempt, 16)}"
             self.assertIn(f"{command})", startup)
-            self.assertEqual(messages, [("builds", startup)])
+            self.assertEqual(messages, [(BUILD_QUEUE_ADDRESS, startup)])
 
     def test_guest_recovery_command_names_the_service_state_root(self) -> None:
         with (PlacementFixture(private_child_starts=True) as fixture,
@@ -1506,7 +1506,7 @@ class PlacementTests(unittest.TestCase):
             assert isinstance(reply, wire.PlacementWait), reply
             self.assertEqual(reply.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
 
-    def test_unindexed_scaler_alerts_builds_and_keeps_its_settlement_probe(self) -> None:
+    def test_unindexed_scaler_alerts_the_duty_holder_and_keeps_its_settlement_probe(self) -> None:
         reconcile = mock.Mock()
         provider = mock.Mock(spec=service.CloudGateProvider, reconcile_dispatch=reconcile)
         sent = threading.Event()
@@ -1542,7 +1542,7 @@ class PlacementTests(unittest.TestCase):
                                       "--directory", str(fixture.root / ".local/state/build-targets/aws")))
                 self.assertIn(f"{attempt!r} (ledger-wide cleanup, queue unit: run {command})", startup)
                 LauncherHangGuard("Send startup alert").event(sent)
-                alert.assert_called_once_with("builds", startup)
+                alert.assert_called_once_with(BUILD_QUEUE_ADDRESS, startup)
 
             with self.subTest(check="settlement probe"):
                 worker = fixture.server.host_targets.get(("scaler", assignment.destination.target))

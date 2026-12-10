@@ -5323,7 +5323,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
             self.assertEqual(len(attempts), 2)
 
     def test_crossing_keys_prevent_duplicate_delivery_after_an_interrupted_receipt_save(self) -> None:
-        for interrupted_channel in ("natedev", "user"):
+        for interrupted_channel in (FLOOR_ADDRESS, "user"):
             with self.subTest(channel=interrupted_channel), self.crossing_delivery({}) as delivery:
                 save = sweep.write_floor_record
                 interrupted = False

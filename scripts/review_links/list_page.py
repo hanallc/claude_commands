@@ -4477,12 +4477,18 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
             target = members.by_id(ask.target) if ask is not None else None
             if ask is None or target is None:
                 raise question_record.AnswerRefused("This ask is no longer open.")
-            copy = duty_alert.recipient(staff.Duty.GO_COPIES, members)
-            recipients = tuple(dict.fromkeys((target.id, copy.staff_id)))
+            try:
+                copy = duty_alert.recipient(staff.Duty.GO_COPIES, members)
+            except (OSError, ValueError) as error:
+                detail = " ".join(str(error).splitlines())
+                print(f"review-links List Go {identity}: cannot route {staff.Duty.GO_COPIES}: {detail}", file=sys.stderr)
+                copy = None
+            recipients = (target.id,) if copy is None else tuple(dict.fromkeys((target.id, copy.staff_id)))
+            copy_fallback = copy.staff_id if copy is not None and copy.missing_duty else None
             entry = go_ledger.record(ledger, ask=ask, item=f"{keeper}/{identity}", recipients=recipients, client=client,
                                      page=page, moment=the_list.now(), feedback=words,
                                      target_name=target.name if words else "",
-                                     copy_fallback=copy.staff_id if copy.missing_duty else None)
+                                     copy_fallback=copy_fallback)
             try:
                 item = the_list.give_go(keeper, identity, ask_id, entry["go_id"], source="nate").item
             except the_list.SavedReadFailed as error:

@@ -78,7 +78,7 @@ from scripts.lib.proc_text import read_proc_text
 from scripts.lib.build_steps import OTHER_COMMAND, RECORDED_STEP_NAMES, RECORDED_VERBS, StepNames, command_job, live_process_arguments, read_step_names
 from scripts.message import sessions, unit_labels
 from scripts.production import hold_words, staff
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
+from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.production.gate import SuiteMode
 from scripts.review_links import staff_names
 from scripts.lint import memory_admit as gate
@@ -1335,6 +1335,7 @@ class MemoryFeedTests(unittest.TestCase):
                         self.assertEqual(send.call_count, 3)
 
     def test_mac_script_sources_report_each_program_once(self) -> None:
+        alert_holder = duty_holder_fixture(staff.Duty.BUILD_QUEUE_ALERTS)
         build = queue_view.MacBuild(410, "/Mac/hana", 100, "cargo build --api-key fixture-key", "hana")
         record = queue_view.mac_build_record(build)
         nightly = queue_view.mac_build_from_record({**record, "script_source": {
@@ -1350,14 +1351,15 @@ class MemoryFeedTests(unittest.TestCase):
             self.assertTrue(daemon)
             return mock.Mock(start=lambda: target(*args))
 
-        with (mock.patch("scripts.accounts.outage_alerts._path", return_value=self.root / "alert-ledger.json"),
+        with (staff.supplied_snapshot(staff.StaffSnapshot((alert_holder,))),
+              mock.patch("scripts.accounts.outage_alerts._path", return_value=self.root / "alert-ledger.json"),
               mock.patch.object(admission_service, "threading", mock.Mock(Thread=inline_thread)),
               mock.patch.object(admission_service, "send_admission_alert", return_value=True) as send):
             memory_feed.notify_mac_script_sources(reading)
             memory_feed.notify_mac_script_sources(replace(reading, read_at=300))
             self.assertEqual(send.call_count, 2)
             messages = [cast(str, call.args[1]) for call in send.call_args_list]
-            self.assertTrue(all(call.args[0] == "bob" for call in send.call_args_list))
+            self.assertEqual([call.args[0] for call in send.call_args_list], [f"staff:{alert_holder.id}"] * 2)
             self.assertIn("Machine: mac.", messages[0])
             self.assertIn("Command: cargo.\nProcess: 410 cargo. Parent: 309 zsh.", messages[0])
             self.assertNotIn("fixture-key", messages[0])

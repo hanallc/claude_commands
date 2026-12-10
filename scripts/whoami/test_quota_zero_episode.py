@@ -1153,6 +1153,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
 
     def test_credits_setting_edits_turn_no_worker_mode_on_and_off_and_stop_the_codex_workers(self) -> None:
         """One account at zero has a credit balance, and no other account has room."""
+        holder = fixture_member("producer", name="fixture-no-worker-fyi")
+        _ = staff.move_duty(staff.Duty.NO_WORKER_MODE_NOTICES, holder.id)
         accounts_conf = conf.read("accounts")
         mode_on, mode_off = accounts_conf.text("no_worker_mode_on"), accounts_conf.text("no_worker_mode_off")
         expected: list[str] = []
@@ -1174,8 +1176,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                         self.assertEqual(state.get("no_worker_mode", False), setting == "off")
         self.assertEqual(stop.call_count, 4)
         self.assertEqual(self.broadcasts.stops, [])
-        self.assertEqual(self.broadcasts.fyi, [(producer, f"FYI, no action: {text}")
-                                               for text in expected for producer in ("morty", "dwight")])
+        self.assertEqual(self.broadcasts.fyi, [(f"staff:{holder.id}", f"FYI, no action: {text}")
+                                               for text in expected])
         self.swap.assert_not_called()
 
     def test_credits_off_checks_the_source_unless_the_workers_move_lock_is_held(self) -> None:

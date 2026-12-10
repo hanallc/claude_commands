@@ -632,8 +632,16 @@ def recipients(config: Config, here: str | None = None) -> list[QuotaRecipient]:
 
     membership = staff.snapshot()
     test_role = quota_test_role()
-    standing = duty_alert.recipient(config["always"], membership)
-    names = [standing.address, *(runner["name"] for runner in showrunners_now() if runner["session"])]
+    duty = config["always"]
+    try:
+        standing = duty_alert.recipient(duty, membership)
+    except (OSError, ValueError) as error:
+        print(f"quota-alert: cannot route {duty}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        standing = None
+    standing_address = standing.address if standing is not None else ""
+    names = [runner["name"] for runner in showrunners_now() if runner["session"]]
+    if standing is not None:
+        names.insert(0, standing_address)
     excluded = send.staff_named(here, membership) if here and not here.startswith("uds:") else None
     found: dict[str, QuotaRecipient] = {}
     identities: set[str] = set()
@@ -647,13 +655,13 @@ def recipients(config: Config, here: str | None = None) -> list[QuotaRecipient]:
             if member.id in identities:
                 continue
             identities.add(member.id)
-            address = target if target == standing.address or target.startswith("session:") else str(member.id)
+            address = target if target == standing_address or target.startswith("session:") else str(member.id)
         elif target.startswith(("session:", "uds:")):
             address = target
         else:
             raise ValueError(f"{target}: no staff recipient")
         if address != here:
-            _ = found.setdefault(address, QuotaRecipient(address, standing if address == standing.address else None))
+            _ = found.setdefault(address, QuotaRecipient(address, standing if address == standing_address else None))
     return list(found.values())
 
 

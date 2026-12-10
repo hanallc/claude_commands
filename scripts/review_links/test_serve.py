@@ -17656,6 +17656,24 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(record.get("copy_fallback"), owner.id)
         self.assertEqual(record["sent"], {unit.id: True, owner.id: True})
 
+    def test_list_go_saves_and_sends_to_the_target_when_the_copy_has_no_route(self) -> None:
+        morty, unit, item, _, body = self.go_fixture()
+        owner = fixture_member("producer", name="fixture-missing-copy-owner")
+        _ = write_config_fixture(conf.path("console"), f"owner.default={owner.id}\n")
+        members = staff.StaffSnapshot((replace(morty, duties=()), unit))
+        with patch.object(staff, "snapshot", return_value=members), redirect_stderr(StringIO()) as errors:
+            code, reply, delivery = self.post_go(body)
+        self.assertEqual(code, 200, reply)
+        main, = self.sent_messages(delivery)[unit.id]
+        delivery.assert_called_once()
+        self.assertTrue(main.startswith("Studio: nate pressed Go"))
+        entry, = self.go_ledger_records()
+        self.assertEqual(go_ledger.read(self.root, entry.stem)["sent"], {unit.id: True})
+        saved, = the_list.load(morty.id, item.id).asks
+        self.assertEqual((saved.is_open, saved.go_id), (False, entry.stem))
+        line, = [line for line in errors.getvalue().splitlines() if "cannot route go-copies" in line]
+        self.assertIn("no unique staff row", line)
+
     def sent_messages(self, delivery: Mock) -> dict[str, list[str]]:
         """Group the stubbed sends by recipient."""
         messages: dict[str, list[str]] = {}
