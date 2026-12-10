@@ -65,6 +65,13 @@ class MergeRecordTests(unittest.TestCase):
         _ = self.git("merge", "-q", "--no-ff", "-m", f"Merge alpha phase {phase} ({source[:7]}) into main", source)
         return source, self.git("rev-parse", "HEAD")
 
+    def test_a_date_limit_starts_at_the_start_of_the_day(self) -> None:
+        """List 2649: git reads a bare date at the present time of day, so a commit early today was left out."""
+        today = date.today().isoformat()
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": f"{today}T00:00:01"}):
+            early = self.commit("early.txt", "fix(alpha): early work")
+        self.assertIn(early, [delivery.commit for delivery in merge_records.deliveries(self.repo, today, "main")])
+
     def test_the_phase_record_names_the_item_first(self) -> None:
         self.assertEqual(merge_records.resolve_items("l2607", ["Change-Review-Item: L5"], ["List 9"]), ("L2607",))
 

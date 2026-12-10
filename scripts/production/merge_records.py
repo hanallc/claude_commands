@@ -313,7 +313,7 @@ def _deliveries(repo: Path, revisions: Sequence[str]) -> _Found:
 
 def deliveries(repo: Path, since: str, branch: str = "origin/main") -> list[Delivery]:
     """Each delivery to main since a date. Tune commits publish approved config values and are no delivery."""
-    return _deliveries(repo, (f"--since={since}", branch)).deliveries
+    return _deliveries(repo, (_since(since), branch)).deliveries
 
 
 class _Index:
@@ -370,7 +370,7 @@ def count(repo: Path, since: str, saved: Sequence[DeliveryRecord] | None = None,
     missing: list[Delivery] = []
     unresolved: list[DeliveryRecord] = []
     duplicates: list[str] = []
-    walked = _deliveries(repo, (f"--since={since}", branch))
+    walked = _deliveries(repo, (_since(since), branch))
     found_deliveries = walked.deliveries
     for delivery in found_deliveries:
         found = index.find(delivery)
@@ -591,7 +591,12 @@ def _entry_report(wanted: int, rows: Sequence[tuple[str, dict[str, str]]], close
 
 def _main_since(repo: Path, since: str, branch: str) -> list[str]:
     """Each commit on the branch since a date, oldest first: a record's merge is one of them when it is on main."""
-    return _git(repo, "rev-list", "--reverse", f"--since={since}", branch, "--").split()
+    return _git(repo, "rev-list", "--reverse", _since(since), branch, "--").split()
+
+
+def _since(since: str) -> str:
+    """The git date limit from the start of the day. git reads a bare date at the present time of day (List 2649)."""
+    return f"--since={since} 00:00:00" if re.fullmatch(r"\d{4}-\d{2}-\d{2}", since) else f"--since={since}"
 
 
 def report(result: Count) -> list[str]:
