@@ -142,23 +142,26 @@ tier_liveness() {
 # Set a tier and print the `#` line that reports it.
 set_tier() {
     local tier="$1" scope="${2:-}" fn subtask="" dormant="" role_key family saved_tier receipt
-    local edit planned_tier tier_differs=0 role_section role_suffix=""
+    local edit planned_tier tier_differs=0 role_section role_suffix="" display_key
     agents_set_service_tier "$tier" "$scope"
     if [[ -n "$AGENT_TIER_ROLE_EDITS" ]]; then
         role_section="$AGENT_TIER_ROLE_SECTION"
         [[ "$role_section" != role_service_tiers ]] || role_suffix=".service_tier"
+        [[ "${_models_approved_role_form:-0}" == 0 ]] || role_section=service_tiers
         if [[ "$scope" != *.* ]]; then
             while IFS= read -r edit; do
                 role_key="${edit%%=*}"
                 planned_tier=""
                 [[ "$edit" != *=* ]] || planned_tier="${edit#*=}"
                 saved_tier="$(_models_registry_get roles "$role_key$role_suffix")"
+                display_key="$role_key"
+                [[ "$role_section" != service_tiers ]] || display_key="$(_approved_role_display_key "${role_key%.service_tier}")"
                 [[ "$saved_tier" != "$planned_tier" ]] || continue
                 tier_differs=1
                 if [[ -n "$saved_tier" ]]; then
-                    printf '# kept [%s] %s=%s\n' "$role_section" "$role_key" "$saved_tier"
+                    printf '# kept [%s] %s=%s\n' "$role_section" "$display_key" "$saved_tier"
                 else
-                    printf '# no saved tier for [%s] %s\n' "$role_section" "$role_key"
+                    printf '# no saved tier for [%s] %s\n' "$role_section" "$display_key"
                 fi
             done <<< "$AGENT_TIER_ROLE_EDITS"
             [[ "$tier_differs" == 0 ]] || return 0
@@ -170,6 +173,7 @@ set_tier() {
         else
             role_key="${AGENT_TIER_ROLE_EDITS%%=*}"
             saved_tier="$(_models_registry_get roles "$role_key$role_suffix")"
+            [[ "$role_section" != service_tiers ]] || role_key="$(_approved_role_display_key "${role_key%.service_tier}")"
             if [[ -z "$saved_tier" ]]; then
                 if [[ "$tier" == inherit ]]; then
                     echo "# cleared [$role_section] $role_key"
@@ -289,12 +293,12 @@ elif [[ "$#" -eq 2 ]]; then
                 printf 'ERROR: unknown or ambiguous model %s.\n' "${pair%%:*}" >&2
                 return 1
             fi
-            if [[ "$family" == codex ]] && _agents_migrated_production "$fn"; then
+            if [[ "$family" == codex ]] && _agents_migrated_production "$fn" "${1#*.}" "${pair%%:*}"; then
                 _agents_pinned_error "$fn" claude
                 return 1
             fi
             if agents_set_role_profile "$role_key" "$family:$pair"; then
-                printf '# updated roles.%s\n' "$role_key"
+                printf '# updated roles.%s\n' "$(_approved_role_display_key "$role_key")"
                 agents_list_function "$fn"
                 echo ""
                 usage "$fn"
