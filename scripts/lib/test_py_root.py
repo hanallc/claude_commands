@@ -7,12 +7,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from textwrap import indent
 import unittest
 from typing import cast
+from unittest import mock
 
-from scripts.lib import conf
-from scripts.lib.build_copies_test_support import write_private_build_roots
+from scripts.build_queue.admission_client import RESERVED_STEP_ENV
+from scripts.build_queue.admission_test_support import caller_admission
+from scripts.lib.build_copies_test_support import private_copy_config
+from scripts.lib.git_test_support import commit_repository
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 COPY_IMPORT_AUDIT = '''import json, os, sys
@@ -46,25 +51,10 @@ def load_tests(loader, tests, pattern):
     return tests
 '''
 COPY_TARGETED_RUN = COPY_IMPORT_AUDIT + '''
-from unittest import mock
-from scripts.copies import copies
-from scripts.production import gate
-root = Path(os.environ['EXPECTED_CHECKOUT'])
-os.environ['BUILDLOG_PREPARED_COPY'] = str(root.resolve())
-os.environ['GATE_STATE_DIR'] = str(root / 'gate-state')
-os.environ['GATE_PASSED_DIR'] = str(root / 'gate-passes')
-def selected_suite(repo, *args, **kwargs):
-    assert kwargs['mode'] is gate.SuiteMode.TARGETED
-    return gate.run_suites(repo, machine=gate.WholeMachine(),
-        selected=gate.SelectedModules(('scripts/build_targets/test_copy_imports.py',)),
-        mode=kwargs['mode'])
-sys.argv = [str(root / 'scripts/production/gate.py'), '--affected', '--repo', str(root)]
-with (mock.patch.object(copies, 'take_prepared_gate_handoff', return_value=True),
-      mock.patch.object(gate, 'run_gate_suites', side_effect=selected_suite)):
-    try:
-        raise SystemExit(gate.main())
-    finally:
-        audit()
+try:
+    raise SystemExit(main())
+finally:
+    audit()
 '''
 COPY_DETACHED_RUN = '''import json, os, sys, time
 from pathlib import Path
@@ -424,48 +414,73 @@ class PythonRootTests(unittest.TestCase):
 
     def test_copy_imports_stay_in_the_copy(self) -> None:
         repository = Path(__file__).resolve().parents[2]
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
-            selected, other = base / "copy", base / "other"
-            for checkout in (selected, other):
-                # The copy keeps the bytecode, so each child loads a module and does not compile it. A checked-hash .pyc
-                # stays valid because the source bytes are the same; a time-based .pyc stays valid because copytree keeps the times.
-                # Python names each loaded module by its path in the copy, so the audit still sees only the copy.
-                _ = shutil.copytree(repository / "scripts", checkout / "scripts")
-                _ = (checkout / "scripts/build_targets/test_copy_imports.py").write_text(COPY_IMPORT_TEST)
-            _ = shutil.copytree(repository / "config", selected / "config")
-            write_private_build_roots(selected / "config/build_folders.conf", base, conf.local_host_key_name())
-            wrapper = selected / "targeted_probe.py"
-            _ = wrapper.write_text(COPY_TARGETED_RUN)
-            detached = other / "detached_probe.py"
-            _ = detached.write_text(COPY_DETACHED_RUN)
-            environment = {
-                **os.environ, "PYTHONPATH": os.pathsep.join((str(other), str(other), str(selected))),
-                "EXPECTED_CHECKOUT": str(selected), "CONF_DIR": str(selected / "config"),
-                "XDG_CACHE_HOME": str(base / "cache"), "BUILDLOG_SCOPE": "0", "TMPDIR": str(base),
-            }
-            # The other copy has regular packages, which import before any namespace portion.
-            # A namespace copy caught no startup break that this copy misses.
-            for package in ('build_targets', 'mac_test'):
-                _ = (other / "scripts" / package / "__init__.py").write_text("")
-            for arguments in (["-m", "unittest", "scripts.build_targets.test_copy_imports"], [str(wrapper)]):
-                for child in ("shim", "plain"):
-                    with self.subTest(arguments=arguments, child=child):
-                        launch = (["-c", "import os, sys; os.execv(sys.argv[1], sys.argv[1:])",
-                                   str(selected / "scripts/lib/py"), *arguments] if child == "shim" else
-                                  ["-c", "import os, sys; os.execv(sys.executable, [sys.executable, *sys.argv[1:]])",
-                                   *arguments])
-                        result = subprocess.run(
-                            [str(other / "scripts/lib/py"), *launch], cwd=selected,
-                            env=environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
-                        )
-                        self.assertIn("IMPORTS=", result.stdout)
-                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            with self.subTest(child="detached"):
-                result = subprocess.run(
-                    [str(other / "scripts/lib/py"), str(detached),
-                     "-m", "unittest", "scripts.build_targets.test_copy_imports"], cwd=selected,
-                    env=environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
-                )
-                self.assertIn("IMPORTS=", result.stdout)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        selected, other = base / "copy", base / "other"
+        module = "build_targets/test_copy_imports.py"
+        for checkout in (selected, other):
+            # The copy keeps the bytecode, so each child loads a module and does not compile it. A checked-hash .pyc
+            # stays valid because the source bytes are the same; a time-based .pyc stays valid because copytree keeps the times.
+            # Python names each loaded module by its path in the copy, so the audit still sees only the copy.
+            _ = shutil.copytree(repository / "scripts", checkout / "scripts")
+            _ = (checkout / "scripts" / module).write_text(COPY_IMPORT_TEST)
+        gate = selected / "scripts/production/gate.py"
+        source = gate.read_text()
+        entry = 'if __name__ == "__main__":\n'
+        self.assertTrue(source.endswith(entry + "    raise SystemExit(main())\n"))
+        _ = gate.write_text(source[:source.rindex(entry)] + entry + indent(COPY_TARGETED_RUN, "    "))
+        detached = other / "detached_probe.py"
+        _ = detached.write_text(COPY_DETACHED_RUN)
+        queue = base / "queue"
+        private = private_copy_config(queue, configuration=queue)
+        _ = write_config_fixture(queue / "build_targets.conf", "targets=natedev\nlanes.natedev.claude_commands=1\n")
+        environment = {
+            **os.environ, **private.environment, "BUILDLOG_DIR": str(queue / "log"),
+            "PYTHONPATH": os.pathsep.join((str(other), str(other), str(selected))),
+            "EXPECTED_CHECKOUT": str(selected), "DETACHED_RUN_SLICE": "", "BUILDLOG_GATE_TARGETS": "",
+            "HOME": str(queue), "XDG_STATE_HOME": str(queue / "state"),
+            "GATE_STATE_DIR": str(base / "gate-state"), "GATE_PASSED_DIR": str(base / "gate-passes"),
+            "XDG_CACHE_HOME": str(base / "cache"), "BUILDLOG_SCOPE": "0", "TMPDIR": str(base),
+        }
+        for key in (RESERVED_STEP_ENV, "BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE",
+                    "BUILDLOG_PLACEMENT_SIDECAR", "GATE_PARENT_PID", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+            _ = environment.pop(key, None)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
+        _ = caller_admission(self, queue, environment)
+        for command in (["init", "-q"], ["remote", "add", "origin", str(base / "claude.git")]):
+            _ = subprocess.run(["git", *command], cwd=selected, env=environment, check=True,
+                               capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = (selected / ".gitignore").write_text("__pycache__/\n")
+        _ = commit_repository(selected, "Add the import audit fixture", ".gitignore", f"scripts/{module}",
+                              env=environment)
+        # The other copy has regular packages, which import before any namespace portion.
+        # A namespace copy caught no startup break that this copy misses.
+        for package in ('build_targets', 'mac_test'):
+            _ = (other / "scripts" / package / "__init__.py").write_text("")
+        for through_gate in (False, True):
+            for child in ("shim", "plain"):
+                with self.subTest(through_gate=through_gate, child=child):
+                    shim = str(selected / "scripts/lib/py")
+                    interpreter = shim if child == "shim" else sys.executable
+                    arguments = ["-m", "unittest", "scripts.build_targets.test_copy_imports"]
+                    if through_gate:
+                        arguments = [str(selected / "scripts/copies/copies.py"), "gate-step", "--repo", str(selected),
+                                     "--", interpreter, str(gate), "--affected", "--repo", str(selected),
+                                     "--module", module]
+                    launch = (["-c", "import os, sys; os.execv(sys.argv[1], sys.argv[1:])",
+                               shim, *arguments] if child == "shim" else
+                              ["-c", "import os, sys; os.execv(sys.executable, [sys.executable, *sys.argv[1:]])",
+                               *arguments])
+                    result = subprocess.run(
+                        [str(other / "scripts/lib/py"), *launch], cwd=selected,
+                        env=environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("IMPORTS=", result.stdout)
+        with self.subTest(child="detached"):
+            result = subprocess.run(
+                [str(other / "scripts/lib/py"), str(detached),
+                 "-m", "unittest", "scripts.build_targets.test_copy_imports"], cwd=selected,
+                env=environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
+            )
+            self.assertIn("IMPORTS=", result.stdout)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
