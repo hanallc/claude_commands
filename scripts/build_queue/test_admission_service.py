@@ -5716,7 +5716,7 @@ class ReplyPublicationTests(unittest.TestCase):
             order = [row.row_id for row in again.line.members]
             self.assertEqual(order.index(moving.row_id), order.index(neighbor) + 1)
 
-    def test_the_parent_row_shows_nested_gate_targets_until_the_wrapper_closes(self) -> None:
+    def test_a_parent_without_placement_cannot_report_nested_gate_targets(self) -> None:
         with AdmissionFixture() as fixture:
             owner = fixture.fixture_owner(4101, "123")
             write_process(fixture.proc.path, os.getpid(), parent=owner.pid)
@@ -5735,10 +5735,7 @@ class ReplyPublicationTests(unittest.TestCase):
 
             self.assertIsNone(selection())
             peer = fixture.connect(report)
-            self.assertEqual(peer.replies(), [wire.Ok()])
-            self.assertEqual(selection(), targets)
-            peer.close()
-            fixture.server.run_once(0)
+            self.assertEqual(peer.replies(), [wire.Refused("The parent reservation has no current queue placement")])
             self.assertIsNone(selection())
 
     def test_nested_gate_replaces_the_parent_placement_candidates_until_it_closes(self) -> None:

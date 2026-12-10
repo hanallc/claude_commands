@@ -10287,8 +10287,14 @@ done
                             connection: Connection | NoConnection) -> wire.Ok | wire.Refused:
         record = next((row for row in self.reservations.values() if row.reservation_id == request.reservation), None)
         if (record is None or not isinstance(record.place, wire.LocalPlace)
-                or not isinstance(record.ending, NotEnding) or not isinstance(connection, Connection)):
+                or not isinstance(record.ending, NotEnding)
+                or not isinstance(record.finalization, NoFinalizationIntent) or not isinstance(connection, Connection)):
             return wire.Refused("The parent reservation is unavailable")
+        key = self.current_assignments.get(record.episode)
+        saved = self.assignments.get(key) if key is not None else None
+        if (saved is None or saved.assignment.destination.provider != "local"
+                or not isinstance(self._assignment_state(saved), placement.CurrentAssignment)):
+            return wire.Refused("The parent reservation has no current queue placement")
         credentials = connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
         pid, uid, _ = struct.unpack("3i", credentials)
         if ((uid != os.getuid() and self._account(record.owner) != uid)

@@ -1156,6 +1156,7 @@ class DirectGatePlacementTests(unittest.TestCase):
                 (GATE_UNSETTLED_LAUNCH_STATUS, gate.GateSettlementPending("fixture guest end is unproven")),
             ):
                 with (self.subTest(arguments=arguments, status=status), tempfile.TemporaryDirectory() as directory,
+                      mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(Path(directory) / "assignment")}),
                       mock.patch.object(gate, "current_gate_placement", return_value=placed("mac-linux")),
                       mock.patch.object(gate, "gate_state_dir", return_value=Path(directory)),
                       mock.patch.object(scratch, "copy_lock", return_value=nullcontext()),
@@ -1247,11 +1248,12 @@ class DirectGatePlacementTests(unittest.TestCase):
 
     def test_direct_gate_refuses_a_missing_module_before_admission(self) -> None:
         with (tempfile.TemporaryDirectory() as folder,
-              mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
               mock.patch.object(first_step, "admitted_run") as admit,
               mock.patch.object(gate, "run_tests_only") as run,
               redirect_stderr(io.StringIO()) as errors):
-            status = gate.main(["--tests-only", "--repo", folder, "--module", "lib/test_missing.py"])
+            source = self.checkout(folder)
+            status = gate.main(["--tests-only", "--repo", str(source), "--module", "lib/test_missing.py"])
         self.assertEqual(status, 1)
         self.assertIn("--module 'lib/test_missing.py' does not name a test module", errors.getvalue())
         admit.assert_not_called()
@@ -2129,7 +2131,8 @@ gate.run_gate_suites = fail_suites
                     environment = {"TMPDIR": str(inherited), "XDG_STATE_HOME": caller_state,
                                    "BUILDLOG_PREPARED_COPY": str(self.checkout)}
                     with (mock.patch.dict(self.environment, environment),
-                          mock.patch.object(copies, "take_prepared_gate_handoff", return_value=flag == "--affected"),
+                          mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+                          mock.patch.object(gate, "checked_gate_target", return_value="natedev"),
                           mock.patch.object(gate, "test_module_environment", side_effect=prepare_module)):
                         result = self.run_gate(flag, "--module", "hooks/test_first.py", "--module", "message/test_first.py")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

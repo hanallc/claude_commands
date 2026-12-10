@@ -21,12 +21,11 @@ from unittest import mock
 
 from scripts.aws_target import cloud_gate
 from scripts.build_hold.owning_session import NoOwningSession
-from scripts.build_queue import admission_client, admission_wire as wire, execution_identity, first_step, placement
+from scripts.build_queue import admission_client, admission_records, admission_wire as wire, execution_identity, first_step, placement
 from scripts.build_queue import admission_service as service
-from scripts.build_queue.admission_client import OuterReservation
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_targets import mac_linux
-from scripts.build_targets.gate_targets import PARENT_RESERVATION, caller_gate_targets
+from scripts.build_targets.gate_targets import caller_gate_targets
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.direct.wait_for_test_state import wait_until
@@ -132,7 +131,10 @@ def run_held_direct_gate(ready: Path, arguments: list[str]) -> int:
             args = gate.parse_gate_arguments(arguments, argparse.ArgumentParser(), repo_default=str(source))
             args.command = ("gate.py", *arguments)
             args.gate_job = gate_job_for_command(args.command)
-            return hold_placed(args, gate.NO_GATE_ASSIGNMENT)
+            with (admission_client.declared_step(admission_records.StepPlan(1, 1)),
+                  first_step.admitted_run(args.command, source) as admitted):
+                admitted.handoff(source)
+                return hold_placed(args, gate.checked_gate_target(args))
         return gate.main(arguments)
 
 
@@ -474,7 +476,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(first_step, 'admitted_run', side_effect=admit),
                       mock.patch.object(treekey, 'tree_key', return_value='fixture-source'),
                       mock.patch.object(gate, 'current_gate_placement',
-                                        side_effect=[gate.NO_GATE_ASSIGNMENT, placed('natedev')]),
+                                        side_effect=([placed('natedev')] if prepared
+                                                     else [gate.NO_GATE_ASSIGNMENT, placed('natedev')])),
                       mock.patch.object(gate, 'run_tests_only', side_effect=run),
                       mock.patch.object(gate, 'gate_production', return_value=Path.cwd()),
                       mock.patch.object(gate, 'merge_checkpoint', side_effect=merge),
@@ -583,28 +586,23 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 """)
         self.assertEqual(status, 0)
 
-    def test_copied_gate_without_an_assignment_runs_locally(self) -> None:
+    def test_caller_made_handoff_refuses_without_a_queue_placement(self) -> None:
         with TemporaryDirectory() as directory:
             status = self.run_copy_fixture_gate(Path(directory), "scripts/production/gate.py", """\
-                from contextlib import nullcontext
+                from contextlib import redirect_stderr
+                from io import StringIO
                 from unittest import mock
 
-                from scripts.aws_target import cloud_gate
                 from scripts.build_queue import first_step
                 from scripts.production import gate
 
-                result = gate.GateRun((), 1, 0, tests_reused=True)
                 with (mock.patch.object(first_step, "admitted_run") as admit,
-                      mock.patch.object(gate.scratch, "copy_lock", return_value=nullcontext()),
-                      mock.patch.object(gate, "gate_recovery", return_value=nullcontext()),
-                      mock.patch.object(gate.copies, "source_owner", return_value=""),
-                      mock.patch.object(gate, "run_suites", return_value=result) as local,
-                      mock.patch.object(cloud_gate, "working_tree", return_value=("tree", set())),
-                      mock.patch.object(cloud_gate, "route") as aws):
-                    assert gate.main(["--tests-only"]) == 0
+                      mock.patch.object(gate, "run_suites") as suites,
+                      redirect_stderr(StringIO()) as errors):
+                    assert gate.main(["--tests-only"]) == 1
+                assert errors.getvalue() == "REFUSED: The gate has no queue placement\\n", errors.getvalue()
                 admit.assert_not_called()
-                aws.assert_not_called()
-                local.assert_called_once()
+                suites.assert_not_called()
                 """)
         self.assertEqual(status, 0)
 
@@ -678,41 +676,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
             self.assertEqual(gate.main(['--tests-only']), 1)
         aws.assert_called_once()
         local.assert_not_called()
-
-    def test_direct_named_gate_reports_its_targets_while_using_the_parent(self) -> None:
-        with AdmissionFixture() as fixture:
-            parent = OuterReservation("parent", 4101)
-            marker = f"{parent.reservation}\t{parent.pid}\t{fixture.state_dir}\t{fixture.socket_path}"
-            connection = mock.MagicMock()
-            send = mock.Mock()
-            connect = mock.Mock()
-            close = mock.Mock(return_value=None)
-            connection.configure_mock(**{
-                "__enter__.return_value": connection,
-                "__exit__": close,
-                "makefile.return_value": io.BytesIO(wire.encode_reply(wire.Ok()).encode()),
-                "sendall": send,
-                "connect": connect,
-            })
-            request = wire.ParentGateTargets(parent.reservation,
-                placement.GateTargets(("natedev",), (("mac-linux", PARENT_RESERVATION), ("aws", PARENT_RESERVATION))))
-
-            def run(_args: gate.GateArguments, _mode: gate.SuiteMode, target: gate.GateTarget) -> int:
-                self.assertIsInstance(target, gate.ParentGateAssignment)
-                send.assert_called_once_with(wire.encode_request(request).encode())
-                close.assert_not_called()
-                return 17
-
-            with (mock.patch.dict(os.environ, {admission_client.RESERVED_STEP_ENV: marker}),
-                  mock.patch.object(gate, "outer_reservation", return_value=parent),
-                  mock.patch.object(first_step, "socket", return_value=connection),
-                  mock.patch.object(gate, "checked_gate_target", return_value=gate.NO_GATE_ASSIGNMENT),
-                  mock.patch.object(first_step, "admitted_run") as admit,
-                  mock.patch.object(gate, "run_tests_only", side_effect=run)):
-                self.assertEqual(gate.main(["--tests-only", "--module", "production/test_gate.py"]), 17)
-            admit.assert_not_called()
-            connect.assert_called_once_with(str(fixture.socket_path))
-            close.assert_called_once()
 
     def test_named_module_selection_uses_the_exact_tree_and_has_no_pass_certificate(self) -> None:
         for name, route in (('aws', cloud_gate), ('mac-linux', mac_linux)):

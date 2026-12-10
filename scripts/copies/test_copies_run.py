@@ -172,11 +172,28 @@ class HandGatePlacementTests(unittest.TestCase):
             environment = fixture_git_environment(fixture.root)
             repo = self.fixture_source(fixture.root, environment)
             _ = commit_repository(repo, "Fixture gate", env=environment)
-            _ = (repo / copies.GATE_SCRIPT).write_text("# A local change.\n")
+            (repo / "scripts/lib/test_fixture.py").unlink()
             for name in (*CALLER_RUN_VARIABLES, RESERVED_STEP_ENV, "GATE_PARENT_PID", GATE_PARENT_SOURCE_FD):
                 _ = environment.pop(name, None)
             result = subprocess.run([sys.executable, "-B", str(REPOSITORY / copies.GATE_SCRIPT),
-                                     "--tests-only", "--repo", str(repo)], env=environment, cwd=repo,
+                                     "--tests-only", "--module", "lib/test_fixture.py", "--repo", str(repo)],
+                                    env=environment, cwd=repo,
                                     capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertEqual(result.stderr, "REFUSED: Commit your changes first. The build queue runs a commit.\n")
+
+    def test_gate_parent_identity_without_a_reservation_refuses(self) -> None:
+        with PlacementFixture() as fixture:
+            environment = fixture_git_environment(fixture.root)
+            repo = self.fixture_source(fixture.root, environment)
+            for name in (*CALLER_RUN_VARIABLES, RESERVED_STEP_ENV, copies.PREPARED_GATE_FD):
+                _ = environment.pop(name, None)
+            program = ("import os; from scripts.production import gate; "
+                       + "os.environ.update(GATE_PARENT_PID=str(os.getppid()), BUILDLOG_CALLER='gate'); "
+                       + "raise SystemExit(gate.main())")
+            result = subprocess.run([sys.executable, "-B", "-c", program,
+                                     "--tests-only", "--module", "lib/test_fixture.py", "--repo", str(repo)],
+                                    env=environment, cwd=REPOSITORY, capture_output=True, text=True,
+                                    check=False, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertEqual(result.stderr, "REFUSED: The gate parent has no queue reservation\n")
