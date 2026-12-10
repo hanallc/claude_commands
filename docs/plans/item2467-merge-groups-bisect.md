@@ -1,6 +1,6 @@
 # Automatic merge groups with bisect (List 2467)
 
-> **Status: IMPLEMENTATION PLAN — phased, direct-ready.** The merge line takes all approved waiting changes as one group, bisects a red group, merges every green part, and returns only the failing changes.
+> **Status: all nine phases on main (2193d3b65a, Dec 10). As-built waits for two open points: nate's go on the four config keys (item.standing.nightly, item.standing.main_repair, item.standing.maintenance, merge_groups.subset_run_limit), and mockup 081be955b046 (item number on live rows), not approved.** The merge line takes all approved waiting changes as one group, bisects a red group, merges every green part, and returns only the failing changes.
 
 > **As-built disposition: amend** — docs/as-built/merge-gate-and-test-speed.md (Queued checkpoint batches), docs/as-built/showrunner-automation.md (single merge and promotion), docs/as-built/review-links.md (List publication), docs/as-built/build-memory-admission.md (Builds rows).
 
@@ -60,7 +60,7 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 ## Phases
 
-### Phase 1 — Bisect planner  · status: todo
+### Phase 1 — Bisect planner  · status: done
 **Depends on:** none
 
 #### Work Order
@@ -133,7 +133,7 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 **Acceptance gate:** `scripts/lib/py -m unittest scripts.production.test_merge_bisect` passes; `basedpyright` reports 0/0/0 on both files.
 
-### Phase 2 — Durable group record  · status: todo
+### Phase 2 — Durable group record  · status: done
 **Depends on:** none
 
 #### Work Order
@@ -181,7 +181,7 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 **Acceptance gate:** `scripts/lib/py -m unittest scripts.production.test_merge_group_record` passes; `basedpyright` reports 0/0/0.
 
-### Phase 3 — Test run on an exact tree  · status: todo
+### Phase 3 — Test run on an exact tree  · status: done
 **Depends on:** none
 
 #### Work Order
@@ -226,7 +226,7 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 **Acceptance gate:** `test_merge_checkpoint_tree_run.py`, `test_checkpoint_gate.py` and `test_merge_checkpoint_base_red.py` pass through the queued test command; `basedpyright` reports 0/0/0.
 
-### Phase 4 — Blocking items and holds  · status: todo
+### Phase 4 — Blocking items and holds  · status: done
 **Depends on:** Phase 3
 
 #### Work Order
@@ -264,7 +264,7 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 **Acceptance gate:** `test_land_queue.py` and `test_merge_checkpoint_base_red.py` pass through the queued test command; `basedpyright` reports 0/0/0.
 
-### Phase 5 — A red group bisects and publishes each green part  · status: todo
+### Phase 5 — A red group bisects and publishes each green part  · status: done
 **Depends on:** Phase 1, Phase 2, Phase 3, Phase 4; List 2607 (devtools: `change_review.add_change`) merged to main. Pin its merge commit here when it merges. Join main before any edit to the batch code.
 
 #### Work Order
@@ -316,7 +316,7 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 **Acceptance gate:** `test_merge_checkpoint_batch.py`, `test_merge_checkpoint_rerun.py`, `test_merge_checkpoint_base_red.py`, `test_merge_bisect.py` and `test_merge_group_record.py` pass through the queued test command; `basedpyright` reports 0/0/0.
 
-### Phase 6 — Admission: approved rows join a group by an atomic claim  · status: todo
+### Phase 6 — Admission: approved rows join a group by an atomic claim  · status: done
 **Depends on:** Phase 2, Phase 4, Phase 5
 
 #### Work Order
@@ -361,7 +361,7 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 **Acceptance gate:** `test_land_queue.py` and `test_merge_checkpoint_batch.py` pass through the queued test command; `basedpyright` reports 0/0/0.
 
-### Phase 7 — Every build and test job carries its List item  · status: todo
+### Phase 7 — Every build and test job carries its List item  · status: done
 **Depends on:** Phase 2
 
 #### Work Order
@@ -400,7 +400,7 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 **Acceptance gate:** `test_memory_feed.py`, `test_copies.py` and `test_admission_records.py` pass through the queued test command; `basedpyright` reports 0/0/0.
 
-### Phase 8 — Merge group view on the Builds feed  · status: todo
+### Phase 8 — Merge group view on the Builds feed  · status: done
 **Depends on:** Phase 6, Phase 7
 
 #### Work Order
@@ -433,7 +433,7 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 **Acceptance gate:** `test_memory_feed.py`, `test_admission_records.py` and `test_land_runs.py` pass through the queued test command; `basedpyright` reports 0/0/0.
 
-### Phase 9 — Builds page group icon, group table and item overlay  · status: todo
+### Phase 9 — Builds page group icon, group table and item overlay  · status: done
 **Depends on:** Phase 8; nate's approval of the three List 2626 mockups. Owner: builds under List 2626, unless sdlc gives it to code-off.
 
 #### Work Order

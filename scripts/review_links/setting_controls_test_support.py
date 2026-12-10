@@ -46,6 +46,114 @@ def write_model_config_fixture(folder: Path) -> None:
     _ = (folder / "cli.conf").write_text("family=codex\n", encoding="utf-8")
 
 
+def write_accounts_console_config(folder: Path) -> dict[str, str]:
+    """Seed the Accounts server with private settings."""
+    folder.mkdir(parents=True, exist_ok=True)
+    write_model_config_fixture(folder)
+    files = {
+        "accounts": """# whole: 1..
+github_unlock_notice_days=3
+# whole: 1..
+group_stop_drain_seconds=10
+# whole: 1..
+rate.lookback_minutes=60
+# whole: 1..
+rate.last_rise_reach_minutes=120
+# whole: 1..
+usage_stale_minutes=10
+# range: 0..100
+next_move_percent=0
+""",
+        "review_links": """# range: 1..60
+page_refresh_seconds=15
+# range: 0..60
+page_typing_quiet_seconds=2
+# range: 1..10
+accounts_move_refresh_seconds=2
+# whole: 1..120
+page_request_timeout_seconds=30
+# whole: 0..120
+accounts_moves_shown_after_end_minutes=10
+# whole: 0..100
+accounts_fable_dim_left_percent=1
+# whole: 0..100
+accounts_quota_warning_percent=5
+# whole: 0..100
+accounts_quota_urgent_percent=2
+# whole: 1..
+accounts_quota_same_window_seconds=3600
+# whole: 1..
+change_image_unclaimed_days=10
+# range: 0..
+accounts_page_seconds=30
+# range: 0..
+code_check_seconds=5
+# range: 0..
+snapshot_retention_seconds=604800
+# range: 0..
+snapshot_sweep_seconds=3600
+# range: 0..
+tailscale_check_seconds=60
+# range: 0..
+tailscale_timeout_seconds=10
+# whole: 0..65535
+server_port=0
+review_attachments_root=review-attachments
+# whole: 1..40000
+new_item.max_words_chars=40000
+# whole: 1..4
+new_item.max_images=4
+# whole: 1..5242880
+new_item.max_image_bytes=5242880
+# whole: 1..12582912
+new_item.max_total_image_bytes=12582912
+# whole: 1..65536
+new_item.max_page_data_bytes=65536
+# whole: 1..48
+new_item.max_page_rows=48
+# whole: 1..16
+new_item.max_page_sections=16
+# whole: 1..128
+new_item.max_page_section_rows=128
+# whole: 1..524288
+new_item.max_bug_page_state_bytes=524288
+# whole: 1..8192
+new_item.max_page_url_chars=8192
+# whole: 1..1048576
+new_item.max_capture_bytes=1048576
+# whole: 1..1048576
+new_item.max_capture_document_bytes=1048576
+# whole: 1..8
+page_capture.max_active=8
+""",
+        "console": """# range: 0..120
+status.round_trip_limit_seconds=1
+# range: 0..120
+status.render_limit_seconds=1
+# range: 0..120
+status.reading_delay_seconds=1
+# range: 0..120
+status.accounts.age_limit_seconds=45
+""",
+        "machines": ("aliases=natedev mac\nnatedev.platform=linux\nmac.platform=darwin\n"
+                     + "natedev.hosts=natedev\nmac.hosts=fixture-mac\n"),
+        "staff": ("# range: 0.01..60\noperation_lock_seconds=5\n"
+                  + "# range: 0.01..60\nremote_seconds=5\n"
+                  + f"producer_workspace=producers\nproducer_folder_root={folder / 'docs'}\n"),
+        "build_folders": (f"roots.build={folder / 'build'}\nroots.session={folder / 'sessions'}\n"
+                          + f"roots.workspace={folder / 'worktrees'}\n"
+                          + "# range: 0..\nlocks.probe_wait_seconds=0.25\n"
+                          + "# range: 0.001..\nlocks.probe_retry_seconds=0.005\n"),
+        "showrunners": "mac_token.account=\n",
+        "statusline": "",
+        "user_zone": "zone=America/New_York\n",
+    }
+    for name, content in files.items():
+        _ = (folder / f"{name}.conf").write_text(content, encoding="utf-8")
+    return {"CONF_DIR": str(folder), "MODELS_CONFIG_FILE": str(folder / "models.conf"),
+            "USER_ZONE": "America/New_York"}
+
+
 def copy_console_config_fixture(source: Path, folder: Path) -> Path:
     """Copy the other settings and supply private model and CLI settings."""
     def copy_file(original: str, target: str) -> str:

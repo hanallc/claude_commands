@@ -4,10 +4,12 @@ from __future__ import annotations
 from scripts.lib.checkout_test_support import copy_startup, copy_test_runner
 
 from collections.abc import Callable, Generator, Sequence
+import base64
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from decimal import Decimal
 from io import StringIO
+import gzip
 import json
 import multiprocessing
 from multiprocessing.connection import Connection
@@ -69,8 +71,17 @@ def write_guest_config(root: Path, *, slow_test_s: float = 1.0) -> None:
 
 def boot_session(script: str) -> str:
     """Return the root session that the boot script runs in the tool shell."""
+    _, script = unpack_boot_script(script)
     words = shlex.split(script[script.index("nix --extra-experimental-features 'nix-command flakes' shell"):])
     return words[words.index('-ec') + 1]
+
+
+def unpack_boot_script(script: str) -> tuple[str, str]:
+    marker = "<<'GATE_BOOT'\n"
+    if marker not in script:
+        return '', script
+    packed = script.split(marker, 1)[1].splitlines()[0]
+    return packed, gzip.decompress(base64.b64decode(packed)).decode()
 
 
 @final
