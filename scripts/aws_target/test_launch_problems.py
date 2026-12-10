@@ -10,14 +10,12 @@ from unittest.mock import patch
 
 from scripts.aws_target import launch_problems, launch_watch
 from scripts.aws_target.test_launch_watch import LaunchJournal, suite_refusal
-from scripts.lint.memory_test_support import write_config_fixture
 
 
 class LaunchProblemsTests(unittest.TestCase):
     def test_clear_drops_a_queued_notice_before_send(self) -> None:
         journal = LaunchJournal(Path(self.enterContext(tempfile.TemporaryDirectory())))
         _ = cast(object, self.enterContext(patch.dict(os.environ, journal.environment)))
-        _ = write_config_fixture(journal.config / "launch_watch.conf", "notice_workers=1\n")
         journal.append(suite_refusal("merge-gate", 100),
                        {"time": 101, "result": "refused", "error_code": "AuthFailure"})
 

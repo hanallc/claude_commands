@@ -8,8 +8,8 @@ import tempfile
 import unittest
 from dataclasses import dataclass
 from functools import cached_property
+from hashlib import sha256
 from pathlib import Path
-from threading import Barrier
 from typing import cast, final
 from unittest.mock import patch
 
@@ -157,17 +157,20 @@ class LaunchWatchTests(unittest.TestCase):
         self.assertEqual((updated["count"], updated["last_at"]), (2, 110))
         self.assertEqual(len(self.journal.notices), 1)
 
-    def test_refill_checks_the_configured_window_at_the_same_offset(self) -> None:
-        _ = write_config_fixture(self.journal.config / "launch_watch.conf", "anchor_bytes=8192\n")
+    def test_refill_checks_the_last_4096_bytes_at_the_same_offset(self) -> None:
         journal = self.journal.directory / launch_watch.JOURNAL
+        first = json.dumps({"time": 90, "result": "launched"}).encode().ljust(1500, b" ") + b"\n"
         prefix = json.dumps({"time": 100, "result": "launched"}).encode().ljust(500, b" ") + b"\n"
-        tail = json.dumps({"time": 110, "result": "launched", "evidence": "x" * 5000}).encode() + b"\n"
-        _ = journal.write_bytes(prefix + tail)
+        tail = json.dumps({"time": 110, "result": "launched", "evidence": "x" * 3000}).encode() + b"\n"
+        saved_bytes = first + prefix + tail
+        _ = journal.write_bytes(saved_bytes)
         self.journal.watch()
         self.assertEqual(self.journal.notices, [])
+        state = launch_watch.read_state(self.journal.directory)
+        self.assertEqual(state["journal"].get("anchor"), sha256(saved_bytes[-4096:]).hexdigest())
 
         refusal = json.dumps(suite_refusal("merge-gate", 100)).encode().ljust(500, b" ") + b"\n"
-        _ = journal.write_bytes(refusal + tail)
+        _ = journal.write_bytes(first + refusal + tail)
         self.journal.watch()
         self.journal.watch()
         cause, = self.journal.causes().values()
@@ -191,33 +194,31 @@ class LaunchWatchTests(unittest.TestCase):
 
     def test_sample_submits_the_watch_without_waiting_for_notices(self) -> None:
         self.journal.append(suite_refusal("merge-gate", 100))
-        config = self.journal.config / "launch_watch.conf"
-        _ = write_config_fixture(config, "submit_timeout_seconds=7\n")
         with patch("scripts.aws_target.launch_watch.subprocess.run") as run:
             launch_watch.start(self.journal.directory)
         run.assert_called_once()
         command = cast(list[str], run.call_args.args[0])
         self.assertEqual(command[:6], ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--"])
         self.assertEqual(command[-3:], ["-m", "scripts.aws_target.launch_watch", str(self.journal.directory)])
-        self.assertEqual(cast(object, run.call_args.kwargs["timeout"]), 7)
+        self.assertNotIn("timeout", run.call_args.kwargs)
         self.assertEqual(self.journal.causes(), {})
 
-    def test_slow_notices_start_together_and_leave_state_available(self) -> None:
+    def test_notices_send_in_order_and_leave_state_available(self) -> None:
         self.journal.append(suite_refusal("merge-gate", 100),
                             {"time": 101, "result": "refused", "error_code": "AuthFailure"})
-        both_sending = Barrier(2, timeout=5)
 
         def send(receiver: str, text: str, key: str) -> bool:
-            if both_sending.wait() == 0:
-                with exclusive(self.journal.directory / launch_watch.PROBLEMS_LOCK, wait=False) as lock:
-                    self.assertIs(lock, LockResult.ACQUIRED)
-                    self.assertTrue(all("pending_notice" in cause for cause in self.journal.causes().values()))
-                self.journal.watch()
-            _ = both_sending.wait()
+            with exclusive(self.journal.directory / launch_watch.PROBLEMS_LOCK, wait=False) as lock:
+                self.assertIs(lock, LockResult.ACQUIRED)
+                pending = [cause for cause in self.journal.causes().values() if "pending_notice" in cause]
+                self.assertEqual(len(pending), 2 - len(self.journal.notices))
+            self.journal.watch()
             return self.journal.send(receiver, text, key)
 
         launch_watch.watch_once(self.journal.directory, send=send)
-        self.assertEqual(len(self.journal.notices), 2)
+        first, second = self.journal.notices
+        self.assertIn("SuiteMode", first.text)
+        self.assertIn("AuthFailure", second.text)
         self.assertTrue(all("pending_notice" not in cause for cause in self.journal.causes().values()))
 
     def test_incomplete_row_remains_available_after_the_next_sample(self) -> None:
@@ -252,13 +253,11 @@ class LaunchWatchTests(unittest.TestCase):
 
     def test_send_timeout_uses_config_and_keeps_the_notice_pending(self) -> None:
         self.journal.append(suite_refusal("merge-gate", 100))
-        config = self.journal.config / "launch_watch.conf"
-        _ = write_config_fixture(config, "delivery_timeout_seconds=7\n")
         with (patch("scripts.aws_target.launch_watch.send_budget.seconds", return_value=9) as budget,
               patch("scripts.aws_target.launch_watch.session_send_argv", return_value=["send.py"]),
               patch("scripts.aws_target.launch_watch.subprocess.run", side_effect=subprocess.TimeoutExpired("send.py", 9)) as run):
             launch_watch.watch_once(self.journal.directory)
-        budget.assert_called_once_with(7)
+        budget.assert_called_once_with()
         self.assertEqual(cast(object, run.call_args.kwargs["timeout"]), 9)
         cause, = self.journal.causes().values()
         self.assertIn("pending_notice", cause)

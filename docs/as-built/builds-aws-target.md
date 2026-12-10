@@ -701,22 +701,23 @@ If the result is missing or names another attempt, the controller treats the box
 
 ### AWS launch problems
 
-The minute `buildlog sample` starts the AWS launch watch as a separate user service on natedev.
+The minute `buildlog sample` submits the AWS launch watch to the user service manager on natedev with `systemd-run --no-block`.
 The watch reads complete rows of `cloud-gate-launches.jsonl` in the AWS build-targets state folder.
 It skips `launched`, `finished` and `expired` rows.
-It skips the cloud gate capacity errors, capacity fallbacks, and the causes in `launch_watch.capacity_codes`.
+It skips cloud gate capacity errors, capacity fallbacks, `daily_limit` and `Spot capacity unavailable`.
 The result, error code and reason identify a cause.
 The watch replaces quoted values in the reason with `<word>`.
 
 `aws-launch-problems.json` saves the journal position, open causes, clear times and pending notices.
 The watch checks the journal inode and size.
-It hashes up to `launch_watch.anchor_bytes` bytes before the saved position.
+It hashes up to 4096 bytes before the saved position.
 If the inode changes, the size decreases, or the bytes differ, the watch reads from the start and counts unseen row occurrences.
 The journal is append-only. The watch assumes that older rows stay fixed.
 Each open cause holds the count, first and last time, steps, a sample row, its unit when available and any mark.
 The watch removes AWS identifiers before it saves the cause and its sample.
 The first row sends one notice to `launch_watch.receiver` when Alert 70 is on.
 The notice omits the sample row.
+The service sends pending notices in order and uses the default delivery budget from `send.delivery_timeout`.
 The service checks that the cause is open and the notice token still matches before each send.
 The service releases the state lock before it sends the notice.
 The next watch retries failed sends.

@@ -11,7 +11,6 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable, Generator, Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
@@ -33,6 +32,8 @@ from scripts.message.session_send import session_send_argv
 ALERT = 70
 CONFIG = "launch_watch"
 RECEIVER = "receiver"
+CAPACITY_CODES = frozenset(("daily_limit", "Spot capacity unavailable"))
+ANCHOR_BYTES = 4096
 JOURNAL = "cloud-gate-launches.jsonl"
 PROBLEMS = "aws-launch-problems.json"
 PROBLEMS_LOCK = "aws-launch-problems.lock"
@@ -109,14 +110,14 @@ def _redact(value: object) -> object:
     return value
 
 
-def _anchor(descriptor: int, end: int, anchor_bytes: int) -> str:
-    size = min(anchor_bytes, end)
+def _anchor(descriptor: int, end: int) -> str:
+    size = min(ANCHOR_BYTES, end)
     return hashlib.sha256(os.pread(descriptor, size, end - size)).hexdigest()
 
 
 @contextmanager
-def _read_launches(path: Path, saved: JournalPosition,
-                   anchor_bytes: int) -> Generator[tuple[JournalPosition, Iterator[dict[str, object]], bool]]:
+def _read_launches(path: Path, saved: JournalPosition) -> Generator[
+        tuple[JournalPosition, Iterator[dict[str, object]], bool]]:
     try:
         journal = path.open("rb")
     except FileNotFoundError:
@@ -127,12 +128,12 @@ def _read_launches(path: Path, saved: JournalPosition,
         fcntl.flock(descriptor, fcntl.LOCK_SH)
         opened = os.fstat(descriptor)
         end = store.last_whole_row_end(journal)
-        anchor = _anchor(descriptor, end, anchor_bytes)
+        anchor = _anchor(descriptor, end)
         offset = saved["offset"]
         same_file = (saved["device"], saved["inode"]) == (opened.st_dev, opened.st_ino)
         start = 0
         if same_file and 0 < offset <= end and opened.st_size >= saved.get("size", offset):
-            previous = anchor if offset == end else _anchor(descriptor, offset, anchor_bytes)
+            previous = anchor if offset == end else _anchor(descriptor, offset)
             if previous == saved.get("anchor"):
                 start = offset
         current = JournalPosition(device=opened.st_dev, inode=opened.st_ino, offset=end,
@@ -145,8 +146,7 @@ def _text(fields: dict[str, object], key: str) -> str:
     return display_field(value) if isinstance(value, str) else ""
 
 
-def _record_cause(state: WatchState, row: dict[str, object], capacity_codes: frozenset[str],
-                  notify: bool, replay: Counter[str] | None) -> None:
+def _record_cause(state: WatchState, row: dict[str, object], notify: bool, replay: Counter[str] | None) -> None:
     from scripts.aws_target.cloud_gate import capacity_error, capacity_fallback
 
     result = _text(row, "result")
@@ -157,7 +157,7 @@ def _record_cause(state: WatchState, row: dict[str, object], capacity_codes: fro
         return
     error_code, reason = _text(row, "error_code"), _text(row, "reason")
     detail = INTERRUPTIONS.sub("", reason)
-    if (error_code in capacity_codes or detail in capacity_codes or capacity_fallback(detail)
+    if (error_code in CAPACITY_CODES or detail in CAPACITY_CODES or capacity_fallback(detail)
             or capacity_error(f"({error_code})") or capacity_error(reason)):
         return
     reason = QUOTED_VALUE.sub("<word>", reason)
@@ -231,11 +231,10 @@ def _has_state(directory: Path) -> bool:
 def start(directory: Path) -> None:
     """Submit one watch to the user service manager."""
     if _has_state(directory):
-        timeout = conf.read(CONFIG).value("submit_timeout_seconds", conf.positive_whole_seconds)
         python = Path(__file__).resolve().parents[1] / "lib/py"
         _ = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
                             str(python), "-m", "scripts.aws_target.launch_watch", str(directory)],
-                           check=True, timeout=timeout)
+                           check=True)
 
 
 def watch_once(directory: Path, *, send: Callable[[str, str, str], bool] | None = None) -> None:
@@ -247,13 +246,11 @@ def watch_once(directory: Path, *, send: Callable[[str, str, str], bool] | None 
         if lock is LockResult.BUSY:
             return
         state = read_state(directory)
-        capacity_codes = settings.value("capacity_codes", lambda value: frozenset(code.strip() for code in value.split(",")))
-        anchor_bytes = settings.value("anchor_bytes", conf.positive_whole)
         notify = switch.allowed(ALERT)
-        with _read_launches(directory / JOURNAL, state["journal"], anchor_bytes) as (position, rows, rewind):
+        with _read_launches(directory / JOURNAL, state["journal"]) as (position, rows, rewind):
             replay = Counter[str]() if rewind else None
             for row in rows:
-                _record_cause(state, row, capacity_codes, notify, replay)
+                _record_cause(state, row, notify, replay)
         pending = [cause for cause in state["causes"].values() if "pending_notice" in cause]
         if not notify:
             for cause in pending:
@@ -275,16 +272,11 @@ def _send_pending(directory: Path, settings: conf.ConfigRead, send: Callable[[st
         if not pending:
             return
         receiver = settings.text(RECEIVER)
-        workers = settings.value("notice_workers", conf.positive_whole)
         if send is None:
-            delivery = settings.value("delivery_timeout_seconds", conf.positive_whole_seconds)
-            send = partial(send_notice, timeout=send_budget.seconds(delivery))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            attempts = {pool.submit(_send_if_pending, directory, send, receiver, key, token): (key, token)
-                        for key, token in pending}
-            for attempt in as_completed(attempts):
-                if attempt.result():
-                    _confirm_notice(directory, *attempts[attempt])
+            send = partial(send_notice, timeout=send_budget.seconds())
+        for key, token in pending:
+            if _send_if_pending(directory, send, receiver, key, token):
+                _confirm_notice(directory, key, token)
 
 
 def _send_if_pending(directory: Path, send: Callable[[str, str, str], bool], receiver: str, key: str, token: str) -> bool:

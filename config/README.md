@@ -735,12 +735,6 @@ The configured platform selects the mirror layout.
 ## launch_watch.conf
 
 `launch_watch.receiver` names the session that receives the first notice for an open AWS launch problem.
-`launch_watch.capacity_codes` lists more codes and reasons for the watch to skip.
-`launch_watch.anchor_bytes` sets the maximum number of bytes to hash before a journal position.
-`launch_watch.notice_workers` limits simultaneous sends.
-`launch_watch.delivery_timeout_seconds` sets the base delivery budget for the sender timeout.
-`launch_watch.submit_timeout_seconds` limits the time to submit the watch to the user service manager.
-Separate entries with commas.
 
 ## build_targets.conf
 
