@@ -446,21 +446,21 @@ The feedback: verify's Phase 41 cut `test_verify_mac_arguments.py` from 56.0 to 
 
 #### As-built
 
-- `cleanup_unused_indexes(root, current, settings)` runs under `update_lock()` at the end of `update()`. It removes other hashed indexes whose modification time is older than `index_unused_days` (2 days).
-- `update()` reads `config/buildlog.conf` once. It refreshes the current file's modification time after `index_touch_minutes` (60 minutes).
+- `cleanup_unused_indexes(root, current, settings)` runs at the end of each `update()`, under `update_lock()`. It deletes the legacy `index.sqlite` (`LEGACY_INDEX_NAME`) at any age, and each other `index-<hash>.sqlite` whose `max(st_atime, st_mtime)` is older than `INDEX_UNUSED_DAYS` (2). The current file always stays.
+- `update()` reads `config/buildlog.conf` once and sets the current file's mtime when it is older than `INDEX_TOUCH_MINUTES` (60).
 - `remove_index(path)` deletes the `INDEX_SIDECAR_SUFFIXES` files (`-journal`, `-wal`, `-shm`) first and the main file last. Cleanup, `reindex()` and `open_for_update()` use it. Cleanup also deletes orphan sidecars, so the next `update()` finishes an interrupted removal.
 - A removed file costs its next reader one rebuild. Report commands rebuild through `update()`; memory admission uses its fallback while the index is absent.
 
 **Files:**
-- `scripts/buildlog/index.py` — `remove_index`, `INDEX_SIDECAR_SUFFIXES`, cleanup, the hourly stamp
+- `scripts/buildlog/index.py` — `remove_index`, `INDEX_SIDECAR_SUFFIXES`, `LEGACY_INDEX_NAME`, cleanup, the hourly stamp
 - `config/buildlog.conf` — `INDEX_UNUSED_DAYS=2`, `INDEX_TOUCH_MINUTES=60`
-- `scripts/buildlog/test_index.py` — cleanup, sidecar, age and stamp tests
+- `scripts/buildlog/test_index.py` — cleanup, sidecar, legacy, age and stamp tests
 
 **Binds later work:**
-- A change to `index.py` keeps `remove_index()`, the `settings` argument of `cleanup_unused_indexes`, and the hourly stamp in `update()`.
+- A change to `index.py` keeps `remove_index()`, `LEGACY_INDEX_NAME`, the `settings` argument of `cleanup_unused_indexes`, and the hourly stamp in `update()`.
 
 **Gotchas:**
-- Read-only paths leave mtime unchanged. Keep `index_unused_days` at 2 or more. Set `index_touch_minutes` well below the cleanup age.
+- Read-only paths (`index.read_only()`, the four `read_only_uri()` connects in `scripts/lint/memory_admit.py`) never stamp mtime, and relatime moves atime at most once a day. Keep `INDEX_UNUSED_DAYS` at 2 or more and `INDEX_TOUCH_MINUTES` well below it.
 - One full rebuild costs 61 s wall, 43 s CPU, 1.0 GB peak memory and a 1.5 GB file (natedev, 2026-11-04).
 - A live `show.py top` can hold `index.lock` for a long time; a test or acceptance run uses a scratch `BUILDLOG_DIR` and a timeout.
 

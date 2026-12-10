@@ -863,6 +863,10 @@ def user_time(epoch: int, fmt: str) -> str:
 
 
 class UsageLineTests(unittest.TestCase):
+    def test_missing_reset_shows_percent_alone(self) -> None:
+        lines = status_lines(limits({"used_percentage": 95}, {"used_percentage": 60, "resets_at": None}))
+        self.assertEqual(lines[1], "claude1 | 5-hour 5% left | weekly 40% left")
+
     def test_the_5_hour_window_shows_only_under_10_percent_left(self) -> None:
         for used, line in ((89.1, "claude1 | weekly 40% left"), (90, "claude1 | weekly 40% left"),
                            (91, "claude1 | 5-hour 9% left | weekly 40% left")):
@@ -956,6 +960,11 @@ class StoredReadingTests(unittest.TestCase):
 
     def test_an_address_as_the_account_never_reaches_the_line(self) -> None:
         self.assertNotIn("@", "\n".join(status_lines(self.live, account="someone@example.invalid")))
+
+    def test_a_numbered_claude_label_reaches_the_line_without_its_space(self) -> None:
+        line = status_lines(self.live, account="claude 3")[1]
+        self.assertTrue(line.startswith("claude3 | "), line)
+        self.assertNotIn("claude 3", line)
 
 
 @final

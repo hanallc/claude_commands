@@ -716,6 +716,12 @@ class AccountTests(unittest.TestCase):
                     EXAMPLE_FIRST_LINE + f"\n{MODEL_TOKENS}\n",
                 )
 
+    def test_status_line_omits_an_empty_account_label(self) -> None:
+        self.assertEqual(
+            self.render_status_line(self.status_line_input(), ""),
+            EXAMPLE_FIRST_LINE + f"\n{MODEL_TOKENS}\n",
+        )
+
 
 
 if __name__ == "__main__":
