@@ -2838,6 +2838,7 @@ const moveDialog=document.querySelector('[data-move-dialog]'), moveForm=moveDial
 const moveChoices=moveForm.querySelector('[data-move-choices]'), moveWhen=moveForm.querySelector('[data-move-when]');
 const moveError=moveForm.querySelector('[data-move-error]'), moveReset=moveForm.querySelector('[data-move-reset]');
 const moveHint=moveForm.querySelector('[data-move-hint]');
+const moveUnavailable=moveForm.querySelector('[data-move-unavailable]');
 const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveForm.querySelector('[data-move-cancel]');
 const movePercent=moveForm.elements.namedItem('percent');
 const moveAddOverride=moveForm.querySelector('[data-move-add-override]');
@@ -3240,6 +3241,12 @@ function moveAccountName(label,color){
 function moveClearLabel(){
  return moveButton.hasAttribute('data-move-auto') ? 'auto' : 'No next move';
 }
+function moveChoiceFocus(){
+ return moveChoices.querySelector(':checked') ?? moveChoices.querySelector('input:not(:disabled)');
+}
+function updateMoveSave(){
+ moveSubmit.disabled=!moveUnavailable.hidden || !moveChoices.querySelector(':checked');
+}
 function moveChoice([label,left,color,tone,fable,fableTone],target){
  const choice=document.createElement('label'), radio=document.createElement('input');
  choice.className='move-choice';radio.type='radio';radio.name='target';radio.value=label;
@@ -3417,7 +3424,7 @@ function updateMoveAccounts(){
  const {moveAccount,moveProfileEntry,moveProfileKey}=moveButton.dataset;
  const member=moveMemberForSelection();
  const memberMove=Boolean(moveProfileEntry || member || moveProfile.value);
- const target=!memberMove || moveAccountChosen ? moveChoices.querySelector(':checked')?.value ?? '' : '';
+ const target=!memberMove || moveAccountChosen ? moveChoices.querySelector(':checked')?.value : '';
  const source=member?.account ?? moveAccount;
  const currentFamily=moveAdapter.accounts.find(account=>account.label===source)?.family;
  const family=moveProfile.value.split(':')[0] || member?.profile.split(':')[0] || currentFamily;
@@ -3431,7 +3438,7 @@ function updateMoveAccounts(){
   const saved=moveTargets.find(([label])=>label===target);
   if(saved) choices.push(saved);
  }
- const selected=choices.some(([label])=>label===target) ? target : '';
+ const selected=target===undefined || choices.some(([label])=>label===target) ? target : '';
  const empty=moveChoice(['','','','default'],selected);
  if(memberMove) empty.lastChild.textContent='Keep current account';
  moveChoices.replaceChildren(...choices.map(choice=>moveChoice(choice,selected)),empty);
@@ -3514,7 +3521,7 @@ async function previewMove(){
  const selection=moveSelection();
  moveSubmit.textContent=selection ? 'Move' : 'Save';
  if(!selection){
-  moveSubmit.disabled=!moveForm.querySelector('[data-move-unavailable]').hidden;
+  updateMoveSave();
   positionMoveDialog();return;
  }
  moveSubmit.disabled=true;
@@ -3698,17 +3705,17 @@ function openMoveDialog(button){
   field.hidden=unavailable && !entry;field.disabled=field.hidden;
  }
  moveForm.querySelector('[data-move-instructions]').hidden=unavailable && !entry;
- moveForm.querySelector('[data-move-unavailable]').hidden=!unavailable || Boolean(entry);
+ moveUnavailable.hidden=!unavailable || Boolean(entry);
  configureMoveFields(button,group);
  const fable=moveForm.querySelector('input[name=measure][value=fable]');
  fable.closest('label').hidden=fable.disabled=group==='workers';
- moveSubmit.disabled=unavailable && !entry;
  if(!unavailable || entry){
   moveChoices.append(...choices.map(choice=>moveChoice(choice,selectedTarget)),moveChoice(['','','','default'],selectedTarget));
   movePercent.value=percent;
   moveForm.elements.namedItem('measure').value=measure;
   moveTargets=targets;moveSaved={target:selectedTarget ?? '',reset,resetText,percent};
  }
+ updateMoveSave();
  moveError.hidden=true;
  moveWhenChoice('percent').checked=true;
  updateMoveWhen();
@@ -3717,7 +3724,7 @@ function openMoveDialog(button){
  if(entry || !unavailable) refreshMoveSelection();
  moveDialog.showModal();positionMoveDialog();
  const focus=entry ? (key || (moveMember.value && !moveRemove.checked) ? moveProfile : moveMember)
-  : moveChoices.querySelector(':checked') ?? moveCancel;
+  : moveChoiceFocus() ?? moveCancel;
  focus.focus({preventScroll:true});
  if(moveDialog.hasAttribute('data-shared-move')) moveDialog.scrollTop=0;
  updates.abandon();
@@ -3858,6 +3865,7 @@ moveChoices.addEventListener('change',()=>{
  moveAccountChosen=true;
  updateMoveWhen();
  if(moveDialog.hasAttribute('data-shared-move')) void previewMove();
+ else updateMoveSave();
 });
 moveAddOverride?.addEventListener('click',()=>{
  moveAddOverride.hidden=true;moveFields.hidden=false;moveFields.disabled=false;
@@ -3876,8 +3884,9 @@ moveDialog.addEventListener('cancel',event=>{event.preventDefault();closeMoveDia
 moveDialog.addEventListener('keydown',event=>{
  if(event.key==='Escape'){event.preventDefault();closeMoveDialog();return;}
  if(event.key!=='Tab') return;
+ const choice=moveChoiceFocus();
  const stops=[...moveForm.querySelectorAll('input:not(:disabled),button:not(:disabled),select:not(:disabled),summary,[tabindex="0"]')]
-  .filter(control=>!control.closest('[hidden]') && (control.type!=='radio' || control.checked));
+  .filter(control=>!control.closest('[hidden]') && (control.type!=='radio' || control.checked || control===choice));
  if(!stops.length){event.preventDefault();return;}
  const at=stops.indexOf(document.activeElement), step=event.shiftKey ? -1 : 1;
  if(at<0 || at+step<0 || at+step===stops.length){
@@ -3949,8 +3958,9 @@ async function submitMoveDialog(){
  if(selection){await submitSharedMove();return;}
  const {moveGroup:group,nextTarget:savedTarget}=moveButton.dataset;
  const {target,when,percent,measure}=Object.fromEntries(new FormData(moveForm));
+ if(target===undefined) return;
  const now=Boolean(target) && when==='now';
- if(target===undefined || (!target && !savedTarget)){closeMoveDialog();return;}
+ if(!target && !savedTarget){closeMoveDialog();return;}
  if(target && when==='percent' && !movePercent.validity.valid){
   showMoveFailure(false,false,movePercent);return;
  }

@@ -5154,7 +5154,39 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_saving_unchanged_legacy_workers_choice_keeps_the_queue_entry(self) -> None:
-        self.write_login_notes("claude2", "codex1")
+        self.check_legacy_workers_dialog(default_in_picker=True, assertions='''
+  check(target('claude2').checked && !save.disabled,'the default Claude account is selected');
+  save.click();
+  check(!dialog.open && saves.length===0,'Save closes the dialog without changing the queue');
+''')
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_legacy_workers_dialog_requires_a_choice_when_the_default_is_absent(self) -> None:
+        self.check_legacy_workers_dialog(default_in_picker=False, assertions='''
+  check(!target('claude2') && !form.querySelector('[name="target"]:checked'),
+   'the absent default leaves all target radios unchecked');
+  check(save.disabled && form.querySelector('[data-move-hint]').textContent==='Choose an account or auto.',
+   'Save is disabled and the hint asks for a choice');
+  save.click();
+  form.requestSubmit();
+  check(dialog.open && saves.length===0,'submitting without a choice leaves the dialog open and sends no request');
+  target('codex2').click();
+  check(target('codex2').checked && !save.disabled && saves.length===0,'an account choice enables Save');
+  form.querySelector('[data-move-cancel]').click();
+  button.click();
+  check(save.disabled,'reopening without a choice disables Save');
+  target('').click();
+  check(target('').checked && !save.disabled && saves.length===0,'the removal choice enables Save');
+  save.click();
+  const fields=Object.fromEntries(new URLSearchParams(saves[0]?.options.body));
+  check(saves.length===1 && JSON.stringify(fields)===JSON.stringify({group:'workers',clear:'first'}),
+   'Save sends clear=first for the workers');
+''')
+
+    def check_legacy_workers_dialog(self, *, default_in_picker: bool, assertions: str) -> None:
+        self.write_login_notes("codex1", "codex2")
+        if default_in_picker:
+            self.write_login_notes("claude2")
         queue = next_moves.next_moves_file()
         queue.parent.mkdir(parents=True)
         saved = json.dumps([{"id": "legacy", "group": "workers", "to": "claude",
@@ -5162,7 +5194,8 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         _ = queue.write_bytes(saved)
         default = accounts.NamedAccount("claude2", self.review_root.parent / "fixture-home/.claude2")
         rows = (replace(status_row("claude2"), roles=()),
-                replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",)))
+                replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",)),
+                replace(status_row("codex2"), tool="codex", roles=()))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
             first_next_moves=first_moves(*next_moves.read_next_moves()))
         with (patch.object(accounts, "read_status", return_value=reading),
@@ -5177,14 +5210,14 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
   check(button.dataset.nextTarget==='claude','the board retains the legacy target');
   button.click();
   const dialog=document.querySelector('[data-move-dialog]');
-  const selected=dialog.querySelector('[name="target"]:checked');
-  check(selected?.value==='claude2','the default Claude account is selected');
-  check(dialog.querySelector('[name="percent"]').value==='2.5','the saved percent is present');
-  dialog.querySelector('[data-move-submit]').click();
-  check(!dialog.open && saves.length===0,'Save closes the dialog without changing the queue');
+  const form=dialog.querySelector('form'), save=form.querySelector('[data-move-submit]');
+  const target=value=>form.querySelector('[name="target"][value="'+value+'"]');
+  check(dialog.open && form.querySelector('[name="percent"]').value==='2.5',
+   'the open dialog shows the saved percent');
+  LEGACY_DIALOG_ASSERTIONS
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''
+})();</script>'''.replace("LEGACY_DIALOG_ASSERTIONS", assertions)
         page = initial.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>").encode()
         self.assertEqual(firefox_probe_results(page), [[]])
         self.assertEqual(queue.read_bytes(), saved)
