@@ -167,7 +167,7 @@ def record_result(*, commit: str, production: str, unit: str, phase: str,
 
 
 def last_results() -> dict[str, LandResult]:
-    """The newest result of each commit; a bad row is not a result."""
+    """Read the newest timed result for each commit. Use an untimed result as a fallback."""
     results: dict[str, LandResult] = {}
     try:
         lines = results_path().read_text(encoding="utf-8").splitlines()
@@ -179,10 +179,17 @@ def last_results() -> dict[str, LandResult]:
             commit, time = cast(object, row["commit"]), cast(object, row["time"])
         except (ValueError, KeyError, TypeError):
             continue
-        if isinstance(commit, str) and commit and isinstance(time, str) and time:
-            if not isinstance(cast(object, row.get("group_id", "")), str):
-                _ = row.pop("group_id")
-            results[commit] = row
+        if not isinstance(commit, str) or not commit:
+            continue
+        try:
+            _ = datetime.fromisoformat(time if isinstance(time, str) else "")
+        except ValueError:
+            if commit in results:
+                continue
+            row["time"] = ""
+        if not isinstance(cast(object, row.get("group_id", "")), str):
+            _ = row.pop("group_id")
+        results[commit] = row
     return results
 
 

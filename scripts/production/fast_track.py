@@ -636,6 +636,10 @@ def reconcile(runner: GitRunner, repo: Path, unit: str, *, finish: bool = False,
                 row = attempt["restore"]["record"]
                 if not is_on_main(runner, repo, row["commit"]):
                     if runner.git(repo, "rev-parse", "origin/main").strip() != attempt["base"]:
+                        # List 2607: main moved past the base without the commit, so the push never landed.
+                        # A failed main read after the push kept its entries; this step takes them back.
+                        if attempt["publication"] != "not_published":
+                            take_back(row["commit"], attempt["production"])
                         attempt["publication"] = "not_published"
                         save_attempt(path, attempt)
                     continue

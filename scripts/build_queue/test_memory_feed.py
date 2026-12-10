@@ -7764,7 +7764,7 @@ const refresh = createPageRefresh(tick);
         self._check_item_rows(old_record=True)
 
     def merge_group_fixture(self, changes: int = 3, *, keeper: str = "",
-                            shared_commit: bool = False) -> merge_group_record.GroupRecord:
+                            shared_commit: bool = False, queued: bool = False) -> merge_group_record.GroupRecord:
         members: list[merge_group_record.Member] = []
         for unit, letter, number in (("alpha", "a", 2467), ("beta", "b", 2468), ("gamma", "c", 2469)):
             commit = ("a" if shared_commit and unit == "beta" else letter) * 40
@@ -7773,6 +7773,15 @@ const refresh = createPageRefresh(tick);
             members.append(merge_group_record.Member(row, f"{unit} 1 {commit}", item, f"Change {unit}",
                                                       "fixture-producer", commit))
         base = "1" * 40
+        if queued:
+            for member in members[:changes]:
+                land_queue.add(f"{member.row.unit} 1", invocation=f"{member.line} --started __STARTED__",
+                               destination="sdlc", branch="main", policy="full", item=member.item,
+                               approved_by=member.approved_by)
+            with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=None):
+                claim = land_queue.claim_group()
+            assert claim is not None
+            return merge_group_record.load(claim.group_id).update(main_commit=base, base_commit=base)
         return merge_group_record.create(members[:changes], merge_group_record.Pinned("main", "sdlc", "full", base, base))
 
     def feed_json(self, reading: admission_records.QueueRead) -> _MergeFeedRows:
@@ -7912,13 +7921,7 @@ const refresh = createPageRefresh(tick);
         return cast(dict[str, object], entries[0])
 
     def test_a_claimed_group_waits_as_one_row_before_its_land_starts(self) -> None:
-        for unit, letter, item in (("alpha", "a", "L2467"), ("beta", "b", "L2468"), ("gamma", "c", "L2469")):
-            land_queue.add(f"{unit} 1", invocation=f"{unit} 1 {letter * 40} --started __STARTED__",
-                           destination="sdlc", branch="main", policy="all", item=item, approved_by="fixture-producer")
-        with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=None):
-            claim = land_queue.claim_group()
-        assert claim is not None
-        group = merge_group_record.load(claim.group_id)
+        group = self.merge_group_fixture(queued=True)
 
         page = self.feed_json(reservation_reading())
 
@@ -7986,9 +7989,11 @@ const refresh = createPageRefresh(tick);
         self.assertIs(lookup(processes, lands, 73, "73"), match.STANDALONE)
         self.assertIs(lookup(processes, lands, 74, "74"), match.NO_RECORD)
 
-    def running_bisect_fixture(self, *, keeper: str = "") -> tuple[merge_group_record.GroupRecord,
-                                                                  tuple[land_queue.BatchCommit, ...]]:
-        group = self.merge_group_fixture(keeper=keeper).begin(merge_group_record.Step.GATING)
+    def running_bisect_fixture(self, *, keeper: str = "", group: merge_group_record.GroupRecord | None = None
+                               ) -> tuple[merge_group_record.GroupRecord, tuple[land_queue.BatchCommit, ...]]:
+        if group is None:
+            group = self.merge_group_fixture(keeper=keeper)
+        group = group.begin(merge_group_record.Step.GATING)
         base, tip = group.base_commit, "2" * 40
         command = merge_bisect.CommandId(".", ("gate.py",))
         red = merge_bisect.GateResult(tip, tip, (command,), {command: merge_bisect.Failed(frozenset({"test_x"}))})
@@ -9827,28 +9832,26 @@ class BuildsMergeGroupTests(unittest.TestCase):
         fixture = MemoryFeedTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
+        group = fixture.merge_group_fixture(keeper="fixture-producer", shared_commit=shared_commit, queued=handoff)
+        feeds: list[_MergeFeedRows] = []
+        idle = captured_reading() if handoff else None
+        if idle is not None:
+            feeds.append(fixture.feed_json(idle))
         if shared_commit:
-            group = fixture.merge_group_fixture(keeper="fixture-producer", shared_commit=True)
             group = group.begin(merge_group_record.Step.GATING)
             active = tuple(member.row for member in group.members)
         else:
-            group, active = fixture.running_bisect_fixture(keeper="fixture-producer")
+            group, active = fixture.running_bisect_fixture(group=group)
         reading, _ = fixture.running_bisect_reading(group, active)
         reading = with_wait_reason(reading, admission_records.ReadyForAdmission())
         waiting = tuple(replace(row, item=admission_records.ItemRecord("L2470", "SUBMITTED")) for row in reading.view.waiting)
         reading = replace(reading, view=replace(reading.view, waiting=waiting))
-        feeds: list[_MergeFeedRows] = []
         decode = None
         if finish:
             fixture.seed_merge_archive(group, 30)
             decode = self.enterContext(mock.patch.object(merge_group_record, "_read",
                 wraps=merge_group_record._read))  # pyright: ignore[reportPrivateUsage]
-        if handoff:
-            for member in group.members:
-                _ = land_queue.add(f"{member.row.unit} 1", invocation=f"{member.line} --started __STARTED__", destination="sdlc",
-                                   branch="main", policy="full", item=member.item, approved_by="fixture-producer")
-            idle = captured_reading()
-            feeds.append(fixture.feed_json(idle))
+        if idle is not None:
             feeds.append(fixture.merge_group_feed(group, idle, group_id=group.group_id))
         feeds.append(fixture.merge_group_feed(group, reading, group_id=group.group_id))
         if decode is not None:

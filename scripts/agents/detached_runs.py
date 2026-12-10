@@ -1860,7 +1860,7 @@ def live_twin(runs: Path, identity: staff.StaffId, command: list[str], tree_key:
     for path in _run_record_paths(runs):
         raw = worker_lifecycle.read_json_object(path)
         if (raw.get("staff_id") == identity and raw.get("command") == command and raw.get("tree_key") == tree_key
-                and (item is None or raw.get("item") == item.payload())
+                and (item is None or raw.get("item") in (None, item.payload()))
                 and _command_can_still_run(path, raw)):
             return cast(RunRecord, cast(object, raw))
     return None

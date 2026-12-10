@@ -255,6 +255,8 @@ A merge with a change for an item stops the push when the production has no chan
 The refusal names the fix: the `- **Change review:**` line and a root showrunner on staff.
 A repeated call adds nothing.
 Push again after it.
+Each git step of the add stops after `git_step_timeout_seconds` in `config/change_review.conf`.
+The push then stops, and the main push lock is free again.
 
 ## Backfill delivery records
 

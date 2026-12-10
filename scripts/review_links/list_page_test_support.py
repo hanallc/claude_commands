@@ -2265,7 +2265,7 @@ window.fixtureRefreshList=async()=>{
         _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={self.root / 'avatars'}\n")
         _ = write_config_fixture(config / "console.conf", f"page.list.owner={MORTY.id}\n")
         _ = (config / "change_review.conf").write_text(
-            f"lists_directory={changes}\nreview_links_directory={self.root / 'reviews'}\n")
+            f"lists_directory={changes}\nreview_links_directory={self.root / 'reviews'}\n# whole: 1..\ngit_step_timeout_seconds=300\n")
         environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         environment.update({"CONF_DIR": str(config), "CHANGE_REVIEW_DIR": str(changes),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "STAFF_FILE": str(self.root / "staff.json"),

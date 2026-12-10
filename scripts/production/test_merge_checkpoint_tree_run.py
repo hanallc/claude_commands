@@ -1,7 +1,7 @@
 """Test checkpoint gates on exact Git trees."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 import os
 from pathlib import Path
 import shlex
@@ -12,7 +12,7 @@ from typing import cast, final, override
 from unittest.mock import patch
 
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
-from scripts.production import checkpoint_gate, merge_bisect, merge_checkpoint
+from scripts.production import checkpoint_gate, land_queue, merge_bisect, merge_checkpoint
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, STARTED, TRIAL, MergeCheckpointFixture, configure_test_environment,
 )
@@ -380,22 +380,22 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
                         + "printf '%s\\n' \"$*\" >> \"$CHECKPOINT_TEST_STATE/verify-launches\"\n")
         row = self.checkpoint()
         batch = self.root / "batch.txt"
-        _ = batch.write_text(shlex.join(["alpha", "2", row, "--started", STARTED, "--review-trial", TRIAL,
-                                          "--delivers", DELIVERS, "--scratch", str(self.state)]) + "\n",
-                             encoding="utf-8")
+        invocation = shlex.join(["alpha", "2", row, "--started", STARTED, "--review-trial", TRIAL,
+                                 "--list-item", "L1", "--delivers", DELIVERS, "--scratch", str(self.state)])
+        land_queue.add("alpha 2", invocation=invocation, destination="example", branch="production",
+                       policy="all", approved_by="fixture-producer")
+        _ = batch.write_text(invocation + "\n", encoding="utf-8")
 
-        run_batch_tests = merge_checkpoint.run_batch_tests
+        run_tree = cast(Callable[..., merge_bisect.GateResult | merge_bisect.MergeConflict], merge_checkpoint.run_tree)
 
-        def run_singleton(reference: merge_checkpoint.MergeRequest, paths: tuple[str, ...],
-                          requests: Iterable[merge_checkpoint.MergeRequest],
-                          paths_for_row: Callable[[merge_checkpoint.MergeRequest], tuple[str, ...]],
-                          log: Path, rollback: merge_checkpoint.BatchGateRun) -> str:
-            result = run_batch_tests(reference, paths, requests, paths_for_row, log, rollback, run_to_end=True)
+        def check_gate(*args: object, **kwargs: object) -> merge_bisect.GateResult:
+            result = run_tree(*args, **kwargs)
+            assert isinstance(result, merge_bisect.GateResult), result
             self.assertEqual(len(result.selected), 2)
             self.assertEqual(result.results, dict.fromkeys(result.selected, merge_bisect.PASSED))
-            return "merge test 1, merge test 2"
+            return result
 
-        with patch.object(merge_checkpoint, "run_batch_tests", side_effect=run_singleton) as run:
+        with patch.object(merge_checkpoint, "run_tree", side_effect=check_gate) as run:
             result = self.invoke(["--production", "example", "--batch", str(batch)])
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

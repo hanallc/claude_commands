@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import file_lock
+from scripts.lib import cancellation, file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.main_push_lock import merge_lock
 from scripts.production import land_runs, staff, the_list, waits_on
@@ -651,22 +651,30 @@ def _remove_recorded_rows(items: list[LineItem], changes: Mapping[str, tuple[Lin
     """Save the disposition before removing or replacing any row."""
     if not changes:
         return
-    affected = [(row, change) for row in items if (change := changes.get(_request_id(row))) is not None]
-    if not affected:
-        return
-    if action:
-        receipt = json.dumps(
-            {"action": action, "rows": [
-                {"removed": {**row, "request_id": _request_id(row)}, "request_ids": [_request_id(row)],
-                 "batch_members": batch_commits(row["batch"]),
-                 "replacement": replacement} for row, replacement in affected
-            ]}, sort_keys=True,
-        ) + "\n"
-        digest = hashlib.sha256(receipt.encode()).hexdigest()
-        write_text_atomic(land_runs.state_dir() / "queue-dispositions" / f"{digest}.json", receipt)
+    affected: list[tuple[LineItem, str, tuple[LineItem, ...]]] = []
     kept: list[LineItem] = []
-    for row in items:
-        kept.extend(changes.get(_request_id(row), (row,)))
+    with cancellation.deferred_stops():
+        for row in items:
+            cancellation.check()
+            request_id = _request_id(row)
+            replacement = changes.get(request_id)
+            if replacement is None:
+                kept.append(row)
+            else:
+                affected.append((row, request_id, replacement))
+                kept.extend(replacement)
+        if not affected:
+            return
+        if action:
+            receipt = json.dumps(
+                {"action": action, "rows": [
+                    {"removed": {**row, "request_id": request_id}, "request_ids": [request_id],
+                     "batch_members": batch_commits(row["batch"]),
+                     "replacement": replacement} for row, request_id, replacement in affected
+                ]}, sort_keys=True,
+            ) + "\n"
+            digest = hashlib.sha256(receipt.encode()).hexdigest()
+            write_text_atomic(land_runs.state_dir() / "queue-dispositions" / f"{digest}.json", receipt)
     items[:] = kept
 
 
@@ -1047,8 +1055,9 @@ def hold_group_descendant(group: merge_group_record.GroupRecord, member: BatchCo
 def clear_group_ancestor_hold(member: merge_group_record.Member, ancestor: str) -> None:
     if not member.request_id:
         return
-    with edited(skip_unchanged=True) as items:
+    with edited(skip_unchanged=True) as items, cancellation.deferred_stops():
         for row in items:
+            cancellation.check()
             if _request_id(row) == member.request_id and (holds := row.get("held_on")):
                 row["held_on"] = [hold for hold in holds if hold != f"{_ANCESTOR_HOLD}{ancestor}"]
 

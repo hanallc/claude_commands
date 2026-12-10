@@ -633,8 +633,10 @@ def resolve_item(value: str | None, command: Sequence[str] = (), *, owner: str =
         return inherited
     revision = ""
     if merge_source is not None and (merge or commit):
-        revision = commit_at(merge_source, merge or commit)
-        if item := delivery_job_item(revision):
+        # The copy or gate checks its source when it prepares the checkout.
+        with suppress(GitExit, FileNotFoundError):
+            revision = commit_at(merge_source, merge or commit)
+        if revision and (item := delivery_job_item(revision)):
             return item
     if inherited is not None and inherited.item:
         return inherited
@@ -659,9 +661,10 @@ def resolve_item(value: str | None, command: Sequence[str] = (), *, owner: str =
                 if len(items) == 1:
                     return ItemRecord(items.pop(), "PHASE")
     if merge_source is not None and revision:
-        message = git(merge_source, "show", "-s", "--format=%B", revision, "--").decode(errors="replace")
-        if item := commit_job_item(message):
-            return item
+        with suppress(GitExit, FileNotFoundError):
+            message = git(merge_source, "show", "-s", "--format=%B", revision, "--").decode(errors="replace")
+            if item := commit_job_item(message):
+                return item
     return unresolved_job_item(warn=warn)
 
 
