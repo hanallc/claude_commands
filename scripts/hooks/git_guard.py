@@ -29,6 +29,15 @@ KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!",
 # git options that take their value as the next word.
 GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path"})
 PUSH_TEXT = re.compile(r"\bgit\b.*\bpush\b", re.DOTALL)
+HOOKS_CONFIG = re.compile(r"\bgit\b.*\bconfig\b.*hookspath", re.IGNORECASE | re.DOTALL)
+# git config forms that only read (Opus read tip 2c, point 10): a read of core.hooksPath passes.
+CONFIG_READ_VERBS = frozenset({"get", "list"})
+CONFIG_WRITE_VERBS = frozenset({"set", "unset", "edit", "rename-section", "remove-section"})
+CONFIG_READ_OPTIONS = frozenset({"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"})
+CONFIG_WRITE_OPTIONS = frozenset({"--unset", "--unset-all", "--add", "--replace-all", "--edit", "-e",
+                                  "--rename-section", "--remove-section"})
+# git config options that take their value as the next word.
+CONFIG_VALUE_OPTIONS = frozenset({"-f", "--file", "--blob", "--type", "--default", "--comment", "--value"})
 BRANCH_TEXT = re.compile(r"\bgit\b.*\b(?:checkout|switch|branch|worktree)\b", re.DOTALL)
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z_0-9]*)\}|([A-Za-z_][A-Za-z_0-9]*))")
 # git branch modes that make no branch.
@@ -106,20 +115,72 @@ def push_with_others(command: str) -> bool:
 
 
 def push_skips_hooks(command: str) -> bool:
-    """Whether a git push turns off the pre-push hook that checks the delivery records (List 2607)."""
+    """Whether a command turns off the pre-push hook that checks the delivery records (List 2607).
+
+    git takes a unique prefix of --no-verify, and a hook path can come from -c, --config-env,
+    GIT_CONFIG_* variables or an earlier git config call, so each form is refused.
+    """
+    lowered = command.lower()
+    if HOOKS_CONFIG.search(command) and _sets_hooks_path(command):
+        return True
     if not PUSH_TEXT.search(command):
         return False
+    if "hookspath" in lowered or "git_config" in lowered:
+        return True
     try:
         segments = [without_redirections(segment.words) for segment in shell_commands(command) if segment.words]
     except ValueError:
-        return "--no-verify" in command or "hookspath" in command.lower()
+        return "--no-v" in command
     for words in segments:
-        if not is_git_push(words):
-            continue
-        texts = [shell_text(word) for word in words]
-        if "--no-verify" in texts or any(text.lower().startswith("core.hookspath") for text in texts):
+        if is_git_push(words) and any(_no_verify(shell_text(word)) for word in words):
             return True
     return False
+
+
+def _sets_hooks_path(command: str) -> bool:
+    """Whether a command can write core.hooksPath with git config. An unreadable command counts as a write."""
+    try:
+        segments = [without_redirections(segment.words) for segment in shell_commands(command) if segment.words]
+        return any(_config_write(words) for words in segments)
+    except ValueError:
+        return True
+
+
+def _config_write(words: Sequence[str]) -> bool:
+    position = program_position(words)
+    if position >= len(words) or shell_text(words[position]).rsplit("/", 1)[-1] != "git":
+        return False
+    position += 1
+    while position < len(words) and shell_text(words[position]).startswith("-"):
+        position += 2 if shell_text(words[position]) in GIT_VALUE_OPTIONS else 1
+    if position >= len(words) or shell_text(words[position]) != "config":
+        return False
+    raw = words[position + 1:]
+    # A variable can hold any key or form, so it counts as a write.
+    if any(dynamic_argument(word) for word in raw):
+        return True
+    arguments = [shell_text(word) for word in raw]
+    if not any("hookspath" in word.lower() for word in arguments):
+        return False
+    if arguments and arguments[0] in CONFIG_WRITE_VERBS | CONFIG_READ_VERBS:
+        return arguments[0] in CONFIG_WRITE_VERBS
+    if any(word.partition("=")[0] in CONFIG_WRITE_OPTIONS for word in arguments):
+        return True
+    if any(word.partition("=")[0] in CONFIG_READ_OPTIONS for word in arguments):
+        return False
+    positionals: list[str] = []
+    index = 0
+    while index < len(arguments):
+        word = arguments[index]
+        index += 2 if word in CONFIG_VALUE_OPTIONS else 1
+        if not word.startswith("-"):
+            positionals.append(word)
+    # git config <key> reads; git config <key> <value> writes.
+    return len(positionals) >= 2
+
+
+def _no_verify(word: str) -> bool:
+    return len(word) >= len("--no-v") and "--no-verify".startswith(word)
 
 
 def expanded(raw: str, names: dict[str, str]) -> str | None:

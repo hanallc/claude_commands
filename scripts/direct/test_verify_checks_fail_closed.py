@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
+import sys
 import textwrap
 from typing import cast, override
 import unittest
@@ -31,11 +33,8 @@ import runpy
 command = sys.argv[1]
 broken = os.environ.get("TEST_BROKEN_CHECK")
 if command == "register-local" and os.environ.get("TEST_RELEASE_CHECK"):
-    release = Path(os.environ["TEST_RELEASE_CHECK"])
-    seen = release.with_suffix(".seen")
-    if seen.exists():
-        runpy.run_path(str(release), run_name="__main__")
-    seen.touch()
+    if Path(os.environ["TEST_MAC_REFUSAL"]).is_file():
+        runpy.run_path(os.environ["TEST_RELEASE_CHECK"], run_name="__main__")
     raise SystemExit(10)
 if (command == broken or (command == "constraints" and broken == "eligible")
         or (command == "register-local" and broken == "wait-local")):
@@ -133,7 +132,7 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
             "TEST_RESERVATION": str(self.fixture.root / "step.reservation"),
             "TEST_BROKEN_CHECK": "", "TEST_CHECK_FAILURE": "",
             "TEST_MEMORY_FAILURE": "", "TEST_REMOVE_CHECK": "",
-            "TEST_ELIGIBLE_MAC": "",
+            "TEST_ELIGIBLE_MAC": "", "TEST_RELEASE_CHECK": "",
             "BUILDLOG_MAC_IDLE_HOOK": "", "LINT_QUEUE_LEAVE_HOOK": "",
             "UNIT_RUN_DIR": "", "UNIT_SESSION_DIR": "", "UNIT_TEAM_ROLE": "",
             "BUILDLOG_CHECK_FAILED_FILE": "", "LINT_SKIP_SWEEP": "1",
@@ -329,21 +328,40 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
                 finally:
                     _ = shutil.copyfile(source / name, target)
 
-    def test_routing_release_check_error_refuses_before_local_build(self) -> None:
+    def prepare_routing_release_check(self) -> Path:
         release = self.fixture.root / "broken-release.py"
         _ = release.write_text('raise RuntimeError("release check failed")\n')
+        refusal = self.fixture.runner_state / "placement-refusal.json"
         self.fixture.environment.update({
-            "TEST_RELEASE_CHECK": str(release), "BUILD_TARGETS_POLL_S": "0.01",
-            "TEST_ELIGIBLE_MAC": "1", "TEST_BROKEN_CHECK": "register-local",
-            "TEST_CHECK_FAILURE": "held", "TEST_RUNNER_MAC": "declined",
+            "TEST_RELEASE_CHECK": str(release), "TEST_MAC_REFUSAL": str(refusal),
+            "TEST_ELIGIBLE_MAC": "1", "TEST_RUNNER_MAC": "declined",
             "TEST_RUNNER_REASON": "busy", "TEST_RUNNER_STATUS": "75",
         })
+        return refusal
+
+    def test_release_fixture_keeps_the_hold_until_the_mac_refuses(self) -> None:
+        refusal = self.prepare_routing_release_check()
+        with (
+            mock.patch.dict("os.environ", self.fixture.environment, clear=True),
+            mock.patch.object(sys, "argv", [str(self.targets), "register-local"]),
+        ):
+            for _attempt in range(2):
+                with self.assertRaises(SystemExit) as held:
+                    _ = runpy.run_path(str(self.targets), run_name="__main__")
+                self.assertEqual(held.exception.code, 10)
+            _ = refusal.write_text('{"reason":"busy","attempt":1,"target":"mac"}\n')
+            with self.assertRaisesRegex(RuntimeError, "release check failed"):
+                _ = runpy.run_path(str(self.targets), run_name="__main__")
+
+    def test_routing_release_check_error_refuses_before_local_build(self) -> None:
+        refusal = self.prepare_routing_release_check()
         controls = caller_provider_controls(self, self.admission)
         controls.set_host("natedev", placement.TemporaryExclusion("blocked"))
         result = self.fixture.verify("test", "sample", "--filter", "smoke", "--no-cache")
         # A Mac assignment can check the nextest version before the release check.
         self.assert_refused(result, allow_nextest_version=True)
         self.assertIn("build hold check register-local failed (exit 1); step refused", result.stderr)
+        self.assertTrue(refusal.is_file(), result.stdout + result.stderr)
 
     def test_check_failure_cannot_continue_to_a_format_step(self) -> None:
         refused = self.fixture.root / "check-failed"

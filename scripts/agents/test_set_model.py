@@ -2197,6 +2197,8 @@ class AccountProfileRetryTests(unittest.TestCase):
 
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         fixture = set_up_pane_move(self, folder / "move-templates")
+        with (fixture.root / "conf/shutdown.conf").open("a") as settings:
+            _ = settings.write("# range: 0..300\nstart_seconds=20\n")
         world = fixture.world
         assert isinstance(world, PaneWorld)
         _ = cast(object, self.enterContext(world.process_starts()))
