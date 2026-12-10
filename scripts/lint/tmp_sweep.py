@@ -7,7 +7,7 @@ them: on 2026-10-25 the two held 122 GiB and 86 GiB. The nightly job runs
 `sweep.py --unused-folders --all-machines` on natedev once a day. It calls run_if_due,
 which runs this sweep when its last run started RUN_INTERVAL_SECONDS (one hour) or more ago.
 `sweep.py --floor-only` calls run_if_due too. No timer runs the sweep on the Mac.
-It also lists idle hand folders that agents leave in /dev/shm (MEMORY_ROOT).
+It also lists idle hand folders that agents leave in the memory root (MEMORY_ROOT).
 A list with rows from the nightly call goes to the staff row that holds the
 scratch-folder-cleaner duty, at most once in NOTICE_INTERVAL_SECONDS (20 hours). That unit removes the folders of ended sessions by
 docs/as-built/removal-by-hand.md. Folders of a running session stay.
@@ -1085,6 +1085,18 @@ def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...]) -> ProcessU
     return uses
 
 
+def user_process_uses(proc: str, prefix: str | tuple[str, ...]) -> ProcessUsesKnown | ProcessUsesUnavailable:
+    """Read process paths for the scratch sweep: this user's processes only, as for build folder removal.
+
+    The proc table hides the paths of root and system processes, so a scan of all users is never complete.
+    Use lsof only when the proc table is absent, as on the Mac.
+    """
+    uses = process_paths(proc, prefix, user_processes_only=True)
+    if type(uses) is ProcessUsesUnavailable:
+        return lsof_paths(prefix, require_complete=True)
+    return uses
+
+
 def removal_process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
     """Explain why the process scan cannot verify build folder use.
 
@@ -1576,8 +1588,8 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
         return
     # The scan keeps only paths under the roots' common folder (/tmp), which entry_uses then sorts.
     prefix = os.path.join(os.path.commonpath(roots.all()), "")
-    paths = process_uses_with_lsof(proc, prefix)
-    if failure := process_scan_failure(paths):
+    paths = user_process_uses(proc, prefix)
+    if failure := removal_process_scan_failure(paths):
         for root in roots.all():
             for entry in roots.entries(root, unreadable_copies=unreadable_copies):
                 yield KeptEntry(entry.path, failure)
@@ -1762,8 +1774,8 @@ def remove_idle_entry(entry: RemovableEntry, result: Sweep, dry_run: bool, *,
 def live_entry_use(path: Path) -> str:
     """Return the process that uses an entry, or a reason the scan failed."""
     root = str(path.resolve())
-    paths = process_uses_with_lsof(PROC_DIR, (root,))
-    if failure := process_scan_failure(paths):
+    paths = user_process_uses(PROC_DIR, (root,))
+    if failure := removal_process_scan_failure(paths):
         return failure
     assert isinstance(paths, ProcessUsesKnown)
     return next((f"pid {pid} {how} {name}" for name, pid, how in paths.paths

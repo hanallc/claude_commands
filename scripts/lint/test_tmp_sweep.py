@@ -1195,6 +1195,41 @@ class ProcessUseTests(TmpSweepCase):
         self.assertEqual(tmp_sweep.removal_process_scan_failure(
             tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(user,))), tmp_sweep.PROCESS_SCAN_INCOMPLETE)
 
+    def test_the_scratch_sweep_lists_beside_an_unreadable_system_process(self) -> None:
+        fake_caller_capabilities(self.proc, 0b1010)
+        system = 17
+        fake_process(self.proc, system, cwd="/")
+        other = os.geteuid() + 1
+        _ = (self.proc / str(system) / "status").write_text(
+            f"State:\tS\nUid:\t{other}\t{other}\t{other}\t{other}\nCapPrm:\t0\nThreads:\t1\n")
+        idle = write(self.tmp / "shots" / "1.png")
+        self.now = time.time() + 8 * DAY
+        system_path = os.fsencode(self.proc / str(system)) + b"/"
+        read_link = os.readlink
+
+        def denied(path: AnyStr) -> AnyStr:
+            if os.fsencode(path).startswith(system_path):
+                raise PermissionError(EACCES, "denied")
+            return read_link(path)
+
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.object(os, "readlink", side_effect=denied):
+            self.assertEqual(tmp_sweep.removal_process_scan_failure(
+                tmp_sweep.user_process_uses(str(self.proc), str(self.tmp))), "")
+            result = self.sweep()
+        self.assertIn(str(idle.parent), [entry["path"] for entry in result.deleted])
+        self.assertTrue(idle.is_file())
+
+    def test_an_unreadable_process_of_this_user_keeps_the_scratch_entries(self) -> None:
+        fake_process(self.proc, 19, cwd=str(self.tmp))
+        fake_process_status(self.proc / "19", "S")
+        idle = write(self.tmp / "shots" / "1.png")
+        os.utime(idle, (1000, 1000))
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.object(
+                os, "readlink", side_effect=PermissionError(EACCES, "denied")):
+            result = self.sweep()
+        self.assertEqual(result.deleted, [])
+        self.assertIn(str(idle.parent), " ".join(result.kept[tmp_sweep.PROCESS_SCAN_INCOMPLETE]))
+
     def test_process_scan_distinguishes_denied_paths_from_vanished_paths(self) -> None:
         fake_caller_capabilities(self.proc, 0b1010)
         fake_process(self.proc, 17)
