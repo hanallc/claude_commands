@@ -640,10 +640,13 @@ It replaces command line tokens that contain an AMI ID, instance ID, or 12-digit
 It reads the instance life cycle, instance type, and availability zone ID in the background with IMDSv2.
 It records the first 12 hexadecimal characters of the AMI ID's SHA-256 hash.
 The guest times a fixed CPU workload on one core, then on all available cores at once.
+It runs the workload after the tools are ready and before it starts the metadata reads or copies the source.
+It holds the upload lock while it runs the workload.
 The boot log records the cpufreq driver and governor, the cpuidle driver and states, and the CPU vulnerability status.
 It also records the transparent huge page settings for enablement and defragmentation.
 At boot and after tests, the log records the aggregate CPU counters in kernel ticks and the total swap in KiB.
 If the supervisor omits the final sample, the bootstrap or boot shell takes it and records `supervisor=unavailable`.
+The final log upload waits for the metadata reads and uses the same lock as the periodic upload.
 A failed read records `unavailable` for that value.
 For a public clone, the result records the start and end of each source step that runs.
 The steps use the prefixes `source_clone`, `source_bundle_get`, `source_bundle_fetch`, `source_checkout`, and `source_tree_check`.

@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from base64 import b64encode
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from datetime import datetime
 from gzip import compress
 import inspect
@@ -200,9 +201,10 @@ def paired_trial():
             send_process_group(active.pid, signal.SIGKILL)
             active.wait()
         reply['gate_s'] = time.monotonic() - started
-        log_box_end(root)
         try:
-            upload()
+            with final_log_access(root):
+                log_box_end(root)
+                upload()
         except Exception as error:
             reply['log_error'] = str(error)
     return reply
@@ -495,7 +497,8 @@ def run_guest(root: Path, links: dict[str, object], result: dict[str, object]) -
         namespace.update(
             timestamps={key: result[key] for key in ('nix_ready_at', 'user_data_started_at',
                        'kernel_boot_at', 'instance_running_at') if key in result},
-            adopt_descendants=adopt_descendants, send_process_group=send_process_group, log_box_end=log_box_end)
+            adopt_descendants=adopt_descendants, send_process_group=send_process_group,
+            log_box_end=log_box_end, final_log_access=final_log_access)
         exec('import json, os, subprocess, sys, time, traceback\n' + PAIRED_GUEST, namespace)
         return
     exec(CANDIDATE_GUEST, namespace)
@@ -717,7 +720,7 @@ if sys.argv[1:] == ['--copy-source']:
 '''
 
 
-BOX_USAGE_LOG = r'''box_fact() {
+BOX_FACT_LOG = r'''box_fact() {
     label=$1
     shift
     if value=$("$@" 2>/dev/null) && [ -n "$value" ]; then
@@ -726,7 +729,9 @@ BOX_USAGE_LOG = r'''box_fact() {
         printf '%s=unavailable\n' "$label"
     fi
 }
-box_usage() {
+'''
+
+BOX_USAGE_LOG = BOX_FACT_LOG + r'''box_usage() {
     box_fact "box_$1 cpu_ticks" awk '$1 == "cpu" && NF >= 9 {
         for (i=2; i<=9; i++) if ($i !~ /^[0-9]+$/) exit
         printf "user=%s nice=%s system=%s idle=%s iowait=%s irq=%s softirq=%s steal=%s\n", $2,$3,$4,$5,$6,$7,$8,$9
@@ -737,32 +742,40 @@ box_usage() {
 '''
 
 
+def box_metadata_log() -> str:
+    """Keep the boot log lock until the metadata facts reach the log."""
+    return BOX_FACT_LOG + r'''(
+    read_box_metadata() {
+        metadata=http://169.254.169.254/latest
+        metadata_token=$(curl --disable --noproxy '*' --silent --fail --max-time 2 -X PUT \
+            -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$metadata/api/token") || metadata_token=
+        read_metadata() {
+            [ -n "$metadata_token" ] || return 1
+            curl --disable --noproxy '*' --silent --fail --max-time 2 \
+                -H "X-aws-ec2-metadata-token: $metadata_token" "$metadata/meta-data/$1"
+        }
+        ami_hash() {
+            ami=$(read_metadata ami-id) && [ -n "$ami" ] || return 1
+            hash=$(printf '%s' "$ami" | sha256sum) || return 1
+            printf '%.12s\n' "$hash"
+        }
+        facts=$(
+            box_fact 'box_start instance_life_cycle' read_metadata instance-life-cycle
+            box_fact 'box_start instance_type' read_metadata instance-type
+            box_fact 'box_start availability_zone_id' read_metadata placement/availability-zone-id
+            box_fact 'box_start ami_hash' ami_hash
+        )
+        printf '%s\n' "$facts"
+    }
+    flock -x 8 || exit
+    read_box_metadata </dev/null >&8 &
+) 8>> "$box_dir/boot.log" || :
+'''
+
+
 def box_start_log() -> str:
-    """Read local box facts and start the metadata reads in the background."""
+    """Read local box facts before the first log upload."""
     return r'''(
-    metadata=http://169.254.169.254/latest
-    metadata_token=$(curl --disable --noproxy '*' --silent --fail --max-time 2 -X PUT \
-        -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$metadata/api/token") || metadata_token=
-    read_metadata() {
-        [ -n "$metadata_token" ] || return 1
-        curl --disable --noproxy '*' --silent --fail --max-time 2 \
-            -H "X-aws-ec2-metadata-token: $metadata_token" "$metadata/meta-data/$1"
-    }
-    ami_hash() {
-        ami=$(read_metadata ami-id) && [ -n "$ami" ] || return 1
-        hash=$(printf '%s' "$ami" | sha256sum) || return 1
-        printf '%.12s\n' "$hash"
-    }
-    facts=$(
-        box_fact 'box_start instance_life_cycle' read_metadata instance-life-cycle
-        box_fact 'box_start instance_type' read_metadata instance-type
-        box_fact 'box_start availability_zone_id' read_metadata placement/availability-zone-id
-        box_fact 'box_start ami_hash' ami_hash
-    )
-    printf '%s\n' "$facts"
-) </dev/null &
-metadata_pid=$!
-(
     cpu_fact() {
         awk -F: -v name="$1" '$1 ~ ("^" name "[[:space:]]*$") {
             sub(/^[^:]*:[[:space:]]*/, "")
@@ -877,6 +890,18 @@ def log_box_end(root: Path, proc: str | Path = '/proc', *, fallback: bool = Fals
     return True
 
 
+@contextmanager
+def final_log_access(root: Path) -> Generator[None]:
+    """Wait for metadata and hold the periodic upload lock through the final PUT."""
+    import fcntl
+
+    with (root / 'boot.log').open('a') as metadata:
+        fcntl.flock(metadata, fcntl.LOCK_SH)
+    with (root / 'upload.lock').open('a') as upload:
+        fcntl.flock(upload, fcntl.LOCK_EX)
+        yield
+
+
 # The live bootstrap verifies the tree before it calls the candidate entry point.
 GUEST = (_SOURCE_COPY_SUPERVISOR + r'''import concurrent.futures, datetime, importlib, json, os, pathlib, sqlite3, subprocess, sys, time, traceback
 root = pathlib.Path(os.environ.pop('GATE_BOX_DIR', '/var/lib/gate-trial'))
@@ -903,8 +928,8 @@ for metadata_path in ('/etc/ec2-metadata/instance-identity-document', '/run/clou
         continue
     break
 ''' + GUEST_TRANSFERS + CURRENT_FILES_GUEST_SOURCE + '\n' + _SOURCE_COPY_GUEST
-         + f'from pathlib import Path\nBOX_USAGE_LOG = {BOX_USAGE_LOG!r}\n{inspect.getsource(log_box_end)}\n'
-         + inspect.getsource(log_box_cpu_work) + '\n'
+         + f'from collections.abc import Generator\nfrom pathlib import Path\nBOX_USAGE_LOG = {BOX_USAGE_LOG!r}\n'
+         + inspect.getsource(log_box_end) + '\n' + inspect.getsource(final_log_access) + '\n'
          + r'''links['boot'] = 'warm' if (root / 'prepared').exists() else 'cold'
 result = {**timestamps, 'verdict': 'ready', 'tests': 0, 'skips': 0, 'failed_modules': [], 'memory_peak_bytes': None}
 if links.get('production') and links['step'] == 'size' and gate_request.get('task') != 'paired':
@@ -921,7 +946,6 @@ def finish_timing_process(process):
             process.kill()
         process.wait()
 try:
-    log_box_cpu_work(root)
     if not (links.get('production') and gate_request.get('task') == 'paired'):
         result['tools'] = {}
         def tool_version(name):
@@ -1023,28 +1047,29 @@ except Exception as error:
 finally:
     timing_transfer.close()
     paired = links.get('production') and gate_request.get('task') == 'paired'
-    if log_box_end(root, fallback=paired):
-        try:
-            with tempfile.TemporaryFile(dir=root) as filtered:
-                with timed(result, 'log_collection'):
-                    if links.get('production') and not paired:
-                        with log.open('a') as output:
-                            output.write('Cloud gate: uploading\n')
-                    footer = b''
-                    try:
-                        snapshot = subprocess.run(['ps', '--ppid', '2', '-p', '2', '--deselect', '-o', 'etimes,pcpu,rss,args', '--sort=-etimes'],
-                                                  capture_output=True, text=True)
-                        rows = safe_gate_record(snapshot.stdout.encode()).decode().splitlines()
-                        lines = [line[:200] for line in rows if 'curl' not in line][:60]
-                        footer = ('\n' + '\n'.join(lines) + '\n').encode()
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-                    footer += time.strftime('\nUTC: %Y-%m-%dT%H:%M:%SZ\n', time.gmtime()).encode()
-                    collect_gate_log(filtered, footer)
-                with timed(result, 'log_put'):
-                    put('log', source=filtered)
-        except Exception as error:
-            result['log_error'] = str(error)
+    try:
+        with final_log_access(root):
+            if log_box_end(root, fallback=paired):
+                with tempfile.TemporaryFile(dir=root) as filtered:
+                    with timed(result, 'log_collection'):
+                        if links.get('production') and not paired:
+                            with log.open('a') as output:
+                                output.write('Cloud gate: uploading\n')
+                        footer = b''
+                        try:
+                            snapshot = subprocess.run(['ps', '--ppid', '2', '-p', '2', '--deselect', '-o', 'etimes,pcpu,rss,args', '--sort=-etimes'],
+                                                      capture_output=True, text=True)
+                            rows = safe_gate_record(snapshot.stdout.encode()).decode().splitlines()
+                            lines = [line[:200] for line in rows if 'curl' not in line][:60]
+                            footer = ('\n' + '\n'.join(lines) + '\n').encode()
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                        footer += time.strftime('\nUTC: %Y-%m-%dT%H:%M:%SZ\n', time.gmtime()).encode()
+                        collect_gate_log(filtered, footer)
+                    with timed(result, 'log_put'):
+                        put('log', source=filtered)
+    except Exception as error:
+        result['log_error'] = str(error)
     if not boot_rejection:
         stage('result upload')
         # Encode and filter the result before it gets the upload start time.
@@ -1118,27 +1143,23 @@ def spot_notice_read() -> str:
 
 
 def log_push_loop(links: dict[str, str], interval_s: float) -> str:
-    # Each upload holds the upload lock, so the boot failure stop can wait for an upload that runs.
-    upload_lock_start = '(\n        flock -x 9\n'
-    upload_lock_end = ') 9> "$box_dir/upload.lock"'
     paired = bool(links.get('paired'))
-    lock_start = ('if [ -e "$box_dir/measure" ]; then continue; fi\n        ' + upload_lock_start
-                  + '        if [ -e "$box_dir/measure" ]; then exit 0; fi\n' if paired else '')
-    lock_end = upload_lock_end if paired else ''
-    # A paired loop holds the lock for the whole step, so the upload takes no second lock.
-    upload = log_upload() if paired else upload_lock_start + '        ' + log_upload() + '\n        ' + upload_lock_end
+    if_measuring = 'if [ -e "$box_dir/measure" ]; then continue; fi\n        ' if paired else ''
+    unlock_if_measuring = 'if [ -e "$box_dir/measure" ]; then flock -u 9; continue; fi\n        ' if paired else ''
     notice = spot_notice_read() if links.get('production') else ''
     return f'''{notice}push_logs() {{
+    exec 9>> "$box_dir/upload.lock"
     cpu_ticks() {{ awk '/^cpu / {{for (i=2;i<=9;i++) t+=$i; printf "%.0f %.0f\\n", t, $5+$6+$9; exit}}' /proc/stat; }}
     set -- $(cpu_ticks)
     previous_total=$1 previous_idle=$2
     while sleep {interval_s:g}; do
-        {lock_start}        set -- $(cpu_ticks)
+        {if_measuring}flock -x 9 || continue
+        {unlock_if_measuring}set -- $(cpu_ticks)
         busy=$(awk -v total="$(($1-previous_total))" -v idle="$(($2-previous_idle))" 'BEGIN {{printf "%.2f", (total>0 ? 100*(total-idle)/total : 0)}}')
         previous_total=$1 previous_idle=$2
         printf '%s loadavg=%s %s processes=%s io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$(awk {shlex.quote(IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
-        {'read_spot_notice' + chr(10) + '        ' if notice else ''}{upload}
-        {lock_end}
+        {'read_spot_notice' + chr(10) + '        ' if notice else ''}{log_upload()}
+        flock -u 9
     done
 }}
 push_logs &
@@ -1172,8 +1193,11 @@ def boot_trap(cold: str, warm: str, *, production: bool, private_tools: bool = F
         box_usage end /proc | sed '1s/$/ supervisor=unavailable/' >> "$box_dir/boot.log"
     fi
     if [ "$status" -ne 0 ] || [ "$end_missing" = yes ]; then
-        if [ -n "${{metadata_pid:-}}" ]; then
-            wait "$metadata_pid" 2>/dev/null || :
+        flock -s "$box_dir/boot.log" true || :
+        if ! grep -q '^box_start ami_hash=' "$box_dir/boot.log"; then
+            for field in instance_life_cycle instance_type availability_zone_id ami_hash; do
+                printf 'box_start %s=unavailable\n' "$field" >> "$box_dir/boot.log"
+            done
         fi
         {log_upload(retry=False)}
     fi
@@ -1250,10 +1274,14 @@ fi
         else:
             controller = f'{source_digest} {sha256(GUEST.encode()).hexdigest()}'
     # The boot script's 077 protects its files; tests expect the normal umask.
+    cpu_work = ('import os\nfrom pathlib import Path\n' + inspect.getsource(log_box_cpu_work)
+                + "\nlog_box_cpu_work(Path(os.environ['box_dir']))\n")
     session = '''set +x +v
 umask 022
 ''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
-''' + downloads
+''' + f'''flock -x "$box_dir/upload.lock" python3 -I -c {shlex.quote(cpu_work)} ||
+    printf '%s\\n' 'box_start cpu_work_one_s=unavailable' 'box_start cpu_work_all_s=unavailable' >> "$box_dir/boot.log" || :
+''' + box_metadata_log() + downloads
     profile_tools = '''cp -af /etc/gate-tools/profile/bin/. "$box_dir/tool-profile/"
 tool_folders=
 tool_outputs=$(readlink -f /etc/gate-tools/profile) || tool_outputs=

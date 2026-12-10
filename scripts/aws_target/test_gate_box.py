@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import UTC, datetime
+import fcntl
 import gzip
 from hashlib import sha256
 import inspect
@@ -21,12 +23,13 @@ import textwrap
 import threading
 import time
 from types import SimpleNamespace
-from typing import Self, cast, override
+from typing import Self, TextIO, cast, override
 import unittest
 from unittest import mock
 
 from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_source, ledger, s3_presign
 from scripts.aws_target import test_aws_trial as trial_tests
+from scripts.aws_target.test_aws_trial import unpack_boot_script as unpack_boot_script
 from scripts.aws_target.ledger_test_support import write_gate_config
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.process_group import open_descendant_pidfd
@@ -39,14 +42,6 @@ from scripts.test_times import gate_record, module_run
 
 ROOT = Path(__file__).resolve().parents[2]
 TRANSFER_MARKER = 'fixture-transfer-query-marker'
-PACKED_BOOT_MARKER = "<<'GATE_BOOT'\n"
-
-
-def unpack_boot_script(script: str) -> tuple[str, str]:
-    if PACKED_BOOT_MARKER not in script:
-        return '', script
-    packed = script.split(PACKED_BOOT_MARKER, 1)[1].splitlines()[0]
-    return packed, gzip.decompress(base64.b64decode(packed)).decode()
 
 
 class GateBoxTests(unittest.TestCase):
@@ -355,8 +350,9 @@ curl() {
 }
 '''
         start_log = gate_box.box_start_log().replace('/proc', shlex.quote(str(proc))).replace('/sys/', shlex.quote(str(sysfs)) + '/')
-        script = (f'exec 4<> {shlex.quote(str(release))}\n' + stubs + gate_box.BOX_USAGE_LOG + start_log
-                  + 'printf "boot continues\n"\nprintf "fixture-token\n" >&4\nwait "$metadata_pid"\n')
+        script = (f'box_dir={shlex.quote(str(root))}\nexec 4<> {shlex.quote(str(release))}\n' + stubs
+                  + gate_box.BOX_USAGE_LOG + gate_box.box_metadata_log() + start_log + 'printf "boot continues\n"\n'
+                  + 'printf "fixture-token\n" >&4\nflock -s "$box_dir/boot.log" cat "$box_dir/boot.log"\n')
         readings = subprocess.check_output(['bash', '-eu', '-c', script], text=True, timeout=4)
         self.assertEqual(readings.splitlines(), [
             'box_start cpu_model=Fixture CPU: fast',
@@ -381,6 +377,7 @@ curl() {
         ])
         self.assertNotIn('ami-0123456789abcdef0', readings)
         self.assertNotIn('fixture-token', readings)
+        (root / 'boot.log').unlink()
         _ = (proc / 'stat').write_text('cpu 11 12 13 14 15 16 17 18\n')
         _ = (proc / 'meminfo').write_text('SwapTotal: 0 kB\n')
         self.assertTrue(gate_box.log_box_end(root, proc))
@@ -394,10 +391,12 @@ curl() {
         _ = (root / 'stat').write_text('cpu 1 2 3 4 5 6 7 bad\n')
         script = gate_box.box_start_log().replace('/proc', shlex.quote(str(root))).replace('/sys/', shlex.quote(str(root)) + '/')
         stubs = 'uname() { return 1; }\ncurl() { return 22; }\n'
-        readings = subprocess.check_output(['sh', '-eu', '-c', stubs + gate_box.BOX_USAGE_LOG + script
-                                            + 'wait "$metadata_pid"\n'], text=True, timeout=3)
+        script = (f'box_dir={shlex.quote(str(root))}\n' + stubs + gate_box.BOX_USAGE_LOG + gate_box.box_metadata_log()
+                  + script + 'flock -s "$box_dir/boot.log" cat "$box_dir/boot.log"\n')
+        readings = subprocess.check_output(['sh', '-eu', '-c', script], text=True, timeout=3)
         self.assertEqual(len(readings.splitlines()), 18)
         self.assertTrue(all(line.endswith('=unavailable') for line in readings.splitlines()), readings)
+        (root / 'boot.log').unlink()
         self.assertTrue(gate_box.log_box_end(root, root))
         self.assertEqual((root / 'boot.log').read_text(),
                          'box_end cpu_ticks=unavailable\nbox_end swap_total_kib=unavailable\n')
@@ -423,6 +422,45 @@ curl() {
         self.assertEqual(order, ['one', 'all', 'all', 'all'])
         self.assertRegex((root / 'boot.log').read_text(),
                          r'^box_start cpu_work_one_s=[0-9]+\.[0-9]{3}\nbox_start cpu_work_all_s=[0-9]+\.[0-9]{3}\n$')
+
+    def test_final_log_waits_for_metadata_and_the_periodic_upload(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = root / 'boot.log'
+        metadata_checked = threading.Event()
+        periodic_checked = threading.Event()
+        uploads: list[str] = []
+        flock = fcntl.flock
+
+        def observe_lock(file: TextIO, operation: int) -> None:
+            if operation == fcntl.LOCK_SH:
+                metadata_checked.set()
+            elif operation == fcntl.LOCK_EX:
+                periodic_checked.set()
+            flock(file, operation)
+
+        def final_upload() -> None:
+            with gate_box.final_log_access(root):
+                with log.open('a') as output:
+                    _ = output.write('box_end cpu_ticks=user=1\n')
+                uploads.append(log.read_text())
+
+        with (mock.patch.object(fcntl, 'flock', side_effect=observe_lock), ThreadPoolExecutor(max_workers=1) as pool,
+              log.open('a') as metadata, (root / 'upload.lock').open('a') as periodic):
+            flock(metadata, fcntl.LOCK_EX)
+            flock(periodic, fcntl.LOCK_EX)
+            old_log = log.read_text()
+            final = pool.submit(final_upload)
+            self.assertTrue(metadata_checked.wait(TEST_HANG_GUARD_SECS))
+            self.assertFalse(periodic_checked.is_set())
+            _ = metadata.write('box_start ami_hash=fixture\n')
+            metadata.flush()
+            flock(metadata, fcntl.LOCK_UN)
+            self.assertTrue(periodic_checked.wait(TEST_HANG_GUARD_SECS))
+            self.assertEqual(uploads, [])
+            uploads.append(old_log)
+            flock(periodic, fcntl.LOCK_UN)
+            final.result(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(uploads, ['', 'box_start ami_hash=fixture\nbox_end cpu_ticks=user=1\n'])
 
     def test_production_boot_has_absolute_expiry_and_no_type_package(self) -> None:
         links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size',
@@ -556,13 +594,14 @@ curl() {
         self.assertNotIn('"modules"', script)
         self.assertNotIn(base64.b64encode(gate_box.GUEST.encode()).decode(), script)
         session = trial_tests.boot_session(script)
-        downloads = session[:session.index('chown -R')]
+        downloads = session[:session.index('chown -R')].replace('4_500_000', '1')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _ = (root / 'source.py').write_text(gate_box.GUEST)
             _ = (root / 'manifest.json').write_text(json.dumps({'modules': modules}))
             curl = root / 'curl'
-            _ = curl.write_text('#!/bin/sh\nwhile [ "$1" != "--config" ]; do shift; done\n'
+            _ = curl.write_text('#!/bin/sh\ncase "$*" in *169.254.169.254*) exit 22 ;; esac\n'
+                                + 'while [ "$1" != "--config" ]; do shift; done\n'
                                 + 'config=$2\nwhile [ "$1" != "-o" ]; do shift; done\n'
                                 + 'case "$config" in */guest.curl) cp "$FIXTURE/source.py" "$2" ;;'
                                 + ' */request.curl) cp "$FIXTURE/manifest.json" "$2" ;; *) exit 1 ;; esac\n')
@@ -840,7 +879,7 @@ assert Path(proof.__file__) == repo / 'scripts/lib/python_startup/runtime_test_p
 assert not Path(proof.__file__).exists()
 assert proof.checkout_root(str(repo)) == str(repo)
 ''')
-                guest = gate_box.GUEST.replace("b'cpu', 4_500_000", "b'cpu', 1")
+                guest = gate_box.GUEST
                 if failure == 'overlap version start':
                     # An absolute path prevents Python from trying the host cargo after the stub fails to start.
                     cargo = str(tools / 'cargo')
@@ -1005,6 +1044,7 @@ esac
                             + fail_at('tools shell') + 'exec "$@"\n'),
                     'git': ('for last in "$@"; do :; done\n'
                             + 'if [ "$1" = clone ]; then\n'
+                            + '    grep -q "^box_start cpu_work_all_s=[0-9]" "$FIXTURE/box/boot.log" || exit 1\n'
                             + ''.join('    ' + line + '\n' for line in fail_at('source ready').splitlines())
                             + clone_rendezvous
                             + '    echo "clone $2" >> "$FIXTURE/trace"\n'
@@ -1098,6 +1138,7 @@ esac
                       mock.patch.dict(os.environ, {'CONF_DIR': str(ROOT / 'config')})):
                     script = gate_box.user_data(signed, 'f' * 40, 20, 5, 1800)
                 packed, boot = unpack_boot_script(script)
+                boot = boot.replace('4_500_000', '1')
                 # The stub mount binds no profile, so the stub folder takes the place of the linked system profile.
                 profile_path = 'export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'
                 self.assertIn(profile_path, boot)
