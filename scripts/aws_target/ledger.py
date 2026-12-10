@@ -1,6 +1,7 @@
 """Persist cost evidence and spending decisions without making AWS calls."""
 from __future__ import annotations
 
+from base64 import b64decode, b64encode
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
@@ -30,6 +31,7 @@ from types import MappingProxyType
 from uuid import uuid4
 from typing import BinaryIO, Literal, Protocol, cast, override
 from zoneinfo import ZoneInfo
+import zlib
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
@@ -3170,6 +3172,7 @@ class _ClosedGateSpending:
                 allowance = gate_allowance(gate)
                 allowances.setdefault(gate.at // 86400, []).append(
                     (number, ChargedInterval(gate.at, gate.at, allowance.usd, 'closed gate', 'fixed')))
+
         def group_charges(groups: Mapping[int, list[tuple[int, ChargedInterval]]]
                           ) -> dict[int, tuple[tuple[int, ChargedInterval], ...]]:
             return {day: tuple(_keep_zero_charge_positions(group)) for day, group in groups.items()}
@@ -3182,13 +3185,22 @@ class _ClosedGateSpending:
             return [[number, row.start, row.end, str(row.usd), row.source == _CLOSED_OUTSIDE_DAILY]
                     for number, row in group]
 
-        return {'occupied_days': sorted(self.occupied),
-                'compute': charges(row for group in self.compute.values() for row in group),
-                'allowances': charges(row for group in self.allowances.values() for row in group),
-                'fixed_reserve': charges(self.fixed_reserve)}
+        document = {'occupied_days': sorted(self.occupied),
+                    'compute': charges(row for group in self.compute.values() for row in group),
+                    'allowances': charges(row for group in self.allowances.values() for row in group),
+                    'fixed_reserve': charges(self.fixed_reserve)}
+        # Keep each Decimal operand in order and compress the repeated fields.
+        packed = zlib.compress(json.dumps(document, separators=(',', ':')).encode())
+        return {'packed_charges': b64encode(packed).decode('ascii')}
 
     @classmethod
     def decode(cls, document: dict[str, object]) -> _ClosedGateSpending:
+        try:
+            packed = b64decode(text(document, 'packed_charges'), validate=True)
+            document = mapping(cast(object, json.loads(zlib.decompress(packed))))
+        except (ValueError, zlib.error) as error:
+            raise LedgerUnavailable('invalid closed gate spending summary') from error
+
         def charges(key: str, kind: Literal['instance', 'fixed']) -> Iterator[tuple[int, ChargedInterval]]:
             for raw in _saved_list(document[key]):
                 number, start, end, usd, outside = _saved_list(raw)
@@ -3355,7 +3367,7 @@ class _GateStartRecord:
                    text(document, 'spending_inputs'), instant(document, 'as_of'), bookings,
                    periods('daily'), periods('monthly'), trials, closed_trials,
                    _decode_gate_quota_refusals(document),
-                   _ClosedGateSpending.decode(closed) if 'compute' in closed else None,
+                   _ClosedGateSpending.decode(closed) if 'packed_charges' in closed else None,
                    mapping(document['shared_resources']) if document.get('shared_resources') is not None else None)
 
 
