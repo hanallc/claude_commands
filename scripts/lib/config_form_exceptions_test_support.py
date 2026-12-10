@@ -165,6 +165,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/aws_target/ledger.py", "SPOT_PLACEMENT_AWS_24_HOUR_CONFIGURATION_LIMIT",
         "AWS sets the daily Spot placement configuration limit.",
     ),
+    InternalLiteral(
+        "scripts/aws_target/ledger.py", "_GATE_START_TARGET_BYTES",
+        "Use the fixed 32 KiB size target for the compact gate record.",
+    ),
     ExternalLiteral(
         "scripts/aws_target/plan_run.py", "INLINE_TEMPLATE_LIMIT",
         "AWS CloudFormation sets the inline template body size limit.",
