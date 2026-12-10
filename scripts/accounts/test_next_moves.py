@@ -18,17 +18,40 @@ from subprocess import CompletedProcess
 from typing import cast, override
 from unittest.mock import ANY, patch
 
-from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, moves, next_moves, refusal_watch, refusals, role_map, test_refusal_watch as watch_tests
-from scripts.lib.conf import UseConfiguredValue
+from scripts.accounts.home_test_support import clear_notes_directory_cache
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import conf, conf_fixture, machines
+from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.fixture_test_support import set_up_fixture
-from scripts.lint import memory_test_support
+from scripts.production.showrunner_registry_test_support import scratch_showrunner_registry
 from scripts.whoami import agent_accounts, run_out, usage_store
 from scripts.whoami import quota_alert, quota_alert_test_support
 from scripts.whoami.account_test_support import create_claude_account
 
 NOW = datetime(2026, 10, 17, tzinfo=timezone.utc)
+ACCOUNT_SETTINGS = """\
+# whole: 1..
+usage_stale_minutes=10
+# whole: 1..
+role_map_timeout_seconds=20
+# whole: 1..
+hold_default_minutes=40
+# whole: 1..
+half_point_pace_minutes=30
+# whole: 1..
+rate.lookback_minutes=60
+# whole: 1..
+rate.last_rise_reach_minutes=180
+# whole: 1..
+move_status_count=10
+# whole: 1..
+transcript_chunk_bytes=65536
+# whole: 1..
+refusal_reset_wait_minutes=20
+codex_credit_accounts=none
+notes_directory=~/notes
+"""
 
 
 class NextMovesTests(unittest.TestCase):
@@ -37,19 +60,17 @@ class NextMovesTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        templates = self.home / "templates"
-        templates.mkdir()
-        settings = conf_fixture.TEST_CONFIG_DEFAULTS["accounts.conf"]
-        whole_keys = ("usage_stale_minutes", "role_map_timeout_seconds", "hold_default_minutes", "half_point_pace_minutes",
-                      "rate.lookback_minutes", "move_status_count", "transcript_chunk_bytes", "refusal_reset_wait_minutes")
-        limits = {key: "# whole: 1..\n" for key in whole_keys}
-        settings += "hold_default_minutes=40\nhalf_point_pace_minutes=30\nrate.lookback_minutes=60\n"
-        settings += "move_status_count=10\ntranscript_chunk_bytes=65536\nrefusal_reset_wait_minutes=20\n"
-        _ = (templates / "accounts.conf").write_text("".join(
-            limits.get(line.partition("=")[0], "") + line + "\n" for line in settings.splitlines()), encoding="utf-8")
-        with patch.object(memory_test_support, "_CONFIG_ROOT", templates):
-            _ = cast(object, self.enterContext(scratch_account_home(self.home, {}, clear=True)))
-        self.assertEqual(conf.read("accounts").whole("usage_stale_minutes"), 10)
+        config = self.home / "config"
+        config.mkdir()
+        _ = (config / "accounts.conf").write_text(ACCOUNT_SETTINGS, encoding="utf-8")
+        conf_fixture.write_session_retries_fixture(config)
+        _ = (config / "user_zone.conf").write_text("zone=UTC\n", encoding="utf-8")
+        clear_notes_directory_cache()
+        self.addCleanup(clear_notes_directory_cache)
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.home), "CONF_DIR": str(config), "HERDR_BIN": MISSING_HERDR_BIN,
+        }, clear=True)))
+        _ = cast(object, self.enterContext(scratch_showrunner_registry(self.home)))
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.home / "quota_alert.json"))
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = self.enterContext(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))
@@ -97,9 +118,7 @@ class NextMovesTests(unittest.TestCase):
                                           moves.ProfileMoveTarget("sol", "high", "codex2"), "codex", trigger, NOW)
 
     def run_profile_queue(self, now: datetime) -> list[str]:
-        settings = self.home / "accounts.conf"
-        _ = settings.write_text("# whole: 1..\nusage_stale_minutes=20\n", encoding="utf-8")
-        return accounts.run_queued_profile_moves(now, account_config=conf.read(settings))
+        return accounts.run_queued_profile_moves(now, account_config=conf.read("accounts"))
 
     def test_profile_percent_uses_the_saved_measure_and_runs_at_the_threshold(self) -> None:
         reset = NOW + timedelta(days=1)
@@ -412,10 +431,8 @@ class NextMovesTests(unittest.TestCase):
         authority_store = moves.store_file()
         registry_store = self.home / "registry-host" / "moves.jsonl"
         remote_results: list[bool] = []
-        settings = self.home / "accounts.conf"
-        _ = settings.write_text("# whole: 1..\nrole_map_timeout_seconds=5\n# whole: 1..\nusage_stale_minutes=20\n",
-                                encoding="utf-8")
-        config = conf.read(settings)
+        self.update_accounts_settings("role_map_timeout_seconds=5\n")
+        config = conf.read("accounts")
 
         def ssh(arguments: tuple[str, ...]) -> str:
             with (patch.object(role_map, "is_role_map_host", return_value=True),
