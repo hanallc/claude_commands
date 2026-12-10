@@ -55,6 +55,7 @@ _GATE_START_VERSION = 3
 _GATE_START_TARGET_BYTES = 32 * 1024
 GATE_BOOKING_HISTORY_NAME = 'cost-ledger-history.sqlite'
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
+SPOT_INTERRUPTION_CODES = frozenset(('Server.SpotInstanceTermination', 'Server.SpotInstanceShutdown'))
 GATE_ZONE_REFUSALS = frozenset({'InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'})
 
 type GateCapacityPair = tuple[str, str, str]
@@ -353,6 +354,7 @@ class GateReservation:
     termination_reason_code: str = ''
     instance_last_seen_at: int | None = None
     guest_boot_at: int | None = None
+    spot_interruption_observed_at: int | None = None
     client_token: str = ''
 
     def with_runtime_observation(self, observation: GateRuntimeObservation | GateGuestRuntime) -> GateReservation:
@@ -371,11 +373,16 @@ class GateReservation:
         if observation.reason_code and (observation.state == 'terminated'
                 or self.termination_observed_at is None and observation.state in ('stopping', 'stopped', 'shutting-down')):
             reason = observation.reason_code
+        interruption = self.spot_interruption_observed_at
+        if (observation.state in ('stopping', 'stopped', 'shutting-down', 'terminated')
+                and observation.reason_code in SPOT_INTERRUPTION_CODES):
+            interruption = at if interruption is None else min(interruption, at)
         last_seen = self.instance_last_seen_at
         if observation.state != 'unknown':
             last_seen = at if last_seen is None else max(last_seen, at)
         return replace(self, running_started_at=start, termination_observed_at=end,
-                       termination_reason_code=reason, instance_last_seen_at=last_seen)
+                       termination_reason_code=reason, instance_last_seen_at=last_seen,
+                       spot_interruption_observed_at=interruption)
 
 
 def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int, *,
@@ -4998,6 +5005,7 @@ class CostLedger:
         instance_last_seen_at: int | None = None
         guest_boot_at: int | None = None
         termination_reason_code = ''
+        spot_interruption_observed_at: int | None = None
         if isinstance(cleanup, GateCleanupTargets):
             if (booking is None or not isinstance(booking.cleanup, GateCleanupPending)
                     or booking.cleanup.targets != cleanup or not isinstance(outcome, GateTerminated)
@@ -5021,6 +5029,7 @@ class CostLedger:
                 instance_last_seen_at = booking.instance_last_seen_at
                 guest_boot_at = booking.guest_boot_at
                 termination_reason_code = booking.termination_reason_code
+                spot_interruption_observed_at = booking.spot_interruption_observed_at
                 if booking.termination_observed_at is not None:
                     termination_observed_at = booking.termination_observed_at
                 elif instance_not_found:
@@ -5040,6 +5049,7 @@ class CostLedger:
                                            termination_reason_code=termination_reason_code,
                                            instance_last_seen_at=instance_last_seen_at,
                                            guest_boot_at=guest_boot_at,
+                                           spot_interruption_observed_at=spot_interruption_observed_at,
                                            cleanup=GATE_CLEANUP_NOT_STARTED)
                                    if row.attempt == attempt else row for row in state.gate_reservations]
         if (isinstance(outcome, GateRunning) and booking is not None
