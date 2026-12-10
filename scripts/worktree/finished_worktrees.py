@@ -1,9 +1,11 @@
 """Make a worktree after checking for finished worktrees."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
 from enum import Enum
+import fcntl
 import os
 from pathlib import Path
 import platform
@@ -245,11 +247,8 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         if any(home.is_relative_to(path) for home in homes):
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNIT_HOME))
             continue
-        if (git_files.at(path).git_dir / worktrees.CHECKPOINT_GATE_OWNER).exists():
-            rows.append(KeptWorktree(path, WorktreeKeepReason.MERGE_GATE))
-            continue
-        if checkout_lock_held(path):
-            rows.append(KeptWorktree(path, WorktreeKeepReason.LOCK_HELD))
+        if (in_use := gate_or_lock_keep(path)) is not None:
+            rows.append(KeptWorktree(path, in_use))
             continue
         if keep_unstarted and unstarted(path):
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNSTARTED))
@@ -279,6 +278,24 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
     rows.extend(KeptWorktree(path, WorktreeKeepReason.IN_USE) if occupied(path, directories) else FinishedWorktree(path)
                 for path in clean_landed)
     return tuple(rows)
+
+
+def gate_or_lock_keep(path: Path) -> WorktreeKeepReason | None:
+    """Keep the gate checkout of a merge checkpoint and a checkout whose lock a process holds."""
+    if (git_files.at(path).git_dir / worktrees.CHECKPOINT_GATE_OWNER).exists():
+        return WorktreeKeepReason.MERGE_GATE
+    if checkout_lock_held(path):
+        return WorktreeKeepReason.LOCK_HELD
+    return None
+
+
+@contextmanager
+def hold_checkout_lock(path: Path) -> Generator[None]:
+    """Hold the lock beside the checkout through its removal; raise BlockingIOError when a process holds it."""
+    with build_folder_lock.hold_named_lock(path, path.parent, mode=fcntl.LOCK_EX, create=False,
+                                           busy=BlockingIOError(WorktreeKeepReason.LOCK_HELD.value),
+                                           changed=BlockingIOError(WorktreeKeepReason.LOCK_HELD.value)):
+        yield
 
 
 def checkout_lock_held(path: Path) -> bool:
@@ -345,6 +362,8 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
     if kept := worktrees.check_landed_record(record, snapshot, worktree_records.worktree_branches(repo),
                                              keep_without_own_work=False, discard=discard):
         return kept
+    if (in_use := gate_or_lock_keep(path)) is not None:
+        return worktrees.Kept(path, in_use.value)
     heads = merged_branch.AdvertisedHeads()
     found = worktrees.discard_cleanup_tips(record, heads) if discard else worktrees.main_cleanup_tips(record, heads)
     if isinstance(found, (worktrees.Kept, worktrees.NotOnMain)):
@@ -369,8 +388,12 @@ def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, *,
     with build_folders.hold_publication_names(names), worktrees.move_lock():
         if reason := build_folders.publication_removal_use(names):
             return worktrees.Kept(path, reason)
-        result = worktrees.git(Path(record.repo), "worktree", "remove", *(("--force",) if discard else ()), str(path),
-                               check=False)
+        try:
+            with hold_checkout_lock(path):
+                result = worktrees.git(Path(record.repo), "worktree", "remove", *(("--force",) if discard else ()),
+                                       str(path), check=False)
+        except BlockingIOError:
+            return worktrees.Kept(path, WorktreeKeepReason.LOCK_HELD.value)
         if result.returncode:
             return worktrees.Kept(path, "git worktree remove: " + removal_guard.single_line(
                 result.stderr or result.stdout or f"exit {result.returncode}"))

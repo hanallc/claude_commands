@@ -28,11 +28,12 @@ To read a completed review, use `/astra_review --read <reply path> --run-directo
    A held document uses its sole reviewer pane under the unit or showrunner.
    The held role uses `worker.py` with the explicit `astra-reviewer` role and keeps its native conversation.
    Report a busy or unavailable reviewer; do not start a replacement.
-   Without a held document, a unit or showrunner review starts through `assign.sh --role review --operation astra-review`.
+   A unit or legacy showrunner uses `assign.sh --role review --operation astra-review` for an unheld document.
    The launcher uses the review run's transport pin.
    If worker end fails, its staff row remains visible in `worker.py list all`.
    The exec hold ends with the launcher process.
-   A review outside the staff hierarchy uses `assign.sh --target consultation-pane --operation astra-review`.
+   An enrolled live showrunner uses `assign.sh --target consultation-pane --operation astra-review` for an unheld document.
+   This route works without a recorded run. Callers outside the staff hierarchy also use it.
    Its consultation pane uses Codex `gpt-6-astra` at `xhigh` with read-only access and approval `never`.
    The launcher reads the review from the transcript, then closes the pane.
    - **Claude:** run it with `run_in_background: true`, tell the caller in one
