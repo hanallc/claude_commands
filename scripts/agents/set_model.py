@@ -1841,7 +1841,7 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
             recovered = (_published_profile_preview(prepared, request_id, inputs, preview_id)
                          if target.model and scope.member else None)
             if recovered is None:
-                raise ValueError("the preview is stale or belongs to a different request")
+                raise moves.StaleProfilePreview()
             preview = recovered
         if not preview["eligible"]:
             raise ValueError(preview["reason"])

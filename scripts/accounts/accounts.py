@@ -2240,8 +2240,8 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
     except ProfileQuotaUnavailable as error:
         print(str(error), file=sys.stderr)
         return False
-    except ValueError as error:
-        if saved is not None or str(error) != "the preview is stale or belongs to a different request":
+    except moves.StaleProfilePreview as error:
+        if saved is not None:
             raise
         print(str(error), file=sys.stderr)
         return False

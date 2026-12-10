@@ -401,6 +401,37 @@ class NextMovesTests(unittest.TestCase):
             self.assertEqual(self.run_profile_queue(NOW), ["unit: ran profile move to codex2"])
         self.assertEqual(next_moves.read_profile_next_moves(include_finished=True), (replace(entry, outcome="completed"),))
 
+    def test_profile_queue_retries_only_a_typed_stale_preview(self) -> None:
+        from types import SimpleNamespace
+
+        from scripts.agents import set_model
+        from scripts.lib import models_registry
+
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+        settings = models_registry.LaunchSettings("codex", "sol", "high", "")
+        snapshot = models_registry.ReadOnlyProfileSnapshot(entry.registry, "", (), frozen_catalog=True)
+        ready = accounts.PickReason(entry.target.account, accounts.NoWindow(), accounts.NoWindow(), "ready", True)
+        preview = {"preview_id": "first-preview", "eligible": True, "profile": {"family": "codex"}, "reason": ""}
+        first = SimpleNamespace(preview=preview)
+        changed = SimpleNamespace(preview={**preview, "preview_id": "changed-preview"})
+        reason = str(moves.StaleProfilePreview())
+
+        with (patch.object(moves, "is_profile_pilot_registry", return_value=True),
+              patch.object(next_moves, "profile_registry_host", return_value=entry.registry_host),
+              patch.object(models_registry, "preview_snapshot", return_value=snapshot),
+              patch.object(models_registry, "requested_model", return_value=settings),
+              patch.object(accounts, "scheduled_profile_destination", return_value=ready.label),
+              patch.object(accounts, "_profile_reset_usage_ready", return_value=True),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(ready.label, (ready,))),
+              patch.object(set_model, "_prepare_profile_move", side_effect=[first, changed, first, ValueError(reason)]),
+              redirect_stderr(io.StringIO()) as errors):
+            command = ["run-queued-profile", entry.controller_request]
+            self.assertEqual(accounts.main(command), 1)
+            self.assertEqual(accounts.main(command), 3)
+        self.assertEqual(errors.getvalue().splitlines(), [reason, reason])
+        self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
+
     def test_profile_destination_retries_read_failure_and_refuses_a_removed_note(self) -> None:
         from scripts.lib import models_registry
 
