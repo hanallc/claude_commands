@@ -9324,6 +9324,15 @@ const refresh = createPageRefresh(tick);
 
 
 class PageTextTests(unittest.TestCase):
+    def test_the_builds_page_shows_a_list_item_only_in_the_studio_item_overlay(self) -> None:
+        """dwight 12-10 (List 2626): one item overlay, the Studio's own; the Builds page holds no copy of it."""
+        document = memory_feed.page_document(0)
+        self.assertEqual(document.count(page_frame.STUDIO_CARD_HOST), 1)
+        own = document.replace(page_frame.STUDIO_CARD_HOST, "")
+        for overlay_part in ("data-list-review-dialog", "data-list-linked-overlay", "list-review-heading",
+                             "showListCard", "data-list-card-only"):
+            self.assertNotIn(overlay_part, own)
+
     def test_aws_run_row_shows_the_gpu_bundle_transfer_estimate_next_to_cost(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text(encoding="utf-8")
         renderer = html[html.index("const AWS_DAY_MS ="):html.index("function awsRunGroups(")]

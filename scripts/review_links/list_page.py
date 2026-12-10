@@ -5364,6 +5364,9 @@ position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;whit
 [data-list-review-dialog] iframe{display:block;width:100%;height:var(--review-card-height,15rem);
 min-height:0;border:0}
 :root[data-list-review-open]{overflow:hidden}
+:root[data-list-card-only],:root[data-list-card-only] body{background:transparent}
+:root[data-list-card-only] body{visibility:hidden}
+:root[data-list-card-only] [data-list-review-dialog]{visibility:visible}
 :root[data-list-review-fullscreen]{scrollbar-gutter:auto}
 [data-list-review-dialog][data-fullscreen]{width:100vw;height:calc(100dvh - var(--page-window-top,0px));border:0;
 max-height:none;border-radius:0;margin:var(--page-window-top,0px) 0 0}
@@ -10798,6 +10801,16 @@ function refreshAfterNewItem(){
 document.addEventListener('review-item-saved',refreshAfterNewItem);
 document.addEventListener('review-item-created',refreshAfterNewItem);
 scheduleParkExpiry(pageRefreshFacts(),performance.getEntriesByType('navigation')[0]?.requestStart ?? 0);
+// In a page_frame Studio card host, the Studio shows only its item overlay (List 2626).
+if(window.frameElement?.hasAttribute('data-studio-card-host')){
+ document.documentElement.toggleAttribute('data-list-card-only',true);
+ const host=window.frameElement;
+ window.studioCardOnly={open(key){
+  const label='Item #'+key.split('/').at(-1).replace(/^L/,'');
+  void showListCard(key,label,{key,restore:()=>host.dispatchEvent(new Event('studio-card-closed'))},{readMissing:true});
+ }};
+ host.dispatchEvent(new Event('studio-card-ready'));
+}
 void loadListCounts();
 watchClosedRowsEnd();loadClosedRowsWhenShown();
 ''' + studio_page.ORG_SCRIPT + '''})();''')
