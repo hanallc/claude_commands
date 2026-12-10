@@ -646,18 +646,24 @@ def package_test_folder(folder: Path) -> Path:
         return folder
 
 
+def test_group_call(steps: Sequence[CheckpointTestStep], folder: Path) -> CheckpointTestStep:
+    first = steps[0]
+    if len(steps) == 1:
+        return first._replace(folder=folder)
+    names = [step.command[-1] for step in steps]
+    command = [*first.command, *(word for name in names[1:] for word in ("+", "test", name))]
+    return CheckpointTestStep(f"packages {', '.join(names)}", command, folder)
+
+
 def package_test_results(packages: Sequence[CheckpointTestStep], folder: Path, log: Path
                          ) -> Generator[tuple[CheckpointTestStep, subprocess.CompletedProcess[str]]]:
     """Run packages from one folder. Report a red as its own package step."""
     while len(packages) > 1:
-        first = packages[0]
-        names = [step.command[-1] for step in packages]
-        command = [*first.command, *(word for name in names[1:] for word in ("+", "test", name))]
-        joined = CheckpointTestStep(f"packages {', '.join(names)}", command, folder)
+        joined = test_group_call(packages, folder)
         result = run_logged_step(joined, log)
         lines = set(result.stderr.splitlines())
-        failed = next((index for index, name in enumerate(names)
-                       if f"verify.sh: step result: test {name} exit={result.returncode}" in lines), None)
+        failed = next((index for index, step in enumerate(packages)
+                       if f"verify.sh: step result: test {step.command[-1]} exit={result.returncode}" in lines), None)
         if test_passed(result) or failed is None:
             yield joined, result
             return
@@ -668,17 +674,34 @@ def package_test_results(packages: Sequence[CheckpointTestStep], folder: Path, l
         yield step, run_logged_step(step._replace(folder=folder), log)
 
 
-def initial_test_results(steps: Sequence[CheckpointTestStep], log: Path, *, merge_head: str
-                         ) -> Generator[tuple[CheckpointTestStep, subprocess.CompletedProcess[str]]]:
-    """Group package tests that can run from the same Cargo workspace root."""
+def test_call_groups(steps: Sequence[CheckpointTestStep]
+                     ) -> Generator[tuple[Path, Sequence[CheckpointTestStep]]]:
+    """Group package tests by the folder where Verify can run them."""
     packages = tuple(takewhile(lambda step: step.label.startswith("package "), steps))
     by_folder: dict[Path, list[CheckpointTestStep]] = {}
     for step in packages:
         by_folder.setdefault(package_test_folder(step.folder), []).append(step)
-    for folder, group in by_folder.items():
-        yield from package_test_results(group, folder, log)
+    yield from by_folder.items()
     for step in steps[len(packages):]:
-        yield step, run_logged_step(step, log, merge_head=merge_head)
+        yield step.folder, (step,)
+
+
+def first_test_call(steps: Sequence[CheckpointTestStep]) -> CheckpointTestStep | None:
+    """Return the first command that the checkpoint will run."""
+    for folder, group in test_call_groups(steps):
+        return test_group_call(group, folder)
+    return None
+
+
+def initial_test_results(steps: Sequence[CheckpointTestStep], log: Path, *, merge_head: str
+                         ) -> Generator[tuple[CheckpointTestStep, subprocess.CompletedProcess[str]]]:
+    """Group package tests that can run from the same Cargo workspace root."""
+    for folder, group in test_call_groups(steps):
+        if len(group) > 1:
+            yield from package_test_results(group, folder, log)
+        else:
+            step = group[0]
+            yield step, run_logged_step(step._replace(folder=folder), log, merge_head=merge_head)
 
 
 class CommandRun(NamedTuple):
