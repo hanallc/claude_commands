@@ -96,7 +96,7 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 - Conditional edits: `prepare_profile_edit(role, owner, task, snapshot, replacement)` and `apply_profile_edit(edit, current_owner)`; `prepare_group_profile_edit(targets, snapshot, changes, *, role)` and `apply_group_profile_edit(edit)`. They check row values, fallbacks and owner under the registry lock. Group edits also check named override rows (`is_named_profile_key(key, role)`). A retry confirms an already published edit. A running merge returns an unconfirmed result and writes nothing.
 - `agents set-model ROLE MODEL [EFFORT]` accepts `--member`, `--account`, `--request-id`, `--preview-id`, `--dry-run` and `--remove-override`. A dry run makes zero writes, publications, native actions or sends. The preview ID binds scope, request ID, the selected key, the stable owner identity (staff ID or ad hoc name) and the frozen revisions; a retry reuses the same request and preview IDs. In both formats, `--request-id`, `--preview-id` or `--dry-run` selects the preview path and the conditional save; a plain group edit uses the ordinary save.
 - Preview reads the workers pool authority in memory with `read_authoritative_role_map()`, without the cache write or cached fallback. An unreachable authority reports an unverified account and refuses submission. `profile_preview_account` checks an explicit label against the authority’s selection.
-- `quota_alert.codex_work(assignments, *, switchable_only=False)` counts canonical `[roles]` workers as Codex work; the automatic switch passes `switchable_only=True`.
+- `quota_alert.codex_work(assignments)` counts canonical `[roles]` workers as Codex work. List 2399 removed the automatic switch and its `switchable_only` argument.
 
 **Files:**
 - `scripts/lib/models_registry.py` — snapshots, owner types, resolvers and conditional edits.
@@ -260,6 +260,8 @@ Brain's preview conditions (2026-12-07 17:10) must pass before brain takes go it
 
 **Follow-up (minor).** A fresh assignment with explicit options reads the registry again after a catalog refresh.
 
+**Follow-up (publication).** `save_compact_window` (`scripts/lib/models_registry.py:1376–1393`) adds a new role `compact_window` row with no format comment until a catalog sync runs. Put the comment in that writer before the role configuration is published again (brain, 2026-12-08).
+
 **Old readers the 6b migration removes** (brain's list from the gomez 38dde6dc7e review; line numbers at that tip). Remove them in the last 6b step, after both hosts record proof of the new pair (spec 10). The compatible reader stays until then. gomez Phase 11 already removes the setting-less `[roles]` row reader and can move some lines.
 1. `scripts/lib/registry_rows.py:113-123` `role_row_key` (old `[roles]` row, `[role_service_tiers]`, `[compact_windows]`), `:175-182` `role_write_address` with `role_first=False`, and `:213`.
 2. `scripts/lib/models_registry.py:1272-1374`, the `COMPACT_WINDOWS` code and its old writer at `:1373-1374`; `:1856`; `approved_roles` at `:62` and `:1882-1886`.
@@ -372,7 +374,7 @@ Phase 5 supplies named launch and clone readers. morticia phase 2 protects named
 
 **Constraints from prior phases:** Phases 1 and 5 and morticia phase 2 already consume the approved structure. Use Phase 1’s compare-and-swap API and morticia phase 2’s rename and transfer protection. These are on `familyplan-worktree` before this phase starts: morticia phase 2.
 
-- **Quota switch.** `codex_work(assignments, *, switchable_only=False)` at `scripts/whoami/quota_alert.py:1117` counts canonical `[roles]` workers as Codex work. The automatic switch at line 1239 passes `switchable_only=True`, so canonical-only work never starts a switch. Spec 1 replaces that switch with manual family selection.
+- **Quota switch.** List 2399 removed the automatic Codex-to-Claude switch. `codex_work(assignments)` in `scripts/whoami/quota_alert.py` counts canonical `[roles]` workers as Codex work. A role moves family only by hand.
 - **Readers.** Phase 1 readers already accept `[roles]` rows. Live `config/models.conf` has no `[roles]` section before this phase publishes.
 - **Group edits.** `prepare_group_profile_edit(targets, snapshot, changes, *, role)` checks named override rows under the registry lock (`is_named_profile_key`). In both formats, `--request-id`, `--preview-id` or `--dry-run` selects the preview path and the conditional save; a plain group edit uses the ordinary save.
 - **Native effort.** Phase 5 adds the role profile type with an explicit native-default effort. Worker launches use it.
@@ -444,13 +446,14 @@ gomez phase 2 supplies the controller shared with the watchdog. Its ancestors pu
 #### Work Order
 
 **Goal:** Recover an exhausted member through the existing account policy and one move claim.
+The Linux quota stop reads the native session identity once per leader for the ownership check.
 
 **Test roles.** Unit director and workers with simulated quota exhaustion and account capacity. Include two active test producers on separate native Claude and Codex accounts. Include a designer, a reviewer and an ordinary `worker.review` on local and peer fixtures.
 
 **Spec:**
 
 1. For continuing members, keep account selection, scheduled moves, numbered pins, credits-off stops and same-family worker fallback. Try an eligible same-family move before stopping. Recheck credits, capacity and the admitted claim immediately before stop. Keep the existing authorized no-worker behavior. Record unfinished work and restart it after an admitted hand move.
-2. Resolve mixed pools and role eligibility from the registry and current owner. Nate selected manual family changes on December 5. After same-family recovery fails, retain the family until an operator selects another. Resume a continuing member’s pending claim after host loss. Show pending, failed and completed members separately.
+2. Resolve mixed pools and role eligibility from the registry and current owner. Nate selected manual family changes on December 5. After same-family recovery fails, retain the family until an operator selects another. After the loss of the member host, a pending native group move resumes; a pending pane move or family switch waits for the next run of the same command, by hand or by its caller, and that run completes it (brain, 2026-12-08). Host loss means loss of the member’s host: natedev holds the staff authority and the admission record, so with natedev lost no claim can resume (brain, 2026-12-08). Show pending, failed and completed members separately.
 3. Count each producer under its observed native account on the Accounts status board. Match the verified session and host to the current staff owner. Use the Claude process configuration or the Codex process home. Remove the shared family filters at `scripts/accounts/accounts.py:8303–8306,8378–8380`. Deduplicate by current owner and native session. Report missing native account evidence separately. Preserve the existing lifecycle status for inactive members.
 4. Read the verified job binding for Claude and Codex sessions. Pugsley phase 2 removed its writer, and pugsley phase 5 adds it back. Count active jobs under `designer` or `reviewer`. Count an ordinary `worker.review` under `workers`. Attribute each session once to its observed numbered account, model and effort. Ignore saved profiles and finished job bindings.
 5. Follow Nate’s item 248 rule at `docs/accounts.md:222–224` and `65d542baf8`. Use local evidence for every displayed assigned role count, model count and session name. Peer failure never changes those values. Keep peer data only as optional metadata for an existing `spare` row. Preserve the blank spare display and existing Problems and local-read error rules.
@@ -477,6 +480,14 @@ gomez phase 2 supplies the controller shared with the watchdog. Its ancestors pu
 **Constraints from prior phases:** Fixture work can run beside Phases 5–7. The integrated job-count gate runs after pugsley phase 5, which restores the job binding writer. Integrated acceptance needs Phase 6’s manual-family policy revision, because Phase 1 still permits automatic switching for installed assignments (`scripts/whoami/quota_alert.py:1239`). Run the saved-family checks against that revision. The registry-reader deployment proof (Phase 6) and the peer-count decoder rollout record (this phase) are separate gates. `accounts.py` already keeps displayed counts, models and names local; keep that as a regression check. Use gomez phase 1’s family-scoped pins and gomez phase 2’s admitted claim. A watchdog observes pugsley phase 1’s generation before acting. These are on `familyplan-worktree` before this phase starts: pugsley phase 1; gomez phases 1 and 2.
 
 **Acceptance gate:** Compare preview with actual recipients. Test zero weekly allowance, credits off, no capacity, a hand move, a stop race, quota refusal and unknown peer reach. Verify the saved family through exhaustion, recovery and the next authorized launch under the Phase 6 policy. Keep both live producers in the expected counts and models at `scripts/accounts/test_status_board.py:288–292`. Change the default from Claude to Codex with both producers active. Require each producer once under its observed account before and after the change. Read the status and Models tables on each fixture job’s launch host. Swap hosts and families. Check local counts, models and names with a fresh, stale, unreadable or absent peer. A peer-only job adds zero displayed roles, counts or names. Test peer payloads through the decoder separately. Restart after either decoder revision changes and require the legacy format until both revisions are verified again. Read twice and require stable totals. End one job and require only its count to fall. Run `./scripts/lib/py -m unittest scripts.accounts.test_next_moves scripts.accounts.test_unit_watchdog scripts.accounts.test_accounts scripts.accounts.test_status_board` and the affected gate.
+
+**Follow-up (Phase 8c, todo).** Protect admitted move claims on the Mac stop path. Phase 8b keeps main's Mac Codex stop without a staff ownership or move claim lookup (familyplan, 2026-12-08). The 8b closure review found three faults in the per-process check:
+
+1. A slow Mac recovery move can use up the shared identity deadline. The next leader is then killed without a check of its admitted claim (`scripts/production/codex_hard_stop.py:1252`).
+2. One identity read can use the rest of the Mac request lease, so the stop sends no signal where main sends some (`scripts/production/codex_hard_stop.py:565`).
+3. The login is read once per group of processes. With slow reads, fewer leaders get a signal than on main (`scripts/production/codex_hard_stop.py:1260`).
+
+The Mac stop must send main's signals, in main's order, under every identity read failure, before it withholds a signal for a claim.
 
 ### Phase 9 — Make `/default_models` give one answer in both formats  · status: done
 
@@ -512,3 +523,66 @@ Phase 1 reads both registry formats. This phase needs no code from Phase 5, mort
 **Constraints from prior phases:** Phase 6 spec 16 later moves the operator writers to `[roles]` and `[role_service_tiers]` after migration. This phase changes only what a write does while a `[roles]` row decides. No merged change may alter how live roles work.
 
 **Acceptance gate:** In a private `[roles]` configuration, run each write form: bare family, bare agent, function family, function family with agent, `function.subtask` pair in the same and the other family, and a tier. After each write, require the resolved profile to match the reported result, or require a refusal that names the deciding row. Run the same forms in the installed format and require output and file bytes identical to `origin/main`. Run `bash scripts/agents/test_models_config.sh`, `./scripts/lib/py -m unittest scripts.accounts.test_refusal_watch` and the affected gate.
+
+### Phase 10 — Role settings file in nate's approved form  · status: in progress
+
+**Depends on:** List 2399 "form ok" (nate, 2026-12-08 12:28 PST). Approved page: http://100.103.14.30:8765/610b9a/role-settings-file-draft.html
+**Waits for:** 10b waits for pugsley 6e (removal of the automatic Codex-to-Claude move) on main. 10a does not wait.
+**Replaces:** the Phase 6 `role.model` form (`[roles] role[.instance].setting`). Phase 6 parts 6d, 6e and 6f are cancelled (List 2399, 08:49 PST). Do not build the publication candidate on the `role.model` form.
+
+**The approved form.**
+
+```ini
+[roles]
+producer=claude:fable:medium, codex:astra:medium
+showrunner=claude:opus:high, codex:sol:high
+unit=claude:opus:medium
+worker=codex:sol:high, claude:opus:high
+designer=codex:astra:xhigh
+design_reviewer=codex:astra:xhigh
+
+[compact_windows]
+producer=383000
+showrunner=283800
+unit=283800
+```
+
+The model catalogs, `[claude.context]` and `[producer_creations]` stay. These leave the file: `[assignments]`, `[producer_defaults]`, `[production.*]`, `[design_roles.codex]`, `[direct.*]`.
+
+#### Work Order 10a — grammar, reader, migration and writers
+
+**Goal:** Read and write the approved form. Convert both installed forms. Remove the `role.model` reader.
+
+**Spec:**
+
+1. **Row keys in `[roles]`.** `role` is the default. `role.<name>` is one named instance; encode the name as main does today, with one literal slash between a namesake unit's parent and name. A worker has no name: `worker.<staff id>` is one worker. `worker.<kind>` (`implement`, `test`, `fix`, `review`) is an exception row; the file has none now.
+2. **Row values.** One entry `family:model:effort`, or two entries separated by a comma. The two entries have different families. The first entry is in use.
+3. **Resolution.** A named row, then the role row. For a worker: the staff ID row, then the kind row, then `worker`. An absent row inherits.
+4. **Settings sections.** `[compact_windows]` and `[service_tiers]` use the `[roles]` keys and the same resolution. A compact window applies to a Claude entry. A service tier applies to a Codex entry.
+5. **CLI family.** `cli.conf` gets one `<tool>.family=claude|codex` row per tool that has family model rows. It replaces `[assignments] cli`.
+6. **Move to the other family.** With two entries, the move puts the other entry first. With one entry, the move puts the new entry first and keeps the old entry second. The new entry comes from the model the move names. When the move names no model, do what main does today for an absent alternate-family row. Add no new refusal of a move.
+7. **Writers.** `/default_models`, `agents set-model`, `/showrunner:effort` and `agents rename` write the approved form when the installed file has it. On an installed file in the old `[assignments]` form, writers keep that form until publication. No merged change may alter how live roles work.
+8. **Rename.** `agents rename` renames the `role.<name>` rows of the member. Add a test that fails when the rename leaves the old row.
+9. **Migration.** One pure converter from each installed form to the approved form: the old `[assignments]` form with `cli.conf`, and the Dec 8 `role.model` form. Values equal the input values. Kinds that differ from the shared worker value become exception rows. The publication (needs nate's own go) applies the two approved value edits: the Codex entries for producer and showrunner, and the drop of the Claude review effort `xhigh`.
+10. **Remove the `role.model` reader completely.** Only the converter reads that form. Remove `[role_service_tiers]` and the `.model`, `.service_tier` and `.compact_window` key suffixes from every reader and writer.
+11. **Tests.** Use private fixtures only. No test reads `config/models.conf` or `config/cli.conf` of the repository. Cover each key form, both value forms, resolution, both moves, rename, both converters and the old-form byte equality with `origin/main`.
+12. **Docs.** Make `config/README.md`, `docs/as-built/agent-registry.md`, `commands/default_models.md` and `commands/set_model.md` state the approved form.
+
+**Files:**
+
+- `scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`, `scripts/agents/models_config.sh` — key grammar, reader, converter and writers.
+- `scripts/agents/default_models.sh`, `scripts/agents/set_model.py`, `scripts/agents/member_launch.py`, `scripts/agents/session_types.py` — writers and launch readers.
+- `scripts/lib/autocompact.py`, `scripts/lib/live_settings.py`, `scripts/production/staff.py`, `scripts/production/add_unit.py`, `scripts/production/add_showrunner.py`, `scripts/astra/astra_roles.py`, `scripts/astra/design_roles.py`, `scripts/review_links/accounts_page.py`, `scripts/accounts/accounts.py` — other readers.
+- Their tests and `scripts/lib/fixtures/role_migration/`.
+- `config/README.md`, `docs/as-built/agent-registry.md`, `commands/default_models.md`, `commands/set_model.md`.
+- `config/models.conf` and `config/cli.conf` do not change. Publication is a separate step with nate's go.
+
+**Acceptance gate:** Both converters give the approved form from private copies of today's live files and of the Dec 8 form. Every role and worker kind resolves to the same family, model, effort, tier and window before and after conversion. Old-form output and file bytes equal `origin/main`. `bash scripts/agents/test_models_config.sh` and the affected gate pass.
+
+#### Work Order 10b — quota readers after the removal
+
+**Goal:** After pugsley 6e is on main, merge main and make the remaining quota readers (`scripts/whoami/quota_alert.py`) read the approved form. Same tests and gate as 10a.
+
+**Workers:** 1 writer (`impl`), 1 read-only reviewer.
+
+**End time:** 23:00 PST 2026-12-08 for 10a and 10b, gated and reviewed, if 6e is on main by 19:00 PST.

@@ -44,6 +44,11 @@ class InvestigationState(StrEnum):
     READ = "read"
 
 
+class InvestigationReviewPresence(StrEnum):
+    LISTED = "listed"
+    REMOVED = "removed"
+
+
 class InvestigationKind(StrEnum):
     INVESTIGATION = "investigation"
     BUG = "bug"
@@ -155,6 +160,7 @@ class Investigation:
     purpose: InvestigationPurpose = InvestigationPurpose.INVESTIGATE
     cli_output: CliFilingOutput = CliFilingOutput.NONE
     list_move: PendingListMove | NoListMove = NoListMove.ABSENT
+    review_presence: InvestigationReviewPresence = InvestigationReviewPresence.LISTED
 
     @property
     def belongs_on_list(self) -> bool:
@@ -211,6 +217,10 @@ class Investigations(record_store.NumberedRecords):
                 yield
             finally:
                 _held_recipients.reset(token)
+
+
+def investigation_record_key(record: Investigation) -> str:
+    return f"investigation/{record.owner}/{record.id}"
 
 
 def _store(owner: staff.StaffId) -> Investigations:
@@ -333,7 +343,9 @@ def open_review_investigations(owner: staff.StaffId) -> Iterator[tuple[Path, Inv
     for path, identity in review_record_ids(owner, strict=True):
         header = record_store.read_header(path, keys=frozenset(("state", "review_submission")), strict=True)
         if header.get("state") != [InvestigationState.READ] and header.get("review_submission"):
-            yield path, _load(_store(owner), identity, path)
+            item = _load(_store(owner), identity, path)
+            if item.review_presence is InvestigationReviewPresence.LISTED:
+                yield path, item
 
 
 def find_review_submission(owner: staff.StaffId, kind: InvestigationKind, request_id: str
@@ -369,7 +381,8 @@ def _load(store: Investigations, identity: str, path: Path, *, sources: list[Pat
                              review_events.waiting_why(fields.get("waiting_why", "")), kind,
                              submission, _read_list_destination(fields.get("list_destination", "")),
                              InvestigationPurpose(fields.get("purpose", InvestigationPurpose.INVESTIGATE)),
-                             CliFilingOutput(fields.get("cli_output", "")), _read_list_move(fields))
+                             CliFilingOutput(fields.get("cli_output", "")), _read_list_move(fields),
+                             InvestigationReviewPresence(fields.get("review_presence", InvestigationReviewPresence.LISTED)))
         if not item.title.strip() or record_store.has_line_break(item.title):
             raise ValueError("title must have one line")
         for name, value, required in (
@@ -404,7 +417,8 @@ def records(owner: staff.StaffId, *, include_read: bool = False,
                 items.append(read_review_record(path))
         except (OSError, ValueError, KeyError) as error:
             print(f"investigation: {path}: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
-    return sorted((item for item in items if include_read or item.state != InvestigationState.READ),
+    return sorted((item for item in items if item.review_presence is InvestigationReviewPresence.LISTED
+                   and (include_read or item.state != InvestigationState.READ)),
                   key=lambda item: int(item.id[1:]))
 
 
@@ -434,6 +448,8 @@ def _save(store: Investigations, item: Investigation, path: Path,
             fields["list_move_destination"] = pending.destination.encode()
     if item.cli_output is CliFilingOutput.PENDING:
         fields["cli_output"] = item.cli_output
+    if item.review_presence is InvestigationReviewPresence.REMOVED:
+        fields["review_presence"] = item.review_presence
     body = f"{item.question}{ANSWER_SECTION}{item.answer}"
     with investigation_numbers() if numbers is None else nullcontext(numbers) as sequence:
         with sequence.write(path, item.id, store.owner, folder=store.folder(), new_record=new_record,
@@ -664,6 +680,8 @@ def _answer_target(store: Investigations, identity: str, text: str, question_id:
     text = console_text.saved_form(text, _answer_key(path, reply.key.request_id if isinstance(reply, SubmissionReply)
                                                      else question_id))
     item = _load(store, identity, path)
+    if not isinstance(item.list_destination, ListDestination):
+        _require_review_entry(item)
     if isinstance(reply, SubmissionReply):
         key = reply.key
         if (item.kind.value != key.kind.value
@@ -721,6 +739,8 @@ def file_on_list(path: Path, write_list_item: Callable[[Investigation], ListDest
     store = _store(review_owner(path))
     with store.locked():
         item = read_review_record(path)
+        if not isinstance(item.list_destination, ListDestination):
+            _require_review_entry(item)
         pending = item.list_move
         if isinstance(pending, PendingListMove):
             if not resume_move or mode is not pending.mode:
@@ -790,7 +810,45 @@ def _require_no_list_move(item: Investigation) -> None:
         raise InvestigationError(LIST_MOVE_PENDING)
 
 
+def _require_review_entry(item: Investigation) -> None:
+    if item.review_presence is InvestigationReviewPresence.REMOVED:
+        raise InvestigationError(f"{item.id}: no investigation for owner {item.owner}")
+
+
+def remove(owner: staff.StaffId, identity: str, *, caller: staff.StaffRow,
+           members: staff.StaffSnapshot) -> None:
+    """Remove an investigation from Review and retain its List evidence."""
+    if caller.id not in owner_chain(owner, members):
+        raise InvestigationError(f"{identity}: only the owner or a parent can remove this investigation")
+    store = _store(owner)
+    with store.locked():
+        path = _record_path(store, identity)
+        item = _load(store, identity, path)
+        _require_review_entry(item)
+        _require_no_list_move(item)
+        _ = _save(store, replace(item, review_presence=InvestigationReviewPresence.REMOVED), path)
+
+
+def repair_list_source_mockup(owner: staff.StaffId, identity: str, destination: ListDestination,
+                              *, write: bool) -> bool:
+    """Remove the false mockup line from the native copy of a List report."""
+    store = _store(owner)
+    with store.locked():
+        path = _record_path(store, identity)
+        item = _load(store, identity, path)
+        if item.list_destination != destination:
+            raise InvestigationError(f"{identity}: the List destination changed")
+        words = item.question.removesuffix("\n\n" + new_item_dialog.MOCKUP_FIRST)
+        if words == item.question:
+            return False
+        if write:
+            with record_store.keep_file_on_error(path):
+                _ = _save(store, replace(item, question=words), path)
+        return True
+
+
 def _list_owns_review_actions(item: Investigation) -> bool:
+    _require_review_entry(item)
     _require_no_list_move(item)
     if item.belongs_on_list:
         return True
@@ -915,17 +973,21 @@ def main(argv: list[str] | None = None) -> int:
     read = subcommands.add_parser("read")
     _ = read.add_argument("--id", required=True)
     _ = read.add_argument("--owner", default="")
+    delete = subcommands.add_parser("remove")
+    _ = delete.add_argument("--id", required=True)
+    _ = delete.add_argument("--owner", default="")
     listing = subcommands.add_parser("list")
     _ = listing.add_argument("--all", action="store_true")
     args = parser.parse_args(argv)
     try:
+        command = cast(str, args.command)
         record = staff.snapshot()
-        caller = record.by_current_session(staff.caller_identity())
+        session = staff.runtime_id() if command == "remove" else staff.caller_identity()
+        caller = record.by_current_session(session) if session else None
         if caller is None:
             raise InvestigationError("the current session has no staff row")
-        command = cast(str, args.command)
         owner = caller.id
-        if command in ("answer", "read") and (reference := cast(str, args.owner)):
+        if command in ("answer", "read", "remove") and (reference := cast(str, args.owner)):
             target = record.by_id(staff.StaffId(reference))
             if target is None:
                 raise InvestigationError("owner has no staff row")
@@ -941,6 +1003,10 @@ def main(argv: list[str] | None = None) -> int:
                                                                                 cast(str, args.new_item)))
         elif command == "read":
             _ = mark_read(owner, cast(str, args.id))
+        elif command == "remove":
+            identity = cast(str, args.id)
+            remove(owner, identity, caller=caller, members=record)
+            print(f"removed {identity}")
         else:
             for item in records(owner, include_read=cast(bool, args.all)):
                 print(f"{item.id} | {item.state} | {item.title}")
