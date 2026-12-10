@@ -1844,6 +1844,8 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.book.path.read_bytes(), previous)
 
     def test_migration_copies_booking_facts_without_writing_the_source(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
         now = self.start + 600
         pending = ledger.GateReservation('pending', now, now + 3600, Decimal(1), Decimal(0),
                                          instance_type='m7a.4xlarge', region='us-east-2')
