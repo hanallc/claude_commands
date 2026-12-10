@@ -1115,8 +1115,8 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         exchange, = item.filed_exchanges
         before = self.render_card_fixture(root, include_counts=False).decode()
         snapshot = review_page.build_snapshot(root)
-        card = snapshot.body(exchange.source_key, view=review_page.ReviewBodyView.STUDIO_INLINE,
-                             studio_item=f"{MORTY.id}/{item.id}").decode()
+        card = complete_studio_detail(snapshot.body(exchange.source_key, view=review_page.ReviewBodyView.STUDIO_INLINE,
+                                                    studio_item=f"{MORTY.id}/{item.id}").decode())
         fields = dict(re.findall(r'name="(row|token|revision)" value="([^"]+)"', card))
         words = "Use the wide layout."
         _ = review_page.submit(root, urlencode({**fields, "outcome": "answer", "feedback": words}),
