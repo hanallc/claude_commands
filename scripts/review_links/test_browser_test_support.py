@@ -6,11 +6,13 @@ import shutil
 import tempfile
 import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock, patch
 
-from scripts.lib.process_supervisor import ManagedProcess
+from scripts.lib.process_supervisor import ManagedProcess, launch
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import browser_test_support
 
 DEV_SHM = "/dev/shm/"
@@ -97,6 +99,32 @@ class ChromeSharedMemoryTests(unittest.TestCase):
             finally:
                 page.close()
         self.assertEqual((fixture, shared), (set(), set()))
+
+
+@unittest.skipUnless(shutil.which("google-chrome"), "The test needs Chrome")
+class SharedChromeLifetimeTests(unittest.TestCase):
+    def test_chrome_keeps_its_temporary_folder_when_the_first_fixture_ends(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as cleanup:
+            root = Path(temporary)
+            with tempfile.TemporaryDirectory(dir="/tmp", prefix="move-") as fixture:
+                source = Path(fixture)
+                config = source / "config"
+                config.mkdir()
+                _ = write_config_fixture(config / "build_folders.conf", f"roots.system={source}\n")
+                with (patch.dict(os.environ, {"CONF_DIR": str(config), "XDG_CONFIG_HOME": str(config)}),
+                      patch.object(browser_test_support, "launch", wraps=launch) as start):
+                    chrome = browser_test_support.Chrome(root)
+                    _ = cleanup.callback(chrome.close)
+                environment = cast(dict[str, str], start.call_args.kwargs["env"])
+                socket_folder = Path(environment["TMPDIR"])
+                self.assertTrue(socket_folder.is_dir())
+            self.assertTrue(socket_folder.is_dir(), socket_folder)
+            self.assertEqual(Path(environment["XDG_CONFIG_HOME"]).parent, socket_folder)
+            chrome.navigate("data:text/html,<title>Next fixture</title>")
+            result = chrome.command("Runtime.evaluate", {"expression": "document.title", "returnByValue": True},
+                                    chrome.session)
+            self.assertEqual(cast(dict[str, object], result["result"])["value"], "Next fixture")
+        self.assertFalse(socket_folder.exists())
 
 
 if __name__ == "__main__":

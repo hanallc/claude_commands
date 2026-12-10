@@ -25,8 +25,7 @@ from unittest.mock import patch
 from scripts.lib import conf
 from scripts.lib.process_group import STOP_WAIT_SECONDS
 from scripts.lib.process_supervisor import ManagedProcess, launch
-from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables,
-                                             short_socket_directory)
+from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import console, page_frame
@@ -34,11 +33,15 @@ from scripts.review_links import console, page_frame
 
 def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[str, str]
                       ) -> tuple[ManagedProcess[bytes], ShortSocketDirectory]:
-    """Start Chrome on its debugging pipe with its sockets in a short private folder."""
-    sockets = short_socket_directory(BROWSER_PREFIX)
+    """Start Chrome with a private folder that stays until the process stops."""
+    # The browser can stay open after the current fixture removes its configuration and temporary folders.
+    settings = conf.read(conf.repository_root() / "config" / "build_folders.conf")
+    system_root = Path(settings.text("roots.system")).expanduser()
+    sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=system_root)
     try:
         process = launch(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
-                         env={**environment, **browser_socket_variables(sockets.name)})
+                         env={**environment, **browser_socket_variables(sockets.name),
+                              "XDG_CONFIG_HOME": str(Path(sockets.name) / "config")})
     except BaseException:
         sockets.cleanup()
         raise

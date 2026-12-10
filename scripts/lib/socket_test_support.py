@@ -58,9 +58,11 @@ def proof_chrome_socket_address(root: Path) -> Path:
     return socket_address(root / (PROOF_CHROME_PREFIX + "XXXXXX") / PROOF_CHROME_TEMP, BROWSER_SINGLETON_LEAF)
 
 
-def socket_parent() -> Path:
-    """Return the parent; the first call in a process removes the free folders killed runs left."""
-    parent = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser() / PARENT
+def socket_parent(system_root: Path | None = None) -> Path:
+    """Return the parent and remove free folders on the first call for that parent."""
+    if system_root is None:
+        system_root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser()
+    parent = system_root / PARENT
     parent.mkdir(mode=0o700, exist_ok=True)
     if parent not in _swept:
         _swept.add(parent)
@@ -71,10 +73,11 @@ def socket_parent() -> Path:
 class ShortSocketDirectory:
     """Keep a short socket folder in its own parent under the configured system root."""
 
-    def __init__(self, prefix: str) -> None:
+    def __init__(self, prefix: str, *, system_root: Path | None = None) -> None:
         self._lifetime: ExitStack = ExitStack()
+        parent = build_folders.ExplicitBuildParent(socket_parent(system_root))
         folder = self._lifetime.enter_context(build_folders.temporary_build_folder(
-            build_folders.UniqueBuildFolder(prefix, build_folders.ExplicitBuildParent(socket_parent()))))
+            build_folders.UniqueBuildFolder(prefix, parent)))
         self.name: str = str(folder)
 
     def __enter__(self) -> str:
