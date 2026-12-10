@@ -308,7 +308,7 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             + cards + '</div>' + page_frame.LIST_ITEM_DIALOG
             + '<script>' + page_frame.REFRESH_SCRIPT + page_frame.HELD_SEND_SCRIPT
             + page_frame.LIST_ITEM_DIALOG_SCRIPT + SCRIPT + '</script>')
-    return page_frame.rendered(change_page.document(body, "For you"), started, read_at)
+    return page_frame.complete_detail(page_frame.rendered(change_page.document(body, "For you"), started, read_at))
 
 
 REFUSAL_STYLE = '''
@@ -382,7 +382,7 @@ padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var
 @media (max-width:680px){.for-you-card{grid-template-columns:1fr;gap:14px}}
 </style>'''
 
-SCRIPT = r'''(() => {
+SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
  const cards=document.querySelector('[data-for-you-cards]');
  const empty=cards.querySelector('[data-for-you-empty]');
  const partial=cards.querySelector('[data-for-you-partial]');
@@ -542,7 +542,7 @@ SCRIPT = r'''(() => {
   try{
    const response=await fetch(location.pathname,{cache:'no-store',signal:pageRequestSignal()});
    if(!response.ok) throw new Error('The actions could not be read.');
-   const page=new DOMParser().parseFromString(await response.text(),'text/html');
+   const page=new DOMParser().parseFromString(await readCompleteDetail(response,'The actions could not be read.'),'text/html');
    if(!current()) return;
    const fresh=page.querySelector('[data-for-you-cards]');
    if(!fresh) throw new Error('The page has no action list.');

@@ -496,7 +496,7 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         key = update_registration.staff_question_source_key(question)
         episode = update_registration.staff_question_exchange_id(question.item)
         href = ""
-        reason = None
+        reason = update_registration.StudioFilingReason.NONE
         if stored := question.item.get("studio_filing_error", ""):
             reason = (update_registration.StudioFilingReason(stored) if stored in update_registration.StudioFilingReason
                       else update_registration.StudioFilingReason.SAVE_ITEM)

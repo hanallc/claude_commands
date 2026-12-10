@@ -26,7 +26,7 @@ from scripts.for_you.action import ActionListItem, ActionStore, WordDecision
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import producer_map, record_store, staff, the_list, update_registration
+from scripts.production import producer_map, record_store, refused_actions, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import answer_sources, change_page, for_you, for_you_page, item_links, page_frame, review_submissions
 from scripts.review_links.list_page_test_support import ListPageFixture, NOW, OWNER
@@ -309,7 +309,8 @@ class ForYouPageTests(unittest.TestCase):
 
         setup = br"""<script>
 const realFetch=window.fetch.bind(window);
-window.fetch=(url,options)=>realFetch(url===location.pathname ? '/fresh' : url,options);
+let cut=false;
+window.fetch=(url,options)=>realFetch(url===location.pathname ? (cut ? '/cut' : '/fresh') : url,options);
 const realNow=Date.now.bind(Date),realInterval=window.setInterval.bind(window);
 let elapsed=0,tick;
 Date.now=()=>realNow()+elapsed;
@@ -334,13 +335,23 @@ window.setInterval=(fn,delay)=>delay===1000 ? (tick=fn,0) : realInterval(fn,dela
   elapsed=121000;
   tick();
   check(status.dataset.state==='Late','The recovered frame must be Late after 120 seconds.');
+  const cards=document.querySelector('[data-for-you-cards]');
+  cut=true;
+  document.querySelector('[data-for-you-retry]').click();
+  const cutEnd=performance.now()+5000;
+  while(status.dataset.state!=='Failed'){
+   check(performance.now()<cutEnd,'The frame accepted a cut response.');
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+  check(cards.isConnected && !cards.querySelector('[data-test-cut]'),'The frame keeps its cards after a cut response.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
         failed = for_you_page.unavailable().replace(b"</head>", setup + b"</head>", 1)
         failed = failed.replace(b"</body>", probe + b"</body>", 1)
-        self.assertEqual(window_probe_results({for_you_page.PAGE_PATH: failed, "/fresh": recovered},
+        cut = recovered.replace(b'<div data-for-you-cards', b'<div data-for-you-cards data-test-cut', 1)[:-1]
+        self.assertEqual(window_probe_results({for_you_page.PAGE_PATH: failed, "/fresh": recovered, "/cut": cut},
                                               for_you_page.PAGE_PATH, "chrome"), [[]])
 
 
@@ -593,11 +604,11 @@ document.dispatchEvent(new Event('visibilitychange'));
         _ = (notifier / "state").write_text("ENABLED=1\n")
         _ = (notifier / "conf").write_text("EVERY=1\n")
         path = self.root / "private-list.md"
-        locked = BlockingIOError(EAGAIN, "Another writer holds the lock", str(path))
+        locked = BlockingIOError(EAGAIN, "The lock is busy", str(self.root / "question-numbers.lock"))
         permission = PermissionError(EACCES, "Permission denied", str(path))
         unreadable = the_list.IncompleteListScan(str(permission))
         unreadable.__cause__ = permission
-        for error, reason in ((locked, "The List file is locked by another writer."),
+        for error, reason in ((locked, "Another process holds a lock."),
                               (unreadable, "The List file could not be read.")):
             with (patch.object(the_list, "scan_list_records", side_effect=error),
                   self.assertRaises(OSError) as raised):
@@ -609,6 +620,7 @@ document.dispatchEvent(new Event('visibilitychange'));
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs"),
                                       "NOTIFIER_STATE_DIR": str(notifier.parent)}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(refused_actions, "retry_minutes", return_value=1),
               patch.object(review_submissions, "move_reply_proofs"),
               self.studio_review_server() as origin):
             browser = self.firefox()

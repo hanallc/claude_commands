@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import json
 import sys
+from functools import lru_cache
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 
 from scripts.lib import unit_runs
 from scripts.lib.atomic_file import write_text_atomic
@@ -52,6 +53,8 @@ class _SavedRecord(TypedDict):
     review_lines: list[str]
     no_visible_change: _SavedNoVisible | None
     made_at: str
+    repo: NotRequired[str]
+    backfilled: NotRequired[bool]
 
 
 @dataclass(frozen=True)
@@ -73,11 +76,18 @@ class DeliveryRecord:
     review_lines: tuple[str, ...]
     no_visible_change: NoVisibleChange | None
     made_at: str
+    repo: str = ""  # the checkout that made the merge; a record from before Dec 9 has none
+    backfilled: bool = False  # List 2649: backfill --write saved it, for a merge from before the merge tools recorded
 
     def words(self) -> str:
         """The merged commits in plain words, with the merge hash."""
         subjects = "; ".join(subject for _, subject in self.commits) or "no commits"
         return f"{subjects} (merge {self.merge[:10]})"
+
+    def summary(self) -> str:
+        """The Change cell of a row that the merge adds: plain words and the change summaries, no hash."""
+        subjects = "; ".join(subject for _, subject in self.commits) or "no commits"
+        return f"{ENTRY_CHANGE}: {subjects}"
 
 
 def folder() -> Path:
@@ -95,7 +105,7 @@ def save(record: DeliveryRecord) -> None:
         "review_lines": list(record.review_lines),
         "no_visible_change": (None if record.no_visible_change is None else
                               {"reason": record.no_visible_change.reason, "reviewer": record.no_visible_change.reviewer}),
-        "made_at": record.made_at}
+        "made_at": record.made_at, "repo": record.repo, "backfilled": record.backfilled}
     path = record_path(record.source, record.item)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -110,27 +120,55 @@ def load(path: Path) -> DeliveryRecord:
     return DeliveryRecord(saved["source"], saved["item"], DeliveryKind(saved["kind"]), saved["merge"], saved["branch"],
                           tuple((row["sha"], row["subject"]) for row in saved["commits"]), tuple(saved["review_lines"]),
                           None if hidden is None else NoVisibleChange(hidden["reason"], hidden["reviewer"]),
-                          saved["made_at"])
+                          saved["made_at"], saved.get("repo", ""), saved.get("backfilled", False))
 
 
 def records() -> list[DeliveryRecord]:
-    """Every readable record. A bad file is named on stderr and skipped, so one file cannot stop a scan."""
+    """Every readable record, read again only when the folder changes (an atomic write renames into it)."""
     root = folder()
+    try:
+        stamp = root.stat().st_mtime_ns
+    except OSError:
+        stamp = 0
+    return list(_records_at(root, stamp))
+
+
+@lru_cache(maxsize=1)
+def _records_at(root: Path, _stamp: int) -> tuple[DeliveryRecord, ...]:
+    # Only the newest folder stamp is kept (Opus read point 6: the cache grew with each write).
+    """A bad file is named on stderr and skipped, so one file cannot stop a scan."""
     found: list[DeliveryRecord] = []
     for path in sorted(root.glob("*.json")) if root.is_dir() else ():
         try:
             found.append(load(path))
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"delivery record {path}: unreadable ({error}); skipped", file=sys.stderr)
-    return found
+    return tuple(found)
+
+
+def discard(source: str, merge: str) -> None:
+    """Remove the records of a delivery that did not land."""
+    for record in records():
+        if record.source == source and record.merge == merge:
+            record_path(record.source, record.item).unlink(missing_ok=True)
 
 
 def records_for_merge(merge: str) -> list[DeliveryRecord]:
     return [record for record in records() if record.merge == merge]
 
 
-ENTRY_CHECK = "Read the merged commits; the merge gave no check steps"
-ENTRY_SEE = "The change that the commit subjects describe"
+def records_for_hash(short: str) -> list[DeliveryRecord]:
+    """The records whose merge starts with a short hash from a Merged cell."""
+    return [record for record in records() if short and record.merge.startswith(short)]
+
+
+# List 2607: nate's plain words for a row that a merge adds when its commits give no check steps.
+ENTRY_CHANGE = "A change to this item came with no check steps"
+ENTRY_CHECK = "Ask the item's team for check steps"
+ENTRY_SEE = "The change in the summary above"
+# A row added before Dec 10 carries these check words, and it stays a row that a merge added.
+EARLIER_ENTRY_CHECK = "Read the merged commits; the merge gave no check steps"
+ENTRY_CHECKS = (ENTRY_CHECK, EARLIER_ENTRY_CHECK)
 HIDDEN_CHECK = "Nothing to check"
 HIDDEN_SEE = "No change on any page or output"
 

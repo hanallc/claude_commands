@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 
-from scripts.production.change_review_test_support import registered_fixture_image
+from scripts.production.change_review_test_support import fixture_list_items, registered_fixture_image
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.production import checkpoint_gate
@@ -472,6 +472,8 @@ class MergeCheckpointFixture(unittest.TestCase):
             for name, folder in (("alpha", self.unit), ("beta", self.other)):
                 _ = fixture_member("unit", name=name, parent=owner.id,
                                    worktree=staff.PresentWorktree(remote.local_machine(), folder))
+            # The fixture commits name List 1 (fixture_review_message, DELIVERS).
+            fixture_list_items(self.env, 1)
 
     def git(self, *args: str, cwd: Path | None = None, fixture_trailer: bool = True) -> str:
         if (fixture_trailer and cwd in (self.unit, self.other) and len(args) == 3
@@ -511,7 +513,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         path.chmod(0o755)
 
     def production_doc(self, *, merge_tests_line: str | None = SIMPLE_MERGE_TESTS,
-                       change_review: Path | None = None) -> None:
+                       change_review: Path | None = None, with_change_review: bool = True) -> None:
         for folder, plan in ((self.unit, "alpha"), (self.other, "beta")):
             (folder / "docs/plans").mkdir(parents=True, exist_ok=True)
             _ = (folder / ".unit.toml").write_text(
@@ -520,7 +522,9 @@ class MergeCheckpointFixture(unittest.TestCase):
             "# Production — example", "", "## Production Context", "",
             f"- **Repository:** `{self.checkout}`",
             "- **Merge branch:** `production`",
-            *([f"- **Change review:** `{change_review}`"] if change_review else []),
+            # List 2607: a main push of a change for an item needs a change list, so a fixture production has one.
+            # A line with no path finds the list from the fixture showrunner.
+            *(["- **Change review:**" + (f" `{change_review}`" if change_review else "")] if with_change_review else []),
             "- **Showrunner session:** test-showrunner",
             "- **User zone:** America/Los_Angeles",
         ]
@@ -809,6 +813,20 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.assertEqual(self.events("checkpoint-test"), [])
         self.assertEqual(self.events("review_regime.py"), [])
         self.assertIn("send alpha:", result.process.stdout)
+
+    def assert_entries_added(self, review: Path, *merges: str) -> None:
+        """List 2607: To review holds exactly one record entry for each delivery record of the merges."""
+        from scripts.production import delivery_store
+
+        # The children write the records and lists under the fixture environment, never the live state.
+        with mock.patch.dict(os.environ, self.env):
+            expected = [(record.item, merge) for merge in merges for record in delivery_store.records_for_merge(merge)]
+            keys = change_review.entry_keys()
+        self.assertTrue(expected, "each merge has a delivery record")
+        rows = change_review.pending(review) if review.exists() else []
+        self.assertEqual(len(rows), len(expected), rows)
+        self.assertTrue(all(change_review.record_entry(row.get(change_review.CHECK, "")) for row in rows), rows)
+        self.assertEqual([pair for pair in expected if not change_review.entry_added(keys, *pair)], [])
 
     def receipts(self) -> list[dict[str, object]]:
         path = self.root / "history" / "merge_receipts.jsonl"

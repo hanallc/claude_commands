@@ -313,6 +313,41 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(holds.active_bodies("/list"), ())
         self.assertEqual(holds.result(hold_id, wait=0), send_hold.failed("The held send failed: Replay connection closed."))
 
+    def test_a_tracked_replay_result_waits_until_its_handler_exits(self) -> None:
+        # List 2628: a page read after the result found the card still hidden by the exiting handler.
+        answered, finish = threading.Event(), threading.Event()
+        handlers: list[threading.Thread] = []
+        accepted: list[bool] = []
+
+        def replay(path: str, headers: Mapping[str, str], _body: bytes) -> HeldResponse:
+            def handle() -> None:
+                with holds.replay_handler(headers[send_hold.REPLAY_PROOF_HEADER]) as claimed:
+                    accepted.append(claimed)
+                    answered.set()
+                    # The handler has answered and exits only when the fixture lets it.
+                    _ = finish.wait(5)
+
+            handler = threading.Thread(target=handle)
+            handlers.append(handler)
+            handler.start()
+            self.assertTrue(answered.wait(5), path)
+            return OK
+
+        holds = Holds(self.folder, replay, tracked_paths=frozenset(("/images",)))
+        hold_id = holds.hold("/images", {}, b"approved", 60)["hold"]
+        try:
+            self.assertTrue(holds.send_now(hold_id))
+            self.assertTrue(answered.wait(5))
+            self.assertIs(holds.result(hold_id, wait=0.2), HoldState.PENDING)
+            self.assertEqual(holds.active_bodies("/images"), (b"approved",))
+        finally:
+            finish.set()
+        self.assertEqual(holds.result(hold_id, wait=5), OK)
+        self.assertEqual(holds.active_bodies("/images"), ())
+        self.assertEqual(accepted, [True])
+        for handler in handlers:
+            handler.join(5)
+
     def test_a_restart_sends_each_held_send_and_deletes_old_results(self) -> None:
         before = Holds(self.folder, Replays())
         waiting = before.hold("/review", {}, b"words", 60)["hold"]
