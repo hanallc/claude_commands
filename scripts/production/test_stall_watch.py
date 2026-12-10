@@ -538,7 +538,7 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
 threshold_percent=1
 # range: 0..
 stall_minutes={stall_minutes}
-faults_to=natedev
+faults_to=showrunner-faults
 always=natedev
 """))
         for session, units in runners.items():

@@ -52,7 +52,7 @@ models_registry_text() {
 }
 
 models_launch_configuration() {
-    _models_registry_parse --launch || return 1
+    _models_registry_parse --launch --no-role-projection || return 1
     export MODELS_LAUNCH_CONFIGURATION MODELS_CONFIG_FILE="$MODELS_REGISTRY_PATH"
 }
 
@@ -69,7 +69,7 @@ _models_registry_scope() {
     local mode="$1"
     shift
     local _models_table_file MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_BASE MODELS_REGISTRY_PATH
-    local _models_frozen_catalog=0
+    local _models_frozen_catalog=0 _models_approved_role_form=0
     local -a _models_table_sections=() _models_table_keys=() _models_table_values=()
     local -a _models_legacy_tasks=() _models_role_keys=()
     if [[ "$mode" == --profile-launch ]]; then
@@ -250,13 +250,15 @@ from pathlib import Path
 with open(sys.argv[1]) as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
 from scripts.lib.registry_rows import RowChange, replay, replay_role_edits
+from scripts.lib.models_registry import role_profile_changes
 
 path = Path(sys.argv[2])
 section = sys.argv[4]
 changes = [RowChange(section, line.partition("=")[0], line if "=" in line else "")
            for line in sys.argv[3].splitlines()]
 before = path.read_text(encoding="utf-8")
-after = replay_role_edits(before, changes) if section == "roles" else replay(before, changes, False)
+after = (replay_role_edits(before, role_profile_changes(before, changes)) if section == "roles"
+         else replay(before, changes, False))
 path.write_text(after, encoding="utf-8")
 PYTHON
     then
@@ -266,7 +268,22 @@ PYTHON
 }
 
 _agents_migrated_production() {
-    [[ "$1" == production ]] && _models_config_roles_configured && ! _models_config_has_section production.claude
+    [[ "$1" == production ]] && _models_config_roles_configured || return 1
+    if [[ "${_models_approved_role_form:-0}" == 1 ]]; then
+        [[ "${2:-}" != showrunner ]] ||
+            { [[ -z "${3:-}" ]] && ! _models_registry_has_key production.codex showrunner; }
+    else
+        ! _models_config_has_section production.claude
+    fi
+}
+
+_approved_role_display_key() {
+    local key="$1"
+    if [[ "${_models_approved_role_form:-0}" == 1 ]]; then
+        key="${key%.model}"
+        case "$key" in reviewer|reviewer.*) key="design_reviewer${key#reviewer}" ;; esac
+    fi
+    printf '%s' "$key"
 }
 
 # Keep the active pair for its family. Family switches keep roles without a target pair.
@@ -284,19 +301,19 @@ _agents_role_profile_edits() {
         [[ -z "$only" || "$fn" == "$only" ]] || continue
         key="${_models_role_keys[index]}"
         _models_registry_command role-profile --task "$task" --registry "$MODELS_REGISTRY_PATH" || return 1
-        if _agents_migrated_production "$fn"; then
+        if _agents_migrated_production "$fn" "${task#*.}" "${only:+$agent}"; then
             if [[ -n "$only" && -n "$agent" && "$family" == codex ]]; then
                 _agents_pinned_error "$fn" claude
                 return 1
             fi
             if [[ -z "$only" || "$family" == codex ]]; then
                 if [[ -z "$agent" && -n "$_role_profile_family" && "$family" != "$_role_profile_family" ]]; then
-                    AGENT_KEPT_ROLE_NOTICES+="# kept [roles] $key on $_role_profile_family: production starts on claude"$'\n'
+                    AGENT_KEPT_ROLE_NOTICES+="# kept [roles] $(_approved_role_display_key "$key") on $_role_profile_family: production starts on claude"$'\n'
                 fi
                 continue
             fi
         fi
-        if [[ -z "$only" && -n "$agent" && "$fn" == design_roles ]] \
+        if [[ "${_models_approved_role_form:-0}" == 0 && -z "$only" && -n "$agent" && "$fn" == design_roles ]] \
             && ! _models_config_has_section "$fn.claude" && ! _models_config_has_section "$fn.codex"; then
             continue
         fi
@@ -310,7 +327,7 @@ _agents_role_profile_edits() {
         if [[ "$family" != "$_role_profile_family" ]]; then
             target_pair="$(_models_registry_get "$fn.$family" "${task#*.}")"
             if [[ -z "$target_pair" && -z "$agent" ]]; then
-                AGENT_KEPT_ROLE_NOTICES+="# kept [roles] $key on $_role_profile_family: no $family pair for $task"$'\n'
+                AGENT_KEPT_ROLE_NOTICES+="# kept [roles] $(_approved_role_display_key "$key") on $_role_profile_family: no $family pair for $task"$'\n'
                 continue
             fi
             pair="${target_pair:-$pair}"
@@ -332,7 +349,8 @@ _agents_shadowed_tasks() {
     local planned=$'\n'"${1:-}"$'\n' index key
     for index in "${!_models_role_keys[@]}"; do
         key="${_models_role_keys[index]}"
-        if [[ "$planned" == *$'\n'"$key="* ]] || _models_registry_has_key roles "$key"; then
+        if [[ "$planned" == *$'\n'"$key="* ]] || _models_registry_has_key roles "$key" ||
+            { [[ "$key" == worker.* && "${_models_approved_role_form:-0}" == 1 ]] && _models_registry_has_key roles worker.model; }; then
             printf ' %s' "${_models_legacy_tasks[index]}"
         fi
     done
@@ -353,6 +371,11 @@ _agents_role_only_functions() {
         fi
         covered_roles+="$key "
     done <<< "$covered_rows"
+    if [[ "${_models_approved_role_form:-0}" == 1 && "$covered_roles" == *" worker.model "* ]]; then
+        for key in "${_models_role_keys[@]}"; do
+            [[ "$key" != worker.* ]] || covered_roles+="$key "
+        done
+    fi
     for index in "${!_models_role_keys[@]}"; do
         task="${_models_legacy_tasks[index]}"
         fn="${task%%.*}"
@@ -496,7 +519,7 @@ _agents_pinned_family() {
 
 _agents_pinned_family_from_table() {
     local function="$1" family found=""
-    if [[ "$function" == production ]] && _models_config_has_section production.claude; then
+    if [[ "$function" == production && "${_models_approved_role_form:-0}" == 0 ]] && _models_config_has_section production.claude; then
         printf '%s' claude
         return 0
     fi
@@ -820,7 +843,7 @@ _agents_resolve_in_family_from_table() {
         _agents_resolve_pair "$task" "$family" "$pair"
         return $?
     fi
-    if [[ "$family" == codex ]] && _agents_migrated_production "$function"; then
+    if [[ "$family" == codex ]] && _agents_migrated_production "$function" "$subtask"; then
         _agents_pinned_error "$function" claude
         return 1
     fi
@@ -1152,10 +1175,13 @@ _agents_list_function_from_table() {
         _models_config_has_section "$function.$family" || continue
         while IFS= read -r line; do
             subtask="${line%%=*}"
-            if [[ "$role_tasks" == *" $function.$subtask "* ]]; then
+            if [[ "$role_tasks" == *" $function.$subtask "* && "${_models_approved_role_form:-0}" == 0 ]]; then
                 continue
             fi
             row_family="$(_agents_active_family "$function" "$subtask")" || row_family=""
+            if [[ "$role_tasks" == *" $function.$subtask "* && "$row_family" == "$family" ]]; then
+                continue
+            fi
             [[ -n "$active" || -n "$row_family" ]] || continue
             models_config_trim "${line#*=}" pair
             model="${pair%%:*}"
@@ -1205,6 +1231,23 @@ _agents_list_function_from_table() {
 
 agents_set_assignment() { models_registry_edit _agents_set_assignment "$@"; }
 
+_agents_set_worker_default_family() {
+    local family="$1" candidate _role_profile_family _role_profile_pair _role_profile_active_family
+    local _role_profile_task _role_profile_key _role_profile_tier
+    _models_registry_command role-profile --registry "$MODELS_REGISTRY_PATH" --task direct.impl \
+        --role-key worker.model --role-default-key worker.implement.model --family "$family" || return 1
+    if [[ -z "$_role_profile_family" ]]; then
+        printf '# kept [roles] worker on %s: no %s pair for direct.impl\n' "$_role_profile_active_family" "$family"
+        return 0
+    fi
+    _agents_validate_pair direct.impl "$family" "${_role_profile_pair%:}" || return 1
+    [[ "$_role_profile_pair" == *:* ]] || _role_profile_pair+=:
+    candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")" || return 1
+    models_registry_text > "$candidate"
+    _models_apply_role_edits "$candidate" "worker.model=$family:$_role_profile_pair" || return $?
+    models_registry_store "$candidate" "set direct assignment to $family"
+}
+
 _agents_set_assignment() {
     local function="$1" family="$2" section line subtask pair tmp_file allowed_families pinned
     local role_edits="" role_only shadowed=" "
@@ -1213,6 +1256,15 @@ _agents_set_assignment() {
     if [[ -z "$function" || "$function" == *.* ]]; then
         echo "ERROR: assignment function must be one segment; got '$function'." >&2
         return 1
+    fi
+    if [[ "$function" == cli && "${3:-}" == --include-roles && "${_models_approved_role_form:-0}" == 1 ]]; then
+        _models_cli_edit cli-save set "/default_models cli $family" tool-families "$family"
+        return $?
+    fi
+    if [[ "$function" == direct && "${4:-}" == --worker-default && "${_models_approved_role_form:-0}" == 1 ]] \
+        && _models_registry_has_key roles worker.model; then
+        _agents_set_worker_default_family "$family"
+        return $?
     fi
     pinned="$(_agents_pinned_family "$function")"
     if [[ "${3:-}" == --include-roles ]] && _models_config_has_section "$family.agents"; then
@@ -1350,6 +1402,7 @@ _agents_set_all_assignments() {
         done < <(_models_config_section_values "$section")
         if [[ "$fn" == cli && "${2:-}" == --include-roles ]] && _models_config_roles_configured; then
             cli_changes=(family-sweep "$family")
+            [[ "${_models_approved_role_form:-0}" == 0 ]] || cli_changes=(tool-families "$family")
         fi
     done < <(_agents_operator_assignment_rows "${2:-}")
 
@@ -1465,7 +1518,11 @@ _agents_set_model() {
         rows="$(_models_config_section_values "$section")" || return 1
         if [[ "$fn" == cli ]] && _models_config_roles_configured; then
             cli_family="$family"
-            cli_changes+=(family-sweep "$family")
+            if [[ "${_models_approved_role_form:-0}" == 1 ]]; then
+                cli_changes+=(tool-families "$family")
+            else
+                cli_changes+=(family-sweep "$family")
+            fi
         fi
         while IFS= read -r row; do
             [[ -n "$row" ]] || continue

@@ -73,6 +73,7 @@ from scripts.production import staff, worker_admission
 
 if TYPE_CHECKING:
     from scripts.accounts.session_state import RunEvidence
+    from scripts.build_queue.admission_records import ItemPayload, ItemRecord
     from scripts.herdr import worker_panes
     from scripts.message import send
 
@@ -142,6 +143,17 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     push_alert_reported_causes: list[str]
     push_alert_failed_sends: int | Literal["exhausted"]
     copies_source_released: Literal[True]
+    item: ItemPayload
+
+
+def _recorded_item(raw: object) -> ItemRecord:
+    from scripts.build_queue.admission_records import ItemRecord
+
+    match raw:
+        case {"item": str(item), "source": str(source)}:
+            return ItemRecord.from_source(item or "MISSING", source)
+        case _:
+            raise ValueError("A detached run item must contain its item and source.")
 
 
 def _valid_delivery_fields(fields: Mapping[str, object]) -> bool:
@@ -170,7 +182,10 @@ def _read_record_if_present(path: Path) -> RunRecord | None:
         return None
     if not _valid_delivery_fields(record):
         raise SystemExit(f"detached_runs: {path} has invalid delivery fields")
-    return cast(RunRecord, record)
+    run = cast(RunRecord, record)
+    if "item" in run:
+        _ = _recorded_item(run["item"])
+    return run
 
 
 def _read_record(path: Path) -> RunRecord:
@@ -1835,7 +1850,8 @@ def _run_candidates(runs: Path, *, scan_records: bool, slices: Path | None = Non
     return paths
 
 
-def live_twin(runs: Path, identity: staff.StaffId, command: list[str], tree_key: str) -> RunRecord | None:
+def live_twin(runs: Path, identity: staff.StaffId, command: list[str], tree_key: str, *,
+              item: ItemRecord | None = None) -> RunRecord | None:
     """A pending run for the same worker, command, folder and tree key.
     After an interrupt on 2026-10-21, hana_catalyst-inspectors started its lint run three times
     on one tree; each run took memory, the cargo token and build time."""
@@ -1844,6 +1860,7 @@ def live_twin(runs: Path, identity: staff.StaffId, command: list[str], tree_key:
     for path in _run_record_paths(runs):
         raw = worker_lifecycle.read_json_object(path)
         if (raw.get("staff_id") == identity and raw.get("command") == command and raw.get("tree_key") == tree_key
+                and (item is None or raw.get("item") in (None, item.payload()))
                 and _command_can_still_run(path, raw)):
             return cast(RunRecord, cast(object, raw))
     return None
@@ -2829,6 +2846,41 @@ def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str,
         os.close(read_fd)
 
 
+def _build_item(value: str | None, command: list[str], kind: DetachedRunKind, run: Path) -> ItemRecord | None:
+    from scripts.lib.build_steps import StepJob, VerifyCommand, build_call_arguments, command_job, verify_command
+
+    program = parse_command_program(command)
+    name, arguments = ("", ()) if isinstance(program, OtherCommand) else program
+    if (value is None and kind is not DetachedRunKind.PYTHON_TESTS
+            and name not in {"copies.py", "verify.sh", "unittest.py", "pytest.py", "pytest", "basedpyright"}
+            and not isinstance(command_job(command), StepJob) and not build_call_arguments(command)):
+        return None
+
+    from scripts.copies import copies
+
+    if name == "copies.py" and next(iter(arguments), "") in {"run", "gate-step", "basedpyright"}:
+        options = copies.parse_copy_arguments(list(arguments))
+        inner, _ = copies.supervised_command(options.command)
+        if options.action == "basedpyright":
+            from scripts.lib.build_steps import type_check_command
+
+            inner = list(type_check_command(options.branch, options.production))
+        value = options.item if options.item is not None else value
+        item_run = None if options.owner else run
+        if isinstance(verification := verify_command(inner), VerifyCommand):
+            value, item_run = copies.verify_item_options(verification.arguments, value, item_run)
+        source = Path(options.repo).expanduser() if options.repo else None
+        revision = "HEAD" if options.action == "gate-step" else options.commit
+        return copies.resolve_item(value, inner, owner=options.owner, run=item_run,
+                                   merge_source=source, commit=revision, merge=options.merge or "")
+    if value is None and name == "copies.py":
+        return None
+    if name == "verify.sh":
+        value, verify_run = copies.verify_item_options(arguments, value, run)
+        return copies.resolve_item(value, command, run=verify_run)
+    return copies.resolve_item(value, command, run=run)
+
+
 def command_start(args: argparse.Namespace) -> int:
     command = [str(part) for part in cast(list[object], getattr(args, "command", []) or [])]
     if command and command[0] == "--":
@@ -2875,6 +2927,13 @@ def command_start(args: argparse.Namespace) -> int:
     session_dir = str(Path(session_dir).resolve())
     label = str(getattr(args, "label", "") or "") or " ".join(command)
     kind = cast(DetachedRunKind, args.kind)
+    from scripts.build_queue.admission_records import CopyError
+
+    try:
+        item = _build_item(cast(str | None, getattr(args, "item", None)), command, kind, Path(session_dir))
+    except CopyError as error:
+        print(f"detached_runs: {error}", file=sys.stderr)
+        return 2
     done_file = str(getattr(args, "done_message_file", "") or "")
     director_dir = str(getattr(args, "director_dir", "") or "") or session_dir
     runs = _runs_dir(session_dir).resolve()
@@ -2910,7 +2969,7 @@ def command_start(args: argparse.Namespace) -> int:
                 print(f"detached_runs: {session_dir}: {refusal}", file=sys.stderr)
                 return 2
             reaped = _reap_orphans_locked(runs)
-            if twin := live_twin(runs, identity, command, tree_key):
+            if twin := live_twin(runs, identity, command, tree_key, item=item):
                 started = time.strftime("%H:%M:%S", time.localtime(twin["started_at"]))
                 print(f"run {twin['run_id']} is already running for {name} on these files (started {started}, "
                       + f"log {twin['log']}); started nothing; its result arrives as your next message")
@@ -2943,6 +3002,8 @@ def command_start(args: argparse.Namespace) -> int:
                 "log": str(log_path), "started_at": time.time(), "pid": 0,
                 "director_dir": director_dir, "done_message_file": done_file, "tree_key": tree_key,
             }
+            if item is not None:
+                record["item"] = item.payload()
             from scripts.direct import progress_history
 
             if isinstance(target, DirectorCaller):
@@ -4518,6 +4579,10 @@ def _supervise(record_path: Path, record: RunRecord, command: list[str]) -> int:
         "UNIT_DETACHED_RECORD": str(record_path.resolve()),
         "BUILDLOG_OWNER_STAFF_ID": record["staff_id"],
     })
+    if "item" in record:
+        from scripts.copies.copies import item_environment
+
+        environment.update(item_environment(_recorded_item(record["item"])))
     log = Path(record["log"])
     try:
         kind = DetachedRunKind(record.get("kind", DetachedRunKind.DETECT))
@@ -4792,6 +4857,7 @@ def main(argv: list[str] | None = None) -> int:
     _ = start.add_argument("--director-dir", default="", help="the run folder whose director hears results")
     _ = start.add_argument("--label", default="")
     _ = start.add_argument("--kind", type=DetachedRunKind, choices=list(DetachedRunKind), default=DetachedRunKind.DETECT)
+    _ = start.add_argument("--item", metavar="LNNNN")
     _ = start.add_argument("--done-message-file", default="")
     _ = start.add_argument("--session-call", type=int, default=0,
                            help="a Claude call detaches only when its session typed it; else exit 3 (run attached)")
