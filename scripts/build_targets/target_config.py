@@ -457,6 +457,12 @@ def pinned_target_names(configuration: conf.ConfigRead) -> tuple[str, ...]:
     return tuple(name for item in pinned.split(",") if (name := item.strip()))
 
 
+def machine_names(configuration: conf.ConfigRead) -> tuple[str, ...]:
+    """Every machine a producer can pin a run to: the registered targets and the pinned-only targets (List 2602)."""
+    names = _registry_value(configuration, "targets", _target_names, RegistryRead.REQUIRE_SETTINGS_FILES)
+    return tuple(dict.fromkeys((*names, *pinned_target_names(configuration))))
+
+
 def read_targets(path: Path | None = None, *, selected: str = "", target_name: str = "",
                  purpose: RegistryRead = RegistryRead.REQUIRE_SETTINGS_FILES,
                  configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT

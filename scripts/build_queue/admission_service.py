@@ -9955,7 +9955,7 @@ done
         if isinstance(role, named_machines.NotProducer):
             return wire.Refused(f"only a producer can give a machine permission; the caller is {role.reason}")
         try:
-            machines = (named_machines.LOCAL_MACHINE, *target_config.pinned_target_names(target_config.read_registry()))
+            machines = target_config.machine_names(target_config.read_registry())
         except target_config.ConfigError as error:
             return wire.Refused(f"the build targets cannot be read, so no permission was given: {error}")
         if machine not in machines:
