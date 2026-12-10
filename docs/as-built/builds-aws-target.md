@@ -546,6 +546,7 @@ A confirmed Spot interruption before a final result starts another cloud attempt
 A lost box or a result with the wrong attempt, commit, or tree uses the same retry budget.
 A result transfer fault or a deadline without a complete result uses the same retry budget.
 After the guest test deadline, the controller allows `result_margin_s` for the final log and result.
+The guest logs whether the request lifetime or the history limit stopped its tests.
 At box expiry, the controller checks once for a final result before it records machine loss.
 A post-launch progress write fault uses the same retry budget.
 `spot_interruption_retries=2` permits two retries, which can reach another zone and then another region.
@@ -554,6 +555,10 @@ The route keeps its cloud slot across retries.
 The route saves the interruption count and the next choice in the claim state before each retry.
 Resume restores both values under the same claim.
 A resume can use an unused retry after the ledger confirms the end of the previous box.
+Both parts of a split share the retry limits of one gate.
+The worker records a replacement send before it calls AWS.
+The send uses a retry even if the reply times out.
+A retry starts after the ledger confirms the end of the box it replaces.
 A new AWS assignment gets its own retry budget.
 Each retry gets a new attempt ID and passes the existing spend and attempt checks.
 The worker confirms cleanup of the previous box and reservation before the retry.
@@ -629,6 +634,21 @@ Reconciliation and the expiry sweep retain their existing end times.
 Results include `kernel_boot_at` from `/proc/stat` and `user_data_started_at` from the first user data command.
 Each timestamp is a UTC epoch time from the box.
 Results include `instance_running_at` when a cached instance identity document supplies `pendingTime`.
+At boot, the box log records the first CPU model, microcode and MHz values from `/proc/cpuinfo`.
+It records the kernel release and command line.
+It replaces command line tokens that contain an AMI ID, instance ID, or 12-digit number with `<id>`.
+It reads the instance life cycle, instance type, and availability zone ID in the background with IMDSv2.
+It records the first 12 hexadecimal characters of the AMI ID's SHA-256 hash.
+The guest times a fixed CPU workload on one core, then on all available cores at once.
+It runs the workload after the tools are ready and before it starts the metadata reads or copies the source.
+Periodic log uploads start after the first boot log upload, before tool preparation.
+The boot log records the cpufreq driver and governor, the cpuidle driver and states, and the CPU vulnerability status.
+It also records the transparent huge page settings for enablement and defragmentation.
+At boot and after tests, the log records the aggregate CPU counters in kernel ticks and the total swap in KiB.
+The guest takes the final sample before it waits for the metadata reads.
+The existing final upload carries the sample.
+If the supervisor omits the final sample, the bootstrap or boot shell records it locally with `supervisor=unavailable`.
+A failed read records `unavailable` for that value.
 For a public clone, the result records the start and end of each source step that runs.
 The steps use the prefixes `source_clone`, `source_bundle_get`, `source_bundle_fetch`, `source_checkout`, and `source_tree_check`.
 The result also records `result_summary`, `log_collection`, and `log_put` start and end times for those steps.
@@ -1248,13 +1268,33 @@ The worker checks request expiry before and after each test history read.
 It checks expiry before it reads startup history.
 If an append interrupts the read after the journal bytes match, startup timing keeps the last validated snapshot.
 Startup timing skips damaged rows. Spending checks still require valid rows.
-Before each launch send, it reserves the expected test time, measured startup time, AWS call timeout, and `result_margin_s`.
-The expected test time is the history stop limit divided by `gate_time_limit_factor`.
+Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
+For each module, admission uses its slowest recent pass at the candidate vCPU count.
+The estimate uses the larger of the longest module time and the sum of module times divided by the vCPU count.
+The worker increases this estimate by `estimate_headroom_percent` for one box and for each split part.
+The default is 25%.
+Set the value to 0 to keep the previous estimate.
+Admission keeps each known module time when other modules have no measured pass.
+It estimates each missing time from its share of the previous admission estimate, when available.
+The previous estimate uses the history stop limit divided by `gate_time_limit_factor`.
 The worker omits startup time when startup history is missing.
-It skips the reserve check when test history has no limit.
+It skips the reserve check when neither estimate is available.
 A variant that passes the median check can still need more time than the request has left.
 The worker skips that variant and checks the next one.
-If the request expires or no variant fits the time left, it returns `The gate request expired before launch`.
+If no single box fits, the caller can split an initial request with at least two modules.
+The worker balances the two parts with the same module times it uses for admission.
+It checks both parts against a fresh launch budget and saves the lists before either part starts.
+It runs each part on a separate box in order under the same assignment.
+Each part has its own request lifetime and checks its own launch budget.
+If the pass with headroom ends because no plan fits in time, the worker repeats placement without headroom.
+A capacity or API refusal in the first pass prevents the second pass.
+If neither plan fits without headroom, the worker logs the fallback and uses the previous admission check.
+The caller joins both results and reports each box and test time.
+One red part makes the joined result red.
+If a guest error ends a part, the caller marks the split plan complete and returns a red result.
+An identical request then starts a new plan and runs both parts again.
+The joined record keeps all module times and omits the vCPU count for single-box timing.
+If a request cannot start or split within the time budget, the worker returns `The gate request expired before launch`.
 If an earlier send is uncertain, it keeps the booking for reconciliation.
 The worker chooses the cheapest live Spot offer that fits the lane cap and has quota room.
 List order breaks an exact price tie.
@@ -1294,12 +1334,19 @@ Missing or stale prices follow fresh prices.
 `capacity_cooldown_seconds=1800` sets the cooldown for placement evidence.
 The launch worker ranks fresh offers by price and skips offers that this launch already tried.
 `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow` affect one region, type, and zone.
-Placement reports AWS unavailable while every deployed variant with current Spot quota room has a zone refusal in its cooldown window.
-The window includes the recorded refusal time through that time plus `capacity_cooldown_seconds`.
+The worker records one cooldown per attempt when EC2 reports a Spot stop code.
+During polling, the worker uses the first Spot stop code that EC2 reports.
+Resumed batch cleanup also uses the Spot stop code in the saved booking.
+The worker logs a cooldown write failure and continues to check the result file.
+A notice in the box log can start a retry before EC2 reports the stop.
+New launches skip all machine types in that zone during the cooldown.
+Each retry checks the current cooldown for unused variants in the saved list.
+Placement reports AWS unavailable while every deployed variant with current Spot quota room is in a zone cooldown.
+The window starts at the recorded refusal or interruption time and ends after `capacity_cooldown_seconds`.
 Placement reads this evidence from `cloud-gate-launches.jsonl`.
 `MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded` affect all variants in one region and Spot quota class.
 The launch walk skips the remaining variants in that pool after a quota refusal.
-A resumed walk reads the full launch history because workers can append older rows late.
+A resumed walk uses the launch history index because workers can append older rows late.
 It rebuilds its skipped pools from quota refusals for the same attempt.
 A zone refusal advances to the next variant.
 The ledger keeps the latest refusal time for each pool when writes arrive out of order.
@@ -1307,14 +1354,20 @@ The ledger clears the refusal early only when a valid launch reply confirms a re
 The request must use the same pool. The ledger stores refusal times in whole seconds.
 The existing cooldown still applies after token recovery, a retry after an uncertain send, or box termination.
 The worker logs launch evidence before it reads the instance ID.
-Ranking and the AWS page use the spending reader's index of `cloud-gate-launches.jsonl`.
-The single journal cache replaces `cloud-gate-launches.append`.
+Launch ranking and cap pricing read and publish the index of `cloud-gate-launches.jsonl`.
+They read the latest committed version of `cloud-gate-launches.index.sqlite` through SQLite WAL without taking the update lock.
+The updater skips a write if `cloud-gate-launches.index.lock` is busy.
+Reports and the AWS page read the checkpointed database when it is present and valid.
+They read newer rows from the journal and scan the journal if they cannot use the checkpoint.
+Reports and the AWS page never write to the state directory when reading launch history.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
-An unchanged journal needs no row decoding.
-The reader keeps up to 4 KiB from the end of the journal in memory.
-When the same file grows, the reader checks that the old tail ends at a newline and still matches.
-If it matches, the reader decodes only the new rows.
-The reader decodes the full journal if the file did not grow, the file identity changed, or the tail check failed.
+The index stores the file identity, end offset, and the offset and SHA-256 digest of the last complete indexed row.
+When the same file grows, the reader verifies that row before it decodes the new rows.
+The reader reads the source journal after a replacement, truncation, failed match, or index damage.
+Cap pricing defers index updates while it holds `cost-ledger.lock`.
+The same call tries the update after it releases the ledger lock.
+The updater publishes a rebuilt index by switching the link to the new database.
+The launch row records the time for the ranking history read as `read_launch_history` in `local_steps`.
 `launch.json` saves the ranked region, type, subnet, and zone list before the first launch step.
 Resumed launches keep that list and their offset-based ClientToken values.
 Older files with only `variant` retain configured order.

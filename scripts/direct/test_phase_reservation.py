@@ -42,16 +42,10 @@ ACTIVE: dict[str, object] = {"kind": "active", "active_phase_reservation": {
     "reservation_id": "r1", "coordination_run_id": "c1", "phase": "34h", "phase_start_head": "a" * 40}}
 
 
-def record_unit(test: unittest.TestCase, run: Path, home: Path, phase: str, *, name: str = "reservation") -> None:
+def record_unit(test: unittest.TestCase, run: Path, home: Path, phase: str, *,
+                configuration: Path, name: str = "reservation") -> None:
     """Record a private unit and its durable run owner."""
-    from scripts.agents.test_stop_resume import profile_switch_configuration
-
-    config = os.environ.get("CONF_DIR")
-    if config is None:
-        private = run / "config"
-        profile_switch_configuration().copy_to(private)
-        config = str(private)
-    _ = test.enterContext(isolated_staff_file(run / "staff.json", {"CONF_DIR": config}))
+    _ = test.enterContext(isolated_staff_file(run / "staff.json", {"CONF_DIR": str(configuration)}))
     _ = (run / "staff.json").write_text(json.dumps({"schema": 2, "rows": []}))
     owner = fixture_member("showrunner", name="reservation")
     row = fixture_unit_location(owner, name, home)
@@ -170,7 +164,7 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.main = root / "rust" / "fixture"
         _ = self.enterContext(cast(contextlib.AbstractContextManager[object],
                                    mock.patch.dict(os.environ, model_worktree_variables(root, root / "config"))))
-        record_unit(self, self.session, self.first, "1")
+        record_unit(self, self.session, self.first, "1", configuration=root / "config")
 
     def phases(self, worktrees: dict[str, Path]) -> list[phase_reservation.OpenPhase]:
         records = [{"id": name, "instance_id": name, "status": "active"} for name in ("1", "2")]
@@ -492,7 +486,7 @@ class WorktreeAttributionTests(unittest.TestCase):
         for checkout, owner in ((owned, "board"), (ownerless, ""), (foreign, "other")):
             record = worktree_records.read_record(worktree_records.record_file(checkout))
             worktrees.write_record(replace(record, owner=owner))
-        record_unit(self, self.session, owned, "1", name="board")
+        record_unit(self, self.session, owned, "1", configuration=self.case / "config", name="board")
 
         self.assertEqual(self.claim("2", owned), (0, ""))
         self.assertEqual(self.claim("3", ownerless), (0, ""))
@@ -1292,7 +1286,11 @@ class PhaseStateTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.session = Path(folder.name)
         isolate_fixture_git(self, self.session)
-        record_unit(self, self.session, self.session, "34h")
+        from scripts.agents.test_stop_resume import profile_switch_configuration
+
+        configuration = self.session / "config"
+        profile_switch_configuration().copy_to(configuration)
+        record_unit(self, self.session, self.session, "34h", configuration=configuration)
 
     def phase_dir(self) -> Path:
         return phase_reservation.phase_directory(self.session, "34h")
@@ -1487,7 +1485,7 @@ class PhaseRepairTests(unittest.TestCase):
         self.session = self.root / "unit session"
         self.directory = phase_reservation.phase_directory(self.session, "34h")
         self.directory.mkdir(parents=True)
-        record_unit(self, self.session, self.repo, "34h")
+        record_unit(self, self.session, self.repo, "34h", configuration=self.root / "config")
         _ = (self.directory / phase_reservation.BASELINE_FILE).write_text("a" * 40 + "\n")
         binary = self.root / "bin"
         self.environment = {**os.environ, "PATH": str(binary) + os.pathsep + os.environ.get("PATH", ""),

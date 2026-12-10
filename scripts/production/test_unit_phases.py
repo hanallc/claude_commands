@@ -1830,7 +1830,7 @@ class UnitPhasesTests(unittest.TestCase):
                 row: dict[str, object] = {"commit": "b" * 40, "production": "sdlc", "unit": "other", "phase": "delivery",
                     "landed": True, "step": "push", "state": "done", "detail": "", "time": recorded}
                 _ = path.write_text(json.dumps(row) + "\n")
-                self.assertIn("b" * 40, land_runs.last_results())
+                self.assertEqual(land_runs.last_results()["b" * 40]["time"], "")
                 rendered = self.blocks([member], {})
                 self.assertIn(("Now", "Delivery (delivery)",
                     "Checkpoint aaaaaaaaa at time not recorded; not in sdlc's merge line"), detail_rows(rendered, member.name))

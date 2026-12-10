@@ -12,6 +12,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
@@ -21,9 +22,11 @@ import fcntl
 from functools import partial
 from importlib import import_module
 import json
+from math import isfinite
 from pathlib import Path
 import re
 import os
+from statistics import median
 import subprocess
 import sys
 from time import monotonic
@@ -1026,13 +1029,37 @@ def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool 
     return status
 
 
+def report_gate_locks(directory: Path, hours: float, now: float) -> int:
+    from scripts.buildlog.moments import nearest_rank
+
+    by_step: dict[str, list[ledger.GateCostLedgerLock]] = defaultdict(list)
+    for sample in ledger.gate_cost_ledger_locks(directory, now - hours * 3600, now):
+        by_step[sample.step].append(sample)
+    if not by_step:
+        print(f'No cost-ledger lock samples in the last {hours:g} hours.')
+        return 0
+    print(f"{'Step':30} {'Samples':>7} {'Wait median (s)':>15} {'Wait p90 (s)':>12} "
+          + f"{'Hold median (s)':>15} {'Hold p90 (s)':>12}")
+    for step, samples in sorted(by_step.items()):
+        waits = [sample.wait_s for sample in samples]
+        holds = [sample.hold_s for sample in samples]
+        print(f'{step:30} {len(samples):7d} {median(waits):15.6f} {nearest_rank(waits, 90):12.6f} '
+              + f'{median(holds):15.6f} {nearest_rank(holds, 90):12.6f}')
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument('command', choices=('tick', 'snapshot', 'serve', 'open-gates',
-                                                'cpu-gate-image-check', 'cpu-gate-image-preview'))
+                                                'cpu-gate-image-check', 'cpu-gate-image-preview', 'gate-lock-timings'))
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
+    _ = parser.add_argument('--hours', type=float, help='Look back this many hours for gate-lock-timings (default: 24).')
     args = parser.parse_args(namespace=RefreshArguments())
+    if args.command == 'gate-lock-timings':
+        if args.hours <= 0 or not isfinite(args.hours * 3600):
+            parser.error('--hours must be a finite positive number of hours')
+        return report_gate_locks(args.directory, args.hours, time.time())
     if args.command == 'open-gates':
         from scripts.aws_target.open_gates import report
         return report(args.directory, int(time.time()))
@@ -1058,6 +1085,7 @@ class RefreshArguments(argparse.Namespace):
         self.command: str = ''
         self.settings: Path = conf.path('aws_target')
         self.directory: Path = ssh_target_state_directory('aws')
+        self.hours: float = 24
 
 
 if __name__ == '__main__':
