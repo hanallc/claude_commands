@@ -1416,6 +1416,7 @@ The decoder can change the order of set-aside rows in `accounts.py next list`.
 Use `accounts.py next remove profile-moves <key>` to remove a set-aside row.
 Each key is a hash of the row contents.
 Identical rows share a key. Each removal deletes one row.
+The removal also clears one notice marker for that key on the queue host.
 An account move retains its ID if a profile move uses the same ID.
 
 ## Token end dates

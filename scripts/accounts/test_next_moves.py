@@ -244,6 +244,31 @@ class NextMovesTests(unittest.TestCase):
         self.assertNotIn(invalid, stored)
         self.assertIn(later, stored)
 
+    def test_removing_a_set_aside_profile_clears_one_notice_marker(self) -> None:
+        path = next_moves.next_moves_file()
+        path.parent.mkdir(parents=True)
+        invalid = {"kind": "profile", "id": "invalid-profile"}
+        both = json.dumps([invalid, invalid])
+        _ = path.write_text(both, encoding="utf-8")
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(next_moves.read_next_moves(), ())
+        first, second = errors.getvalue().splitlines()
+        self.assertEqual(first, second)
+        key = first.rsplit(" ", 1)[-1].removesuffix(".")
+        notices = path.with_suffix(".profile-notices")
+        self.assertEqual(sorted(item.name for item in notices.iterdir()), [f"{key}-1", f"{key}-2"])
+
+        next_moves.remove_set_aside_profile(key)
+
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), [invalid])
+        self.assertEqual([item.name for item in notices.iterdir()], [f"{key}-1"])
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(next_moves.read_next_moves(), ())
+            self.assertEqual(errors.getvalue(), "")
+            _ = path.write_text(both, encoding="utf-8")
+            self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual(errors.getvalue().splitlines(), [first])
+
     def test_remote_next_list_shows_the_profile_warning_without_recording_a_notice(self) -> None:
         path = next_moves.next_moves_file()
         path.parent.mkdir(parents=True)

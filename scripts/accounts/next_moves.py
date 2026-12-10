@@ -571,8 +571,12 @@ def _set_aside_profile_notice(key: str) -> str:
     return f"next: set aside profile row {key}. Remove it with next remove profile-moves {key}."
 
 
+def _profile_notices_dir() -> Path:
+    return next_moves_file().with_suffix(".profile-notices")
+
+
 def _warn_set_aside_profiles(rows: list[dict[str, object]]) -> None:
-    folder = next_moves_file().with_suffix(".profile-notices")
+    folder = _profile_notices_dir()
     seen: Counter[str] = Counter()
     for row in rows:
         key = _set_aside_profile_key(row)
@@ -927,12 +931,12 @@ def remove_set_aside_profile(key: str) -> None:
         with next_moves_lock():
             queue = _decode_next_moves(read_next_move_log_text())
             rows = queue.unknown_groups.get("profile-moves", [])
-            for index, row in enumerate(rows):
-                if _set_aside_profile_key(row) == key:
-                    del rows[index]
-                    _write_next_move_log(queue)
-                    return
-            raise NextMoveError(f"next: no set-aside profile row with key {key!r}")
+            matches = [index for index, row in enumerate(rows) if _set_aside_profile_key(row) == key]
+            if not matches:
+                raise NextMoveError(f"next: no set-aside profile row with key {key!r}")
+            del rows[matches[0]]
+            (_profile_notices_dir() / f"{key}-{len(matches)}").unlink(missing_ok=True)
+            _write_next_move_log(queue)
     except OSError as error:
         raise NextMoveError(f"next: cannot remove entry: {error}") from error
 
