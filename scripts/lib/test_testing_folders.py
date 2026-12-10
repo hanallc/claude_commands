@@ -16,7 +16,7 @@ import unittest
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib import build_folders, conf, limit_stops, session_folder, showrunner_state, testing_folders, unit_runs
+from scripts.lib import build_folders, conf, limit_stops, session_folder, showrunner_state, testing_marker, testing_folders, unit_runs
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_test_runner,
                                               direct_test_fixture_environment, run_gate_test_fixture,
                                               without_user_test_manager)
@@ -362,10 +362,25 @@ class Child(unittest.TestCase):
         with (self.subTest(config="live build root"), mock.patch.dict(os.environ, {
                   **self.environment(), testing_folders.RUN_FOLDER_ENV: "",
                   build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(live),
-              }), mock.patch.object(build_folders, "_test_run_folder", None),
+              }), mock.patch.object(testing_marker, "_test_run_folder", None),
               mock.patch.object(os, "open", wraps=os.open) as opened):
             with testing_folders.test_run_folder() as path:
                 (path / "build").mkdir()
                 opened.reset_mock()
             self.assertEqual([call.args[0] for call in opened.call_args_list if call.args[0] == live], [])
             self.assertFalse(path.exists())
+
+
+class CopyCommandHoldTests(unittest.TestCase):
+    def test_a_command_with_the_copy_lease_puts_its_test_runs_outside_the_copy(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        checkout = root / "1"
+        checkout.mkdir()
+        lease = (root / "1.lock").open("w")
+        self.addCleanup(lease.close)
+        other = (root / "other.lock").open("w")
+        self.addCleanup(other.close)
+        for value, holds in ((str(lease.fileno()), True), (f"{other.fileno()},{lease.fileno()}", True),
+                             (str(other.fileno()), False), ("", False), ("x", False)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {testing_folders.COPY_COMMAND_LEASE_ENV: value}):
+                self.assertEqual(testing_folders._copy_command_holds(checkout), holds)  # pyright: ignore[reportPrivateUsage]

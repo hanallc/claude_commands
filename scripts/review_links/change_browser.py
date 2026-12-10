@@ -310,7 +310,7 @@ def change_receiver_controls(receivers: Mapping[str, page_frame.SendReceiver]) -
 def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnapshot | None = None, *,
             names: staff_names.StaffNames | None = None) -> str:
     page, row = change.page, change.row
-    shown = change_review.display_id(row, change.tab)
+    shown = change_page.item_number(row) or row.get('Change', '')
     anomaly = f"<p>{html.escape(change.anomaly)}</p>" if change.anomaly else ""
     question = change_page.question_html(change.question, names=names)
     attributes = (f'hidden data-type="changes" data-key="{html.escape(change.key)}" '
@@ -320,7 +320,7 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
         content = f'''<h1>{html.escape(row.get('Change', ''))}</h1>
 <h2>Proof</h2>{change_page.review_html(row.get(change_review.CHECK, ''))}
 {anomaly}{question}<p>{html.escape(page.reason)}</p>
-{change_page.change_details(row, shown)}'''
+{change_page.change_details(row)}'''
     else:
         form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows).replace(
             '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting else ""
@@ -331,7 +331,7 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
 <h2>{'Proof' if row.get(change_review.KIND) == 'Read only' else 'How to check'}</h2>
 {change_page.review_html(row.get(change_review.CHECK, ''))}
 {anomaly}{question}<p role="status" data-save-state hidden></p>{controls}{form}
-{change_page.change_details(row, shown, validating=change.slots.validation_requested)}'''
+{change_page.change_details(row, validating=change.slots.validation_requested)}'''
     return f'<section {attributes}>' + change_page.change_content(row, content) + '</section>'
 
 
@@ -699,7 +699,8 @@ def render_rebuilds() -> bytes:
     completed = need.read_completed_needs(damaged)
     rebuilds = rebuild_list(rebuild_row.read(config), rebuild_row.read_recorded_changes(config), staff.snapshot(),
                             completed, damaged)
-    return change_page.document(REBUILD_STYLE + '<h1 class="page-title">Rebuilds needed</h1>' + rebuilds, "Rebuilds needed")
+    return page_frame.complete_detail(change_page.document(
+        REBUILD_STYLE + '<h1 class="page-title">Rebuilds needed</h1>' + rebuilds, "Rebuilds needed"))
 
 
 def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
@@ -738,7 +739,7 @@ def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
                + '<p hidden data-empty></p><div class="navigation"><button type="button" data-next hidden>Skip for now</button></div>'
                + '<noscript>Enable JavaScript to review items and use Skip for now.</noscript></div>'
                + '<script>const initial=' + json.dumps(browser.initial).replace('<', '\\u003c') + ';' + SCRIPT + '</script>')
-    return page_frame.rendered(change_page.document(content, change_page.TITLES[kind]), started, read_at)
+    return page_frame.complete_detail(page_frame.rendered(change_page.document(content, change_page.TITLES[kind]), started, read_at))
 
 
 PAGE_STYLE = """<style>[hidden]{display:none!important}
@@ -1154,7 +1155,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
     return change_page.MessageDelivery(page, page.rows[0], (recipient,), message, attempt, (question.owner,)), answer
 
 
-SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
           + page_frame.HELD_SEND_SCRIPT) + r'''
 let content=document.querySelector('[data-review-content]');
 const motion=createCardMotion(()=>content);
@@ -1183,7 +1184,7 @@ function bindReceivers(row,form){
 async function refreshReceivers(row,form){
  const response=await fetch(location.href,{cache:'no-store'});
  if(!response.ok) return;
- const page=new DOMParser().parseFromString(await response.text(),'text/html');
+ const page=new DOMParser().parseFromString(await readCompleteDetail(response),'text/html');
  const fresh=page.querySelector('section[data-key="'+CSS.escape(row.dataset.key)+'"]');
  const freshForm=fresh?.querySelector('form');
  if(!freshForm || !form.isConnected) return;
@@ -1395,7 +1396,7 @@ async function refreshPage(supersede=false,current=()=>true,pauseForTyping=()=>{
  try{
   const response=await fetch(location.href,{cache:'no-store'});
   if(!response.ok) throw new Error('HTTP '+response.status);
-  const markup=await response.text();
+  const markup=await readCompleteDetail(response,'The page has no review list.');
   const pause=pauseForTyping();
   if(pause) await pause;
   if(!current()) return;

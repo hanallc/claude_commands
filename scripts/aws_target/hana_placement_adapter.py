@@ -373,12 +373,12 @@ def hana_claim_refusal(claim_jobs: Sequence[str], *, gpu_tests: bool) -> str:
     registry = conf.read('build_targets')
     enabled = target_config.target_enabled(registry, 'hana-gpu')
     total_limit = target_config.lane_count(target_config.lane_limit(registry, 'hana-gpu', 'hana'))
-    if not enabled or (total_limit is not None and len(claim_jobs) >= total_limit):
+    if not enabled or len(claim_jobs) >= total_limit:
         return placement.HANA_GPU_RUN_LIMIT_WAIT
     if gpu_tests:
         test_limit = target_config.lane_count(target_config.lane_limit(registry, 'hana-gpu', 'hana', gpu_tests=True))
         test_claims = count_hana_gpu_test_claims(claim_jobs)
-        if test_limit is not None and test_claims >= test_limit:
+        if test_claims >= test_limit:
             return HANA_GPU_TEST_LIMIT_WAIT
     return ''
 

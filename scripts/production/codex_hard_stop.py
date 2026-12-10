@@ -10,20 +10,25 @@ import re
 import select
 import signal
 import stat
+import subprocess
 import sys
 import time
+from _thread import start_new_thread
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, closing
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from functools import cache
+from importlib import import_module
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict, cast, final
+from typing import Literal, NotRequired, Protocol, TYPE_CHECKING, TypedDict, cast, final
 from uuid import UUID
 
 from scripts.accounts import refusals
+from scripts.herdr.herdr_types import HerdrFailure
 from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
-from scripts.lib import agent_program, conf, process_start
+from scripts.lib import agent_program, conf, operation_deadline, process_start
 from scripts.lib.mac_process_executable import MacProcessExecutable
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 from scripts.whoami import usage_store
@@ -151,6 +156,13 @@ class HardStopReport:
     failures: tuple[ProcessStopFailure, ...]
     awaiting_exit: tuple[ProcessLifetime, ...] = ()
     unverified: tuple[ProcessStopFailure, ...] = ()
+    deferred: tuple[ProcessLifetime, ...] = ()
+
+    def encode(self) -> str:
+        """Encode the Mac stop report."""
+        fields = asdict(self)
+        del fields["deferred"]
+        return json.dumps(fields)
 
 
 @dataclass(frozen=True)
@@ -472,6 +484,132 @@ AccountCleanupStep = Callable[[tuple[AccountStopProcess, ...]], None]
 AccountSignalStep = Callable[[tuple[ProcessLifetime, ...]], None]
 
 
+if TYPE_CHECKING:
+    from scripts.accounts import moves
+    from scripts.production import staff
+
+
+class AccountStopPolicy(Protocol):
+    def try_quota_member_move(self, owner: staff.StaffOwner, record: staff.StaffSnapshot,
+                              home: Path | ClaudeConfigHome, now: datetime) -> bool: ...
+
+    def quota_stop_account(self, family: AgentKind, home: Path | ClaudeConfigHome, now: datetime) -> str: ...
+
+
+@dataclass(frozen=True)
+class QuotaStopPlan:
+    processes: tuple[AccountStopProcess, ...]
+    signal: Callable[[AccountStopProcess], None]
+    deferred: tuple[ProcessLifetime, ...] = ()
+
+
+NO_RECOVERY_LEADERS: frozenset[ProcessLifetime] = frozenset()
+
+
+def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
+                       processes: tuple[AccountStopProcess, ...], kill: Callable[[AccountStopProcess], None], *,
+                       recovery: frozenset[ProcessLifetime] = NO_RECOVERY_LEADERS) -> QuotaStopPlan:
+    """Select legacy stops first. Recover only the test leaders from that pass."""
+    from scripts.accounts import moves
+    from scripts.agents import remote
+    from scripts.production import staff
+
+    if not processes:
+        return QuotaStopPlan((), kill)
+    try:
+        record = staff.local_snapshot()
+    except staff.StaffAbsent:
+        record = staff.StaffSnapshot(())
+    except (staff.StaffUnreadable, ValueError):
+        return QuotaStopPlan(() if recovery else processes, kill)
+
+    policy = cast(AccountStopPolicy, cast(object, import_module("scripts.accounts.accounts")))
+    owners: dict[ProcessLifetime, staff.StaffOwner | staff.OwnerFenced | staff.OwnerStopped] = {}
+    unowned: dict[ProcessLifetime, str] = {}
+    recovering: set[ProcessLifetime] = set()
+    refused: dict[ProcessLifetime, str] = {}
+
+    @cache
+    def local_host() -> str:
+        return staff.worktree_host(remote.local_machine())
+
+    def read_identity(leader: ProcessLifetime) -> str:
+        if agent == "codex" and isinstance(home, Path):
+            evidence = leader_session(home, leader)
+            return evidence.session if isinstance(evidence, RecordedCodexSession) else ""
+        return staff.runtime_id(leader.pid)
+
+    for leader in dict.fromkeys(process.leader for process in processes if not recovery or process.leader in recovery):
+        try:
+            identity = read_identity(leader)
+        except (OSError, ValueError, staff.StaffRefused, HerdrFailure, subprocess.SubprocessError):
+            continue
+        if not identity:
+            continue
+        owner = staff.resolve_native_owner(record, identity)
+        if isinstance(owner, staff.LegacyOwner):
+            continue
+        if isinstance(owner, (staff.StaffOwner, staff.OwnerFenced, staff.OwnerStopped)):
+            recorded = owner if isinstance(owner, staff.StaffOwner) else owner.owner
+            if recorded.family != agent or recorded.row.kind not in ("producer", "unit", "showrunner", "worker"):
+                continue
+            owners[leader] = owner
+            if (recovery and isinstance(owner, staff.StaffOwner)
+                    and staff.worktree_host(owner.host) == local_host()):
+                try:
+                    if policy.try_quota_member_move(owner, record, home, datetime.now(timezone.utc)):
+                        recovering.add(leader)
+                except (OSError, ValueError, staff.StaffRefused, HerdrFailure, subprocess.SubprocessError) as error:
+                    print(f"quota-alert: {owner.row.name}: account recovery failed: {error}", file=sys.stderr)
+                if leader not in recovering:
+                    # Read authority and quota before the signal callbacks take their locks.
+                    try:
+                        staff.require_current_owner(owner)
+                        if not policy.quota_stop_account(agent, home, datetime.now(timezone.utc)):
+                            refused[leader] = "the account can spend credits or has capacity"
+                    except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+                        refused[leader] = str(error)
+        elif not recovery:
+            unowned[leader] = identity
+
+    @cache
+    def unowned_claim(leader: ProcessLifetime) -> bool | OSError:
+        identity = unowned.get(leader)
+        try:
+            return identity is not None and moves.has_native_group_claim(identity)
+        except OSError as error:
+            return error
+
+    def guarded(process: AccountStopProcess) -> None:
+        leader = process.leader
+        if leader in recovering:
+            raise PermissionError("an account move owns the session")
+        owner = owners.get(leader)
+        if owner is None:
+            claim = unowned_claim(leader)
+            if isinstance(claim, OSError):
+                raise claim
+            if claim:
+                raise PermissionError("an account move owns the session")
+            kill(process)
+            return
+        if not isinstance(owner, staff.StaffOwner) or staff.worktree_host(owner.host) != local_host():
+            raise PermissionError("the current owner is unavailable on this host")
+        if leader in refused:
+            raise PermissionError(refused[leader])
+        try:
+            with moves.claim_lock():
+                if isinstance(moves.member_move_claim(owner.staff_id, owner.native_session), moves.MemberMoveClaim):
+                    raise PermissionError("an account move owns the session")
+                kill(process)
+        except ValueError as error:
+            raise PermissionError(str(error)) from error
+
+    if recovery:
+        return QuotaStopPlan(tuple(process for process in processes if process.leader in owners), guarded)
+    return QuotaStopPlan(tuple(process for process in processes if process.leader not in owners), guarded, tuple(owners))
+
+
 @dataclass(frozen=True)
 class AccountProcessScan:
     matches: tuple[AccountStopProcess, ...]
@@ -636,6 +774,7 @@ def stop_live(home: Path | ClaudeConfigHome, *,
               before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
               after_signals: AccountSignalStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
               mac_authorization: MacStopAuthorization | LocalStop = LocalStop.REQUESTED,
+              recovery: tuple[ProcessLifetime, ...] = (),
               ) -> HardStopReport:
     """Verify account processes, send SIGKILL, and check their exits."""
     if sys.platform == "darwin":
@@ -650,36 +789,60 @@ def stop_live(home: Path | ClaudeConfigHome, *,
     with ExitStack() as pins:
         pinned: dict[AccountStopProcess, int] = {}
         for member in scan.matches:
+            if recovery and member.leader not in recovery:
+                continue
             process = member.member.lifetime
             try:
                 pinned[member] = pins.enter_context(pin_process(process))
             except OSError as error:
                 unverified.append(ProcessStopFailure(process.pid, str(error)))
-        if agent == "codex" and pinned and not isinstance(before_signal, StopWithoutCleanup):
-            before_signal(tuple(pinned))
+        def verify_match(member: AccountStopProcess) -> None:
+            if _stop_process(root, member.member.lifetime.pid, account, agent) != member:
+                raise PermissionError("the process no longer matches the account and agent")
+
+        def signal_match(member: AccountStopProcess) -> None:
+            signal.pidfd_send_signal(pinned[member], signal.SIGKILL)
+
+        plan = QuotaStopPlan(tuple(pinned), signal_match)
+        if agent == "codex" and not isinstance(before_signal, StopWithoutCleanup):
+            plan = _owner_stop_signal(home, agent, tuple(pinned), signal_match, recovery=frozenset(recovery))
+        if agent == "codex" and not recovery and plan.processes and not isinstance(before_signal, StopWithoutCleanup):
+            before_signal(plan.processes)
             if _account_directory(home) != account:
                 raise OSError("the account home changed before the stop")
         checked: dict[AccountStopProcess, int] = {}
-        for member, descriptor in pinned.items():
+        for member in plan.processes:
             process = member.member.lifetime
             try:
-                if _stop_process(root, process.pid, account, agent) != member:
-                    raise PermissionError("the process no longer matches the account and agent")
+                verify_match(member)
             except OSError as error:
                 unverified.append(ProcessStopFailure(process.pid, str(error)))
             else:
                 if agent == "claude" and not isinstance(move_guard, StopWithoutMoveGuard) and move_guard(member.member):
                     continue
-                checked[member] = descriptor
+                checked[member] = pinned[member]
         if not checked:
-            if agent == "codex" and pinned and not isinstance(after_signals, StopWithoutCleanup):
+            if agent == "codex" and not recovery and plan.processes and not isinstance(after_signals, StopWithoutCleanup):
                 after_signals(())
-            return HardStopReport((), (), unverified=tuple(unverified))
-        if agent == "claude" and _account_directory(home) != account:
+            return HardStopReport((), (), unverified=tuple(unverified), deferred=plan.deferred)
+        if (agent == "claude" or recovery) and _account_directory(home) != account:
             raise PermissionError("the account home changed during the process check")
 
-        report = _signal_matches(tuple(checked), lambda member: signal.pidfd_send_signal(checked[member], signal.SIGKILL),
-                                 before_signal if agent == "claude" else StopWithoutCleanup.REQUESTED, after_signals)
+        selected = tuple(checked)
+        if agent == "claude" and not isinstance(before_signal, StopWithoutCleanup):
+            plan = _owner_stop_signal(home, agent, selected, signal_match, recovery=frozenset(recovery))
+            selected = plan.processes
+            if recovery:
+                for member in selected:
+                    try:
+                        verify_match(member)
+                    except OSError as error:
+                        unverified.append(ProcessStopFailure(member.member.lifetime.pid, str(error)))
+                        del checked[member]
+                selected = tuple(member for member in selected if member in checked)
+        report = _signal_matches(selected, plan.signal,
+                                 before_signal if agent == "claude" or recovery else StopWithoutCleanup.REQUESTED,
+                                 after_signals)
 
         killed = set(report.killed)
         pending = {fd: member.member.lifetime for member, fd in checked.items() if member.member.lifetime.pid in killed}
@@ -691,7 +854,7 @@ def stop_live(home: Path | ClaudeConfigHome, *,
 
     unconfirmed_pids = {failure.pid for failure in unconfirmed}
     awaiting = tuple(process for process in pending.values() if process.pid in unconfirmed_pids)
-    return HardStopReport(report.killed, (*report.failures, *unconfirmed), awaiting, tuple(unverified))
+    return HardStopReport(report.killed, (*report.failures, *unconfirmed), awaiting, tuple(unverified), plan.deferred)
 
 
 @final
@@ -972,7 +1135,42 @@ def _mac_codex_home(directory: Path | ProcessNotEligible, homes: dict[Path, Acco
     return homes[directory]
 
 
-def _mac_codex_selection(reader: MacProcesses, account: AccountDirectory) -> _MacSelection:
+def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, shutdown: conf.ConfigRead
+                             ) -> moves.ObservedAdmittedMoveClaim | moves.NoAdmittedMemberMove:
+    """Read an admitted claim for this exact leader within its own deadline."""
+    from scripts.accounts import moves
+    from scripts.herdr import herdr
+    from scripts.production import staff
+
+    pid = leader.lifetime.pid
+    try:
+        check_seconds = shutdown.number("mac.codex_claim_check_seconds")
+        with operation_deadline.within(time.monotonic() + check_seconds):
+            if not any(moves.member_move_claim_folder().glob("native-*")):
+                return moves.NoAdmittedMemberMove.NONE
+            if reader.identity(pid) != leader:
+                return moves.NoAdmittedMemberMove.NONE
+            identity = herdr.native_process(pid, "codex").current_identity
+            operation_deadline.check()
+            if not identity:
+                return moves.NoAdmittedMemberMove.NONE
+            try:
+                row = staff.local_snapshot().by_current_session(identity)
+            except (OSError, ValueError, staff.StaffRefused, RecursionError):
+                row = None
+            claim = moves.observe_member_move_claim(row.id, identity) if row is not None else moves.NoAdmittedMemberMove.NONE
+            if isinstance(claim, moves.NoAdmittedMemberMove):
+                claim = moves.observe_native_group_claim(identity)
+            if isinstance(claim, moves.ObservedAdmittedMoveClaim) and reader.identity(pid) == leader:
+                operation_deadline.check()
+                return claim
+    except (OSError, ValueError, staff.StaffRefused, HerdrFailure, subprocess.SubprocessError, RecursionError):
+        pass
+    return moves.NoAdmittedMemberMove.NONE
+
+
+def _mac_codex_selection(reader: MacProcesses, account: AccountDirectory,
+                         start_claim_check: Callable[[MacSignalTarget], None]) -> _MacSelection:
     """Select each process whose own Codex home and nearest Codex ancestor both use the account."""
     rows: dict[int, _MacCodexRow] = {}
     unverified: list[ProcessStopFailure] = []
@@ -990,6 +1188,8 @@ def _mac_codex_selection(reader: MacProcesses, account: AccountDirectory) -> _Ma
             row = _read_mac_process(reader, pid, read_row)
             if not isinstance(row, process_start.Gone):
                 rows[pid] = row
+                if row.home == account and row.process.runs_codex() and not row.process.runs_claude():
+                    start_claim_check(row.target)
         except (OSError, ValueError) as error:
             unverified.append(ProcessStopFailure(pid, str(error)))
     checked: dict[AccountStopProcess, MacSignalTarget] = {}
@@ -1024,12 +1224,29 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
               after_signals: AccountSignalStep | StopWithoutCleanup,
               authorization: MacStopAuthorization | LocalStop) -> HardStopReport:
     account = _account_directory(home)
-    grace = conf.read("shutdown").whole("kill_grace_seconds")
+    shutdown = conf.read("shutdown")
+    grace = shutdown.whole("kill_grace_seconds")
     reader = MacProcesses()
+    claim_checks: dict[ProcessLifetime, moves.ObservedAdmittedMoveClaim] = {}
+
+    def start_claim_check(leader: MacSignalTarget) -> None:
+        def check() -> None:
+            from scripts.accounts import moves
+
+            claim = _observe_mac_codex_claim(reader, leader, shutdown)
+            if isinstance(claim, moves.ObservedAdmittedMoveClaim):
+                claim_checks[leader.lifetime] = claim
+
+        # Submit the check without waiting for the thread to start.
+        try:
+            _ = start_new_thread(check, ())
+        except RuntimeError:
+            return
+
     if agent == "claude":
         selection = _mac_claude_selection(reader, account, move_guard)
     elif isinstance(account, AccountDirectory):
-        selection = _mac_codex_selection(reader, account)
+        selection = _mac_codex_selection(reader, account, start_claim_check)
     else:
         raise ValueError("a Codex stop needs a Codex home")
     checked = selection.checked
@@ -1049,6 +1266,9 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
             selection.verify(match, target, reader.arguments(target.lifetime.pid))
             if isinstance(authorization, MacStopAuthorization):
                 authorization.verify_before_signal()
+            claim = claim_checks.get(match.leader)
+            if claim is not None and claim.still_held():
+                raise PermissionError("an account move owns the session")
             reader.kill(target)
 
         report = _signal_matches(tuple(checked), signal_match, before_signal, after_signals)

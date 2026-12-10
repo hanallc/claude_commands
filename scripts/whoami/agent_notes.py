@@ -57,7 +57,7 @@ from scripts.whoami.agent_accounts import (ClaudeAccountsInUse, ClaudeCreditUsag
                             claude_on_disk, codex_email_on_disk, codex_home_display, codex_homes,
                             codex_report_in_use, live_reports, observe_workers_home as resolve_workers_home, NoWorkersHome)
 from scripts.whoami.quota_alert import (AgentNote, alert, blocked, current_session, refresh, CodexAlertPassReadings,
-                         codex_alert_pass, RefusedAt, RefusalTimeUnknown,
+                         codex_alert_pass, quota_test_role, RefusedAt, RefusalTimeUnknown,
                          StoppedWorker, StoppedWorkerUnknown)
 from scripts.whoami.run_out import (READINGS_LOG, ClaudeCreditSpend, NoClaudeCreditSpend,
                                     claude_credit_spend, decode_claude_spend)
@@ -476,15 +476,7 @@ def urgent_usage_read(notes: list[Note], selection: ClaudeAccountsInUse, workers
                     return True
             except ValueError:
                 pass
-    # A fallback can restore workers as soon as its reset passes.
-    from scripts.whoami import quota_alert
-    try:
-        saved = cast(object, json.loads(quota_alert.STATE.read_text(encoding="utf-8")))
-        return isinstance(saved, dict) and bool(cast(dict[str, object], saved).get("switch"))
-    except FileNotFoundError:
-        return False
-    except (OSError, ValueError):
-        return True
+    return False
 
 
 def claude_note_logins(notes: Iterable[AgentNote]) -> dict[str, str]:
@@ -748,7 +740,8 @@ def main() -> None:
                   refusals.KnownWindow("five_hour") if parsed.window == "five_hour" else refusals.UnknownWindow())
         stopped = (StoppedWorker(*parsed.stopped) if parsed.stopped is not None
                    else StoppedWorkerUnknown())
-        for line in blocked(list(note_file.read_notes()), identity, window=window, refused_at=refused_at, stopped=stopped):
+        result = blocked(list(note_file.read_notes()), identity, window=window, refused_at=refused_at, stopped=stopped)
+        for line in result.lines:
             print(line)
         return
     if sys.argv[1:2] == ["usage-only"]:
@@ -771,12 +764,18 @@ def main() -> None:
     with refusal_watch.session_observation(), herdr.process_snapshot():
         selection = accounts.claude_account_selection()
         workers_home = resolve_workers_home()
-        updated = update_alert_pass(selection, workers_home, force_usage=bool(sys.argv[1:]))
+        manual = bool(quota_test_role())
+        if manual and sys.argv[1:]:
+            updated = update_alert_pass(selection, workers_home, force_usage=True, include_warnings=False)
+        else:
+            updated = update_alert_pass(selection, workers_home, force_usage=bool(sys.argv[1:]))
         for line in updated.messages:
             print(line)
         notes: list[AgentNote] = list(note_file.read_notes())
-        for line in (refresh(notes, current_session(), selection=selection, codex_readings=updated.codex_readings) if sys.argv[1:]
-                     else alert(notes, selection=selection, codex_readings=updated.codex_readings)):
+        lines = (refresh(notes, None if manual else current_session(), selection=selection,
+                         codex_readings=updated.codex_readings) if sys.argv[1:]
+                 else alert(notes, selection=selection, codex_readings=updated.codex_readings))
+        for line in lines:
             print(line)
         try:
             mark_tier(codex_pacer.tick(notes))
@@ -784,7 +783,7 @@ def main() -> None:
             # The pacer must never cost the notes or the alerts; launches fall back to
             # default once its decision is ten minutes old.
             print(f"codex pacer did not run: {error!r}")
-        if not sys.argv[1:]:
+        if not sys.argv[1:] and not manual:
             try:
                 from scripts.accounts import refusal_watch
                 def refresh_refusal_usage() -> None:
