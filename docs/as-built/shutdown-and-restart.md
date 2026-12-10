@@ -494,13 +494,21 @@ If the names and the phone footer exceed the push limit, the message gives a com
 The group and target identify the phone push for repeat suppression.
 `move_alert_repeat_minutes` sets the repeat window to 1,440 minutes by default.
 A standalone resume failure uses a keyed `shutdown.restart_failed` push.
-For a unit under watchdog recovery, the watchdog keeps the pending push with the outage.
-A failed detached start sends the push with its original key.
-A confirmed start clears the pending push.
+Standalone failures, watchdog recovery, and manual retries share one active failure ID per session and account.
+The alert key uses that ID. Once the sender accepts the alert, retries skip delivery even after the repeat window ends.
+The watchdog keeps the ID when it removes the outage.
+The watchdog keeps one notice per failure ID while the outage stays open.
+If recovery finishes and the unit stays down, the watchdog attempts each pending notice and keeps any failed delivery pending.
+The launch observer checks the same process at its `shutdown.stay_seconds` deadline and closes only the ID it captured.
+The move check observes the process for `stay_seconds` from the start of the move check.
+If the process exits early, the ID stays active. If the process start time is unavailable, the check measures the stay from observation.
+A failure after a confirmed stay gets a new ID and can send within the previous alert's repeat window.
+An upgrade starts with an empty failure store if the store does not exist.
+The first retry of a failure that started before the upgrade can send one extra alert.
 Each completed member records its outcome without waiting for other resumes.
 An early exit or failed resume uses the existing showrunner failure report.
 Each detached `stay` command holds a session lock from the start of its check until it closes the log.
-A second `stay` command for the same session writes one line and exits with status zero without checking the session.
+A second `stay` command for the same session can confirm its own failure ID without reporting an early exit.
 
 Retirement, checkout moves, running-session attach, and nix-shell healing use this API.
 Each staff member can hold a set of duties. See `staff-accessors.md` for the duty names.

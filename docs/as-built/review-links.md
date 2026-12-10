@@ -1232,6 +1232,10 @@ If a limit is unusable, Send gets a 503 response and the dialog keeps the draft.
 The console unavailable view omits the owner controls and the dialog.
 
 Review and Accounts reuse gzip bytes for an unchanged page with its current owner control.
+A New item dialog is 700 px wide when space permits and keeps a 16 px margin on narrow screens.
+**Type** shows seven icons in alphabetical order at the left with 8 px gaps.
+Each type name appears in a tooltip on hover and keyboard focus.
+The type name is also the accessible name for its radio button.
 A Bug with a screenshot also includes the viewport.
 A new draft selects the page's default assignee when one is available.
 **Where it goes** shows one arrow from **You** to the assignment.
@@ -1832,11 +1836,14 @@ The other arrows use the column gap without adding to the table width.
 The column gap and arrow scale with the root font size.
 The viewer's sort choice stays through refreshes.
 The Models card below the accounts table uses the same sort controls.
+The card shows one row per model and effort, including workers whose pair comes from launch arguments (List 2408).
 Its role headings use the same colors as role labels in the Accounts table.
 It stores the viewer's sort choice separately and starts in model order.
 The card shows the model ID and its swatch at the start of each consecutive group of that model.
 The model ID and swatch use the theme ink color when no model color is set.
 The two tables have the same total.
+Each total tooltip lists one name per session, including sessions with the same name.
+The designer and reviewer tooltips remain available for verified counts when the Claude session registry is unreadable.
 The Tokens card below Models shows the renewal steps of each token in a closed `details` element.
 Each `details` element carries its token key in `data-token`.
 Before a refresh replaces the view, `keepOpenSteps()` opens the fresh steps of each token that the viewer opened.
