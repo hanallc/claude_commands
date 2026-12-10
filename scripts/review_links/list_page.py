@@ -2970,7 +2970,7 @@ def linked_review_rows(root: Path, members: staff.StaffSnapshot, records: Immedi
         if disk_cache is not None:
             return disk_cache.read(root, members, keys=keys, sources=sources)
         reads = sources if sources is not None else review_items.LinkedReviewSourceStamps()
-        return read_linked_reviews(root, members=members, sources=reads)
+        return read_linked_reviews(root, members=members, sources=reads, keys=keys)
 
     published: ReviewRecords = {} if records is LinkedReviewRead.FROM_DISK else records
     mode = review_page.ListReviewReadMode.FILL_MISSING

@@ -324,7 +324,6 @@ class SnapshotListHandoffs:
     """Keep the inputs for a refresh that reads only List changes."""
     keys: answer_sources.ReviewHandoffKeys
     rows: dict[str, answer_sources.ReviewHandoffRows]
-    numbered_reviews: tuple[ReviewItem, ...]
     investigation_history: review_items.LinkedInvestigationHistory
 
 
@@ -487,6 +486,7 @@ class ReviewSnapshot:
     partial: bool = False
     source_checks: record_store.SourceChecks = record_store.SourceChecks()
     list_handoffs: SnapshotListHandoffs | NoSnapshotListHandoffs = NoSnapshotListHandoffs.UNAVAILABLE
+    numbered_reviews: tuple[ReviewItem, ...] = ()
     list_detail_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
     list_detail_sources: frozenset[Path] = frozenset()
     saved_list_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
@@ -1168,14 +1168,9 @@ def numbered_review(item: ReviewItem) -> bool:
 
 
 def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
-                            sources: ReviewSourceStamps, *,
-                            question_queue: review_items.QuestionQueueCache | review_items.QuestionQueueRead
-                            = review_items.QuestionQueueRead.FROM_DISK) -> SnapshotReviewRecords:
-    """Read the numbered queues once for Review cards and List detail."""
+                            sources: ReviewSourceStamps, *, questions: list[ReviewItem]) -> SnapshotReviewRecords:
+    """Use the prepared Questions for Review cards and List detail."""
     documents = review_items.local_review_documents(members)
-    questions = (question_queue.read(members, documents, zone, sources)
-                 if isinstance(question_queue, review_items.QuestionQueueCache)
-                 else review_items.question_items(members, documents, zone=zone, sources=sources))
     active = review_items.selected_states('active')
     changes = review_items.change_items(root, members, zone=zone, states=active, sources=sources)
     list_publication = ListReviewPublicationInputs.read()
@@ -1364,10 +1359,8 @@ def saved_list_reviews(root: Path, snapshot: ReviewSnapshot, previous: Mapping[L
     # Only a known copy can replace the saved copy before the next complete publication.
     copies: list[ReviewItem] = []
     saved_path = review_items.source_path(saved)
-    numbered = snapshot.list_handoffs
-    known = numbered.numbered_reviews if isinstance(numbered, SnapshotListHandoffs) else ()
     published = snapshot.records.get(saved.key)
-    records = chain(previous.values(), known, (published,) if published is not None else ())
+    records = chain(previous.values(), snapshot.numbered_reviews, (published,) if published is not None else ())
     paths: set[Path] = {saved_path}
     for candidate in records:
         if candidate.key != saved.key:
@@ -1388,11 +1381,22 @@ def saved_list_reviews(root: Path, snapshot: ReviewSnapshot, previous: Mapping[L
     return retained, pick_list_review(copies, members, retained=saved) or saved
 
 
-@record_store.shared_record_folders()
-def build_snapshot(root: Path, *,
-                   question_queue: review_items.QuestionQueueCache | review_items.QuestionQueueRead
-                   = review_items.QuestionQueueRead.FROM_DISK) -> ReviewSnapshot:
-    """Read the stores before publication and retain all request dependencies."""
+@dataclass(frozen=True)
+class PreparedReviewQuestions:
+    """Keep the Questions and the staff and source data from that read."""
+
+    questions: list[ReviewItem]
+    sources: ReviewSourceStamps
+    zone: ZoneInfo
+    actions: for_you.ForYouSnapshot
+    started: float
+    read_at: float
+
+
+def prepare_review_questions(root: Path, *,
+                             question_queue: review_items.QuestionQueueCache | review_items.QuestionQueueRead
+                             = review_items.QuestionQueueRead.FROM_DISK) -> PreparedReviewQuestions:
+    """Read the Question history before starting the snapshot build."""
     started, read_at = time.perf_counter(), time.time()
     folder = root / change_page.CONSOLE_FOLDER
     sources = ReviewSourceStamps(review_save_bug.file_source_failure)
@@ -1401,9 +1405,24 @@ def build_snapshot(root: Path, *,
                     conf.path('user_zone'), conf.path('change_review'), conf.path('console'), conf.path('machines'),
                     conf.path(producer_map.STEM), reply_proofs.folder(), root / settings_page.SETTINGS_FILE))
     zone = user_zone()
-    token,initial = change_browser.browser_manifest(folder)
     sources.extend(for_you.source_paths())
     actions = for_you.read(skipped_action=lambda path, error: sources.skipped(path, '', error))
+    documents = review_items.local_review_documents(actions.members)
+    questions = (question_queue.read(actions.members, documents, zone, sources)
+                 if isinstance(question_queue, review_items.QuestionQueueCache)
+                 else review_items.question_items(actions.members, documents, zone=zone, sources=sources))
+    return PreparedReviewQuestions(questions, sources, zone, actions, started, read_at)
+
+
+@record_store.shared_record_folders()
+def build_snapshot(root: Path, *, prepared: PreparedReviewQuestions | review_items.QuestionQueueRead
+                   = review_items.QuestionQueueRead.FROM_DISK) -> ReviewSnapshot:
+    """Read the remaining stores and retain all request dependencies."""
+    if isinstance(prepared, review_items.QuestionQueueRead):
+        prepared = prepare_review_questions(root)
+    sources, zone, actions, read_at = prepared.sources, prepared.zone, prepared.actions, prepared.read_at
+    folder = root / change_page.CONSOLE_FOLDER
+    token,initial = change_browser.browser_manifest(folder)
     members = actions.members
     names = staff_names.StaffNames(members)
     sources.extend(urgency.state_dir().glob('*.json'))
@@ -1414,13 +1433,13 @@ def build_snapshot(root: Path, *,
     unavailable_cards: set[str] = set()
     status = change_page.DeliveryStatus(root)
     items, numbered_reviews, list_publication = snapshot_review_records(
-        root, members, zone, sources, question_queue=question_queue)
+        root, members, zone, sources, questions=prepared.questions)
     track_list_folders(sources)
     notices_before_handoffs = len(sources.notices)
     keys = answer_sources.ReviewHandoffKeys.from_items(items, sources)
     handoff_rows = keys.read(sources)
     items = answer_sources.project_review_handoffs(items, keys, handoff_rows, zone, members, sources)
-    handoffs = (SnapshotListHandoffs(keys, handoff_rows, numbered_reviews, list_publication.investigation_history)
+    handoffs = (SnapshotListHandoffs(keys, handoff_rows, list_publication.investigation_history)
                 if len(sources.notices) == notices_before_handoffs and len(keys.reports) == len(items)
                 else NoSnapshotListHandoffs.UNAVAILABLE)
     action_folder = ActionStore().folder
@@ -1468,9 +1487,10 @@ def build_snapshot(root: Path, *,
         notices=notices, action_notices=action_notices, unavailable_cards=frozenset(unavailable_cards),
         title_limit=title_limit, undo_enabled=undo_enabled, delivery_window_seconds=delivery_window,
         submission_keys=submission_keys, source_checks=sources.checks(), list_handoffs=handoffs,
+        numbered_reviews=numbered_reviews,
         list_detail_records=list_records.details, list_detail_sources=list_records.sources,
         item_targets=list_records.item_targets)
-    return pack_complete_snapshot(snapshot, started)
+    return pack_complete_snapshot(snapshot, prepared.started)
 
 
 def list_handoff_path(path: Path, root: Path, index: Path) -> bool:
@@ -1507,7 +1527,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
             raise ValueError('A source outside the List changed in the state folder.')
     publication = ListReviewPublicationInputs.read()
     history = previous.investigation_history
-    numbered = previous.numbered_reviews
+    numbered = snapshot.numbered_reviews
     new_links = publication.investigation_history.keys - history.keys
     if new_links:
         owners = tuple(sorted({staff.StaffId(key.split('/')[1]) for key in new_links}))
@@ -1549,7 +1569,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
     for path in moved.keys() - sources.entries.keys():
         _ = folders.pop(path, None)
     fresh = replace(snapshot, records=records, source_stamps=stamps, source_checks=replace(snapshot.source_checks, entries=folders),
-                    list_handoffs=replace(previous, rows=rows, numbered_reviews=numbered, investigation_history=history),
+                    list_handoffs=replace(previous, rows=rows, investigation_history=history), numbered_reviews=numbered,
                     list_detail_records=list_records.details, list_detail_sources=list_records.sources,
                     item_targets=list_records.item_targets, saved_list_records={})
     if not updated:
@@ -1674,18 +1694,25 @@ class ReviewSnapshotCache:
             except (OSError, ValueError, update_registration.RegistrationFailure):
                 raise OSError("Cannot start Review links because the reply proof move failed.") from None
         elif (self.root/change_page.CONSOLE_FOLDER/change_browser.MANIFEST).exists():
-            self._initialization_requested = True
-            try:
-                with self.staff_scope():
-                    self._snapshot = build_snapshot(self.root, question_queue=self.question_queue)
-            except Exception as error:
-                logging.getLogger(__name__).warning('Review snapshot: %s',error)
+            self.prepare_initial_snapshot()
         self._thread = threading.Thread(target=self._update,name='review-snapshot',daemon=True)
         if self.start_worker:
             self.start()
 
+    def prepare_initial_snapshot(self) -> None:
+        """Publish the first snapshot before the server accepts requests."""
+        self._initialization_requested = True
+        try:
+            if not (self.root/change_page.CONSOLE_FOLDER/change_browser.MANIFEST).exists():
+                _ = change_page.console_folder(self.root)
+            with self.staff_scope():
+                self._snapshot = (self._timed_build('startup', self._build_from_stores)
+                                  if self.initialize_on_start else self._build_from_stores())
+        except Exception as error:
+            logging.getLogger(__name__).warning('Review snapshot: %s', error)
+
     def start(self) -> None:
-        if self.initialize_on_start:
+        if self.initialize_on_start and isinstance(self._snapshot, SnapshotUnavailable):
             self._initialization_requested = True
             self._wake.set()
         self._thread.start()
@@ -1693,7 +1720,7 @@ class ReviewSnapshotCache:
     def get(self) -> ReviewSnapshot:
         with self._condition:
             if isinstance(self._snapshot, SnapshotUnavailable) and self._thread.is_alive():
-                if not self._busy:
+                if not self._busy and not self.initialize_on_start:
                     self._initialization_requested = True
                     self._wake.set()
                 _ = self._condition.wait_for(
@@ -2059,6 +2086,11 @@ class ReviewSnapshotCache:
             self.report(f"Review build {self._builds}: {seconds:.2f} s, CPU {cpu_seconds:.2f} s ({cause})")
         return fresh
 
+    @record_store.shared_record_folders()
+    def _build_from_stores(self) -> ReviewSnapshot:
+        prepared = prepare_review_questions(self.root, question_queue=self.question_queue)
+        return build_snapshot(self.root, prepared=prepared)
+
     def _rebuild(self, snapshot: ReviewSnapshot | SnapshotUnavailable, moved: Mapping[Path, FileStamp], *,
                  requested: bool) -> ReviewSnapshot:
         cause = f"{len(moved)} moved, first {next(iter(moved))}" if moved else "asked"
@@ -2069,7 +2101,7 @@ class ReviewSnapshotCache:
             except Exception as error:
                 failure = ' '.join(str(error).splitlines())
                 logging.getLogger(__name__).warning('Review List handoff update (%s): %s', cause, failure)
-        return self._timed_build(cause, lambda: build_snapshot(self.root, question_queue=self.question_queue))
+        return self._timed_build(cause, self._build_from_stores)
 
     def _update(self) -> None:
         last_failure: str | None = None

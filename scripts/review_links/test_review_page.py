@@ -37,7 +37,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from typing import override
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
@@ -2764,8 +2764,8 @@ function installCardTransport(view){
         entered, release = threading.Event(), threading.Event()
         original = review_page.build_snapshot
 
-        def rebuild(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
-            snapshot = original(root, question_queue=question_queue)
+        def rebuild(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
+            snapshot = original(root, prepared=prepared)
             if not entered.is_set():
                 entered.set()
                 if not release.wait(TEST_HANG_GUARD_SECS):
@@ -3592,8 +3592,8 @@ function installCardTransport(view){
             with self.subTest(path=path.name):
                 published = threading.Event()
                 original = review_page.build_snapshot
-                def observe(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
-                    fresh = original(root, question_queue=question_queue)
+                def observe(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
+                    fresh = original(root, prepared=prepared)
                     if keys[path] in fresh.records:
                         published.set()
                     return fresh
@@ -3638,8 +3638,8 @@ function installCardTransport(view){
         published = threading.Event()
         build_snapshot = review_page.build_snapshot
 
-        def observe(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
-            fresh = build_snapshot(root, question_queue=question_queue)
+        def observe(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
+            fresh = build_snapshot(root, prepared=prepared)
             if key in fresh.records:
                 published.set()
             return fresh
@@ -3845,8 +3845,11 @@ function installCardTransport(view){
                 list_page.linked_reviews(self.root, snapshot.members, records, entry.item)[key]), current.path)
             detail = list_page.render_item_detail(self.root, entry, status=self.status, review_records=records)
         read.assert_not_called()
-        from_disk = list_page.render_item_detail(
-            self.root, entry, status=self.status, review_records=list_page.LinkedReviewRead.FROM_DISK)
+        with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+            from_disk = list_page.render_item_detail(
+                self.root, entry, status=self.status, review_records=list_page.LinkedReviewRead.FROM_DISK)
+        read.assert_called_once()
+        self.assertEqual(read.call_args.kwargs['keys'], frozenset({key}))
         marker = b'<div data-list-review-links>'
         reviewed = detail.partition(marker)[2].partition(b'</div>')[0]
         self.assertIn(b'1 review for you', reviewed)
@@ -3857,8 +3860,10 @@ function installCardTransport(view){
         update_registration.write_question_record(replace(current, status='closed'))
         queue = review_items.QuestionQueueCache()
         with patch.object(review_items, 'question_items', wraps=review_items.question_items) as questions:
-            snapshot = review_page.build_snapshot(self.root, question_queue=queue)
-            again = review_page.build_snapshot(self.root, question_queue=queue)
+            snapshot = review_page.build_snapshot(self.root, prepared=review_page.prepare_review_questions(
+                self.root, question_queue=queue))
+            again = review_page.build_snapshot(self.root, prepared=review_page.prepare_review_questions(
+                self.root, question_queue=queue))
             questions.assert_called_once()
         expected = snapshot.list_detail_records[key]
         self.assertEqual(review_items.source_path(expected), archive)
@@ -3871,7 +3876,8 @@ function installCardTransport(view){
         update_registration.write_question_record(current)
         self.assertNotEqual(review_page.pick_list_review(
             cache.read(self.root, snapshot.members, keys=frozenset((key,))), snapshot.members), pick)
-        rebuilt = review_page.build_snapshot(self.root, question_queue=queue)
+        rebuilt = review_page.build_snapshot(self.root, prepared=review_page.prepare_review_questions(
+            self.root, question_queue=queue))
         self.assertEqual(review_items.source_path(rebuilt.list_detail_records[key]), current.path)
 
     def test_linked_done_question_checks_its_copy_and_search_folders(self) -> None:
@@ -3880,7 +3886,8 @@ function installCardTransport(view){
         other = self.question('Can we change the other Question?')
         other_path = self.question_path(other)
         queue = review_items.QuestionQueueCache()
-        snapshot = review_page.build_snapshot(self.root, question_queue=queue)
+        snapshot = review_page.build_snapshot(self.root, prepared=review_page.prepare_review_questions(
+            self.root, question_queue=queue))
         _ = other_path.write_bytes(other_path.read_bytes().replace(b'change the other', b'edit the other'))
         keys = frozenset((key,))
         cache = list_page.LinkedReviewCache(queue)
@@ -4251,6 +4258,41 @@ function installCardTransport(view){
             self.assertEqual(review_items.source_path(selected), current)
             self.assertEqual(selected.state, review_items.ReviewState.OPEN)
 
+    def test_closing_one_of_two_open_investigations_keeps_the_other_copy(self) -> None:
+        owner = self.fixture.unit.id
+        report = investigation.file(owner, 'Original cause', 'Why did it stop?',
+                                    waiting_why='The owner must complete the investigation.')
+        _ = investigation.answer(owner, report.id, 'The cause is known.')
+        current = investigation.review_record_path(owner, report.id)
+        archive = current.parent / 'archive' / 'second-copy.md'
+        archive.parent.mkdir()
+        _ = archive.write_bytes(current.read_bytes().replace(report.title.encode(), b'Second copy', 1))
+        keeper = fixture_member('producer', name='morty').id
+        key = review_items.investigation_record_key(report)
+        item = the_list.add(keeper, 'Follow up on the investigation', owner=owner, source='test', changes={})
+        _ = the_list.link(keeper, item.id, (key,), source='test')
+
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        before = cache.get()
+        self.assertIs(before.list_handoffs, review_page.NoSnapshotListHandoffs.UNAVAILABLE)
+        selected = before.list_detail_records[key]
+        self.assertIs(selected.state, review_items.ReviewState.OPEN)
+        source = selected.source
+        assert isinstance(source, review_items.InvestigationSource)
+        self.assertIn(source.path, (current, archive))
+        remaining = archive if source.path == current else current
+        _ = investigation.review_action(owner, report.id, 'read', '',
+                                        path=investigation.InvestigationReviewCopy(source.path, source.record))
+        closed = review_items.read_current(self.root, selected, before.members)
+
+        with patch.object(review_page, 'read_requested_list_reviews',
+                          side_effect=AssertionError('A close read the Review history.')):
+            saved = cache.publish_item(before, key, closed, before.members, selected=selected)
+        for record in (saved.records[key], saved.list_detail_records[key]):
+            self.assertEqual(review_items.source_path(record), remaining)
+            self.assertIs(record.state, review_items.ReviewState.OPEN)
+
     def test_list_only_review_does_not_change_the_browser_version(self) -> None:
         keeper, identity, key = self.done_change_and_list_item()
         before = review_page.build_snapshot(self.root)
@@ -4371,7 +4413,7 @@ function installCardTransport(view){
             self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
             cache.synchronize()
             cheap.assert_not_called()
-            full.assert_called_once_with(self.root, question_queue=cache.question_queue)
+            full.assert_called_once_with(self.root, prepared=ANY)
             self.assertIn(key, cache.get().records)
             self.assertNotIn('page-owner/C1', {entry['key'] for entry in cache.get().entries})
 
@@ -4422,7 +4464,7 @@ function installCardTransport(view){
             self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
             cache.synchronize()
             cache.close()
-            full.assert_called_once_with(self.root, question_queue=cache.question_queue)
+            full.assert_called_once_with(self.root, prepared=ANY)
         current = cache.get()
         self.assertIn(f'Could not load {failed}.', current.notices)
         self.assertIn(f'Could not load {unknown_folder}.', current.notices)
@@ -4723,11 +4765,11 @@ function installCardTransport(view){
         entered, release, completed = threading.Event(), threading.Event(), threading.Event()
         original = review_page.build_snapshot
 
-        def rebuild(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
+        def rebuild(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
             entered.set()
             if not release.wait(TEST_HANG_GUARD_SECS):
                 raise TimeoutError('The test did not release the snapshot build.')
-            fresh = original(root, question_queue=question_queue)
+            fresh = original(root, prepared=prepared)
             completed.set()
             return fresh
 
@@ -4767,9 +4809,9 @@ function installCardTransport(view){
                 checked.set()
             return stamp
 
-        def rebuild(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
+        def rebuild(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
             checked.set()
-            fresh = original(root, question_queue=question_queue)
+            fresh = original(root, prepared=prepared)
             if any(item.title == title for item in fresh.records.values()):
                 built.set()
             return fresh
@@ -4800,11 +4842,11 @@ function installCardTransport(view){
         original = review_page.build_snapshot
         during_retry: list[review_page.ReviewSnapshot] = []
 
-        def rebuild(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
+        def rebuild(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
             if read.is_set():
                 during_retry.append(cache.get())
                 retry.set()
-                return original(root, question_queue=question_queue)
+                return original(root, prepared=prepared)
             read.set()
             if not release.wait(TEST_HANG_GUARD_SECS):
                 raise TimeoutError('The test did not release the old read.')
@@ -4920,8 +4962,8 @@ function installCardTransport(view){
         original = review_page.build_snapshot
         updated = threading.Event()
 
-        def build(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
-            snapshot = original(root, question_queue=question_queue)
+        def build(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
+            snapshot = original(root, prepared=prepared)
             if snapshot.records[key].title == 'Which layout should the page use?':
                 _ = path.write_text(path.read_text().replace('Which layout should the page use?', 'Which layout fits?'))
             else:
