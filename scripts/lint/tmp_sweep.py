@@ -7,7 +7,7 @@ them: on 2026-10-25 the two held 122 GiB and 86 GiB. The nightly job runs
 `sweep.py --unused-folders --all-machines` on natedev once a day. It calls run_if_due,
 which runs this sweep when its last run started RUN_INTERVAL_SECONDS (one hour) or more ago.
 `sweep.py --floor-only` calls run_if_due too. No timer runs the sweep on the Mac.
-It also lists idle hand folders that agents leave in /dev/shm (MEMORY_ROOT).
+It also lists idle hand folders that agents leave in the memory root (MEMORY_ROOT).
 A list with rows from the nightly call goes to the staff row that holds the
 scratch-folder-cleaner duty, at most once in NOTICE_INTERVAL_SECONDS (20 hours). That unit removes the folders of ended sessions by
 docs/as-built/removal-by-hand.md. Folders of a running session stay.
