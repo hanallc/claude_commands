@@ -1712,24 +1712,30 @@ class BroadcastTests(unittest.TestCase):
                           reach=roster.CannotReceiveMessages("stopped; pane w1:p2"))
         waiting = replace(entry("waiting", "", role="worker"), status="between turns",
                           reach=roster.CannotReceiveMessages("between turns"))
-        blind = replace(entry("blind", "", role="worker"), status="running",
+        blind = replace(entry("blind", "session:blind", role="worker"), status="running",
                         reach=roster.CannotReceiveMessages("blind reviewer"))
+        uncertain = [replace(entry(name, f"session:{name}", role="worker"), status=status,
+                             reach=roster.CannotReceiveMessages(status))
+                     for name, status in (("unknown worker", "unknown; pane w1:p3: process evidence is unavailable"),
+                                          ("incomplete worker", "incomplete: pane evidence is incomplete"))]
         held = replace(entry("held", "", role="astra-designer", kind="codex"), status="RoleOpen",
                        reach=roster.CannotReceiveMessages("held role; add pending messages through design_roles.py"),
                        assignment=roster.HeldDesignRole("designer", "/fixture/design"),
                        thread=roster.CodexThread("held-thread"))
-        self.rows = [worker, stopped, blind]
+        reviewer = replace(held, name="reviewer", role="astra-reviewer",
+                           assignment=roster.HeldDesignRole("reviewer", "/fixture/design"),
+                           reach=roster.Messageable("codex:reviewer"))
+        self.rows = [worker, stopped, blind, *uncertain, reviewer]
         self.peer_rows = [replace(row, machine="mac") for row in (waiting, held)]
         code, output, errors = self.run_main("--announcement", "--all", "Update", here=False, terminal=True)
-        self.assertEqual((code, errors), (1, ""), output)
+        self.assertEqual((code, errors), (0, ""), output)
         self.assertEqual(set(self.sent_texts()), {"worker:run/running"})
         self.assertEqual(self.peer_sends(), [])
-        self.assertEqual([line for line in output.splitlines() if "Not running" in line],
-                         ["\033[90mNot running, not sent: 2 workers (no error)\033[0m"])
-        self.assertIn("blind - not reached: blind reviewer", output)
-        self.assertIn("mac: designer [held] - not reached: held role", output)
-        for omitted in ("stopped", "waiting"):
-            self.assertNotIn(omitted, output)
+        self.assertEqual([line for line in output.splitlines() if "not sent" in line],
+                         ["\033[90m7 sessions not sent (no error)\033[0m"])
+        self.assertNotIn("Sessions not reached", output)
+        for row in (stopped, blind, *uncertain, waiting, held, reviewer):
+            self.assertNotIn(row.name, output)
 
     def test_announcement_reports_running_sessions_without_a_route(self) -> None:
         panes = [replace(entry("", "", kind="codex"), pane=HerdrPlace("fixture", pane),
@@ -1740,18 +1746,25 @@ class BroadcastTests(unittest.TestCase):
                   for name, reason in (("fenced", "owner transfer is fenced"),
                                        ("stopped owner", "owner is stopped"),
                                        ("unproved", "incomplete owner proof"))]
-        self.rows = [*panes, *owners, entry("addressless", "", role="worker")]
-        code, output, errors = self.run_main("--announcement", "--all", "Update")
+        producer_session = str(uuid4())
+        named_roles = [replace(row, reach=roster.CannotReceiveMessages("no messaging socket")) for row in (
+            entry("runner", "session:runner", role="showrunner"),
+            entry("director", "session:director", role="unit director"),
+            entry("producer", f"session:{producer_session}"),
+        )]
+        self.rows = [*panes, entry("", "codex:unnamed", kind="codex"), *owners, *named_roles,
+                     entry("addressless", "", role="worker")]
+        code, output, errors = self.run_main("--announcement", "--all", "Update",
+                                             STAFF_FILE=self.producer_staff_file({"producer": producer_session}))
         self.assertEqual((code, errors), (1, ""), output)
         self.assertEqual(self.sends(), [])
-        self.assertNotIn("Not running, not sent", output)
+        self.assertIn("4 sessions not sent (no error)", output.splitlines())
         for pane in ("w1:p3", "w1:p4"):
-            self.assertIn(f"codex at fixture:{pane} - not reached: interactive Codex in a herdr pane", output)
-        for worker in owners:
-            self.assertIsInstance(worker.reach, roster.CannotReceiveMessages)
-            assert isinstance(worker.reach, roster.CannotReceiveMessages)
-            self.assertIn(f"{worker.name} - not reached: {worker.reach.reason}", output)
-        self.assertIn("addressless - not reached: no roster address", output)
+            self.assertNotIn(pane, output)
+        for row in (*owners, *named_roles):
+            assert isinstance(row.reach, roster.CannotReceiveMessages)
+            self.assertIn(f"{row.name} - not reached: {row.reach.reason}", output)
+        self.assertNotIn("addressless", output)
 
     def test_announcement_skips_refresh_when_groups_have_no_workers(self) -> None:
         producer = str(uuid4())
@@ -1762,35 +1775,41 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual((code, errors), (0, ""), output)
         self.assertEqual(set(self.sent_texts()), {f"session:{producer}", "session:id-hana", "session:id-trunk"})
 
-    def test_announcement_showrunners_reports_blocked_roster_and_keeps_peer_deliveries(self) -> None:
-        self.peer_rows = [replace(entry("peer", "session:peer", role="showrunner"), machine="mac")]
-        with patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff")) as read:
-            code, output, errors = self.run_main("--announcement", "--showrunners", "Update",
-                                                 here=False, roster_reads=0)
-        self.assertEqual(code, 1, output + errors)
-        read.assert_called_once_with()
-        self.assertEqual([line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)],
-                         ["Sessions not reached - fixture (staff membership: unreadable staff)"])
-        self.assertNotIn("producers - NOT sent", output)
-        self.assertEqual(output.splitlines()[-1], "Sent to 1 sessions.")
-        self.assertEqual(self.sends(), [])
-        self.assertEqual([command[1] for command in self.peer_sends()], ["session:peer"])
+    def test_announcement_showrunners_and_units_keep_delivery_when_staff_cannot_be_read(self) -> None:
+        self.peer_rows = [replace(entry("peer-runner", "session:peer-runner", role="showrunner"), machine="mac"),
+                          replace(entry("peer-director", "session:peer-director", role="unit director"), machine="mac")]
+        retained = staff.StaffSnapshot(())
+        for flag in ("--showrunners", "--units"):
+            with (self.subTest(flag=flag),
+                  patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff")) as read,
+                  patch.object(staff, "local_snapshot", return_value=retained),
+                  patch.object(self, "fixture_roster", wraps=self.fixture_roster) as roster_read):
+                code, output, errors = self.run_main("--announcement", flag, "Update", here=False)
+                self.assertEqual(code, 0, output + errors)
+                read.assert_called_once_with()
+                self.assertIs(cast(object, roster_read.call_args.kwargs["membership"]), retained)
+                self.assertEqual(errors, "broadcast: roster: staff membership: unreadable staff\n")
+                self.assertNotIn("Sessions not reached", output)
+                self.assertEqual(output.splitlines()[-1], "Sent to 2 sessions.")
+        self.assertEqual(set(self.sent_texts()), {"session:id-hana", "session:id-trunk"})
+        self.assertCountEqual([command[1] for command in self.peer_sends()],
+                              ["session:peer-runner", "session:peer-director"])
 
     def test_announcement_all_reports_local_roster_failure_and_keeps_peer_deliveries(self) -> None:
-        self.rows = []
+        self.rows = [entry("local", "session:local"), self.rows[1]]
+        self.refreshed_rows = [entry("late", "worker:run/late", role="worker")]
         self.peer_rows = [replace(entry(name, f"session:{name}"), machine="mac") for name in ("peer-a", "peer-b")]
-        with patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff")):
-            for here, sent, extra in ((True, 0, ()), (False, 2, ("--producers", "Producer update"))):
+        with (patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff")),
+              patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("unreadable local staff"))):
+            for here, sent, extra in ((True, 2, ()), (False, 4, ("--producers", "Producer update"))):
                 with self.subTest(here=here):
-                    code, output, errors = self.run_main("--announcement", "--all", "Update", *extra,
-                                                         here=here, roster_reads=0)
-                    self.assertEqual(code, 1, output + errors)
-                    self.assertEqual([line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)],
-                                     ["Sessions not reached - fixture (staff membership: unreadable staff)"])
+                    code, output, errors = self.run_main("--announcement", "--all", "Update", *extra, here=here)
+                    self.assertEqual(code, int(bool(extra)), output + errors)
+                    self.assertNotIn("Sessions not reached", output)
                     self.assertEqual(output.splitlines()[-1], f"Sent to {sent} sessions.")
-                    self.assertNotIn("producers - NOT sent", output)
-                    self.assertEqual(errors, "broadcast: roster: staff membership: unreadable staff\n")
-        self.assertEqual(self.sends(), [])
+                    self.assertEqual("producers - NOT sent: staff membership: unreadable staff" in output, bool(extra))
+                    self.assertIn("broadcast: roster: staff membership: unreadable staff", errors.splitlines())
+        self.assertCountEqual([command[1] for command in self.sends()], ["session:local", "worker:run/late"] * 2)
         self.assertCountEqual([command[1] for command in self.peer_sends()], ["session:peer-a", "session:peer-b"])
 
     def test_announcement_reports_blocked_roster_when_a_group_needs_name_resolution(self) -> None:
@@ -1806,18 +1825,18 @@ class BroadcastTests(unittest.TestCase):
 
     def test_announcement_all_reports_peer_roster_failure_and_keeps_local_deliveries(self) -> None:
         self.rows = [entry("local", "session:local")]
+        self.peer_rows = [replace(entry("peer", "session:peer"), machine="mac")]
         staff_file = self.root / "staff.json"
         _ = staff_file.write_text("{", encoding="utf-8")
         with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(())):
             code, output, errors = self.run_main("--announcement", "--all", "Update", here=False,
                                                  STAFF_FILE=str(staff_file))
-        self.assertEqual(code, 1, output + errors)
-        summary = [line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)]
-        self.assertEqual(len(summary), 1, output)
-        self.assertTrue(summary[0].startswith("Sessions not reached - mac (staff membership: "), output)
-        self.assertNotIn("producers - NOT sent", output)
-        self.assertEqual(output.splitlines()[-1], "Sent to 1 sessions.")
+        self.assertEqual(code, 0, output + errors)
+        self.assertIn("mac: broadcast: roster: staff membership: ", errors)
+        self.assertNotIn("Sessions not reached", output)
+        self.assertEqual(output.splitlines()[-1], "Sent to 2 sessions.")
         self.assertEqual([command[1] for command in self.sends()], ["session:local"])
+        self.assertEqual([command[1] for command in self.peer_sends()], ["session:peer"])
 
     def test_announcement_reaches_workers_that_start_on_either_machine(self) -> None:
         first = entry("first", "worker:run/first", role="worker", kind="codex",
@@ -1842,7 +1861,7 @@ class BroadcastTests(unittest.TestCase):
         self.assertIn("\033[92m  late - sent (started during the send)\033[0m", output)
         self.assertIn("  mac: 2 sessions - sent", output)
         self.assertNotIn("worker:mac/late", output)
-        self.assertNotIn("Not running, not sent", output)
+        self.assertNotIn("not sent (no error)", output)
         self.assertEqual(output.splitlines()[-1], "\033[1;92mSent to 4 sessions.\033[0m")
 
     def test_announcement_retries_a_worker_that_resumes_with_the_same_thread(self) -> None:
@@ -1904,7 +1923,7 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual([command[1] for command in self.sends()], ["worker:run/running"])
         self.assertEqual([line for line in output.splitlines() if line.startswith("Sessions not reached")],
                          ["Sessions not reached - running (failed: fixture unavailable)"])
-        self.assertIn("Not running, not sent: 1 workers (no error)", output)
+        self.assertIn("1 session not sent (no error)", output)
 
     def test_broadcast_reports_refusal_advice_for_socketless_nonworkers(self) -> None:
         self.rows = [
@@ -1920,8 +1939,8 @@ class BroadcastTests(unittest.TestCase):
                 result, output, errors = self.run_main(*flags, "--all", "all")
                 self.assertEqual((result, errors), (expected_exit, ""), output)
                 if flags:
-                    self.assertIn("Not running, not sent: 1 workers (no error)", output)
-                    self.assertIn("owned - not reached: blind reviewer", output)
+                    self.assertIn("2 sessions not sent (no error)", output)
+                    self.assertNotIn("owned", output)
                     self.assertIn("Claude - not reached: no messaging socket", output)
                     self.assertIn("Claude (no messaging socket)", output)
                 else:
