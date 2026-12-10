@@ -4220,11 +4220,12 @@ class HostMemoryAdmissionTests(MemoryQueueFixture):
         _ = (service / "memory.current").write_text("1048576")
         result = self.pass_for(400, need=22, free=60)
         self.assertEqual((result.decision.state, result.decision.charged), ("admit", 0))
-        head = self.head(22)
+        # The head can never fit natedev (60 GiB less the 3 GiB safety), so it starts alone (List 2671).
+        head = self.head(58)
         row = gate.read_waiter(head)
         row["priority_since"] = NOW_EPOCH
         _ = head.write_text(json.dumps(row))
-        result = self.pass_for(300, need=22, free=20)
+        result = self.pass_for(300, need=58, free=20)
         self.assertEqual(result.decision.state, "admit")
 
 
@@ -4721,7 +4722,8 @@ class QueueApiTests(MemoryQueueFixture):
     def test_drained_head_starts_below_memory_floor_and_a_younger_check_cannot_take_its_place(self) -> None:
         running = self.running(100, 12)
         self.readings[100] = admission_records.MeasuredMemory(3 * GIB, anonymous=admission_records.AnonymousRunUse(3 * GIB))
-        path = self.head(19.3)
+        # The head can never fit natedev (60 GiB less the 3 GiB safety), so it starts alone (List 2671).
+        path = self.head(58)
         row = gate.read_waiter(path)
         row["priority_since"] = NOW_EPOCH
         _ = path.write_text(json.dumps(row))
@@ -4733,7 +4735,7 @@ class QueueApiTests(MemoryQueueFixture):
         self.assertIsInstance(view.waiting[0].reason, admission_records.HeadAdmissionStatus)
         self.assertEqual(cast(admission_records.HeadAdmissionStatus, view.waiting[0].reason).decision.state, 'admit')
         self.assertEqual(view.waiting[1].reason, admission_records.StartSpacingWait(NOW_EPOCH + 5))
-        head = self.pass_for(pid=300, need=19.3, free=21.9)
+        head = self.pass_for(pid=300, need=58, free=21.9)
         self.assertLess(int(21.9 * GIB), head.decision.threshold)
         self.assertIsInstance(head.admission, gate.ProposedAdmission)
 

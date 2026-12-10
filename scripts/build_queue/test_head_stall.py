@@ -288,7 +288,9 @@ class WatchTests(unittest.TestCase):
         self.paths = head_stall.StallPaths(Path(folder) / "admission", Path(folder) / "head_stall.json")
         self.paths.admission.mkdir()
         config = Path(folder) / "config"
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(config))))
+        # The agents' slice is absent here, so the stall check reads no live memory.
+        _ = cast(object, self.enterContext(mock.patch.dict(
+            os.environ, {**config_environment(config), "BUILDLOG_USER_CGROUP": str(Path(folder) / "user")})))
         write_tail_limit(config, 1024)
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         self.sent = []
