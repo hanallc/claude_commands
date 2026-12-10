@@ -20,6 +20,7 @@ from typing import NotRequired, TypedDict, cast
 
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.process_group import run_process_group
+from scripts.message.send_result import HandoffWait
 from scripts.production import change_routing, delivery_state
 from scripts.review_links import question_record
 
@@ -78,6 +79,7 @@ class ImageAnswer(TypedDict):
     confirmed: list[str]
     owner_feedback: NotRequired[bool]
     pending: NotRequired[bool]
+    waits: NotRequired[dict[str, HandoffWait]]
 
 
 class ImageAnswers(ImageReference):
@@ -199,6 +201,11 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             saved["owner_feedback"] = True
         if fields.get("pending") is True:
             saved["pending"] = True
+        if "waits" in fields:
+            waits = fields["waits"]
+            if not isinstance(waits, dict):
+                raise ValueError(f"{identity}: invalid image answer waits")
+            saved["waits"] = {recipient: HandoffWait(wait) for recipient, wait in cast(dict[str, str], waits).items()}
         answers["attempts"][key] = saved
     return answers
 
