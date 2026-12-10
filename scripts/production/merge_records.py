@@ -12,6 +12,7 @@ import argparse
 import re
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -512,47 +513,85 @@ def entries_to_add(repo: Path, since: str, *, branch: str = "origin/main",
     return [EntryAdd(record, bool(record.review_lines) or not record.backfilled) for record in sorted(found, key=lambda record: order[record.merge])]
 
 
+@dataclass(frozen=True)
+class AddedEntries:
+    """List 2649: the add-entries report. missing names each record whose entry is not on its item."""
+    lines: list[str]
+    missing: tuple[str, ...]
+
+
 def add_entries(repo: Path, production: Path, since: str, *, write: bool,
-                branch: str = "origin/main") -> list[str]:
+                branch: str = "origin/main") -> AddedEntries:
     """List 2649: add the entry of each record with none; without write this is the rehearsal and changes nothing.
 
+    The rehearsal runs the same write on copies of the lists and reports each row it writes there.
     A record with Visible lines gets an open row. The backfill tool closes the row of each backfilled record with
     no Visible line as EARLIER_VERDICT, with no verdict exchange. A merge tool's record keeps its row open.
     Each row goes to the list of its merge's producer, as at a main push; production is the list for a merge
-    with no known producer. A rerun closes rows that a stop left open; the rehearsal names them.
+    with no known producer. A rerun closes rows that a stop left open.
+    The report names only rows that were written, and each record whose entry is still not on its item.
     """
     pending = entries_to_add(repo, since, branch=branch)
-    lines = [f"{'open' if row.open else 'reviewed'}\t{row.record.item}\t{row.record.merge[:10]}\t"
-             + f"{_row_production(row.record.merge, production)}\t{row.record.summary()}" for row in pending]
-    opened = sum(1 for row in pending if row.open)
-    verb = "added" if write else "would add"
-    lines.append(f"{len(pending)} entry(s) not added: {verb} {opened} open row(s) and {len(pending) - opened} "
-                 + f"Reviewed row(s) ({EARLIER_VERDICT})")
+    merges = tuple(dict.fromkeys(row.record.merge for row in pending))
     on_main = set(_main_since(repo, since, branch))
     backfilled = {(record.item, record.merge[:change_review.SHORT]) for record in records()
                   if record.backfilled and record.merge in on_main and not record.review_lines}
     day = change_review.now().date()
+    selection = change_review.AddBeforePush(merges)
     if not write:
-        left = change_review.close_backfilled_entries(backfilled, EARLIER_VERDICT, production, day, write=False)
-        lines.append(f"open now, a rerun would close {len(left)} row(s): " + (", ".join(left) or "none"))
-        return lines
-    if pending:
-        merges = tuple(dict.fromkeys(row.record.merge for row in pending))
-        _ = change_review.list_ready_rows(repo, production, "main", selection=change_review.AddBeforePush(merges))
+        with tempfile.TemporaryDirectory() as folder:
+            rehearsal = change_review.ListRehearsal.of(Path(folder))
+            written = (change_review.list_ready_rows(repo, production, "main", selection=selection, rehearsal=rehearsal)
+                       if merges else [])
+            closed = change_review.close_backfilled_entries(backfilled, EARLIER_VERDICT, production, day, write=False,
+                                                            folder=rehearsal.folder)
+            rows = _written_rows(written, rehearsal.copy)
+            missing = _missing(pending, change_review.entry_keys(rehearsal.paths()))
+        return AddedEntries(_entry_report(len(pending), rows, closed, missing, write=False), missing)
+    written = change_review.list_ready_rows(repo, production, "main", selection=selection) if merges else []
     closed = change_review.close_backfilled_entries(backfilled, EARLIER_VERDICT, production, day)
-    lines.append(f"closed {len(closed)} row(s) as {EARLIER_VERDICT}: " + (", ".join(closed) or "none"))
+    missing = _missing(pending, change_review.entry_keys())
+    return AddedEntries(_entry_report(len(pending), _written_rows(written, lambda path: path), closed, missing,
+                                      write=True), missing)
+
+
+def _written_rows(written: Sequence[change_review.WrittenReviewRow],
+                  saved: Callable[[Path], Path]) -> list[tuple[str, dict[str, str]]]:
+    """Each written row as its list and its saved cells. saved gives the file that holds a list's rows."""
+    numbers: dict[Path, set[str]] = {}
+    for row in written:
+        numbers.setdefault(row.list_path, set()).add(change_review.row_id(row.markdown))
+    found: list[tuple[str, dict[str, str]]] = []
+    for path, ids in numbers.items():
+        owner = path.stem.removeprefix(change_review.PREFIX)
+        found.extend((owner, row) for row in change_review.review_rows(saved(path)) if row.get("#") in ids)
+    return found
+
+
+def _missing(pending: Sequence[EntryAdd], keys: Collection[tuple[str, str]]) -> tuple[str, ...]:
+    return tuple(f"{row.record.item} {row.record.merge[:10]}" for row in pending if not _added(row.record, keys))
+
+
+def _entry_report(wanted: int, rows: Sequence[tuple[str, dict[str, str]]], closed: Sequence[str],
+                  missing: Sequence[str], *, write: bool) -> list[str]:
+    """One line for each written row: Reviewed when the close moves it, then the totals and the missing entries."""
+    shut = set(closed)
+    lines: list[str] = []
+    for owner, row in rows:
+        key = f"{owner}/{row['#']}"
+        state = "Reviewed" if key in shut or row.get("Verdict") else "open"
+        lines.append(f"{state}\t{key}\t{row.get(change_review.ITEM, '')}\t{row.get('Merged', '')}\t{row.get('Change', '')}")
+    verb = "added" if write else "would add"
+    lines.append(f"{wanted} entry(s) not added: {verb} {len(rows)} row(s); "
+                 + f"{'closed' if write else 'a write would close'} {len(closed)} row(s) as {EARLIER_VERDICT}: "
+                 + (", ".join(closed) or "none"))
+    lines.append(f"{len(missing)} entry(s) still not on their item: " + (", ".join(missing) or "none"))
     return lines
 
 
 def _main_since(repo: Path, since: str, branch: str) -> list[str]:
     """Each commit on the branch since a date, oldest first: a record's merge is one of them when it is on main."""
     return _git(repo, "rev-list", "--reverse", f"--since={since}", branch, "--").split()
-
-
-def _row_production(merge: str, production: Path) -> str:
-    """The producer whose list gets the row, or the given production when the merge has no known producer."""
-    producer = change_review.merge_producer(merge)
-    return f"producer {producer}" if isinstance(producer, str) else f"no producer: {production.stem}"
 
 
 def report(result: Count) -> list[str]:
@@ -614,9 +653,10 @@ def main(argv: list[str]) -> int:
             return 0
         if command == "add-entries":
             _ = _git(cast(Path, options.repo), "fetch", "-q", "origin", "main")
-            print("\n".join(add_entries(cast(Path, options.repo), change_review.production_doc(cast(str, options.production)),
-                                         cast(str, options.since), write=cast(bool, options.write))))
-            return 0
+            added = add_entries(cast(Path, options.repo), change_review.production_doc(cast(str, options.production)),
+                                cast(str, options.since), write=cast(bool, options.write))
+            print("\n".join(added.lines))
+            return 1 if added.missing else 0
         if command == "record":
             item = cast(str, options.item)
             if item and not re.fullmatch(r"L[1-9][0-9]*", item):
