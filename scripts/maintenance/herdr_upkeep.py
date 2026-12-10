@@ -48,6 +48,8 @@ def upkeep() -> None:
         _ = herdr.restore_server(herdr.shared_session(),
             int(operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS) * 1000),
             session_kind=herdr.security_session())
+        if unavailable := herdr.refresh_pane_shell():
+            print(f"herdr-upkeep: pane shell wrapper: {unavailable}", file=sys.stderr)
         running = {session["name"] for session in herdr.live_sessions()}
         herdr.save_shared_layout(running)
         _ = detection_rules.refresh(running, herdr.reload_agent_rules)

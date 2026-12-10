@@ -402,6 +402,9 @@ TEST_CONFIG_DEFAULTS = {
         "timeout_seconds=5.0\n"
         "queue_timeout_seconds=30\n"
         "agents_slice=app-agents.slice\n"
+        "# range: 0.5..\nagent_memory.high_gib=6\n"
+        "# range: 0.5..\nagent_memory.max_gib=10\n"
+        "# range: 0..\nagent_memory.swap_max_gib=2\n"
     ),
     "console.conf": (
         "page.accounts.label=Accounts\n"

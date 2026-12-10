@@ -56,7 +56,7 @@ from scripts.herdr import message_proof as _message_proof
 from scripts.agents import member_launch, worker_lifecycle
 from scripts.lib import claude_flags, conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
-from scripts.lib.agent_scope import agents_slice, agent_scope_prefix
+from scripts.lib.agent_scope import agent_scope_command, agent_scope_prefix, agents_slice
 from scripts.lib import legacy_identity
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -4841,6 +4841,23 @@ def _pane_shell() -> str:
             and Path(shell).resolve() != _pane_shell_path().resolve()):
         return shell
     return "/bin/sh"
+
+
+def refresh_pane_shell() -> str:
+    """Rewrite an existing pane shell wrapper when the agent scope settings changed (List 890).
+
+    New panes then take the new settings without a server restart. Open panes keep their scope.
+    Return the failure reason, or an empty string.
+    """
+    path = _pane_shell_path()
+    try:
+        current = path.read_text(encoding="utf-8")
+        expected = _PANE_SHELL_SCRIPT.replace("@SCOPE_PREFIX@", shlex.join(agent_scope_command()))
+    except FileNotFoundError:
+        return ""
+    except (OSError, conf.Unusable) as error:
+        return str(error)
+    return "" if current == expected else _pane_scopes_unavailable()
 
 
 def _pane_scopes_unavailable() -> str:

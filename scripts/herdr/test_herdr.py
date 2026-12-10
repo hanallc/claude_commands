@@ -41,7 +41,7 @@ from scripts.herdr import pane_launch
 from scripts.herdr import fake_herdr
 from scripts.message import codex_daemon
 from scripts.herdr.fake_herdr import CommandResponse
-from scripts.lib.agent_scope import agents_slice
+from scripts.lib.agent_scope import agent_memory_properties, agents_slice
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import installed_tools, operation_deadline, session_folder
 from scripts.lib.conf_fixture import write_session_retries_fixture
@@ -1213,7 +1213,9 @@ class WaitingAgentCLI:
 
 
 # The probe that each transient server start runs before it gives panes their own scopes.
-SCOPE_PROBE = ["--user", "--scope", "--quiet", "--collect", "--slice=app-agents.slice", "--", "true"]
+def scope_probe() -> list[str]:
+    return ["--user", "--scope", "--quiet", "--collect", "--slice=app-agents.slice",
+            *agent_memory_properties(), "--", "true"]
 PROCESS_SESSIONS = herdr._process_sessions  # pyright: ignore[reportPrivateUsage]
 STARTUP_PROCESSES = herdr._startup_processes  # pyright: ignore[reportPrivateUsage]
 STARTUP_PROCESS_READER = herdr._startup_process_reader  # pyright: ignore[reportPrivateUsage]
@@ -6303,7 +6305,7 @@ class HerdrTests(unittest.TestCase):
         self.configure(creation, code=1, stderr="fixture manager unavailable")
         with self.assertRaisesRegex(herdr_types.HerdrFailure, "fixture manager unavailable"):
             _ = herdr.start_server("fixture", 10_000)
-        self.assertEqual(self.commands(), [["--session", "fixture", "status", "server"], SCOPE_PROBE, creation])
+        self.assertEqual(self.commands(), [["--session", "fixture", "status", "server"], scope_probe(), creation])
 
     def test_server_start_polls_after_launch(self) -> None:
         self.responses["--session fixture status server"] = [
@@ -6314,7 +6316,7 @@ class HerdrTests(unittest.TestCase):
         self.assertIsInstance(outcome, herdr.ServerCreated)
         self.assertEqual(self.commands(), [
             ["--session", "fixture", "status", "server"],
-            SCOPE_PROBE,
+            scope_probe(),
             self.server_creation(),
             ["--session", "fixture", "status", "server"],
             ["--user", "is-active", "herdr-fixture.service"],
@@ -6363,7 +6365,7 @@ class HerdrTests(unittest.TestCase):
         self.assertIsInstance(herdr.start_server("fixture", 10_000), herdr.ServerAdopted)
         self.assertEqual(self.commands(), [
             ["--session", "fixture", "status", "server"],
-            SCOPE_PROBE,
+            scope_probe(),
             self.server_creation(),
             ["--session", "fixture", "status", "server"],
             ["--user", "is-active", "herdr-fixture.service"],
@@ -6962,14 +6964,14 @@ class HerdrTests(unittest.TestCase):
                 wrapper = Path(state or self.root / "home/.local/state") / "herdr/pane-shell"
                 creation = [*self.server_creation()[:9], f"--setenv=SHELL={wrapper}",
                             f"--setenv=HERDR_PANE_SHELL={real}", *self.server_creation()[11:]]
-                self.assertEqual(self.commands()[-2:], [SCOPE_PROBE, creation])
+                self.assertEqual(self.commands()[-2:], [scope_probe(), creation])
                 self.assertEqual(wrapper.stat().st_mode & 0o777, 0o755)
                 self.assertEqual(wrapper.read_text(), "\n".join([
                     "#!/bin/sh",
                     "real=${HERDR_PANE_SHELL:-/bin/sh}",
                     "unset HERDR_PANE_SHELL",
                     "SHELL=$real; export SHELL",
-                    f'exec {self.fake} --user --scope --quiet --collect --slice=app-agents.slice -- "$real" "$@"',
+                    f'exec {self.fake} --user --scope --quiet --collect --slice=app-agents.slice {shlex.join(agent_memory_properties())} -- "$real" "$@"',
                     "",
                 ]))
                 self.assertEqual([path.name for path in wrapper.parent.iterdir()], ["pane-shell"])
@@ -6978,12 +6980,14 @@ class HerdrTests(unittest.TestCase):
                     "HERDR_PANE_SHELL": str(real), "FAKE_HERDR_LOG": str(self.log),
                     "FAKE_HERDR_RESPONSES": str(self.responses_path)})
                 self.assertEqual(self.commands(), [["--user", "--scope", "--quiet", "--collect",
-                                                    "--slice=app-agents.slice", "--", str(real), "-l"]])
+                                                    "--slice=app-agents.slice", *agent_memory_properties(), "--",
+                                                    str(real), "-l"]])
 
     def test_agent_slice_changes_apply_to_the_next_wrapper_and_scope_read(self) -> None:
         config = self.root / "configuration"
         config.mkdir()
-        _ = (config / "codex_daemon.conf").write_text("agents_slice=app-custom.slice\n")
+        _ = (config / "codex_daemon.conf").write_text("agents_slice=app-custom.slice\n" + "".join(
+            f"# range: 0..\nagent_memory.{key}=1\n" for key in ("high_gib", "max_gib", "swap_max_gib")))
         with patch.dict(os.environ, {"CONF_DIR": str(config)}):
             self.configure_herdr(["status", "server"], "status: stopped\n")
             _ = herdr.start_server("fixture", 0)
@@ -6991,6 +6995,20 @@ class HerdrTests(unittest.TestCase):
             self.assertIn("--slice=app-custom.slice", wrapper)
             scope = Path("/app.slice/app-custom.slice/run-p11.scope")
             self.assertEqual(herdr.pane_scopes([("0", scope)], agents_slice()), [("0", scope)])
+
+    def test_upkeep_rewrites_an_old_wrapper_with_the_memory_limit(self) -> None:
+        wrapper = self.root / "home/.local/state/herdr/pane-shell"
+        self.assertEqual(herdr.refresh_pane_shell(), "")
+        self.assertFalse(wrapper.exists())
+        wrapper.parent.mkdir(parents=True)
+        _ = wrapper.write_text("#!/bin/sh\nexec old\n")
+        self.assertEqual(herdr.refresh_pane_shell(), "")
+        text = wrapper.read_text()
+        self.assertIn(shlex.join(agent_memory_properties()), text)
+        probes = len(self.commands())
+        self.assertEqual(herdr.refresh_pane_shell(), "")
+        self.assertEqual(wrapper.read_text(), text)
+        self.assertEqual(len(self.commands()), probes)
 
     def test_pane_shell_falls_back_to_bin_sh(self) -> None:
         plain = self.root / "not-executable"
@@ -7005,11 +7023,11 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual(self.commands()[-1], self.server_creation())
 
     def test_server_start_without_pane_scopes_runs_the_plain_shell_and_says_so_once(self) -> None:
-        self.configure(SCOPE_PROBE, code=1, stderr="Failed to connect to bus\nsecond line\n")
+        self.configure(scope_probe(), code=1, stderr="Failed to connect to bus\nsecond line\n")
         self.configure_herdr(["status", "server"], "status: stopped\n")
         with redirect_stderr(io.StringIO()) as errors:
             _ = herdr.start_server("fixture", 0)
-        self.assertEqual(self.commands()[-2:], [SCOPE_PROBE, self.server_creation(scopes=False)])
+        self.assertEqual(self.commands()[-2:], [scope_probe(), self.server_creation(scopes=False)])
         self.assertEqual(errors.getvalue().splitlines(), [
             "herdr fixture: pane scopes unavailable, panes stay in the server unit: Failed to connect to bus second line",
             "herdr fixture: server is pending after 0 ms"])
