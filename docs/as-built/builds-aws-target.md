@@ -23,6 +23,8 @@ The ledger keeps the recipient and timeout from when the guard created the notic
 Each notice names the day or month that reached the limit.
 A placement refusal, booking refusal, or launch recheck saves the notice before delivery starts.
 Delivery runs after the ledger releases its lock.
+If the settings file changes before the send, the guard reads it again.
+`notification_settings_read_attempts` limits the total to three reads by default.
 The notice shows the estimate and limit to two decimal places.
 The ledger keeps the exact amounts.
 One notice is saved for each limit and period, so a second refusal on the same day sends nothing.
@@ -844,6 +846,7 @@ AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
 The service stores the request count and fees in `cost-ledger.json`.
 Each page and retry counts separately.
+`cost_explorer_request_retries` allows one retry per request by default.
 The request count resets at 00:00 UTC.
 The request that reaches the cap starts one notice for that UTC day.
 The service leaves existing `paid_calls/s3/YYYY-MM-DD.count` files in place.

@@ -18,7 +18,7 @@ from unittest import mock
 import unittest
 
 from scripts.aws_target import aws_cli, aws_target, ledger
-from scripts.aws_target.aws_cli import AwsCli, aws_service_operation, execute_command
+from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_service_operation, execute_command
 from scripts.aws_target.ledger_test_support import account_reply, install_cost_settings, override_fixture_settings
 
 DAY = 1768521600  # 2026-01-16 00:00 UTC
@@ -152,6 +152,29 @@ class PaidCallsTest(unittest.TestCase):
                     book.probe_charges(settings, lambda: at + 1, retry)
                     retry.assert_called_once()
                     notice.assert_called_once()
+
+    def test_cost_explorer_stops_at_the_configured_retry_limit(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = folder / 'aws_target.conf'
+        install_cost_settings(settings)
+        at = DAY + 60
+        failure = subprocess.CompletedProcess([], 255, '',
+            'An error occurred (InternalError) when calling the GetCostAndUsage operation: try again')
+        for retries in (0, 2):
+            with self.subTest(retries=retries):
+                override_fixture_settings(settings, f'cost_explorer_request_retries={retries}\ncost_explorer_read_usd=0.01')
+                book = ledger.CostLedger(folder / str(retries))
+                execute = mock.Mock(return_value=failure)
+                api = AwsCli('fixture', 'us-east-2', 10, execute=execute)
+                with (mock.patch.object(ledger, 'send_read_failure_notice', return_value=True),
+                      self.assertRaises(AwsUnavailable)):
+                    book.probe_charges(settings, lambda: at,
+                        lambda start, end, now, fee: aws_target.fetch_account_charges(api, start, end, now, fee))
+                self.assertEqual(execute.call_count, 1 + retries)
+                saved = book.read_snapshot()
+                self.assertEqual(saved.cost_explorer_reads, [at] * (1 + retries))
+                self.assertEqual(saved.cost_explorer_request_fees,
+                                 [ledger.CostExplorerRequestFee(at, Decimal('0.01'))] * (1 + retries))
 
     def test_the_service_and_operation_follow_the_global_options(self) -> None:
         self.assertEqual(aws_service_operation(['aws', '--profile', 'p', '--region', 'r', 's3api', 'get-object', '--bucket', 'b']),

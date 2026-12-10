@@ -503,8 +503,9 @@ The installed account file supplies these settings:
 - Limits: `daily_limit_usd`, `monthly_limit_usd`, `limit_action`, and `accounting_zone`.
 - Estimates: `fallback_usd_per_hour`, `fixed_usd_per_month`, `retained_storage_usd_per_month`, `root_storage_usd_per_month`, and `ipv4_usd_per_month`.
 - Other estimates: `gp3_iops_usd_per_month`, `gp3_throughput_usd_per_month`, `instance_type`, `spot_max_usd_per_hour`, and `box_minimum_seconds`.
-- Evidence: `price_refresh_seconds`, `price_max_age_seconds`, `observation_max_age_seconds`, `cost_explorer_interval_seconds`, `cost_explorer_lookback_days`, `cost_explorer_watch_days`, `cost_explorer_read_usd`, and `paid_calls.cost_explorer.daily_limit`.
-- Notices: `notification_recipient`, `notification_timeout_s`, and `notification_retry_s`.
+- Evidence keys include `price_refresh_seconds`, `price_max_age_seconds`, and `observation_max_age_seconds`.
+- Cost Explorer keys include `cost_explorer_interval_seconds`, `cost_explorer_lookback_days`, `cost_explorer_watch_days`, `cost_explorer_read_usd`, `paid_calls.cost_explorer.daily_limit`, and `cost_explorer_request_retries`.
+- Notice keys include `notification_recipient`, `notification_timeout_s`, `notification_retry_s`, and `notification_settings_read_attempts`.
 - AWS access and tags: `credentials_profile`, `region`, `cost_explorer_tag_key`, and `cost_explorer_tag_value`.
 
 The checkout retains its source, module selection, build settings, and settings from `cloud_gate.conf`.
@@ -563,17 +564,15 @@ AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
 The ledger records the actual fee for each read.
 `paid_calls.cost_explorer.daily_limit=24` caps the Cost Explorer reads in one UTC day, good or failed.
+`cost_explorer_request_retries=1` limits retries for each Cost Explorer request.
+Each page and retry counts separately.
 The setup probe counts in the same cap.
 The cap prevents more reads until 00:00 UTC on the next day.
 Gate starts use the last good costs.
 The read that reaches the cap sends one notice to the holder of the duty in `cost_explorer_change_recipient`.
-A failed read starts a failure streak and sends one notice to the same duty holder.
+A failed read starts a failure streak and sends one notice to the duty holder in `notification_recipient`.
 If delivery fails, the next failed read retries the same notice.
 A good read ends the failure streak.
-`python3 -m scripts.aws_target.paid_calls` reports natedev's paid S3 requests by UTC day.
-Each page and retry counts separately.
-The count excludes S3 writes from the box.
-The count has no limit or notice.
 `cost_explorer_change_recipient=aws-cost-changes` also routes notices about changes to settled amounts.
 
 The hourly account refresh and the setup probe read Cost Explorer.
@@ -698,6 +697,8 @@ Atomic publication preserves previous evidence when replacement fails.
 A corrupt or unreadable ledger refuses spending and remains unchanged.
 `notification_recipient` names the duty that receives spending limit notices.
 `notification_timeout_s` bounds each delivery attempt.
+`notification_settings_read_attempts=3` limits how many times the guard reads settings for a notice.
+The guard reads again if the settings file changes before the send.
 Each limit event stores a pending or delivered state.
 The guard and a refused gate booking send pending events after releasing the ledger lock.
 Each pending event stores its retry deadline and delivery owner.

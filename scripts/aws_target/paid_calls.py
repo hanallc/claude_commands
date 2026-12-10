@@ -9,8 +9,9 @@ from contextvars import ContextVar
 class CostExplorerAttempts:
     """Reserve each CLI attempt against the ledger for this Cost Explorer read."""
 
-    def __init__(self, reserve: Callable[[bool], None]) -> None:
+    def __init__(self, reserve: Callable[[bool], None], retries: int) -> None:
         self._reserve: Callable[[bool], None] = reserve
+        self.retries: int = retries
         self.count: int = 0
 
     def start(self) -> None:
@@ -22,8 +23,8 @@ cost_explorer_attempts: ContextVar[CostExplorerAttempts | None] = ContextVar('co
 
 
 @contextmanager
-def count_cost_explorer_attempts(reserve: Callable[[bool], None]) -> Generator[CostExplorerAttempts]:
-    attempts = CostExplorerAttempts(reserve)
+def count_cost_explorer_attempts(reserve: Callable[[bool], None], retries: int) -> Generator[CostExplorerAttempts]:
+    attempts = CostExplorerAttempts(reserve, retries)
     token = cost_explorer_attempts.set(attempts)
     try:
         yield attempts

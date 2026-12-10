@@ -3886,11 +3886,12 @@ class LedgerTests(CostFixture):
         self.assertIsInstance(event.owner, ledger.DeliveryUnowned)
 
     def test_notice_reloads_settings_outside_the_ledger_lock_and_bounds_retries(self) -> None:
+        self.replace("notification_settings_read_attempts", "2")
         event = ledger.LimitEvent("daily:2026-01-15", self.start, "daily", Decimal(20), Decimal(20),
                                   "fixture-recipient", 10)
         self.assertTrue(self.book.save_limit_events((event,)))
         recipients: list[staff.Duty] = []
-        duties = (staff.Duty.BACKUP_ALERTS, staff.Duty.AWS_COST_CHANGES, staff.Duty.AWS_NOTICES)
+        duties = (staff.Duty.BACKUP_ALERTS, staff.Duty.AWS_COST_CHANGES)
 
         def change_settings_after_read(source: Path | conf.ConfigRead) -> config.SpendingSettings:
             with (self.state / "cost-ledger.lock").open("a") as lock:
@@ -3904,7 +3905,7 @@ class LedgerTests(CostFixture):
         with mock.patch.object(ledger, "read_settings", side_effect=change_settings_after_read):
             self.book.deliver_limit_notices(self.settings, self.start, notify)
 
-        self.assertEqual(len(recipients), 3)
+        self.assertEqual(len(recipients), 2)
         self.assertEqual(self.book.read_snapshot().events, [event])
         notify.assert_not_called()
         self.book.deliver_limit_notices(self.settings, self.start, notify)

@@ -118,7 +118,9 @@ class AwsCli:
 
     def _run(self, service: str, operation: str, arguments: Sequence[str], timeout_s: float) -> str:
         attempts = paid_calls.cost_explorer_attempts.get() if (service, operation) == COST_EXPLORER_READ else None
-        if attempts is not None:
+        if attempts is None:
+            return self._run_once(service, operation, arguments, timeout_s)
+        for _ in range(attempts.retries):
             attempts.start()
             started_attempt = attempts.count
             try:
@@ -133,7 +135,7 @@ class AwsCli:
             except subprocess.TimeoutExpired:
                 if attempts.count < started_attempt:
                     raise
-            attempts.start()
+        attempts.start()
         return self._run_once(service, operation, arguments, timeout_s)
 
     def _run_once(self, service: str, operation: str, arguments: Sequence[str], timeout_s: float) -> str:

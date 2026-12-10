@@ -4815,7 +4815,10 @@ class CostLedger:
             delivery = self._deliver_pending(settings_path, _notice_clock(notice_at, time.monotonic), send_spending_notice)
             if delivery is not _LimitNoticeDelivery.NO_ATTEMPT:
                 return self.saved_charges(settings_path)
-        settings = read_settings(source) if isinstance(source, Path) else source
+        configuration = (conf.read(settings_path) if settings_path is not None
+                         else conf.read_or_repository('aws_target', missing_keys_from_repository=True))
+        settings = read_settings(configuration) if isinstance(source, Path) else source
+        request_retries = configuration.whole('cost_explorer_request_retries')
 
         with self._account_refresh_lock():
             # Use the sender's lock order to check notices and count the read together.
@@ -4846,7 +4849,8 @@ class CostLedger:
                 with self._read_cost_explorer(settings, now, request_clock, last_good, pending_limits,
                                              lambda: fetch(start, end, now, settings.cost_explorer_read_usd),
                                              first_request=first_request, seconds_left=seconds_left,
-                                             prioritize_notices=prioritize_notices, settings_path=settings_path) as result:
+                                             prioritize_notices=prioritize_notices, settings_path=settings_path,
+                                             request_retries=request_retries) as result:
                     if result is None:
                         return last_good
                     state, readings = result
@@ -4876,7 +4880,9 @@ class CostLedger:
     def probe_charges(self, settings_path: Path, clock: Callable[[], float],
                       fetch: Callable[[int, int, int, Decimal], Sequence[ChargeRead]]) -> None:
         """Probe the previous UTC day with the shared count and failure accounting."""
-        settings = read_settings(conf.read(settings_path))
+        configuration = conf.read(settings_path)
+        settings = read_settings(configuration)
+        request_retries = configuration.whole('cost_explorer_request_retries')
         with self._account_refresh_lock():
             with self._locked() as state:
                 newest = max((self.directory / 'charges').glob('*.json'), default=None)
@@ -4894,7 +4900,8 @@ class CostLedger:
                 raise CostExplorerDailyLimit(settings.cost_explorer_daily_limit, today + 86400)
             with self._read_cost_explorer(settings, now, clock, last_good, pending_limits,
                                          lambda: fetch(today - 86400, today, now, settings.cost_explorer_read_usd),
-                                         first_request=FirstCostExplorerRequest.FEE_RESERVED, settings_path=settings_path):
+                                         first_request=FirstCostExplorerRequest.FEE_RESERVED, settings_path=settings_path,
+                                         request_retries=request_retries):
                 pass
 
     @contextmanager
@@ -4902,7 +4909,8 @@ class CostLedger:
                             last_good: ChargeRead | MeasurementUnavailable,
                             pending_limits: tuple[ChargeReadLimitPending, ...],
                             fetch: Callable[[], Sequence[ChargeRead] | None], *,
-                            first_request: FirstCostExplorerRequest, seconds_left: Callable[[], float] = lambda: inf,
+                            first_request: FirstCostExplorerRequest, request_retries: int,
+                            seconds_left: Callable[[], float] = lambda: inf,
                             prioritize_notices: bool = False, settings_path: Path | None = None,
                             ) -> Generator[tuple[LedgerEvidence, Sequence[ChargeRead]] | None]:
         """Reserve each request before sending it. Hold the ledger lock while saving the result."""
@@ -4967,7 +4975,7 @@ class CostLedger:
         deferred = False
         clear_alert = False
         try:
-            with paid_calls.count_cost_explorer_attempts(reserve_attempt) as attempts:
+            with paid_calls.count_cost_explorer_attempts(reserve_attempt, request_retries) as attempts:
                 try:
                     readings = fetch()
                 except _CostExplorerReadDeferred:
@@ -5344,8 +5352,10 @@ class CostLedger:
                     self._save(state)
                     return
 
-        for _ in range(3):
-            configuration = conf.read(settings_path, load=conf.read_bytes)
+        configuration = conf.read(settings_path, load=conf.read_bytes)
+        for read_number in range(configuration.whole('notification_settings_read_attempts')):
+            if read_number:
+                configuration = conf.read(settings_path, load=conf.read_bytes)
             settings = read_settings(configuration)
             restore: LimitEvent | None = None
             try:
