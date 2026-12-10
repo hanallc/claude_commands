@@ -1266,12 +1266,13 @@ The worker omits startup time when startup history is missing.
 It skips the reserve check when neither estimate is available.
 A variant that passes the median check can still need more time than the request has left.
 The worker skips that variant and checks the next one.
-If no variant fits the estimate, the caller can split an initial request with at least two modules.
+If no variant fits with headroom, the caller can split an initial request with at least two modules.
 The worker balances the two parts with the same module times it uses for admission.
 It checks both parts against a fresh launch budget and saves the lists before either part starts.
 It runs each part on a separate box in order under the same assignment.
 Each part has its own request lifetime and checks its own launch budget.
-If the slow estimate cannot fit a request or split, the worker logs the fallback and uses the previous admission check.
+If neither plan fits with headroom, the worker checks one box and then a split without headroom.
+If neither plan fits without headroom, the worker logs the fallback and uses the previous admission check.
 A confirmed refusal from a later variant still permits the worker to try a deferred variant.
 The caller joins both results and reports each box and test time.
 One red part makes the joined result red.

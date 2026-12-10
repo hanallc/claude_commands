@@ -6907,6 +6907,7 @@ print('200', end='')
 
     def run_gate_with_slow_history(self, seconds: float, *, red_part: int = 0, missing_history: bool = False,
                                   initial_test_budget_s: float | None = None,
+                                  longest_module_s: float | None = None, history_run_s: float = 700,
                                   interrupted_boxes: Sequence[int] = (), guest_error: str = '',
                                   guest_error_part: int = 1,
                                   repeat_after_error: Literal['current', 'legacy'] | None = None,
@@ -6997,13 +6998,17 @@ print('200', end='')
             return 0
 
         def slow_times(modules: Sequence[str], _vcpus: int) -> dict[str, float]:
-            return {module: seconds for module in modules if module != missing}
+            times = {module: seconds for module in modules if module != missing}
+            longest_module = 'scripts/fixture/test_01.py'
+            if longest_module_s is not None and longest_module in times:
+                times[longest_module] = longest_module_s
+            return times
 
         def history_limit(_vcpus: int, modules: Sequence[str], _jobs: int, _targeted: bool
                           ) -> gate_record.NoGateTimeLimit | gate_record.GateTimeLimit:
             if missing in modules:
                 return gate_record.NoGateTimeLimit('a fixture module has no history')
-            return gate_record.GateTimeLimit(1400, 2.0)
+            return gate_record.GateTimeLimit(2 * history_run_s, 2.0)
 
         with (mock.patch.object(gate, 'read_time_limit', side_effect=history_limit),
               mock.patch.object(cloud_gate, 'recorded_module_seconds', return_value=medians),
@@ -7074,6 +7079,18 @@ print('200', end='')
         self.assertTrue(outcome.run.passed)
         self.assertEqual([len(box) for box in boxes], [24])
 
+    def test_slow_module_launches_without_headroom_when_no_plan_fits_with_it(self) -> None:
+        for history_run_s in (1000, 950):
+            with self.subTest(history_run_s=history_run_s):
+                fixture = self if history_run_s == 1000 else self.retry_fixture()
+                fixture.configure_gate('result_margin_s=161.38')
+                outcome, boxes, output = fixture.run_gate_with_slow_history(
+                    10, longest_module_s=900, history_run_s=history_run_s, initial_test_budget_s=980.21)
+                assert isinstance(outcome, cloud_gate.CloudCompleted)
+                self.assertTrue(outcome.run.passed)
+                self.assertEqual([len(box) for box in boxes], [24])
+                self.assertNotIn('Use the previous admission check.', output)
+
     def test_split_balances_slowest_passes_and_keeps_a_red_part(self) -> None:
         outcome, boxes, output = self.run_gate_with_slow_history(900, red_part=1)
         assert isinstance(outcome, cloud_gate.CloudCompleted)
@@ -7115,8 +7132,15 @@ print('200', end='')
         self.assertEqual([len(box) for box in boxes], [12, 12])
         self.assertIn('test_two.py', boxes[0] + boxes[1])
 
+    def test_split_without_headroom_precedes_the_previous_admission_check(self) -> None:
+        outcome, boxes, output = self.run_gate_with_slow_history(930, history_run_s=950, initial_test_budget_s=980.21)
+        assert isinstance(outcome, cloud_gate.CloudCompleted)
+        self.assertTrue(outcome.run.passed)
+        self.assertEqual([len(box) for box in boxes], [12, 12])
+        self.assertNotIn('Use the previous admission check.', output)
+
     def test_split_falls_back_to_the_previous_admission_check_when_a_part_cannot_fit(self) -> None:
-        outcome, boxes, output = self.run_gate_with_slow_history(930)
+        outcome, boxes, output = self.run_gate_with_slow_history(1140)
         assert isinstance(outcome, cloud_gate.CloudCompleted)
         self.assertTrue(outcome.run.passed)
         self.assertEqual([len(box) for box in boxes], [24])

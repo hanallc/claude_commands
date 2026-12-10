@@ -1782,38 +1782,44 @@ class GateWorker:
         modules = cast(list[str], request.get('modules', []))
         can_split = len(modules) > 1 and not request.get('deadline_part') and not request.get('retry_launch')
         slow_history = cache(partial(slow_module_seconds, modules))
-        fallback_variants: list[tuple[int, bool]] = []
-        split: CloudSplitRequired | None = None
+        unpadded_variants: list[int] = []
+        fallback_variants: list[int] = []
+        split: tuple[str, CloudSplitRequired] | None = None
 
         @cache
         def headroom_percent() -> float:
             return conf.read_or_repository('cloud_gate', missing_keys_from_repository=True).number(
                 ESTIMATE_HEADROOM_PERCENT_KEY)
 
-        def defer_launch(offset: int, vcpus: int, times: dict[str, float], reserve_s: float,
-                         split: CloudSplitRequired | None, *, use_history_only: bool,
-                         has_slow_estimate: bool) -> CloudSplitRequired | None:
-            if use_history_only:
+        def defer_launch(check: str, offset: int, vcpus: int, times: dict[str, float], reserve_s: float, headroom: float,
+                         split: tuple[str, CloudSplitRequired] | None, *,
+                         has_slow_estimate: bool) -> tuple[str, CloudSplitRequired] | None:
+            if check == 'previous':
                 return split
             if can_split and times and split is None:
                 parts = balance_module_times(times)
                 part_budget = values.whole('lifetime_minutes') * 60 - reserve_s
-                headroom = headroom_percent()
                 if all(module_run_estimate([times[module] for module in part], vcpus, headroom) <= part_budget
                        for part in parts):
-                    split = CloudSplitRequired(parts=parts)
-            if has_slow_estimate:
-                fallback_variants.append((offset, True))
+                    split = check, CloudSplitRequired(parts=parts)
+            if headroom:
+                unpadded_variants.append(offset)
+            elif has_slow_estimate:
+                fallback_variants.append(offset)
             return split
 
         skipped_for_time = False
         fallback_logged = False
         launch_refusal: CloudDeclined | None = None
-        ranked_variants = ((choice, False) for choice in range(index, launch_end))
-        for offset, use_history_only in chain(ranked_variants, fallback_variants):
-            if use_history_only and split is not None:
+        refused_check = ''
+        # Try all one-box variants before selecting a split for the same estimate.
+        checks = (('headroom', range(index, launch_end)), ('unpadded', unpadded_variants), ('previous', fallback_variants))
+        ranked_checks = ((check, choices, offset) for check, choices in checks for offset in choices)
+        for check, choices, offset in ranked_checks:
+            if split is not None and check != split[0]:
                 break
-            if launch_refusal is not None and not use_history_only:
+            use_history_only = check == 'previous'
+            if refused_check == check and not use_history_only:
                 continue
             earlier_call_may_have_launched = False
             variant = variants[offset]
@@ -1858,8 +1864,8 @@ class GateWorker:
             history_run_s = seconds / factor if factor else 0.0
             missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
             times = {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
-            expected_run_s = (module_run_estimate(list(times.values()), vcpus, headroom_percent())
-                              if slow else history_run_s)
+            headroom = headroom_percent() if check == 'headroom' and (slow or can_split and times) else 0.0
+            expected_run_s = module_run_estimate(list(times.values()), vcpus, headroom) if slow else history_run_s
             reserve_s = 0.0
             if expected_run_s:
                 reserve_s = self.api.timeout_s + values.number('result_margin_s')
@@ -1869,8 +1875,8 @@ class GateWorker:
                 latest_launch = expires - reserve_s - expected_run_s
                 if self.clock() > latest_launch:
                     skipped_for_time = True
-                    split = defer_launch(offset, vcpus, times, reserve_s, split,
-                                         use_history_only=use_history_only, has_slow_estimate=bool(slow))
+                    split = defer_launch(check, offset, vcpus, times, reserve_s, headroom, split,
+                                         has_slow_estimate=bool(slow))
                     continue
             links['gate_time_limit_s'] = str(seconds)
             credentials = self.api.call('export-credentials', '--format', 'process', service='configure')
@@ -2033,8 +2039,9 @@ class GateWorker:
                     launch = {**saved_order, 'variant': offset + 1}
                     save(path, launch)
                     continue
-                remaining = variants[offset + 1:launch_end] if not use_history_only else ()
-                deferred = (variants[choice] for choice, _ in fallback_variants
+                remaining = tuple(variants[choice] for choice in choices if choice > offset) if not use_history_only else ()
+                later_choices = chain(unpadded_variants if check == 'headroom' else (), fallback_variants)
+                deferred = (variants[choice] for choice in later_choices
                             if split is None and (not use_history_only or choice > offset))
                 if not_sent(reason) and any(row.region != self.box_region for row in chain(remaining, deferred)):
                     # No box exists, so the next region can launch; this region's other variants would fail the same way.
@@ -2054,12 +2061,13 @@ class GateWorker:
                 if not definite_refusal(reason):
                     raise
                 launch_refusal = CloudDeclined(f'{size} in {zone}: {code}', 'aws_closed')
+                refused_check = check
                 save(path, {**saved_order, 'variant': offset + 1})
             else:
                 # The time check stopped the send. Clear the launch marker before the next variant.
                 skipped_for_time = True
-                split = defer_launch(offset, vcpus, times, reserve_s, split,
-                                     use_history_only=use_history_only, has_slow_estimate=bool(slow))
+                split = defer_launch(check, offset, vcpus, times, reserve_s, headroom, split,
+                                     has_slow_estimate=bool(slow))
                 save(path, {**saved_order, 'variant': offset + 1})
         self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
         if launch_refusal is not None and split is None:
@@ -2067,7 +2075,7 @@ class GateWorker:
         if skipped_for_time:
             record_lifetime_stop(request, 'launch refused')
             if split is not None:
-                return split
+                return split[1]
             return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
         return CloudDeclined('Spot capacity is unavailable in every configured region')
 
