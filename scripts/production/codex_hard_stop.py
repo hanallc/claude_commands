@@ -37,7 +37,6 @@ from scripts.whoami.agent_accounts import ClaudeConfigHome, ClaudeConfigLayout
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
 CLEANUP_REQUEST_ENV = "CODEX_HARD_STOP_REQUEST"
-MAC_CLAIM_CHECK_SECONDS = 0.25
 CLAUDE_ACCOUNT_OVERRIDE_PREFIXES = tuple(
     os.fsencode(name) + b"=" for name in agent_program.CLAUDE_PROVIDER_OVERRIDES
 )
@@ -1136,7 +1135,7 @@ def _mac_codex_home(directory: Path | ProcessNotEligible, homes: dict[Path, Acco
     return homes[directory]
 
 
-def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget
+def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, shutdown: conf.ConfigRead
                              ) -> moves.ObservedAdmittedMoveClaim | moves.NoAdmittedMemberMove:
     """Read an admitted claim for this exact leader within its own deadline."""
     from scripts.accounts import moves
@@ -1145,7 +1144,8 @@ def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget
 
     pid = leader.lifetime.pid
     try:
-        with operation_deadline.within(time.monotonic() + MAC_CLAIM_CHECK_SECONDS):
+        check_seconds = shutdown.number("mac.codex_claim_check_seconds")
+        with operation_deadline.within(time.monotonic() + check_seconds):
             if not any(moves.member_move_claim_folder().glob("native-*")):
                 return moves.NoAdmittedMemberMove.NONE
             if reader.identity(pid) != leader:
@@ -1224,7 +1224,8 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
               after_signals: AccountSignalStep | StopWithoutCleanup,
               authorization: MacStopAuthorization | LocalStop) -> HardStopReport:
     account = _account_directory(home)
-    grace = conf.read("shutdown").whole("kill_grace_seconds")
+    shutdown = conf.read("shutdown")
+    grace = shutdown.whole("kill_grace_seconds")
     reader = MacProcesses()
     claim_checks: dict[ProcessLifetime, moves.ObservedAdmittedMoveClaim] = {}
 
@@ -1232,7 +1233,7 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
         def check() -> None:
             from scripts.accounts import moves
 
-            claim = _observe_mac_codex_claim(reader, leader)
+            claim = _observe_mac_codex_claim(reader, leader, shutdown)
             if isinstance(claim, moves.ObservedAdmittedMoveClaim):
                 claim_checks[leader.lifetime] = claim
 

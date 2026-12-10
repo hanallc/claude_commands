@@ -16,7 +16,6 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Event, Thread
 from types import SimpleNamespace
 from typing import cast, override
 from unittest import mock
@@ -30,6 +29,16 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import codex_hard_stop, staff
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
 from scripts.whoami import agent_accounts, usage_store
+
+
+def _mac_codex_shutdown_settings(root: Path, claim_check_seconds: float = 0.25) -> conf.ConfigRead:
+    path = root / "shutdown.conf"
+    _ = path.write_text(f"""# whole: 1..
+kill_grace_seconds=2
+# range: 5e-324..
+mac.codex_claim_check_seconds={claim_check_seconds}
+""")
+    return conf.read(path)
 
 
 class CodexHardStopTests(unittest.TestCase):
@@ -486,8 +495,7 @@ class CodexHardStopTests(unittest.TestCase):
 
     def test_mac_codex_stop_selects_each_tree_whose_nearest_codex_uses_the_account(self) -> None:
         root = self.enterContext(isolated_hard_stop())
-        shutdown = root / "shutdown.conf"
-        _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
+        shutdown = _mac_codex_shutdown_settings(root)
         home, other = root / ".codex1", root / ".codex2"
         home.mkdir()
         other.mkdir()
@@ -540,7 +548,7 @@ class CodexHardStopTests(unittest.TestCase):
 
         with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
               mock.patch.object(codex_hard_stop, "MacProcesses", return_value=reader),
-              mock.patch.object(conf, "read", return_value=conf.read(shutdown))):
+              mock.patch.object(conf, "read", return_value=shutdown)):
             report = codex_hard_stop.stop_live(home, before_signal=before_signal)
         self.assertEqual(report.killed, (13001, 13002, 13003))
         self.assertEqual(report.failures, (codex_hard_stop.ProcessStopFailure(
@@ -552,8 +560,7 @@ class CodexHardStopTests(unittest.TestCase):
         root = self.enterContext(isolated_hard_stop())
         home = root / ".codex1"
         home.mkdir()
-        shutdown = root / "shutdown.conf"
-        _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
+        shutdown = _mac_codex_shutdown_settings(root)
         environment = b"CODEX_HOME=" + os.fsencode(home) + b"\0"
         pids = (31001, 31002, 31003)
         targets = {pid: codex_hard_stop.MacSignalTarget(ProcessLifetime(pid, "fixture"), pid, parent)
@@ -586,7 +593,7 @@ class CodexHardStopTests(unittest.TestCase):
                                    exits=mock.Mock(return_value=set(pids)), kill=kill)
                 with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
                       mock.patch.object(codex_hard_stop, "MacProcesses", return_value=reader),
-                      mock.patch.object(conf, "read", return_value=conf.read(shutdown)),
+                      mock.patch.object(conf, "read", return_value=shutdown),
                       mock.patch.object(usage_store, "store_file", return_value=root / "usage.json"),
                       mock.patch.object(agent_accounts, "codex_homes", return_value=[home]),
                       mock.patch.object(agent_accounts, "observe_workers_home", return_value=home),
@@ -607,13 +614,12 @@ class CodexHardStopTests(unittest.TestCase):
                 native.assert_not_called()
 
     def _mac_codex_claim_stop(self, stdin: int, *, read_login: Callable[[Path], str] | None = None,
-                              on_signal: Callable[[int], None] | None = None
+                              on_signal: Callable[[int], None] | None = None, claim_check_seconds: float = 0.25
                               ) -> tuple[codex_hard_stop.HardStopReport, tuple[int, ...]]:
         root = self.enterContext(isolated_hard_stop())
         home = root / ".codex1"
         home.mkdir()
-        shutdown = root / "shutdown.conf"
-        _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
+        shutdown = _mac_codex_shutdown_settings(root, claim_check_seconds)
         pids = (31001, 31002, 31003)
         targets = {pid: codex_hard_stop.MacSignalTarget(ProcessLifetime(pid, "fixture"), pid, parent)
                    for pid, parent in zip(pids, (1, 1, 31001), strict=True)}
@@ -638,7 +644,7 @@ class CodexHardStopTests(unittest.TestCase):
             codex_hard_stop.WeeklyZero("Codex", login, datetime(2026, 11, 29, tzinfo=timezone.utc)))
         with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
               mock.patch.object(codex_hard_stop, "MacProcesses", return_value=reader),
-              mock.patch.object(conf, "read", return_value=conf.read(shutdown)),
+              mock.patch.object(conf, "read", return_value=shutdown),
               mock.patch.object(usage_store, "store_file", return_value=root / "usage.json"),
               mock.patch.object(agent_accounts, "codex_homes", return_value=[home]),
               mock.patch.object(agent_accounts, "observe_workers_home", return_value=home),
@@ -668,7 +674,7 @@ class CodexHardStopTests(unittest.TestCase):
         def native(pid: int, _agent: str) -> herdr.NativeAgentProcess:
             nonlocal now
             if pid == 31001:
-                now += 1.0
+                now += 0.1875
             return herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {})
 
         read, write = os.pipe()
@@ -676,7 +682,7 @@ class CodexHardStopTests(unittest.TestCase):
         self.addCleanup(os.close, write)
         with (mock.patch.object(time, "monotonic", side_effect=lambda: now),
               mock.patch.object(herdr, "native_process", side_effect=native) as read_identity):
-            report, signals = self._mac_codex_claim_stop(read)
+            report, signals = self._mac_codex_claim_stop(read, claim_check_seconds=0.125)
         self.assertEqual(signals, (31001, 31003))
         self.assertEqual(report.killed, signals)
         self.assertEqual([failure.pid for failure in report.failures], [31002])
@@ -736,8 +742,9 @@ class CodexHardStopTests(unittest.TestCase):
                 self.assertEqual(report.killed, signals)
                 self.assertEqual([failure.pid for failure in report.failures], [] if pending else [31001, 31003])
 
-    def test_mac_codex_stop_does_not_wait_for_claim_thread_startup(self) -> None:
+    def test_mac_codex_stop_signals_before_claim_file_access(self) -> None:
         _ = self._mac_claim()
+        claim_directory = moves.member_move_claim_folder()
         read, write = os.pipe()
         self.addCleanup(os.close, read)
         queued: list[Callable[[], None]] = []
@@ -747,61 +754,51 @@ class CodexHardStopTests(unittest.TestCase):
             queued.append(probe)
             return len(queued)
 
-        with (os.fdopen(write, "wb") as lease,
-              mock.patch.object(codex_hard_stop, "Thread", create=True,
-                                return_value=mock.Mock(start=lease.close)) as blocking_thread,
-              mock.patch.object(codex_hard_stop, "start_new_thread", side_effect=submit)):
-            report, signals = self._mac_codex_claim_stop(read)
-            self.assertEqual(signals, (31001, 31002, 31003))
-            self.assertEqual(report.killed, signals)
-            self.assertEqual(len(queued), 2)
-            self.assertFalse(lease.closed)
-            blocking_thread.assert_not_called()
+        with os.fdopen(write, "wb") as lease:
+            def claim_folder() -> Path:
+                lease.close()
+                return claim_directory
+
+            def check_first_signal(pid: int) -> None:
+                if pid == 31001:
+                    self.assertFalse(lease.closed)
+
+            with (mock.patch.object(codex_hard_stop, "start_new_thread", side_effect=submit),
+                  mock.patch.object(moves, "member_move_claim_folder", side_effect=claim_folder) as read_claim_folder):
+                report, signals = self._mac_codex_claim_stop(read, on_signal=check_first_signal)
+                self.assertEqual(signals, (31001, 31002, 31003))
+                self.assertEqual(report.killed, signals)
+                self.assertEqual(len(queued), 2)
+                read_claim_folder.assert_not_called()
+                queued[0]()
+                self.assertTrue(lease.closed)
 
     def test_mac_codex_stop_uses_a_late_claim_for_a_later_signal(self) -> None:
         identity = self._mac_claim()
-        can_read = Event()
-        published = Event()
-        threads: list[Thread] = []
+        queued: list[Callable[[], None]] = []
         read, write = os.pipe()
         self.addCleanup(os.close, read)
         self.addCleanup(os.close, write)
 
-        def launch(*, target: Callable[[], None], daemon: bool) -> Thread:
-            first = not threads
-
-            def run() -> None:
-                target()
-                if first:
-                    published.set()
-
-            thread = Thread(target=run, daemon=daemon)
-            threads.append(thread)
-            return thread
-
         def submit(probe: Callable[[], None], args: tuple[()]) -> int:
             self.assertEqual(args, ())
-            launch(target=probe, daemon=True).start()
-            return len(threads)
+            queued.append(probe)
+            return len(queued)
 
         def native(pid: int, _agent: str) -> herdr.NativeAgentProcess:
-            if pid != 31001 or not can_read.wait(2):
+            if pid != 31001:
                 raise OSError("no fixture session")
             return herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {})
 
         def after_signal(pid: int) -> None:
             if pid == 31001:
-                can_read.set()
-                self.assertTrue(published.wait(2))
+                self.assertEqual(len(queued), 2)
+                queued[0]()
 
-        with (mock.patch.object(codex_hard_stop, "start_new_thread", side_effect=submit),
+        with (mock.patch.object(time, "monotonic", return_value=10.0),
+              mock.patch.object(codex_hard_stop, "start_new_thread", side_effect=submit),
               mock.patch.object(herdr, "native_process", side_effect=native)):
-            try:
-                report, signals = self._mac_codex_claim_stop(read, on_signal=after_signal)
-            finally:
-                can_read.set()
-                for thread in threads:
-                    thread.join(2)
+            report, signals = self._mac_codex_claim_stop(read, on_signal=after_signal)
         self.assertEqual(signals, (31001, 31002))
         self.assertEqual(report.killed, signals)
         self.assertEqual([failure.pid for failure in report.failures], [31003])
