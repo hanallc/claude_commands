@@ -1587,7 +1587,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_resume_report_names_an_unreadable_legacy_hold(self) -> None:
         row = self.pause_recipient()
-        self.paused_message("impl", "A readable report.")
+        _ = self.paused_message("impl", "A readable report.")
         broken = review_hold.LegacyReviewHoldKey(row.current_session).state_path
         broken.parent.mkdir(parents=True)
         _ = broken.write_text("{invalid", encoding="utf-8")
