@@ -3391,6 +3391,9 @@ Waiting rows have no machine value. Services lines do not change.
 The admission service admits each running step on its own machine. No per-row protocol field is added.
 `keep_aside_text` explains each admitted run's need, swap-backed use, slot bytes, and kept bytes.
 `RoomCheck.basis` records `Fits`, `StartsAlone`, `WithinSlot`, or `DoesNotFit` in the admission walk.
+When no run of ours is admitted, the first step starts without room (`StartsAlone`) only when its need is above total memory less the safety.
+Any other step waits with `DoesNotFit` until it fits the room, so memory that agents hold does not admit a step that earlyoom kills (List 2671).
+Free swap is not room: zram swap uses RAM, and on 2026-12-10 swap ran out before the kill.
 `admission_pass` records one `HeadCause` on `HeadAdmissionStatus`.
 `HeadExplanation` retains that cause for the view and release advice.
 The formatters read the captured cause and room without a second room calculation.
@@ -3696,6 +3699,7 @@ Absent and unnamed waits stay in the full order.
 The page omits waits with no name source.
 Placement, memory admission, and continuation claims use the eligible rows in this order.
 The head-stall check uses the first waiter that can run on natedev.
+When no step of ours runs, the head-stall notice reads `app-agents.slice` and says "natedev memory is held outside the build queue: <GiB> in agent sessions." (List 2671).
 The grant pass shows a newly granted row in Waiting without a move handle.
 The first pass that counts its reservation shows the row in Running and includes the memory charge.
 When run times tie, the earlier step arrival comes first. PID breaks a tie in step arrival.
