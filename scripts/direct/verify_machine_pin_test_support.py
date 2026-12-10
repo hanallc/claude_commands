@@ -33,3 +33,9 @@ def machine_pin(words: Sequence[str]) -> tuple[tuple[str, ...], dict[str, str]]:
         kept.append(word)
         index += 1
     return tuple(kept), {PIN_ENVIRONMENT: pin}
+
+
+def pinned_command(words: Sequence[str]) -> tuple[str, ...]:
+    """A command that runs the words with the pin of their old machine flag set by env."""
+    kept, pin = machine_pin(words)
+    return ("env", f"{PIN_ENVIRONMENT}={pin[PIN_ENVIRONMENT]}", *kept)
