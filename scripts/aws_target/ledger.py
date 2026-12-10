@@ -3736,25 +3736,14 @@ class CostLedger:
         return self._read()
 
     def _read_cost_read_status(self) -> _CostReadStatus:
+        """Read the watch record without opening the ledger."""
         try:
             with self._cost_refresh_lock.open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                try:
-                    status_file = self._cost_read_status_path.open('rb')
-                except FileNotFoundError:
-                    if not self.path.exists():
+                with self._cost_read_status_path.open('rb') as status_file:
+                    if os.fstat(status_file.fileno()).st_mtime_ns <= os.fstat(lock.fileno()).st_mtime_ns:
                         return _CostReadStatus()
-                else:
-                    with status_file:
-                        try:
-                            ledger_mtime = self.path.stat().st_mtime_ns
-                        except FileNotFoundError:
-                            ledger_mtime = None
-                        if ledger_mtime is None or os.fstat(status_file.fileno()).st_mtime_ns > ledger_mtime:
-                            data = cast(object, json.load(status_file))
-                            return _CostReadStatus.decode(mapping(data))
-                with self._locked(lock_wait='no wait') as state:
-                    return self._write_cost_read_status(state)
+                    return _CostReadStatus.decode(mapping(cast(object, json.load(status_file))))
         except (FileNotFoundError, BlockingIOError):
             return _CostReadStatus()
         except (OSError, ValueError) as error:
@@ -3865,14 +3854,19 @@ class CostLedger:
         _ = _decode(document)
         write_text_atomic(self.path, json.dumps(document, sort_keys=True) + "\n")
 
-    def _write_cost_read_status(self, state: LedgerEvidence) -> _CostReadStatus:
+    def _save_cost_read_state(self, state: LedgerEvidence) -> None:
+        """Mark the watch record stale before saving a change to its data."""
+        self._cost_refresh_lock.touch()
+        self._publish(state)
+        self._write_cost_read_status(state)
+
+    def _write_cost_read_status(self, state: LedgerEvidence) -> None:
         """Publish the small watch record while the caller holds the ledger lock."""
         status = _CostReadStatus.from_evidence(state)
         try:
             write_text_atomic(self._cost_read_status_path, json.dumps(asdict(status)) + '\n')
         except OSError as error:
             print(f'aws_target: cannot save the cost read status: {error}', file=sys.stderr)
-        return status
 
     def bill_paths(self) -> tuple[Path, ...]:
         return tuple(sorted((self.directory / 'charges').glob('*.json')))
@@ -4742,9 +4736,10 @@ class CostLedger:
         state.reconciliations.append(reconciliation)
         previous_success = state.charge_refresh_at
         state.charge_refresh_at = max(state.charge_refresh_at, reading.at)
-        self._save(state)
         if state.charge_refresh_at != previous_success:
-            _ = self._write_cost_read_status(state)
+            self._save_cost_read_state(state)
+        else:
+            self._save(state)
 
     def _recover_saved_bills(self, state: LedgerEvidence,
                              settings: SpendingSettings) -> tuple[ChargeRead | MeasurementUnavailable, bool]:
@@ -4837,7 +4832,7 @@ class CostLedger:
                 can_read = due and (first_request is FirstCostExplorerRequest.RESERVE_AT_SEND
                                     or self._count_read(state, settings, now))
                 if not can_read:
-                    _ = self._write_cost_read_status(state)
+                    self._write_cost_read_status(state)
                 pending_limits = tuple(cap for cap in state.charge_read_limit_notices.values()
                                        if isinstance(cap, ChargeReadLimitPending))
             if not can_read:
@@ -4952,8 +4947,7 @@ class CostLedger:
                     pending_limits = tuple(cap for cap in state.charge_read_limit_notices.values()
                                            if isinstance(cap, ChargeReadLimitPending))
                 if moving_reservation and not allowed:
-                    self._publish(state)
-                    _ = self._write_cost_read_status(state)
+                    self._save_cost_read_state(state)
                 if not allowed:
                     limit = CostExplorerDailyLimit if first else CostExplorerReadStoppedAtLimit
                     raise limit(settings.cost_explorer_daily_limit, request_day + 86400)
@@ -4966,8 +4960,7 @@ class CostLedger:
                     release_reservation(state, attempt_at, fee_saved=True)
                     if before_attempt is not None:
                         state.cost_explorer_reads, state.charge_read_limit_notices = before_attempt
-                    self._publish(state)
-                    _ = self._write_cost_read_status(state)
+                    self._save_cost_read_state(state)
                     pending_limits = tuple(cap for cap in state.charge_read_limit_notices.values()
                                            if isinstance(cap, ChargeReadLimitPending))
 
@@ -5003,8 +4996,7 @@ class CostLedger:
             with self._locked() as state:
                 if not isinstance(state.charge_read_notice, NoChargeReadNotice):
                     state.charge_read_notice = NoChargeReadNotice()
-                    self._save(state)
-                    _ = self._write_cost_read_status(state)
+                    self._save_cost_read_state(state)
                 clear_alert = True
                 yield state, readings
         finally:
@@ -5052,8 +5044,7 @@ class CostLedger:
                 new_streak = True
                 notice = ChargeReadNoticePending(now)
                 state.charge_read_notice = notice
-            self._save(state)
-            _ = self._write_cost_read_status(state)
+            self._save_cost_read_state(state)
         sent_to = notice.sent_to if isinstance(notice, ChargeReadNoticeDelivered) else ''
         if isinstance(notice, ChargeReadNoticePending) and not new_streak:
             # The active row keeps the recipient if the ledger write after delivery fails.
@@ -5118,7 +5109,7 @@ class CostLedger:
         if len(state.cost_explorer_reads) == limit and day_start not in state.charge_read_limit_notices:
             state.charge_read_limit_notices[day_start] = ChargeReadLimitPending(now, limit)
         try:
-            self._publish(state)
+            self._save_cost_read_state(state)
         except OSError as error:
             state.cost_explorer_reads = previous_reads
             state.charge_read_limit_notices = previous_notices
@@ -5126,13 +5117,11 @@ class CostLedger:
                 _ = state.cost_explorer_request_fees.pop()
             if replaces_reservation or isinstance(error, AtomicDurabilityUnconfirmed):
                 try:
-                    self._publish(state)
-                    _ = self._write_cost_read_status(state)
+                    self._save_cost_read_state(state)
                 except OSError as release_error:
                     print(f'aws_target: cannot confirm the Cost Explorer reservation release: {release_error}',
                           file=sys.stderr)
             raise
-        _ = self._write_cost_read_status(state)
         return True
 
     def _save_account_charge(self, state: LedgerEvidence, settings: SpendingSettings, now: int,

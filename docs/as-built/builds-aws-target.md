@@ -842,16 +842,19 @@ It logs a save error for an older day and continues with the other days.
 The query groups costs and quantities by usage type.
 AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
-The ledger records the actual fee for each request.
+The service stores the request count and fees in `cost-ledger.json`.
 Each page and retry counts separately.
 The request count resets at 00:00 UTC.
 The request that reaches the cap starts one notice for that UTC day.
+The service leaves existing `paid_calls/s3/YYYY-MM-DD.count` files in place.
 Alert 73 reports a failed read once per streak.
 A successful read ends the streak.
 Alert 74 reports an overdue read after the read interval plus two refresh intervals.
 The next recorded read result ends the overdue streak.
 Both alerts go to the holder of the duty in `notification_recipient`, which is `aws-notices`.
-The minute machine watch checks for overdue reads without calling AWS.
+The minute machine watch reads `cost-read-status.json` for the last attempt, last success, failure streak, and current UTC day count.
+The `cost-refresh.lock` file prevents checks during a refresh and marks a status that needs replacement.
+The watch checks only when the status is newer than the lock.
 The watch derives the first settled amount from the first sequence of equal counted reads.
 The last section of the AWS page, `Late bill changes`, gives one summary line: the count of changed days, the total change and the largest change.
 Its day table lists each day with a different current amount and stays closed until it is opened.
