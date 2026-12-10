@@ -305,10 +305,10 @@ Selected-row links with `--production NAME C27` still open their own signed `cha
 The console sends `Cache-Control: no-store`, a same-origin content policy, and permits same-origin framing.
 Its title is **Hana console**, followed by the selected page title.
 
-The navigation shows Accounts, AWS, AWS Machines, Builds, Disks, Mockups, Studio, Review and Placement disk POC.
+The navigation shows Accounts, AWS, AWS Machines, Builds, Disks, Mockups, Studio, Review, Placement disk POC, and Jack panel.
 The desktop has no top bar: each page shows its title once, as its own heading.
-Every page uses `page_frame.STYLE`, except the Placement disk POC page.
-That page is a standalone document with its own layout and styles, and it has no status line.
+The two POC pages use their own layouts and styles. Each has a title and owner control.
+The other pages use `page_frame.STYLE`.
 Each page centers its main column in the console frame, with a maximum width of 1124px.
 A page whose `main` has the `page-wide` class uses the full pane width instead; the Builds page is the only one.
 The title starts 32px from the top and left edges of that column.
@@ -3982,13 +3982,22 @@ The command exits with status 1 if any item fails.
 ### Placement disk POC page
 
 `/console/placement-disk.html` shows the placement disk proof of concept from Hanadocs.
-It is the last navigation entry, with the label `Placement disk POC` and the `torus` icon.
+It uses the label `Placement disk POC` and the `torus` icon.
 The server reads the HTML file named by `placement_disk.file` in `config/console.conf` on each request.
 It does not copy the file, so an edit to the file shows after a page refresh.
 The server adds the page owner control at the first `<h1>` after `<main>`.
 The panel adds the frozen top height to its top padding when it scrolls a control into view.
 When the file is missing or unreadable, or the `~` path names an unknown user, the server returns 503 with `The Placement disk POC page is not available.`
 The page loads three.js from cdnjs. Served page documents send no Content-Security-Policy, so the load works in the console frame.
+
+### Jack panel POC page
+
+`/console/jack-panel.html` shows the Jack panel proof of concept from Hanadocs.
+The `Jack panel` tab follows `Placement disk POC` and uses the `plug` icon.
+The server reads `jack_panel.file` from `config/console.conf` on each request.
+The server adds the owner control at the panel heading.
+The server returns 503 when it cannot read the file.
+The page uses WebGL and loads three.js from cdnjs.
 
 ### Rebuilds page
 
@@ -4977,7 +4986,7 @@ The alert guard uses only the configured folder.
 `REVIEW_LINKS_ROOT` overrides the delivery folder.
 The page, the footer and `/next` use these same folder readers.
 
-`placement_disk.file` in `config/console.conf` names the Placement disk POC file; see [Placement disk POC page](#placement-disk-poc-page).
+`placement_disk.file` and `jack_panel.file` in `config/console.conf` name the POC files.
 A `~` at the start of the path expands to the home folder.
 `studio_avatar_root` in `config/review_links.conf` names the Studio picture folder; see [The Studio page](#the-studio-page).
 It must be an absolute path or start with `~`.
