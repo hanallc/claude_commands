@@ -7864,20 +7864,6 @@ class ReadingAlertTests(unittest.TestCase):
             self.assertEqual([recipient for recipient, _ in sent], [missing.address])
             self.assertTrue(sent[0][1].startswith("No staff row holds build-reading-alerts;"))
 
-    def test_memory_readings_use_the_configured_paths(self) -> None:
-        # List 420: build_admission.conf names the memory files; a test fixture still names its own file.
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            write_memory_config(root / "build_admission.conf", meminfo_path=str(root / "meminfo"),
-                                memory_pressure_path=str(root / "pressure"))
-            with mock.patch.dict(os.environ, {"CONF_DIR": directory}):
-                for name in ("BUILDLOG_MEMINFO", "BUILDLOG_MEMORY_PRESSURE"):
-                    _ = os.environ.pop(name, None)
-                self.assertEqual(service.reading_path("meminfo_path", "BUILDLOG_MEMINFO"), root / "meminfo")
-                self.assertEqual(service.reading_path("memory_pressure_path", "BUILDLOG_MEMORY_PRESSURE"), root / "pressure")
-                os.environ["BUILDLOG_MEMINFO"] = str(root / "fixture")
-                self.assertEqual(service.reading_path("meminfo_path", "BUILDLOG_MEMINFO"), root / "fixture")
-
     def test_one_message_per_unreadable_stretch_and_another_after_recovery(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.clock.epoch = time.time()

@@ -558,11 +558,6 @@ def reading_alert_recipient() -> duty_alert.Recipient:
     return duty_alert.recipient(staff.Duty.BUILD_READING_ALERTS)
 
 
-def reading_path(key: str, fixture_variable: str) -> Path:
-    """Read the path of a memory reading in build_admission.conf. A test fixture names its own file in the environment."""
-    return Path(os.environ.get(fixture_variable) or conf.read("build_admission").text(key))
-
-
 def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.AlertClaim,
                           hold: UnreadableReadingHold, elapsed: float) -> None:
     """Send the claimed alert outside the admission pass. A switched-off alert counts as delivered."""
@@ -802,7 +797,7 @@ class SystemReadings:
 
     def host(self) -> records.HostMemory | records.ReadingUnavailable:
         try:
-            host = gate.read_meminfo(reading_path("meminfo_path", "BUILDLOG_MEMINFO"))
+            host = gate.read_meminfo(Path(os.environ.get("BUILDLOG_MEMINFO", "/proc/meminfo")))
             window = conf.read("build_admission").whole("agent_swap_window_seconds")
             returning = self.swap_in.read(Path(os.environ.get("BUILDLOG_VMSTAT", "/proc/vmstat")), time.monotonic(), window)
             return (replace(host, swap_in_window_bytes=returning, swap_in_window_seconds=window)
@@ -811,11 +806,7 @@ class SystemReadings:
             return records.ReadingUnavailable(str(error) or "memory reading unavailable")
 
     def pressure(self, host: records.HostMemory, policy: records.AdmissionPolicy) -> records.Pressure:
-        try:
-            path = reading_path("memory_pressure_path", "BUILDLOG_MEMORY_PRESSURE")
-        except conf.Unusable as error:
-            return records.PressureUnavailable(str(error))
-        return gate.read_pressure(host, policy=policy, pressure_path=path)
+        return gate.read_pressure(host, policy=policy)
 
     def build_space(self, floor: int) -> records.BuildSpaceHold | records.NoBuildSpaceHold:
         from scripts.lib.build_folders import build_root
@@ -5097,21 +5088,13 @@ class AdmissionServer:
         return self._read_configuration() if self._configuration_changed() or isinstance(configuration, NoPass) else configuration
 
 
-    @staticmethod
-    def _reading_alert_path(key: str, fixture_variable: str) -> Path:
-        """Name the unreadable reading. An unusable path key names the settings file."""
-        try:
-            return reading_path(key, fixture_variable)
-        except conf.Unusable:
-            return conf.path("build_admission")
-
     def _check_reading_alert(self, inputs: records.QueueInputs, result: gate.PassResult, config: records.MemoryConfig) -> None:
         """Measure unreadable holds with the service clock and start at most one sender."""
         if isinstance(inputs.host, records.ReadingUnavailable):
-            path = self._reading_alert_path("meminfo_path", "BUILDLOG_MEMINFO")
+            path = Path(os.environ.get("BUILDLOG_MEMINFO", "/proc/meminfo"))
             reason = inputs.host.reason
         elif isinstance(inputs.pressure, records.PressureUnavailable):
-            path = self._reading_alert_path("memory_pressure_path", "BUILDLOG_MEMORY_PRESSURE")
+            path = Path(os.environ.get("BUILDLOG_MEMORY_PRESSURE", "/proc/pressure/memory"))
             reason = inputs.pressure.reason
         else:
             self.reading_hold = NoReadingHold()
