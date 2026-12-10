@@ -364,7 +364,7 @@ class AccountsConfigurationTests(unittest.TestCase):
 class LaunchWarningTests(unittest.TestCase):
     warnings = (
         "herdr agents:w16:p6BC: pane is starting",
-        "herdr agents:w16:p6BC tab w16:t4: pane evidence is unknown: two foreground processes; row placement retained",
+        "herdr agents:w16:p6BC tab w16:t4: pane evidence is unknown: agent argv is unavailable; row placement retained",
         "anomaly: worker-1: pane evidence is incomplete; absence is unproved; correct the evidence and retry",
     )
     account_notes = ("claude1: fixture account problem", "mac unavailable: counts are natedev only")
@@ -427,7 +427,8 @@ class LaunchWarningTests(unittest.TestCase):
             "ROW_PANE_EVIDENCE_UNKNOWN": {
                                    "first_line": "herdr agents:w16:p6BC: pane evidence is unknown; row placement retained",
                                    "first_seen": self.start.isoformat(),
-                                    "last_seen": self.start.isoformat(), "read_count": 1, "reported": True},
+                                   "last_seen": self.start.isoformat(), "read_count": 1, "reported": True,
+                                   "reason": "agent argv is unavailable"},
         }})
         _ = self.read(midnight, second)
         self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-26", "warnings": {
@@ -533,9 +534,17 @@ class LaunchWarningTests(unittest.TestCase):
         self.assertEqual(self.reports, [self.reports[0]] * 4)
         self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-26", "warnings": {}})
 
+    def test_record_keeps_the_fixed_reason_and_discards_the_dynamic_suffix(self) -> None:
+        line = self.warnings[1].replace("; row placement", ". Foreground programs are fixture-private; row placement")
+        _ = self.read(self.start, line)
+        record = self.record.read_text()
+        self.assertIn('"reason": "agent argv is unavailable"', record)
+        self.assertNotIn("fixture-private", record)
+        self.assertNotIn("agent argv is unavailable", self.reports[0].text)
+
     def test_example_drops_the_free_reason_and_unvalidated_location(self) -> None:
         email = "fixture@example.invalid"
-        line = self.warnings[1].replace("two foreground processes", f"unknown login {email}")
+        line = self.warnings[1].replace("agent argv is unavailable", f"unknown login {email}")
         _ = self.read(self.start, line)
         example = "herdr agents:w16:p6BC: pane evidence is unknown; row placement retained"
         self.assertIn(example, self.record.read_text())

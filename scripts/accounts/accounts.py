@@ -5884,6 +5884,28 @@ def account_statuses() -> list[AccountStatus]:
     return statuses
 
 
+@dataclass(frozen=True)
+class StoredClaudeLoginDate:
+    label: str
+    at: datetime
+
+
+def _stored_claude_login_end(usage: usage_store.StoredUsage | None) -> agent_accounts.LoginEndKnown | agent_accounts.LoginEndUnknown:
+    return agent_accounts.login_end_from_iso(usage.get("login_ends_at") if usage is not None else None)
+
+
+def read_stored_claude_login_dates() -> tuple[StoredClaudeLoginDate, ...]:
+    """Read dates for the current logins in numbered Claude folders."""
+    stored = usage_store.load()
+    dates: list[StoredClaudeLoginDate] = []
+    for named in _existing_named_accounts():
+        login = agent_accounts.claude_on_disk(named.dir).email
+        if login and isinstance(end := _stored_claude_login_end(stored.get(usage_store.key("Claude", login))),
+                                agent_accounts.LoginEndKnown):
+            dates.append(StoredClaudeLoginDate(named.label, end.at))
+    return tuple(dates)
+
+
 def codex_statuses(workers_home: Path) -> list[CodexStatus]:
     """Every listed home, then unheld noted accounts whose home is not listed."""
     statuses: list[CodexStatus] = []
@@ -6803,7 +6825,7 @@ def _status_row(
         read_at, usage_store.latest_read_outcome(usage or usage_store.StoredUsage()) if login
         else agent_accounts.UsageReadOutcome.OK,
         _stored_time((usage or {}).get("attempted_at", "")) or StatusUnavailable(),
-        login_ends_at=agent_accounts.login_end_from_iso((usage or {}).get("login_ends_at"))
+        login_ends_at=_stored_claude_login_end(usage)
         if login and tool == "claude" else agent_accounts.LoginEndUnknown(),
         fable_left_percent=fable_left, limit_reset_count=limit_reset_count, fable_reset_count=fable_reset_count,
         codex_work_readiness=codex_readiness,
@@ -8140,7 +8162,7 @@ class DiagnosticStream(io.StringIO):
 class LaunchWarningKind(Enum):
     ROW_PANE_STARTING = (r"herdr (?P<location>[^:\s]+:\S+): pane is starting", "pane is starting")
     ROW_PANE_EVIDENCE_UNKNOWN = (
-        r"herdr (?P<location>[^:\s]+:\S*) tab \S*: pane evidence is unknown: .*; row placement retained",
+        r"herdr (?P<location>[^:\s]+:\S*) tab \S*: pane evidence is unknown: (?P<reason>.*); row placement retained",
         "pane evidence is unknown; row placement retained",
     )
     WORKER_PANE_EVIDENCE_INCOMPLETE = (
@@ -8163,6 +8185,22 @@ class LaunchWarningKind(Enum):
                     line.removeprefix("herdr ").removesuffix(f": {self.message}"))
         return self.example(location)
 
+    def local_reason(self, value: object) -> str:
+        if self is not LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN or not isinstance(value, str):
+            return ""
+        # Error text can contain local data. Keep only fixed reasons from the pane scan.
+        reason = value.partition(". Foreground programs are ")[0]
+        if reason in {
+            "agent argv is unavailable",
+            "another foreground Codex process has no arguments",
+            "Codex launch identity is unavailable",
+            "foreground process ancestry is unavailable",
+            "foreground process is outside the Codex process tree",
+            "foreground thread group is unavailable",
+        }:
+            return reason
+        return ""
+
 
 @dataclass(frozen=True)
 class LaunchWarningReportKey:
@@ -8177,9 +8215,11 @@ class DailyLaunchWarning:
     last_seen: datetime
     read_count: int
     reported: bool = False
+    reason: str = ""
 
-    def include_capture(self, example: str, seen_at: datetime, *, first_in_read: bool) -> DailyLaunchWarning:
+    def include_capture(self, example: str, reason: str, seen_at: datetime, *, first_in_read: bool) -> DailyLaunchWarning:
         return replace(self, first_line=example if seen_at < self.first_seen else self.first_line,
+                       reason=reason if reason and (not self.reason or seen_at < self.first_seen) else self.reason,
                        first_seen=min(self.first_seen, seen_at), last_seen=max(self.last_seen, seen_at),
                        read_count=self.read_count + int(first_in_read))
 
@@ -8236,9 +8276,11 @@ class LaunchWarningStream(DiagnosticStream):
                 continue
             seen_at = _launch_warning_now()
             self.launch_lines.add(line)
-            example = kind.example(match.groupdict().get("location", ""))
+            fields = match.groupdict()
+            reason = kind.local_reason(fields.get("reason"))
+            example = kind.example(fields.get("location", ""))
             try:
-                _record_launch_warning(self._record_path, kind, example, seen_at, self._counted)
+                _record_launch_warning(self._record_path, kind, example, reason, seen_at, self._counted)
             except OSError as error:
                 self._record_errors.append(error)
             return
@@ -8299,9 +8341,11 @@ def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
             if first_seen > last_seen:
                 raise ValueError("invalid launch warning times")
             example = kind.stored_example(line)
-            sanitized |= example != line
+            saved_reason = observation.get("reason", "")
+            reason = kind.local_reason(saved_reason)
+            sanitized |= example != line or reason != saved_reason
             record.warnings[LaunchWarningReportKey(observed_day, kind)] = DailyLaunchWarning(
-                example, first_seen, last_seen, count, reported)
+                example, first_seen, last_seen, count, reported, reason)
     if sanitized:
         _save_launch_warning_record(path, record)
     return record
@@ -8310,10 +8354,13 @@ def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
 def _save_launch_warning_record(path: Path, record: LaunchWarningRecord) -> None:
     days: dict[str, dict[str, object]] = {}
     for key, item in record.warnings.items():
-        days.setdefault(key.day.isoformat(), {})[key.kind.name] = {
+        entry: dict[str, object] = {
             "first_line": item.first_line, "first_seen": item.first_seen.isoformat(), "last_seen": item.last_seen.isoformat(),
             "read_count": item.read_count, "reported": item.reported,
         }
+        if item.reason:
+            entry["reason"] = item.reason
+        days.setdefault(key.day.isoformat(), {})[key.kind.name] = entry
     day = record.day.isoformat()
     current = days.pop(day, {})
     data: dict[str, object] = {"day": day, "warnings": current}
@@ -8410,7 +8457,7 @@ def _load_current_launch_warning_record(path: Path, day: date) -> tuple[LaunchWa
     return record, True
 
 
-def _record_launch_warning(path: Path, kind: LaunchWarningKind, example: str, seen_at: datetime,
+def _record_launch_warning(path: Path, kind: LaunchWarningKind, example: str, reason: str, seen_at: datetime,
                            counted: set[LaunchWarningReportKey]) -> None:
     day = seen_at.astimezone(_LAUNCH_WARNING_ZONE).date()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -8418,8 +8465,8 @@ def _record_launch_warning(path: Path, kind: LaunchWarningKind, example: str, se
         record, _ = _load_current_launch_warning_record(path, day)
         key = LaunchWarningReportKey(day, kind)
         prior = record.warnings.get(key)
-        record.warnings[key] = (DailyLaunchWarning(example, seen_at, seen_at, 1) if prior is None else
-                                prior.include_capture(example, seen_at, first_in_read=key not in counted))
+        record.warnings[key] = (DailyLaunchWarning(example, seen_at, seen_at, 1, reason=reason) if prior is None else
+                                prior.include_capture(example, reason, seen_at, first_in_read=key not in counted))
         _save_launch_warning_record(path, record)
         counted.add(key)
 
