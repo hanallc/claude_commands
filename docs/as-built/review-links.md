@@ -2016,6 +2016,19 @@ Its focus, draft and text selection stay.
 The List measures the open row before and after an update or a save result, then scrolls by the difference.
 If the frozen top grows during refresh, a visible row moves below it after the picture tabs or the status line change.
 At a scroll limit, it adds space to keep the row in place.
+
+### The Studio item overlay on other pages
+
+A page outside the Studio shows one List item in the Studio item overlay (List 2626).
+`page_frame.STUDIO_CARD_HOST` adds the `studioCard` host to the page. The Builds page has it.
+- `studioCard.prepare()` loads the Studio in a hidden full-page frame. Call it when a list of items opens.
+- `studioCard.open(key, returnTo)` shows the item for the List key `<keeper>/L<number>`.
+- `studioCard.release()` removes the frame.
+In the frame, the Studio hides its page and shows only the item overlay (`data-list-card-only`).
+The hidden List table takes no layout, so the overlay opens without a style pass over the whole List.
+The item is editable exactly as in the Studio overlay, because it is the same code.
+Esc or Close closes the item, and focus goes back to `returnTo`.
+A page that has the host has no copy of the overlay markup, style or script.
 The List keeps the open row in place while another row changes height during an animation.
 It reserves space below the list before a row shrinks near the bottom.
 User scrolling ends the correction and removes the extra space.
