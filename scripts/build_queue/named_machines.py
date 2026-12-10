@@ -11,7 +11,7 @@ only when its supervisor process is on the caller's chain.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
@@ -85,11 +85,19 @@ class _ProcessStat:
     start: str
 
 
-def requested_machines(request: wire.Request) -> tuple[str, ...]:
+type FixedReading = Mapping[str, placement.AllowedHost | placement.FixedExclusion]
+
+
+def requested_machines(request: wire.Request, reading: FixedReading | None = None) -> tuple[str, ...]:
     """The machines the caller chose, or none when the code and the configuration choose (List 2602).
 
     A pin and a local route of the caller's own choice name a machine. A step fact (macOS, Linux-only code,
     this host), a tree write and a local route that the configuration made are the code's choice.
+    `reading` is the queue's own reading of the configuration for this step (bob 15:01, point 3). The candidates and
+    the local_from_configuration field come from the caller's reading, and a caller's CONF_DIR can change that reading.
+    A step on the configured order whose candidates leave out a machine that the queue allows names the machines it kept.
+    A step that keeps only targets outside the reading (the Hana GPU targets of --gpu-targets) is the code's choice.
+    An empty reading (the queue cannot read the step's repository) proves nothing either way.
     """
     if isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
         targets = request.identity.gate_targets
@@ -100,19 +108,31 @@ def requested_machines(request: wire.Request) -> tuple[str, ...]:
     route = request.route
     if isinstance(route, target_config.PinnedTarget):
         return (route.target,)
-    if isinstance(route, target_config.LocalRequired) and not _local_by_code(request):
+    if isinstance(route, target_config.LocalRequired) and not _local_by_code(request, reading):
         return (local_machine(),)
+    if (isinstance(route, target_config.AnyEligibleTarget) and reading
+            and isinstance(request.constraints.selection, placement.ConfiguredOrder)
+            and request.identity.gate_targets is None):
+        kept = tuple(dict.fromkeys(candidate.destination.target for candidate in request.constraints.candidates))
+        # The reading leaves out the Hana GPU targets; a --gpu-targets step keeps only those, as the code chose.
+        if (any(target in reading for target in kept)
+                and any(isinstance(eligibility, placement.AllowedHost) and target not in kept
+                        for target, eligibility in reading.items())):
+            return kept
     return ()
 
 
-def _local_by_code(request: wire.PlacementRequest) -> bool:
-    """True when the code keeps the step on natedev: a tree write, or a configuration that excludes every other machine.
+def _local_by_code(request: wire.PlacementRequest, reading: FixedReading | None) -> bool:
+    """True when the code keeps the step on natedev: a step fact, a tree write, or a configuration that excludes every other machine.
 
-    A false configuration claim gains nothing: the queue reads the other machines again at each pass.
+    The configuration claim holds only when the queue's own reading allows no other machine (bob 15:01, point 3).
     """
     route = request.route
-    if request.local_from_configuration or (isinstance(route, target_config.LocalRequired)
-                                            and target_config.local_reason_from_facts(route.reason)):
+    if isinstance(route, target_config.LocalRequired) and target_config.local_reason_from_facts(route.reason):
+        return True
+    if request.local_from_configuration and not any(
+            isinstance(eligibility, placement.AllowedHost) and target != local_machine()
+            for target, eligibility in (reading or {}).items()):
         return True
     return writes_tree(request)
 
@@ -177,6 +197,24 @@ def linux_only_after_mac(target: str, constraints: placement.PlacementConstraint
         return False
 
 
+def run_on_chain(run: wire.RunIdentity, peer: int, *, proc: Path) -> bool:
+    """True when the run's process is the peer or a parent of it (bob 15:01, point 5).
+
+    The run identity is a field the caller sends; a --run of another run proves nothing for this caller.
+    """
+    current = peer
+    seen: set[int] = set()
+    while current > 1 and current not in seen:
+        seen.add(current)
+        process = _process_stat(proc, current)
+        if process is None:
+            return False
+        if current == run.pid:
+            return process.start == run.start_time
+        current = process.parent
+    return False
+
+
 def _process_stat(proc: Path, pid: int) -> _ProcessStat | None:
     try:
         head, separator, fields = (proc / str(pid) / "stat").read_bytes().rpartition(b")")
@@ -233,7 +271,23 @@ def _detached_role(proc: Path, chain: dict[int, str], owner: MemberReader) -> Ca
         return NotProducer("a detached run with no readable run record")
     if chain.get(record["pid"]) != record.get("supervisor_started"):
         return NotProducer("a detached run whose supervisor is not on its process chain")
-    return _role(owner(record["staff_id"]), "a detached run with no staff row")
+    row = owner(record["staff_id"])
+    if row is not None and not _in_own_run_folder(Path(path), row):
+        return NotProducer("a detached run whose record is not in the run folder of its staff row")
+    return _role(row, "a detached run with no staff row")
+
+
+def _in_own_run_folder(path: Path, row: staff.StaffRow) -> bool:
+    """True when the record is in the detached runs folder of the row's open run (bob 15:01, point 4).
+
+    The environment value is the caller's own; only a record that the row's run keeps names that row.
+    """
+    if not isinstance(row.run, staff.OpenRun):
+        return False
+    try:
+        return path.resolve().parent == (Path(row.run.path) / worker_lifecycle.DETACHED_RUNS_DIR).resolve()
+    except OSError:
+        return False
 
 
 def in_service(pid: int, *, proc: Path, cgroup: str = NIGHTLY_CGROUP) -> bool:

@@ -66,10 +66,14 @@ class ProcessChain:
             "sessionId": session, "name": "fixture", "pid": CLAUDE_PID, "procStart": record_start,
             "messagingSocketPath": "", "updatedAt": 1, "formerNames": [], "tmux": "", "entrypoint": entrypoint}))
 
-    def detached(self, owner: str, *, supervisor: int = SUPERVISOR_PID, supervisor_started: str = "700") -> None:
-        """A detached run: the supervisor's parent is the user manager, and the tool holds its record path."""
-        record = self.sessions.parent / "detached_runs" / "run-1.json"
-        record.parent.mkdir(exist_ok=True)
+    def detached(self, owner: str, *, supervisor: int = SUPERVISOR_PID, supervisor_started: str = "700",
+                 folder: Path | None = None) -> None:
+        """A detached run: the supervisor's parent is the user manager, and the tool holds its record path.
+
+        Each staff row's open run is the chain folder; a record in another folder is not that row's.
+        """
+        record = (folder or self.sessions.parent) / "detached_runs" / "run-1.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
         _ = record.write_text(json.dumps({
             "run_id": "run-1", "status": "running", "session_dir": str(record.parent.parent), "worker": "fixture",
             "staff_id": owner, "label": "pair", "command": ["copies.py"], "log": "log", "started_at": 1.0,
@@ -87,8 +91,11 @@ class ProcessChain:
             (self.proc / str(pid) / "cwd").symlink_to(cwd)
 
     def role(self, pid: int) -> named_machines.CallerRole:
-        return named_machines.caller_role(pid, proc=self.proc, sessions=self.sessions, member=ROWS.get,
-                                          owner=OWNERS.get)
+        def owner(staff_id: str) -> staff.StaffRow | None:
+            row = OWNERS.get(staff_id)
+            return None if row is None else replace(row, run=staff.OpenRun(self.sessions.parent))
+
+        return named_machines.caller_role(pid, proc=self.proc, sessions=self.sessions, member=ROWS.get, owner=owner)
 
 
 class CallerRoleTests(unittest.TestCase):
@@ -145,6 +152,11 @@ class CallerRoleTests(unittest.TestCase):
             with self.subTest(label):
                 chain.detached(owner, supervisor=supervisor, supervisor_started=started)
                 self.assertEqual(chain.role(TOOL_PID), role)
+        with self.subTest("a producer record outside the producer's run folder"):
+            # The record path is an environment value of the caller (bob 15:01, point 4).
+            chain.detached(bob, folder=chain.sessions.parent / "elsewhere")
+            self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(
+                "a detached run whose record is not in the run folder of its staff row"))
 
     def test_only_the_nightly_service_cgroup_is_in_the_service(self) -> None:
         unit = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice"
@@ -288,6 +300,34 @@ class NamedMachineServiceTests(unittest.TestCase):
                 self.assertEqual([reply for reply in case.replies(request) if reply in refused], expected)
 
 
+    def test_candidates_or_a_local_claim_that_the_queue_configuration_does_not_make_name_machines(self) -> None:
+        # The client reads the configuration with the caller's CONF_DIR; the queue reads it again (bob 15:01, point 3).
+        from scripts.build_targets import build_targets
+
+        allowed, off = placement.AllowedHost(), placement.FixedExclusion("switched off")
+        unit = named_machines.NotProducer("the unit verify")
+        cases: dict[str, tuple[dict[str, placement.AllowedHost | placement.FixedExclusion], bool, list[str]]] = {
+            "the candidates leave out an allowed natedev": (
+                {"mac": allowed, "natedev": allowed}, False,
+                [REFUSAL_HEAD + "This run asks for mac, and the caller is the unit verify."]),
+            "the left-out natedev is off": ({"mac": allowed, "natedev": off}, False, []),
+            "no reading": ({}, False, []),
+            "only targets outside the reading (Hana GPU)": ({"natedev": allowed}, False, []),
+            "a local claim with an allowed Mac": (
+                {"mac": allowed, "natedev": allowed}, True,
+                [REFUSAL_HEAD + "This run asks for natedev, and the caller is the unit verify."]),
+            "a local claim with every other machine off": ({"mac": off, "natedev": allowed}, True, []),
+        }
+        for label, (reading, local, expected) in cases.items():
+            with self.subTest(label):
+                case = self.service()
+                case.role_for(unit)
+                route = target_config.LOCAL_CALLER if local else target_config.ANY_ELIGIBLE_TARGET
+                request = case.request(names=None, route=route, local_from_configuration=local)
+                with mock.patch.object(build_targets, "current_fixed_eligibility", return_value=reading), \
+                        mock.patch.object(named_machines, "local_machine", return_value="natedev"):
+                    self.assertEqual(named_refusals(case.replies(request)), expected)
+
     def test_the_configured_default_and_a_producer_pass(self) -> None:
         cases = {
             "configured default": (named_machines.NotProducer("the unit verify"), False),
@@ -352,8 +392,16 @@ class StepFactProofTests(unittest.TestCase):
     def fixture(self) -> PlacementFixture:
         return self.enterContext(PlacementFixture())
 
-    def unit_step(self, request: wire.PlacementRequest, *, mac_job: bool = False, session: str = "unit-session") -> list[str]:
-        """Send the step from a unit; return the List 2602 refusals."""
+    def unit_step(self, request: wire.PlacementRequest, *, mac_job: bool = False, session: str = "unit-session",
+                  own_run: bool = True) -> list[str]:
+        """Send the step from a unit; return the List 2602 refusals.
+
+        The peer of the request is this process. With own_run, its parent is the run's process, as for verify.sh.
+        """
+        run = request.run
+        if isinstance(run, wire.RunIdentity) and run.pid != os.getpid():
+            write_process(self.fixture.proc.path, run.pid, start=run.start_time)
+            write_process(self.fixture.proc.path, os.getpid(), parent=run.pid if own_run else 1, name="python3")
         case = ServiceCase(self.fixture)
         case.role_for(named_machines.NotProducer("the unit verify", mac_job=mac_job, session_id=session))
         return named_refusals(case.replies(request))
@@ -410,6 +458,19 @@ class StepFactProofTests(unittest.TestCase):
             self.assertEqual(self.unit_step(request), [MAC_FACT_REFUSAL], "a gone peer")
         (holders / "other").unlink()
         self.assertEqual(self.unit_step(request), [MAC_FACT_REFUSAL], "the hold ended")
+
+    def test_a_step_of_another_run_proves_nothing_for_this_caller(self) -> None:
+        # The run identity is a field the caller sends; the run's process must be on the caller's chain (bob 15:01, point 5).
+        first = self.lint_request()
+        self.finish_on_mac(first, 1)
+        self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY), own_run=False), [MAC_FACT_REFUSAL])
+        self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY)), [])
+
+    def test_a_lint_kind_with_other_command_words_is_not_a_lint_step(self) -> None:
+        # The command words decide a lint step; the kind is the caller's claim (bob 15:01, point 5).
+        first = self.lint_request(("cargo", "build"))
+        self.finish_on_mac(first, 1)
+        self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY)), [MAC_FACT_REFUSAL])
 
     def test_a_lint_step_that_passed_on_the_mac_proves_nothing(self) -> None:
         first = self.lint_request()

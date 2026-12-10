@@ -64,6 +64,7 @@ A named-machine request is a `--targets` list or `BUILDLOG_GATE_TARGETS`. `verif
 The admission service reads the peer process from the socket and walks its parent chain to the first Claude session.
 The staff record of that session must have the kind `producer`.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
+The record must be in the `detached_runs` folder of that staff row's open run. A record path in another folder proves nothing.
 A Codex process on the chain, a unit or showrunner session, no session, or an unreadable staff record or session registry gets one refusal line.
 A failed read refuses only that request; the service keeps serving.
 The refusal starts with "This run may not name a machine; the queue chooses the machine." and then says that only a producer can authorize a named machine.
@@ -85,6 +86,12 @@ A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason 
 A pin to another machine pins the movable steps to that machine.
 `verify.sh` refuses `--mac`, `--local` and `--target` with one line: "You may not ask for a machine; only a producer can authorize a named machine."
 The configured default needs no proof.
+The client reads the configuration for the candidates and for a local route that the configuration made. A caller's `CONF_DIR` can change that reading.
+The queue reads the step's fixed eligibility again from its own configuration, the same reading that each pass uses.
+A step on the configured order whose candidates leave out a machine that the queue allows names the machines it kept.
+A local route claimed from the configuration names natedev when the queue's reading allows another machine.
+A step whose candidates are only Hana GPU targets (`--gpu-targets`) is outside that reading and is the code's choice.
+When the queue cannot read the step's repository, the reading is empty and proves nothing either way.
 `mac_queue_run.py` sends each Mac command with `--needs macos`. The queue proves macOS for a Mac command kind (`shot`, `install`, `probe`, `run`) only for a Mac job of the code:
 a caller whose full cgroup path is the system unit `/system.slice/build-folder-sweep.service`, or the user unit
 `claude-nightly.service` under `app.slice` of the queue user's manager. A unit of the same name in another tree is not a Mac job.
@@ -94,6 +101,10 @@ The Mac smoke (`mac_run.sh`) has no service, so each Mac smoke needs a producer'
 The command kind alone is the caller's claim and proves nothing. A hand Mac command needs a producer or a producer's permission for the Mac.
 A lint step that names `macos` is proved when an earlier lint step of its run failed on the Mac, or when a natedev hold applies to its caller.
 The queue decides a lint step from its command words (`cargo clippy` or `cargo mend` with no `--fix`), not from its kind.
+It records an earlier step as a lint step by the same command words.
+An earlier step proves a fact only for its own run: the run's process (pid and start time) must be on the caller's chain.
+The queue does not see the exit status of a natedev lint step. `memory_gate.sh` reports it with `finish-step --status`.
+A caller can report a false failure for its own real lint step. The gain is a later step of its own run on natedev.
 The hold proof is for a lint step only. It reads the kernel's peer process and the session of the caller's staff row, not the request.
 A caller with no staff session, or a peer that is gone, proves nothing.
 A declined or failed step ends a permission after its end time only when the step ran on the permission's machine.

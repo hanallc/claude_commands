@@ -3199,6 +3199,14 @@ def peer_uid(connection: Connection | NoConnection) -> int:
     return struct.unpack("3i", credentials)[1]
 
 
+def _step_name(constraints: placement.PlacementConstraints) -> str:
+    """The step name that a later step fact reads: the command words decide a lint step, not the caller's kind (bob 15:01, point 5)."""
+    if target_config.command_is_lint(constraints.command):
+        return "lint"
+    kind = constraints.command_kind
+    return kind if isinstance(kind, str) and kind != "lint" else ""
+
+
 def _peer_pid(connection: Connection) -> int:
     """The kernel's pid of the peer process; a caller cannot change it."""
     return struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
@@ -10019,7 +10027,10 @@ done
         """
         if isinstance(connection, NoConnection) or not isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
             return request
-        machines = named_machines.requested_machines(request)
+        # The queue's own configuration reading for the step; each pass reads the same one (bob 15:01, point 3).
+        reading = (self._current_fixed_eligibility(request)
+                   if isinstance(request, wire.PlacementRequest) and request.identity.gate_targets is None else None)
+        machines = named_machines.requested_machines(request, reading)
         fact = target_config.step_fact(request.route) if isinstance(request, wire.PlacementRequest) else None
         if not machines and fact is None and not self.machine_permissions:
             return request
@@ -10060,8 +10071,10 @@ done
         Linux-only code of this package.
         """
         run = request.run
+        # Only the caller's own run proves a fact: its process must be on the peer's chain (bob 15:01, point 5).
         steps = (self.run_steps.get(records.run_owner(run.pid, run.start_time), wire.RunSteps(run)).steps
-                 if isinstance(run, wire.RunIdentity) else ())
+                 if isinstance(run, wire.RunIdentity) and named_machines.run_on_chain(run, peer, proc=self.proc.path)
+                 else ())
         if fact == target_config.StepFact.MACOS:
             if ((request.constraints.command_kind in placement.MAC_RUN_KINDS and role.mac_job)
                     or any(step.step == "lint" and step.macos and step.status != 0 for step in steps)
@@ -10104,10 +10117,9 @@ done
         request = self.placement_requests.get(assignment.episode)
         if request is None or not isinstance(request.run, wire.RunIdentity):
             return
-        kind = request.constraints.command_kind
         destination = assignment.destination
         target = named_machines.local_machine() if destination.provider == "local" else destination.target
-        step = wire.StepResult(kind if isinstance(kind, str) else "", target, destination.provider == "mac", status)
+        step = wire.StepResult(_step_name(request.constraints), target, destination.provider == "mac", status)
         key = records.run_owner(request.run.pid, request.run.start_time)
         saved = self.run_steps.get(key, wire.RunSteps(request.run))
         self.run_steps[key] = replace(saved, steps=(*saved.steps, step))
