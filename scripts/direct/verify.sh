@@ -259,8 +259,7 @@ command_help() {
 # List 2602: a producer's permission pins this run; the queue answers once for each verify call.
 # Output: machine, producer and reason, separated by tabs, or nothing.
 read_machine_pin() {
-    [[ -n "${BUILDLOG_MEM_ADMIT_SCRIPT:-}" ]] || return 0
-    "$VERIFY_START_DIR/../lib/py" "$BUILDLOG_MEM_ADMIT_SCRIPT" machine-pin 2>/dev/null || true
+    "$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../build_queue/admission_client.py" machine-pin 2>/dev/null || true
 }
 
 # Set the run's machine from the producer's permission, as the removed --mac, --local and --target flags did.
@@ -518,13 +517,15 @@ read_gpu_test_options() {
                 fi
                 GPU_TEST_MODE=$2
                 ;;
-            --target) GPU_TEST_PIN=${2:-} ;;
-            --mac) GPU_TEST_PIN=mac ;;
-            --local) GPU_TEST_PIN=natedev ;;
             --saved) saved=1 ;;
         esac
         if (( $# >= 2 )) && verify_option_takes_value "$1"; then shift 2; else shift; fi
     done
+    # List 2602: the producer's pin names the machine; parse_routing_arguments reuses this answer.
+    if [[ -n "$GPU_TEST_MODE" ]]; then
+        if [[ -z ${VERIFY_MACHINE_PIN+set} ]]; then VERIFY_MACHINE_PIN=$(read_machine_pin); fi
+        GPU_TEST_PIN=${VERIFY_MACHINE_PIN%%$'\t'*}
+    fi
     if [[ "$verb" == final && "$saved" == 0 && -z "$GPU_TEST_PIN" ]]; then GPU_TEST_PIN=natedev; fi
 }
 
