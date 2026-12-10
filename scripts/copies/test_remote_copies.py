@@ -1225,6 +1225,17 @@ signal.pause()
                     with copies.local_mirror_lease(self.mirror, "remove", create=False):
                         self.fail("An unreadable process lost its lease group")
 
+    def test_an_unreadable_parent_in_the_lease_group_does_not_keep_the_mirror(self) -> None:
+        # bwrap hides the cwd of the processes outside its sandbox, and the parent of a test is one of them.
+        self.mirror.mkdir(parents=True)
+        parent = os.getppid()
+        copies.mark_mirror(self.mirror, "alpha", "repository", "group-session", process_group=os.getpgid(parent))
+        uses = tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(parent,))
+        with mock.patch.object(tmp_sweep, "process_paths", return_value=uses):
+            self.assertFalse(copies.mirror_has_process(self.mirror, copies.scan_mirror_processes((self.mirror,))))
+            with copies.local_mirror_lease(self.mirror, "remove", create=False):
+                pass
+
     def test_process_started_before_the_first_lease_keeps_the_mirror(self) -> None:
         self.mirror.mkdir(parents=True)
         flock = fcntl.flock
