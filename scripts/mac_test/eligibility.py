@@ -31,6 +31,20 @@ MAC_LINUX_CLAIM_TARGET = "mac"
 MacVerb = Literal["nextest", "check", "clippy", "mend-check", "mend-fix", "doc", "build"]
 
 
+def local_command_eligibility(
+    target: target_config.LocalTarget, repo_root: Path
+) -> target_config.EligibleTarget | target_config.ExcludedTarget:
+    """Read the policy for a local target."""
+    registry = target_config.read_registry()
+    if not target_config.target_enabled(registry, target.name):
+        return target_config.ExcludedTarget(target, "off")
+    repository = repository_identity(repo_root)
+    if isinstance(repository, KnownRepository) and isinstance(target_config.lane_limit(
+            registry, target.name, repository.policy_name), target_config.ClosedLane):
+        return target_config.ExcludedTarget(target, "repo")
+    return target_config.EligibleTarget(target)
+
+
 def step_kind(verb: str) -> str:
     """Map a command verb to its recorded step kind."""
     return {"test": "nextest", "mend-check": "mend", "mend-fix": "mend"}.get(verb, verb)

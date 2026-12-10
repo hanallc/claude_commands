@@ -217,6 +217,15 @@ Loop/verbose only:
    | `Active` | Step 6's durable transition did not complete: do not invoke release; apply <RetainPhaseReservation/>. |
    | Either inactive state | Invoke no release. |
 
+   If `UNIT_BERTH_BOUND=1` and the release is pending, use the bound release.
+
+   ```sh
+   phase_reservation.py release-checkpoint --phase <phase id> --commit <read-back checkpoint_commit>
+   ```
+
+   On success, continue to step 8. On failure, apply <RetainPhaseReservation/>.
+   For a session without the binding, use the release below.
+
    ```sh
    cargo-berth release <recorded-reservation-id> --json
    ```

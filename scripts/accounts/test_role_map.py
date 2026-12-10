@@ -543,9 +543,15 @@ class RoleMapTests(unittest.TestCase):
     def test_an_auto_move_read_recovers_interrupted_role_history_conversion(self) -> None:
         history = self.home / "roles.jsonl"
         complete = json.dumps({"group": "units", "cause": "auto", "why": "auto: recovered"}) + "\n"
-        _ = history.write_text(complete[:17] + "damaged old bytes\n")
+        damaged = complete[:17] + "damaged old bytes\n"
+        _ = history.write_text(damaged)
         recovery = history.with_name(f".{history.name}.workers")
         _ = recovery.write_text(complete)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(role_map.read_auto_move_history(history), role_map.UnreadableAutoMoveHistory())
+        self.assertEqual(history.read_text(), damaged)
+        self.assertEqual(recovery.read_text(), complete)
+
         with patch.object(fcntl, "flock", wraps=fcntl.flock) as flock:
             evidence = role_map.recorded_auto_moves(history)
         self.assertEqual(evidence, role_map.RecordedAutoMoves(frozenset({"recovered"})))

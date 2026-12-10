@@ -5,7 +5,9 @@ import json
 import os
 import re
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import datetime, timezone
+from enum import Enum
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -19,6 +21,7 @@ from scripts.lib import atomic_file, build_folders, models_registry
 from scripts.maintenance.vault_save import install_producer_media_rules
 from scripts.message import roster
 from scripts.production import staff
+from scripts.production.development_roles import is_test_role
 
 if TYPE_CHECKING:
     from scripts.production import the_list
@@ -66,6 +69,20 @@ def lookup(name: str, record: staff.StaffSnapshot) -> staff.StaffRow | None:
 
 def pending_rename(old: str) -> bool:
     return _path("rename", old).exists()
+
+
+def pending_test_rename_reference(old: str, new: str, record: staff.StaffSnapshot) -> staff.StaffId | None:
+    """Find the journal when a retry uses the original test producer name."""
+    if not (is_test_role(old) and is_test_role(new)):
+        return None
+    row = lookup(new, record)
+    if row is None or row.name != new:
+        return None
+    for reference in dict.fromkeys((row.id, row.current_session)):
+        saved = _read(_path("rename", reference))
+        if (saved.get("staff"), saved.get("old"), saved.get("name")) == (row.id, old, new):
+            return reference
+    return None
 
 
 def require_free_name(name: str, record: staff.StaffSnapshot, *,
@@ -134,7 +151,7 @@ def add(name: str, *, job: str = "") -> int:
             require_free_name(name, record, own=own, pane=_text(reservation, "pane") if reservation else "")
         else:
             require_free_name(name, record)
-            _ = models_registry.producer_launch_settings()
+            _ = models_registry.producer_launch_settings(name=name)
             template = TEMPLATE.read_text(encoding="utf-8")
             values = {"name": name, "job": job}
             readme = re.sub(r"\{(name|job)\}", lambda match: values[match[1]], template)
@@ -156,6 +173,14 @@ def add(name: str, *, job: str = "") -> int:
                                                "account": result.account, "tab": result.pane_id})
         _print_started(admitted, result.account, result.pane_id)
         return 0
+
+
+def _forget_producer_creation(row: staff.StaffRow) -> None:
+    for name in dict.fromkeys((row.name, _document_folder(row).name)):
+        path = producer_creation.record_path(name)
+        with staff.slot_operation("producer-first-" + name, name):
+            if producer_creation.read_record(path).get("staff") == row.id:
+                path.unlink(missing_ok=True)
 
 
 def _protect_morty(row: staff.StaffRow) -> None:
@@ -185,13 +210,15 @@ def _require_no_admission(name: str) -> None:
         raise ValueError(f"{name}: producer admission is pending. Run agents resume {name} first.")
 
 
-def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow], bool]) -> int:
+def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], bool], *, journal_reference: str) -> int:
     """Rename the row and repair displays without moving the document."""
     producer_creation.check_name(new)
-    path = _path("rename", old)
-    with staff.slot_operation("producer-lifecycle", old):
+    path = _path("rename", journal_reference)
+    with staff.slot_operation("producer-lifecycle", journal_reference):
         record = staff.initial_snapshot()
         saved = _read(path)
+        if journal_reference != old and (not saved or _text(saved, "old") != old):
+            raise ValueError(f"{old}: the saved producer rename changed")
         row = record.by_id(staff.StaffId(_text(saved, "staff"))) if saved else lookup(old, record)
         if row is None:
             _require_no_admission(old)
@@ -202,7 +229,8 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow], bool]
         if saved:
             if _text(saved, "name") != new:
                 raise ValueError(f"{old}: retry the rename to {_text(saved, 'name')}")
-            if row.kind != "producer" or row.name not in (previous, new):
+            if (row.kind != "producer" or row.name not in (previous, new)
+                    or journal_reference != old and journal_reference not in (row.id, row.current_session)):
                 raise ValueError(f"{path}: the saved rename no longer matches its producer")
         if row.kind != "producer" or row.awaits_legacy_removal:
             raise ValueError(f"{old}: no active producer")
@@ -227,12 +255,12 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow], bool]
                 require_free_name(new, record, own=row)
                 _write(path, {"staff": row.id, "name": new, "old": row.name, "folder": str(folder)})
             else:
-                _ = repair_displays(row)
+                _ = repair_displays(row, previous)
                 print(f"{row.name}: the document folder remains {folder}")
                 return 0
             if row.name != new:
                 row = staff.rename(row.id, new)
-            _ = repair_displays(row)
+            _ = repair_displays(row, previous)
             path.unlink(missing_ok=True)
         print(f"{new}: the document folder remains {folder}")
         return 0
@@ -266,6 +294,15 @@ def _clear_retirement_state(identity: staff.StaffId) -> None:
         _path(operation, identity).unlink(missing_ok=True)
 
 
+def _complete_retirement_cleanup(row: staff.StaffRow, receipt: Path) -> None:
+    pane_record.forget_retired_producer(row)
+    _forget_producer_creation(row)
+    staff.forget_retired_producer_state(row)
+    _clear_retirement_state(row.id)
+    receipt.unlink(missing_ok=True)
+    print(f"{row.name}: retired")
+
+
 def _retirement_completion_path(row: staff.StaffRow) -> Path:
     references = "@".join(sha256(value.encode()).hexdigest() for value in (row.name, row.current_session, row.id))
     return pane_record.record_directory() / f".producer-retired-{references}"
@@ -291,9 +328,7 @@ def finish_removed(reference: str, record: staff.StaffSnapshot) -> bool:
     if not matches:
         return False
     row, receipt = next(iter(matches.values()))
-    _clear_retirement_state(row.id)
-    receipt.unlink(missing_ok=True)
-    print(f"{row.name}: retired")
+    _complete_retirement_cleanup(row, receipt)
     return True
 
 
@@ -324,7 +359,7 @@ def _machinery_stop(row: staff.StaffRow) -> None:
     shutdown_record.remove_started([row.id])
 
 
-def retire(reference: str, *, to: str | None) -> int:
+def retire(reference: str, *, to: str | None, duty_to: str | None = None) -> int:
     """Record each required handoff before removing the producer."""
     with staff.slot_operation("producer-lifecycle", reference):
         record = staff.initial_snapshot()
@@ -346,27 +381,29 @@ def retire(reference: str, *, to: str | None) -> int:
             if row is None or row.kind != "producer" or row.name != name or row.worktree != expected_worktree:
                 raise ValueError(f"{reference}: the producer changed before retirement")
             _require_local(row)
-            if not requires_handoff(row):
+            if staff.hand_over_retirement_duties(record, row, duty_to, list_to=to):
+                row = replace(row, duties=())
+                record = staff.authority_snapshot()
+            if row.awaits_legacy_removal:
                 _machinery_stop(row)
-                return _finish_retirement(row)
-            return _retire(row, record, path, to)
+                _record_and_remove_producer(row)
+            elif _retire(row, record, path, to) is RetirementOutcome.HANDOFF_REQUESTED:
+                return 0
+    _complete_retirement_cleanup(row, _retirement_completion_path(row))
+    return 0
 
 
 def requires_handoff(row: staff.StaffRow) -> bool:
-    """Check if retirement must transfer the producer's List items."""
-    return not row.awaits_legacy_removal
+    """Check if retirement needs a handoff document."""
+    return not row.awaits_legacy_removal and not isinstance(row.clone_of, staff.ProducerClone)
 
 
-def _finish_retirement(row: staff.StaffRow) -> int:
+def _record_and_remove_producer(row: staff.StaffRow) -> None:
     path = _path("retire", row.id)
     _write(path, {**_read(path), "completed_row": row.to_json()})
     completion = _retirement_completion_path(row)
     _write(completion, {"completed_row": row.to_json()})
     _ = staff.retire(row.id)
-    _clear_retirement_state(row.id)
-    completion.unlink(missing_ok=True)
-    print(f"{row.name}: retired")
-    return 0
 
 
 def _require_live_destination(row: staff.StaffRow) -> None:
@@ -391,7 +428,12 @@ def _receipt_item_ids(saved: Mapping[str, object], field: str) -> list[str]:
     return cast(list[str], values)
 
 
-def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: str | None) -> int:
+class RetirementOutcome(Enum):
+    HANDOFF_REQUESTED = "handoff requested"
+    ROW_REMOVED = "row removed"
+
+
+def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: str | None) -> RetirementOutcome:
     # The list and the question records load the review pages; only a retirement reads them.
     from scripts.production import the_list, update_registration
 
@@ -416,10 +458,10 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
     if to or destination.id != keeper.id:
         _require_live_destination(destination)
     handoff = _document_folder(row) / "handoff.md"
-    if not saved and not handoff.is_file():
+    if requires_handoff(row) and not saved and not handoff.is_file():
         _request_handoff(row, handoff)
         print(f"{row.name}: run agents retire again after {handoff} exists.")
-        return 0
+        return RetirementOutcome.HANDOFF_REQUESTED
     if not saved:
         saved = {"destination": destination.id, "session": row.current_session,
                  "pending": [], "notified": [], "notice": uuid4().hex}
@@ -440,4 +482,5 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
         saved["pending"] = pending[index + 1:]
         _write(path, saved)
     with the_list.require_no_open_producer_items(keeper.id, row.id):
-        return _finish_retirement(row)
+        _record_and_remove_producer(row)
+    return RetirementOutcome.ROW_REMOVED

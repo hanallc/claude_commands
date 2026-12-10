@@ -468,7 +468,7 @@ def main(argv: Sequence[str]) -> int:
     args = ProofArguments()
     _ = parser.parse_args(argv, namespace=args)
     role = named_machines.local_caller_role(os.getpid(), Path("/proc"))
-    if isinstance(role, named_machines.NotShowrunner):
+    if isinstance(role, named_machines.NotProducer):
         print(f"FAIL start queue authority: {named_machines.refusal(('mac-linux',), role)}", file=sys.stderr)
         return 1
     try:

@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.lib import prompt_ledger
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import behavior_request, hold_words, prompt_record
+from scripts.production import hold_words, prompt_record, transcript_quotes
 from scripts.production.test_prompt_record import queued_row, typed_row
 
 
@@ -31,15 +31,15 @@ class HoldWordsTests(TestCase):
             ("session.jsonl.zst", {quote: fresh}, set(), ()),
             ("session.jsonl", {quote: fresh}, {quote}, ()),
             ("L261.md", {quote: fresh}, {quote}, ("give the session record as --source.",)),
-            ("session.jsonl", {}, {quote}, (behavior_request.UNRECORDED_QUOTE,)),
+            ("session.jsonl", {}, {quote}, (transcript_quotes.UNRECORDED_QUOTE,)),
             ("session.jsonl", {}, set(), ("the source does not verify Nate's quote",)),
             ("session.jsonl", {quote: old}, set(), ("03:00 EST", "6 hours", "Ask Nate to type the words again.")),
         )
         with patch.dict(os.environ, {"CONF_DIR": str(root), "USER_ZONE": local.key}):
             for name, matches, unrecorded, refusal in cases:
                 with (self.subTest(name=name, unrecorded=unrecorded, refusal=refusal),
-                      patch.object(behavior_request, "verified_times", return_value=matches),
-                      patch.object(behavior_request, "unrecorded_quotes", return_value=unrecorded)):
+                      patch.object(transcript_quotes, "verified_times", return_value=matches),
+                      patch.object(transcript_quotes, "unrecorded_quotes", return_value=unrecorded)):
                     source = root / name
                     if refusal:
                         with self.assertRaises(hold_words.HoldWordsRefused) as error:

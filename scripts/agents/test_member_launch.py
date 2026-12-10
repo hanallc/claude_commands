@@ -83,9 +83,6 @@ _NON_LAUNCH_LINES = {
     "scripts/agents/member_launch.py": {  # The Codex command builder and its shell handoff.
         ('codex_command', 'effort = ["-c", f"model_reasoning_effort={json.dumps(settings.effort)}"] if settings.effort else []'),
         ('codex_command', 'tier = ["-c", f"service_tier={json.dumps(settings.service_tier)}"] if settings.service_tier else []'),
-        ('codex_command', 'options = ["--model", settings.model, "-c", f"model_reasoning_effort={json.dumps(settings.effort)}",'),
-        ('codex_command', 'effort = ["-c", f"model_reasoning_effort={json.dumps(settings.effort)}"]'),
-        ('codex_command', 'tier = ["-c", f"service_tier={json.dumps(settings.service_tier)}"] if settings.service_tier else []'),
         ('codex_command', 'options[:0] = ["--model", settings.model, "--sandbox", sandbox, "--ask-for-approval", "never",'),
         ('codex_command', 'options[:0] = models_registry.codex_model_arguments(settings)'),
         ('codex_command', 'options = ["exec", *options, "--ephemeral", "--sandbox", sandbox, "-C", working_dir, "-o", output, "-"]'),
@@ -791,6 +788,13 @@ class CodexCommandTests(unittest.TestCase):
             self.assertIn("gpt-fixture", command.arguments)
             self.assertIn('model_reasoning_effort="high"', command.arguments)
             self.assertIn('service_tier="fast"', command.arguments)
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label("codex2", "codex"),
+            member_launch.ModelId(settings.model), member_launch.Effort(""))
+        for command in (member_launch.codex_command(settings=configured),
+                        member_launch.codex_command(settings=settings._replace(effort=""), sandbox="read-only")):
+            with self.subTest(arguments=command.arguments):
+                self.assertIn("gpt-fixture", command.arguments)
+                self.assertFalse(any(option.startswith("model_reasoning_effort=") for option in command.arguments))
 
     def test_shell_exec_keeps_the_extra_arguments_and_reads_the_prompt_from_stdin(self) -> None:
         settings = models_registry.LaunchSettings("codex", "gpt-fixture", "", "flex")
@@ -954,6 +958,50 @@ class ConfiguredLaunchTests(unittest.TestCase):
         return staff.StaffRow(staff.StaffId("fixture"), "unit", "fixture", staff.StaffRoot(),
                               current_session=staff.StaffId(self.conversation),
                               worktree=staff.PresentWorktree("fixture-machine", self.unit))
+
+    def test_approved_worker_launch_uses_staff_id_kind_then_default(self) -> None:
+        from scripts.lib import registry_rows
+
+        text = """\
+[roles]
+worker=claude:opus:high, codex:gpt-test:medium
+worker.test=codex:gpt-test:high, claude:opus:high
+worker.fixture-worker=codex:gpt-test:medium, claude:opus:high
+
+[service_tiers]
+worker=default
+worker.test=flex
+worker.fixture-worker=fast
+
+[compact_windows]
+worker=300000
+worker.test=310000
+worker.fixture-worker=320000
+
+[claude.agents]
+opus=high
+
+[codex.agents]
+gpt-test=medium,high
+"""
+        cli = models_registry.CliConfiguration(self.root / "cli.conf", "")
+        configuration = models_registry.LaunchModelConfiguration(
+            self.registry, text, registry_rows.configuration_rows(text), cli)
+        cases: tuple[tuple[str, staff.WorkerRole, str, str, str, str], ...] = (
+            ("fixture-worker", "test", "codex", "medium", "fast", "320000"),
+            ("fixture-test", "test", "codex", "high", "flex", "310000"),
+            ("fixture-fix", "fix", "claude", "high", "", "300000"),
+        )
+        with patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+            for identity, kind, family, effort, tier, window in cases:
+                with self.subTest(identity=identity):
+                    row = staff.StaffRow(staff.StaffId(identity), "worker", "unused", staff.StaffRoot(),
+                                         current_session=staff.StaffId(identity), role=staff.KnownWorkerRole(kind))
+                    launch = member_launch.staff_launch_settings(row, staff.StaffSnapshot((row,)), configuration)
+                    self.assertEqual((launch.kind, launch.effort, launch.service_tier), (family, effort, tier))
+                    self.assertEqual(models_registry.compact_window_arguments(
+                        "worker", instance=identity, worker_kind=kind, configuration=configuration),
+                        ["--autocompact", window])
 
     @override
     def setUp(self) -> None:
@@ -1148,7 +1196,8 @@ class ConfiguredLaunchTests(unittest.TestCase):
 
     def test_nix_codex_exec_uses_the_configured_producer_account_and_settings(self) -> None:
         row = replace(self.row, kind="producer")
-        _ = self.registry.write_text("[producer_defaults]\nmodel=codex:gpt-6.2-sol:medium\n"
+        _ = self.registry.write_text("[assignments]\ndirect=codex\n\n[producer_defaults]\nmodel=codex:gpt-6.2-sol:medium\n"
+                                     + f"[roles]\nproducer.{row.name}.model=claude:opus:xhigh\n"
                                      + "[codex.agents]\ngpt-6.2-sol=medium\n")
         program = self.root / "codex"
         _ = program.write_text(f"#!{sys.executable}\nimport json, os, sys\n"

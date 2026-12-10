@@ -341,7 +341,9 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
       A line inside a shell here-document can cause a false advisory report.
 
    Send the notice only when both runs are green. Name the join hash and both
-   results in it.
+   results in it. Name no log path: pass close deletes a worker's run logs.
+   The showrunner reads each gate result from buildlog by the hash:
+   `~/.claude/scripts/lib/py ~/.claude/scripts/buildlog/cli.py query "SELECT id, selection, status, modules_run FROM gate_runs WHERE sha = '<hash>'"`.
 
    ```
    phase <N> checkpoint <hash> — <title>. Shots: <paths | none, no visible change>. Phase <next> ETA: <HH:MM zone>
@@ -384,7 +386,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    Each shot is dark mode at desktop width; send a light mode or phone width
    shot only when the user asks for it.
 
-   A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup".
+   A List item with the line "Mockup first" needs one dark desktop picture of the change. Register it with `images.py register --list-item L<n>`. Wait for nate's answer before the build. New item adds the line to nate's Bugs and Enhancements unless he chose "No mockup".
 
    Such a notice carries the third line: the verdict of the design check
    (`/unit:direct` → <UXReview/>) given on exactly the shots this notice sends
@@ -542,10 +544,12 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
     phases that cite it and add it to the plan's `> **Issues:**` line; your
     run marks it active and its end-of-run as-built pass closes it
     (`/showrunner:proposal`).
-17. **Change review.** Every change the user can see or check carries a
-    `Change-Review:` line in its checkpoint (`/unit:checkpoint`). A change
-    outside a checkpoint goes on the list through `/change_review add`. Never
-    ask the user to check something directly.
+17. **Change review.** Each incoming non-merge commit needs a `Change-Review:` line.
+    A commit can omit the line if every changed file is Markdown or matches a test path.
+    Use `Change-Review: none — <reason>` for a commit with no visible result.
+    Every supplied line must follow the format in `commands/change_review.md`.
+    Use `/change_review add` for a ready change with no automatic row.
+    Never ask the user to check something directly.
     A row requires a change the user can check now, merged where they run it and live after rebuild, restart or deploy.
     Until then, add no row.
     Merge callers share `list_ready`, which fetches `origin main` before it adds missing rows.

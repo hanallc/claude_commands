@@ -54,15 +54,15 @@ def host_account_home(home: Path) -> Generator[None]:
 
 APPROVED_MODEL_PROFILES = """
 [roles]
-producer=claude:fable:high
-showrunner=claude:opus:high
-unit=claude:opus:xhigh
-worker.implement=codex:sol:high
-worker.test=codex:sol:high
-worker.fix=codex:sol:high
-worker.review=codex:sol:high
-designer=codex:astra:xhigh
-reviewer=codex:astra:xhigh
+producer.model=claude:fable:high
+showrunner.model=claude:opus:high
+unit.model=claude:opus:xhigh
+worker.implement.model=codex:sol:high
+worker.test.model=codex:sol:high
+worker.fix.model=codex:sol:high
+worker.review.model=codex:sol:high
+designer.model=codex:astra:xhigh
+reviewer.model=codex:astra:xhigh
 """
 
 APPROVED_CLI_CHOICES = """
@@ -124,7 +124,7 @@ TEST_CONFIG_DEFAULTS = {
         "login_sitting_first=2026-11-17T10:00:00-05:00\n"
     ),
     "adhoc_review.conf": (
-        "simplify_report_recipient=morty\n"
+        "simplify_report_recipient=simplify-reports\n"
     ),
     "aws_page.conf": (
         "output_folder=~/.local/share/review-links/x2tl3v\n"
@@ -139,11 +139,11 @@ TEST_CONFIG_DEFAULTS = {
         "box_setup_timeout_s=60\n"
         "limit_action=drain\n"
         "accounting_zone=UTC\n"
-        "cost_explorer_change_recipient=bob\n"
+        "cost_explorer_change_recipient=aws-cost-changes\n"
         "cost_explorer_tag_key=BuildTarget\n"
         "cost_explorer_tag_value=aws-build\n"
         "instance_type=m7a.4xlarge\n"
-        "notification_recipient=builds\n"
+        "notification_recipient=aws-notices\n"
         "region=us-east-2\n"
         "credentials_profile=build-scaler\n"
         "deployment_profile=build-admin\n"
@@ -358,6 +358,8 @@ TEST_CONFIG_DEFAULTS = {
     "change_review.conf": (
         "review_links_directory=~/.local/share/review-links\n"
         "lists_directory=~/rust/hanadocs/change-review\n"
+        "# whole: 1..\n"
+        "git_step_timeout_seconds=300\n"
     ),
     "cloud_gate.conf": (
         "execution_transport=hana-gpu\n"
@@ -372,6 +374,8 @@ TEST_CONFIG_DEFAULTS = {
         "gpu_size_trial_result_poll_s=10\n"
         "result_poll_s=2\n"
         "result_margin_s=60\n"
+        "# range: 0..100\n"
+        "estimate_headroom_percent=25\n"
         "credential_file=~/.config/aws-build/credentials\n"
         "clone_url=https://github.com/natepiano/claude_commands.git\n"
         "regions=us-east-2 us-west-2 eu-north-1 eu-south-2 us-east-1 us-west-1 eu-south-1 eu-west-1 eu-west-2 eu-west-3 eu-central-1\n"
@@ -488,6 +492,9 @@ TEST_CONFIG_DEFAULTS = {
     "design_roles.conf": (
         "host=natedev\n"
         "new_open=true\n"
+        "# Interrupt a document job after this many minutes without transcript activity.\n"
+        "# whole: 1..\n"
+        "document_job_idle_limit_minutes=30\n"
     ),
     "dev_shell.conf": (
         "timeout_s=30\n"
@@ -726,7 +733,7 @@ TEST_CONFIG_DEFAULTS = {
         "rename_command_timeout_seconds=30\n"
         "units_census_seconds=10\n"
         "units_table_width_read_milliseconds=50\n"
-        "unit_anomalies_to=sdlc\n"
+        "unit_anomalies_to=unit-anomalies\n"
         "mac_run_host=natemccoy@mac\n"
         "mac_run_log=/tmp/mac_run_hana.log\n"
         "mac_run_launch=/tmp/mac_run_hana.command\n"
@@ -741,7 +748,7 @@ TEST_CONFIG_DEFAULTS = {
         "page_request_timeout_seconds=15\n"
         "tailscale_timeout_seconds=10\n"
         "review_attachments_root=review-attachments\n"
-        "unrouted_alert_recipient=natedev\n"
+        "unrouted_alert_recipient=unrouted-alerts\n"
         "changes_first_root=natedev\n"
         "later_week_day=Monday\n"
         "operator_login=local-node-owner\n"
@@ -764,7 +771,7 @@ TEST_CONFIG_DEFAULTS = {
         "check_timeout=20\n"
         "caller_margin_seconds=15\n"
         "remote_transport_seconds=30\n"
-        "failed_lookup_owners=aws-spending-guard=builds\n"
+        "failed_lookup_owners=aws-spending-guard=aws-spending-guard-alerts\n"
         "producer_batch_minutes=15\n"
     ),
     "send_repeat_guard.conf": (
@@ -775,11 +782,11 @@ TEST_CONFIG_DEFAULTS = {
         "default_effort=high\n"
     ),
     "settings.conf": (
-        "local_key_notice_to=natedev\n"
+        "local_key_notice_to=settings-key-notices\n"
     ),
     "session_retries.conf": _SESSION_RETRIES_FIXTURE,
     "showrunners.conf": (
-        "faults_to=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
+        "faults_to=showrunner-faults\n"
         "token_expiry.lead_days=30 7\n"
         "token_expiry.hana_linux_runners.ends=2027-11-22\n"
         "token_expiry.hana_macos_runner_query.ends=2027-11-22\n"
