@@ -122,6 +122,11 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .tile-outside .tile-usd, .tile-outside .tile-part { color: var(--warning); }
 .tile-per-run { color: var(--ink-2); font-size: 0.86rem; font-weight: 600; margin: 2px 0 4px; }
 .tile-per-run-usd { color: var(--ink); font-size: 1.15rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.tile-breakdown { display: grid; gap: 2px; margin: 6px 0; font-size: 0.86rem; }
+.tile-row { display: flex; justify-content: space-between; gap: 16px; color: var(--ink-2); }
+.tile-row .n { font-variant-numeric: tabular-nums; text-align: right; }
+.tile-row.sub { padding-left: 16px; color: var(--ink-3); }
+.tile-row.total { border-top: 1px solid var(--line); padding-top: 3px; margin-top: 2px; font-weight: 700; color: var(--ink); }
 .spend-chart { position: relative; margin: 6px 0 2px; }
 .spend-chart svg { display: block; width: 100%; height: 72px; overflow: visible; }
 .spend-chart line, .spend-chart polyline { vector-effect: non-scaling-stroke; }
@@ -529,28 +534,38 @@ function drawSpend() {
     box.append(head);
     if (tile.title) box.title = tile.title;
     const readout = tile.readout;
-    if (!readout) {
-      box.append(element("div", tile.usd, "tile-usd"), element("div", tile.status ?? tile.note, "tile-note"));
-      return box;
+    if (readout) {
+      const part = (usd, runs, label, kind) => {
+        const node = element("div", undefined, kind);
+        node.append(element("div", usd, "tile-usd"), element("div", `${runs} runs`, "tile-part"));
+        if (label) node.append(element("div", label, "tile-part"));
+        return node;
+      };
+      const parts = element("div", undefined, "tile-parts");
+      if (readout.kind === "day") {
+        parts.append(part(tile.usd, readout.inside_runs, tile.inside, "tile-inside"),
+                     part(tile.outside.usd, readout.outside_runs, tile.outside.label, "tile-outside"));
+      }
+      parts.append(part(readout.total_usd, readout.runs, readout.kind === "day" ? "day total" : "", "tile-total"));
+      box.append(parts);
+      if (readout.per_run) {
+        const perRun = element("div", undefined, "tile-per-run");
+        perRun.append(element("strong", readout.per_run, "tile-per-run-usd"), " per run");
+        box.append(perRun);
+      }
+    } else {
+      box.append(element("div", tile.usd, "tile-usd"));
     }
-    const part = (usd, runs, label, kind) => {
-      const node = element("div", undefined, kind);
-      node.append(element("div", usd, "tile-usd"), element("div", `${runs} runs`, "tile-part"));
-      if (label) node.append(element("div", label, "tile-part"));
-      return node;
-    };
-    const parts = element("div", undefined, "tile-parts");
-    if (readout.kind === "day") {
-      parts.append(part(tile.usd, readout.inside_runs, tile.inside, "tile-inside"),
-                   part(tile.outside.usd, readout.outside_runs, tile.outside.label, "tile-outside"));
+    if (tile.breakdown) {
+      const list = element("div", undefined, "tile-breakdown");
+      for (const row of tile.breakdown) {
+        const line = element("div", undefined, row.kind ? `tile-row ${row.kind}` : "tile-row");
+        line.append(element("span", row.label), element("span", row.usd, "n"));
+        list.append(line);
+      }
+      box.append(list);
     }
-    parts.append(part(readout.total_usd, readout.runs, readout.kind === "day" ? "day total" : "", "tile-total"));
-    box.append(parts);
-    if (readout.per_run) {
-      const perRun = element("div", undefined, "tile-per-run");
-      perRun.append(element("strong", readout.per_run, "tile-per-run-usd"), " per run");
-      box.append(perRun);
-    }
+    box.append(element("div", tile.status ?? tile.note, "tile-note"));
     if (tile.chart) box.append(...drawSpendChart(tile.chart));
     return box;
   });

@@ -1123,6 +1123,41 @@ class AwsCombinedTableTests(PageCostFixture):
         assert marker is not None, 'The browser must finish the table checks.'
         self.assertEqual(unescape(marker[1]), 'passed')
 
+    def test_spend_tiles_show_the_breakdown_and_limit_notes(self) -> None:
+        start = ledger_test_support.instant('2026-01-15T00:00:00Z')
+        today = ledger.DailySpend(
+            '2026-01-15', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
+            intervals=(ledger.ChargedInterval(start, start + 43200, Decimal('1.5'), 'gate:fixture', 'instance'),),
+            outside_daily_limit=ledger.OutsideDailyLimitSpend(1, Decimal('.5')),
+            parts=ledger.SpendParts(Decimal('1.5'), Decimal('.2'), Decimal('.25')))
+        yesterday = ledger.DailySpend(
+            '2026-01-14', 'estimate', (ledger.SpendGroupCost('compute', Decimal(4)),), 2,
+            bill_so_far=ledger.BillSoFar(Decimal('3.62'), Decimal(3)))
+        spend = aws_spend.Spend((today, yesterday), Decimal(20), Decimal(400))
+        limit_changes = (aws_spend.LimitChange(start - 3600, Decimal(70), Decimal(20)),)
+        with (mock.patch.object(aws_spend, 'read_spend', return_value=spend),
+              mock.patch.object(aws_spend, 'daily_limit_changes', return_value=limit_changes)):
+            self.run_browser_checks('', """
+    const [today, yesterday, month] = document.querySelectorAll("#spend-tiles .tile");
+    const breakdown = tile => [...tile.querySelectorAll(".tile-row")]
+      .map(row => [...row.children].map(cell => cell.innerText).join(" ")).join("|");
+    const note = tile => tile.querySelector(".tile-note").innerText;
+    check(breakdown(today) === "Used $1.00|Fixed $0.50|Hana storage $0.20|Booked rest of running machines $0.25|Total $1.75",
+          "Today shows the cost breakdown inside the limit");
+    check(breakdown(yesterday) === "Used $3.00|Fixed $0.62|Hana storage $0.00|Booked rest of running machines $0.00|Total $3.62",
+          "Yesterday shows the AWS bill breakdown");
+    check(breakdown(month) === "Used $4.00|Fixed $1.12|Hana storage $0.20|Booked rest of running machines $0.25|Total $5.37",
+          "The month shows the sum of both breakdowns");
+    check(note(today).includes("estimate of the $20.00 daily limit"), "Today gives the estimate and daily limit");
+    check(note(yesterday).includes("AWS bill so far (it can still change), of the $70.00 daily limit (the highest limit that day)"),
+          "Yesterday gives the bill so far and that day's highest limit");
+    check(note(month).includes("The monthly limit counts both amounts."), "The month explains its limit");
+    check(today.querySelector(".tile-outside .tile-usd").innerText === "$0.50", "Outside spend stays separate");
+    for (const tile of [today, month]) {
+      check(tile.querySelector(".tile-note + .spend-chart .spend-forecast-line"), "The note appears above the chart");
+    }
+""")
+
     def test_a_column_header_sorts_the_price_rows_and_a_second_click_reverses_them(self) -> None:
         self.run_browser_checks('?show=spot', """
     const order = () => [...document.querySelectorAll("#price-table tbody tr")].map(row => row.cells[0].firstChild.textContent).join("|");
