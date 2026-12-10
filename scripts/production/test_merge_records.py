@@ -65,6 +65,13 @@ class MergeRecordTests(unittest.TestCase):
         _ = self.git("merge", "-q", "--no-ff", "-m", f"Merge alpha phase {phase} ({source[:7]}) into main", source)
         return source, self.git("rev-parse", "HEAD")
 
+    def test_a_date_limit_starts_at_the_start_of_the_day(self) -> None:
+        """List 2649: git reads a bare date at the present time of day, so a commit early today was left out."""
+        today = date.today().isoformat()
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": f"{today}T00:00:01"}):
+            early = self.commit("early.txt", "fix(alpha): early work")
+        self.assertIn(early, [delivery.commit for delivery in merge_records.deliveries(self.repo, today, "main")])
+
     def test_the_phase_record_names_the_item_first(self) -> None:
         self.assertEqual(merge_records.resolve_items("l2607", ["Change-Review-Item: L5"], ["List 9"]), ("L2607",))
 
@@ -298,18 +305,28 @@ class MergeRecordTests(unittest.TestCase):
             delivery_store.save(replace(record, backfilled=True))
         return seen, plain
 
-    def test_the_entry_rehearsal_names_each_missing_entry_and_writes_nothing(self) -> None:
-        """List 2649: a record with a Visible line gets an open row; the other goes to Reviewed."""
+    def test_the_entry_rehearsal_runs_the_write_on_copies_of_the_lists(self) -> None:
+        """List 2649: the rehearsal runs the same write; it names each entry that the write would not add."""
+        seen, plain = self._two_recorded_merges()
+        with (mock.patch.object(change_review, "lists_directory", return_value=self.root),
+              mock.patch.object(change_review, "entry_keys", return_value=set()),
+              mock.patch.object(change_review, "list_ready_rows", return_value=[]) as add):
+            added = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=False, branch="main")
+        self.assertIsInstance(cast(object, add.call_args.kwargs["rehearsal"]), change_review.ListRehearsal)
+        self.assertEqual(add.call_args.kwargs["selection"], change_review.AddBeforePush((seen, plain)))
+        self.assertEqual(added.lines, [
+            f"2 entry(s) not added: would add 0 row(s); a write would close 0 row(s) as {merge_records.EARLIER_VERDICT}: none",
+            f"2 entry(s) still not on their item: L12 {seen[:10]}, L13 {plain[:10]}"])
+
+    def test_the_entry_write_names_each_entry_that_is_still_missing(self) -> None:
+        """List 2649: the write reports only rows it wrote, and names each wanted row that is not written."""
         seen, plain = self._two_recorded_merges()
         with (mock.patch.object(change_review, "entry_keys", return_value=set()),
-              mock.patch.object(change_review, "list_ready_rows") as add):
-            lines = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=False, branch="main")
-        add.assert_not_called()
-        self.assertEqual([line.split("\t")[:3] for line in lines[:-2]],
-                         [["open", "L12", seen[:10]], ["reviewed", "L13", plain[:10]]])
-        self.assertEqual(lines[-2], "2 entry(s) not added: would add 1 open row(s) and 1 Reviewed row(s) "
-                                    + f"({merge_records.EARLIER_VERDICT})")
-        self.assertEqual(lines[-1], "open now, a rerun would close 0 row(s): none")
+              mock.patch.object(change_review, "list_ready_rows", return_value=[]),
+              mock.patch.object(change_review, "close_backfilled_entries", return_value=[])):
+            added = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=True, branch="main")
+        self.assertEqual(added.missing, (f"L12 {seen[:10]}", f"L13 {plain[:10]}"))
+        self.assertTrue(added.lines[0].startswith("2 entry(s) not added: added 0 row(s); closed 0 row(s)"), added.lines)
 
     def test_a_confirmed_hidden_entry_closes_as_reviewed(self) -> None:
         source, merge = self.unit_merge("runner work\n\nChange-Review: none — test runner only", phase="l14")

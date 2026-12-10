@@ -1931,15 +1931,20 @@ class ReadyListTests(ProducerFixture):
 
         # A verdict message goes out only through send.py; the backfill close must never reach it.
         with mock.patch.object(session_send, "send_argv", side_effect=AssertionError("a verdict message was sent")):
-            return merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=True)
+            added = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=True)
+        self.assertEqual(added.missing, ())
+        return added.lines
 
     def test_the_backfill_adds_one_open_row_and_closes_the_other_as_the_tool(self) -> None:
         from scripts.production import merge_records
 
         seen, seen_merge, plain, plain_merge = self.backfilled_pair()
         rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
-        self.assertEqual([line.split("\t")[:3] for line in rehearsal[:-2]],
-                         [["open", seen, seen_merge[:10]], ["reviewed", plain, plain_merge[:10]]])
+        planned = sorted((line.split("\t")[0], line.split("\t")[2], line.split("\t")[3][-change_review.SHORT:])
+                         for line in rehearsal.lines[:-2])
+        self.assertEqual(planned, sorted([("open", seen, seen_merge[:change_review.SHORT]),
+                                          ("Reviewed", plain, plain_merge[:change_review.SHORT])]))
+        self.assertEqual(rehearsal.missing, ())
         self.assertEqual(change_review.entry_keys(), set(), "the rehearsal writes nothing")
         lines = self.backfill()
         keys = change_review.entry_keys()
@@ -1955,10 +1960,22 @@ class ReadyListTests(ProducerFixture):
         self.assertNotIn("nate", closed["Review log"])
         delivery = change_routing.delivery_path(change_routing.review_root(), self.listing, closed["#"])
         self.assertFalse(delivery.exists(), "no verdict exchange starts for the closed row")
-        self.assertIn("closed 1 row(s)", lines[-1])
+        self.assertIn("closed 1 row(s)", lines[-2])
+        self.assertEqual(len(lines), 4, "one line for each written row")
         rerun = self.backfill()
-        self.assertEqual(rerun[0].split(":")[0], "0 entry(s) not added")
-        self.assertEqual(rerun[-1], f"closed 0 row(s) as {merge_records.EARLIER_VERDICT}: none")
+        self.assertEqual(rerun, [f"0 entry(s) not added: added 0 row(s); closed 0 row(s) as {merge_records.EARLIER_VERDICT}: none",
+                                 "0 entry(s) still not on their item: none"])
+
+    def test_a_row_of_another_merge_does_not_cover_a_record_entry(self) -> None:
+        """List 2649: only a row of its own merge on its own item covers a record entry."""
+        seen, seen_merge, plain, plain_merge = self.backfilled_pair()
+        # Old rows with the same words, or a row that brought the checkpoint, covered an entry before List 2649.
+        with (mock.patch.object(change_review, "_brought_by_another_row", return_value=True),
+              mock.patch.object(change_review, "_covered", return_value=True)):
+            _ = self.backfill()
+        keys = change_review.entry_keys()
+        self.assertIn((seen, seen_merge[:change_review.SHORT]), keys)
+        self.assertIn((plain, plain_merge[:change_review.SHORT]), keys)
 
     def test_a_row_that_a_merge_tool_added_stays_open(self) -> None:
         """List 2649: a merge recorded by a merge tool, with no Visible line, keeps its row open for nate."""
@@ -1973,7 +1990,9 @@ class ReadyListTests(ProducerFixture):
         self.promote()
         _ = self.git("fetch", "origin", "main")
         rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
-        self.assertEqual(rehearsal[-1], "open now, a rerun would close 0 row(s): none")
+        # The rehearsal runs the write, so only the backfilled row closes; the later row stays open.
+        self.assertIn("a write would close 1 row(s)", rehearsal.lines[-2])
+        self.assertEqual([line.split("\t")[2] for line in rehearsal.lines[:-2] if line.startswith("Reviewed")], [plain])
         for _ in range(2):
             _ = self.backfill()
             pending = change_review.pending(self.listing)
@@ -1990,9 +2009,9 @@ class ReadyListTests(ProducerFixture):
         from scripts.production import merge_records
 
         rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
-        self.assertTrue(rehearsal[-1].startswith("open now, a rerun would close 1 row(s): "), rehearsal)
+        self.assertIn("a write would close 1 row(s)", rehearsal.lines[-2])
         lines = self.backfill()
-        self.assertTrue(lines[-1].startswith("closed 1 row(s)"), lines)
+        self.assertIn("closed 1 row(s)", lines[-2])
         self.assertFalse(any(plain in row.get(change_review.ITEM, "") for row in change_review.pending(self.listing)))
 
     def test_the_unit_line_fills_the_entry_row_and_adds_no_second_row(self) -> None:
