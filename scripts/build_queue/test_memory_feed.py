@@ -9687,14 +9687,6 @@ class PageTextTests(unittest.TestCase):
         escape = html[html.index("function esc(s)"):html.index("const consoleHidden =")]
         script = renderer + escape + """
 
-    def test_the_page_and_its_fixtures_use_only_configured_job_names(self) -> None:
-        # bob, 2026-11-23 12:59: job names come from config/build_steps.conf (names.gate=gate), so no file shows the retired name.
-        retired = " ".join(("merge", "gate"))
-        folder = Path(__file__).resolve().parent
-        for name in ("memory_live.html", "builds_page_real_rows.json", "memory_page_proof.mjs",
-                     "test_memory_feed.py", "test_memory_hover.py", "test_queue_view.py"):
-            with self.subTest(file=name):
-                self.assertNotIn(retired, (folder / name).read_text(encoding="utf-8").lower())
 const roleLabel = (_role, label) => label;
 const runs = JSON.parse(process.argv[1]);
 process.stdout.write(awsRunTable(runs, false, [], false));
@@ -9710,6 +9702,15 @@ process.stdout.write(awsRunTable(runs, false, [], false));
                       result.stdout)
         self.assertIn('<td class="num">$0.12</td>', result.stdout)
         self.assertEqual(result.stdout.count('Transfer estimate'), 1)
+
+    def test_the_page_and_its_fixtures_use_only_configured_job_names(self) -> None:
+        # bob, 2026-11-23 12:59: job names come from config/build_steps.conf (names.gate=gate), so no file shows the retired name.
+        retired = " ".join(("merge", "gate"))
+        folder = Path(__file__).resolve().parent
+        for name in ("memory_live.html", "builds_page_real_rows.json", "memory_page_proof.mjs",
+                     "test_memory_feed.py", "test_memory_hover.py", "test_queue_view.py"):
+            with self.subTest(file=name):
+                self.assertNotIn(retired, (folder / name).read_text(encoding="utf-8").lower())
 
 
 KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3",
