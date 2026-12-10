@@ -11150,6 +11150,35 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(source.record.path, opened)
         self.assertNotIn(unrelated.record.path, opened)
 
+    def test_interrupted_review_save_uses_the_archived_question_in_queue_order(self) -> None:
+        case = self.review_fixture()
+        _, _, key, current, archive = case.linked_question_copies()
+        words = 'Keep the answer on the archived Question.'
+        form = case.card_body(review_page.build_snapshot(case.root), key, 'answer', words)
+        attempt = secrets.token_hex(16)
+        _ = self.server.review_attempts.start_save(attempt)
+        interrupted = self.server.review_attempts.interrupted(attempt)
+        assert isinstance(interrupted, serve.InterruptedReviewSave)
+        event = review_events.ReviewLog(interrupted.since, 'nate', 'Answer: ' + words)
+        saved = update_registration.read_question_record(archive)
+        update_registration.write_question_record(replace(saved, item={
+            **saved.item, 'review_log': review_events.encode((event,)),
+        }))
+        update_registration.write_question_record(replace(current, status='closed', item={
+            **current.item, 'since': '2026-11-12T12:00',
+        }))
+        other_key = case.question('A Question follows the archived copy')
+        other = update_registration.read_question_record(case.question_path(other_key))
+        update_registration.write_question_record(replace(other, status='closed', item={
+            **other.item, 'since': '2026-11-11T12:00', 'follows': 'Archived question copy',
+        }))
+
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server.review_cache, 'root', case.root)):
+            status, report = self.review_save_report(form, attempt, 'The reply was lost.')
+        self.assertEqual((status, report.get('outcome'), report.get('words_saved')), (200, 'saved', True), report)
+        copies = review_items.records_by_key(case.root, key, staff.snapshot(), states=(review_items.ReviewState.DONE,))
+        self.assertEqual([review_items.source_path(item) for item in copies], [archive, current.path])
+
     def test_review_restart_recovers_an_interrupted_hold_replay_as_unknown(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
