@@ -3626,7 +3626,14 @@ After a restart interrupts a held Mark read, Studio checks the List receipt.
 A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
 Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
-If a new reply arrives, Studio says “A new answer arrived. Read it, then press Mark read again.”
+The ask or park log entry saves the previous update fingerprint.
+**Mark read** accepts the previous update fingerprint when only asks or parks changed after the form opened.
+When **Mark read** closes the Question, it clears all unread updates.
+The Closed card hides ask controls, and Console counts no unread update for the close.
+When **Mark read** leaves the Question open, it reads the shown reply and keeps the newer ask or park unread.
+Studio refuses a reply that the form did not show.
+When Studio refuses a stale read and a reply is unread, it says “A new answer arrived. Read it, then press Mark read again.”
+When Studio refuses a stale read with no unread reply, it says “The question changed. Read it, then press Mark read again.”
 The asker can close a question in **Working**.
 The asker or the item's producer can also close an unanswered **New** question.
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
