@@ -1258,8 +1258,11 @@ Git, executable stand-ins, and selected unit and child-handoff cases retain real
 
 The showrunner records the producer's go for the exact commit with `add --approved-by` or `approve --by`.
 `list` shows why a row cannot enter a group.
-It shows `waits for approve` when the row needs approval.
-It adds `by <producer>` when it can find the linked List item's producer.
+It shows `waits for approve by <name>` when the row needs the linked List item's producer to approve.
+It uses the producer ID if it cannot read the name.
+It shows `waits for approve: List <item> has no producer` when the item has no producer.
+It shows `waits for approve: no List item for <reference>` when it cannot find the item.
+It uses the row label if the row has no reference.
 `migrate` converts a free old row into one request per commit under the queue lock.
 Each request gets a stable ID when it enters the line.
 Migration gives each resulting request a new ID.

@@ -738,6 +738,35 @@ class LandQueueTests(unittest.TestCase):
         self._approve(label, commit)
         self.assertEqual(self.run_line("list"), (0, "1. unit l1: aaaaaaaaa\n" + legacy, ""))
 
+    def test_list_names_the_item_without_a_producer(self) -> None:
+        self._private_list()
+        item = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        self.assertEqual(self.run_line("add", *self._row_args("unit l1", "a" * 40, item=item.id)), (0, "", ""))
+        path = the_list.folder(OTHER.id) / f"{item.id}.md"
+        text = path.read_text(encoding="utf-8")
+        field = f"producer: {json.dumps(item.producer)}\n"
+        self.assertIn(field, text)
+        _ = path.write_text(text.replace(field, 'producer: ""\n', 1), encoding="utf-8")
+
+        self.assertEqual(self.run_line("list"),
+                         (0, f"1. unit l1: aaaaaaaaa (waits for approve: List {item.id} has no producer)\n", ""))
+
+    def test_list_names_the_reference_without_an_item(self) -> None:
+        self._private_list()
+        self.assertEqual(self.run_line("add", *self._row_args("unit l1", "a" * 40, item="L99")), (0, "", ""))
+
+        self.assertEqual(self.run_line("list"),
+                         (0, "1. unit l1: aaaaaaaaa (waits for approve: no List item for L99)\n", ""))
+
+    def test_list_uses_the_producer_id_when_staff_names_are_unreadable(self) -> None:
+        self._private_list()
+        item = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        self.assertEqual(self.run_line("add", *self._row_args("unit l1", "a" * 40, item=item.id)), (0, "", ""))
+
+        with patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Staff names are unreadable.")):
+            self.assertEqual(self.run_line("list"),
+                             (0, f"1. unit l1: aaaaaaaaa (waits for approve by {item.producer})\n", ""))
+
     def test_replacing_a_free_row_clears_its_approval(self) -> None:
         self._private_list()
         label, original, changed = "unit l1", "a" * 40, "b" * 40

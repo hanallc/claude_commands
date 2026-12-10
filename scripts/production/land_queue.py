@@ -25,6 +25,7 @@ from scripts.lib.main_push_lock import merge_lock
 from scripts.production import land_runs, staff, the_list, waits_on
 from scripts.production.investigation import ListDestination as ListDestination
 from scripts.production.production_doc import Refusal as CheckpointRefusal
+from scripts.review_links import list_draft
 
 if TYPE_CHECKING:
     from scripts.production import merge_group_record
@@ -1259,6 +1260,22 @@ def _run_claim(group_id: str) -> int:
             release_group(group_id, refused=refused)
 
 
+def _list_item_without_producer(reference: str) -> str | None:
+    """Check for a blank producer when the List reader rejects the item."""
+    try:
+        if (destination := _item_destination(reference)) is not None:
+            identity, keeper = f"L{destination.number}", destination.keeper
+        elif (number := _ITEM_NUMBER.fullmatch(reference)) is not None:
+            identity = f"L{number[1]}"
+            keeper = the_list.image_list_folder_keeper(identity)
+        else:
+            return None
+        fields, _ = list_draft.list_records(keeper, the_list.ListError).read(identity)
+    except (OSError, the_list.ListError):
+        return None
+    return identity if fields.get("producer") == "" else None
+
+
 def listing() -> str:
     items = read_items()
     if isinstance(items, NoLine) or not items:
@@ -1277,10 +1294,13 @@ def listing() -> str:
     @cache
     def approval_wait(reference: str) -> str:
         linked = _find_list_item(reference)
-        if linked is not None and linked.item.producer and (names := staff_names()) is not None:
-            if name := names.page_name(linked.item.producer, unavailable=""):
-                return f"waits for approve by {name}"
-        return "waits for approve"
+        if linked is None:
+            if (identity := _list_item_without_producer(reference)) is None:
+                return f"waits for approve: no List item for {reference}"
+            return f"waits for approve: List {identity} has no producer"
+        producer = linked.item.producer
+        name = names.page_name(producer, unavailable=producer) if (names := staff_names()) is not None else producer
+        return f"waits for approve by {name or producer}"
 
     rows: list[str] = []
     with _check_holds(items, None) as held:
@@ -1298,7 +1318,7 @@ def listing() -> str:
                 names = ["a failure receipt" if hold.startswith(_FILING_FAILED) else hold for hold in blockers]
                 reason = f"held on {', '.join(names)}"
             elif not _approved(item):
-                reason = approval_wait(item.get("item", ""))
+                reason = approval_wait(item.get("item") or item["label"])
             elif item.get("bump"):
                 reason = "ready for take-bump"
             elif recovery is not None:
