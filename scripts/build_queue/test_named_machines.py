@@ -18,6 +18,7 @@ from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import named_machines, placement
 from scripts.build_queue.admission_test_support import AdmissionFixture
+from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
 from scripts.build_queue.placement_test_support import placement_request
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_targets import target_config
@@ -40,8 +41,7 @@ def staff_row(kind: staff.Kind, name: str, session: str) -> staff.StaffRow:
 
 
 SHOWRUNNER_SESSION = str(uuid.UUID(int=4))
-REFUSAL_HEAD = ("This run may not name a machine; the queue chooses the machine. "
-                + "Only a producer can authorize a named machine; ask your producer. ")
+REFUSAL_HEAD = NAMED_MACHINES_RULE + " "
 ROWS = {PRODUCER_SESSION: staff_row("producer", "bob", PRODUCER_SESSION),
         SHOWRUNNER_SESSION: staff_row("showrunner", "builds", SHOWRUNNER_SESSION),
         UNIT_SESSION: staff_row("unit", "verify", UNIT_SESSION)}
@@ -190,10 +190,13 @@ class ServiceCase:
 
     def request(self, *, caller_supplied: bool = False,
                 route: target_config.StepRoute = target_config.ANY_ELIGIBLE_TARGET,
-                names: tuple[str, ...] | None = ("natedev", "mac-linux")) -> wire.PlacementRequest:
+                names: tuple[str, ...] | None = ("natedev", "mac-linux"),
+                command: tuple[str, ...] | None = None, local_from_configuration: bool = False) -> wire.PlacementRequest:
         request = placement_request(self.fixture)
         targets = None if names is None else placement.GateTargets(names, (), caller_supplied)
-        return replace(request, identity=replace(request.identity, gate_targets=targets), route=route)
+        constraints = request.constraints if command is None else replace(request.constraints, command=command)
+        return replace(request, identity=replace(request.identity, gate_targets=targets), route=route,
+                       constraints=constraints, local_from_configuration=local_from_configuration)
 
     def replies(self, request: wire.PlacementRequest) -> list[wire.Reply]:
         peer, other = socket.socketpair()
@@ -202,7 +205,7 @@ class ServiceCase:
 
 
 def named_refusals(replies: list[wire.Reply]) -> list[str]:
-    return [reply.reason for reply in replies if isinstance(reply, wire.Refused) and "may not name a machine" in reply.reason]
+    return [reply.reason for reply in replies if isinstance(reply, wire.Refused) and reply.reason.startswith(NAMED_MACHINES_RULE)]
 
 
 class NamedMachineServiceTests(unittest.TestCase):
@@ -214,7 +217,7 @@ class NamedMachineServiceTests(unittest.TestCase):
         case.role_for(named_machines.NotProducer("the unit verify"))
         self.assertEqual(case.replies(case.request(caller_supplied=True)), [wire.Refused(
             REFUSAL_HEAD
-            + "This run names natedev, mac-linux, and the caller is the unit verify.")])
+            + "This run asks for natedev, mac-linux, and the caller is the unit verify.")])
         self.assertEqual(case.peers, [os.getpid()])
 
     def test_a_verify_target_pin_is_a_named_machine(self) -> None:
@@ -223,22 +226,49 @@ class NamedMachineServiceTests(unittest.TestCase):
         request = case.request(names=None, route=target_config.PinnedTarget("mac-linux"))
         self.assertEqual(case.replies(request), [wire.Refused(
             REFUSAL_HEAD
-            + "This run names mac-linux, and the caller is a Codex worker.")])
+            + "This run asks for mac-linux, and the caller is a Codex worker.")])
 
-    def test_a_step_that_needs_macos_names_no_machine_and_a_mac_pin_does(self) -> None:
-        # mac_queue_run.py sends --needs macos: the queue picks the macOS target, so no caller names a machine.
+    def test_a_macos_route_asks_for_the_mac_except_from_the_nightly_service(self) -> None:
+        # List 2602: only the nightly run may ask for macOS; the kernel puts its process in the nightly service.
         needs_macos = target_config.step_route(local=False, mac_only=True, target="", writes_tree=False)
         self.assertEqual(needs_macos, target_config.MAC_ONLY)
-        with self.subTest("the nightly Mac sweep with no Claude session"):
+        unit = named_machines.NotProducer("the unit verify")
+        with self.subTest("a unit"):
+            case = self.service()
+            case.role_for(unit)
+            self.assertEqual(case.replies(case.request(names=None, route=needs_macos)), [wire.Refused(
+                REFUSAL_HEAD + "This run asks for mac, and the caller is the unit verify.")])
+        with self.subTest("the nightly Mac run with no Claude session"):
             case = self.service()
             case.role_for(named_machines.NotProducer("no Claude session on its process chain"))
+            case.fixture.nightly_caller = lambda pid: pid == os.getpid()
             self.assertEqual(named_refusals(case.replies(case.request(names=None, route=needs_macos))), [])
-        with self.subTest("verify.sh --target mac from a unit"):
+        with self.subTest("the nightly service may not pin a machine"):
             case = self.service()
-            case.role_for(named_machines.NotProducer("the unit verify"))
+            case.role_for(unit)
+            case.fixture.nightly_caller = lambda pid: True
             verify_pin = target_config.step_route(local=False, mac_only=False, target="mac", writes_tree=False)
             self.assertEqual(case.replies(case.request(names=None, route=verify_pin)), [wire.Refused(
-                REFUSAL_HEAD + "This run names mac, and the caller is the unit verify.")])
+                REFUSAL_HEAD + "This run asks for mac, and the caller is the unit verify.")])
+
+    def test_a_local_route_asks_for_natedev_only_when_the_caller_chose_it(self) -> None:
+        refused: list[wire.Reply] = [
+            wire.Refused(REFUSAL_HEAD + "This run asks for natedev, and the caller is the unit verify.")]
+        case = self.service()
+        case.role_for(named_machines.NotProducer("the unit verify"))
+        cases: dict[str, tuple[wire.PlacementRequest, list[wire.Reply]]] = {
+            "--local": (case.request(names=None, route=target_config.LOCAL_CALLER), refused),
+            "a tree write the command proves": (case.request(
+                names=None, route=target_config.WRITES_TREE, command=("cargo", "clippy", "--fix")), []),
+            "a tree write the command does not prove": (case.request(
+                names=None, route=target_config.WRITES_TREE, command=("cargo", "build")), refused),
+            "the configuration excludes every other machine": (case.request(
+                names=None, route=target_config.LOCAL_CALLER, local_from_configuration=True), []),
+        }
+        for label, (request, expected) in cases.items():
+            with self.subTest(label):
+                self.assertEqual([reply for reply in case.replies(request) if reply in refused], expected)
+
 
     def test_the_configured_default_and_a_producer_pass(self) -> None:
         cases = {
@@ -285,6 +315,23 @@ class NamedMachineServiceTests(unittest.TestCase):
         case.role_for(named_machines.NotProducer("the unit verify"))
         self.assertEqual(named_refusals(case.fixture.server.handle_request(case.request(caller_supplied=True))), [])
         self.assertEqual(case.peers, [])
+
+
+class CommandWritesTreeTests(unittest.TestCase):
+    def test_the_rule_matches_step_writes_tree_in_verify_sh(self) -> None:
+        cases = {
+            ("cargo", "fmt"): True,
+            ("cargo", "+nightly", "fmt", "--all"): True,
+            ("env", "-u", "RUSTFLAGS", "A=1", "cargo", "clippy", "--fix", "--allow-dirty"): True,
+            ("cargo", "mend", "--fix"): True,
+            ("cargo", "clippy", "--", "--fix"): False,
+            ("cargo", "clippy"): False,
+            ("cargo", "build"): False,
+            ("make", "fmt"): False,
+        }
+        for command, writes in cases.items():
+            with self.subTest(" ".join(command)):
+                self.assertEqual(target_config.command_writes_tree(command), writes)
 
 
 class MachinePermissionTests(unittest.TestCase):

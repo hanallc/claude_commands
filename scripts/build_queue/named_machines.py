@@ -16,13 +16,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.agents import detached_run_record, worker_lifecycle
-from scripts.build_queue import admission_wire as wire
+from scripts.build_queue import admission_wire as wire, placement
 from scripts.build_targets import target_config
 from scripts.lib.session_paths import sessions_directory
 from scripts.message import session_records
 from scripts.production import staff
 from scripts.production.nightly_schedule import NIGHTLY_UNIT
 
+# The machine a local route of the caller's own choice names.
+LOCAL_MACHINE = "natedev"
 # Codex names its processes codex and codex-code-mode; a worker runs below them.
 CODEX_PROCESS_PREFIX = "codex"
 # detached_runs sets this in the command environment of each detached run.
@@ -61,19 +63,40 @@ class _ProcessStat:
 
 
 def requested_machines(request: wire.Request) -> tuple[str, ...]:
-    """The machine names the caller chose, or none when the queue chooses from the configuration."""
+    """The machines the caller chose, or none when the code and the configuration choose (List 2602).
+
+    A pin, a macOS-only route and a local route of the caller's own choice name a machine.
+    A tree write and a local route that the configuration made are the code's choice.
+    """
     if isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
         targets = request.identity.gate_targets
-        if targets is not None:
-            return targets.names if targets.caller_supplied else ()
-    if isinstance(request, wire.PlacementRequest) and isinstance(request.route, target_config.PinnedTarget):
-        return (request.route.target,)
+        if targets is not None and targets.caller_supplied:
+            return targets.names
+    if not isinstance(request, wire.PlacementRequest):
+        return ()
+    route = request.route
+    if isinstance(route, target_config.PinnedTarget):
+        return (route.target,)
+    if isinstance(route, target_config.MacOnly):
+        selection = request.constraints.selection
+        return (selection.target if isinstance(selection, placement.PinnedHost) else target_config.MAC_TARGET,)
+    if isinstance(route, target_config.LocalRequired) and not _local_by_code(request):
+        return (LOCAL_MACHINE,)
     return ()
 
 
+def _local_by_code(request: wire.PlacementRequest) -> bool:
+    """True when the code keeps the step on natedev: a tree write, or a configuration that excludes every other machine.
+
+    A false configuration claim gains nothing: the queue reads the other machines again at each pass.
+    """
+    if request.local_from_configuration:
+        return True
+    return request.route == target_config.WRITES_TREE and target_config.command_writes_tree(request.constraints.command)
+
+
 def refusal(machines: tuple[str, ...], role: NotProducer) -> str:
-    return (f"{wire.NAMED_MACHINES_RULE} Only a producer can authorize a named machine; ask your producer. "
-            + f"This run names {', '.join(machines)}, and the caller is {role.reason}.")
+    return f"{wire.NAMED_MACHINES_RULE} This run asks for {', '.join(machines)}, and the caller is {role.reason}."
 
 
 def _process_stat(proc: Path, pid: int) -> _ProcessStat | None:

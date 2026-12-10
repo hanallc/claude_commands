@@ -3198,7 +3198,8 @@ class AdmissionServer:
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  scaler_reader: ScalerReader | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
-                 member_row: Callable[[str], staff.StaffRow | None] | None = None) -> None:
+                 member_row: Callable[[str], staff.StaffRow | None] | None = None,
+                 nightly_caller: Callable[[int], bool] | None = None) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -3215,6 +3216,9 @@ class AdmissionServer:
         # List 845: a request that names machines needs a producer session on the peer's process chain.
         self.caller_role: Callable[[int], named_machines.CallerRole] = (caller_role if caller_role is not None
             else lambda pid: named_machines.local_caller_role(pid, proc.path))
+        # List 2602: the nightly service may ask for macOS, because its job is the macOS test run.
+        self.nightly_caller: Callable[[int], bool] = (nightly_caller if nightly_caller is not None
+            else lambda pid: named_machines.in_service(pid, proc=proc.path))
         # List 2602: the staff row that a producer names to hold a machine permission.
         self.member_row: Callable[[str], staff.StaffRow | None] = (member_row if member_row is not None
             else lambda reference: staff.local_snapshot().by_member_reference(reference))
@@ -9894,6 +9898,10 @@ done
         if isinstance(connection, NoConnection) or not (machines := named_machines.requested_machines(request)):
             return ""
         pid, _, _ = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        # The nightly Mac run needs macOS by its job; the kernel puts its process in the nightly service (List 2602).
+        if (isinstance(request, wire.PlacementRequest) and isinstance(request.route, target_config.MacOnly)
+                and self.nightly_caller(pid)):
+            return ""
         role = self.caller_role(pid)
         if not isinstance(role, named_machines.NotProducer) or self._use_machine_permission(request, machines, role):
             return ""

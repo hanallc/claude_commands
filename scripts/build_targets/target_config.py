@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum, StrEnum, auto
@@ -95,6 +95,26 @@ class PinnedTarget:
     """verify.sh --target or --mac: the step runs only on the named target."""
 
     target: str
+
+
+def command_writes_tree(command: Sequence[str]) -> bool:
+    """cargo fmt, or cargo mend or clippy with --fix, writes the tree; the same rule as step_writes_tree in verify.sh."""
+    words = list(command)
+    if words[:1] == ["env"]:
+        words = words[1:]
+        while words and ("=" in words[0] or words[0] == "-u"):
+            words = words[2:] if words[0] == "-u" else words[1:]
+    if words[:1] != ["cargo"]:
+        return False
+    words = words[1:]
+    if words[:1] and words[0].startswith("+"):
+        words = words[1:]
+    if words[:1] == ["fmt"]:
+        return True
+    if words[:1] not in (["mend"], ["clippy"]):
+        return False
+    options = words[1:]
+    return "--fix" in (options[:options.index("--")] if "--" in options else options)
 
 
 # The Mac target, when the registry names no macOS target.
