@@ -196,6 +196,21 @@ class RunTokenScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 127)
         self.assertIn("no sccache on PATH after", result.stderr)
 
+    def test_the_mac_cleanup_names_each_leftover_it_does_not_signal(self) -> None:
+        signal_mode = offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
+        script = offload.leftover_check_script(self.repository, "mac", mode=signal_mode, identity=IDENTITY)
+        self.assertIn(offload.LIST_UNSIGNALED, script)
+        self.assertLess(script.index(offload.LIST_UNSIGNALED), script.index(offload.COUNT_LEFTOVERS))
+        observed = offload.leftover_check_script(self.repository, "mac", mode=offload.LeftoverCheckMode.OBSERVE)
+        self.assertNotIn(offload.LIST_UNSIGNALED, observed)
+        sleeper = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        listed = subprocess.run(["/bin/sh", "-c", f"leftover_pids='{sleeper.pid}\n'\n{offload.LIST_UNSIGNALED}"],
+                                capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual(listed.returncode, 0)
+        self.assertRegex(listed.stdout, rf"^leftover_unsignaled pid={sleeper.pid} command=\S*sleep 30\n$")
+
     def test_a_mac_signal_goes_only_through_the_run_token(self) -> None:
         signal_mode = offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
         script = offload.leftover_check_script(self.repository, "mac", mode=signal_mode, identity=IDENTITY)

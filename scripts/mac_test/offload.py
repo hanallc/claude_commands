@@ -4311,6 +4311,15 @@ def recover_fixed_offload_folder(record: SavedOffloadFolder, checks: str, *,
 
 
 SELECT_LEFTOVERS = 'leftover_pids=$(select_leftovers) || exit "$?"\n'
+# A Mac leftover with no run token gets no signal: it can be a command of the user.
+# The run log names each one, so a person can end it.
+UNSIGNALED_PREFIX = "leftover_unsignaled "
+LIST_UNSIGNALED = r'''printf '%s\n' "$leftover_pids" | while IFS= read -r leftover_pid; do
+    [ -n "$leftover_pid" ] || continue
+    leftover_command=$(ps -o command= -p "$leftover_pid" 2>/dev/null | cut -c1-200)
+    printf 'leftover_unsignaled pid=%s command=%s\n' "$leftover_pid" "$leftover_command"
+done
+'''
 COUNT_LEFTOVERS = r'''leftover_count=$(printf '%s\n' "$leftover_pids" | awk 'NF { count++ } END { print count+0 }') || exit 1
 printf 'leftovers=%s\nrc=0\n' "$leftover_count"
 '''
@@ -4343,6 +4352,7 @@ def leftover_check_script(repository: MirrorScope, target: str = "mac", slot: in
                           mirror_root: MacMirrorRoot | None = None, saved_folder: SavedOffloadFolder | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER,
                           identity: claim_state.ClaimIdentity | claim_state.NoClaimIdentity = claim_state.NO_CLAIM_IDENTITY) -> str:
     checks = ""
+    mac_signal = False
     if isinstance(saved_folder, NoFixedOffloadFolder) and fence is not None:
         saved_folder = SavedOffloadFolder(fence.with_suffix(".folder"))
     may_signal = mode is LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
@@ -4352,6 +4362,7 @@ def leftover_check_script(repository: MirrorScope, target: str = "mac", slot: in
     if may_signal and target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
         # A Mac signal goes only to the processes that carry the claim's run token.
         # A command of the user that names the mirror or runs in it gets no signal.
+        mac_signal = True
         if isinstance(identity, claim_state.ClaimIdentity):
             try:
                 checks += run_token.kill_command(run_token.token(identity)) + ' || exit "$?"\n'
@@ -4382,6 +4393,8 @@ except OSError as error:
         checks += f"fence_pids=$({command}) || exit 1\n"
         checks += r'''leftover_pids=$(printf '%s\n%s\n' "$leftover_pids" "$fence_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }') || exit 1
 '''
+    if mac_signal:
+        checks += LIST_UNSIGNALED
     checks += COUNT_LEFTOVERS
     if (mode is LeftoverCheckMode.OBSERVE_RESTARTED_MIRROR
             and target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform)):
@@ -4474,9 +4487,9 @@ def read_leftovers(config: SshConnectionSettings, host: str, script: str,
     ledger = transfer_bytes.active_transfers.get()
     if isinstance(ledger, transfer_bytes.TransferLedger):
         ledger.observe("ssh_cleanup", [*prefix, script], result.stdout, result.stderr)
-    # The run log keeps each process that a Mac cleanup ended.
+    # The run log keeps each process that a Mac cleanup ended, and each one it left with no signal.
     for line in result.stdout.splitlines():
-        if line.startswith(run_token.KILLED_PREFIX):
+        if line.startswith((run_token.KILLED_PREFIX, UNSIGNALED_PREFIX)):
             print(f"mac_test: {line}", file=sys.stderr, flush=True)
     if isinstance(result, mac_transport.MacCommandExited):
         status = result.status

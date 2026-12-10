@@ -680,6 +680,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   It stays in the count, so the claim stays until that command ends.
   A cleanup with no claim identity sends no signal.
   The cleanup prints `leftover_killed pid=<pid> command=<first 200 characters>` for each process that ended after a signal.
+  It prints `leftover_unsignaled pid=<pid> command=<first 200 characters>` for each counted process that it did not signal.
   The runner copies each such line to its error output with the `mac_test:` prefix.
   The cleanup SSH call uses `leftover_timeout_s` from `OffloadConfig`.
   The runner closes descriptor 8 and settles the fence in the command's SSH session.
