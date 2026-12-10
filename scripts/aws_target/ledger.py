@@ -23,7 +23,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from tempfile import mkdtemp
+from tempfile import mkdtemp, TemporaryDirectory
 from threading import Event, local, Lock
 import time
 from types import MappingProxyType
@@ -44,6 +44,7 @@ from scripts.aws_target.config import (
     account_settings_path, read_settings,
 )
 from scripts.production import duty_alert
+from scripts.build_targets.target_config import build_targets_state_root
 
 InstanceState = Literal["pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"]
 SpendingPurpose = Literal["deployment", "start", "admission"]
@@ -3930,20 +3931,53 @@ class CostLedger:
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             raise LedgerUnavailable(f'ledger evidence is unavailable: {error}') from error
 
+    @staticmethod
+    def migrate_gate_start_copy(source: Path, target: Path, settings_path: Path, now: int) -> None:
+        """Build a version 3 pair in a scratch folder and leave the source read-only."""
+        if target.is_symlink():
+            raise LedgerUnavailable('the migration target is a symlink')
+        source, target = source.resolve(), target.resolve()
+        live_folders = (Path.home() / '.local/state/build-targets/aws', build_targets_state_root() / 'aws')
+        for folder in (source, *(path.resolve() for path in live_folders)):
+            if target.is_relative_to(folder) or folder.is_relative_to(target):
+                raise LedgerUnavailable('the migration target overlaps the source or live ledger')
+        if target.exists():
+            raise LedgerUnavailable('the migration target already exists')
+
+        book = CostLedger(source)
+        prepared = book._prepare_gate_start(settings_path, now, keep_booking_facts=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix='.ledger-migration-', dir=target.parent) as temporary:
+            staging = Path(temporary) / 'ledger'
+            staging.mkdir(mode=0o700)
+            document = book._stage_gate_history(staging, prepared)
+            write_text_atomic(staging / book.path.name, json.dumps(document, separators=(',', ':')) + '\n',
+                              new_file_mode=0o600)
+            if book.gate_start_inputs(settings_path) != prepared.inputs:
+                raise SpendingInputsChanged('Cost files changed during the spending check')
+            staging.rename(target)
+            sync_folder(target.parent)
+
     def stage_gate_start(self, staging: Path, settings_path: Path, now: int) -> None:
         """Stage the start record and its history without replacing the live ledger."""
         if staging.resolve() == self.directory.resolve() or (staging / self.path.name).exists():
             raise LedgerUnavailable('the gate start staging directory already has a ledger')
         prepared = self._prepare_gate_start(settings_path, now)
         staging.mkdir(parents=True, exist_ok=True)
+        document = self._stage_gate_history(staging, prepared)
+        self._publish_gate_start(staging / self.path.name, document, prepared.inputs, settings_path,
+                                 _SpendingFileMissing())
+
+    @staticmethod
+    def _stage_gate_history(staging: Path, prepared: _PreparedGateStart) -> dict[str, object]:
         history = _GateBookingHistory(staging)
         history.write(prepared.record.epoch, prepared.ended, account=prepared.account)
         document = prepared.record.encode()
         record = _GateStartRecord.decode(document)
-        if record != prepared.record or history.read(record) != prepared.ended:
+        if (record != prepared.record or history.read(record) != prepared.ended
+                or history.account(record.epoch) != _decode(prepared.account)):
             raise LedgerUnavailable('the staged gate start record does not match its source')
-        self._publish_gate_start(staging / self.path.name, document, prepared.inputs, settings_path,
-                                 _SpendingFileMissing())
+        return document
 
     def close_staged_gate(self, staging: Path, settings_path: Path, attempt: str,
                           outcome: GateAbsent | GateTerminated, now: int) -> None:
@@ -3988,16 +4022,22 @@ class CostLedger:
         updated = self._price_gate_start(updated, state, settings_path).with_shared_evidence(state)
         self._publish_gate_start(saved, updated.encode(), inputs, settings_path, version, lock_wait=lock_wait)
 
-    def _prepare_gate_start(self, settings_path: Path, now: int) -> _PreparedGateStart:
+    def _prepare_gate_start(self, settings_path: Path, now: int, *, keep_booking_facts: bool = False) -> _PreparedGateStart:
         """Prepare the compact record and ended bookings from a stable revision."""
         inputs = self.gate_start_inputs(settings_path)
-        state = self._reconciled_snapshot(now)
+        if keep_booking_facts:
+            state = self._read()
+            _ = self.reconcile_gpu_closure_copies(state, now)
+        else:
+            state = self._reconciled_snapshot(now)
+        saved_bookings = state.gate_reservations
         record = _GateStartRecord(uuid4().hex, 0, len(state.gate_reservations), inputs.spending_revision,
                                   now, (), {}, {}, {}, closed_trials={})
         record = self._price_gate_start(record, state, settings_path)
         open_bookings: list[_GateStartBooking] = []
         ended: list[_GateStartBooking] = []
-        for number, reservation in enumerate(state.gate_reservations, start=1):
+        bookings = saved_bookings if keep_booking_facts else state.gate_reservations
+        for number, reservation in enumerate(bookings, start=1):
             (open_bookings if gate_is_open(reservation) else ended).append(_GateStartBooking(number, reservation))
         if self.gate_start_inputs(settings_path) != inputs:
             raise SpendingInputsChanged('Cost files changed during the spending check')

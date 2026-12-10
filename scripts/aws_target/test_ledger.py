@@ -1843,6 +1843,52 @@ class LedgerTests(CostFixture):
         self.assertFalse((staging / self.book.path.name).exists())
         self.assertEqual(self.book.path.read_bytes(), previous)
 
+    def test_migration_copies_booking_facts_without_writing_the_source(self) -> None:
+        now = self.start + 600
+        pending = ledger.GateReservation('pending', now, now + 3600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        ended = replace(pending, attempt='ended', at=self.start, state=ledger.GateTerminated(now, 'i-ended'))
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((ended, pending))
+        previous = self.book.path.read_bytes()
+        source_files = set(self.state.iterdir())
+        output = self.root / 'output'
+
+        ledger.CostLedger.migrate_gate_start_copy(self.state, output, self.settings, now)
+
+        self.assertEqual(self.book.path.read_bytes(), previous)
+        self.assertEqual(set(self.state.iterdir()), source_files)
+        migrated = ledger.CostLedger(output)
+        self.assertEqual(migrated.read_snapshot(), self.book.read_snapshot())
+        self.assertEqual([row.attempt for row in migrated.read_open_gate_evidence().gate_reservations], ['pending'])
+        with self.assertRaisesRegex(ledger.LedgerUnavailable, 'unsupported ledger version'):
+            ledger.CostLedger.migrate_gate_start_copy(output, self.root / 'second', self.settings, now)
+
+    def test_migration_refuses_source_live_and_existing_targets(self) -> None:
+        live = self.root / 'targets' / 'aws'
+        existing = self.root / 'existing'
+        existing.mkdir()
+        with mock.patch.dict(os.environ, {'BUILD_TARGETS_STATE_DIR': str(live.parent)}):
+            for target in (self.state, self.state / 'nested', live, live / 'nested', existing):
+                with self.subTest(target=target), self.assertRaises(ledger.LedgerUnavailable):
+                    ledger.CostLedger.migrate_gate_start_copy(self.state, target, self.settings, self.start)
+        self.assertFalse(live.exists())
+        self.assertEqual(list(existing.iterdir()), [])
+
+    def test_migration_leaves_no_output_if_the_bills_change(self) -> None:
+        self.inventory(self.start)
+        output = self.root / 'output'
+
+        def change_settings_after_history(directory: Path) -> None:
+            sync_folder(directory)
+            if directory.name == 'ledger':
+                self.costs({'monthly_limit_usd': '5'})
+
+        with mock.patch.object(ledger, 'sync_folder', side_effect=change_settings_after_history):
+            with self.assertRaises(ledger.SpendingInputsChanged):
+                ledger.CostLedger.migrate_gate_start_copy(self.state, output, self.settings, self.start)
+        self.assertFalse(output.exists())
+
     def test_staged_period_totals_keep_the_exemption_and_month_rollover(self) -> None:
         midnight = instant('2026-02-01T00:00:00+00:00')
         now = midnight - 1800
