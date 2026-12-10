@@ -1502,6 +1502,8 @@ def read_reservation(path: Path) -> Reservation:
     row["call_id"] = CallRecord(call) if isinstance(call, str) else NoCallRecord()
     if "job" in row:
         row["job"] = codec.parse_snapshot_value(row["job"], StepJob)
+    if "item" in row:
+        row["item"] = codec.parse_snapshot_value(row["item"], records.ItemRecord)
     return cast(Reservation, cast(object, row))
 
 
@@ -1992,7 +1994,7 @@ def ended_step_slot(row: Reservation, ended_at: float,
         row.get("package") or waiter.get("package") or PackageNotRecorded(),
         step_project(waiter.get("repository_name", ""), row["repo"]) or absent,
         identity["folder"] or absent, row.get("slot_staff", records.NoEndedStepStaff()), job=job,
-        caller_name=identity["session_name"] or absent)
+        caller_name=identity["session_name"] or absent, item=row.get("item") or waiter.get("item"))
     finalization = row.get("finalization")
     return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"], lifetime, facts,
                             ended_peak=finalization["peak"] if finalization is not None else 0,
@@ -2853,7 +2855,7 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                            job=row.get("job", GATE_JOB_NOT_RECORDED),
                            route=records.waiter_route(row), ci_runner=row.get("ci_runner", ""),
                            ci_job_start=records.waiter_job_start(row), what=row.get("what", ""),
-                           gate_targets=row.get("gate_targets"))
+                           gate_targets=row.get("gate_targets"), item=row.get("item"))
         waiting.append(step)
         if isinstance(candidate, QueuedHead) and records.waiter_owner(row) == records.waiter_owner(candidate.waiter):
             width = row.get("test_threads")
@@ -3190,18 +3192,19 @@ def build_queue_inputs(ordered: list[tuple[Path, RankedWaiter]],
         if isinstance(memory, GoneMemory):
             continue
         identity = reservation_identity(row)
+        waiter = row.get("queue_waiter", {})
         running.append(RunningStep(identity["session_id"], identity["session_name"],
                                    identity["step"], identity["folder"], row["need"], memory,
                                    run=row.get("build_run", NoLiveBuildRun()), started_at=step_estimator.epoch(row["admitted_at"]),
                                    unit=identity.get("unit", ""), pid=row["pid"],
-                                   project=step_project(row.get("queue_waiter", {}).get("repository_name", ""), row["repo"]),
+                                   project=step_project(waiter.get("repository_name", ""), row["repo"]),
                                    package=row["package"] if "package" in row else PackageNotRecorded(),
                                    job=row.get("job", GATE_JOB_NOT_RECORDED),
-                                   ci_runner=row.get("queue_waiter", {}).get("ci_runner", ""),
+                                   ci_runner=waiter.get("ci_runner", ""),
                                    route=(records.waiter_route(row["queue_waiter"]) if "queue_waiter" in row
                                           else ANY_ELIGIBLE_TARGET),
-                                   what=row.get("queue_waiter", {}).get("what", ""),
-                                   gate_targets=row.get("queue_waiter", {}).get("gate_targets")))
+                                   what=waiter.get("what", ""), gate_targets=waiter.get("gate_targets"),
+                                   item=row.get("item") or waiter.get("item")))
         rows.append(row)
     running.extend(RunningStep("", "sccache.service", "compile", "builds.slice", 0, value,
                    pid=value.pid if isinstance(value, CompilerServiceMemory) else PidNotRecorded())

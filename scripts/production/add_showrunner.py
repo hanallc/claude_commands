@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, TypedDict, cast
 
 from scripts.production import add_unit, completion_receipt, development_roles, session_staff, staff
 from scripts.herdr import herdr_types
-from scripts.lib import models_registry
+from scripts.lib import models_registry, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.agents.remote import local_machine
 from scripts.agents import member_launch
@@ -321,7 +321,8 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
 
     name = LaunchNames.read().name(session_id, child.name)
     arguments.extend(["--remote-control", name, "-n", name,
-                      *models_registry.compact_window_arguments("showrunner", configuration=configuration),
+                      *models_registry.compact_window_arguments("showrunner", configuration=configuration,
+                          instance=child.name if registry_rows.approved_role_form(configuration.text) else ""),
                       "--settings", '{"disableAgentView": true}'])
     environment = {"ENABLE_TOOL_SEARCH": "true"}
     environment.update(named_account_environment(selected.dir))
@@ -344,6 +345,12 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
 def showrunner_profile(name: str, owner: staff.StaffRow | None, record: staff.StaffSnapshot,
                        configuration: models_registry.LaunchModelConfiguration) -> models_registry.ResolvedProfile | None:
     profile_name = owner.name if owner is not None else name
+    approved = registry_rows.approved_role_form(configuration.text)
+    if approved:
+        if owner is None:
+            return models_registry.resolve_profile("showrunner", name, "", "", "", configuration)
+        return models_registry.resolve_owned_profile(
+            models_registry.resolve_profile_owner("showrunner", owner.id, record), configuration)
     if not development_roles.is_test_role(profile_name):
         return None
     setting = models_registry.role_setting(configuration, "showrunner", profile_name, "model")
