@@ -2987,10 +2987,12 @@ For an unmarked `gate`, the report uses the staff chain of a matching current se
 Inferred landing tests appear in the row `Landing tests before (by session)`.
 The report excludes older sessions because the staff record retains only current sessions.
 
-A standalone named landing test on natedev uses the whole machine.
-It must have live land proof.
-It keeps a local reservation until it ends.
-A named test with a parent reservation uses that reservation.
+The landing test mark changes only two records:
+1. The queue row has the job `test-landing`. The Builds page shows it as `test landing` (`names.test_landing` and `about.test_landing` in `config/build_steps.conf`).
+2. The `admitted`, `left` and `ended` queue events have `landing_merge: true`.
+
+The mark gives no queue priority, no reservation and no target.
+A landing test goes through placement like each other gate run.
 
 ### Mac disk floor
 

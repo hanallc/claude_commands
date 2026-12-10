@@ -1568,11 +1568,6 @@ class NotHeldByRunLimit:
     """The run limit does not hold the row: it starts, or another cause holds it."""
 
 
-def move_waiter(rows: list[tuple[Path, Waiter]], source: int, destination: int) -> None:
-    """Move one waiter within the queue."""
-    rows.insert(destination, rows.pop(source))
-
-
 @dataclass(frozen=True)
 class WaiterAdmission:
     waiter: Waiter

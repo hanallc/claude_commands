@@ -15,7 +15,7 @@ from scripts.lint.memory_test_support import (
 
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -62,12 +62,10 @@ from scripts.lib import atomic_file, conf
 from scripts.lib import process_start as process_identity
 from scripts.lib import inotify, test_hang_guard
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
-from scripts.build_queue.queue_place import HeldReservation, QueuePlace
 from scripts.lib.user_zone import user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import session_send
-from scripts.production import gate as gate_runner, land_runs, staff
-from scripts.production.gate_modules import GateRefused
+from scripts.production import land_runs, staff
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.message.roster import UnitLabels
 from scripts.lint.build_shape import build_shape
@@ -3235,44 +3233,6 @@ class LandingTestTests(unittest.TestCase):
             row = fixture.server.waiters[request.episode].row
             self.assertEqual(row.get("job"), StepJob("test-all"))
             self.assertEqual(row.get("repository_name"), "claude_commands")
-
-    def test_standalone_named_landing_keeps_a_reservation_until_it_ends(self) -> None:
-        with AdmissionFixture() as fixture:
-            merge = self.gate_request(fixture, self.LANDING_TEST)
-            module = "fixture/test_sample.py"
-            path = fixture.root / "scripts" / module
-            path.parent.mkdir(parents=True)
-            path.touch()
-
-            @contextmanager
-            def reserve(*_args: object, **_kwargs: object) -> Generator[QueuePlace]:
-                grant = only_admitted(fixture.server.handle_request(merge))
-                try:
-                    configuration = fixture.server.configuration
-                    assert isinstance(configuration, gate.UsableAdmissionConfiguration)
-                    yield QueuePlace(Path(grant.max_path).with_suffix(""), fixture.root / "sidecar",
-                        configuration=configuration.config, reservation=HeldReservation(grant))
-                finally:
-                    fixture.release(grant)
-
-            def before_modules(_repo: Path) -> None:
-                reservation = fixture.server.reservations[merge.episode]
-                self.assertIsInstance(reservation.place, wire.LocalPlace)
-                self.assertTrue(reservation.landing_merge)
-                raise GateRefused("Fixture stops before the named modules start")
-
-            with (mock.patch.object(gate_runner, "module_runner", return_value=path),
-                  mock.patch.object(gate_runner, "python_shim", return_value=path),
-                  mock.patch.object(gate_runner, "checked_git", return_value="fixture-commit\nfixture-branch"),
-                  mock.patch.object(gate_runner, "gate_suite_parent", return_value=fixture.root),
-                  mock.patch.object(gate_runner, "private_gate_recovery", return_value=suppress()),
-                  mock.patch.object(gate_runner, "gate_temporary", return_value=nullcontext(fixture.root)),
-                  mock.patch.object(gate_runner, "queue_place", side_effect=reserve) as reservation,
-                  mock.patch.object(gate_runner, "compile_bytecode", side_effect=before_modules),
-                  self.assertRaisesRegex(GateRefused, "Fixture stops before the named modules start")):
-                _ = gate_runner.run_gate_suites(fixture.root, named=(module,), target=gate_runner.NamedLandingOnNatedev())
-            reservation.assert_called_once()
-            self.assertNotIn(merge.episode, fixture.server.reservations)
 
     def test_expired_cloud_reservation_leaves_aws_open_to_a_landing_test(self) -> None:
         self.check_local_landing_placement(cloud_change="expired")
