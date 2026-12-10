@@ -9952,7 +9952,7 @@ done
                     or any(step.step == "lint" and step.macos and step.status != 0 for step in steps)):
                 return ""
             return "it is not a Mac command, and no earlier lint step of this run failed on the Mac"
-        if any(step.step == "lint" and step.target == named_machines.LOCAL_MACHINE and step.status != 0 for step in steps):
+        if any(step.step == "lint" and step.target == named_machines.local_machine() and step.status != 0 for step in steps):
             return ""
         if any(step.macos and self.linux_only_after_mac(step.target, request.constraints) for step in steps):
             return ""
@@ -9966,7 +9966,7 @@ done
             return
         kind = request.constraints.command_kind
         destination = assignment.destination
-        target = named_machines.LOCAL_MACHINE if destination.provider == "local" else destination.target
+        target = named_machines.local_machine() if destination.provider == "local" else destination.target
         step = wire.StepResult(kind if isinstance(kind, str) else "", target, destination.provider == "mac", status)
         key = records.run_owner(request.run.pid, request.run.start_time)
         saved = self.run_steps.get(key, wire.RunSteps(request.run))

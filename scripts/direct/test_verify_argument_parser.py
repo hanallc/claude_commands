@@ -13,10 +13,9 @@ from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
-from scripts.direct.verify_machine_pin_test_support import machine_pin
+from scripts.direct.verify_machine_pin_test_support import PARSER_FUNCTIONS, machine_pin
 
 # parse_routing_arguments reads the producer's pin through these functions (List 2602).
-PARSER_FUNCTIONS = ("verify_option_takes_value", "read_machine_pin", "apply_machine_pin", "parse_routing_arguments")
 
 
 class VerifyArgumentParserTests(unittest.TestCase):

@@ -11,6 +11,10 @@ from collections.abc import Sequence
 PIN_ENVIRONMENT = "VERIFY_MACHINE_PIN"
 FIXTURE_PRODUCER = "fixture producer"
 _MACHINES = {"--mac": "mac", "--local": "natedev"}
+# The verify.sh functions that a shell test copies to read routing words and the run's pin.
+PARSER_FUNCTIONS = ("verify_option_takes_value", "read_machine_pin", "apply_machine_pin", "parse_routing_arguments")
+# The refusal of --env or --fetch in a run that no producer pinned to the Mac.
+ENV_NEEDS_MAC_PIN = "--env and --fetch need a run that a producer pinned to the Mac (admission_client.py allow-machine)."
 
 
 def machine_pin(words: Sequence[str]) -> tuple[tuple[str, ...], dict[str, str]]:

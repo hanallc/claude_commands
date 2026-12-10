@@ -24,8 +24,6 @@ from scripts.message import session_records
 from scripts.production import staff
 from scripts.production.nightly_schedule import NIGHTLY_UNIT
 
-# The machine a local route of the caller's own choice names.
-LOCAL_MACHINE = "natedev"
 # Codex names its processes codex and codex-code-mode; a worker runs below them.
 CODEX_PROCESS_PREFIX = "codex"
 # detached_runs sets this in the command environment of each detached run.
@@ -79,7 +77,7 @@ def requested_machines(request: wire.Request) -> tuple[str, ...]:
     if isinstance(route, target_config.PinnedTarget):
         return (route.target,)
     if isinstance(route, target_config.LocalRequired) and not _local_by_code(request):
-        return (LOCAL_MACHINE,)
+        return (local_machine(),)
     return ()
 
 
@@ -95,10 +93,17 @@ def _local_by_code(request: wire.PlacementRequest) -> bool:
     return route == target_config.WRITES_TREE and target_config.command_writes_tree(request.constraints.command)
 
 
+def local_machine() -> str:
+    """The machine that runs the queue: a local route of the caller's own choice names it."""
+    from scripts.build_targets import build_targets
+
+    return build_targets.local_target().name
+
+
 def permission_route(permission: wire.MachinePermission) -> target_config.StepRoute:
-    """The route of a step that a producer pinned: natedev runs it on the local route; another machine is a pin."""
-    if permission.machine == LOCAL_MACHINE:
-        return target_config.LocalRequired(f"producer {permission.producer} pinned this run to natedev")
+    """The route of a step that a producer pinned: the local machine runs it on the local route; another is a pin."""
+    if permission.machine == local_machine():
+        return target_config.LocalRequired(f"producer {permission.producer} pinned this run to {permission.machine}")
     return target_config.PinnedTarget(permission.machine)
 
 
@@ -113,7 +118,7 @@ def fact_refusal(fact: target_config.StepFact, why: str) -> str:
 
 def fact_machine(fact: target_config.StepFact) -> str:
     """The machine a step fact sends a step to; a producer's permission for that machine also allows the fact."""
-    return target_config.MAC_TARGET if fact == target_config.StepFact.MACOS else LOCAL_MACHINE
+    return target_config.MAC_TARGET if fact == target_config.StepFact.MACOS else local_machine()
 
 
 def linux_only_after_mac(target: str, constraints: placement.PlacementConstraints) -> bool:
@@ -124,7 +129,7 @@ def linux_only_after_mac(target: str, constraints: placement.PlacementConstraint
     try:
         registry = conf.read("build_targets")
         targets = {item.name: item for item in target_config.read_targets(configuration=registry)}
-        return target in build_targets.natedev_followup_targets(constraints, targets, Path(constraints.repository),
+        return target in build_targets.local_followup_targets(constraints, targets, Path(constraints.repository),
                                                                  constraints.package)
     except (OSError, conf.Unusable):
         return False

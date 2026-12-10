@@ -31,7 +31,7 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         self.assertFalse(any("mend" in words or "clippy" in words for words in local), local)
         self.assert_removed()
 
-    def test_refused_internal_mac_pin_returns_to_lint(self) -> None:
+    def test_refused_held_judgment_returns_to_lint(self) -> None:
         holder = Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other"
         holder.unlink()
         reader = Path(self.fixture.environment["LINT_CONFIG_READER"])
@@ -64,7 +64,8 @@ lint_config_enabled() {
             result = self.run_verify("lint", "sample", "--no-cache")
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
-        self.assertEqual(refused, [placement.PinnedHost("mac")])
+        # List 2602: a held natedev is no macOS need, so the judgment takes the configured order.
+        self.assertEqual(refused, [placement.ConfiguredOrder()])
         self.assertNotIn(reason, output)
         local = [event["args"] for event in self.fixture.cargo_events()]
         self.assertTrue(any(args[:1] == ["mend"] and "--fix" in args for args in local), local)

@@ -70,16 +70,6 @@ if __name__ == "__main__":
         self.assertEqual(self.ssh_events(), [])
         self.assertEqual(len(self.local_runs()), 1)
 
-        self.clear_observations()
-        history = self.admission.history()
-        pinned = self.verify("test", "sample", "--no-cache", "--target", "mac",
-                             extra={"BUILD_TARGETS_SCRIPT": str(wrapper)})
-        self.assertNotEqual(pinned.returncode, 0, pinned.stdout + pinned.stderr)
-        self.assertIn("target mac refused: state", pinned.stderr)
-        self.assertEqual(self.ssh_events(), [])
-        self.assertEqual(self.local_runs(), [])
-        self.assertEqual(self.admission.history(), history)
-
     def test_saved_reservation_survives_a_lost_reserve_response(self) -> None:
         self.configure("mac,natedev")
         self.enable_mac()
@@ -258,13 +248,14 @@ printf 'free_gib=1000\\nhost=test-mac\\nrc=0\\n'
         result = self.verify("test", "sample", "--target", "mac")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         event, = self.ssh_events()
-        self.assertEqual((event["target"], event["pinned"]), ("mac", "mac"))
+        # List 2602: a producer's Mac pin is a Mac-only run, so the step names no pinned target.
+        self.assertEqual((event["target"], event["pinned"]), ("mac", ""))
         self.assertFalse(event["token_held"])
         self.assertEqual(event["memory_reservation"], "")
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.admission.history(), [])
         self.assertEqual(self.routing_record()["target"], "mac")
-        self.assertTrue(self.attempts()[0]["pinned"])
+        self.assertFalse(self.attempts()[0]["pinned"])
 
     def test_pinned_remote_step_records_the_target_host_and_selection(self) -> None:
         from scripts.buildlog import record, store
@@ -305,7 +296,7 @@ printf 'free_gib=1000\\nhost=test-mac\\nrc=0\\n'
         result = self.verify("test", "sample", "--target", "mac",
                              extra={"TEST_SSH_MODES": '{"mac":"nextest-setup-failed"}'})
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("target mac refused: state", result.stderr)
+        self.assertIn("test --mac refused: the Mac claim state cannot be read; nothing ran on natedev.", result.stderr)
         self.assertIn("not running on the mac (state)", result.stdout + result.stderr)
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.admission.history(), [])
@@ -939,7 +930,8 @@ runpy.run_path(str(Path(os.environ["TEST_SOURCE_REPO"]) / "scripts/direct/local_
         self.assertTrue(all(wait.resource == "mac" and wait.reason == "busy" for wait in waits))
         self.assertIn("busy: private fixture work since ", result.stderr)
         row = cast(dict[str, object], json.loads((self.runner_state / "waiting-step.json").read_text()))
-        self.assertEqual((row["pinned_target"], row["state"]), ("mac", "waiting_ssh"))
+        # List 2602: a producer's Mac pin is a Mac-only run; it waits in the hold state with no pinned target.
+        self.assertEqual((row["pinned_target"], row["state"]), ("", "waiting_hold"))
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.admission.history(), [])
         self.assertEqual([event["target"] for event in self.ssh_events()], ["mac"])

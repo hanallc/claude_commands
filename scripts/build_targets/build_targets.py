@@ -641,7 +641,7 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
     return placement.PlacementCandidate(destination, policy, settings)
 
 
-def natedev_followup_targets(constraints: placement.PlacementConstraints, eligible_targets: Mapping[str, LocalTarget | SshTarget],
+def local_followup_targets(constraints: placement.PlacementConstraints, eligible_targets: Mapping[str, LocalTarget | SshTarget],
                             repo_root: Path, package: str) -> list[str]:
     """List the Mac targets whose compile step also needs a Linux compile."""
     from scripts.mac_test import eligibility
@@ -767,7 +767,7 @@ def command_constraints(args: CliArguments) -> int:
             try:
                 eligible_targets = {name: result.target for name, result in results.items()
                                     if isinstance(result, EligibleTarget)}
-                followup = natedev_followup_targets(constraints, eligible_targets, repo_root, args.package)
+                followup = local_followup_targets(constraints, eligible_targets, repo_root, args.package)
             except (OSError, ValueError, conf.Unusable) as error:
                 print(f"build targets: cannot check Linux-only package coverage: {error}", file=sys.stderr)
                 return 2

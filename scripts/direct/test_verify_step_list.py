@@ -57,15 +57,19 @@ class VerifyStepListTests(VerifyStepRoutesFixture):
                          "src_path": str(root / "other/src/lib.rs")}],
         })
         self.fixture.environment["TEST_METADATA"] = json.dumps(metadata)
-        self.fixture.environment["BUILDLOG_OFF"] = "0"
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
+        _ = subprocess.run(["git", "remote", "add", "origin", str(root)], cwd=root,
+                           env=self.fixture.environment, check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        self.fixture.environment.update({"BUILDLOG_OFF": "0", "COPIES_STEP_SOURCE": str(root),
+                                         "COPIES_STEP_OWNER": "fixture", "COPIES_STEP_POOL": str(root)})
         with self.capture_placement_requests() as requests:
+            # List 2602: a producer's pin holds for the whole run, so a step names no machine.
             result = self.run_verify(
-                "check", "sample", "--local", "requires Linux kernel", "--features", "extra", "+",
+                "check", "sample", "--features", "extra", "+",
                 "lint", "--check", "+",
-                "test", "sample", "--target", "natedev", "--filter", "exact", "+",
-                "test", "other", "--local", "requires Linux kernel", "--features", "extra", "+",
-                "doc", "--mac", "Mac-only docs + Swift", "--features", "extra",
+                "test", "sample", "--filter", "exact", "+",
+                "test", "other", "--features", "extra", "+",
+                "doc", "--features", "extra",
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rows = cast(list[dict[str, object]], self.fixture.call_records())
@@ -79,14 +83,10 @@ class VerifyStepListTests(VerifyStepRoutesFixture):
         assert isinstance(run, wire.RunIdentity)
         self.assertEqual([row["run_id"] for row in rows], [f"{run.pid}:{run.start_time}"] * 5)
         self.assertEqual([request.run for request in placements], [run] * 6)
-        routes = list(dict.fromkeys((request.identity.step, request.route) for request in placements))
-        self.assertEqual(routes, [
-            ("check", target_config.LocalRequired("requires Linux kernel")),
-            ("mend", target_config.ANY_ELIGIBLE_TARGET),
-            ("clippy", target_config.ANY_ELIGIBLE_TARGET),
-            ("nextest", target_config.PinnedTarget("natedev")),
-            ("nextest", target_config.LocalRequired("requires Linux kernel")),
-            ("doc", target_config.MAC_ONLY),
+        self.assertEqual([(request.identity.step, request.route) for request in placements], [
+            ("check", target_config.ANY_ELIGIBLE_TARGET), ("mend", target_config.ANY_ELIGIBLE_TARGET),
+            ("clippy", target_config.ANY_ELIGIBLE_TARGET), ("nextest", target_config.ANY_ELIGIBLE_TARGET),
+            ("nextest", target_config.ANY_ELIGIBLE_TARGET), ("doc", target_config.ANY_ELIGIBLE_TARGET),
         ])
         local_calls = [event["args"] for event in self.fixture.cargo_events()]
         self.assertIn(["check", "--workspace", "--all-targets", "--features", "sample/extra"], local_calls)
@@ -95,11 +95,7 @@ class VerifyStepListTests(VerifyStepRoutesFixture):
         self.assertIn("package(sample) & test(exact)", test_calls[0])
         self.assertIn("package(other)", test_calls[1])
         self.assertIn("other/extra", test_calls[1])
-        remote_verbs = [cast(list[str], row["args"]) for row in self.mac_rows()]
-        doc = remote_verbs[-1]
-        self.assertEqual(doc[doc.index("--verb") + 1], "doc")
-        self.assertIn("extra", doc)
-        self.assertIn("Mac only (Mac-only docs + Swift)", result.stderr)
+        self.assertIn(["doc", "--no-deps", "--jobs", "8", "--workspace", "--features", "extra"], local_calls)
         self.assert_removed()
 
     def test_comma_steps_keep_one_run_identity_in_a_numbered_copy(self) -> None:
@@ -460,9 +456,10 @@ fi
         self.prepare_repository()
         self.fixture.environment["BUILDLOG_OFF"] = "0"
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
+        # List 2602: the fixture turns --mac into the producer's run pin, and its "+" reason is not a step separator.
         result = self.run_verify("check", "+", "doc", "--mac", "+")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Mac only (+)", result.stderr)
+        self.assertIn("Mac only (producer fixture producer: +)", result.stderr)
         rows = cast(list[dict[str, object]], self.fixture.call_records())
         self.assertEqual([row["verb"] for row in rows], ["check", "doc"])
         doc = cast(list[str], self.mac_rows()[-1]["args"])
@@ -497,8 +494,6 @@ fi
             (("check", "--features"), "Usage:"),
             (("doc", "--features", "--bad"), "Usage:"),
             (("lint", "--keep-going"), "Usage:"),
-            (("doc", "--mac", "--features", "extra"), "--mac needs a reason"),
-            (("doc", "--target", "missing"), "missing"),
         )
         for later, message in cases:
             with self.subTest(later=later):
@@ -513,7 +508,7 @@ fi
 
     def test_each_step_checks_its_package_when_it_runs(self) -> None:
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
-        result = self.run_verify("check", "sample", "--local", "requires Linux", "+", "doc", "missing")
+        result = self.run_verify("check", "sample", "+", "doc", "missing")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("package missing not found", result.stderr)
         calls = [event["args"][0] for event in self.fixture.cargo_events()]

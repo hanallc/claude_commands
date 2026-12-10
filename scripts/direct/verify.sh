@@ -4,13 +4,14 @@
 # Usage:
 #   verify <command> [<package>] [flags]
 #   verify test,lint,doc [<package>] [--gpu-tests only|none]
-#   verify check + lint + test <package> + doc --mac "<reason>"
+#   verify check + lint + test <package> + doc
 #
 # A verb list accepts test, lint, and doc once each, in any order.
 # Give one package or omit it for the workspace.
 # A lone + separates check, test, lint, and doc steps unless it is a flag value.
 # Each step has its own package and flags. Verify checks all arguments first.
 # On Linux, both lists share one run identity. The first failure ends the list.
+# No flag names a machine. Only a producer's permission pins a run to a machine.
 #
 # Commands:
 #   check [<package>]      check every workspace target, test code included
@@ -34,9 +35,8 @@
 #   --features <list>    check, test, doc, build: enable Cargo features
 #   --no-cache           test, lint: ignore saved results
 #   --attached           build: stay in the foreground; never detach
-#   --target <name>      pin movable steps to one configured target
-#   --mac "<reason>"     pin movable steps to the Mac
-#   --local "<reason>"   pin steps to natedev
+#   --env <name>         Mac pin: forward one environment variable; repeat for more
+#   --fetch <folder>     Mac pin: retrieve one ignored folder from the Mac
 #   --session-dir <dir>  use a worker session; put this before the command
 # End usage.
 #
@@ -51,7 +51,7 @@
 # Without a package, pass feature names unchanged.
 # Add workspace.metadata.dev.features to the requested features.
 # Try eligible targets in config/build_targets.conf order.
-# --target, --mac and --local pin movable steps to one target.
+# A producer's pin moves movable steps to one target.
 # Always run this check; do not reuse a saved result.
 # End help.
 #
@@ -77,13 +77,12 @@
 # Cargo builds the package's test targets and workspace libraries as needed.
 # A full package run refuses examples that contain tests or set test = true.
 #
-# --mac "<reason>" waits for the Mac without a local fallback.
-# With --mac, repeat --env NAME to forward named environment variables.
+# A producer's Mac pin waits for the Mac without a local fallback.
+# With a Mac pin, repeat --env NAME to forward named environment variables.
 # --fetch <folder> retrieves one ignored folder from the Mac.
-# --local "<reason>" runs on natedev for a test that cannot pass on macOS.
-# --target <name> selects one configured target, including natedev.
-# The command waits for that target without a fallback.
-# With --target hana-gpu, --outside-daily-limit "<nate's words>" puts the run
+# A producer's natedev pin runs on natedev.
+# A producer's pin to another target waits for that target without a fallback.
+# With a hana-gpu pin, --outside-daily-limit "<nate's words>" puts the run
 # outside daily_limit_usd.
 #
 # A manual run without a worker session always runs the tests.
@@ -93,7 +92,7 @@
 # A run that a signal or a hold stop ends saves no pass.
 # Test keys include configured result variables and each --env value.
 # Tests use fixed terminal values from direct.conf on every target.
-# --no-cache ignores saved results. --target also ignores saved results.
+# --no-cache ignores saved results. A pin to a named target also ignores them.
 # End help.
 #
 # Help lint:
@@ -122,7 +121,7 @@
 # End help.
 #
 # Help doc:
-# Usage: verify doc [<package>] [--features <list>] [--target <name>]
+# Usage: verify doc [<package>] [--features <list>]
 #
 # Document the staged workspace with rustdoc. Deny warnings.
 # `copies.py hold` locks a standing checkout under the configured copies root.
@@ -130,7 +129,7 @@
 # Keep the real index unchanged.
 # Always run rustdoc, even with doc=off in config/lint.conf.
 # Try eligible targets in config/build_targets.conf order.
-# --target, --mac and --local pin movable steps to one target.
+# A producer's pin moves movable steps to one target.
 # A named package owns feature names without a slash.
 # Also add workspace.metadata.dev.features.
 #
@@ -144,7 +143,7 @@
 # Usage: verify example [<package>] [--name <name>]
 #
 # Run Clippy on examples on the first eligible target. Deny warnings.
-# --target, --mac and --local pin movable steps to one target.
+# A producer's pin moves movable steps to one target.
 # Without --name, check all examples in the selection.
 # Enable the example's required features for the named package.
 # Cargo resolves features for the whole workspace.
@@ -156,8 +155,7 @@
 # Usage: verify build [<package>] [--bin <name> | --example <name>]
 #                     [--release] [--features <list>] [--attached]
 #
-# Build binaries on an eligible target. --target or --mac pins the step.
-# --local pins the step to natedev.
+# Build binaries on an eligible target. A producer's pin moves the step.
 # --bin selects one binary. --example selects one example.
 # Enable the example's required features when building an example.
 # --release selects the release profile.
@@ -186,8 +184,7 @@
 # The unit director uses this command for the final workspace gate.
 # A clean, unchanged workspace gets a saved pass when both steps succeed.
 # A named package runs its tests and saves no pass.
-# --target or --mac pins both steps and saves no pass.
-# --local pins both steps to natedev and saves no pass.
+# A producer's pin moves both steps and saves no pass.
 # A pinned final still requires a clean tree.
 # --saved reads a saved workspace pass; --tree selects its tree.
 # Return 0 for a matching pass, or 1 when the pass is absent or differs.
@@ -262,7 +259,7 @@ read_machine_pin() {
     "$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../build_queue/admission_client.py" machine-pin 2>/dev/null || true
 }
 
-# Set the run's machine from the producer's permission, as the removed --mac, --local and --target flags did.
+# Set the run's machine from the producer's permission.
 apply_machine_pin() {
     if [[ -z ${VERIFY_MACHINE_PIN+set} ]]; then VERIFY_MACHINE_PIN=$(read_machine_pin); fi
     [[ -n "$VERIFY_MACHINE_PIN" ]] || return 0
@@ -270,7 +267,7 @@ apply_machine_pin() {
     IFS=$'\t' read -r machine producer words <<< "$VERIFY_MACHINE_PIN"
     case "$machine" in
         mac) MAC_ONLY=1 MAC_REASON="producer $producer: $words" ;;
-        natedev) LOCAL_ONLY=1 LOCAL_REASON="producer $producer pinned this run to natedev" ;;
+        natedev) LOCAL_ONLY=1 LOCAL_REASON="producer $producer: $words" ;;
         *) PINNED_TARGET=$machine ;;
     esac
 }
@@ -4119,6 +4116,11 @@ placement_once() {
                     status=$LINT_LEFT_QUEUE_STATUS
                     continue
                 fi
+                # The code's own macOS need (a held lint judgment) ends only this placement; lint goes on.
+                if [[ "${MAC_ONLY:-0}" == 0 && "${STEP_FORCE_MAC:-0}" != 0 ]]; then
+                    status=2
+                    continue
+                fi
                 BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=$refusal BUILDLOG_MAC_S=0
                 mac_only_refuse "$BUILDLOG_MAC_REASON" ;;
             *) route=$line ;;
@@ -4637,7 +4639,7 @@ build_seconds() {
 # (VERDICT_KEY; lint's rewrites are part of it), before the token is released
 # so a peer queued on the same call finds it. A record replaces the other kind
 # on the same tree. A third word `mac` marks a pass the Mac ran (`host=mac`),
-# which a --local call does not reuse. Fails when there is nothing to record,
+# which a natedev-pinned call does not reuse. Fails when there is nothing to record,
 # or when the tree has changed since that verdict.
 # The time in the user's zone setting, with its label; UTC (labeled) when the setting cannot be read.
 user_clock() {
@@ -5972,8 +5974,8 @@ run_mac_lint_fix() {
     echo 'verify.sh: the Mac fix pass passed; the worktree has its files.'
 }
 
+# List 2602: a held natedev is no macOS need, so the judgment names no fact; the queue picks a free target.
 run_lint_held_sequence() {
-    local STEP_FORCE_MAC=${1:-0}
     LINT_HELD_CLIPPY_FAILED=0
     # Format locally; the Mac judges the resulting tree without fixes.
     lint_copy_begin
@@ -6086,9 +6088,7 @@ run_lint_sequence() {
             if (( mend_status == LINT_LEFT_QUEUE_STATUS )); then
                 # mend left the queue before it ran, so the copy has no fix yet.
                 lint_copy_drop
-                local force_mac=1
-                if [[ "$LINT_MEMORY_JUDGMENT" == 1 ]]; then force_mac=0; fi
-                run_lint_held_sequence "$force_mac"
+                run_lint_held_sequence
                 if (( lint_status == 0 )); then
                     rm -f "$MEND_LOG"
                     exit 0

@@ -27,8 +27,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
-from scripts.direct.test_verify_argument_parser import PARSER_FUNCTIONS
-from scripts.direct.verify_machine_pin_test_support import machine_pin
+from scripts.direct.verify_machine_pin_test_support import PARSER_FUNCTIONS, machine_pin
 
 from scripts.direct.step_selection import Pinned, ROUTED
 

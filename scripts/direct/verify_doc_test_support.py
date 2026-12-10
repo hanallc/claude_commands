@@ -26,6 +26,7 @@ import unittest
 
 from scripts.lint.memory_test_support import fake_memory_readings
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.direct.verify_machine_pin_test_support import machine_pin
 
 VERIFY = Path(__file__).with_name("verify.sh")
 SCRIPTS = VERIFY.parent.parent
@@ -227,8 +228,9 @@ class VerifyDocFixture(unittest.TestCase):
                               capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS).stdout.strip()
 
     def verify(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        arguments, pin = machine_pin(arguments)
         return subprocess.run(["bash", str(VERIFY), "doc", *arguments], cwd=self.repo,
-                              env=self.environment, capture_output=True, text=True, check=False,
+                              env={**self.environment, **pin}, capture_output=True, text=True, check=False,
                               timeout=TEST_HANG_GUARD_SECS)
 
     def pass_records(self) -> list[Path]:
