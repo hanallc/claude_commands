@@ -37,8 +37,8 @@ Pane launchers call `assign <role> <prompt-file>` with these options:
 Use `impl`, `test`, `fix`, `review`, `astra-designer`, or `astra-reviewer` as the explicit role.
 Selection uses the first idle or resumable worker in role-number order.
 The first standard assignment creates the default team.
-A rerun uses the same pass and transcript receipt without another submission.
-The prompt file remains unchanged.
+Each assign opens a new pass and submits its prompt, even with a prompt file that ran before.
+`worker.py restore` retries an open pass with no delivered prompt through `assign.sh --retry-pass`.
 `list` reads staff membership and pane states.
 `check` prints incomplete rows and returns 1 when one exists.
 A complete restore rerun prints `unchanged`.
