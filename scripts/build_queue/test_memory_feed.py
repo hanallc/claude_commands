@@ -17,6 +17,7 @@ import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
@@ -50,9 +51,10 @@ from scripts.buildlog import aws_costs, charts, cost_actions, costs, index, mach
 from scripts.buildlog.mac_idle_test_support import UNRECORDED_WORDS, write_idle_alert, write_idle_config, write_live_mac_state
 from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator, progress_profile, queue_lines, queue_view, queue_snapshot, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue import kill_action, memory_trace, rustc_cpu
+from scripts.build_queue import kill_action, memory_trace, rustc_cpu, scheduled_runs
 from scripts.build_queue.memory_files import PAGE_NAME, PAGE_SOURCE
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
+from scripts.build_queue.test_scheduled_runs import READ_AT, SYNC
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
 from scripts.build_queue.test_target_availability import MAC, NATEDEV, snapshot
@@ -1302,6 +1304,17 @@ class MemoryFeedTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(queue_view, "mac_reading_path", return_value=self.root / "mac-builds.json"))
         _ = self.enterContext(mock.patch.object(queue_view, "refresh_mac_builds"))
         _ = self.enterContext(mock.patch.object(target_availability, "read_snapshots", return_value=()))
+        _ = self.enterContext(mock.patch.object(scheduled_runs.ScheduledRuns, "refresh",
+                                               return_value={"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": []}))
+        _ = self.enterContext(mock.patch.object(scheduled_runs, "start_refresh",
+                                               side_effect=self.finished_schedule_refresh))
+
+    @staticmethod
+    def finished_schedule_refresh(reader: scheduled_runs.ScheduledRuns,
+                                  now: datetime) -> Future[scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable]:
+        future: Future[scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable] = Future()
+        future.set_result(scheduled_runs.report_timeline(reader, now))
+        return future
 
     def test_unplaced_mac_runs_appear_on_the_page_and_send_one_message(self) -> None:
         from scripts.buildlog import mac_idle
@@ -4892,6 +4905,12 @@ const refresh = createPageRefresh(tick);
     def check_report_refresh(self, request_refresh: bool, expected: list[int]) -> None:
         fixed_costs = aws_costs.empty_costs(AWS_COST_TIME)
         report_calls_per_cycle: list[int] = []
+        scheduled_calls_per_cycle: list[int] = []
+        timeline: scheduled_runs.Timeline = {"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": [{
+            "timer": f"{SYNC}.timer", "name": "Claude sync", "description": "Sync Claude.",
+            "schedule": "Every 15 minutes on natedev", "next_run": 0,
+            "day": {"count": 0, "failed": 0, "marks": ""}, "week": {"count": 0, "failed": 0, "marks": ""},
+        }]}
 
         def request() -> None:
             if request_refresh:
@@ -4908,6 +4927,7 @@ const refresh = createPageRefresh(tick);
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(captured_reading())) as queue,
               mock.patch.object(charts, "page_data", return_value=report_fixture()) as provider,
               mock.patch.object(aws_costs, "read_saved_costs", return_value=fixed_costs),
+              mock.patch.object(scheduled_runs.ScheduledRuns, "refresh", return_value=timeline) as scheduled,
               # Each cycle reads the clock for the loop, token dump, Mac source, and limits source.
               mock.patch.object(time, "monotonic", side_effect=(
                   0.0, 0.0, 0.0, 0.0,
@@ -4918,6 +4938,7 @@ const refresh = createPageRefresh(tick);
               mock.patch.object(memory_feed, "write_text_atomic", wraps=atomic_file.write_text_atomic) as write):
             def view(_folder: Path) -> queue_snapshot.PublishedView:
                 report_calls_per_cycle.append(provider.call_count)
+                scheduled_calls_per_cycle.append(scheduled.call_count)
                 return fixture_published_view(captured_reading())
 
             queue.side_effect = view
@@ -4926,6 +4947,7 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(queue.call_count, 3)
         self.assertEqual(clock.call_count, 12)
         self.assertEqual(report_calls_per_cycle, expected)
+        self.assertEqual(scheduled_calls_per_cycle, expected)
         self.assertEqual(provider.call_args_list, [mock.call(7, n=3), mock.call(7, n=3)])
         # The second report read has the same text, so only the first one writes report.json.
         written = [cast(Path, call.args[0]).name for call in write.call_args_list]
@@ -4934,9 +4956,37 @@ const refresh = createPageRefresh(tick);
         report_text = (self.output / memory_feed.REPORT_NAME).read_text()
         page = cast(dict[str, object], json.loads((self.output / "memory.json").read_text()))
         self.assertNotIn("report", page)
-        expected_report = memory_feed.report_file(memory_feed.report_reading(7), fixed_costs)
+        self.assertNotIn("scheduled_runs", page)
+        report_data = cast(dict[str, object], json.loads(report_text))
+        self.assertEqual(report_data["scheduled_runs"], timeline)
+        expected_report = memory_feed.report_file(memory_feed.report_reading(7), fixed_costs, timeline)
         self.assertEqual(page["report_version"], expected_report.version)
         self.assertEqual(report_text, expected_report.text)
+
+    def test_the_live_feed_publishes_while_the_scheduled_history_read_is_pending(self) -> None:
+        timeline: scheduled_runs.Timeline = {"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": []}
+        pending: Future[scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable] = Future()
+        report_path = self.output / memory_feed.REPORT_NAME
+
+        def advance(_seconds: float) -> None:
+            if pending.done():
+                raise FeedStopped
+            page = cast(dict[str, object], json.loads((self.output / "memory.json").read_text()))
+            report = cast(dict[str, object], json.loads(report_path.read_text()))
+            self.assertIs(page["ok"], True)
+            self.assertNotIn("scheduled_runs", report)
+            pending.set_result(timeline)
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())),
+              mock.patch.object(scheduled_runs, "start_refresh", return_value=pending) as refresh,
+              mock.patch.object(time, "sleep", side_effect=advance),
+              self.assertRaises(FeedStopped)):
+            _ = memory_feed.main([])
+
+        refresh.assert_called_once()
+        report = cast(dict[str, object], json.loads(report_path.read_text()))
+        self.assertEqual(report["scheduled_runs"], timeline)
 
     def test_mac_readings_follow_the_configured_refresh_window(self) -> None:
         for interval, expected in ((30, [710001, 710001, 710002]), (60, [710001, 710001, 710001])):
