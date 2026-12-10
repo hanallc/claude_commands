@@ -412,6 +412,20 @@ curl() {
         proc = root / 'proc'
         proc.mkdir()
         _ = shutil.copyfile(Path(__file__).with_name('fixtures') / 'cpuinfo-smt', proc / 'cpuinfo')
+        loadavg = proc / 'loadavg'
+        _ = loadavg.write_text('0.10 0.20 0.30 1/100 4\n')
+
+        def record_final_load() -> None:
+            _ = loadavg.write_text('0.40 0.50 0.60 1/100 4\n')
+
+        finished = threading.Barrier(len(cpus), action=record_final_load, timeout=2)
+        clocks: dict[int, float] = {}
+
+        def clock() -> float:
+            thread = threading.get_ident()
+            clocks[thread] = clocks.get(thread, 0.0) + 0.25
+            return clocks[thread]
+
         readings: dict[tuple[int, int], int] = {}
         for cpu in cpus:
             msr = root / 'dev' / str(cpu) / 'msr'
@@ -436,12 +450,14 @@ curl() {
             thread = threading.get_ident()
             calls = work_calls.setdefault(thread, [])
             calls.append(iterations)
-            if thread != caller:
-                if len(calls) == 1:
-                    self.assertEqual(work_calls[caller], [4_500_000])
+            if thread != caller and iterations != 2_250_000:
+                self.assertEqual(iterations, 22_500_000)
+                self.assertEqual(work_calls[caller], [4_500_000])
+                if calls.count(iterations) == 1:
                     _ = workers.wait()
                 else:
                     self.assertTrue(midpoint_read.wait(timeout=2))
+                    _ = finished.wait()
             return b''
 
         cpuinfo = gate_box.box_cpuinfo
@@ -455,12 +471,14 @@ curl() {
               mock.patch.object(os, 'sched_getaffinity', return_value=cpus),
               mock.patch.object(os, 'pread', side_effect=read_msr),
               mock.patch.object(gate_box, 'box_cpuinfo', side_effect=read_midpoint) as sample,
+              mock.patch('time.monotonic', side_effect=clock),
               mock.patch('hashlib.pbkdf2_hmac', side_effect=work)):
             gate_box.log_box_cpu_work(root, proc, root / 'dev', root / 'sys')
         sample.assert_called_once_with(proc / 'cpuinfo')
-        pin.assert_has_calls([mock.call(0, {cpu}) for cpu in cpus], any_order=True)
-        self.assertEqual(pin.call_count, len(cpus))
-        self.assertEqual(list(work_calls.values()), [[4_500_000]] + [[2_250_000, 2_250_000]] * len(cpus))
+        pin.assert_has_calls([mock.call(0, {cpu}) for cpu in cpus] * 2, any_order=True)
+        self.assertEqual(pin.call_count, 2 * len(cpus))
+        self.assertEqual(sum(calls.count(2_250_000) for calls in work_calls.values()), len(cpus))
+        self.assertEqual(sum(calls.count(22_500_000) for calls in work_calls.values()), 2 * len(cpus))
         self.assertEqual(readings, {(cpu, offset): 2 for cpu in cpus for offset in (0xe8, 0xe7)})
         log = (root / 'boot.log').read_text()
         self.assertRegex(log, r'box_start cpu_work_one_s=[0-9]+\.[0-9]{3}\n')
@@ -468,6 +486,8 @@ curl() {
         self.assertRegex(log, r'box_start cpu_work_per_cpu_s=min=[\d.]+ median=[\d.]+ max=[\d.]+\n')
         self.assertIn('box_start cpu_work_proc_mhz=min=2600.250 median=2900.625 max=3200.000\n', log)
         self.assertIn('box_start cpu_work_aperf_mhz=min=2000.000 median=2300.000 max=2600.000\n', log)
+        self.assertIn('box_start cpu_work_load_before=0.10 0.20 0.30\n', log)
+        self.assertIn('box_start cpu_work_load_after=0.40 0.50 0.60\n', log)
         self.assertTrue(log.endswith(
             'box_start cpu_logical=4\nbox_start cpu_physical_cores=2\nbox_start cpu_cores_per_socket=1,1\n'
             + 'box_start cpu_threads_per_core=2\nbox_start cpu_sockets=2\n'))
@@ -481,8 +501,25 @@ curl() {
         log = (root / 'boot.log').read_text()
         self.assertIn('box_start cpu_work_proc_mhz=unavailable\n', log)
         self.assertIn('box_start cpu_work_aperf_mhz=unavailable\n', log)
+        self.assertIn('box_start cpu_work_load_before=unavailable\n', log)
+        self.assertIn('box_start cpu_work_load_after=unavailable\n', log)
         self.assertIn('box_start cpu_logical=unavailable\n', log)
         self.assertIn('box_start cpu_work_per_cpu_s=min=', log)
+
+    def test_cpu_work_excludes_uploads_until_it_finishes(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        python = root / 'python3'
+        _ = python.write_text(
+            '#!/bin/sh\n'
+            + 'if flock -n "$box_dir/upload.lock" true; then exit 1; fi\n'
+            + 'echo "The sample holds the upload lock."\n')
+        python.chmod(0o700)
+        boot = gate_box.user_data({'step': 'size'}, 'f' * 40, 20, 5, 1800)
+        session = trial_tests.boot_session(boot).split(gate_box.box_metadata_log(), 1)[0]
+        result = subprocess.run(['bash', '-ec', session + '\nflock -n "$box_dir/upload.lock" true\n'],
+            env={**os.environ, 'box_dir': str(root), 'PATH': f'{root}{os.pathsep}{os.environ["PATH"]}'},
+            capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertIn('The sample holds the upload lock.', result.stdout)
 
     def test_end_sample_precedes_metadata_wait_and_final_put_skips_the_periodic_lock(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1215,8 +1252,12 @@ esac
                 else:
                     session = trial_tests.boot_session(boot)
                     self.assertNotIn('push_logs &', session)
-                    self.assertIn('\npython3 -I -c ', session)
+                    lock = 'flock -x "$box_dir/upload.lock" python3 -I -c '
+                    self.assertLess(session.index('stage=tools ready'), session.index(lock))
+                    self.assertLess(session.index(lock), session.index('log_box_cpu_work(Path'))
                     self.assertLess(session.index('log_box_cpu_work(Path'), session.index("gate_curl 'GET guest'"))
+                    self.assertIn('exec 9>> "$box_dir/upload.lock"', boot_sequence)
+                    self.assertIn('flock -x 9 || continue', boot_sequence)
                     self.assertIn('github:NixOS/nixpkgs/' + 'f' * 40 + '#awscli2', boot)
                 self.assertNotIn('instance-id', boot)
                 script = script.replace(packed, base64.b64encode(gzip.compress(boot.encode(), mtime=0)).decode()) if packed else boot
@@ -1263,6 +1304,8 @@ esac
                     self.assertIn('box_start ami_hash=unavailable', final_log)
                     self.assertIn('box_start cpu_work_one_s=', final_log)
                     self.assertIn('box_start cpu_work_all_s=', final_log)
+                    self.assertIn('box_start cpu_work_load_before=', final_log)
+                    self.assertIn('box_start cpu_work_load_after=', final_log)
                     self.assertIn('box_end cpu_ticks=', final_log)
                     self.assertIn('box_end swap_total_kib=', final_log)
                 if image_tools:

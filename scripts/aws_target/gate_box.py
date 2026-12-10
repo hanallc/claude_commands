@@ -826,6 +826,7 @@ def box_start_log() -> str:
 
 BOX_CPU_WORK_FIELDS = (
     'cpu_work_one_s', 'cpu_work_all_s', 'cpu_work_per_cpu_s', 'cpu_work_proc_mhz', 'cpu_work_aperf_mhz',
+    'cpu_work_load_before', 'cpu_work_load_after',
     'cpu_logical', 'cpu_physical_cores', 'cpu_cores_per_socket', 'cpu_threads_per_core', 'cpu_sockets',
 )
 
@@ -909,7 +910,7 @@ def box_cpu_aperf_mhz(path: Path, before: tuple[int, int] | None, after: tuple[i
 
 def log_box_cpu_work(root: Path, proc: str | Path = '/proc', dev_cpu: str | Path = '/dev/cpu',
                      sys_cpu: str | Path = '/sys/devices/system/cpu') -> None:
-    """Time the same CPU work on one core and on every available core."""
+    """Time one CPU and calibrate about five seconds of equal work on all CPUs."""
     from concurrent.futures import ThreadPoolExecutor
     from hashlib import pbkdf2_hmac
     from statistics import median
@@ -925,6 +926,21 @@ def log_box_cpu_work(root: Path, proc: str | Path = '/proc', dev_cpu: str | Path
             return 'unavailable'
         return f'min={min(values):.3f} median={median(values):.3f} max={max(values):.3f}'
 
+    def load_average() -> str:
+        try:
+            values = (Path(proc) / 'loadavg').read_text().split()[:3]
+            return ' '.join(values) if len(values) == 3 else 'unavailable'
+        except (OSError, ValueError):
+            return 'unavailable'
+
+    def pin_cpu(cpu: int | None) -> int | None:
+        if cpu is not None:
+            try:
+                os.sched_setaffinity(0, {cpu})
+            except (AttributeError, OSError):
+                return None
+        return cpu
+
     facts: dict[str, str] = {key: 'unavailable' for key in BOX_CPU_WORK_FIELDS}
     try:
         cpus: tuple[int | None, ...] = tuple(sorted(os.sched_getaffinity(0)))
@@ -933,27 +949,34 @@ def log_box_cpu_work(root: Path, proc: str | Path = '/proc', dev_cpu: str | Path
     if not cpus:
         cpus = (None,) * (os.process_cpu_count() or 1)
     try:
+        one_iterations = 4_500_000
         started = monotonic()
-        work(4_500_000)
+        work(one_iterations)
         facts['cpu_work_one_s'] = f'{monotonic() - started:.3f}'
+        calibration_iterations = max(1, one_iterations // 2)
+        start_calibration = Event()
+
+        def calibrate(cpu: int | None) -> float:
+            _ = start_calibration.wait()
+            _ = pin_cpu(cpu)
+            begin = monotonic()
+            work(calibration_iterations)
+            return monotonic() - begin
+
         start_work = Event()
         midpoint = Semaphore(0)
 
         def work_after_start(cpu: int | None) -> tuple[float | None, float | None, float]:
             _ = start_work.wait()
             try:
-                if cpu is not None:
-                    try:
-                        os.sched_setaffinity(0, {cpu})
-                    except (AttributeError, OSError):
-                        cpu = None
+                cpu = pin_cpu(cpu)
                 msr = Path(dev_cpu) / str(cpu) / 'msr'
                 before = box_cpu_counters(msr) if cpu is not None else None
                 started_cpu = monotonic()
-                work(2_250_000)
+                work(half_iterations)
             finally:
                 midpoint.release()
-            work(2_250_000)
+            work(half_iterations)
             ended_cpu = monotonic()
             if cpu is None:
                 return None, None, ended_cpu
@@ -963,7 +986,14 @@ def log_box_cpu_work(root: Path, proc: str | Path = '/proc', dev_cpu: str | Path
 
         with ThreadPoolExecutor(max_workers=len(cpus)) as pool:
             try:
+                calibration = [pool.submit(calibrate, cpu) for cpu in cpus]
+            finally:
+                start_calibration.set()
+            slowest = max(worker.result() for worker in calibration)
+            half_iterations = max(1, round(calibration_iterations * 2.5 / max(0.05, slowest)))
+            try:
                 workers = [pool.submit(work_after_start, cpu) for cpu in cpus]
+                facts['cpu_work_load_before'] = load_average()
                 started = monotonic()
             finally:
                 start_work.set()
@@ -976,6 +1006,7 @@ def log_box_cpu_work(root: Path, proc: str | Path = '/proc', dev_cpu: str | Path
                 box_cpu_number(records.get(cpu, {}).get('cpu MHz', '')) if cpu is not None else None for cpu in cpus
             ])
             results = [worker.result() for worker in workers]
+            facts['cpu_work_load_after'] = load_average()
         facts['cpu_work_all_s'] = f'{max(end for _, _, end in results) - started:.3f}'
         facts['cpu_work_per_cpu_s'] = spread([elapsed for elapsed, _, _ in results])
         facts['cpu_work_aperf_mhz'] = spread([mhz for _, mhz, _ in results])
@@ -1400,7 +1431,7 @@ fi
     session = '''set +x +v
 umask 022
 ''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
-''' + f'''python3 -I -c {shlex.quote(cpu_work)} ||
+''' + f'''flock -x "$box_dir/upload.lock" python3 -I -c {shlex.quote(cpu_work)} ||
     printf '%s\\n' {cpu_work_unavailable} >> "$box_dir/boot.log" || :
 ''' + box_metadata_log() + downloads
     profile_tools = '''cp -af /etc/gate-tools/profile/bin/. "$box_dir/tool-profile/"
