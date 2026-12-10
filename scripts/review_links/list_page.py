@@ -5366,6 +5366,7 @@ min-height:0;border:0}
 :root[data-list-review-open]{overflow:hidden}
 :root[data-list-card-only],:root[data-list-card-only] body{background:transparent}
 :root[data-list-card-only] body{visibility:hidden}
+:root[data-list-card-only] [data-list]{display:none}
 :root[data-list-card-only] [data-list-review-dialog]{visibility:visible}
 :root[data-list-review-fullscreen]{scrollbar-gutter:auto}
 [data-list-review-dialog][data-fullscreen]{width:100vw;height:calc(100dvh - var(--page-window-top,0px));border:0;

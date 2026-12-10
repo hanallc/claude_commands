@@ -1997,6 +1997,7 @@ A page outside the Studio shows one List item in the Studio item overlay (List 2
 - `studioCard.open(key, returnTo)` shows the item for the List key `<keeper>/L<number>`.
 - `studioCard.release()` removes the frame.
 In the frame, the Studio hides its page and shows only the item overlay (`data-list-card-only`).
+The hidden List table takes no layout, so the overlay opens without a style pass over the whole List.
 The item is editable exactly as in the Studio overlay, because it is the same code.
 Esc or Close closes the item, and focus goes back to `returnTo`.
 A page that has the host has no copy of the overlay markup, style or script.
