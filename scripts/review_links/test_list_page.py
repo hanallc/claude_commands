@@ -6271,6 +6271,37 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_answered_lead_card_replaces_latest_status(self) -> None:
+        pending = self.studio_team_question()
+        self.file_answered_studio_question()
+        _ = the_list.update(MORTY.id, pending.id, {"latest_status": "The team is waiting for a layout choice."},
+                            source="morty")
+        _ = the_list.update(MORTY.id, "L2", {"latest_status": "The answer specifies 800 pixels."}, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(r"""
+ const answered=await openRow(row(2));
+ const card=answered.querySelector('.list-lead-cards [data-filed-answer]');
+ check(card?.textContent.includes('Which width?') && card.textContent.includes('Use 800 pixels.'),
+  'The lead card shows the question and its answer.');
+ check(!answered.querySelector('.list-field-latest_status'),'The answered lead card replaces Latest status.');
+ const unanswered=await openRow(row(1));
+ check(unanswered.querySelector('.list-field-latest_status')?.textContent.includes(
+  'The team is waiting for a layout choice.'),'The unanswered question keeps Latest status.');
+""")
+
+    def test_answered_question_keeps_a_status_with_new_facts(self) -> None:
+        self.file_answered_studio_question()
+        for status, shown in (("The answer specifies 800 pixels.", False),
+                              ("The 800 pixel layout is on main.", True)):
+            with self.subTest(status=status):
+                _ = the_list.update(MORTY.id, "L1", {"latest_status": status}, source="morty")
+                detail = list_page.saved_action_state(MORTY.id, "L1", include_detail=True).get("detail_html", "")
+                self.assertIn("Use 800 pixels.", detail)
+                # The status text stays in the item log; only the lead Latest status section is checked.
+                self.assertEqual('class="list-field-latest_status' in detail, shown)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_followup_with_an_open_approval_shows_only_under_answering(self) -> None:
         self.file_answered_studio_question()
         item, = the_list.records(MORTY.id)
