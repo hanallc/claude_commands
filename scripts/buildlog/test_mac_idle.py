@@ -328,7 +328,8 @@ done
                         self.assertIsInstance(record.runs_on, step_record.AnyTarget)
                         self.assertEqual(len(mac_idle.waiting_calls(self.paths, live)), 1)
                         mac_idle.call_path(self.paths, self.call.call_id).with_suffix(".cases").unlink(missing_ok=True)
-                        with mock.patch.object(mac_idle, "record_case") as report:
+                        with (mock.patch.object(mac_idle, "record_case") as report,
+                              mock.patch.object(mac_idle, "notify_showrunner", return_value=True)):
                             mac_idle.watch_once(self.paths, 1180)
                         self.assertTrue(report.called)
                     else:

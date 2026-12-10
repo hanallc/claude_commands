@@ -517,8 +517,9 @@ class DirectOffloadRequest:
 
 @dataclass(frozen=True)
 class AssignedOffloadRequest:
-    """The remote request holds its placement assignment."""
+    """The remote request holds its placement assignment and List item."""
     assignment: placement.PlacementAssignment
+    item: records.ItemRecord | None = None
 
 
 @dataclass(frozen=True)
@@ -2990,17 +2991,24 @@ def copy_tracked_scripts(controller: ProcessController, config: OffloadConfig) -
     return False
 
 
-# Linux <time.h> CLOCK_REALTIME_COARSE; the time module does not export it.
-CLOCK_REALTIME_COARSE = 5
+def probe_start_ns(target: str = "mac") -> int:
+    """Return a probe start time that orders with the file times of the probe records.
 
-
-def probe_start_ns() -> int:
-    """Return a probe start time that a record written during the probe never predates.
-
-    Linux stamps a file with the coarse clock, which can trail time.time_ns() by a few milliseconds.
-    record_reachable keeps a backoff written after the probe started, so the start comes from the same clock.
+    Linux 6.13 and later stamp a file with a fine time, and every clock reading can trail that time by one tick.
+    record_reachable keeps a record written after the probe started, so the start is the file time of a new file
+    in the record folder (List 2628).
     """
-    return time.clock_gettime_ns(CLOCK_REALTIME_COARSE) if sys.platform == "linux" else time.time_ns()
+    folder = eligibility.backoff_path(target).parent
+    folder.mkdir(parents=True, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(prefix=".probe-start-", dir=folder)
+    try:
+        # The first write after a file time read gets a new fine file time, later than every earlier record.
+        _ = os.fstat(descriptor)
+        _ = os.write(descriptor, b"\n")
+        return os.fstat(descriptor).st_mtime_ns
+    finally:
+        os.close(descriptor)
+        os.unlink(name)
 
 
 def record_reachable(target: str, *, probe_started_ns: int) -> None:
@@ -3160,7 +3168,7 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                 f""") && [ -z "$scan_errors" ] && printf 'mirror_empty={index}\\n'""",
                 ') 3>&1 || :'))
         script.append("fi")
-    started_ns = probe_start_ns()
+    started_ns = probe_start_ns(target)
     result = mac_transport.run_mac_command(ssh_prefix(config), "\n".join(script),
                                            lambda argv: controller.capture(argv, CommandTimeLimit(timeout)))
     if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
@@ -3205,7 +3213,7 @@ def probe_mac(
 
     if not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
         return UnavailableProbe(eligibility.LINUX_SSH_OFFLOAD_REFUSED)
-    probe_started_ns = probe_start_ns()
+    probe_started_ns = probe_start_ns(target)
     script = probe_script(repository, target, slot)
     timeout_s = config.probe_timeout_s
     identity = controller.claim_identity
@@ -3654,11 +3662,15 @@ def remote_test_command(
     environment = "".join(f"{name}={shlex.quote(value)} " for name, value in request.environment)
     run_id = f"BUILDLOG_RUN={shlex.quote(request.run_id)} " if request.run_id else ""
     clear_environment = clear_environment + " && " if clear_environment else ""
-    # The Mac cargo gate passes a placed run; its folder stays ahead of the real cargo.
-    mac_placement = (
-        "MAC_PLACEMENT=" + shlex.quote(request.placement.assignment.episode + "/" + request.placement.assignment.attempt) + " "
-        if isinstance(request.placement, AssignedOffloadRequest) else ""
-    )
+    mac_placement = ""
+    item_environment = ""
+    if isinstance(request.placement, AssignedOffloadRequest):
+        assignment = request.placement.assignment
+        mac_placement = f"MAC_PLACEMENT={shlex.quote(assignment.episode + '/' + assignment.attempt)} "
+        item = request.placement.item
+        if item is not None:
+            item_environment = (f"BUILDLOG_ITEM={shlex.quote(item.item or 'MISSING')} "
+                                f"BUILDLOG_ITEM_SOURCE={shlex.quote(item.source)} ")
     capture = ""
     if request.verb == "nextest":
         limits = nextest_log.output_limits(config.settings)
@@ -3685,7 +3697,7 @@ def remote_test_command(
         f"cd {shlex.quote(folder)} && {target_check}"
         f"{abandoned_sessions}{clear_fetch}{clear_environment}{run_export}{capture}{environment}"
         f'PATH="{MAC_CARGO_GATE_BIN}:{token_path}$HOME/.cargo/bin:$PATH" '
-        f"{mac_placement}{run_id}{cargo_output}"
+        f"{mac_placement}{item_environment}{run_id}{cargo_output}"
         "BUILDLOG_CALLER=verify-mac "
         f"BUILDLOG_PINNED_TARGET={shlex.quote(os.environ.get('BUILDLOG_PINNED_TARGET', ''))} "
         f"{repo_identity}"
@@ -4586,7 +4598,7 @@ def reconnect_mac_attempt(controller: ProcessController, config: OffloadConfig |
     original_boot = boot.session_uuid if verdict_already_received or watching_claim else ""
     command = shlex.join(["python3", "-c", MAC_RECONNECT_PROGRAM, original_boot,
                          str(relative), boot.machine_id, str(timeout)])
-    probe_started_ns = probe_start_ns()
+    probe_started_ns = probe_start_ns(target)
     try:
         if watching_claim:
             observed = mac_transport.run_mac_command(
@@ -5702,7 +5714,7 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
         saved = admission_client.read_assignment(Path(arguments.assignment_file))
         if not isinstance(saved, wire.Assignment):
             raise ValueError("offload requires a remote assignment")
-        assigned = AssignedOffloadRequest(saved.assignment)
+        assigned = AssignedOffloadRequest(saved.assignment, saved.item)
         if saved.assignment.destination.target != "mac" or arguments.target:
             arguments.target = saved.assignment.destination.target
     return OffloadRequest(
@@ -5827,7 +5839,7 @@ def submit_direct_placement(request: OffloadRequest, since: float,
             return replace(request, target=(request.target if reply.assignment.destination.target == "mac"
                                             else reply.assignment.destination.target),
                            slot=reply.assignment.destination.slot or 1,
-                           placement=AssignedOffloadRequest(reply.assignment))
+                           placement=AssignedOffloadRequest(reply.assignment, reply.item))
         if not isinstance(reply, wire.PlacementWait):
             raise wire.AdmissionUnavailable("the fixed remote assignment did not permit execution")
         time.sleep(records.read_memory_config().waiting_pass_seconds)
