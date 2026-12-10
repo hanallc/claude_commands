@@ -261,11 +261,12 @@ class StateFolderCanary(unittest.TestCase):
             self.skipTest("requires Linux process credentials")
         gate_source = Path(__file__).resolve().parents[1] / "production/gate.py"
         proof = runtime_test_proof
-        parent = os.getppid()
         launcher = os.getpid()
+        parent = launcher + 1
         sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         with (sender, receiver, gate_source.open("rb") as source,
               patch.object(proof, "_parent_and_session", return_value=(parent, launcher)),
+              patch.object(proof, "_remember_gate", return_value=True),
               patch.object(os, "getppid", return_value=launcher)):
             environment = {"GATE_PARENT_PID": str(parent),
                            proof.GATE_CONTAINER_PROOF_FD: str(receiver.fileno()),
