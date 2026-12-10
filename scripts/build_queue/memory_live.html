@@ -264,7 +264,7 @@ __PAGE_FRAME_STYLE__
 /* nate, 12-06 (List 2472): the run tooltip is narrow and stays inside the window.
    A long value (Work, Bump, Folder, Testing, Machine 1) wraps onto more lines, and a word never breaks.
    This replaces List 875 (each machine run on one line) and, here only, the List 1086 width of the longest line. */
-#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) { max-width: min(24rem, var(--tip-width, 24rem)); }
+#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) { max-width: min(376px, var(--tip-width, 376px)); }
 #tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) > dd:not(.title) { white-space: normal; overflow-wrap: break-word; }
 /* Targets show the Machine column icons, with a gap that leaves room for each badge. */
 .tip dt.target-icons { align-self: center; }
