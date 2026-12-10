@@ -568,7 +568,7 @@ def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
         text = (f"{mode.value} gate {branch} checkpoint {checkpoint}.\n"
                 f"{job.suite}/{job.module} stopped at {job.peak_memory_mib / 1024:.3f} GiB; "
                 f"limit {limit_gib:g} GiB; {action}.")
-        sent = subprocess.run(session_send.send_argv("--to", "sdlc", "--from", "gate", "--text", text),
+        sent = subprocess.run(session_send.send_argv("--to", "sdlc", "--from", "gate", "--text", text, urgent=False),
                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               check=False, timeout=send_budget.seconds())
         if sent.returncode:
@@ -5156,7 +5156,7 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
     try:
         # The text goes on stdin: an argument has a size limit that a long report passes.
         sent = subprocess.run(session_send.send_argv("--to", owner, "--from", "gate",
-                              "--key", f"gate-time-limit:{repo}"),
+                              "--key", f"gate-time-limit:{repo}", urgent=False),
                               input=time_limit_notice(run, gate_output_path()), capture_output=True, text=True,
                               check=False, timeout=send_budget.seconds())
         if sent.returncode:

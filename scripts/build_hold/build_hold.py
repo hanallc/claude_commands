@@ -814,7 +814,7 @@ def send_holder_message(key: str, text: str) -> HolderMessageSent | HolderMessag
     try:
         with conf.diagnostics(report=False):
             timeout = conf.read("build_targets").number("hold_sender_timeout_seconds")
-        result = subprocess.run(session_send.send_argv("--to", holder_address(key), "--text", text),
+        result = subprocess.run(session_send.send_argv("--to", holder_address(key), "--text", text, urgent=False),
                                 capture_output=True, text=True, errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired as error:
         return HolderMessageFailed(f"send timed out after {error.timeout:g} seconds")
@@ -1854,7 +1854,7 @@ def send_release_to(entries: Sequence[ReleaseEntry], address: str, notice: str) 
     notice += f" Session {sessions[0]}." if len(sessions) == 1 else f" Sessions {', '.join(sessions)}."
     try:
         options = ("--skip-closed",) if address.startswith("codex:") else ()
-        result = subprocess.run(session_send.send_argv("--to", address, "--text", notice, *options),
+        result = subprocess.run(session_send.send_argv("--to", address, "--text", notice, *options, urgent=False),
                                 capture_output=True, text=True)
     except OSError as error:
         return ReleaseSendFailed(str(error))

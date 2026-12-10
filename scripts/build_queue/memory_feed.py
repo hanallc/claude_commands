@@ -360,7 +360,7 @@ def page_document(interval_seconds: float) -> str:
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
     held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
     return page.replace('</head>', staff_names.script({}) + held_send + setting_controls.REQUEST_ASSET
-                        + getattr(page_frame, "STUDIO_CARD_HOST", "") + '</head>', 1)
+                        + page_frame.STUDIO_CARD_HOST + '</head>', 1)
 
 
 page_html = page_document
