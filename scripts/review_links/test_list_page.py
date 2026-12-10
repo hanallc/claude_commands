@@ -38,8 +38,9 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
-from scripts.production import (change_review, change_routing, delivery_state, investigation, list_exchange, record_store, repeat_rule,
-                                session_pane, session_staff, showrunners, staff, the_list, unrouted_alert, update_registration, waiting_why)
+from scripts.production import (change_review, change_routing, delivery_state, delivery_store, investigation, list_exchange,
+                                merge_records, record_store, repeat_rule, session_pane, session_staff, showrunners, staff,
+                                the_list, unrouted_alert, update_registration, waiting_why)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.production.update_registration import QuestionStaff
@@ -4728,6 +4729,45 @@ window.fetch=()=>new Promise(resolve=>{
  check(document.querySelectorAll('.studio-change-card').length===1,'Only the expanded change renders its card.');
 """)
 
+    def test_item_counts_works_and_backfill_closures_and_shows_saved_verdicts(self) -> None:
+        item, page, status = self.linked_change_records()
+        earlier = merge_records.EARLIER_VERDICT
+        works = 'works: Keep <this> & that.'
+        fault = 'not works: The filter resets.'
+        merge = '1234567890'
+        fixture = page.review_list.read_text()
+        first = f'{(NOW - timedelta(days=6)).date()} | Open the console and check the window.'
+        _ = page.review_list.write_text(fixture.replace(first, f'{merge} | {delivery_store.HIDDEN_CHECK}', 1))
+        with patch.object(change_review, '_commit'):
+            closed = change_review.close_backfilled_entries({(item.id, merge[:change_review.SHORT])}, earlier,
+                                                            page.production, NOW.date())
+            self.assertEqual(closed, ['sdlc/C1'])
+            for row, words in (('C2', works), ('C3', fault), ('C4', earlier)):
+                result = change_review.record_verdict(page.review_list, row, words, NOW.date(), page.production)
+                self.assertIsInstance(result, change_review.VerdictRecorded)
+
+        entry = list_page.ListRecord(MORTY.id, the_list.load(MORTY.id, item.id))
+        detail = list_page.render_item_detail(status.root, entry, status=status,
+                                              review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        self.assertIn('Changes · 2 of 5 closed', detail)
+        cases = (('C1', earlier, True), ('C2', works, True), ('C3', fault, False), ('C4', earlier, False),
+                 ('C5', '', False))
+        for row, words, counted in cases:
+            with self.subTest(row=row):
+                markup = detail.split(f'data-studio-change="sdlc/{row}"', 1)[1].split('</li>', 1)[0]
+                self.assertEqual('class="change-closed"' in markup, counted)
+                if words:
+                    self.assertIn(f'<span class="change-verdict-text">{html.escape(words)}</span>', markup)
+                else:
+                    self.assertNotIn('class="change-verdict-text"', markup)
+
+        with patch.object(change_review, '_commit'):
+            self.assertTrue(change_review.withdraw_row(page.review_list, 'C1', 'The change is obsolete.', NOW,
+                                                       page.production))
+        withdrawn = list_page.render_item_detail(status.root, entry, status=status,
+                                                 review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        self.assertIn('Changes · 1 of 5 closed', withdrawn)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_shows_age_open_badge_and_closed_title(self) -> None:
         with self.studio_linked_changes_fixture():
@@ -5344,6 +5384,9 @@ window.fetch=()=>new Promise(resolve=>{
  itemWords().dispatchEvent(new Event('input',{bubbles:true}));
  thumb(1,'not works').click();
  await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','the verdict');
+ check(change(1).querySelector('.change-verdict-text')?.textContent==='not works: The window closes too soon.',
+       'The Verdict cell shows the saved verdict words.');
+ check(heading()==='Changes · 0 of 5 closed','The saved fault leaves the count at zero.');
  check(itemWords().value==='','The confirmed verdict clears the item box.');
  await openChange(2);
  const changeWords=button(2,'not works').form.elements.feedback;
@@ -5447,7 +5490,7 @@ window.fetch=()=>new Promise(resolve=>{
  check(button(2,'validate').form.elements.feedback===document.activeElement,'The check form receives focus.');
  press(2,'validate','Check the recipient hint.');
  await ready(()=>icon(2,'Showrunner checks').getAttribute('aria-pressed')==='true','the showrunner check');
- check(heading()==='Changes · 1 of 5 closed','Only Works counts as closed.');
+ check(heading()==='Changes · 1 of 5 closed','The count includes only the Works verdict.');
  const details=change(2).querySelector('details');
  if(details.open) details.querySelector('summary').click();
  const fetchPage=window.fetch.bind(window),posts=[];

@@ -4659,6 +4659,16 @@ def row_merge(cells: dict[str, str]) -> RecordedMerge | MergeNotRecorded:
 LIST_VERDICT_MARK = 'list-verdict:'
 
 
+def closed_by_backfill(events: Sequence[review_events.ReviewLog]) -> bool:
+    """Check for a backfill closure after the last verdict or withdrawal."""
+    for event in reversed(events):
+        if event.who == BACKFILL_CLOSER:
+            return True
+        if event.feedback_request_id.startswith(LIST_VERDICT_MARK) or event.words.startswith(WITHDRAWAL_PREFIX):
+            return False
+    return False
+
+
 def linked_verdict(row: Mapping[str, str], *, attempt: str = '') -> str:
     """Read the verdict of a linked change, including an open fault."""
     for event in reversed(review_events.decode(row.get('Review log', ''))):

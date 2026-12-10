@@ -8,6 +8,7 @@ from datetime import datetime
 from enum import Enum, StrEnum
 from functools import lru_cache
 from importlib import import_module
+from itertools import chain
 import json
 import logging
 import os
@@ -319,6 +320,11 @@ def delivery_time(fields: object, field: str) -> datetime | None:
 NO_SAVED_CHANGE_ANSWERER = staff.StaffId("")
 
 
+class ChangeReviewTable(Enum):
+    TO_REVIEW = 'To review'
+    REVIEWED = 'Reviewed'
+
+
 @dataclass(frozen=True)
 class ChangeSource:
     path: Path
@@ -329,6 +335,7 @@ class ChangeSource:
     validators: tuple[staff.StaffId, ...] = ()
     answered_by: staff.StaffId = NO_SAVED_CHANGE_ANSWERER
     answered_at: question_path.AnswerTime = question_path.NO_ANSWER_TIME
+    closed_by_backfill: bool = False
 
 
 @dataclass(frozen=True)
@@ -645,7 +652,8 @@ def validation_log_label(words: str, validator: str) -> str:
 
 def change_item(path: Path, row: dict[str, str], assignment: change_routing.ChangeAssignment,
                 members: staff.StaffSnapshot, queue: str, current: Path,
-                slots: delivery_state.DeliverySlots, *, zone: ZoneInfo, handed_at: datetime | None = None,
+                slots: delivery_state.DeliverySlots, *, table: ChangeReviewTable, zone: ZoneInfo,
+                handed_at: datetime | None = None,
                 validators: tuple[staff.StaffId, ...] = (),
                 answered_at: question_path.AnswerTime = question_path.NO_ANSWER_TIME,
                 answered_by: staff.StaffId = NO_SAVED_CHANGE_ANSWERER,
@@ -666,6 +674,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
     filed = entry.since.replace(tzinfo=zone) if entry.since is not None else datetime(1970, 1, 1, tzinfo=zone)
     logs = [ReviewLog(filed, name(source, members), 'Filed for your check')]
     saved_log = dated_review_log(row.get('Review log', ''), zone)
+    backfill_closed = table is ChangeReviewTable.REVIEWED and change_review.closed_by_backfill(saved_log)
     words = {entry.words.casefold() for entry in saved_log}
     validating = state == ReviewState.VALIDATING
     validator_name = name(identity, members) if validating else ''
@@ -744,7 +753,8 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
         row['Change'], state, ReviewTimes(filed, max(event.time for event in logs)), tuple(logs),
         ('works', 'not works', 'validate', 'feedback', 'question') if state == ReviewState.OPEN
         else ('question',) if state == ReviewState.VALIDATING and identity else (),
-        ChangeSource(path, row, assignment, slots, handed_at, validators, answered_by, answered_at),
+        ChangeSource(path, row, assignment, slots, handed_at, validators, answered_by, answered_at,
+                     closed_by_backfill=backfill_closed),
         entry.urgency, after, queue,
         row['#'] if local else prefix+'/'+row['#'], change_review.prerequisite_key(entry.after, path, current),
         entry.value, change_review.describe(row | {'#':shown},record=members),
@@ -836,7 +846,8 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                     owner_options[identity] = owner_name(identity, members)
         list_items: list[ReviewItem] = []
         with guard_source(path, sources, change_list=document is not None):
-            for row in (*snapshot.pending, *snapshot.reviewed):
+            for table, row in chain(((ChangeReviewTable.TO_REVIEW, row) for row in snapshot.pending),
+                                    ((ChangeReviewTable.REVIEWED, row) for row in snapshot.reviewed)):
                 key = path.stem.removeprefix(change_review.PREFIX)+'/'+row['#']
                 if not selection.includes(path, key):
                     continue
@@ -872,7 +883,7 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                     answer_owner = cast(dict[str, object], fields).get("answered_by") if isinstance(fields, dict) else None
                     answered_by = staff.StaffId(answer_owner) if isinstance(answer_owner, str) else NO_SAVED_CHANGE_ANSWERER
                     list_items.append(change_item(path, row, assignment, members, queue, current, slots,
-                                                  zone=zone, handed_at=handed_at, validators=recipients,
+                                                  table=table, zone=zone, handed_at=handed_at, validators=recipients,
                                                   answered_at=answered_at, answered_by=answered_by,
                                                   sources=sources if document is not None else None))
             found.extend(list_items)
