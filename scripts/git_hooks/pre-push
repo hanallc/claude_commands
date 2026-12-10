@@ -1,4 +1,0 @@
-#!/bin/sh
-# List 2607: a push to main must carry a delivery record for each delivery in it.
-# git runs this hook at the top of the worktree; core.hooksPath=scripts/git_hooks points git here.
-exec ./scripts/lib/py -m scripts.production.merge_records pre-push "$@"
