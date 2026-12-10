@@ -36,12 +36,13 @@ import tempfile
 import time
 import unittest
 import urllib.request
-from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from collections.abc import Callable, Generator, Iterator
+from threading import Barrier, Event
 from types import SimpleNamespace
-from typing import BinaryIO, Literal, Protocol, Self, TextIO, TypedDict, cast, final, override
+from typing import BinaryIO, Literal, NotRequired, Protocol, Self, TextIO, TypedDict, cast, final, override
 from uuid import UUID
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 from zoneinfo import ZoneInfo
@@ -89,6 +90,10 @@ local_codex_processes = cast(Callable[[], dict[str | int, accounts.CodexRoleProc
     getattr(accounts, "_local_codex_processes"))
 
 
+class OlderSessionModelCountDocument(accounts.SessionModelCountDocument):
+    launch_only: NotRequired[Literal[True]]
+
+
 def _older_decode_model_count(value: object, total: int) -> list[accounts.SessionModelCountDocument]:
     """Keep optional model evidence only if it fits the verified role total."""
     if not isinstance(value, list):
@@ -101,7 +106,7 @@ def _older_decode_model_count(value: object, total: int) -> list[accounts.Sessio
                 or not isinstance(effort, str) or effort not in accounts.MODEL_EFFORTS
                 or not isinstance(count, int) or isinstance(count, bool) or not 0 < count <= total):
             return []
-        entry = accounts.SessionModelCountDocument(model=model, effort=effort, count=count)
+        entry = OlderSessionModelCountDocument(model=model, effort=effort, count=count)
         if fields.get("launch_only") is True:
             entry["launch_only"] = True
         if names := accounts._decode_model_names(fields.get("names"), count):  # pyright: ignore[reportPrivateUsage]
@@ -1609,6 +1614,23 @@ class AccountsTests(unittest.TestCase):
                 self.assertEqual([model_totals[column][0]["text"] for column in accounts.MODEL_COUNT_COLUMNS],
                                  [total] * len(accounts.MODEL_COUNT_COLUMNS))
 
+    def test_models_board_keeps_document_job_totals_when_the_claude_registry_is_unreadable(self) -> None:
+        model = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
+        roles = ("designer", "reviewer")
+        names = {"designer": ("design-job",), "reviewer": ("review-job",)}
+        row = replace(SharedStatusDocumentTests().row(), label="codex1", roles=roles,
+                      role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0),) * len(roles),
+                      models_by_role={role: Counter({model: 1}) for role in roles},
+                      model_names_by_role={role: {model: accounts.ModelSessionNames(list(names[role]))}
+                                           for role in roles})
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, datetime.now(timezone.utc),
+                                         claude_registry_unreadable=True)
+        summary = accounts.models_board(reading, {}).rows[-1]
+        self.assertEqual([summary["cells"][role][0]["text"] for role in roles], ["1", "1"])
+        self.assertEqual(summary["session_names"], names)
+        for column in accounts.MODEL_COUNT_COLUMNS:
+            self.assertEqual(summary["cells"][column][0]["text"], "unknown")
+
     def test_unreadable_peer_registry_keeps_local_claude_counts_known(self) -> None:
         local = accounts.RoleSessionCounts(1, 2, 0, 0)
         row = replace(SharedStatusDocumentTests().row(), label="claude1", tool="claude",
@@ -2451,14 +2473,30 @@ class AccountsTests(unittest.TestCase):
     def test_worker_model_uses_launch_settings_when_the_narrow_pane_shows_the_draft(self) -> None:
         self._check_worker_model(
             screen="› A long draft extends beyond the\n   visible part of the composer.\n  Keep the draft for the next turn",
-            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh", launch_only=True))
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"))
 
     def test_worker_model_reads_equals_flags_when_the_narrow_pane_shows_the_draft(self) -> None:
         self._check_worker_model(
             screen="› A long draft extends beyond the\n   visible part of the composer.\n  Keep the draft for the next turn",
-            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium", launch_only=True),
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium"),
             flags=["--model=gpt-6.2-sol", "--config=model_reasoning_effort=medium"],
             changes=((-1, "gpt-6.2-astra", "xhigh"),))
+
+    def test_models_board_combines_the_same_pair_from_the_footer_and_launch_arguments(self) -> None:
+        home = self.home / ".codex1"
+        reader = accounts.SessionModelReader()
+        arguments = ["codex", "--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="high"']
+        with (patch.object(reader, "_footer", side_effect=[("  gpt-6.2-sol high · fixture",), ()]),
+              patch.object(reader, "_worker_launch", return_value=(arguments, accounts.NoRunningSessionStart()))):
+            readings = (reader.worker(home, "footer-worker", "codex", staff_pane="fixture:footer"),
+                        reader.worker(home, "launch-worker", "codex", staff_pane="fixture:launch"))
+        row = replace(SharedStatusDocumentTests().row(), label="codex1", tool="codex", folder=str(home),
+                      roles=("workers",), role_counts=(accounts.RoleSessionCounts(0, 2, 0, 0),),
+                      models_by_role={"workers": Counter(model for model in readings
+                                                         if isinstance(model, accounts.ObservedSessionModel))})
+        board = accounts.models_board(accounts.StatusReading((row,), (), (), timezone.utc, datetime.now(timezone.utc)), {})
+        self.assertEqual([(row["model_name"], row["cells"]["effort"][0]["text"], row["cells"]["workers"][0]["text"])
+                          for row in board.rows[:-1]], [("gpt-6.2-sol", "high", "2")])
 
     def test_worker_model_reads_the_change_after_launch_when_the_footer_is_hidden(self) -> None:
         self._check_worker_model(
@@ -2476,7 +2514,7 @@ class AccountsTests(unittest.TestCase):
     def test_worker_model_rejects_an_older_pair_after_a_conflicting_turn(self) -> None:
         self._check_worker_model(
             screen="› A draft covers the footer",
-            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh", launch_only=True),
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"),
             changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.1-sol", None)))
 
     def test_worker_model_reads_claude_turn_settings_from_the_current_launch(self) -> None:
@@ -2501,7 +2539,7 @@ class AccountsTests(unittest.TestCase):
               patch.object(reader, "_worker_launch", return_value=(arguments, started))):
             with patch.object(json, "loads", wraps=json.loads) as decode:
                 self.assertEqual(reader.worker(home, identity, "claude"),
-                                 accounts.ObservedSessionModel("claude-opus-5-5", "medium", launch_only=True))
+                                 accounts.ObservedSessionModel("claude-opus-5-5", "medium"))
             self.assertLess(decode.call_count, 10)
             with path.open("a", encoding="utf-8") as stream:
                 _ = stream.write(turn(1, "high"))
@@ -2568,8 +2606,7 @@ class AccountsTests(unittest.TestCase):
         rows, _ = count((account_row,), observed)
         board = accounts.models_board(accounts.StatusReading(rows, (), (), timezone.utc, started), {})
         model_row, _ = board.rows
-        label = f"{expected.effort} (launch settings)" if expected.launch_only else expected.effort
-        self.assertEqual(model_row["cells"]["effort"][0]["text"], label)
+        self.assertEqual(model_row["cells"]["effort"][0]["text"], expected.effort)
 
     def test_peer_counts_age_failure_and_recovery_use_only_the_local_counts(self) -> None:
         row = replace(SharedStatusDocumentTests().row(), label="claude1", roles=("units",),
@@ -2680,6 +2717,44 @@ class AccountsTests(unittest.TestCase):
                 model="gpt-fixture", effort="high", count=1)]}})
         encoded = json.dumps(document)
         self.assertEqual(decode_session_counts(encoded, "mac"), _older_decode_session_counts(encoded, "mac"))
+
+    def test_legacy_counts_merge_a_launch_argument_pair_and_a_footer_pair(self) -> None:
+        document = {"machine": "mac", "at": RoleWriteTime.now(timezone.utc).isoformat(),
+                    "accounts": {"codex1": {"workers": {"busy": 2, "idle": 0, "paused": 0, "exited": 0, "total": 2}}},
+                    "models": {"codex1": {"workers": [
+                        {"model": "gpt-6.2-sol", "effort": "high", "count": 1, "names": ["footer-worker"]},
+                        {"model": "gpt-6.2-sol", "effort": "high", "count": 1, "names": ["launch-worker"],
+                         "launch_only": True},
+                    ]}}}
+        checked = decode_session_counts(json.dumps(document), "mac")
+        assert "models" in checked
+        self.assertEqual(checked["models"]["codex1"]["workers"], [
+            accounts.SessionModelCountDocument(model="gpt-6.2-sol", effort="high", count=2,
+                                               names=["footer-worker", "launch-worker"]),
+        ])
+
+    def test_legacy_document_job_counts_validate_entries_before_merging(self) -> None:
+        model = "gpt-6.2-sol"
+        count = accounts.RoleSessionCountsDocument(busy=2, idle=0, paused=0, exited=0, total=2)
+        for role in accounts.DOCUMENT_ROLES:
+            with self.subTest(role=role):
+                entries: list[accounts.SessionModelCountDocument] = [
+                    accounts.SessionModelCountDocument(model=model, effort="high", count=1, names=["footer-job"]),
+                    OlderSessionModelCountDocument(model=model, effort="high", count=1, names=["launch-job"],
+                                                   launch_only=True),
+                ]
+                document = accounts.MachineSessionCounts(machine="mac", at=RoleWriteTime.now(timezone.utc).isoformat(),
+                    accounts={"codex1": {role: count}}, models={"codex1": {role: entries}})
+                checked = decode_session_counts(json.dumps(document), "mac")
+                self.assertEqual(checked.get("models"), {"codex1": {role: [
+                    accounts.SessionModelCountDocument(model=model, effort="high", count=2,
+                                                       names=["footer-job", "launch-job"]),
+                ]}})
+
+                entries[0]["names"] = ["footer-job", "extra-job"]
+                del entries[1]["names"]
+                with self.assertRaisesRegex(ValueError, "invalid document job model names"):
+                    _ = decode_session_counts(json.dumps(document), "mac")
 
     def test_unreadable_claude_counts_keep_valid_codex_counts(self) -> None:
         codex = {"workers": {"busy": 1, "idle": 0, "paused": 0, "exited": 0, "total": 1}}
@@ -4249,6 +4324,611 @@ class AccountsTests(unittest.TestCase):
                             self.assertEqual(result, (0, f"{member.name}: already on claude1\n", ""))
                             checked.assert_not_called()
                             moved.assert_not_called()
+
+    def swap_accounts(self) -> Path:
+        self.login_directory("claude1", "swap-one@example.invalid")
+        self.login_directory("claude3", "swap-three@example.invalid")
+        reset = datetime.now(timezone.utc) + timedelta(days=2)
+        stored_room("swap-one@example.invalid", 90, reset)
+        stored_room("swap-three@example.invalid", 80, reset)
+        path = accounts.groups_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text('{"units":"claude1","showrunners":"claude3","producers":"claude2"}\n')
+        return path
+
+    def test_role_swap_writes_both_selections_before_either_member_move(self) -> None:
+        from scripts.agents import shutdown
+
+        path = self.swap_accounts()
+        runner = fixture_member("showrunner", name="swap-runner")
+        unit = fixture_member("unit", name="swap-unit", parent=runner.id)
+        expected = {"units": "claude3", "showrunners": "claude1", "producers": "claude2"}
+        results: list[tuple[str, str, str]] = []
+        both_moving = Barrier(2)
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            row = unit if group == "units" else runner
+            return accounts.GroupMoveMembers((), (row,), False, frozenset())
+
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_kwargs: object
+                 ) -> tuple[stop_results.ClaudeUp, ...]:
+            self.assertEqual(stored_group_labels(path), expected)
+            transition = accounts.group_transition(intent.group)
+            assert isinstance(transition, accounts.GroupTransition)
+            self.assertEqual(intent.selection_id, transition.move_id)
+            self.assertEqual(len(accounts.roles_history_file().read_text().splitlines()), 2)
+            _ = both_moving.wait(timeout=5)
+            results.append((intent.group, ids[0], target))
+            return (stop_results.ClaudeUp(ids[0], "w1:p1", target),)
+
+        output, error = io.StringIO(), io.StringIO()
+        with (patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", new=move),
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=())),
+              patch.object(atomic_file, "write_locked_atomic", wraps=atomic_file.write_locked_atomic) as write,
+              redirect_stdout(output), redirect_stderr(error)):
+            self.assertEqual(shutdown.main(["move", "units", "showrunners"]), 0)
+        self.assertEqual(output.getvalue(), "units: moved from claude1 to claude3.\n"
+                         + "showrunners: moved from claude3 to claude1.\n")
+        self.assertCountEqual(results, [("units", unit.id, "claude3"), ("showrunners", runner.id, "claude1")])
+        self.assertEqual(sum(cast(object, item.args[0]) == path for item in write.call_args_list), 1)
+        history = [cast(dict[str, object], json.loads(line))
+                   for line in accounts.roles_history_file().read_text().splitlines()]
+        self.assertEqual([(row["group"], row["source_account"], row["label"]) for row in history],
+                         [("units", "claude1", "claude3"), ("showrunners", "claude3", "claude1")])
+
+    def test_role_swap_uses_the_normal_quota_and_running_move_refusals(self) -> None:
+        path = self.swap_accounts()
+        before = path.read_bytes()
+        _ = self.seed_claude_credit_check(weekly=0)
+        with patch.object(accounts, "move_sessions") as moved:
+            normal = self.run_cli("move", "units", "claude3")
+            self.assertEqual(normal[0], 1)
+            self.assertIn("no weekly usage left", normal[2])
+            self.assertEqual(self.run_cli("move", "units", "showrunners"),
+                             (1, "", "Swap refused: claude3 has 0% weekly usage left.\n"))
+            with accounts.claim_group_selection("showrunners"):
+                self.assertEqual(self.run_cli("move", "units", "showrunners"),
+                                 (1, "", "Swap refused: a move for showrunners is already in progress.\n"))
+            moved.assert_not_called()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(accounts.roles_history_file().exists())
+
+    def test_role_swap_waits_for_a_quota_check_then_moves(self) -> None:
+        path = self.swap_accounts()
+        begin = moves.HandMoveWait.begin
+        waited: list[accounts.ClaudeGroup] = []
+        first_lock = moves.store_file().parent / "move-showrunners.lock"
+        with ExitStack() as quota:
+            _ = quota.enter_context(accounts.claim_group_selection("units", moves.GroupLockHolder.QUOTA_CHECK))
+
+            def wait(startup: moves.HandMoveWait, holder: str) -> None:
+                self.assertEqual(stored_group_labels(path)["units"], "claude1")
+                self.assertEqual(file_lock.probe_existing_exclusive(first_lock), file_lock.LockAvailability.AVAILABLE)
+                begin(startup, holder)
+                waited.append(startup.group)
+                quota.close()
+
+            with (patch.object(moves.HandMoveWait, "begin", new=wait),
+                  patch.object(accounts, "group_move_members", return_value=accounts.GroupMoveMembers((), (), False, frozenset())),
+                  patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+                code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual(code, 0, error)
+        self.assertEqual(waited, ["units"])
+        self.assertIn("units: waits for the quota check to end.", error)
+        self.assertIn("units: moved from claude1 to claude3.", output)
+
+    def test_role_swap_clears_the_quota_wait_before_discovery(self) -> None:
+        _ = self.swap_accounts()
+        begin = moves.HandMoveWait.begin
+
+        def showrunner_progress() -> moves.MoveProgress:
+            progress, = (move for move in moves.read_move_progress() if move.group == "showrunners")
+            self.assertEqual(progress.target, moves.move_destination("claude1"))
+            self.assertTrue(progress.active)
+            return progress
+
+        with ExitStack() as quota:
+            _ = quota.enter_context(accounts.claim_group_selection("showrunners", moves.GroupLockHolder.QUOTA_CHECK))
+
+            def wait(startup: moves.HandMoveWait, holder: str) -> None:
+                begin(startup, holder)
+                row, = showrunner_progress().members
+                self.assertIsInstance(row.state, moves.MemberWaiting)
+                assert isinstance(row.state, moves.MemberWaiting)
+                self.assertEqual(row.state.holder, moves.GroupLockHolder.QUOTA_CHECK.value)
+                quota.close()
+
+            def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+                if group == "showrunners":
+                    row, = showrunner_progress().members
+                    self.assertIsInstance(row.state, moves.MoveQueued)
+                return accounts.GroupMoveMembers((), (), False, frozenset())
+
+            with (patch.object(moves.HandMoveWait, "begin", new=wait),
+                  patch.object(accounts, "group_move_members", new=members),
+                  patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+                code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual(code, 0, error)
+        self.assertIn("showrunners: moved from claude3 to claude1.", output)
+
+    def test_automatic_move_can_claim_a_role_when_its_swap_leg_ends(self) -> None:
+        path = self.swap_accounts()
+        runner = replace(fixture_member("showrunner", name="swap-runner"),
+                         home=staff.SessionHome(accounts.claude_account_dir("claude3")))
+        unit = replace(fixture_member("unit", name="swap-unit", parent=runner.id),
+                       home=staff.SessionHome(accounts.claude_account_dir("claude1")))
+        claim = accounts.claim_group_selection
+        released = Event()
+
+        @contextmanager
+        def observe(group: accounts.ClaudeGroup, holder: moves.GroupLockHolder = moves.GroupLockHolder.MOVE,
+                    wait: moves.HandMoveWait | moves.ForwardedHandMove | None = None
+                    ) -> Generator[accounts.GroupSelectionClaim]:
+            with claim(group, holder, wait) as selection:
+                yield selection
+            if group == "units":
+                released.set()
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            return accounts.GroupMoveMembers((), (unit if group == "units" else runner,), False, frozenset())
+
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_kwargs: object
+                 ) -> tuple[stop_results.ClaudeUp, ...]:
+            if intent.group == "showrunners":
+                self.assertTrue(released.wait(timeout=5))
+                _ = accounts.set_group_account("units", "claude1", why="quota check", origin=accounts.AutoOrigin())
+            return (stop_results.ClaudeUp(ids[0], "w1:p1", target),)
+
+        with (patch.object(accounts, "claim_group_selection", new=observe),
+              patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", new=move),
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("units: moved from claude1 to claude3.", output)
+        self.assertEqual(stored_group_labels(path)["units"], "claude1")
+
+    def test_role_swap_retries_only_unfinished_members_with_the_saved_selection(self) -> None:
+        path = self.swap_accounts()
+        runner = fixture_member("showrunner", name="swap-runner")
+        delayed = fixture_member("showrunner", name="swap-delayed")
+        unit = fixture_member("unit", name="swap-unit", parent=runner.id)
+        attempted: dict[str, list[tuple[tuple[str, ...], str, str]]] = {"units": [], "showrunners": []}
+        staff_unreadable = False
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            if group == "units":
+                return accounts.GroupMoveMembers((), (unit,), False, frozenset())
+            if staff_unreadable:
+                return accounts.GroupMoveMembers((), (), False, frozenset(), staff_unreadable=True)
+            if not attempted["showrunners"]:
+                return accounts.GroupMoveMembers((), (runner, delayed), False, frozenset())
+            return accounts.GroupMoveMembers((), (runner,), False, frozenset(), inactive=(delayed,))
+
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_: object
+                 ) -> tuple[stop_results.ClaudeUp | stop_results.ResumePending, ...]:
+            attempted[intent.group].append((ids, target, intent.selection_id))
+            if ids == (runner.id, delayed.id):
+                return (stop_results.ClaudeUp(runner.id, "w1:p1", target),
+                        stop_results.ResumePending(delayed.id, target, "fixture blocked the resume"))
+            return tuple(stop_results.ClaudeUp(identity, "w1:p1", target) for identity in ids)
+
+        with (patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", new=move),
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+            self.assertEqual((code, output), (1, "units: moved from claude1 to claude3.\n"))
+            self.assertIn("showrunners: selected claude1. The move is incomplete.", error)
+            self.assertIn("fixture blocked the resume", error)
+            saved = path.read_bytes()
+            history = accounts.roles_history_file().read_bytes()
+            self.assertEqual(stored_group_labels(path), {"units": "claude3", "showrunners": "claude1", "producers": "claude2"})
+            staff_unreadable = True
+            code, output, error = self.run_cli("move", "showrunners", "units")
+            self.assertEqual(code, 1)
+            self.assertIn("the staff record is unreadable", error)
+            self.assertEqual(len(attempted["units"]), 1)
+            self.assertEqual(len(attempted["showrunners"]), 1)
+            retry = accounts._read_role_swap(moves.store_file().parent / "swap-showrunners-units.json")  # pyright: ignore[reportPrivateUsage]
+            assert retry is not None
+            self.assertEqual(retry[1].state, accounts.SwapMembersPending((delayed.id,)))
+            staff_unreadable = False
+            code, output, error = self.run_cli("move", "showrunners", "units")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("showrunners: moved from claude3 to claude1.", output)
+        self.assertEqual(len(attempted["units"]), 1)
+        initial, repeated = attempted["showrunners"]
+        self.assertEqual(repeated, ((delayed.id,), "claude1", initial[2]))
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(accounts.roles_history_file().read_bytes(), history)
+
+    def test_role_swap_host_rechecks_both_selections_before_writing(self) -> None:
+        path = self.swap_accounts()
+        code, output, error = self.run_cli("role-swap-plan", json.dumps(["units", "showrunners", "swap fixture"]))
+        self.assertEqual((code, error), (0, ""))
+        legs = cast(list[object], json.loads(output))
+        request = json.dumps([datetime.now(timezone.utc).isoformat(), *legs])
+        _ = accounts.set_group_account("showrunners", "claude1", why="another move")
+        selected = path.read_bytes()
+        history = accounts.roles_history_file().read_bytes()
+        self.assertEqual(self.run_cli("role-swap-select", request), (0, "changed\n", ""))
+        self.assertEqual(path.read_bytes(), selected)
+        self.assertEqual(accounts.roles_history_file().read_bytes(), history)
+
+    def test_role_swap_host_refuses_publication_after_the_first_claim_closes(self) -> None:
+        path = self.swap_accounts()
+        before = path.read_bytes()
+        code, output, error = self.run_cli("role-swap-plan", json.dumps(["units", "showrunners", "swap fixture"]))
+        self.assertEqual((code, error), (0, ""))
+        legs = cast(list[object], json.loads(output))
+        request = json.dumps([datetime.now(timezone.utc).isoformat(), *legs, "", "", "1" * 32])
+        self.assertEqual(self.run_cli("role-swap-select", request, "--hold-swap"),
+                         (1, "", "The first role lock for the swap was released.\n"))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(accounts.roles_history_file().exists())
+
+    def test_role_swap_restores_both_selections_if_the_second_history_write_fails(self) -> None:
+        path = self.swap_accounts()
+        before = path.read_bytes()
+        append = role_map.append_journal_line
+
+        def write(descriptor: int, document: str, *, valid_row: Callable[[object], bool]) -> None:
+            row = cast(dict[str, object], json.loads(document))
+            if row["group"] == "showrunners":
+                raise OSError("fixture history write failed")
+            append(descriptor, document, valid_row=valid_row)
+
+        with (patch.object(role_map, "append_journal_line", new=write),
+              patch.object(accounts, "move_sessions") as moved):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("Swap refused:", error)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(accounts.roles_history_file().exists())
+        moved.assert_not_called()
+
+    @contextmanager
+    def mac_swap_peer(self) -> Generator[None]:
+        ssh = self.root / "ssh"
+        _ = ssh.write_text(f"#!{sys.executable}\n"
+            + "import os, shlex, sys\n"
+            + "arguments = shlex.split(sys.argv[-1])[2:]\n"
+            + f"os.execv(sys.executable, [sys.executable, {str(Path(accounts.__file__).resolve())!r}, *arguments])\n")
+        ssh.chmod(0o700)
+
+        def local_claim(group: accounts.ClaudeGroup, **_: object) -> AbstractContextManager[accounts.GroupSelectionClaim]:
+            return nullcontext(accounts.GroupSelectionClaim(group))
+
+        with (patch.dict(os.environ, {"PATH": str(self.root) + os.pathsep + os.environ["PATH"]}),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(accounts, "claim_group_selection", new=local_claim),
+              patch.object(moves, "_progress_folder", return_value=self.root / "mac-move-progress")):
+            yield
+
+    def test_mac_role_swap_releases_each_host_lock_when_its_role_ends(self) -> None:
+        _ = self.swap_accounts()
+        runner = replace(fixture_member("showrunner", name="swap-runner"), home=staff.SessionHome(accounts.claude_account_dir("claude3")))
+        unit = replace(fixture_member("unit", name="swap-assignee", parent=runner.id), home=staff.SessionHome(accounts.claude_account_dir("claude1")))
+        locks = tuple(moves.store_file().parent / f"move-{group}.lock" for group in ("units", "showrunners"))
+        attempted: list[accounts.ClaudeGroup] = []
+        both_moving = Barrier(2)
+        released = Event()
+        hold = role_map.hold_role_map_command
+        read_authority = role_map._local_role_map  # pyright: ignore[reportPrivateUsage]
+
+        @contextmanager
+        def observe(arguments: tuple[str, ...]) -> Generator[str]:
+            with hold(arguments) as response:
+                yield response
+            if arguments[0] == "role-swap-hold":
+                released.set()
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            return accounts.GroupMoveMembers((), (unit if group == "units" else runner,), False, frozenset())
+
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_kwargs: object
+                 ) -> tuple[stop_results.ClaudeUp, ...]:
+            for lock in locks:
+                self.assertEqual(file_lock.probe_existing_exclusive(lock), file_lock.LockAvailability.HELD)
+            attempted.append(intent.group)
+            _ = both_moving.wait(timeout=10)
+            if intent.group == "units":
+                self.assertTrue(released.wait(timeout=10))
+                self.assertEqual(file_lock.probe_existing_exclusive(locks[0]), file_lock.LockAvailability.HELD)
+                self.assertEqual(file_lock.probe_existing_exclusive(locks[1]), file_lock.LockAvailability.AVAILABLE)
+            return (stop_results.ClaudeUp(ids[0], "w1:p1", target),)
+
+        with (self.mac_swap_peer(),
+              patch.object(role_map, "hold_role_map_command", new=observe),
+              patch.object(role_map, "read_authoritative_role_map", new=read_authority),
+              patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", new=move),
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("showrunners: moved from claude3 to claude1.", output)
+        self.assertCountEqual(attempted, ["units", "showrunners"])
+        for lock in locks:
+            self.assertEqual(file_lock.probe_existing_exclusive(lock), file_lock.LockAvailability.AVAILABLE)
+
+    def test_mac_role_swap_retries_when_the_second_role_has_a_quota_check(self) -> None:
+        path = self.swap_accounts()
+        read_authority = role_map._local_role_map  # pyright: ignore[reportPrivateUsage]
+        with ExitStack() as quota:
+            _ = quota.enter_context(accounts.claim_group_selection("units", moves.GroupLockHolder.QUOTA_CHECK))
+
+            def release_quota(_interval: float) -> None:
+                self.assertEqual(stored_group_labels(path)["units"], "claude1")
+                first_lock = moves.store_file().parent / "move-showrunners.lock"
+                self.assertEqual(file_lock.probe_existing_exclusive(first_lock), file_lock.LockAvailability.AVAILABLE)
+                quota.close()
+
+            with (self.mac_swap_peer(), patch.object(accounts, "time", MagicMock(wraps=time, sleep=release_quota)),
+                  patch.object(role_map, "read_authoritative_role_map", new=read_authority),
+                  patch.object(accounts, "group_move_members", return_value=accounts.GroupMoveMembers((), (), False, frozenset())),
+                  patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+                code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual(code, 0, error)
+        self.assertEqual(error, "Swap waits for the quota check to end.\n")
+        self.assertIn("units: moved from claude1 to claude3.", output)
+
+    def test_role_swap_registers_the_second_batch_before_the_first_member_moves(self) -> None:
+        path = self.swap_accounts()
+        runner = fixture_member("showrunner", name="swap-runner")
+        unit = fixture_member("unit", name="swap-assignee", parent=runner.id)
+        stopped = Event()
+        stop_requested = accounts.group_batch_stop_requested
+
+        def check_stop(group: accounts.ClaudeGroup, batch: str, selection: str) -> bool:
+            if group == "showrunners":
+                self.assertTrue(stopped.wait(timeout=5))
+            return stop_requested(group, batch, selection)
+
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_kwargs: object
+                 ) -> tuple[stop_results.ClaudeUp, ...]:
+            self.assertEqual(ids, (unit.id,))
+            with patch.object(accounts, "_drain_stopped_batches", return_value=[]):
+                _ = accounts.stop_group_move("showrunners")
+            stopped.set()
+            self.assertEqual(stored_group_labels(path)["showrunners"], "claude3")
+            with accounts.group_member_admission(intent, intent.initial_batch):
+                pass
+            return (stop_results.ClaudeUp(ids[0], "w1:p1", target),)
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            return accounts.GroupMoveMembers((), (unit,) if group == "units" else (), False, frozenset())
+
+        with (patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "group_batch_stop_requested", new=check_stop),
+              patch.object(accounts, "move_sessions", new=move),
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual((code, output), (1, "units: moved from claude1 to claude3.\n"))
+        self.assertIn("showrunners: selected claude3. The swap target was claude1.", error)
+
+    def test_role_swap_still_runs_the_second_role_after_the_first_selection_is_restored(self) -> None:
+        _ = self.swap_accounts()
+        runner = fixture_member("showrunner", name="swap-runner")
+        unit = fixture_member("unit", name="swap-unit", parent=runner.id)
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            return accounts.GroupMoveMembers((), (unit if group == "units" else runner,), False, frozenset())
+
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_kwargs: object
+                 ) -> tuple[stop_results.ClaudeUp | accounts.SessionMoveRefused, ...]:
+            if intent.group == "units":
+                with patch.object(accounts, "_drain_stopped_batches", return_value=[]):
+                    _ = accounts.stop_group_move("units")
+                return (accounts.SessionMoveRefused(ids[0], moves.USER_STOP_REASON),)
+            with accounts.group_member_admission(intent, intent.initial_batch):
+                return (stop_results.ClaudeUp(ids[0], "w1:p1", target),)
+
+        with (patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", new=move),
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual((code, output), (1, "showrunners: moved from claude3 to claude1.\n"))
+        self.assertIn("units: selected claude1. The swap target was claude3.", error)
+        self.assertNotIn("Run agents move", error)
+
+    def test_role_swap_keeps_discovery_pending_when_the_staff_record_is_unreadable(self) -> None:
+        _ = self.swap_accounts()
+        path = moves.store_file().parent / "swap-showrunners-units.json"
+        available = accounts.LocalRoleSessions({}, {group: [] for group in accounts.CLAUDE_GROUPS}, (), (), (),
+                                              False, frozenset())
+        with (patch.object(accounts, "_read_local_role_sessions", return_value=available),
+              patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("fixture read failed")),
+              patch.object(accounts, "move_sessions") as moved):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("the staff record is unreadable", error)
+        saved = accounts._read_role_swap(path)  # pyright: ignore[reportPrivateUsage]
+        assert saved is not None
+        for leg in saved:
+            self.assertIsInstance(leg.state, accounts.SwapDiscoveryPending)
+        moved.assert_not_called()
+
+    def test_role_swap_retries_member_discovery_after_an_unreadable_registry(self) -> None:
+        _ = self.swap_accounts()
+        runner = fixture_member("showrunner", name="swap-runner")
+        unit = replace(fixture_member("unit", name="swap-assignee", parent=runner.id), home=staff.SessionHome(accounts.claude_account_dir("claude1")))
+        unreadable = True
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            rows = (unit,) if group == "units" and not unreadable else ()
+            return accounts.GroupMoveMembers((), rows, group == "units" and unreadable, frozenset())
+
+        with (patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", return_value=(stop_results.ClaudeUp(unit.id, "w1:p1", "claude3"),)) as moved,
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+            self.assertEqual((code, output), (1, "showrunners: moved from claude3 to claude1.\n"))
+            self.assertIn("the Claude session registry is unreadable", error)
+            self.assertIn("Run agents move units showrunners to retry.", error)
+            moved.assert_not_called()
+            unreadable = False
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("units: moved from claude1 to claude3.", output)
+        self.assertEqual(moved.call_count, 1)
+        self.assertEqual(moved.call_args.args[:2], ((unit.id,), "claude3"))
+        self.assertEqual(len(accounts.roles_history_file().read_text().splitlines()), 2)
+
+    def test_role_swap_restores_missing_history_before_a_retry_moves_members(self) -> None:
+        runner = fixture_member("showrunner", name="swap-runner")
+        unit = fixture_member("unit", name="swap-assignee", parent=runner.id)
+        history = accounts.roles_history_file()
+        for saved_rows in (0, 1):
+            with self.subTest(saved_rows=saved_rows):
+                path = self.swap_accounts()
+                history.unlink(missing_ok=True)
+                with (patch.object(accounts, "group_move_members", return_value=accounts.GroupMoveMembers((), (), True, frozenset())),
+                      patch.object(accounts, "move_sessions") as moved):
+                    self.assertEqual(self.run_cli("move", "units", "showrunners")[0], 1)
+                    moved.assert_not_called()
+                expected = history.read_bytes()
+                selections = path.read_bytes()
+                _ = history.write_bytes(b"".join(expected.splitlines(keepends=True)[:saved_rows]) + b"{\"at\":")
+
+                def move(ids: tuple[str, ...], target: str, **_: object) -> tuple[stop_results.ClaudeUp, ...]:
+                    self.assertEqual(history.read_bytes(), expected)
+                    return (stop_results.ClaudeUp(ids[0], "w1:p1", target),)
+
+                with (patch.object(accounts, "group_move_members", return_value=accounts.GroupMoveMembers((), (unit,), False, frozenset())),
+                      patch.object(accounts, "move_sessions", new=move),
+                      patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+                    self.assertEqual(self.run_cli("move", "units", "showrunners")[0], 0)
+                self.assertEqual(path.read_bytes(), selections)
+                self.assertEqual(history.read_bytes(), expected)
+
+    def test_role_swap_reports_a_handoff_as_active_and_swaps_back_after_it_finishes(self) -> None:
+        path = self.swap_accounts()
+        runner = replace(fixture_member("showrunner", name="swap-runner"),
+                         home=staff.SessionHome(accounts.claude_account_dir("claude3")))
+        unit = replace(fixture_member("unit", name="swap-unit", parent=runner.id),
+                       home=staff.SessionHome(accounts.claude_account_dir("claude1")))
+        batches: list[str] = []
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            return accounts.GroupMoveMembers((), (unit if group == "units" else runner,), False, frozenset())
+
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_: object
+                 ) -> tuple[stop_results.ClaudeUp | stop_results.MoveHandedOff, ...]:
+            if ids == (unit.id,) and target == "claude3":
+                batch = moves.read_tracked_move(intent.initial_batch)
+                member = moves.MoveMemberProgress(moves.MoveMember(unit.id, unit.name), moves.MoveQueued(),
+                                                  moves.MoveMemberKind.STAFF)
+                moves.write_move_progress(replace(batch, progress=replace(batch.progress, members=(member,))))
+                batches.append(intent.initial_batch)
+                return (stop_results.MoveHandedOff(unit.id),)
+            return (stop_results.ClaudeUp(ids[0], "w1:p1", target),)
+
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(unit.current_session)}),
+              patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", new=move),
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual(code, 0)
+        self.assertNotIn("retry", error)
+        self.assertNotIn("incomplete", error)
+        self.assertIn("swap-unit: moving now", output)
+        self.assertIn("units: selected claude3. The move is active.", output)
+        self.assertIn("showrunners: moved from claude3 to claude1.", output)
+        retry_path = moves.store_file().parent / "swap-showrunners-units.json"
+        self.assertTrue(retry_path.is_file())
+        with accounts.claim_group_selection("showrunners"):
+            pass
+        batch = moves.read_tracked_move(batches[0])
+        ended = datetime.now(timezone.utc)
+        completed = replace(batch.progress.members[0], state=moves.MemberMoved(ended, timedelta(seconds=1)))
+        moves.write_move_progress(replace(batch, progress=replace(batch.progress, members=(completed,)), ended=ended))
+        with (patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", new=move),
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("units: moved from claude3 to claude1.", output)
+        self.assertIn("showrunners: moved from claude1 to claude3.", output)
+        self.assertEqual(stored_group_labels(path), {"units": "claude1", "showrunners": "claude3", "producers": "claude2"})
+        self.assertEqual(len(accounts.roles_history_file().read_text().splitlines()), 4)
+        self.assertFalse(retry_path.exists())
+
+    def test_role_swap_explains_when_to_retry_a_failure_with_an_active_move(self) -> None:
+        _ = self.swap_accounts()
+        runner = fixture_member("showrunner", name="swap-runner")
+        unit = fixture_member("unit", name="swap-unit", parent=runner.id)
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            return accounts.GroupMoveMembers((), (unit if group == "units" else runner,), False, frozenset())
+
+        def move(ids: tuple[str, ...], target: str, **_: object
+                 ) -> tuple[stop_results.ResumePending | stop_results.MoveHandedOff, ...]:
+            if ids == (unit.id,):
+                return (stop_results.MoveHandedOff(unit.id),)
+            return (stop_results.ResumePending(runner.id, target, "fixture blocked the resume"),)
+
+        with (patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", new=move),
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual(code, 1)
+        self.assertIn("units: selected claude3. The move is active.", output)
+        self.assertIn("Wait for the active move to finish. Run agents move units showrunners to retry.", error)
+
+    def test_saved_swap_identifies_a_leg_without_a_batch(self) -> None:
+        _ = self.swap_accounts()
+        plan = accounts._new_role_swap("units", "showrunners", role_map.read_authoritative_role_map().groups, "fixture")  # pyright: ignore[reportPrivateUsage]
+        saved = accounts._decode_role_swap([leg.document() for leg in plan])  # pyright: ignore[reportPrivateUsage]
+        self.assertIsInstance(saved[0].batch, accounts.SwapBatchNotStarted)
+        started = accounts._next_role_swap_batch(saved[0])  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(accounts._decode_role_swap_leg(started.document()).batch,  # pyright: ignore[reportPrivateUsage]
+                         accounts.SwapBatchStarted(started.selection))
+
+    def test_mac_role_swap_checks_both_selections_after_it_loses_the_host_reply(self) -> None:
+        hold = role_map.hold_role_map_command
+        read = role_map.read_authoritative_role_map
+        for evidence, message in (("both", "Both selections remain."), ("one", "Swap unconfirmed:"),
+                                  ("unavailable", "Swap unconfirmed:")):
+            with self.subTest(evidence=evidence):
+                path = self.swap_accounts()
+                lost = False
+
+                @contextmanager
+                def drop_reply(arguments: tuple[str, ...]) -> Generator[str]:
+                    nonlocal lost
+                    with hold(arguments) as response:
+                        if response == "selected":
+                            lost = True
+                            raise OSError("SSH lost the host reply")
+                        yield response
+
+                def verify() -> accounts.RoleMap:
+                    if lost and evidence == "unavailable":
+                        raise role_map.RoleMapUnavailable("The role map host is unavailable.")
+                    observed = read()
+                    if lost and evidence == "one":
+                        observed.groups["units"] = "claude1"
+                    return observed
+
+                with (self.mac_swap_peer(),
+                      patch.object(role_map, "hold_role_map_command", new=drop_reply),
+                      patch.object(role_map, "read_authoritative_role_map", new=verify),
+                      patch.object(accounts, "move_sessions") as moved):
+                    code, output, error = self.run_cli("move", "units", "showrunners")
+                self.assertTrue(lost)
+                self.assertEqual((code, output), (1, ""))
+                self.assertIn(message, error)
+                self.assertNotIn("Swap refused", error)
+                self.assertEqual(stored_group_labels(path), {"units": "claude3", "showrunners": "claude1", "producers": "claude2"})
+                moved.assert_not_called()
+
+    def test_move_with_one_role_and_an_account_still_moves_only_that_role(self) -> None:
+        path = self.swap_accounts()
+        with patch.object(accounts, "group_move_members", return_value=accounts.GroupMoveMembers((), (), False, frozenset())):
+            self.assertEqual(self.run_cli("move", "units", "claude3"), (0, "units: no live session moves\n", ""))
+        self.assertEqual(stored_group_labels(path), {"units": "claude3", "showrunners": "claude3", "producers": "claude2"})
+        self.assertEqual(len(accounts.roles_history_file().read_text().splitlines()), 1)
 
     def test_showrunner_group_preview_names_unregistered_timers_without_configuring_or_requesting(self) -> None:
         from scripts.agents.inventory import ShowrunnerRegistration, ShowrunnerRegistrations

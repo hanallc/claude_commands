@@ -6,12 +6,14 @@ import json
 import os
 import pwd
 import re
+import select
 import shlex
 import socket
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Generator, Mapping
+import time
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -22,7 +24,7 @@ from pathlib import Path
 from typing import Literal, NotRequired, ParamSpec, TypeVar, TypedDict, cast
 
 from scripts.accounts import worker_names
-from scripts.lib import conf, limit_stops
+from scripts.lib import atomic_file, conf, limit_stops
 from scripts.lib.user_zone import user_zone
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
@@ -397,7 +399,7 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
                  record_timeout: bool = True) -> str:
     """Run an Accounts command on the other machine."""
     configured = timeout = float(conf.read("accounts").whole("role_map_timeout_seconds"))
-    command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
+    command = _role_map_command_line(arguments)
     ssh = ("ssh", "-o", "BatchMode=yes")
     stdin: _StdinOverride = {}
     with ExitStack() as channel:
@@ -423,6 +425,47 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
             raise OSError(message)
         raise RemoteCommandRefused(message)
     return result.stdout
+
+
+def _role_map_command_line(arguments: tuple[str, ...]) -> str:
+    return "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
+
+
+@contextmanager
+def hold_role_map_command(arguments: tuple[str, ...]) -> Generator[str]:
+    """Keep the host command open until the caller releases its claims."""
+    timeout = conf.read("accounts").whole("role_map_timeout_seconds")
+    command = ("ssh", "-o", "BatchMode=yes", "-T", "-S", "none", ROLE_MAP_HOST, _role_map_command_line(arguments))
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+    ) as child:
+        assert child.stdin is not None and child.stdout is not None
+        try:
+            deadline = time.monotonic() + timeout
+            output = child.stdout.fileno()
+            readable = select.poll()
+            readable.register(output, select.POLLIN)
+            response = b""
+            while b"\n" not in response:
+                if not readable.poll(max(0, deadline - time.monotonic()) * 1000):
+                    raise subprocess.TimeoutExpired(command, timeout)
+                part = os.read(output, 4096)
+                if not part:
+                    code = child.wait(timeout=max(0, deadline - time.monotonic()))
+                    _ = errors.seek(0)
+                    message = next((line.strip() for line in reversed(errors.read().decode(errors="replace").splitlines())
+                                    if line.strip()), "The role map host did not confirm the swap.")
+                    if code not in (0, 255):
+                        raise RemoteCommandRefused(message)
+                    raise OSError(message)
+                response += part
+            yield response.decode().strip()
+        finally:
+            child.stdin.close()
+            try:
+                _ = child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                child.kill()
 
 
 def _object(path: Path) -> dict[str, object]:
@@ -701,6 +744,17 @@ def _groups_lock() -> Generator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+@contextmanager
+def group_map_write_lock() -> Generator[None]:
+    """Recover swap history before a writer replaces either selection."""
+    with _groups_lock():
+        intent = _role_swap_intent()
+        if intent.exists():
+            with worker_names.roles_lock():
+                _recover_role_swap_intent(intent)
+        yield
+
+
 @dataclass(frozen=True)
 class UnrecordedSelectionSource:
     """No numbered source account is available for the selection."""
@@ -800,55 +854,166 @@ def write_role_map(
     source = named_move_source(change.role, change.cause, change.why)
     if not is_role_map_host():
         _ = forward_role_map_write(change)
-    else:
-        history = groups_file().with_name("roles.jsonl")
-        try:
-            with _groups_lock(), worker_names.roles_lock() as state:
-                path = state.file if change.role == "workers" else groups_file()
-                try:
-                    previous = path.read_text(encoding="utf-8") if path.exists() else None
-                    values = _object(path) if previous else {}
-                    _recover_locked_role_history(history)
-                    size = history.stat().st_size if history.exists() else -1
-                    if change.role == "workers":
-                        values = worker_names.configuration(values)
-                    if isinstance(source, UnrecordedSelectionSource):
-                        source = _selected_source(values, change.role, resolve_legacy_group_source)
-                    if change.role == "workers":
-                        values["workers"] = change.label
-                    else:
-                        values[change.role] = _stored_group_selection(change, source)
-                    row = _role_history_entry(change, source)
-                    try:
-                        _atomic_write(path, json.dumps(values, sort_keys=True) + "\n")
-                        history.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                        descriptor = os.open(history, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
-                        with os.fdopen(descriptor, "a", encoding="utf-8") as output:
-                            fcntl.flock(output.fileno(), fcntl.LOCK_EX)
-                            append_journal_line(output.fileno(), json.dumps(row, sort_keys=True), valid_row=lambda _row: True)
-                    except OSError:
-                        if previous is not None:
-                            _atomic_write(path, previous)
-                        else:
-                            path.unlink(missing_ok=True)
-                        if size < 0:
-                            history.unlink(missing_ok=True)
-                        elif history.exists():
-                            with history.open("r+b") as output:
-                                _ = output.truncate(size)
-                        raise
-                except (OSError, ValueError) as error:
-                    raise RoleMapWriteRefused(f"accounts: could not write {change.role} → {change.label} on {ROLE_MAP_HOST}") from error
-        except OSError as error:
-            raise RoleMapWriteRefused(f"accounts: could not write {change.role} → {change.label} on {ROLE_MAP_HOST}") from error
+        _update_command_map(((change, source),))
+        return
+    _write_role_changes((change,), f"{change.role} → {change.label}", resolve_legacy_group_source)
+
+
+def write_role_swap(changes: tuple[RoleMapChange, RoleMapChange], *,
+                    resolve_legacy_group_source: LegacyGroupSourceResolver) -> None:
+    """Write both Claude selections to the host's group map at once."""
+    first, second = changes
+    if (not is_role_map_host() or first.role == second.role
+            or first.role == "workers" or second.role == "workers"):
+        raise RoleMapWriteRefused("accounts: the role swap requires two Claude roles on the role map host")
+    _write_role_changes(changes, f"{first.role} and {second.role}", resolve_legacy_group_source)
+
+
+def recover_role_swap_history(selections: tuple[tuple[ClaudeGroup, str], tuple[ClaudeGroup, str]]) -> bool:
+    """Restore missing history for both current selections before members move."""
+    with group_map_write_lock(), worker_names.roles_lock():
+        raw_groups = _object(groups_file())
+        groups = _groups({group: raw_groups[group] for group, _ in selections if group in raw_groups}, _refuse_anomaly)
+        expected: list[RoleHistoryEntry] = []
+        for group, selection_id in selections:
+            selection = cast(str | StoredGroupSelection | None, groups.get(group))
+            if not isinstance(selection, dict) or selection["move_id"] != selection_id:
+                return False
+            if "why" not in selection or "at" not in selection:
+                raise ValueError(f"The saved swap for {group} has no reason or time.")
+            change = RoleMapChange(group, selection["label"], selection["why"], selection["at"], selection_id,
+                                   selection["cause"], selection["window"], selection.get("reset", ""))
+            expected.append(_role_history_entry(change, _numbered_source(selection.get("source_account"), group)))
+        _append_missing_role_history(expected)
+    return True
+
+
+def _role_swap_intent() -> Path:
+    return groups_file().with_name("role-swap-intent.json")
+
+
+def _recover_role_swap_intent(intent: Path) -> None:
+    raw = cast(object, json.loads(intent.read_text(encoding="utf-8")))
+    if not isinstance(raw, list) or len(cast(list[object], raw)) != 2:
+        raise ValueError("The saved role swap intent is invalid.")
+    entries: list[RoleHistoryEntry] = []
+    groups = _object(groups_file()) if groups_file().exists() else {}
+    published = True
+    for item in cast(list[object], raw):
+        if not isinstance(item, dict):
+            raise ValueError("The saved role swap intent is invalid.")
+        row = cast(dict[str, object], item)
+        group, selection_id = row.get("group"), row.get("move_id")
+        if group not in CLAUDE_GROUPS or not isinstance(selection_id, str):
+            raise ValueError("The saved role swap intent is invalid.")
+        selected = groups.get(group)
+        published &= isinstance(selected, dict) and cast(dict[str, object], selected).get("move_id") == selection_id
+        entries.append(cast(RoleHistoryEntry, cast(object, row)))
+    if published:
+        _append_missing_role_history(entries)
+    intent.unlink()
+
+
+def _append_missing_role_history(entries: list[RoleHistoryEntry]) -> None:
+    history = groups_file().with_name("roles.jsonl")
+    _recover_locked_role_history(history)
+    descriptor = os.open(history, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(descriptor, "a+b") as journal:
+        fcntl.flock(journal.fileno(), fcntl.LOCK_EX)
+        _ = journal.seek(0)
+        recorded: set[tuple[str, str]] = set()
+        for line in journal:
+            try:
+                raw = cast(object, json.loads(line))
+            except ValueError:
+                continue
+            if isinstance(raw, dict):
+                row = cast(dict[str, object], raw)
+                group, selection_id = row.get("group"), row.get("move_id")
+                if isinstance(group, str) and isinstance(selection_id, str):
+                    recorded.add((group, selection_id))
+        for entry in entries:
+            if (entry.get("group"), entry.get("move_id")) not in recorded:
+                append_journal_line(journal.fileno(), json.dumps(entry, sort_keys=True), valid_row=lambda _row: True)
+        os.fsync(journal.fileno())
+    atomic_file.sync_folder(history.parent)
+
+
+def _write_role_changes(changes: tuple[RoleMapChange, ...], description: str,
+                        resolve_legacy_group_source: LegacyGroupSourceResolver) -> None:
+    history = groups_file().with_name("roles.jsonl")
+    try:
+        with group_map_write_lock(), worker_names.roles_lock() as state:
+            workers = changes[0].role == "workers"
+            path = state.file if workers else groups_file()
+            previous = path.read_text(encoding="utf-8") if path.exists() else None
+            values = _object(path) if previous else {}
+            _recover_locked_role_history(history)
+            size = history.stat().st_size if history.exists() else -1
+            if workers:
+                values = worker_names.configuration(values)
+            resolved: list[tuple[RoleMapChange, SelectionSource]] = []
+            for change in changes:
+                source = named_move_source(change.role, change.cause, change.why)
+                if isinstance(source, UnrecordedSelectionSource):
+                    source = _selected_source(values, change.role, resolve_legacy_group_source)
+                resolved.append((change, source))
+            for change, source in resolved:
+                values[change.role] = change.label if workers else _stored_group_selection(change, source)
+            entries = [_role_history_entry(change, source) for change, source in resolved]
+            intent = _role_swap_intent() if len(changes) == 2 else None
+            if intent is not None:
+                atomic_file.write_locked_atomic(intent, json.dumps(entries), mode=0o600)
+            try:
+                document = json.dumps(values, sort_keys=True) + "\n"
+                if intent is None:
+                    _atomic_write(path, document)
+                else:
+                    atomic_file.write_locked_atomic(path, document, mode=0o600)
+                history.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                descriptor = os.open(history, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+                with os.fdopen(descriptor, "a", encoding="utf-8") as output:
+                    fcntl.flock(output.fileno(), fcntl.LOCK_EX)
+                    for row in entries:
+                        append_journal_line(output.fileno(), json.dumps(row, sort_keys=True), valid_row=lambda _row: True)
+                    if intent is not None:
+                        os.fsync(output.fileno())
+                if intent is not None:
+                    atomic_file.sync_folder(history.parent)
+            except OSError:
+                if size < 0:
+                    history.unlink(missing_ok=True)
+                elif history.exists():
+                    with history.open("r+b") as output:
+                        _ = output.truncate(size)
+                        if intent is not None:
+                            os.fsync(output.fileno())
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                elif intent is None:
+                    _atomic_write(path, previous)
+                else:
+                    atomic_file.write_locked_atomic(path, previous, mode=0o600)
+                if intent is not None:
+                    intent.unlink()
+                raise
+            if intent is not None:
+                intent.unlink()
+    except (OSError, ValueError) as error:
+        raise RoleMapWriteRefused(f"accounts: could not write {description} on {ROLE_MAP_HOST}") from error
+    _update_command_map(resolved)
+
+
+def _update_command_map(changes: Iterable[tuple[RoleMapChange, SelectionSource]]) -> None:
     scope = _command_map.get()
     if isinstance(scope, CommandRoleMap) and isinstance(scope.value, RoleMap):
         groups = scope.value.groups.copy()
         workers = scope.value.workers
-        if change.role == "workers":
-            workers = change.label
-        else:
-            groups[change.role] = _stored_group_selection(change, source)
+        for change, source in changes:
+            if change.role == "workers":
+                workers = change.label
+            else:
+                groups[change.role] = _stored_group_selection(change, source)
         scope.value = RoleMap(groups, workers, scope.value.workers_claude)
 
 
@@ -858,7 +1023,7 @@ def _write_workers_claude_route(change: WorkersClaudeRouteChange) -> None:
         if not is_role_map_host():
             _ = ssh_role_map(("role-map-write", json.dumps(_change_document(change), sort_keys=True)))
         else:
-            with _groups_lock(), worker_names.roles_lock() as state:
+            with group_map_write_lock(), worker_names.roles_lock() as state:
                 path = state.file
                 stored = _object(path) if path.exists() else {}
                 values = worker_names.configuration(stored)
