@@ -191,6 +191,21 @@ class RunTokenScriptTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(log.read_text(), f"none --start-server\n{TOKEN} rustc -V\n")
 
+    def test_the_sccache_wrapper_refuses_when_no_server_starts(self) -> None:
+        log = self.root / "calls"
+        sccache = self.root / "nix/bin/sccache"
+        sccache.parent.mkdir(parents=True)
+        _ = sccache.write_text(f'#!/bin/sh\nprintf "%s %s\\n" "${{MAC_RUN_TOKEN-none}}" "$*" >> {log}\n'
+                               + 'case "$1" in --start-server|--show-stats) exit 2 ;; esac\n')
+        sccache.chmod(0o700)
+        wrapper = Path(__file__).with_name("run_token_bin") / "sccache"
+        result = subprocess.run([str(wrapper), "rustc", "-V"], env={"PATH": f"{wrapper.parent}:{sccache.parent}:/usr/bin:/bin",
+                                "HOME": str(self.root), "MAC_RUN_TOKEN": TOKEN}, capture_output=True, text=True,
+                                timeout=10, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no sccache server runs", result.stderr)
+        self.assertEqual(log.read_text(), "none --start-server\nnone --show-stats\n")
+
     def test_the_sccache_wrapper_names_a_missing_sccache(self) -> None:
         wrapper = Path(__file__).with_name("run_token_bin") / "sccache"
         result = subprocess.run([str(wrapper), "rustc"], env={"PATH": f"{wrapper.parent}:/usr/bin:/bin"},
@@ -201,17 +216,17 @@ class RunTokenScriptTests(unittest.TestCase):
     def test_the_mac_cleanup_names_each_leftover_it_does_not_signal(self) -> None:
         signal_mode = offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
         script = offload.leftover_check_script(self.repository, "mac", mode=signal_mode, identity=IDENTITY)
-        self.assertIn(offload.LIST_UNSIGNALED, script)
-        self.assertLess(script.index(offload.LIST_UNSIGNALED), script.index(offload.COUNT_LEFTOVERS))
+        self.assertIn(offload.LIST_UNENDED, script)
+        self.assertLess(script.index(offload.LIST_UNENDED), script.index(offload.COUNT_LEFTOVERS))
         observed = offload.leftover_check_script(self.repository, "mac", mode=offload.LeftoverCheckMode.OBSERVE)
-        self.assertNotIn(offload.LIST_UNSIGNALED, observed)
+        self.assertNotIn(offload.LIST_UNENDED, observed)
         sleeper = subprocess.Popen(["sleep", "30"])
         self.addCleanup(sleeper.wait)
         self.addCleanup(sleeper.kill)
-        listed = subprocess.run(["/bin/sh", "-c", f"leftover_pids='{sleeper.pid}\n'\n{offload.LIST_UNSIGNALED}"],
+        listed = subprocess.run(["/bin/sh", "-c", f"leftover_pids='{sleeper.pid}\n'\n{offload.LIST_UNENDED}"],
                                 capture_output=True, text=True, timeout=10, check=False)
         self.assertEqual(listed.returncode, 0)
-        self.assertRegex(listed.stdout, rf"^leftover_unsignaled pid={sleeper.pid} command=\S*sleep 30\n$")
+        self.assertRegex(listed.stdout, rf"^leftover_unended pid={sleeper.pid} command=\S*sleep 30\n$")
 
     def test_a_mac_signal_goes_only_through_the_run_token(self) -> None:
         signal_mode = offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
@@ -232,6 +247,7 @@ class LeftoverAlertTests(unittest.TestCase):
     root: Path = Path()
     folder: Path = Path()
     sent: list[tuple[str, str, str]] = []
+    limits: list[float | None] = []
     failure: str = ""
 
     @override
@@ -239,43 +255,59 @@ class LeftoverAlertTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(self.root))))
         self.sent = []
+        self.limits = []
         _ = cast(object, self.enterContext(mock.patch.object(leftover_alert, "send_message", new=self.record)))
         holder = duty_alert.Recipient(staff.StaffId("holder"))
         _ = cast(object, self.enterContext(mock.patch.object(duty_alert, "recipient", return_value=holder)))
         self.folder = self.root / "state"
 
-    def record(self, address: str, sender: str, message: str) -> None:
+    def record(self, address: str, sender: str, message: str, *, timeout: float | None = None) -> None:
+        self.limits.append(timeout)
         if self.failure:
             raise RuntimeError(self.failure)
         self.sent.append((address, sender, message))
 
     def test_one_set_of_leftovers_sends_one_alert_to_the_duty_holder(self) -> None:
-        lines = ("leftover_unsignaled pid=41 command=sleep 30", "leftover_unsignaled pid=42 command=cargo test")
-        leftover_alert.notify(self.folder, "mac", lines)
-        leftover_alert.notify(self.folder, "mac", tuple(reversed(lines)))
+        lines = ("leftover_unended pid=41 command=sleep 30", "leftover_unended pid=42 command=cargo test")
+        leftover_alert.notify(self.folder, "mac", lines, 5.0)
+        leftover_alert.notify(self.folder, "mac", tuple(reversed(lines)), 5.0)
         self.assertEqual(len(self.sent), 1)
         address, sender, message = self.sent[0]
         self.assertEqual((address, sender), ("staff:holder", "leftover_alert"))
-        self.assertIn("End each one by hand.", message)
+        self.assertIn("end it by hand.", message)
         self.assertTrue(message.endswith("\n".join(lines)))
-        leftover_alert.notify(self.folder, "mac", lines[:1])
+        leftover_alert.notify(self.folder, "mac", lines[:1], 5.0)
         self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.limits, [5.0, 5.0])
+
+    def test_no_time_left_sends_nothing_and_a_slow_send_stops_at_the_limit(self) -> None:
+        line = ("leftover_unended pid=41 command=sleep 30",)
+        error = StringIO()
+        with mock.patch("sys.stderr", error):
+            leftover_alert.notify(self.folder, "mac", line, 0.0)
+        self.assertEqual(self.limits, [])
+        self.assertEqual(error.getvalue(), "mac_test leftover alert: no time is left to send the alert\n")
+        with mock.patch.object(leftover_alert, "send_message", side_effect=subprocess.TimeoutExpired("send.py", 0.5)):
+            with mock.patch("sys.stderr", StringIO()) as slow:
+                leftover_alert.notify(self.folder, "mac", line, 0.5)
+        self.assertIn("timed out after 0.5 seconds", slow.getvalue())
+        self.assertFalse((self.folder / leftover_alert.STATE_NAME).exists())
 
     def test_a_switched_off_alert_or_no_leftover_sends_nothing(self) -> None:
-        leftover_alert.notify(self.folder, "mac", ())
+        leftover_alert.notify(self.folder, "mac", (), 5.0)
         with mock.patch.object(switch, "allowed", return_value=False):
-            leftover_alert.notify(self.folder, "mac", ("leftover_unsignaled pid=41 command=sleep 30",))
+            leftover_alert.notify(self.folder, "mac", ("leftover_unended pid=41 command=sleep 30",), 5.0)
         self.assertEqual(self.sent, [])
 
     def test_a_failed_send_prints_and_sends_again_at_the_next_check(self) -> None:
         self.failure = "delivery failed"
-        line = ("leftover_unsignaled pid=41 command=sleep 30",)
+        line = ("leftover_unended pid=41 command=sleep 30",)
         error = StringIO()
         with mock.patch("sys.stderr", error):
-            leftover_alert.notify(self.folder, "mac", line)
+            leftover_alert.notify(self.folder, "mac", line, 5.0)
         self.assertEqual(error.getvalue(), "mac_test leftover alert: delivery failed\n")
         self.failure = ""
-        leftover_alert.notify(self.folder, "mac", line)
+        leftover_alert.notify(self.folder, "mac", line, 5.0)
         self.assertEqual(len(self.sent), 1)
 
 if __name__ == "__main__":

@@ -4312,12 +4312,13 @@ def recover_fixed_offload_folder(record: SavedOffloadFolder, checks: str, *,
 
 SELECT_LEFTOVERS = 'leftover_pids=$(select_leftovers) || exit "$?"\n'
 # A Mac leftover with no run token gets no signal: it can be a command of the user.
+# A token process can also outlive TERM and KILL. The run log names each leftover that did not end.
 # The run log names each one, so a person can end it.
-UNSIGNALED_PREFIX = "leftover_unsignaled "
-LIST_UNSIGNALED = r'''printf '%s\n' "$leftover_pids" | while IFS= read -r leftover_pid; do
+UNENDED_PREFIX = "leftover_unended "
+LIST_UNENDED = r'''printf '%s\n' "$leftover_pids" | while IFS= read -r leftover_pid; do
     [ -n "$leftover_pid" ] || continue
     leftover_command=$(ps -o command= -p "$leftover_pid" 2>/dev/null | cut -c1-200)
-    printf 'leftover_unsignaled pid=%s command=%s\n' "$leftover_pid" "$leftover_command"
+    printf 'leftover_unended pid=%s command=%s\n' "$leftover_pid" "$leftover_command"
 done
 '''
 COUNT_LEFTOVERS = r'''leftover_count=$(printf '%s\n' "$leftover_pids" | awk 'NF { count++ } END { print count+0 }') || exit 1
@@ -4394,7 +4395,7 @@ except OSError as error:
         checks += r'''leftover_pids=$(printf '%s\n%s\n' "$leftover_pids" "$fence_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }') || exit 1
 '''
     if mac_signal:
-        checks += LIST_UNSIGNALED
+        checks += LIST_UNENDED
     checks += COUNT_LEFTOVERS
     if (mode is LeftoverCheckMode.OBSERVE_RESTARTED_MIRROR
             and target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform)):
@@ -4487,14 +4488,17 @@ def read_leftovers(config: SshConnectionSettings, host: str, script: str,
     ledger = transfer_bytes.active_transfers.get()
     if isinstance(ledger, transfer_bytes.TransferLedger):
         ledger.observe("ssh_cleanup", [*prefix, script], result.stdout, result.stderr)
-    # The run log keeps each process that a Mac cleanup ended, and each one it left with no signal.
+    # The run log keeps each process that a Mac cleanup ended, and each one that did not end.
     for line in result.stdout.splitlines():
-        if line.startswith((run_token.KILLED_PREFIX, UNSIGNALED_PREFIX)):
+        if line.startswith((run_token.KILLED_PREFIX, UNENDED_PREFIX)):
             print(f"mac_test: {line}", file=sys.stderr, flush=True)
-    # A person must end each unsignaled leftover, so the duty holder gets one alert for them.
-    unsignaled = tuple(line for line in result.stdout.splitlines() if line.startswith(UNSIGNALED_PREFIX))
-    if unsignaled:
-        leftover_alert.notify(eligibility.ssh_target_state_directory(target or "mac"), host, unsignaled)
+    # A person must end each leftover that did not end, so the duty holder gets one alert for them.
+    unended = tuple(line for line in result.stdout.splitlines() if line.startswith(UNENDED_PREFIX))
+    if unended:
+        # A claim release sends in the time left before its deadline.
+        send_limit = (release_deadline.remaining() if isinstance(release_deadline, ClaimReleaseDeadline)
+                      else config.leftover_timeout_s)
+        leftover_alert.notify(eligibility.ssh_target_state_directory(target or "mac"), host, unended, send_limit)
     if isinstance(result, mac_transport.MacCommandExited):
         status = result.status
         answer = parse_leftover_count(result.output)

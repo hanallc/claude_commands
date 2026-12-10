@@ -236,7 +236,7 @@ SECTIONS: tuple[Section, ...] = (
               "/etc/nixos/modules/linux/gpu-watch.nix"),
         Alert(8, "Setup check", "A setup step nix cannot declare fails", _fixed("Every 24 h · Mac 8 h"), "Desktop",
               _fixed("When the list changes"), "Check passes", "/etc/nixos/modules/common/setup-check.nix"),
-        Alert(71, "Mac leftovers", "A Mac cleanup leaves processes with no run token and no signal", NONE,
+        Alert(71, "Mac leftovers", "A Mac cleanup leaves processes that did not end", NONE,
               LINUX_ALIAS, _fixed("Once per set of processes"), "A person ends them",
               "scripts/mac_test/leftover_alert.py"),
         Alert(9, "Mac battery", "No alert exists", NONE, "—", NONE, "—", "—",

@@ -16,9 +16,9 @@ from scripts.message import send_result, session_send
 from scripts.production import duty_alert, staff
 
 
-def send_message(recipient: str, sender: str, message: str) -> None:
-    """Accept delivered messages and messages kept in the sender's queue."""
-    outcome, error = message_outcome(recipient, sender, message)
+def send_message(recipient: str, sender: str, message: str, *, timeout: float | None = None) -> None:
+    """Accept delivered messages and messages kept in the sender's queue. A time limit raises TimeoutExpired."""
+    outcome, error = message_outcome(recipient, sender, message, timeout=timeout)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
         match outcome.header.outcome:
             case "sent" | "queued" | "kept":
@@ -30,11 +30,11 @@ def send_message(recipient: str, sender: str, message: str) -> None:
     raise RuntimeError(error)
 
 
-def message_outcome(recipient: str, sender: str, message: str, *options: str
+def message_outcome(recipient: str, sender: str, message: str, *options: str, timeout: float | None = None
                     ) -> tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, str]:
     """Return the confirmed transport result and its diagnostic."""
     result = subprocess.run(session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *options),
-                            capture_output=True, text=True, check=False)
+                            capture_output=True, text=True, check=False, timeout=timeout)
     error = (result.stderr or result.stdout).strip() or "message delivery failed"
     if result.returncode == send_result.EXIT["refused"] and not result.stdout.strip():
         # send.py refuses a usage or roster fault on stderr alone, before transport.

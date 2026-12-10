@@ -18,8 +18,13 @@ if [ -z "$real" ]; then
     exit 127
 fi
 # Start the shared server with no run token, so a run's cleanup never ends it.
-# The start fails at once when the server already runs.
-/usr/bin/env -u MAC_RUN_TOKEN "$real" --start-server >/dev/null 2>&1
+# The start fails at once when the server already runs. With no server, the client
+# would start one with the token, so a failed start needs a server that answers.
+if ! /usr/bin/env -u MAC_RUN_TOKEN "$real" --start-server >/dev/null 2>&1 &&
+    ! /usr/bin/env -u MAC_RUN_TOKEN "$real" --show-stats >/dev/null 2>&1; then
+    echo "run_token_bin/sccache: no sccache server runs, and $real --start-server failed" >&2
+    exit 1
+fi
 # The client keeps the token. The server gives each compile the client's environment,
 # so a hung compiler of the run carries the token and the cleanup ends it.
 exec "$real" "$@"

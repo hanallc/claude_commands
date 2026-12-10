@@ -680,11 +680,12 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   It stays in the count, so the claim stays until that command ends.
   A cleanup with no claim identity sends no signal.
   The cleanup prints `leftover_killed pid=<pid> command=<first 200 characters>` for each process that ended after a signal.
-  It prints `leftover_unsignaled pid=<pid> command=<first 200 characters>` for each counted process that it did not signal.
+  It prints `leftover_unended pid=<pid> command=<first 200 characters>` for each counted process that did not end: a process with no run token, which gets no signal, or a token process that outlived TERM and KILL.
   The runner copies each such line to its error output with the `mac_test:` prefix.
-  For `leftover_unsignaled` lines, `scripts/mac_test/leftover_alert.py` sends one alert to the `unrouted-alerts` duty holder, so a person ends those processes.
+  For `leftover_unended` lines, `scripts/mac_test/leftover_alert.py` sends one alert to the `unrouted-alerts` duty holder, so a person ends those processes.
   It sends one alert for each set of PIDs on a host; a repeated check of the same set sends no second alert.
   The alert is row 71, "Mac leftovers", on the Alerts page. A failed send prints a line and tries again at the next check.
+  The send uses the time limit of its check. A claim release gives the time left before its deadline, and with no time left it sends nothing.
   The cleanup SSH call uses `leftover_timeout_s` from `OffloadConfig`.
   The runner closes descriptor 8 and settles the fence in the command's SSH session.
   Each routed Mac command uses that limit from the time it receives the verdict.

@@ -3532,6 +3532,8 @@ select.select([], [], [], 2)
         self.write_executable(selectors / "pgrep", "raise SystemExit(1)\n")
         self.write_executable(selectors / "lsof", f"print('p41\\nn/home/fixture/{FIXTURE_MIRROR_ROOT}/old-mirror')\n")
         self.write_executable(selectors / "sleep", "raise SystemExit(0)\n")
+        # The fixture names the leftover command, so the test reads no live process.
+        self.write_executable(selectors / "ps", "print('fixture-leftover --run')\n")
         self.fixture["selector_shell"] = "sh"
         self.sync_fixture()
         result = self.command(repository=missing, subprocess_cli=True, assigned_adapter=True, settings=Path(settings), runner_options=(
@@ -3556,9 +3558,9 @@ select.select([], [], [], 2)
         self.assertEqual(adopted["remote_host"], retained["remote_host"])
         script = cleanup["args"][-1]
         self.assertNotIn("kill ", script)
-        # The leftover carries no run token, so the cleanup names it and sends it no signal.
+        # The leftover carries no run token, so it gets no signal, and the cleanup names it.
         self.assertEqual((self.stub_directory / "selector-answer").read_text().splitlines(),
-                         ["leftover_unsignaled pid=41 command=[idle_inject/4]", "leftovers=1", "rc=0"])
+                         ["leftover_unended pid=41 command=fixture-leftover --run", "leftovers=1", "rc=0"])
 
     def test_claim_stub_preserves_the_host_and_worktree_during_cleanup_handoff(self) -> None:
         kept = self.write_kept_claim(legacy=True)
