@@ -1103,7 +1103,7 @@ A first-step handoff ends its grant with `HandOff` and outcome `handed_off`. It 
 A normal end uses `StepEnd`. An exit before a positive sample records `NoPositiveSample`.
 The saved finalization intent retains the facts for the end event across retries.
 The event identity prevents a retry from publishing the same end twice.
-The service saves pending admissions, cancellations, and head passes with each durable state transition.
+The service saves pending admission and cancellation facts with each durable state transition.
 One lifecycle outbox publishes these facts after the state write and during restart.
 Reservation removal and removal of its non-token place use the same state write.
 
@@ -2989,9 +2989,13 @@ The report excludes older sessions because the staff record retains only current
 
 The landing test mark changes only two records:
 1. The queue row has the job `test-landing`. The Builds page shows it as `test landing` (`names.test_landing` and `about.test_landing` in `config/build_steps.conf`).
-2. The `admitted`, `left` and `ended` queue events have `landing_merge: true`.
+2. The `admitted`, `left`, `ended` and `token_gap` queue events have `landing_merge: true`.
 
-The mark gives no queue priority, no reservation and no target.
+The mark gives no queue priority, no reservation and no target. A landing test takes and gives a held place like each other test run.
+
+The check costs time in the service loop. Each new gate request reads its process lineage and the land records.
+On each pass, each waiting landing test reads its land process again, and with a live land, the staff record.
+Measured on natedev on 2026-12-10: 10 waiting gates cost about 2.9 ms for the process and land reads, and about 1.8 ms more for 10 staff reads with a live land.
 A landing test goes through placement like each other gate run.
 
 ### Mac disk floor

@@ -1921,7 +1921,8 @@ class QueueInputs:
 
 
 # The test jobs take each other's place (rules 13 and 20); every other job matches on its exact name.
-TEST_JOB_FAMILY = frozenset({"test-affected", "test-modules", "test-all", "verify-test"})
+# A landing test is a test run: its mark changes the label, not the place.
+TEST_JOB_FAMILY = frozenset({"test-affected", "test-modules", "test-all", "test-landing", "verify-test"})
 
 
 def run_job_name(job: StepJob | GateJobNotRecorded, verify: VerifyStep) -> str:
