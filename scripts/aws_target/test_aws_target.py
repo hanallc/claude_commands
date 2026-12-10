@@ -781,7 +781,7 @@ class QuotaHistoryFailureTests(unittest.TestCase):
 
 class AccountRefreshServiceTests(AwsSettingsFixture):
     def tick_times(self, *, enabled: bool, enable_after: int | None = None,
-                   disable_in_first_tick: bool = False) -> list[float]:
+                   disable_in_first_tick: bool = False, enable_in_first_tick: bool = False) -> list[float]:
         self.configure_targets(f'enabled.claude-aws={"on" if enabled else "off"}\nenabled.hana-gpu=off')
         elapsed = 0.0
         ticks: list[float] = []
@@ -800,6 +800,8 @@ class AccountRefreshServiceTests(AwsSettingsFixture):
             self.assertTrue(text)
             if disable_in_first_tick and not ticks:
                 self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=off')
+            if enable_in_first_tick and not ticks:
+                self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=on')
             ticks.append(elapsed)
             return subprocess.CompletedProcess(arguments, 0, '', '')
 
@@ -837,6 +839,9 @@ class AccountRefreshServiceTests(AwsSettingsFixture):
         for second in (1, 4):
             with self.subTest(second=second):
                 self.assertEqual(self.tick_times(enabled=False, enable_after=second), [0, second])
+
+    def test_service_starts_the_next_tick_at_once_when_aws_turns_on_during_a_tick(self) -> None:
+        self.assertEqual(self.tick_times(enabled=False, enable_in_first_tick=True), [0, 0])
 
     def test_service_waits_the_full_interval_when_the_switch_stays_the_same(self) -> None:
         for enabled in (False, True):

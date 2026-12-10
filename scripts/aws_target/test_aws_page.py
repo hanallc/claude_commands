@@ -27,6 +27,7 @@ from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
 from scripts.lib import conf, conf_reads
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.review_links import page_frame, record_table
 from scripts.review_links.browser_test_support import Chrome, chrome_page_dom
 
@@ -293,7 +294,7 @@ class AwsImageStorageTests(PageCostFixture):
         page_folder = self.root / 'page'
         notices: list[tuple[str, str]] = []
 
-        def send(key: str, message: str, _timeout: float) -> bool:
+        def send(key: str, message: str, _settings: conf.ConfigRead) -> bool:
             notices.append((key, message))
             return True
 
@@ -317,6 +318,41 @@ class AwsImageStorageTests(PageCostFixture):
             _ = aws_page.publish(self.state, now + 3, page_folder, settings_path=self.settings, image_api=restarted)
             _ = aws_page.publish(self.state, now + 4, page_folder, settings_path=self.settings, image_api=restarted)
         self.assertEqual(notices[1:], [(key + ':clear', 'Image storage read in us-east-2 works again.')])
+
+    def test_an_outage_in_all_eleven_regions_sends_one_notice_and_one_recovery(self) -> None:
+        regions = ('us-east-2', 'us-west-2', 'eu-north-1', 'eu-south-2', 'us-east-1', 'us-west-1',
+                   'eu-south-1', 'eu-west-1', 'eu-west-2', 'eu-west-3', 'eu-central-1')
+        failing: set[str] = set(regions)
+        now, api, _ = self.fixture_images(failing_regions=failing)
+        self.configure_gate('spot_candidate_regions=' + ' '.join(regions))
+        folder = self.root / 'page'
+        notices: list[str] = []
+
+        def send(_key: str, message: str, _settings: conf.ConfigRead) -> bool:
+            with exclusive(folder / '.aws-page.lock', wait=False) as access:
+                self.assertIs(access, LockResult.ACQUIRED)
+            notices.append(message)
+            return True
+
+        def publish(at: int, *, force: bool = False) -> None:
+            _ = aws_page.publish(self.state, at, folder, settings_path=self.settings,
+                                 image_api=api, force_image_read=force)
+
+        with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
+            publish(now)
+            publish(now + 1)
+            self.assertEqual(len(notices), 1)
+            failing.clear()
+            publish(now + 2, force=True)
+            self.assertEqual(len(notices), 1)
+            publish(now + 3)
+            publish(now + 4)
+
+        failure, recovery = (notice.splitlines() for notice in notices)
+        self.assertEqual(failure[0], '11 AWS page reads failed.')
+        self.assertCountEqual(failure[1:], [f'Image storage read in {region} failed: other.' for region in regions])
+        self.assertEqual(recovery[0], '11 AWS page reads work again.')
+        self.assertCountEqual(recovery[1:], [f'Image storage read in {region} works again.' for region in regions])
 
     def test_image_costs_use_the_same_cents_for_each_period(self) -> None:
         _, api, _ = self.fixture_images(failing_regions=set())
@@ -1484,14 +1520,15 @@ class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
         recovered = ledger.SpotPlacementSample(replace(request, regions=regions[::-1]), 102, ())
         notices: list[tuple[str, str]] = []
 
-        def send(key: str, message: str, _timeout: float) -> bool:
+        def send(key: str, message: str, _settings: conf.ConfigRead) -> bool:
             notices.append((key, message))
             return True
 
         def publish_reads(readings: tuple[ledger.SpotPlacementReading, ...]) -> None:
             observed_reads: dict[str, str | None] = {}
             _ = aws_page.placement_score_table(regions, readings, 102, observed_reads=observed_reads)
-            aws_reads.update(self.state, observed_reads, 1)
+            aws_reads.record(self.state, observed_reads)
+            aws_reads.deliver(self.state, conf.read(self.settings))
 
         with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
             publish_reads((failed,))

@@ -1077,13 +1077,17 @@ def serve(settings_path: Path, directory: Path, *,
             print('aws_target: the installed code changed; exiting so systemd restarts the service', file=sys.stderr)
             return 1
         settings = conf.read(settings_path)
+        was_on = refresh_switch_on()
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
                 '--directory', str(directory)], timeout=settings.whole('account_refresh_timeout_seconds'),
                 check=False, text=True)
         except (OSError, subprocess.SubprocessError) as error:
             print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
-        was_on = refresh_switch_on()
+        is_on = refresh_switch_on()
+        if is_on and not was_on:
+            continue
+        was_on = is_on
         for _second in range(settings.whole('account_refresh_interval_seconds')):
             pause(1)
             is_on = refresh_switch_on()

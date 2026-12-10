@@ -1169,11 +1169,22 @@ def image_storage(directory: Path, now: int, regions: tuple[str, ...], configura
     return _image_storage_data(directory, at, now, scopes, readings)
 
 
-def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | None = None,
+def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Path | None = None,
             image_api: AwsCli | None = None, force_image_read: bool = False) -> Path:
     """Write the page with the tables of the local snapshot and run ledger."""
-    started = time.perf_counter()
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
+    folder.mkdir(parents=True, exist_ok=True)
+    with exclusive(folder / '.aws-page.lock'):
+        at = int(time.time()) if now is None else now
+        page_path = _publish(directory, at, folder, configuration, settings_path, image_api, force_image_read)
+    if image_api is not None and not force_image_read:
+        aws_reads.deliver(directory, configuration)
+    return page_path
+
+
+def _publish(directory: Path, now: int, folder: Path, configuration: conf.ConfigRead, settings_path: Path | None,
+             image_api: AwsCli | None, force_image_read: bool) -> Path:
+    started = time.perf_counter()
     today = datetime.fromtimestamp(now, UTC).date().isoformat()
     source = settings_path or conf.path('aws_target')
     read = aws_spend.read_spend(source, directory, now, today)
@@ -1224,13 +1235,9 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
             .replace('__AWS_GATE_TIME_DATA__', json.dumps(gate_time_data).replace('</', '<\\/'), 1)
             .replace('__AWS_QUOTA_REQUESTS__', requests, 1))
     page_path = folder / PAGE_NAME
-    folder.mkdir(parents=True, exist_ok=True)
     write_text_atomic(page_path, page, new_file_mode=0o644)
     if observed_reads is not None:
-        try:
-            aws_reads.update(directory, observed_reads, configuration.whole('notification_timeout_s'))
-        except conf.Unusable as error:
-            print(f'aws_page: cannot send AWS read notices: {error}', file=sys.stderr)
+        aws_reads.record(directory, observed_reads)
     return page_path
 
 
@@ -1239,13 +1246,11 @@ def publish_configured(*, force_image_read: bool = False) -> int:
     from scripts.build_targets.target_config import ssh_target_state_directory
 
     folder = output_folder()
-    folder.mkdir(parents=True, exist_ok=True)
     settings_path = conf.path('aws_target')
     api = aws_target.scaler_snapshot_api(conf.read(settings_path), admin_secrets.credentials_file(),
                                          execute_command, single_attempt=True)
-    with exclusive(folder / '.aws-page.lock'):
-        _ = publish(ssh_target_state_directory('aws'), int(time.time()), folder, settings_path=settings_path,
-                    image_api=api, force_image_read=force_image_read)
+    _ = publish(ssh_target_state_directory('aws'), None, folder, settings_path=settings_path,
+                image_api=api, force_image_read=force_image_read)
     return 0
 
 

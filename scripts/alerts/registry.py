@@ -359,8 +359,9 @@ SECTIONS: tuple[Section, ...] = (
               (_seconds("aws_target", "cpu_gate_image_check_interval_s", "Check every "),), "bob",
               (_seconds("aws_target", "cpu_gate_image_alert_repeat_s", "Every "),),
               "All gate regions have current images", "scripts/aws_target/aws_target.py"),
-        Alert(69, "AWS page read failed", "An AWS read on the page fails", NONE, "bob",
-              _fixed("Once per outage"), "Next good read", "scripts/alerts/aws_reads.py"),
+        Alert(69, "AWS page read failed", "An AWS read on the page fails", NONE,
+              DutyRoute("aws_target", "notification_recipient"), _fixed("One group per publish"), "Next good read",
+              "scripts/alerts/aws_reads.py"),
     )),
     Section("Accounts and keys", (
         Alert(29, "Low quota", "An account is near its limit", (Setting("showrunners", "threshold_percent", Unit.PERCENT),),
