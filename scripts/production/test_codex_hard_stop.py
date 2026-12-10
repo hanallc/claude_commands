@@ -35,8 +35,10 @@ def _mac_codex_shutdown_settings(root: Path, claim_check_seconds: float = 0.25) 
     path = root / "shutdown.conf"
     _ = path.write_text(f"""# whole: 1..
 kill_grace_seconds=2
-# range: 5e-324..
+# range: 0.01..5
 mac.codex_claim_check_seconds={claim_check_seconds}
+# range: 1..
+moves.admitted_claim_lease_seconds=30
 """)
     return conf.read(path)
 
@@ -93,7 +95,9 @@ class CodexHardStopTests(unittest.TestCase):
               mock.patch.object(codex_hard_stop, "leader_session", side_effect=[
                   codex_hard_stop.RecordedCodexSession("open"), codex_hard_stop.RecordedCodexSession("claimed")
               ]) as identity,
-              mock.patch.object(moves, "has_native_group_claim", side_effect=[False, True, True, False]) as claim):
+              mock.patch.object(moves, "native_group_claim_lease", side_effect=[
+                  moves.NoAdmittedMemberMove.NONE, moves.AdmittedMoveClaimLease(time.time() + 60)
+              ]) as claim):
             plan = prepare(home, "codex", processes, signals.append)
             report = send(plan.processes, plan.signal, codex_hard_stop.StopWithoutCleanup.REQUESTED,
                           codex_hard_stop.StopWithoutCleanup.REQUESTED)
@@ -127,6 +131,39 @@ class CodexHardStopTests(unittest.TestCase):
         self.assertEqual(signals, [processes[1]])
         self.assertEqual(report.killed, (42,))
         self.assertEqual(report.failures, (codex_hard_stop.ProcessStopFailure(41, "cannot kill process: invalid claim"),))
+
+    def test_linux_codex_stop_sends_the_signal_when_a_claim_expires(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        shutdown = _mac_codex_shutdown_settings(root)
+        leader = ProcessLifetime(41, "fixture-start")
+        process = codex_hard_stop.AccountStopProcess(
+            codex_hard_stop.AccountProcess(leader, "/opt/codex", ("codex",)), leader)
+        prepare = codex_hard_stop._owner_stop_signal  # pyright: ignore[reportPrivateUsage]
+        send = codex_hard_stop._signal_matches  # pyright: ignore[reportPrivateUsage]
+        stamp = 1_800_000_000
+        for retained in (False, True):
+            identity = self._move_claim(retain=retained, machine="natedev")
+            claim_file, = moves.member_move_claim_folder().glob("native-*")
+            os.utime(claim_file, (stamp, stamp))
+            recovery = frozenset[ProcessLifetime]() if retained else frozenset({leader})
+            for age, expected in ((30, ()), (31, (41,))):
+                with (self.subTest(retained=retained, age=age),
+                      mock.patch.object(time, "time", return_value=stamp + age),
+                      mock.patch.object(conf, "read", return_value=shutdown),
+                      mock.patch.object(staff, "require_current_owner"),
+                      mock.patch.object(staff, "worktree_host", return_value="natedev"),
+                      mock.patch.object(remote, "local_machine", return_value="natedev"),
+                      mock.patch.object(codex_hard_stop, "leader_session",
+                                        return_value=codex_hard_stop.RecordedCodexSession(identity)),
+                      mock.patch.object(accounts, "try_quota_member_move", return_value=False),
+                      mock.patch.object(accounts, "quota_stop_account", return_value="codex1")):
+                    signals: list[codex_hard_stop.AccountStopProcess] = []
+                    plan = prepare(Path("/fixture/.codex1"), "codex", (process,), signals.append, recovery=recovery)
+                    self.assertEqual(plan.processes, (process,))
+                    report = send(plan.processes, plan.signal, codex_hard_stop.StopWithoutCleanup.REQUESTED,
+                                  codex_hard_stop.StopWithoutCleanup.REQUESTED)
+                    self.assertEqual(tuple(item.member.lifetime.pid for item in signals), expected)
+                    self.assertEqual(report.killed, expected)
 
     def test_claude_stop_ignores_an_unreadable_process_with_an_unrelated_command(self) -> None:
         root = self.enterContext(isolated_hard_stop())
@@ -652,11 +689,11 @@ class CodexHardStopTests(unittest.TestCase):
             report = codex_hard_stop.run_mac_codex_stop(request, stdin)
         return report, tuple(signals)
 
-    def _mac_claim(self, *, pending: bool = False, retain: bool = False) -> str:
+    def _move_claim(self, *, pending: bool = False, retain: bool = False, machine: str = "mac") -> str:
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
         member = staff.StaffId("01a145de-ed00-7000-8000-000000000002")
-        row = staff.StaffRow(member, "producer", "fixture-producer", staff.STAFF_ROOT,
-                             current_session=identity, ownership=staff.RecordedOwnership(1, "codex", "mac"))
+        row = staff.StaffRow(member, "producer", "i1716-fixture-producer", staff.STAFF_ROOT,
+                             current_session=identity, ownership=staff.RecordedOwnership(1, "codex", machine))
         request = moves.MemberMoveRequest("fixture", "revision", "codex2",
                                         moves.NativeGroupMove(member, identity) if retain else moves.ProfileFamilyMove.SWITCH)
         claims = (moves.MemberMoveClaims(1, pending=request) if pending else
@@ -667,8 +704,26 @@ class CodexHardStopTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(staff, "local_snapshot", return_value=snapshot))
         return identity
 
+    def test_mac_codex_stop_sends_the_signal_when_a_claim_expires(self) -> None:
+        stamp = 1_800_000_000
+        for retained in (False, True):
+            identity = self._move_claim(retain=retained)
+            claim_file, = moves.member_move_claim_folder().glob("native-*")
+            os.utime(claim_file, (stamp, stamp))
+            read, write = os.pipe()
+            self.addCleanup(os.close, read)
+            self.addCleanup(os.close, write)
+            native = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {})
+            for age, expected in ((30, (31002,)), (31, (31001, 31002, 31003))):
+                with (self.subTest(retained=retained, age=age),
+                      mock.patch.object(time, "time", return_value=stamp + age),
+                      mock.patch.object(herdr, "native_process", side_effect=[native, OSError("no session")])):
+                    report, signals = self._mac_codex_claim_stop(read)
+                    self.assertEqual(signals, expected)
+                    self.assertEqual(report.killed, expected)
+
     def test_mac_codex_stop_starts_a_fresh_claim_check_after_a_slow_leader(self) -> None:
-        identity = self._mac_claim()
+        identity = self._move_claim()
         now = 10.0
 
         def native(pid: int, _agent: str) -> herdr.NativeAgentProcess:
@@ -689,7 +744,7 @@ class CodexHardStopTests(unittest.TestCase):
         self.assertEqual(read_identity.call_args_list, [mock.call(31001, "codex"), mock.call(31002, "codex")])
 
     def test_mac_codex_stop_signals_while_identity_is_still_unavailable(self) -> None:
-        _ = self._mac_claim()
+        _ = self._move_claim()
         queued: list[Callable[[], None]] = []
         read, write = os.pipe()
         self.addCleanup(os.close, read)
@@ -717,7 +772,7 @@ class CodexHardStopTests(unittest.TestCase):
                 self.assertTrue(sender.closed)
 
     def test_mac_codex_stop_keeps_one_login_check_per_home_and_keeps_scan_order(self) -> None:
-        _ = self._mac_claim(pending=True)
+        _ = self._move_claim(pending=True)
         logins = iter(("fixture@example.invalid", "fixture@example.invalid", "changed@example.invalid"))
         read, write = os.pipe()
         self.addCleanup(os.close, read)
@@ -730,7 +785,7 @@ class CodexHardStopTests(unittest.TestCase):
     def test_mac_codex_stop_withholds_only_for_an_admitted_claim(self) -> None:
         for pending, retain in ((False, False), (False, True), (True, False)):
             with self.subTest(pending=pending, retain=retain):
-                identity = self._mac_claim(pending=pending, retain=retain)
+                identity = self._move_claim(pending=pending, retain=retain)
                 read, write = os.pipe()
                 self.addCleanup(os.close, read)
                 self.addCleanup(os.close, write)
@@ -743,7 +798,7 @@ class CodexHardStopTests(unittest.TestCase):
                 self.assertEqual([failure.pid for failure in report.failures], [] if pending else [31001, 31003])
 
     def test_mac_codex_stop_signals_before_claim_file_access(self) -> None:
-        _ = self._mac_claim()
+        _ = self._move_claim()
         claim_directory = moves.member_move_claim_folder()
         read, write = os.pipe()
         self.addCleanup(os.close, read)
@@ -774,7 +829,7 @@ class CodexHardStopTests(unittest.TestCase):
                 self.assertTrue(lease.closed)
 
     def test_mac_codex_stop_uses_a_late_claim_for_a_later_signal(self) -> None:
-        identity = self._mac_claim()
+        identity = self._move_claim()
         queued: list[Callable[[], None]] = []
         read, write = os.pipe()
         self.addCleanup(os.close, read)
@@ -804,7 +859,7 @@ class CodexHardStopTests(unittest.TestCase):
         self.assertEqual([failure.pid for failure in report.failures], [31003])
 
     def test_mac_codex_stop_sends_signals_after_the_move_releases_its_claim(self) -> None:
-        identity = self._mac_claim()
+        identity = self._move_claim()
         read, write = os.pipe()
         self.addCleanup(os.close, read)
         self.addCleanup(os.close, write)
@@ -829,7 +884,7 @@ class CodexHardStopTests(unittest.TestCase):
         self.assertEqual(report.failures, ())
 
     def test_mac_codex_stop_reads_retained_claims_while_the_move_lock_is_busy(self) -> None:
-        identity = self._mac_claim(retain=True)
+        identity = self._move_claim(retain=True)
         read, write = os.pipe()
         self.addCleanup(os.close, read)
         self.addCleanup(os.close, write)

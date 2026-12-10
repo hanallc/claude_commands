@@ -19,6 +19,7 @@ from importlib import import_module
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
+from threading import Event, Thread
 from uuid import uuid4
 from typing import TYPE_CHECKING, Literal, NotRequired, ReadOnly, TypedDict, Protocol, cast, override, assert_never
 
@@ -526,6 +527,74 @@ def has_pending_member_move(operation: str) -> bool:
 
 def _member_move_claim_path(member: staff.StaffId) -> Path:
     return member_move_claim_folder() / native_row_key(member)
+
+
+@contextmanager
+def keep_member_move_claim_fresh(member: staff.StaffId, claim: MemberMoveClaim) -> Generator[None]:
+    """Refresh this claim until the move exits or loses the claim."""
+    path = _member_move_claim_path(member)
+    try:
+        interval = conf.read("shutdown").number("moves.admitted_claim_lease_seconds") / 3
+    except conf.Unusable:
+        yield
+        return
+    end = Event()
+
+    def touch_claim() -> bool:
+        try:
+            with claim_lock():
+                current = _read_member_move_claims(path).admitted
+                if (end.is_set() or not isinstance(current, MemberMoveClaim)
+                        or (current.request, current.generation) != (claim.request, claim.generation)):
+                    return False
+                now = time.time()
+                os.utime(path, (now, now))
+        except (OSError, ValueError) as error:
+            print(f"{member}: could not refresh the admitted move claim: {error}", file=sys.stderr)
+        return True
+
+    def renew() -> None:
+        while not end.wait(interval) and touch_claim():
+            pass
+
+    if not touch_claim():
+        yield
+        return
+    renewal = Thread(target=renew, daemon=True)
+    renewal.start()
+    try:
+        yield
+    finally:
+        end.set()
+        renewal.join()
+
+
+class NoProfileMoveClaimRenewals(Enum):
+    NONE = "no profile move holds this scope"
+
+
+_profile_move_claim_renewals: ContextVar[ExitStack | NoProfileMoveClaimRenewals] = ContextVar(
+    "profile_move_claim_renewals", default=NoProfileMoveClaimRenewals.NONE)
+
+
+@contextmanager
+def profile_move_claim_renewals() -> Generator[None]:
+    """Keep profile claims fresh through the stop, export, and start."""
+    if isinstance(_profile_move_claim_renewals.get(), ExitStack):
+        yield
+        return
+    with ExitStack() as renewals:
+        token = _profile_move_claim_renewals.set(renewals)
+        try:
+            yield
+        finally:
+            _profile_move_claim_renewals.reset(token)
+
+
+def renew_profile_move_claim(member: staff.StaffId, claim: MemberMoveClaim) -> None:
+    renewals = _profile_move_claim_renewals.get()
+    if isinstance(renewals, ExitStack):
+        renewals.enter_context(keep_member_move_claim_fresh(member, claim))
 
 
 def _decode_member_move_request(value: object) -> MemberMoveRequest:
@@ -1129,7 +1198,8 @@ def claim_profile_submission(request_id: str, inputs: str, preview_id: str, prev
             saved = replace(saved, owner=own_claim_owner())
             _write_profile_submission(saved)
     try:
-        yield saved
+        with profile_move_claim_renewals():
+            yield saved
     finally:
         if saved.owner is not None:
             with claim_lock():
@@ -2059,8 +2129,23 @@ def native_group_claim(development_member: staff.StaffId, identity: str) -> Memb
 def member_move_claim(member: staff.StaffId, identity: str) -> MemberMoveClaim | NoAdmittedMemberMove:
     claim = read_member_move_claims(member).admitted
     if isinstance(claim, MemberMoveClaim) and move_claim_matches_member(claim.request, member, identity):
-        return claim
+        with suppress(FileNotFoundError):
+            if _read_admitted_claim_lease(_member_move_claim_path(member)).is_fresh():
+                return claim
     return NoAdmittedMemberMove.NONE
+
+
+@dataclass(frozen=True)
+class AdmittedMoveClaimLease:
+    expires_at: float
+
+    def is_fresh(self) -> bool:
+        return time.time() <= self.expires_at
+
+
+def _read_admitted_claim_lease(path: Path) -> AdmittedMoveClaimLease:
+    seconds = conf.read("shutdown").number("moves.admitted_claim_lease_seconds")
+    return AdmittedMoveClaimLease(path.stat().st_mtime + seconds)
 
 
 @dataclass(frozen=True)
@@ -2069,6 +2154,7 @@ class ObservedAdmittedMoveClaim:
 
     path: Path
     version: os.stat_result
+    lease: AdmittedMoveClaimLease
 
     def still_held(self) -> bool:
         try:
@@ -2076,13 +2162,14 @@ class ObservedAdmittedMoveClaim:
         except OSError:
             return False
         return (os.path.samestat(current, self.version) and current.st_mtime_ns == self.version.st_mtime_ns
-                and current.st_ctime_ns == self.version.st_ctime_ns)
+                and current.st_ctime_ns == self.version.st_ctime_ns and self.lease.is_fresh())
 
 
-def _observe_admitted_claim(path: Path, matches: Callable[[MemberMoveRequest], bool]
+def _observe_admitted_claim(path: Path, matches: Callable[[MemberMoveRequest], bool], lease_seconds: float
                             ) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
     try:
-        observed = ObservedAdmittedMoveClaim(path, path.stat())
+        version = path.stat()
+        observed = ObservedAdmittedMoveClaim(path, version, AdmittedMoveClaimLease(version.st_mtime + lease_seconds))
         claim = _read_member_move_claims(path).admitted
         if isinstance(claim, MemberMoveClaim) and matches(claim.request) and observed.still_held():
             return observed
@@ -2091,35 +2178,38 @@ def _observe_admitted_claim(path: Path, matches: Callable[[MemberMoveRequest], b
     return NoAdmittedMemberMove.NONE
 
 
-def observe_member_move_claim(member: staff.StaffId, identity: str) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
+def observe_member_move_claim(member: staff.StaffId, identity: str, lease_seconds: float
+                              ) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
     return _observe_admitted_claim(_member_move_claim_path(member),
-                                  lambda request: move_claim_matches_member(request, member, identity))
+                                  lambda request: move_claim_matches_member(request, member, identity), lease_seconds)
 
 
-def observe_native_group_claim(identity: str) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
+def observe_native_group_claim(identity: str, lease_seconds: float) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
     """Read atomically replaced claim files without the move lock."""
     def matches(request: MemberMoveRequest) -> bool:
         return isinstance(request.driver, NativeGroupMove) and request.driver.identity == identity
 
     for path in member_move_claim_folder().glob("native-*"):
-        observed = _observe_admitted_claim(path, matches)
+        observed = _observe_admitted_claim(path, matches, lease_seconds)
         if isinstance(observed, ObservedAdmittedMoveClaim):
             return observed
     return NoAdmittedMemberMove.NONE
 
 
-def has_native_group_claim(identity: str) -> bool:
+def native_group_claim_lease(identity: str) -> AdmittedMoveClaimLease | NoAdmittedMemberMove:
     """Find an admitted native claim after its staff row is gone."""
     with claim_lock():
         for path in member_move_claim_folder().glob("native-*"):
             try:
                 claim = _read_member_move_claims(path).admitted
+                if (isinstance(claim, MemberMoveClaim) and isinstance(claim.request.driver, NativeGroupMove)
+                        and claim.request.driver.identity == identity):
+                    lease = _read_admitted_claim_lease(path)
+                    if lease.is_fresh():
+                        return lease
             except (OSError, ValueError):
                 continue
-            if (isinstance(claim, MemberMoveClaim) and isinstance(claim.request.driver, NativeGroupMove)
-                    and claim.request.driver.identity == identity):
-                return True
-    return False
+    return NoAdmittedMemberMove.NONE
 
 
 def reserve_group_resume(member: staff.StaffId, claim: MemberMoveClaim) -> MemberMoveClaim:

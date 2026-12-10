@@ -1176,6 +1176,7 @@ class MoveStopAttempt:
     remote_checked: bool = False
     workers_pool: bool = False
     claim: moves.MemberMoveClaim | moves.NoAdmittedMemberMove = moves.NoAdmittedMemberMove.NONE
+    claim_renewals: ExitStack = field(default_factory=ExitStack)
 
     def admission(self) -> AbstractContextManager[None]:
         if self.group_intent is None:
@@ -1204,6 +1205,8 @@ class MoveStopAttempt:
             if isinstance(self.fence, moves.GroupAdmissionFence):
                 self.claim = moves.admit_group_member(self.fence, target, workers_pool=self.workers_pool)
                 if isinstance(self.claim, moves.MemberMoveClaim):
+                    member = staff.StaffId(self.fence.reference)
+                    self.claim_renewals.enter_context(moves.keep_member_move_claim_fresh(member, self.claim))
                     return
             elif moves.save_group_member_admission(self.batch_id, self.target.member.reference, self.target.identity, target):
                 return
@@ -1496,12 +1499,14 @@ def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> mo
     claims = moves.read_member_move_claims(row.id)
     if isinstance(claims.admitted, moves.MemberMoveClaim):
         if claims.admitted.request == request:
+            moves.renew_profile_move_claim(row.id, claims.admitted)
             return claims.admitted
         raise ValueError("the member has an admitted move")
     _ = moves.queue_member_move(row.id, request)
     claim = moves.admit_member_move(row.id, request, request.revision)
     if isinstance(claim, moves.NoAdmittedMemberMove):
         raise ValueError("the member move request changed before admission")
+    moves.renew_profile_move_claim(row.id, claim)
     return claim
 
 
@@ -1540,18 +1545,19 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                    legacy_group: bool = False, configuration: models_registry.LaunchModelConfiguration | None = None
                    ) -> ProfileSwitchResult:
     """Switch one test owner and confirm its continuation."""
-    stopped = stop_profile_switch(row, record, settings, account, operation, revision, original,
-                                  publish_profile=publish_profile, verify_profile=verify_profile,
-                                  restore_profile=restore_profile, pin_account=pin_account, retain_claim=retain_claim,
-                                  legacy_group=legacy_group, configuration=configuration)
-    if not isinstance(stopped, ProfileSwitchStopped):
-        return stopped
-    if stopped.needs_export:
-        try:
-            export_profile_switch(operation, (row.id,))
-        except ValueError as error:
-            return ProfileSwitchPending(str(error))
-    return stopped.start()
+    with moves.profile_move_claim_renewals():
+        stopped = stop_profile_switch(row, record, settings, account, operation, revision, original,
+                                      publish_profile=publish_profile, verify_profile=verify_profile,
+                                      restore_profile=restore_profile, pin_account=pin_account, retain_claim=retain_claim,
+                                      legacy_group=legacy_group, configuration=configuration)
+        if not isinstance(stopped, ProfileSwitchStopped):
+            return stopped
+        if stopped.needs_export:
+            try:
+                export_profile_switch(operation, (row.id,))
+            except ValueError as error:
+                return ProfileSwitchPending(str(error))
+        return stopped.start()
 
 
 class ProfileSwitchBackup(Protocol):
@@ -5347,9 +5353,10 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
                         for group in groups:
                             for session in group:
                                 _write_move_progress(batch, session, moves.MemberMoving(datetime.now(timezone.utc), account))
-                            moved = _move_now(list(group), account, why=why, requester=requester,
-                                              cause=cause, source_accounts=source_accounts, plans=group, locks=locks,
-                                              admitted_record=record)
+                            with ExitStack() as renewals:
+                                moved = _move_now(list(group), account, why=why, requester=requester,
+                                                  cause=cause, source_accounts=source_accounts, plans=group, locks=locks,
+                                                  admitted_record=record, renewals=renewals)
                             results.update(zip(group, moved))
                             for session, result in zip(group, moved):
                                 _write_move_progress(batch, session, result)
@@ -5470,7 +5477,7 @@ def _group_admission_preflight(batch: MoveBatch, plans: Mapping[str, MoveStopTar
 
 def _move_now(selected: list[str], target: str, *, why: str, requester: str,
               cause: moves.MoveCause, source_accounts: Mapping[str, str], plans: Mapping[str, MoveStopTarget],
-              locks: Mapping[str, LockedMoveRow], admitted_record: StaffSnapshot) -> list[MoveResult]:
+              locks: Mapping[str, LockedMoveRow], admitted_record: StaffSnapshot, renewals: ExitStack) -> list[MoveResult]:
     """Stop the selected rows before resuming any of them."""
     from scripts.herdr import worker_panes
 
@@ -5510,6 +5517,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                                   workers_pool=batch.intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT
                                   and target.startswith("codex"))
         attempts[session] = attempt
+        _ = renewals.callback(attempt.claim_renewals.close)
         if session not in failures and isinstance(plan.source, StoppedMoveSource):
             try:
                 attempt.record_request()
@@ -5723,6 +5731,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 except (OSError, ValueError, subprocess.SubprocessError):
                     outcome = ResumePending(identity, target, "move completion unconfirmed")
             outcomes[index] = outcome
+            attempts[session].claim_renewals.close()
             request = attempts[session].request
             if not isinstance(request, MoveRequestNotRecorded):
                 _record_move_outcome(request.journal, outcome)
