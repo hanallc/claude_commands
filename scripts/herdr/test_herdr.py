@@ -142,7 +142,7 @@ class CodexForegroundCase(NamedTuple):
 
 
 @contextmanager
-def codex_foreground_cases(folder: Path) -> Generator[tuple[CodexForegroundCase, ...]]:
+def codex_foreground_cases(folder: Path, *, proc_has_codex_arguments: bool) -> Generator[tuple[CodexForegroundCase, ...]]:
     """Supply foreground observations and private parent reads."""
     codex = {"pid": 456, "name": "codex", "argv": ["codex"], "cwd": str(folder)}
     claude = {"pid": 457, "name": "claude", "argv": ["claude"], "cwd": str(folder)}
@@ -151,7 +151,7 @@ def codex_foreground_cases(folder: Path) -> Generator[tuple[CodexForegroundCase,
                   for name, processes, proved in (
         ("Codex first", [codex, claude], True),
         ("Claude first", [claude, codex], True),
-        ("missing Codex arguments", [claude, {"pid": 456, "name": "codex"}], False),
+        ("Herdr omits Codex arguments", [claude, {"pid": 456, "name": "codex"}], proc_has_codex_arguments),
         ("unrelated foreground process", [codex, claude, {"pid": 458, "name": "editor", "argv": ["editor"]}], False),
         ("two Codex processes", [codex, claude, {**codex, "pid": 458}], False),
     ))
@@ -447,7 +447,7 @@ class NativePaneSessionTests(StaffTestCase):
                 raise FileNotFoundError(errno.ENOENT, "fixture stat is missing")
             return {998071: ["S", "998070"], 998072: ["S", "1"]}[pid]
 
-        with codex_foreground_cases(self.root) as cases:
+        with codex_foreground_cases(self.root, proc_has_codex_arguments=False) as cases:
             for case in cases:
                 with (self.subTest(case=case.name),
                       codex_launch_evidence(self.root, ["codex", "resume", identity]) as evidence,
