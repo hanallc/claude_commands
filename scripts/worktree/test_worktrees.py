@@ -4993,7 +4993,7 @@ for path in paths:
         rows = tuple(replace(row, former_names=("old-fixture-unit",)) if row.name == "fixture-unit" else row
                      for row in snapshot.rows)
         _ = staff_file.write_text(replace(snapshot, rows=rows).encode())
-        self.environment["CODEX_THREAD_ID"] = next(row.current_session for row in rows if row.name == "another-unit")
+        self.environment["CODEX_THREAD_ID"] = next(row.current_session for row in rows if row.name == "fixture-unit")
 
         for entry, command in (("shell", ["bash", str(MAKE_WORKTREE)]),
                                ("cli", [sys.executable, str(WORKTREES), "make"])):
@@ -5044,17 +5044,73 @@ for path in paths:
                 self.assertEqual(record["owner"], owner.name)
                 self.assertEqual(record["merge_branch"], "integration")
 
-    def test_make_refuses_when_neither_lookup_finds_a_staff_row(self) -> None:
+    def test_make_refuses_a_session_in_the_worktree_of_another_unit(self) -> None:
         self.layout_fixture()
         source = self.migration_main()
+        self.migration_unit("another-unit")
+        snapshot = staff.StaffSnapshot.decode(Path(self.environment["STAFF_FILE"]).read_text())
+        self.environment["CODEX_THREAD_ID"] = next(row.current_session for row in snapshot.rows
+                                                   if row.name == "another-unit")
+        for entry, command in (("shell", ["bash", str(MAKE_WORKTREE)]),
+                               ("cli", [sys.executable, str(WORKTREES), "make"])):
+            for typed in ("fixture-unit", "another-unit"):
+                with self.subTest(entry=entry, typed=typed):
+                    result = self.command(self.repository, [*command, "origin", typed, entry])
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(result.stderr.splitlines(), [
+                        "make: the working directory belongs to 'fixture-unit', not to the caller 'another-unit'",
+                    ])
+                    self.assertFalse((self.trees / "origin" / typed / entry).exists())
+                    self.assertNotIn(f"{typed}-{entry}", self.git(source, "branch", "--list"))
+
+    def test_make_checks_a_showrunner_caller_by_its_own_row(self) -> None:
+        self.layout_fixture()
+        source = self.migration_main()
+        snapshot = staff.StaffSnapshot.decode(Path(self.environment["STAFF_FILE"]).read_text())
+        runner = next(row for row in snapshot.rows if row.kind == "showrunner")
+        self.environment["CODEX_THREAD_ID"] = runner.current_session
+        for entry, command in (("shell", ["bash", str(MAKE_WORKTREE)]),
+                               ("cli", [sys.executable, str(WORKTREES), "make"])):
+            with self.subTest(entry=entry):
+                result = self.command(self.root, [*command, "origin", "fixture-unit", entry])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stderr.splitlines(), [
+                    f"make: unit 'fixture-unit' differs from the caller's current name {runner.name!r}"])
+                self.assertFalse((self.trees / "origin/fixture-unit" / entry).exists())
+                self.assertNotIn(f"fixture-unit-{entry}", self.git(source, "branch", "--list"))
+        # The showrunner's own name passes the staff check.
+        result = self.command(self.root, [sys.executable, str(WORKTREES), "make", "origin", runner.name, "own"])
+        target = self.trees / "origin" / runner.name / "own"
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.hold_in_use(target)
+        self.assertEqual(self.record(target)["owner"], runner.name)
+
+    def test_a_caller_with_no_staff_row_makes_the_typed_unit_as_before(self) -> None:
+        self.layout_fixture()
+        _ = self.migration_main()
         self.environment["CODEX_THREAD_ID"] = str(uuid4())
+        for entry, command in (("shell", ["bash", str(MAKE_WORKTREE)]),
+                               ("cli", [sys.executable, str(WORKTREES), "make"])):
+            with self.subTest(entry=entry):
+                result = self.command(self.root, [*command, "origin", "fixture-unit", entry])
+                target = self.trees / "origin/fixture-unit" / entry
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), str(target))
+                self.hold_in_use(target)
+                record = self.record(target)
+                self.assertEqual((record["owner"], record["merge_branch"]), ("", "main"))
+
+    def test_make_refuses_when_the_staff_file_cannot_be_read(self) -> None:
+        self.layout_fixture()
+        source = self.migration_main()
+        _ = Path(self.environment["STAFF_FILE"]).write_text("{not json")
         for entry, command in (("shell", ["bash", str(MAKE_WORKTREE)]),
                                ("cli", [sys.executable, str(WORKTREES), "make"])):
             with self.subTest(entry=entry):
                 result = self.command(self.root, [*command, "origin", "demo", entry])
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(result.stdout, "")
-                self.assertEqual(result.stderr.splitlines(), ["make: the caller has no staff row or unit owner"])
+                self.assertNotEqual(result.stderr.strip(), "")
                 self.assertFalse((self.trees / "origin/demo" / entry).exists())
                 self.assertNotIn(f"demo-{entry}", self.git(source, "branch", "--list"))
 

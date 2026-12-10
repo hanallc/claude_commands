@@ -611,18 +611,43 @@ def make_staff_record() -> staff.StaffSnapshot:
         return staff.StaffSnapshot(())
 
 
-def require_make_owner(unit: str, snapshot: staff.StaffSnapshot) -> staff.StaffRow:
+class NoStaffCaller(Enum):
+    """The caller session has no staff row: make takes the typed unit, as it did before the staff check."""
+    SESSION = "no staff row"
+
+
+def require_make_owner(unit: str, snapshot: staff.StaffSnapshot) -> staff.StaffRow | NoStaffCaller:
+    """The caller session's row decides the unit. The working directory cannot change it."""
     from scripts.agents import remote
     from scripts.production import staff
 
-    owner = snapshot.by_worktree(remote.local_machine(), Path.cwd())
+    owner = snapshot.owner_of(staff.caller_identity())
     if owner is None:
-        owner = snapshot.owner_of(staff.caller_identity())
-    if owner is None:
-        raise Refused(1, "make: the caller has no staff row or unit owner")
+        return NoStaffCaller.SESSION
+    folder = snapshot.by_worktree(remote.local_machine(), Path.cwd())
+    folder_owner = snapshot.owner_of(folder.id) if folder is not None else None
+    if folder_owner is not None and folder_owner.id != owner.id:
+        raise Refused(1, f"make: the working directory belongs to {folder_owner.name!r}, "
+                      + f"not to the caller {owner.name!r}")
     if unit != owner.name:
         raise Refused(1, f"make: unit {unit!r} differs from the caller's current name {owner.name!r}")
     return owner
+
+
+def folder_branch(repo: Path, caller: Path, snapshot: staff.StaffSnapshot) -> tuple[str, str]:
+    """The owner and merge branch of the staff row whose worktree holds the caller's folder."""
+    from scripts.agents import remote
+    from scripts.production import session_staff
+
+    resolver = session_staff.RowResolver(snapshot)
+    member = resolver.member_by_folder(remote.local_machine(), caller)
+    if isinstance(member, session_staff.MemberFound):
+        branch = resolver.merge_branch(member.row)
+        if isinstance(branch, session_staff.Branch):
+            return member.row.name, branch.name
+    # With no merge branch, no production merge ends the tree: it stays.
+    head = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+    return "", head.stdout.strip().removeprefix("origin/") if head.returncode == 0 else ""
 
 
 def caller_branch(repo: Path, owner: staff.StaffRow, snapshot: staff.StaffSnapshot) -> str:
@@ -1505,8 +1530,13 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
     else:
         source = configured
         row = require_make_owner(unit, snapshot)
-        owner, merge_branch, start, fixed_base = row.name, caller_branch(source, row, snapshot), "HEAD", False
-    path = checked_paths.checkout if checked_paths is not None else build_folders.worktree_path(repo, owner, short_name)
+        start, fixed_base = "HEAD", False
+        if isinstance(row, NoStaffCaller):
+            owner, merge_branch = folder_branch(source, Path.cwd(), snapshot)
+        else:
+            owner, merge_branch = row.name, caller_branch(source, row, snapshot)
+    # A caller with a staff row has the typed unit as its current name.
+    path = checked_paths.checkout if checked_paths is not None else build_folders.worktree_path(repo, unit, short_name)
     branch = extra_unit_branch(unit, short_name)
     # A first make names a new branch; a recorded make keeps its branch.
     if checkout_record(path) is None:
