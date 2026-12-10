@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 from scripts.lib import conf
 from scripts.production import record_store
 from scripts.production.staff import StaffSnapshot
-from scripts.review_links import settings_page, studio_page
+from scripts.review_links import page_frame, settings_page, studio_page
 
 type ReadStamps = dict[Path, record_store.FileStamp]
 
@@ -357,6 +357,7 @@ class StudioPageCache:
             etag = f'W/"{uuid4().hex}"'
             marker = f'data-page-facts data-studio-etag="{html.escape(etag, quote=True)}"'
             body = body.replace(b'data-page-facts data-read-at=', f'{marker} data-read-at='.encode(), 1)
+            body = page_frame.complete_detail(body)
             kept = slot.page
             previous = (PreviousStudioRender(kept.etag, kept.body) if kept is not None
                         else NoPreviousStudioRender.FIRST_RENDER)

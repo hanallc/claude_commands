@@ -8874,6 +8874,23 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertNotIn("content-encoding", refused.headers)
         self.assertEqual(refused.body, expected)
 
+    def test_studio_cached_html_reuses_prepared_gzip_with_one_end_marker(self) -> None:
+        body = b"<!doctype html><title>The Studio</title>"
+        inputs = self.server.studio_inputs()
+        cache = studio_cache.StudioPageCache(lambda query: body, lambda: inputs, warm_start=False)
+        cached = cache.read(studio_cache.START_QUERY)
+        with (patch.object(self.server, "studio_cache", cache),
+              patch.object(gzip, "compress", wraps=gzip.compress) as compress):
+            reply = self.request(studio_page.PAGE_PATH, headers={"Accept-Encoding": "gzip"})
+        self.assertEqual((reply.status, reply.headers.get("content-encoding")), (200, "gzip"))
+        compress.assert_not_called()
+        self.assertEqual(reply.body, cached.gzip_body)
+        marker = page_frame.STUDIO_DETAIL_END.encode()
+        marked = gzip.decompress(reply.body)
+        self.assertEqual(marked, cached.body)
+        self.assertEqual(marked.count(marker), 1)
+        self.assertTrue(marked.endswith(marker))
+
     def test_review_attachment_errors_use_gzip(self) -> None:
         path = review_page.ATTACHMENT_PATH
         missing = path + "?key=missing&id=missing"

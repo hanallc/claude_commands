@@ -15,7 +15,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from scripts.production import staff
-from scripts.review_links import settings_page, studio_cache
+from scripts.review_links import page_frame, settings_page, studio_cache
 
 ZONE = ZoneInfo("America/New_York")
 
@@ -105,9 +105,9 @@ class StudioPageCacheTests(unittest.TestCase):
     def test_each_query_keeps_its_own_page(self) -> None:
         case = self.fixture()
         with periods(60):
-            self.assertEqual(case.cache.read("").body, b":first:1")
-            self.assertEqual(case.cache.read("show=answered").body, b"show=answered:first:2")
-            self.assertEqual(case.cache.read("").body, b":first:1")
+            self.assertEqual(case.cache.read("").body, page_frame.complete_detail(b":first:1"))
+            self.assertEqual(case.cache.read("show=answered").body, page_frame.complete_detail(b"show=answered:first:2"))
+            self.assertEqual(case.cache.read("").body, page_frame.complete_detail(b":first:1"))
 
     def test_the_query_cap_drops_the_least_recent_read_and_keeps_the_start_page(self) -> None:
         case = self.fixture()
@@ -197,7 +197,7 @@ class StudioPageCacheTests(unittest.TestCase):
             write(case.record, "second")
             page = case.cache.read("")
             case.cache.close()
-        self.assertEqual(page.body, b":second:2")
+        self.assertEqual(page.body, page_frame.complete_detail(b":second:2"))
         self.assertIs(first.previous, studio_cache.NoPreviousStudioRender.FIRST_RENDER)
         self.assertIs(first.delta, first.previous)
         self.assertEqual(page.previous, studio_cache.PreviousStudioRender(first.etag, first.body))
@@ -228,7 +228,7 @@ class StudioPageCacheTests(unittest.TestCase):
             _ = case.cache.read("")
             for count, change in enumerate(changes, start=2):
                 change()
-                self.assertEqual(case.cache.read("").body, f":first:{count}".encode())
+                self.assertEqual(case.cache.read("").body, page_frame.complete_detail(f":first:{count}".encode()))
 
     def test_a_review_rebuild_with_the_same_version_keeps_the_page(self) -> None:
         case = self.fixture()
@@ -253,7 +253,7 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertTrue(case.renderer.rendered.wait(10))
             page = case.cache.read("")
             case.cache.close()
-        self.assertEqual(page.body, b":first:1")
+        self.assertEqual(page.body, page_frame.complete_detail(b":first:1"))
         self.assertEqual(case.renderer.queries, [""])
 
     def test_a_worker_without_warm_start_renders_and_reads_no_settings_before_a_read(self) -> None:
@@ -292,7 +292,7 @@ class StudioPageCacheTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 _ = case.cache.read("")
             case.renderer.failure = None
-            self.assertEqual(case.cache.read("").body, b":first:1")
+            self.assertEqual(case.cache.read("").body, page_frame.complete_detail(b":first:1"))
 
     def test_the_background_worker_renders_a_read_query_after_a_list_write(self) -> None:
         case = self.fixture(interval=0.01)
@@ -304,7 +304,7 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertTrue(case.renderer.rendered.wait(10))
             page = case.cache.read("")
             case.cache.close()
-        self.assertEqual(page.body, b":second:2")
+        self.assertEqual(page.body, page_frame.complete_detail(b":second:2"))
         self.assertEqual(case.renderer.renders, 2)
 
     def test_each_render_writes_one_report_line_with_its_count_query_seconds_and_cause(self) -> None:
