@@ -25,7 +25,7 @@ from scripts.lib import conf, conf_fixture, machines
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.production.showrunner_registry_test_support import scratch_showrunner_registry
-from scripts.whoami import agent_accounts, run_out, usage_store
+from scripts.whoami import agent_accounts, note_file, run_out, usage_store
 from scripts.whoami import quota_alert, quota_alert_test_support
 from scripts.whoami.account_test_support import create_claude_account
 
@@ -374,7 +374,7 @@ class NextMovesTests(unittest.TestCase):
             self.assertEqual(self.run_profile_queue(NOW), ["unit: Fixture row is busy."])
             self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason="Fixture row is busy."),))
 
-    def test_removed_profile_destination_ends_the_queued_move(self) -> None:
+    def test_profile_destination_retries_read_failure_and_refuses_a_removed_note(self) -> None:
         from scripts.lib import models_registry
 
         entry = self.profile_entry(next_moves.TargetReset(NOW))
@@ -388,6 +388,14 @@ class NextMovesTests(unittest.TestCase):
                 status = accounts.main(command)
             return CompletedProcess(command, status, output.getvalue(), errors.getvalue())
 
+        note = note_file.note_path(entry.target.account)
+        read = Path.read_text
+
+        def cannot_read_note(path: Path, *args: str, **kwargs: str) -> str:
+            if path == note:
+                raise OSError("Fixture account note read failed.")
+            return read(path, *args, **kwargs)
+
         with (patch.object(moves, "is_profile_pilot_registry", return_value=True),
               patch.object(next_moves, "profile_registry_host", return_value=entry.registry_host),
               patch.object(models_registry, "preview_snapshot", return_value=snapshot),
@@ -395,6 +403,11 @@ class NextMovesTests(unittest.TestCase):
               patch.object(accounts, "_profile_reset_usage_ready") as reset,
               patch.object(accounts, "profile_account_capacity") as capacity,
               patch.object(accounts, "_run_queued_profile_move", side_effect=run_local)):
+            with patch.object(Path, "read_text", cannot_read_note):
+                reason = f"accounts: could not read {note}: Fixture account note read failed."
+                self.assertEqual(self.run_profile_queue(NOW), [f"unit: {reason}"])
+            (pending,) = next_moves.read_profile_next_moves()
+            self.assertIn("Fixture account note read failed.", pending.reason)
             self.assertEqual(len(self.run_profile_queue(NOW)), 1)
             reset.assert_not_called()
             capacity.assert_not_called()

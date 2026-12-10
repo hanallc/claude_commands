@@ -1399,7 +1399,8 @@ For a reset trigger, the controller waits for a quota reading from after the res
 A lack of capacity or a busy staff row leaves the move pending for retry.
 This includes quota loss at the launch check.
 The profile queue uses the account queue's destination checks.
-If these checks refuse a destination before the move starts, the queue records the reason and ends the move.
+An account note read error leaves the move pending for retry.
+A lasting destination error, such as a removed account note, ends the move before it starts.
 **Queued profile moves** shows the pending reason or final refusal. **Cancel move** is available before the controller accepts the request.
 The queue runs and cancels each scope separately when profile requests share an ID.
 The queue log preserves invalid rows and repeated rows for the same ID and scope.

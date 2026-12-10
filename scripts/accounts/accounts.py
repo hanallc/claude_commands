@@ -394,6 +394,7 @@ class UnreadableAccountNote:
     """The existing label note cannot establish its expected login."""
 
     problem: str
+    read_failed: bool = False
 
 
 AccountNote = ExpectedAccountLogin | MissingAccountNote | UnreadableAccountNote
@@ -446,6 +447,10 @@ class AccountsError(ValueError):
 
 class ProfileQuotaUnavailable(AccountsError):
     """The destination lost quota before launch."""
+
+
+class AccountNoteReadFailed(AccountsError):
+    """The file read failed before the note could be checked."""
 
 
 class GroupMoveBusy(AccountsError):
@@ -1231,7 +1236,9 @@ def _account_note(label: str) -> AccountNote:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return MissingAccountNote(f"accounts: {label} has no account note at {path}")
-    except (OSError, UnicodeError) as error:
+    except OSError as error:
+        return UnreadableAccountNote(f"accounts: could not read {path}: {error}", read_failed=True)
+    except UnicodeError as error:
         return UnreadableAccountNote(f"accounts: could not read {path}: {error}")
     close = text.find("\n---", 3)
     if text.startswith("---\n") and close != -1:
@@ -3166,7 +3173,8 @@ def claude_account_dir(label: str) -> Path:
     parsed = numbered_account_label(label, "claude")
     expected = _account_note(parsed.label)
     if not isinstance(expected, ExpectedAccountLogin):
-        raise AccountsError(expected.problem, source=_note_source(parsed.label, expected))
+        failure = AccountNoteReadFailed if isinstance(expected, UnreadableAccountNote) and expected.read_failed else AccountsError
+        raise failure(expected.problem, source=_note_source(parsed.label, expected))
     return account_dir(parsed.label)
 
 
@@ -5218,7 +5226,8 @@ def _codex_move_target(label: str) -> SelectableCodexAccount:
     home = _codex_account_home(label)
     expected = _account_note(label)
     if not isinstance(expected, ExpectedAccountLogin):
-        raise AccountsError(expected.problem)
+        failure = AccountNoteReadFailed if isinstance(expected, UnreadableAccountNote) and expected.read_failed else AccountsError
+        raise failure(expected.problem)
     return SelectableCodexAccount(home, _codex_home_login(home), label)
 
 
@@ -10306,7 +10315,7 @@ def _run_one_queued_profile(argv: list[str]) -> int:
             print(result.stderr, end="", file=sys.stderr)
             return result.returncode
         return 0 if _apply_queued_profile_move(entry) else 1
-    except staff.StaffSlotBusy as error:
+    except (AccountNoteReadFailed, staff.StaffSlotBusy) as error:
         print(str(error), file=sys.stderr)
         return 1
     except (ValueError, staff.StaffRefused) as error:

@@ -94,8 +94,8 @@ A profile move saves the family, model, effort, and destination account together
 Choose Now, the destination account's weekly reset, or a percent of the all models or Fable quota.
 For a scheduled move, the account list offers destinations that the account queue accepts.
 The queue checks capacity when the move is due.
-A temporary lack of capacity or a busy staff row keeps the move pending.
-If the account queue's checks refuse a destination before the move starts, the queue ends the move and reports the reason.
+A temporary lack of capacity, a busy staff row, or an account note read error keeps the move pending.
+A lasting destination error, such as a removed account note, ends the move before it starts.
 After a destination reset, the queue refreshes that account's quota before it checks capacity.
 The move stays pending until a reading from after the reset is available.
 The reading can omit the next reset time. A reading for an expired window does not qualify.
