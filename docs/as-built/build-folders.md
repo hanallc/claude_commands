@@ -404,6 +404,9 @@ A worktree is finished when all of these are true:
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
 
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
+In `remove` mode, the sweep checks the worktree again, then holds its `<worktree>.lock` file through `git worktree remove`.
+If a process takes that lock after the check, the sweep keeps the worktree.
+`worktrees.py finish` uses the same gate checkout and lock checks, and it holds the lock through its removal.
 Remove mode checks each one again and runs `git worktree remove`, which refuses a changed worktree. It keeps the branch.
 The build log records each removal with the cause `finished worktree`. The next sweep then finds the worktree's build output finished.
 
@@ -686,3 +689,12 @@ The command checks those refs in the origin. It keeps the clone if any save, pus
 The clone check reads Git object alternates under `~/rust`, `~/worktrees`, and the configured build root.
 It skips absent rows before it resolves repository paths.
 The check reads the immediate children of `~/rust`. It scans the other two roots to seven levels.
+
+## Publication root record
+
+Each publication state keeps `roots.json`, the identity of each root that a hold names.
+A root that a later hold finds with another identity is refused until the original root is back.
+A tmpfs root record names its boot, and the next boot drops it.
+Each hold takes a shared lock on its root before it records the root.
+`build_folders.py prune-roots` lists the record of each missing root in this host's account state. It writes nothing.
+`build_folders.py prune-roots --apply` drops each listed root that has no held name. A missing root with a held name stays.

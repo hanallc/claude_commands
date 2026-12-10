@@ -16,12 +16,14 @@ from typing import cast, override
 from unittest.mock import ANY, patch
 
 from scripts.accounts.home_test_support import scratch_account_home
-from scripts.accounts import accounts, next_moves, refusal_watch, refusals, role_map, test_refusal_watch as watch_tests
+from scripts.accounts import accounts, moves, next_moves, refusal_watch, refusals, role_map, test_refusal_watch as watch_tests
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib import conf
+from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami import agent_accounts, run_out, usage_store
-from scripts.whoami import quota_alert
+from scripts.whoami import quota_alert, quota_alert_test_support
+from scripts.whoami.account_test_support import create_claude_account
 
 NOW = datetime(2026, 10, 17, tzinfo=timezone.utc)
 
@@ -77,6 +79,21 @@ class NextMovesTests(unittest.TestCase):
         self.assertEqual(next_moves.read_next_moves(), (fable,))
         with self.assertRaisesRegex(next_moves.NextMoveError, "measure must be"):
             _ = next_moves.decode_next_moves(json.dumps([{**legacy, "measure": "weekly"}]))
+
+    def test_worker_choices_keep_the_saved_worker_target_format(self) -> None:
+        legacy = {"id": "legacy", "group": "workers", "at_percent": 7, "to": "claude", "added_at": NOW.isoformat()}
+        path = next_moves.next_moves_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps([legacy]), encoding="utf-8")
+        old, = next_moves.read_next_moves()
+        self.assertEqual(old, next_moves.WorkersMove("legacy", 7, next_moves.WorkersToClaude(), NOW))
+
+        claude = next_moves.add_next_move("workers", 2.5, "claude2")
+        codex = next_moves.set_first_next_move("workers", 1, "codex2")
+        self.assertEqual(next_moves.read_next_moves(), (codex, claude))
+        self.assertEqual(claude, next_moves.WorkersMove(claude.id, 2.5,
+            next_moves.WorkersToClaude(next_moves.ClaudeWorkersTarget("claude2")), claude.added_at))
+        self.assertEqual(codex, next_moves.WorkersMove(codex.id, 1, next_moves.CodexWorkersTarget("codex2"), codex.added_at))
 
     def test_signed_zero_formats_as_zero_for_both_measures(self) -> None:
         signed_zero = float("-0")
@@ -790,3 +807,37 @@ class NextMovesTests(unittest.TestCase):
             hold = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW, account_config=settings)
         self.assertEqual(rate, run_out.NoUsageRate())
         self.assertEqual(hold, next_moves.ResolvedHold(default, next_moves.NoUsablePace()))
+
+
+class WorkersNextMoveTests(unittest.TestCase):
+    def test_workers_move_to_a_chosen_claude_account_at_the_saved_percent(self) -> None:
+        _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
+        _ = self.enterContext(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))
+        fixture = set_up_fixture(self.addCleanup, quota_alert_test_support.CodexZeroEpisodeFixture())
+        _ = (fixture.root / ".claude.json").write_text("{}", encoding="utf-8")
+        create_claude_account("claude2", "fixture-claude@example.invalid")
+        entry = next_moves.set_first_next_move("workers", 1, "claude2")
+
+        with patch.dict(os.environ, {"QUOTA_TEST_ROLE": "", "MODELS_CONFIG_PUBLISH": "0"}):
+            _ = quota_alert.run_workers_next_moves(fixture.readings(fixture.now, left=2), fixture.now)
+            self.assertEqual(next_moves.read_next_moves(), (entry,))
+            self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+            self.assertEqual(moves.read_moves(), [])
+
+            _ = quota_alert.run_workers_next_moves(fixture.readings(fixture.now, left=1), fixture.now)
+            self.assertEqual(next_moves.read_next_moves(), ())
+            self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+            self.assertEqual(role_map.read_role_map().workers_claude,
+                             role_map.NamedWorkersClaudeAccount("claude2", quota_alert.OPERATOR_CLAUDE_ROUTE_END))
+
+            _ = quota_alert.run_workers_next_moves(fixture.readings(fixture.now, left=1), fixture.now)
+
+        request, confirmation = moves.read_moves()
+        assert request["kind"] == "requested"
+        assert confirmation["kind"] == "confirmed"
+        self.assertEqual((request["tool"], request["subject"], request["from"], request["to"]),
+                         ("claude", "workers", "codex1", "claude2"))
+        self.assertEqual((request.get("request_id"), request.get("cause"), request["why"]),
+                         (entry.id, "by hand", f"nate: queued workers move {entry.id}"))
+        self.assertEqual(confirmation["move_id"], request["move_id"])
+        fixture.swap.assert_not_called()

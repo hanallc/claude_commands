@@ -129,8 +129,9 @@ def parser() -> argparse.ArgumentParser:
     _ = gpu.add_argument("--package", required=True)
     _ = gpu.add_argument("--result-file", required=True)
     _ = gpu.add_argument("--kind", default="test")
-    _ = gpu.add_argument(BOX_TYPE_FLAG, dest="box_type", default="")
-    _ = gpu.add_argument(REGION_FLAG, dest="region", default="")
+    # The Builds page uses this parser to read older runner commands.
+    _ = gpu.add_argument(BOX_TYPE_FLAG, dest="box_type", default="", help=argparse.SUPPRESS)
+    _ = gpu.add_argument(REGION_FLAG, dest="region", default="", help=argparse.SUPPRESS)
     _ = gpu.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="")
     _ = gpu.add_argument("argv", nargs=argparse.REMAINDER)
     stop_gpu = commands.add_parser("stop-hana-gpu")
@@ -905,7 +906,7 @@ def command_probe_backoff(name: str, *, probe: bool) -> int:
     # A target without an offload probe keeps its backoff until its own route clears it.
     if isinstance(config, ExcludedTarget):
         return 1
-    probe_started_ns = time.time_ns()
+    probe_started_ns = offload.probe_start_ns(name)
     if isinstance(offload.probe_reachability(offload.ProcessController(), config), offload.UnreachableHost):
         return 1
     offload.record_reachable(name, probe_started_ns=probe_started_ns)
@@ -2048,7 +2049,6 @@ def main() -> int:
         if args.command == "run-hana-gpu":
             from scripts.aws_target import hana_placement
             from scripts.aws_target.daily_limit import daily_limit_scope
-            from scripts.aws_target.gate_pin import gate_pin
             from scripts.build_queue import admission_wire as wire
 
             saved = wire.read_assignment(Path(args.assignment_file))
@@ -2056,7 +2056,6 @@ def main() -> int:
                 raise ValueError("The Hana GPU runner requires a remote assignment and a command")
             return hana_placement.run_gpu_assignment(saved.assignment, Path(args.repo_root), args.package,
                                       tuple(args.argv[1:]), Path(args.result_file), kind=args.kind,
-                                      pin=gate_pin(args.box_type, args.region),
                                       daily_limit=daily_limit_scope(args.daily_limit_words))
         if args.command == "assigned-info":
             from scripts.build_queue import admission_protocol as wire

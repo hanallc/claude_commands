@@ -9,6 +9,7 @@ import fcntl
 import math
 import os
 import pty
+import select
 import shutil
 import sys
 import time
@@ -18,13 +19,13 @@ from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Literal, cast, final, override
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, MagicMock, patch
 from weakref import finalize
 
 from scripts.lint.memory_test_support import write_config_fixture
@@ -37,13 +38,12 @@ from scripts.production.staff_test_support import (
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_session, fixture_worker,
 )
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib import models_registry, process_start, unit_runs
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.message import sessions
 from scripts.message.codex_test_support import write_codex_account
 from scripts.whoami import quota_state
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.accounts import accounts, role_map
 from scripts.whoami import agent_accounts
@@ -88,18 +88,29 @@ def idle_transcript(row: staff.StaffRow) -> None:
 def live_detached_run(run: Path, row: staff.StaffRow) -> Generator[None]:
     """Keep one scratch run live through its real supervisor evidence."""
     path = run / "detached_runs" / (row.name + ".json")
-    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", "detached_runs.py", "supervise", str(path)],
-                          stdin=subprocess.PIPE, text=True) as supervisor:
-        record: detached_runs.RunRecord = {
-            "worker": row.name, "staff_id": row.id, "run_id": row.name, "log": str(path.with_suffix(".log")),
-            "status": "running", "pid": supervisor.pid, "command": ["true"], "label": "private verification",
-            "started_at": time.time(), "session_dir": str(run), "director_dir": str(run), "done_message_file": "",
-        }
-        write_text_atomic(path, json.dumps(record))
+    guard = LauncherHangGuard("detached run fixture startup")
+    script = "import sys; print('ready', flush=True); sys.stdin.read()"
+    with subprocess.Popen([sys.executable, "-c", script, "detached_runs.py", "supervise", str(path)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as supervisor:
         try:
+            assert supervisor.stdout is not None
+            if not select.select([supervisor.stdout], [], [], guard.remaining())[0]:
+                raise TimeoutError("the fixture supervisor did not start")
+            if supervisor.stdout.readline() != "ready\n":
+                raise RuntimeError("the fixture supervisor did not report readiness")
+            record: detached_runs.RunRecord = {
+                "worker": row.name, "staff_id": row.id, "run_id": row.name, "log": str(path.with_suffix(".log")),
+                "status": "running", "pid": supervisor.pid, "command": ["true"], "label": "private verification",
+                "started_at": time.time(), "session_dir": str(run), "director_dir": str(run), "done_message_file": "",
+            }
+            write_text_atomic(path, json.dumps(record))
             yield
         finally:
-            _ = supervisor.communicate()
+            try:
+                _ = supervisor.communicate(timeout=TEST_HANG_GUARD_SECS)
+            except subprocess.TimeoutExpired:
+                supervisor.kill()
+                raise
 
 
 @final
@@ -1094,6 +1105,34 @@ class WorkerPaneTests(StaffTestCase):
                 expected.append((pane, "terminal-" + pane))
                 self.assertEqual(self.world.closed, expected)
                 self.assertEqual(self.staff_state(), before)
+
+    def test_interrupted_pass_with_a_delivery_releases_only_an_idle_pane(self) -> None:
+        row = self.worker()
+        pane = "w1:p1"
+        self.world.add(row, pane)
+        run = self.run_state()
+        prompt = run / "prompt.md"
+        line = "Continue the task."
+        write_text_atomic(prompt, line + "\n")
+        dispatch = progress_history.begin_dispatch(run, slot="impl", phase="earlier", role="impl",
+            worker_name=row.name, worker_id=row.id, launcher_command=[], prompt=prompt, kind="impl", lens="")
+        progress_history.save_dispatch_delivery(run, dispatch,
+            pass_recorder.DispatchDelivery(line, dispatch, str(run / "reply.md")))
+        source = worker_admission.transcript_source(row, staff.ClaudeBackend())
+        write_text_atomic(source, json.dumps({"type": "user", "message": {"role": "user", "content": line}}) + "\n")
+        self.record_command("finish-pass", "--status", "interrupted", "--orphaned-launcher", at=3)
+        saved = worker_panes.worker_pass(row, run)
+        self.assertEqual(saved.get("status"), "interrupted")
+        self.assertEqual(pass_recorder.dispatch_delivery(saved).line, line)
+
+        for status in ("idle", "done", "working", "blocked"):
+            with self.subTest(status=status):
+                self.world.locations[pane]["agent_status"] = status
+                observed = self.observation(row)
+                assert isinstance(observed, worker_panes.OpenWorker)
+                expected = (worker_panes.CloseAllowed() if status in ("idle", "done")
+                            else worker_panes.Kept(f"agent state is {status}"))
+                self.assertEqual(worker_panes.can_close(observed, run=worker_panes.DispatchRun(run)), expected)
 
     def test_pass_end_and_restore_close_an_interrupted_worker_without_a_reply_and_keep_a_live_turn(self) -> None:
         from scripts.message import send
@@ -2576,6 +2615,28 @@ class WorkerPaneTests(StaffTestCase):
                 self.assertEqual((len(self.world.launches), self.world.stops), (1, []))
             finally:
                 _ = launcher.communicate("release")
+
+    def test_detached_run_fixture_publishes_after_supervisor_readiness(self) -> None:
+        row = self.worker()
+        run = self.root / "run"
+        path = run / "detached_runs" / (row.name + ".json")
+        readiness = io.StringIO()
+        supervisor = MagicMock(spec=subprocess.Popen)
+        supervisor.pid = 123
+        supervisor.stdout = readiness
+
+        def release_readiness(readers: list[io.StringIO], _writers: list[io.StringIO], _errors: list[io.StringIO],
+                              _timeout: float) -> tuple[list[io.StringIO], list[io.StringIO], list[io.StringIO]]:
+            self.assertFalse(path.exists(), "The fixture published the record before readiness.")
+            _ = readiness.write("ready\n")
+            _ = readiness.seek(0)
+            return readers, [], []
+
+        with (patch.object(subprocess, "Popen", return_value=nullcontext(supervisor)),
+              patch.object(select, "select", side_effect=release_readiness) as read_ready,
+              live_detached_run(run, row)):
+            read_ready.assert_called_once()
+            self.assertTrue(path.is_file())
 
     def test_close_keeps_a_worker_with_a_live_detached_run(self) -> None:
         for live in (True, False):
@@ -4101,42 +4162,6 @@ class WorkerPaneTests(StaffTestCase):
                                  models_registry.launch_settings("direct", "impl", family).model)
                 self.assertEqual(environment["CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"], str(target))
                 self.assertEqual(environment.get("CARGO_BERTH_SESSION_ID"), f"{self.parent.current_session}.phase-earlier")
-
-    def test_group_account_move_keeps_saved_document_job_settings(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-        from scripts.accounts import pane_moves
-
-        for role in ("designer", "reviewer"):
-            with self.subTest(role=role), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
-                name = f"i1716-00e4a339-6-{role}-move"
-                identity = staff.native_id(fixture_runtime_id(name))
-                claim = staff.DesignWorkerClaim(identity, role)
-                row = staff.ensure_worker(identity, name, fixture.owner.id, design_claim=claim)
-                fixture.world.add(row, "w1:p1", family="claude", live=True)
-                dispatch_role = "astra-designer" if role == "designer" else "astra-reviewer"
-                fixture.dispatch(row, role=dispatch_role)
-                _ = write_registry(fixture.root / "conf/models.conf", {
-                    "roles": {"worker.implement.model": "codex:gpt-test:high", f"{role}.model": "codex:gpt-test:high"},
-                    "design_roles.claude": {role: "opus:high"},
-                }, update=True)
-                source = {"CLAUDE_CONFIG_DIR": str(fixture.root / ".claude1")}
-                saved = ["--model", "sonnet", "--effort", "medium"]
-                # The i1716- name takes the test-role continuation check; this test covers launch settings only.
-                with (patch.object(restart, "session_launch", return_value=("claude", source, saved)),
-                      patch.object(pane_moves, "_continue_pass", return_value=True)):
-                    result = fixture.move("claude2")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                (family, arguments, environment), = fixture.world.requests
-                self.assertEqual(family, "claude")
-                self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
-                self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
-                self.assertEqual(arguments[arguments.index("--effort") + 1], "medium")
-                self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(fixture.root / ".claude2"))
-                moved = staff.by_id(row.id)
-                assert moved is not None
-                self.assertEqual(moved.role, staff.KnownWorkerRole(dispatch_role))
-                self.assertEqual((moved.current_session, moved.design_claim), (row.current_session, claim))
 
     @staticmethod
     def select_codex_account(label: str) -> None:

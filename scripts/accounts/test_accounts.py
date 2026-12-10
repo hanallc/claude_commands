@@ -36,7 +36,7 @@ import tempfile
 import time
 import unittest
 import urllib.request
-from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from collections.abc import Callable, Generator, Iterator
@@ -59,7 +59,7 @@ from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, private_publication_peer,
 )
 from scripts.agents import stop_resume
-from scripts.agents import remote, stop_results
+from scripts.agents import remote, restart, stop_results
 from scripts.agents.test_support import write_machine_config
 from scripts.accounts import pane_moves
 from scripts.message import codex_daemon, process_table, sessions
@@ -183,9 +183,17 @@ class PaneMoveFixture(Protocol):
     stop: Callable[[staff.StaffRow, herdr.Herdr], bool]
     panes: Callable[[], list[herdr.PaneIdentity]]
     prompt: Callable[..., None]
+    launch_directories: list[Path]
 
-    def add(self, row: staff.StaffRow, pane: str, *, family: Literal["claude", "codex"] = "claude",
-            live: bool = True) -> None: ...
+    def process_starts(self) -> AbstractContextManager[None]: ...
+
+    def run(self, *arguments: str, deadline: float = ...) -> str: ...
+
+    def end_agent(self, pane: str) -> None: ...
+
+    def add(self, row: staff.StaffRow, pane: str, *, live: bool = True,
+            family: Literal["claude", "codex"] = "claude", terminal: str = "",
+            label: str = "", workspace: str = "w1", tab: str = "w1:t1") -> None: ...
 
 
 def pane_move_fixture() -> PaneMoveFixture:
@@ -294,8 +302,7 @@ class AccountsConfigurationTests(unittest.TestCase):
             with patch.dict(os.environ, {"CONF_DIR": temporary}):
                 account_config = conf.read("accounts")
                 configured = account_config.values()
-                typed_parsers = {agent_accounts.CLAUDE_CREDIT_USE_KEY: agent_accounts.parse_claude_credit_accounts,
-                                 "codex_workers.move_to_claude": conf.on_off}
+                typed_parsers = {agent_accounts.CLAUDE_CREDIT_USE_KEY: agent_accounts.parse_claude_credit_accounts}
                 readers: dict[str, set[str]] = {key: {"value"} for key in typed_parsers}
                 sources = [*(root / "scripts/accounts").glob("*.py"), *(root / "scripts/whoami").glob("*.py")]
                 for source in sources:
@@ -771,6 +778,20 @@ class McpConfigurationFixture(TypedDict):
     oauthAccount: McpFixtureIdentity
     mcpServers: dict[str, object]
     projects: dict[str, McpProjectFixture]
+
+
+@final
+class ConsoleWorkersMoveTests(unittest.TestCase):
+    def test_refusal_appends_to_the_move_log(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = root / "move.log"
+        _ = log.write_text("Move requested\n", encoding="utf-8")
+        with patch.object(quota_alert, "move_workers_now", side_effect=accounts.AccountsError("Move refused")) as move:
+            code = quota_alert.main(["console-group-move", "--log", str(log), "--requester", "", "workers", "codex2"])
+
+        self.assertEqual(code, 1)
+        self.assertEqual(log.read_text(encoding="utf-8"), "Move requested\nMove refused\n")
+        move.assert_called_once_with("codex2", initiator="nate: console page")
 
 
 @final
@@ -10705,6 +10726,40 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.assertEqual((self.run_dir / "progress_history_state.json").read_bytes(), before)
 
 
+class PaneWorkerMoveLaunchTests(unittest.TestCase):
+    def test_group_account_move_keeps_saved_document_job_settings(self) -> None:
+        for role in ("designer", "reviewer"):
+            with self.subTest(role=role), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                name = f"i1716-00e4a339-6-{role}-move"
+                identity = staff.native_id(fixture_runtime_id(name))
+                claim = staff.DesignWorkerClaim(identity, role)
+                row = staff.ensure_worker(identity, name, fixture.owner.id, design_claim=claim)
+                fixture.world.add(row, "w1:p1", family="claude", live=True)
+                dispatch_role = "astra-designer" if role == "designer" else "astra-reviewer"
+                fixture.dispatch(row, role=dispatch_role)
+                _ = write_registry(fixture.root / "conf/models.conf", {
+                    "roles": {"worker.implement.model": "codex:gpt-test:high", f"{role}.model": "codex:gpt-test:high"},
+                    "design_roles.claude": {role: "opus:high"},
+                }, update=True)
+                source = {"CLAUDE_CONFIG_DIR": str(fixture.root / ".claude1")}
+                saved = ["--model", "sonnet", "--effort", "medium"]
+                # The i1716- name takes the test-role continuation check; this test covers launch settings only.
+                with (patch.object(restart, "session_launch", return_value=("claude", source, saved)),
+                      patch.object(pane_moves, "_continue_pass", return_value=True)):
+                    result = fixture.move("claude2")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                (family, arguments, environment), = fixture.world.requests
+                self.assertEqual(family, "claude")
+                self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
+                self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
+                self.assertEqual(arguments[arguments.index("--effort") + 1], "medium")
+                self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(fixture.root / ".claude2"))
+                moved = staff.by_id(row.id)
+                assert moved is not None
+                self.assertEqual(moved.role, staff.KnownWorkerRole(dispatch_role))
+                self.assertEqual((moved.current_session, moved.design_claim), (row.current_session, claim))
+
 
 class PickerTests(unittest.TestCase):
     home: Path = Path()
@@ -10895,8 +10950,9 @@ class PickerTests(unittest.TestCase):
             "why": "manual", "scope": "group", "window": "unknown", "cause": "by hand"}
         moves.append_move(request)
         stamp = self.now.isoformat()
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=stamp, tool="codex",
-            fallback_at=stamp, owner="codex1", cause="credits off", why="credits off", moved=["direct", "fix"]))
+        with moves.store_file().open("a", encoding="utf-8") as output:
+            _ = output.write(json.dumps(dict(kind="routed to claude", at=stamp, tool="codex",
+                fallback_at=stamp, owner="codex1", cause="credits off", why="credits off", moved=["direct", "fix"])) + "\n")
         with patch.object(accounts, "datetime", PickerTime):
             text = accounts.status_report(detail=True)
         self.assertIn("by hand", text)
@@ -10907,13 +10963,17 @@ class PickerTests(unittest.TestCase):
         self.assertIn("direct", routing)
         self.assertIn("— open", routing)
         self.assertNotIn("routed to claude", text.split("Codex work routing:", 1)[0])
-        moves.append_routing(moves.RoutedBack(kind="routed back", at=stamp, tool="codex",
-            fallback_at=stamp, owner="codex1", restored=["direct"], kept=["fix"]))
         failed_at = (self.now + timedelta(minutes=1)).isoformat()
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=failed_at, tool="codex",
-            fallback_at=failed_at, owner="unknown", cause="refusal", why="Codex refused work for quota", moved=["direct"]))
-        moves.append_routing(moves.RoutingNotRestored(kind="routing not restored", at=failed_at, tool="codex",
-            fallback_at=failed_at, owner="unknown", outcome="failed", restored=[], kept=[], failed=["worker (unreadable)"]))
+        with moves.store_file().open("a", encoding="utf-8") as output:
+            for row in (
+                dict(kind="routed back", at=stamp, tool="codex", fallback_at=stamp, owner="codex1",
+                     restored=["direct"], kept=["fix"]),
+                dict(kind="routed to claude", at=failed_at, tool="codex", fallback_at=failed_at, owner="unknown",
+                     cause="refusal", why="Codex refused work for quota", moved=["direct"]),
+                dict(kind="routing not restored", at=failed_at, tool="codex", fallback_at=failed_at, owner="unknown",
+                     outcome="failed", restored=[], kept=[], failed=["worker (unreadable)"]),
+            ):
+                _ = output.write(json.dumps(row) + "\n")
         with patch.object(accounts, "datetime", PickerTime):
             routing = accounts.status_report(detail=True).split("Codex work routing:", 1)[1]
         self.assertEqual(routing.count("routed to claude"), 2)
@@ -10927,8 +10987,10 @@ class PickerTests(unittest.TestCase):
     def test_status_detail_shows_scheduled_claude_routing_as_auto(self) -> None:
         self.codex("default", "worker@example.invalid")
         stamp = self.now.isoformat()
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=stamp, tool="codex",
-            fallback_at=stamp, owner="codex1", cause="auto", why="auto: workers-once", moved=["direct"]))
+        path = moves.store_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps(dict(kind="routed to claude", at=stamp, tool="codex",
+            fallback_at=stamp, owner="codex1", cause="auto", why="auto: workers-once", moved=["direct"])) + "\n")
         with patch.object(accounts, "datetime", PickerTime):
             text = accounts.status_report(detail=True)
         routing = text.split("Codex work routing:", 1)[1]
