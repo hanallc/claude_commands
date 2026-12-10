@@ -89,7 +89,8 @@ from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.herdr.pane_launch import BERTH_SESSION_ENV, CODE_MODE_ENV
-from scripts.lib import build_folders, cancellation, conf, git_files, land_main, session_folder, unit_runs, waiting_rows
+from scripts.lib import (build_folders, cancellation, conf, git_files, land_main, session_folder,
+                         test_container, unit_runs, waiting_rows)
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, TYPE_CHECK_BRANCH, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
@@ -1530,8 +1531,13 @@ def gate_child_environment(environment: Mapping[str, str], descriptors: tuple[in
 
 def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
                    environment: dict[str, str], log: Path, *,
-                   kind: GateJobKind = GateJobKind.TEST_MODULE) -> RunningGateJob:
+                   kind: GateJobKind = GateJobKind.TEST_MODULE, container: bool = False) -> RunningGateJob:
     module = test_module_name(repo, suite, path)
+    if container and kind is GateJobKind.TEST_MODULE:
+        try:
+            argv = test_container.wrap(argv, log.parent, checkout=repo)
+        except ValueError as error:
+            raise GateRefused(str(error)) from error
     output = log.open("w+")
     started = time.monotonic()
     started_at = time.time()
@@ -2294,6 +2300,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     rerun_failed_modules = shared or isinstance(selected, (SelectedModules, NamedModules)) or machine.rerun_failed_modules
     named = isinstance(selected, NamedModules)
     placed = isinstance(local_grant, LocalGateAssignment)
+    container = placed and sys.platform == "linux" and conf.local_host_key_name() == "natedev"
     under_parent = shared and named and not placed and isinstance(outer_reservation(match_cpu_pool=True), OuterReservation)
     needs_shared_slots = shared and not under_parent
     if under_parent:
@@ -2725,6 +2732,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         with cancellation.defer_cleanup_signals():
                             if request.kind is GateJobKind.TYPE_CHECK:
                                 job = start_gate_job(suite, path, argv, repo, job_environment, log, kind=request.kind)
+                            elif container:
+                                job = start_gate_job(suite, path, argv, repo, job_environment, log, container=True)
                             else:
                                 job = start_gate_job(suite, path, argv, repo, job_environment, log)
                             job.folder_cleanup = folder_cleanup

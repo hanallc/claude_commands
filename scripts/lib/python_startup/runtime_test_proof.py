@@ -113,13 +113,41 @@ def _gate_command(pid: str) -> bool:
     return False
 
 
+def resolve_bwrap() -> str | None:
+    """Resolve the executable used for gate test containers."""
+    from shutil import which
+
+    path = which("bwrap")
+    return os.path.realpath(path) if path else None
+
+
+def _parent_and_session(pid: int) -> tuple[int, int]:
+    with open(f"/proc/{pid}/stat", "rb") as source:
+        fields = source.read().rpartition(b") ")[2].split()
+    return int(fields[1]), int(fields[3])
+
+
+def _bwrap_child_of_gate(pid: int, gate: str) -> bool:
+    try:
+        parent, session = _parent_and_session(pid)
+        if str(parent) != gate or session != pid:
+            return False
+        executable = resolve_bwrap()
+        return executable is not None and os.path.samefile(f"/proc/{pid}/exe", executable)
+    except (OSError, IndexError, ValueError):
+        return False
+
+
 def _gate_identity() -> GateParent:
     parent = os.environ.get("GATE_PARENT_PID", "")
     if not parent:
         return UnverifiedGateParent()
     if sys.platform != "linux":
         return TrustedGateParent(parent)
-    if parent != str(os.getppid()):
+    caller = os.getppid()
+    if parent != str(caller):
+        if _bwrap_child_of_gate(caller, parent):
+            return _gate_source_identity(parent)
         return UnverifiedGateParent()
     identity = _gate_source_identity(parent)
     if isinstance(identity, UnverifiedGateParent) and _gate_command(parent):
@@ -186,10 +214,7 @@ def _descends_from_gate_module() -> bool:
         if pid <= 1:
             break
         try:
-            with open(f"/proc/{pid}/stat", "rb") as source:
-                fields = source.read().rpartition(b") ")[2].split()
-            parent = int(fields[1])
-            session = int(fields[3])
+            parent, session = _parent_and_session(pid)
         except (OSError, IndexError, ValueError):
             return False
         # The gate starts each module in a new session.
