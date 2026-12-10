@@ -66,7 +66,7 @@ def placement_arguments(episode: str, since: float, pid: int, worktree: Path, pa
     return ["place-step", "--once", *(("--wait-events",) if wait_events else ()),
         "--episode", episode, "--since", str(since),
         "--pid", str(pid), "--repo-root", str(worktree), "--package", package, "--kind", kind,
-        "--source-key", source_key, "--session-id", session, "--target", "mac", "--mac-queue",
+        "--source-key", source_key, "--session-id", session, "--needs", "macos",
         "--assignment-file", str(assignment_file), "--token", "none", "--", *argv]
 
 
