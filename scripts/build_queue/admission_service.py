@@ -3346,6 +3346,8 @@ class AdmissionServer:
         self.settlement_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.source_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.no_client_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        # List 2602: the producer hears when a pinned run stops at the permission's end.
+        self.pin_end_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         # The notices sent for runs whose clients are still stopped; send.py keeps each key across restarts.
         self.no_client_notices: set[str] = set()
         self.reading_alert_needs_clear: bool = True
@@ -9898,6 +9900,7 @@ done
                     self._record_caller_version(request, connection, persist_change=False)
                 terminal = placement.TerminalAttemptReport(placement.PrelaunchRefused(request.reason),
                     placement.DispatchPathPending('provider settlement remains pending'), self.clock.now())
+                self._end_failed_pin(assignment, request.reason)
                 self._refresh_after_mac_busy_refusal(assignment.destination, terminal)
                 retained = request.claim if isinstance(request.claim, placement.ProviderClaimReference) else saved.provider
                 refused = replace(saved, terminal_report=terminal, provider=retained,
@@ -10107,6 +10110,34 @@ done
         print(f"memory admission: producer {permission.producer} pinned this run of {permission.member} "
               + f"to {permission.machine}: {permission.words}", file=sys.stderr, flush=True)
         self.persist()
+
+    def _end_failed_pin(self, assignment: placement.PlacementAssignment, reason: str) -> None:
+        """A pinned run whose machine reservation fails after the permission's end loses the permission (List 2602).
+
+        The run's next request then gets the one-line refusal, so the reservation loop ends. The producer hears it once.
+        """
+        request = self.placement_requests.get(assignment.episode)
+        if request is None or not isinstance(request.run, wire.RunIdentity):
+            return
+        now = self.clock.now()
+        ended = {holder: permission for holder, permission in self.machine_permissions.items()
+                 if permission.run == request.run and now >= permission.until}
+        for holder, permission in ended.items():
+            del self.machine_permissions[holder]
+            end = datetime.fromtimestamp(permission.until, user_zone()).strftime("%Y-%m-%d %H:%M %Z")
+            message = (f"Build queue: your machine permission for {permission.member} on {permission.machine} "
+                       + f"ended at {end}.\nThe {permission.machine} reservation failed ({reason}), so the run stops.\n"
+                       + "Give a new permission if the run must use this machine.")
+            print(f"memory admission: the run of {permission.member} pinned to {permission.machine} by producer "
+                  + f"{permission.producer} stops: the reservation failed after the permission's end", file=sys.stderr, flush=True)
+            try:
+                thread = threading.Thread(target=self.pin_end_alert_send.send, args=(permission.producer, message),
+                                          name="admission-pin-end-notice", daemon=True)
+                thread.start()
+            except RuntimeError as error:
+                print(f"memory admission: cannot send the pin end notice: {error}", file=sys.stderr)
+        if ended:
+            self.persist()
 
     def _machine_pin(self, connection: Connection | NoConnection) -> wire.MachinePin:
         """The machine of the caller's waiting permission; the question takes nothing."""
@@ -11543,6 +11574,7 @@ done
         self.settlement_alert_send.finish()
         self.source_alert_send.finish()
         self.no_client_alert_send.finish()
+        self.pin_end_alert_send.finish()
         os.close(self.reading_events)
         os.close(self.config_events)
         os.close(self.priority_events)

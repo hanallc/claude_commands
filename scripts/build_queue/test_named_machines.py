@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import socket
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import uuid
@@ -21,9 +22,11 @@ from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import execution_identity, named_machines, placement
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
-from scripts.build_queue.placement_test_support import PlacementFixture, authorize_mac, placement_request
+from scripts.build_queue.placement_test_support import (PlacementFixture, assignment_for, authorize_mac, placement_request,
+                                                        publish_candidate)
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_targets import target_config
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 
 PRODUCER_SESSION = str(uuid.UUID(int=1))
@@ -568,6 +571,41 @@ class MachinePermissionTests(unittest.TestCase):
         self.as_showrunner()
         _, written = self.step()
         self.assertIn("pinned this run of builds to mac", written)
+
+
+class FailedPinTests(unittest.TestCase):
+    """List 2602 (bob 15:01 point 9): a pinned run's failed reservation after the permission's end stops the run."""
+
+    def test_a_failed_reservation_after_the_end_ends_the_permission_and_tells_the_producer(self) -> None:
+        fixture = self.enterContext(PlacementFixture())
+        request = placement_request(fixture)
+        assert isinstance(request.run, wire.RunIdentity)
+        permission = wire.MachinePermission("unit-id", "builds", "bob", "mac", "proof", fixture.clock.now() + 60,
+                                            request.run)
+        fixture.server.machine_permissions["unit-id"] = permission
+        _ = publish_candidate(fixture, request)
+        assignment = assignment_for(fixture, request)
+        sent: list[tuple[str, str]] = []
+        delivered = threading.Event()
+
+        def send(recipient: str, message: str, once_key: str = "") -> bool:
+            del once_key
+            sent.append((recipient, message))
+            delivered.set()
+            return True
+
+        with mock.patch.object(service, "send_admission_alert", send), redirect_stderr(io.StringIO()):
+            _ = fixture.server.handle_request(wire.ClaimFailure("before", assignment, "blocked"))
+            self.assertIn("unit-id", fixture.server.machine_permissions, "before the end the run keeps its pin")
+            fixture.clock.advance(120)
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            _ = fixture.server.handle_request(wire.ClaimFailure("after", assignment, "blocked"))
+            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+        self.assertEqual(fixture.server.machine_permissions, {})
+        recipient, message = sent[0]
+        self.assertEqual(recipient, "bob")
+        self.assertIn("The mac reservation failed (blocked), so the run stops.", message)
 
 
 class PermissionEndTests(unittest.TestCase):
