@@ -60,21 +60,25 @@ Copy wrappers apply this rule before target overrides.
 Promotion without tests uses natedev.
 Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.
 Only a producer session can ask for named machines (List 845, List 2602). A unit asks its producer to run the command.
-A named-machine request is a `--targets` list, `BUILDLOG_GATE_TARGETS`, or a `verify.sh --target` pin.
+A named-machine request is a `--targets` list or `BUILDLOG_GATE_TARGETS`. `verify.sh` has no flag that names a machine.
 The admission service reads the peer process from the socket and walks its parent chain to the first Claude session.
 The staff record of that session must have the kind `producer`.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
 A Codex process on the chain, a unit or showrunner session, no session, or an unreadable staff record or session registry gets one refusal line.
 A failed read refuses only that request; the service keeps serving.
 The refusal starts with "This run may not name a machine; the queue chooses the machine." and then says that only a producer can authorize a named machine.
-A producer can let the next run of one staff member name machines: `admission_client.py allow-machines <member> <machines> "<reason>"` (List 2602).
+A producer can pin the next run of one staff member to one machine: `admission_client.py allow-machine <member> <machine> --until <HH:MM> "<reason>"` (List 2602).
+`--until` is a time in the user's zone.
 The service keeps the permission in its state, held by the staff id of that member.
-The first run of that member that names only these machines takes the permission. Later steps of the same run keep it until the run ends.
-An unused permission ends after `named_machine_permission.unused_minutes` in `build_admission.conf`.
+The next run of that member takes the permission. Later steps of the same run keep it until the run ends.
+An unused permission ends at its `--until` time.
 The service log names the producer each time a run takes a permission.
-The configured default needs no proof. `--mac` and `--local` are not named machines.
-`mac_queue_run.py` sends each Mac command with `--needs macos`, also from a timer. The queue places it on the configured macOS target, so the command names no machine and List 845 does not apply. A `verify.sh --target mac` pin is still a named machine.
-Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
+`verify.sh` asks the queue for the caller's waiting permission. Tests set `VERIFY_MACHINE_PIN` in its place.
+A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason `producer <name>: <reason>`.
+A pin to another machine pins the movable steps to that machine.
+`verify.sh` refuses `--mac`, `--local` and `--target` with one line: "You may not ask for a machine; only a producer can authorize a named machine."
+The configured default needs no proof.
+`mac_queue_run.py` sends each Mac command with `--needs macos`, also from a timer. The queue places it on the configured macOS target, so the command names no machine and List 845 does not apply.Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.
 The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.
 `GateTargets` records candidate names in registry order and reasons for excluded machines.
@@ -97,7 +101,7 @@ A scaler assignment uses a cloud slot until the queue confirms settlement.
 - natedev is `Held` while `build_hold.home_holds` finds a hold in force: `ReleaseEstimated` with an ETA, else `UntilReleased`. The last release removes its file at once and natedev becomes free. Old cycle records still identify files left by a completed hold.
 - The Mac is `Held` whenever a block record exists (`read_claim_block`, the same reader `claim` uses): `ExpiresAt` before its expiry, `AwaitingBlockRemoval` after it. It is `Running` when `mac_test.read_claims` finds a claim that holds work (`mac_test.run_holds_work`), with one `RunningJob` per such claim, oldest first, otherwise `Free`. Each kept claim (`mac_test.run_is_kept`) gives one `KeptClaim` in the `Held`, `Running` or `Free` state. `Unreachable` and `StateUnreadable` carry no kept claims. The state does not change or remove a kept claim. `status_claims` splits the Mac claim folder by `mac_test.claim_kind`: a `GUEST` claim belongs to `mac-linux`, and the `mac` state reads only the other claims. `TargetSnapshot.claims` keeps every claim. Build limits counts each claim only in its own lane. A claim file it cannot read, `claims/<repo>.json` or `run.json`, is `StateUnreadable`.
 - `StateUnreadable` carries the `OSError`, `UnicodeError` or `mac_test.StateReadError` text. A failed-probe record also makes a target `Unreachable`, before any AWS state lookup.
-- `target_eligibility(repo_root, package, routing: Routing) -> tuple[EligibleTarget | ExcludedTarget, ...]` gives one result per configured target in config order. `Routing = AnyEligibleTarget | LocalRequired(reason)`, with `ANY_ELIGIBLE_TARGET` as the shared value. A `linux` target is always eligible. A `macos` target is excluded with the `LocalRequired` reason under `--local`, with `repo` when the repository is unknown, its settings have no `linux_only.<repo>` key, or its workspace cannot be read. It is excluded with `linux_only` under the one rule in `eligibility.linux_only_policy`: a named package is checked alone, and no package checks every workspace member. A `check`, `lint` or `doc` step ignores `linux_only` (`eligibility.linux_only_applies`). Each `ssh` target is judged by its own settings file.
+- `target_eligibility(repo_root, package, routing: Routing) -> tuple[EligibleTarget | ExcludedTarget, ...]` gives one result per configured target in config order. `Routing = AnyEligibleTarget | LocalRequired(reason)`, with `ANY_ELIGIBLE_TARGET` as the shared value. A `linux` target is always eligible. A `macos` target is excluded with the `LocalRequired` reason under a natedev pin, with `repo` when the repository is unknown, its settings have no `linux_only.<repo>` key, or its workspace cannot be read. It is excluded with `linux_only` under the one rule in `eligibility.linux_only_policy`: a named package is checked alone, and no package checks every workspace member. A `check`, `lint` or `doc` step ignores `linux_only` (`eligibility.linux_only_applies`). Each `ssh` target is judged by its own settings file.
 
 ### The target command: `scripts/build_targets/build_targets.py`
 
@@ -226,14 +230,14 @@ The target table supplies each remote target's platform.
 
 `build`, `test`, `check`, `doc`, `example`, and lint judgments use this order from their first step.
 The default order is Mac, then natedev.
-`--target <name>` pins movable steps to one target and waits for it.
-`--mac "<reason>"` pins movable steps to the Mac.
-`--local "<reason>"` pins all steps to natedev.
+A producer's pin to a named target pins movable steps to that target and waits for it.
+A producer's Mac pin runs movable steps only on the Mac.
+A producer's natedev pin runs all steps on natedev.
 A pin keeps admission, spending, and version checks.
 Remote steps take no natedev grant or cargo token.
 A remote refusal never sends a pinned movable step to natedev.
 A `busy` decline after a Mac assignment does not end a pinned step: the step waits in its queue episode for its next assignment.
-Lint repairs run on natedev, including under `lint --mac`. The one exception is the Mac fix pass after a held Mac `mend-check` finding.
+Lint repairs run on natedev, including under a Mac pin. The one exception is the Mac fix pass after a held Mac `mend-check` finding.
 
 | Step | Remote verb | Kind |
 | --- | --- | --- |
@@ -253,7 +257,7 @@ An unpinned final keeps the local clean-tree and compiler checks and can save a 
 A pinned final runs both steps on its target and keeps the clean-tree check.
 It saves no pass because a saved pass describes this machine.
 
-- `route_test` runs after the per-call wait files and cleanup trap exist, and before the per-call `wait-local` and the cargo token. It reads the `eligible` table and records an excluded Mac at once (`BUILDLOG_MAC=declined`, and its reason in `BUILDLOG_MAC_REASON` and `BUILDLOG_LOCAL_REASON` unless `--local` was given), also when `offload.py` is never called. It then visits the eligible targets in config order:
+- `route_test` runs after the per-call wait files and cleanup trap exist, and before the per-call `wait-local` and the cargo token. It reads the `eligible` table and records an excluded Mac at once (`BUILDLOG_MAC=declined`, and its reason in `BUILDLOG_MAC_REASON` and `BUILDLOG_LOCAL_REASON` unless a natedev pin was given), also when `offload.py` is never called. It then visits the eligible targets in config order:
   - natedev: `check_routing_hold` (`register-local`). Exit 0 sends the test to natedev. Exit 10 or 12 goes on to the next target, so a filtered test can still pass on the Mac when natedev's hold state cannot be read.
   - an `ssh` target: `try_mac_test <settings>` runs `offload.py run --settings <path>`. A pass or failure ends the call with the Mac's status. A pass prints `verify.sh: PASS on the Mac (macOS), so nothing ran on natedev.` and records `passed_full` or `passed_filter` with `host=mac`. A temporary decline or a lost run keeps the target on the retry list. Permanent exclusions (`no_tests`, `off`, `repo`, `linux_only`, `local_flag`) stop retries for that target.
 - With a retry list and a held natedev, the call waits for either machine. Each pass checks the hold with `check_routing_hold` (`register-local`), waits through `local_release_wait.py` for up to `BUILD_TARGETS_POLL_S` (15 s), then checks each Mac retry. A hold release wakes the wait early. A free Mac is tried before the next hold check. Only `busy` and `blocked` are passed as `--last-decline`.
@@ -698,7 +702,7 @@ No package selects the whole workspace.
 | `example [<package>] [--name <name>]` | Workspace or named example selection. |
 | `final [<package>] [--saved] [--tree <tree>]` | Workspace check and selected tests, or a saved-pass query. |
 | `test,lint,doc [<package>]` | Run a comma list of `test`, `lint`, and `doc` in the given order. |
-| `check + lint + test hana + test hana_diegetic + doc --mac "Mac-only docs"` | Run a step list in the given order. |
+| `check + lint + test hana + test hana_diegetic + doc` | Run a step list in the given order. |
 
 A comma list accepts one optional package and no verb flags. A lone `+` cannot be the package.
 A step list uses a lone `+` between `check`, `test`, `lint`, and `doc` steps.

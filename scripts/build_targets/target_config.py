@@ -79,7 +79,7 @@ class LocalRequired:
 
 Routing = AnyEligibleTarget | LocalRequired
 ANY_ELIGIBLE_TARGET = AnyEligibleTarget()
-# verify.sh --local pins a step to natedev.
+# A producer's natedev pin runs a step on natedev.
 LOCAL_CALLER = LocalRequired("local caller")
 # A step that writes the tree runs on natedev.
 WRITES_TREE = LocalRequired("step writes the tree")
@@ -87,12 +87,12 @@ WRITES_TREE = LocalRequired("step writes the tree")
 
 @dataclass(frozen=True)
 class MacOnly:
-    """verify.sh --mac-only: the step runs only on the Mac."""
+    """A producer's Mac pin: the step runs only on the Mac."""
 
 
 @dataclass(frozen=True)
 class PinnedTarget:
-    """verify.sh --target or --mac: the step runs only on the named target."""
+    """A producer's pin to a named target: the step runs only on that target."""
 
     target: str
 
@@ -163,7 +163,7 @@ MAC_ONLY = MacOnly()
 
 
 def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "") -> StepRoute:
-    """Apply the placement client's order: tree writes and --local stay on natedev, then --mac-only, then a pin."""
+    """Apply the placement client's order: tree writes and a natedev pin stay on natedev, then a Mac pin, then a named pin."""
     if local_reason:
         return LocalRequired(local_reason)
     if writes_tree:
