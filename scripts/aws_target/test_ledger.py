@@ -1924,17 +1924,29 @@ class LedgerTests(CostFixture):
         self.book.stage_gate_start(staging, self.settings, now)
         book = ledger.CostLedger(staging)
         request = replace(ended, attempt='next', at=now, expires=now + 3600, state=ledger.GateLaunchPending())
-        booked = book.reserve_gate(self.settings, request)
+        owner = ledger.GateWorkerOwner(1, 'fixture', str(staging))
+        with book.gate_booking_transaction(self.settings) as transaction:
+            booked = transaction.reserve_gate(self.settings, request)
+            transaction.gate_owner(request.attempt, owner, now)
+            self.assertEqual(transaction.check_launch_booking(self.settings, request.attempt, now), '')
         self.assertIsInstance(booked, ledger.GateReserved)
         assert isinstance(booked, ledger.GateReserved)
-        self.assertEqual(book.reserve_gate(self.settings, request), replace(booked, created=False))
+        self.assertEqual(book.reserve_gate(self.settings, request),
+                         ledger.GateReserved(replace(booked.reservation, owner=owner), created=False))
         self.assertEqual(book.reserve_gate(self.settings, replace(request, attempt=ended.attempt)), ledger.GateAttemptEnded())
         self.assertEqual(book.reserve_gate(self.settings, replace(request, attempt='last')),
                          ledger.GateCapReached('gpu_size_trial_limit_usd'))
         document = ledger.mapping(cast(object, json.loads(book.path.read_text())))
-        self.assertEqual(document['revision'], 1)
+        self.assertEqual(document['revision'], 2)
         self.assertEqual(document['last_booking_number'], 2)
         self.assertEqual([row['attempt'] for row in ledger.rows(document, 'gate_reservations')], [request.attempt])
+
+        with book.gate_launch_transaction(request.attempt, request.region, self.settings) as launch:
+            self.assertEqual(launch.check_launch_booking(self.settings, request.attempt, now), '')
+        book.resolve_gate(request.attempt, ledger.GateRunning('i-next'))
+        book.resolve_gate(request.attempt, ledger.GateTerminated(now + 600, 'i-next'), settings_path=self.settings)
+        self.assertEqual(book.read_open_gate_evidence().gate_reservations, [])
+        self.assertEqual([row.attempt for row in book.read_snapshot().gate_reservations], [ended.attempt, request.attempt])
 
     def test_price_refresh_uses_the_configured_interval_across_restart(self) -> None:
         calls: list[int] = []

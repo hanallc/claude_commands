@@ -850,7 +850,7 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
                 uncertain.append(UncertainGateLaunch(reservation, (region,), 'Name=client-token,Values=' + token))
             elif item.launch_record_checked:
                 worker.book.resolve_gate(reservation.attempt, ledger.GateAbsent(int(worker.clock())),
-                                         expected_owner=reservation.owner)
+                                         expected_owner=reservation.owner, settings_path=worker.settings_path)
             else:
                 regions = (reservation.region,) if reservation.region else tuple(settings().words('regions'))
                 uncertain.append(UncertainGateLaunch(reservation, regions, 'Name=tag:GateAttempt,Values=' + reservation.attempt))
@@ -888,7 +888,7 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
                     complete = False
                 else:
                     worker.book.resolve_gate(reservation.attempt, ledger.GateAbsent(int(worker.clock())),
-                                             expected_owner=reservation.owner)
+                                             expected_owner=reservation.owner, settings_path=worker.settings_path)
         except (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError) as error:
             print(cleanup_error_message('describe-instances', error), file=sys.stderr)
             complete = False
@@ -1097,9 +1097,9 @@ class GateWorker:
 
         def saved_termination() -> bool:
             with suppress(ledger.LedgerUnavailable):
-                return any(row.attempt == attempt and row.region == targets.region
-                           and isinstance(row.state, ledger.GateTerminated) and row.state.confirms(targets.instances)
-                           for row in self.book.read_snapshot().gate_reservations)
+                row = self.book.read_gate_booking(attempt)
+                return (row is not None and row.region == targets.region and isinstance(row.state, ledger.GateTerminated)
+                        and row.state.confirms(targets.instances))
             return False
 
         try:
@@ -1179,7 +1179,7 @@ class GateWorker:
             if not confirmed:
                 self.report_unconfirmed_termination(self.box_region, {state})
         self.book.resolve_gate(attempt, ledger.GateTerminated(int(self.clock()), instance), cleanup=targets,
-                               observation=termination, instance_not_found=not_found)
+                               observation=termination, instance_not_found=not_found, settings_path=self.settings_path)
 
     def cleanup_timeout(self, operation: Literal['terminate-instances', 'describe-instances'],
                         deadline: float) -> float | Literal['deadline reached']:
@@ -1250,7 +1250,7 @@ class GateWorker:
                     self.book.resolve_gate(box.attempt,
                         ledger.GateTerminated(int(self.clock()), primary), cleanup=box.targets, observation=observation,
                         instance_not_found=len(box.targets.instances) == 1 and
-                        (observation is None or observation.state != 'terminated'))
+                        (observation is None or observation.state != 'terminated'), settings_path=self.settings_path)
                     continue
                 except ledger.GateCleanupSuperseded as error:
                     print('gate cleanup: ' + str(error), file=sys.stderr)
@@ -1634,7 +1634,7 @@ class GateWorker:
         pin = saved_pin(request)
         values = settings()
         if refusal := pin.off_box_refusal(values):
-            self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+            self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())), settings_path=self.settings_path)
             return CloudDeclined(refusal, 'aws_closed')
         paired = request.get('task') == 'paired'
         if self.cpu_trial_type:
@@ -1652,12 +1652,14 @@ class GateWorker:
                 print(f'Cloud gate skips {" ".join(deployed.unsupported_types)}: the stack does not allow it. Run deploy.py up.',
                       flush=True)
             if len(deployed.unsupported_types) == len(sizes) and not resuming:
-                self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
+                self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())),
+                                       settings_path=self.settings_path)
                 return CloudDeclined('The stack allows no configured gate type; run deploy.py up', 'aws_closed')
         allowed = cpu_trial_variants(deployment, self.cpu_trial_type) if self.cpu_trial_type else deployed.variants
         variants: Sequence[GateLaunchVariant] = tuple(variant for variant in allowed if pin.admits(variant))
         if not variants and not resuming:
-            self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
+            self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())),
+                                   settings_path=self.settings_path)
             return CloudDeclined(f'No deployed gate subnet matches {pin.words()}', 'aws_closed')
         expires = ledger.instant(request, 'expires')
         if not resuming and 'retry_launch' in request:
@@ -1675,7 +1677,7 @@ class GateWorker:
         eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires,
                                       live_policy=offer_policy, deferred_cooldowns=deferred_cooldowns)
         if not eligible:
-            self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+            self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())), settings_path=self.settings_path)
             if self.clock() >= expires:
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
             return CloudDeclined('No gate variant has a live Spot offer within the cap and available capacity')
@@ -1817,7 +1819,8 @@ class GateWorker:
                             launch_booking = None
                             if retry == 0:
                                 _ = hold.enter_context(self._cli_timing.step('prepare_gate_launch'))
-                                launch_booking = hold.enter_context(self.book.gate_launch_transaction(attempt, self.box_region))
+                                launch_booking = hold.enter_context(
+                                    self.book.gate_launch_transaction(attempt, self.box_region, self.settings_path))
                                 self.size_vcpus = vcpus
                                 if not fresh_assignment and self.clock() >= expires:
                                     launch_booking.close_gate(attempt, int(self.clock()))
@@ -1833,7 +1836,7 @@ class GateWorker:
                                     return
                                 now = int(self.clock())
                                 if launch_booking is None:
-                                    self.book.resolve_gate(attempt, ledger.GateAbsent(now))
+                                    self.book.resolve_gate(attempt, ledger.GateAbsent(now), settings_path=self.settings_path)
                                 else:
                                     launch_booking.close_gate(attempt, now)
                             # The stack lock does not wait. Keep it through the AWS call.
@@ -1930,13 +1933,15 @@ class GateWorker:
                     continue
                 if not definite_refusal(str(error)):
                     raise
-                self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
+                self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())),
+                                       settings_path=self.settings_path)
                 return CloudDeclined(f'{size} in {zone}: {launch_error_code(str(error))}', 'aws_closed')
             else:
                 # The time check stopped the send. Clear the launch marker before the next variant.
                 skipped_for_time = True
                 save(path, {**saved_order, 'variant': offset + 1})
-        self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
+        self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())),
+                               settings_path=self.settings_path)
         if skipped_for_time:
             record_lifetime_stop(request, 'launch refused')
             return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
@@ -1962,7 +1967,7 @@ class GateWorker:
                     with self._cli_timing.step('launch_switch'):
                         permission = self.launch_switch(request)
                     if isinstance(permission, CloudDeclined):
-                        self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+                        self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())), settings_path=self.settings_path)
                         return permission
                     uploads = [(gate_source.object_key(request), gate_source.archive_path(folder, request))]
                 elif request['source_key']:
@@ -2035,7 +2040,7 @@ class GateWorker:
                 return {'status': 'fallback', 'reason': 'The CPU gate trial has no cost reservation'}
             with ExitStack() as hold:
                 _ = hold.enter_context(self._cli_timing.cost_ledger_step('prepare_gate_booking'))
-                booking = hold.enter_context(self.book.gate_booking_transaction())
+                booking = hold.enter_context(self.book.gate_booking_transaction(self.settings_path))
                 if new_launch and previous is None:
                     if not paired:
                         with step('charges'):
@@ -2279,7 +2284,7 @@ class GateWorker:
             # A saved token or instance means AWS may have accepted the launch.
             if 'arguments' not in launch and 'instance' not in launch:
                 with suppress(ledger.GateCleanupInProgress):
-                    self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+                    self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())), settings_path=self.settings_path)
             return {'status': 'fallback', 'reason': str(error)}
         finally:
             if request.get('source_form') == gate_source.SOURCE_FORM and request.get('task') != 'paired':
