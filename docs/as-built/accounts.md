@@ -359,6 +359,29 @@ Each machine gets one summary line; success requires both updates and version re
 
 The [launch environment](nix-shell-launch.md) describes shared Nix setup and account environment preparation.
 
+### Swap Claude roles
+
+`agents move ROLE ROLE` swaps the selected accounts of two distinct Claude roles.
+The command accepts `units`, `showrunners`, and `producers`.
+Natedev acquires each role's move lock in name order.
+The swap uses the same quota check wait as a single move.
+The Mac uses one held command for each role on natedev.
+The authority registers both move batches when it saves the swap.
+The command applies the normal group move checks to both destinations before it writes either selection.
+The authority saves both history entries in an intent before it replaces `groups.json` in one write.
+The next role map writer appends any missing entries for the published swap before it changes a selection.
+Each member move uses its role's saved selection ID and target.
+The batches run in parallel.
+Each role releases its lock when its part of the swap ends.
+When the caller belongs to a role in the swap, the command starts the other batch in the background first.
+
+The initiating machine saves the unfinished members before it starts each role move.
+The command uses a saved swap only while both selection IDs remain current.
+A role keeps its saved retry list if the staff record or Claude session registry is unreadable.
+A retry uses the saved targets and skips members that completed.
+The command removes its retry record after both roles finish.
+If a background batch finishes later, the next swap removes the settled record before it starts a new swap.
+
 ## Moves, refusals, and workers
 
 Account moves use the shared stop and resume API.
@@ -1345,6 +1368,7 @@ The card and dialog read the same move progress records during each refresh.
 The Moves icon shows an accent dot and the title `Moves: N running` while moves run.
 Each running row's result cell shows **Show** and a compact progress bar.
 While a move waits for the quota check, the card and row show the same wait message.
+For a role swap, the wait record closes when the quota wait ends.
 **Close** hides the card in the open page. **Show** opens the card for that move again.
 The page keeps the card closed across refreshes.
 When the move ends, the dialog replaces progress with the result and enables **Clear**.
