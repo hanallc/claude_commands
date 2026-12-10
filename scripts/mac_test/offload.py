@@ -77,7 +77,7 @@ from scripts.buildlog import store
 from scripts.buildlog import repository as buildlog_repository
 from scripts.buildlog import transfer_bytes
 from scripts.build_targets import target_config
-from scripts.mac_test import eligibility, floor_claims, mac_transport, nextest_log
+from scripts.mac_test import eligibility, floor_claims, leftover_alert, mac_transport, nextest_log
 from scripts.mac_test.mac_transport import CommandOutput as CommandOutput
 from scripts.mac_test.eligibility import (
     MacVerb,
@@ -4491,6 +4491,10 @@ def read_leftovers(config: SshConnectionSettings, host: str, script: str,
     for line in result.stdout.splitlines():
         if line.startswith((run_token.KILLED_PREFIX, UNSIGNALED_PREFIX)):
             print(f"mac_test: {line}", file=sys.stderr, flush=True)
+    # A person must end each unsignaled leftover, so the duty holder gets one alert for them.
+    unsignaled = tuple(line for line in result.stdout.splitlines() if line.startswith(UNSIGNALED_PREFIX))
+    if unsignaled:
+        leftover_alert.notify(eligibility.ssh_target_state_directory(target or "mac"), host, unsignaled)
     if isinstance(result, mac_transport.MacCommandExited):
         status = result.status
         answer = parse_leftover_count(result.output)

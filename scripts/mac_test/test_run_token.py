@@ -15,7 +15,9 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.mac_test import claim_state, eligibility, offload, run_token
+from scripts.mac_test import claim_state, eligibility, leftover_alert, offload, run_token
+from scripts.alerts import switch
+from scripts.production import duty_alert, staff
 from scripts.message.darwin_test_processes import ProcessIdentityInfo, ProcessStateInfo
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.whoami import account
@@ -225,6 +227,56 @@ class RunTokenScriptTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (1, ""))
         self.assertIn("Mac run token episode cannot contain", result.stderr)
 
+
+class LeftoverAlertTests(unittest.TestCase):
+    root: Path = Path()
+    folder: Path = Path()
+    sent: list[tuple[str, str, str]] = []
+    failure: str = ""
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(self.root))))
+        self.sent = []
+        _ = cast(object, self.enterContext(mock.patch.object(leftover_alert, "send_message", new=self.record)))
+        holder = duty_alert.Recipient(staff.StaffId("holder"))
+        _ = cast(object, self.enterContext(mock.patch.object(duty_alert, "recipient", return_value=holder)))
+        self.folder = self.root / "state"
+
+    def record(self, address: str, sender: str, message: str) -> None:
+        if self.failure:
+            raise RuntimeError(self.failure)
+        self.sent.append((address, sender, message))
+
+    def test_one_set_of_leftovers_sends_one_alert_to_the_duty_holder(self) -> None:
+        lines = ("leftover_unsignaled pid=41 command=sleep 30", "leftover_unsignaled pid=42 command=cargo test")
+        leftover_alert.notify(self.folder, "mac", lines)
+        leftover_alert.notify(self.folder, "mac", tuple(reversed(lines)))
+        self.assertEqual(len(self.sent), 1)
+        address, sender, message = self.sent[0]
+        self.assertEqual((address, sender), ("staff:holder", "leftover_alert"))
+        self.assertIn("End each one by hand.", message)
+        self.assertTrue(message.endswith("\n".join(lines)))
+        leftover_alert.notify(self.folder, "mac", lines[:1])
+        self.assertEqual(len(self.sent), 2)
+
+    def test_a_switched_off_alert_or_no_leftover_sends_nothing(self) -> None:
+        leftover_alert.notify(self.folder, "mac", ())
+        with mock.patch.object(switch, "allowed", return_value=False):
+            leftover_alert.notify(self.folder, "mac", ("leftover_unsignaled pid=41 command=sleep 30",))
+        self.assertEqual(self.sent, [])
+
+    def test_a_failed_send_prints_and_sends_again_at_the_next_check(self) -> None:
+        self.failure = "delivery failed"
+        line = ("leftover_unsignaled pid=41 command=sleep 30",)
+        error = StringIO()
+        with mock.patch("sys.stderr", error):
+            leftover_alert.notify(self.folder, "mac", line)
+        self.assertEqual(error.getvalue(), "mac_test leftover alert: delivery failed\n")
+        self.failure = ""
+        leftover_alert.notify(self.folder, "mac", line)
+        self.assertEqual(len(self.sent), 1)
 
 if __name__ == "__main__":
     _ = unittest.main()

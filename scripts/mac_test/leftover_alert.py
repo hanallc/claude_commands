@@ -1,0 +1,53 @@
+"""Send one alert when a Mac cleanup leaves processes with no signal, so a person ends them."""
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from scripts.alerts import switch
+from scripts.lib import atomic_file, conf, file_lock
+from scripts.production import duty_alert, staff
+from scripts.production.unrouted_alert import send_message
+
+# The Mac leftovers row on the Alerts page (scripts/alerts/registry.py).
+MAC_LEFTOVERS_ALERT = 71
+# bob chose the unrouted-alerts duty until nate names a Mac duty (List 546, finding 4).
+DUTY = staff.Duty.UNROUTED_ALERTS
+STATE_NAME = "leftover-alert.json"
+
+
+def notify(folder: Path, host: str, lines: tuple[str, ...]) -> None:
+    """Send one alert for each new set of unsignaled leftovers on a host. A fault is printed, never raised."""
+    if not lines or not switch.allowed(MAC_LEFTOVERS_ALERT):
+        return
+    try:
+        _notify(folder, host, lines)
+    except (OSError, RuntimeError, subprocess.SubprocessError, conf.Unusable, staff.StaffRefused) as error:
+        print("mac_test leftover alert: " + " ".join(str(error).splitlines()), file=sys.stderr, flush=True)
+
+
+def _notify(folder: Path, host: str, lines: tuple[str, ...]) -> None:
+    # The key holds the PIDs only: a repeated check of the same processes sends no second alert.
+    pids = sorted(line.split()[1] for line in lines if len(line.split()) > 1)
+    key = hashlib.sha256(json.dumps([host, pids]).encode()).hexdigest()
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / STATE_NAME
+    with file_lock.exclusive(folder / (STATE_NAME + ".lock"), wait=False) as result:
+        if result is file_lock.LockResult.BUSY:
+            return
+        try:
+            saved = path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            saved = ""
+        if saved == key:
+            return
+        message = "\n".join((f"Mac leftovers on {host}: the run cleanup sent no signal to these processes.",
+                              "They carry no run token, so they can be commands of nate. End each one by hand.",
+                              *lines))
+        with conf.diagnostics(report=False):
+            recipient = duty_alert.recipient(DUTY)
+        send_message(recipient.address, Path(__file__).stem, recipient.message(message))
+        atomic_file.write_text_atomic(path, key + "\n")
