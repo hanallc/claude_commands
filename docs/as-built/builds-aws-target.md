@@ -703,8 +703,10 @@ Admission uses the saved closed charges while the input revision and accounting 
 It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
 The worker prepares spending before it acquires `cost-ledger.lock` and checks the revision before it replaces the record.
 The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
+If the ledger lock is busy, the worker releases the launch journal lock before it waits.
 It holds both locks during the version check and replacement.
 The launch journal lock protects launch appends and Spot snapshot replacements.
+The Spot refresh syncs the temporary file before it takes the launch journal lock.
 The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
 Cleanup writes the confirmed outcome to history before it replaces the start record.
 A retry keeps the first outcome for the same open booking and owner.

@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, MutableMapping, Sequence
-from contextlib import closing, redirect_stderr
+from contextlib import closing, contextmanager, redirect_stderr
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 import fcntl
+from functools import partial
 import io
 import json
 import os
@@ -29,7 +30,7 @@ from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
 )
 from scripts.buildlog import aws_costs, store
-from scripts.lib import conf, process_stop
+from scripts.lib import atomic_file, conf, process_stop
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_text_atomic
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
@@ -2038,6 +2039,40 @@ class LedgerTests(CostFixture):
         with mock.patch.object(os, 'replace', side_effect=check_replace):
             self.assertIsInstance(book.reserve_gate(self.settings, pending), ledger.GateReserved)
 
+    def test_compact_close_releases_the_launch_lock_while_the_ledger_is_busy(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        now = self.start + 1800
+        running = ledger.GateReservation('running', self.start, now, Decimal(1), Decimal(0),
+            ledger.GateRunning('i-running'), instance_type='m7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(running)
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, now)
+        book = ledger.CostLedger(staging)
+        outcome = ledger.GateTerminated(now, 'i-running')
+        publish_close = partial(book.resolve_gate, running.attempt, outcome, settings_path=self.settings)
+        before = book.path.read_bytes()
+        with (staging / 'cost-ledger.lock').open('a') as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def release_during_wait(seconds: float) -> None:
+                self.assertEqual(seconds, 1)
+                with (staging / ledger.LAUNCH_JOURNAL_LOCK).open('a') as launch:
+                    fcntl.flock(launch, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(holder, fcntl.LOCK_UN)
+
+            clock = SimpleNamespace(monotonic=lambda: 1, sleep=mock.Mock(side_effect=release_during_wait))
+            with mock.patch('scripts.aws_target.ledger.time', clock):
+                with self.assertRaises(ledger.LedgerLockBusy):
+                    publish_close(lock_wait=ledger.LedgerLockDeadline(1, 1))
+                self.assertEqual(book.path.read_bytes(), before)
+                publish_close(lock_wait=ledger.LedgerLockDeadline(2, 1))
+            clock.sleep.assert_called_once_with(1)
+        closed = book.read_gate_booking(running.attempt)
+        assert closed is not None
+        self.assertEqual(closed.state, outcome)
+
     def test_compact_gate_reserves_once_and_counts_the_ended_trial_charge(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'terminated')
@@ -3598,6 +3633,24 @@ class SpotPriceEvidenceTests(CostFixture):
         self.assertFalse((self.state / 'cost-ledger.json').exists())
         ledger.write_spot_prices(self.state, (prices[0], replace(prices[0], region='us-west-2', zone='us-west-2a')))
         self.assertEqual(len(ledger.read_spot_prices(self.state)), 2)
+
+    def test_snapshot_rejects_replacement_after_a_concurrent_write(self) -> None:
+        path = self.state / 'spot-prices.json'
+        write_text_atomic(path, '{"prices": []}')
+        concurrent = '{"prices": [], "regions": []}'
+        prepare = atomic_file.prepared_replacement
+
+        @contextmanager
+        def prepare_after_write(target: Path, content: str | bytes, *, mode: int) -> Iterator[Path]:
+            with prepare(target, content, mode=mode) as temporary:
+                write_text_atomic(path, concurrent)
+                yield temporary
+
+        with mock.patch.object(atomic_file, 'prepared_replacement', side_effect=prepare_after_write):
+            with self.assertRaisesRegex(atomic_file.AtomicPublicationFailed, 'changed before replacement'):
+                ledger.write_spot_prices(self.state, ())
+        self.assertEqual(path.read_text(), concurrent)
+        self.assertEqual(list(self.state.glob('.spot-prices.json.*.tmp')), [])
 
     def test_malformed_price_snapshots_are_rejected(self) -> None:
         for document in ('{', '{}', '{"prices": [{}]}', '{"prices": "invalid"}'):

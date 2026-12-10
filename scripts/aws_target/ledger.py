@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 from shutil import rmtree
 import sqlite3
+import stat
 import subprocess
 import sys
 from tempfile import mkdtemp
@@ -33,7 +34,7 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
-from scripts.lib import conf, machines, process_start, user_zone
+from scripts.lib import atomic_file, conf, machines, process_start, user_zone
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive
 from scripts.alerts import active, switch
 from scripts.aws_target import machines as aws_machines, remote
@@ -808,10 +809,36 @@ def write_spot_prices(directory: Path, prices: Sequence[RegionalSpotPrice]) -> N
     """Replace the complete regional price snapshot atomically."""
     document = {'prices': [dict(region=row.region, zone=row.zone, instance_type=row.instance_type,
         usd_per_hour=str(row.usd_per_hour), read_at=row.read_at) for row in prices]}
-    directory.mkdir(parents=True, exist_ok=True)
-    content = json.dumps(document, sort_keys=True) + '\n'
-    with exclusive(directory / LAUNCH_JOURNAL_LOCK):
-        write_text_atomic(directory / 'spot-prices.json', content)
+    publish_spot_snapshot(directory, json.dumps(document, sort_keys=True) + '\n')
+
+
+def publish_spot_snapshot(directory: Path, content: str) -> None:
+    """Sync the snapshot before taking the launch journal lock for replacement."""
+    path = directory / 'spot-prices.json'
+    replaced = False
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            status = path.stat()
+        except FileNotFoundError:
+            version = _SpendingFileMissing()
+            mode = atomic_file._default_permissions(path)  # pyright: ignore[reportPrivateUsage]
+        else:
+            version = _SpendingFileVersion.from_stat(status)
+            mode = stat.S_IMODE(status.st_mode)
+        with atomic_file.prepared_replacement(path, content, mode=mode) as temporary:
+            with exclusive(directory / LAUNCH_JOURNAL_LOCK):
+                if _spending_file_version(path) != version:
+                    raise OSError(f'{path.name} changed before replacement')
+                os.replace(temporary, path)
+                replaced = True
+            sync_folder(directory)
+    except OSError as error:
+        if replaced:
+            raise atomic_file.AtomicDurabilityUnconfirmed(
+                error.errno, f'new content visible; durability unconfirmed: {error}', str(path)) from error
+        raise atomic_file.AtomicPublicationFailed(
+            error.errno, f'not replaced; previous content retained: {error}', str(path)) from error
 
 
 GATE_CLI_CALLS_FIELD = 'aws_cli_calls'
@@ -1331,11 +1358,14 @@ class LedgerLockDeadline:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return
-            except BlockingIOError as error:
-                remaining = self.at - time.monotonic()
-                if remaining <= 0:
-                    raise LedgerLockBusy('The AWS cost ledger lock remains busy') from error
-                time.sleep(min(self.sample_seconds, remaining))
+            except BlockingIOError:
+                self.wait_after_contention()
+
+    def wait_after_contention(self) -> None:
+        remaining = self.at - time.monotonic()
+        if remaining <= 0:
+            raise LedgerLockBusy('The AWS cost ledger lock remains busy')
+        time.sleep(min(self.sample_seconds, remaining))
 
 
 class GateCleanupSuperseded(LedgerUnavailable):
@@ -4013,19 +4043,36 @@ class CostLedger:
             raise SpendingInputsChanged('Cost files changed during the spending check')
         with ExitStack() as locks:
             def verify_and_lock() -> None:
-                publication = locks.enter_context(exclusive(self.directory / LAUNCH_JOURNAL_LOCK, wait=False))
-                if publication is LockResult.BUSY:
-                    raise SpendingInputsChanged('Cost files changed during the spending check')
-                lock = locks.enter_context((self.directory / 'cost-ledger.lock').open('a'))
-                if isinstance(lock_wait, LedgerLockDeadline):
-                    lock_wait.acquire(lock.fileno())
-                else:
-                    fcntl.flock(lock, fcntl.LOCK_EX)
+                locks.enter_context(self._gate_start_publication_locks(lock_wait))
                 # Bill and provider writers replace files. The directory changes with each replacement.
                 if _spending_file_version(target) != target_version or not _spending_versions_match(inputs.publication):
                     raise SpendingInputsChanged('Cost files changed during the spending check')
 
             write_text_atomic(target, json.dumps(document, separators=(',', ':')) + '\n', before_replace=verify_and_lock)
+
+    @contextmanager
+    def _gate_start_publication_locks(self, lock_wait: LedgerLockDeadline | Literal['until available']
+                                      ) -> Generator[None]:
+        with (self.directory / 'cost-ledger.lock').open('a') as lock:
+            while True:
+                with exclusive(self.directory / LAUNCH_JOURNAL_LOCK, wait=False) as publication:
+                    if publication is LockResult.BUSY:
+                        raise SpendingInputsChanged('Cost files changed during the spending check')
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        try:
+                            yield
+                        finally:
+                            fcntl.flock(lock, fcntl.LOCK_UN)
+                        return
+                if isinstance(lock_wait, LedgerLockDeadline):
+                    lock_wait.wait_after_contention()
+                else:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
 
     def refresh_gate_start(self, settings_path: Path, now: int) -> None:
         """Replace expired totals after reading bills and history outside the lock."""

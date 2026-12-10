@@ -27,7 +27,7 @@ from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.fixture_conf_keys import python_key_reads
 
@@ -190,11 +190,24 @@ class HanaGpuSnapshotTests(CostFixture):
         now = 1768478400
         reads: list[str] = []
         published: list[Path] = []
+        synced: list[int] = []
         lock_path = self.state / ledger.LAUNCH_JOURNAL_LOCK
         replace_at = os.replace
+        fsync = os.fsync
+
+        def check_sync(descriptor: int) -> None:
+            status = os.fstat(descriptor)
+            staged = any(os.path.samestat(path.stat(), status) for path in self.state.glob('.spot-prices.json.*.tmp'))
+            if staged or os.path.samestat(self.state.stat(), status):
+                with lock_path.open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fsync(descriptor)
+            if staged:
+                synced.append(status.st_ino)
 
         def check_replace(source: Path, target: Path) -> None:
             if target == self.state / 'spot-prices.json':
+                self.assertIn(source.stat().st_ino, synced)
                 with lock_path.open('a') as lock:
                     with self.assertRaises(BlockingIOError):
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -217,6 +230,7 @@ class HanaGpuSnapshotTests(CostFixture):
 
         with (mock.patch.object(plan_identity, 'plan_credentials',
                                 side_effect=plan_identity.PlanIdentityRefused('The AWS plan key is missing.')),
+              mock.patch.object(os, 'fsync', side_effect=check_sync),
               mock.patch.object(os, 'replace', side_effect=check_replace)):
             status = aws_target.snapshot(self.settings, self.state, execute=execute, clock=lambda: now)
         self.assertEqual(status, 0)
@@ -816,7 +830,7 @@ class TurnOnPriceReadTests(CostFixture):
         self.assertEqual(self.starts, [(self.settings, self.state)])
 
     def test_a_read_that_stops_before_its_end_does_not_repeat_within_the_hour(self) -> None:
-        with mock.patch.object(aws_target, 'write_text_atomic', side_effect=OSError('disk fixture')), \
+        with mock.patch.object(atomic_file, 'prepared_replacement', side_effect=OSError('disk fixture')), \
              self.assertRaises(OSError):
             _ = self.read()
         first = len(self.reads)
