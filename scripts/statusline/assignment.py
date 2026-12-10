@@ -318,18 +318,22 @@ def read_footer(payload: dict[str, object], pwd: str, file: Path, *, mode: Foote
     return SessionFooter(fields, sources, actions.value.refresh_due)
 
 
+def render_cache_file(session_id: str) -> Path | None:
+    """Give the cache file for a session ID that fits a file name."""
+    safe_session = len(session_id) <= 128 and all(
+        value.isascii() and (value.isalnum() or value in "-_") for value in session_id)
+    # Save renders below counts to preserve the watched state directory's modification time.
+    return state_directory() / "counts" / "statusline-render-v2" / f"s-{session_id}" if safe_session else None
+
+
 def render_status(*, mode: FooterMode) -> None:
     payload = cast(dict[str, object], json.load(sys.stdin))
     file = Path(os.environ["STAFF_FILE"])
     session_id = str(payload.get("session_id", ""))
     key = os.environ.get("STATUSLINE_RENDER_KEY", "")
-    safe_session = len(session_id) <= 128 and all(
-        value.isascii() and (value.isalnum() or value in "-_") for value in session_id)
     sources = RenderSources()
-    cacheable = bool(key and safe_session and mode is FooterMode.LOCAL_REFRESH)
-    # Save renders below counts to preserve the watched state directory's modification time.
-    target = state_directory() / "counts" / "statusline-render-v2" / f"s-{session_id}"
-    if cacheable:
+    target = render_cache_file(session_id) if key and mode is FooterMode.LOCAL_REFRESH else None
+    if target is not None:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             watch_implementation(sources)
@@ -351,12 +355,12 @@ def render_status(*, mode: FooterMode) -> None:
             )
         except OSError:
             pass
-    if cacheable:
+    if target is not None:
         from scripts.lib import conf
 
         sources.watch(conf.path("user_zone"))
     fields = footer.fields
-    if cacheable:
+    if target is not None:
         sources.merge(footer.sources)
         with suppress(OSError, ValueError, OverflowError):
             publish_render(target, key, fields, sources)

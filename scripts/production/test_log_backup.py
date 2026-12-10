@@ -36,7 +36,7 @@ from scripts.message.relay_identity import publish_relay_identity
 from scripts.production import log_backup, record_store, staff, tidy_wrapped
 from scripts.production.production_doc import Production, production_backup_checkout, production_backup_root, read_production
 from scripts.production.production_names import BACKUP_DOCUMENT_DIRECTORY, LEGACY_COPIES
-from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, isolated_staff_file
 from scripts.production.update_registration import QuestionStaff
 
 
@@ -429,11 +429,13 @@ class MirrorSetupTests(unittest.TestCase):
         self.assertEqual(reached, ["after TERM"])
 
     def test_the_failure_alert_follows_the_config_and_a_config_fault_keeps_the_failure(self) -> None:
-        with TemporaryDirectory() as folder, patch.dict(os.environ, {"CONF_DIR": folder}):
+        holder = duty_holder_fixture(staff.Duty.BACKUP_ALERTS)
+        with (TemporaryDirectory() as folder, patch.dict(os.environ, {"CONF_DIR": folder}),
+              staff.supplied_snapshot(staff.StaffSnapshot((holder,)))):
             _ = write_config_fixture(conf.path("production_backup"),
-                                     "failure_alert_recipient=fixture-runner\nfailure_alert_repeat_minutes=7\n")
+                                     "failure_alert_recipient=backup-alerts\nfailure_alert_repeat_minutes=7\n")
             arguments = log_backup.failure_alert()
-        self.assertEqual(arguments[arguments.index("--to") + 1], "fixture-runner")
+        self.assertEqual(arguments[arguments.index("--to") + 1], f"staff:{holder.id}")
         self.assertEqual(arguments[arguments.index("--repeat-minutes") + 1], "7")
         with (patch.object(log_backup, "run", return_value=1),
               patch.object(conf, "read", side_effect=ValueError("no production_backup.conf")),
@@ -443,6 +445,11 @@ class MirrorSetupTests(unittest.TestCase):
         self.assertIn("no production_backup.conf", errors.getvalue())
 
     def test_failed_hourly_run_alerts_the_configured_session(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.BACKUP_ALERTS)
+        _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((holder,))))
+        folder = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"CONF_DIR": folder}))
+        _ = write_config_fixture(Path(folder) / "production_backup.conf", "failure_alert_recipient=backup-alerts\n")
         sent: list[tuple[str, ...]] = []
 
         def send(arguments: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
@@ -458,9 +465,12 @@ class MirrorSetupTests(unittest.TestCase):
                 self.assertEqual(len(sent), alerts)
                 if alerts:
                     self.assertEqual(sent[0][2:], log_backup.failure_alert())
+                    self.assertEqual(sent[0][3], f"staff:{holder.id}")
                     self.assertTrue(sent[0][1].endswith("scripts/message/send.py"))
 
     def test_hourly_failures_share_the_alert_repeat_window(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.BACKUP_ALERTS)
+        _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((holder,))))
         with short_socket_directory() as folder, socket.socket(socket.AF_UNIX) as listener:
             root = Path(folder)
             socket_path = root / "cc-socks" / f"{os.getpid()}.sock"
@@ -478,7 +488,7 @@ class MirrorSetupTests(unittest.TestCase):
                            "NOTIFIER_SESSIONS_DIR": str(sessions), "NOTIFY_STATE_DIR": str(state / "notify"),
                            "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": "", "CODEX_HOME": str(root / "codex")}
             _ = write_config_fixture(root / "conf/production_backup.conf",
-                                     f"failure_alert_recipient={recipient}\nfailure_alert_repeat_minutes=1440\n")
+                                     "failure_alert_recipient=backup-alerts\nfailure_alert_repeat_minutes=1440\n")
             write_session_retries_fixture(root / "conf")
             for name in ("codex_daemon", "machines", "send", "send_repeat_guard", "user_zone"):
                 _ = write_config_fixture(root / f"conf/{name}.conf")
@@ -486,8 +496,8 @@ class MirrorSetupTests(unittest.TestCase):
 
             def send_alert(arguments: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
                 self.assertEqual(Path(arguments[1]).resolve(), Path(send.__file__).resolve())
-                options = send.parse([*arguments[2:], "--here"])
-                self.assertEqual(options.to, recipient)
+                self.assertEqual(arguments[2:4], ("--to", f"staff:{holder.id}"))
+                options = send.parse(["--to", recipient, *arguments[4:], "--here"])
                 result = send.send(options)
                 self.assertIn(result.outcome, ("sent", "skipped"), result.detail)
                 outcomes.append(result.outcome)

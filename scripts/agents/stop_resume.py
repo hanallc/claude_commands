@@ -43,7 +43,7 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
+from scripts.lib import agent_program, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, registry_rows, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -773,9 +773,13 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         configured = (member_launch.configured_launch(member.id, configuration=configuration)
                       if isinstance(member, staff.StaffRow)
                       else member_launch.producer_launch(request.name, configuration=configuration))
-        settings = (models_registry.producer_launch_settings(name=request.name, configuration=configuration) if test_role
-                    else models_registry.producer_launch_settings(configuration=configuration))
-        settings = settings._replace(kind=configured.account.tool, model=configured.model, effort=configured.effort)
+        if registry_rows.approved_role_form(configuration.text):
+            tier = configured.service_tier
+        else:
+            legacy = (models_registry.producer_launch_settings(name=request.name, configuration=configuration)
+                      if test_role else models_registry.producer_launch_settings(configuration=configuration))
+            tier = legacy.service_tier
+        settings = models_registry.LaunchSettings(configured.account.tool, configured.model, configured.effort, tier)
         kind = settings.kind
         selected = accounts.configured_launch_account(configured)
         configured_home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
@@ -1533,13 +1537,13 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                    operation: str, revision: str, original: models_registry.LaunchSettings, *,
                    publish_profile: Callable[[], object], verify_profile: Callable[[], None],
                    restore_profile: Callable[[], None], pin_account: bool = False, retain_claim: bool = False,
-                   legacy_group: bool = False
+                   legacy_group: bool = False, configuration: models_registry.LaunchModelConfiguration | None = None
                    ) -> ProfileSwitchResult:
     """Switch one test owner and confirm its continuation."""
     stopped = stop_profile_switch(row, record, settings, account, operation, revision, original,
                                   publish_profile=publish_profile, verify_profile=verify_profile,
                                   restore_profile=restore_profile, pin_account=pin_account, retain_claim=retain_claim,
-                                  legacy_group=legacy_group)
+                                  legacy_group=legacy_group, configuration=configuration)
     if not isinstance(stopped, ProfileSwitchStopped):
         return stopped
     if stopped.needs_export:
@@ -1575,7 +1579,8 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
                         operation: str, revision: str, original: models_registry.LaunchSettings, *,
                         publish_profile: Callable[[], object], verify_profile: Callable[[], None],
                         restore_profile: Callable[[], None], pin_account: bool, retain_claim: bool, previous_operation: str = "",
-                        preflight_checked: bool = False, legacy_group: bool = False
+                        preflight_checked: bool = False, legacy_group: bool = False,
+                        configuration: models_registry.LaunchModelConfiguration | None = None
                         ) -> ProfileSwitchStopped | ProfileSwitchResult:
     """Save the switch journal, fence the owner and prove the source stopped."""
     from scripts.agents import restart
@@ -1608,7 +1613,7 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
             claim = _admit_profile_switch(source, request)
             return _recover_profile_source(record, original, settings.kind, operation, path, journal, claim,
                                            restore_profile, retain_claim=retain_claim)
-        launch = restart.prepare_profile_switch(row, record, settings, account, operation)
+        launch = restart.prepare_profile_switch(row, record, settings, account, operation, configuration=configuration)
         if journal.needs_preflight and not preflight_checked:
             preflight_profile_switch((row.id,))
         if journal.step is ProfileSwitchStep.ADMITTED:
@@ -1681,6 +1686,32 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
         return ProfileSwitchPending(str(error))
 
 
+def _reserve_profile_destination(launch: ProfileSwitchLaunch, client: herdr.Herdr, path: Path,
+                                 journal: ProfileSwitchJournal) -> ProfileSwitchJournal:
+    """Save the reservation before opening or recovering its pane."""
+    from scripts.agents import restart
+
+    opening = journal.step in (ProfileSwitchStep.STOPPED, ProfileSwitchStep.EXPORTED)
+    if opening:
+        marker = (launch.arguments[launch.arguments.index("--session-id") + 1]
+                  if launch.settings.kind == "claude" else uuid4().hex)
+        journal = replace(journal, version=1, herdr_session=client.session, launch_marker=marker,
+                          step=ProfileSwitchStep.PANE_RESERVED)
+        journal.save(path)
+    if journal.step is not ProfileSwitchStep.PANE_RESERVED or journal.pane or journal.destination or not journal.launch_marker:
+        return journal
+    if journal.herdr_session != client.session:
+        raise ValueError("the Herdr session does not match the saved switch")
+    marked = replace(launch, title=f"{launch.title} {journal.launch_marker}")
+    saved_pane = None if opening else restart.find_open_profile_switch_pane(client, marked.title)
+    if saved_pane is None:
+        pane = restart.profile_switch_pane(marked, client)
+        saved_pane = restart.ProfileSwitchPane(client.session, pane, client.command_terminal(pane))
+    journal = replace(journal, pane=saved_pane.pane, terminal_id=saved_pane.terminal)
+    journal.save(path)
+    return journal
+
+
 def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow, original: models_registry.LaunchSettings,
                           operation: str, path: Path, journal: ProfileSwitchJournal, claim: moves.MemberMoveClaim,
                           launch: ProfileSwitchLaunch, work: ProfileWorkState, restore_profile: Callable[[], None], *,
@@ -1713,14 +1744,7 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
         if moves.read_member_move_claims(row.id).admitted != claim:
             return ProfileSwitchPending("the profile move claim changed before destination start")
         client = herdr.Herdr(herdr.shared_session())
-        if journal.step in (ProfileSwitchStep.STOPPED, ProfileSwitchStep.EXPORTED):
-            pane = restart.profile_switch_pane(launch, client)
-            marker = (launch.arguments[launch.arguments.index("--session-id") + 1]
-                      if settings.kind == "claude" else uuid4().hex)
-            journal = replace(journal, version=1, pane=pane, herdr_session=client.session,
-                              terminal_id=client.command_terminal(pane), launch_marker=marker,
-                              step=ProfileSwitchStep.PANE_RESERVED)
-            journal.save(path)
+        journal = _reserve_profile_destination(launch, client, path, journal)
 
         def bind_destination(identity: staff.StaffId) -> None:
             nonlocal journal
@@ -1732,12 +1756,16 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
                 journal = bound
 
         try:
+            if journal.step is ProfileSwitchStep.PANE_RESERVED and not journal.destination and not journal.launch_marker:
+                if journal.herdr_session and journal.herdr_session != client.session:
+                    raise ValueError("the Herdr session does not match the saved switch")
+                restart.verify_unstarted_profile_pane(client, journal.pane, journal.terminal_id)
+                raise restart.ProfileDestinationNotStarted("the switch has no saved launch marker")
             saved_pane = saved_switch_pane(journal, current, settings.kind, legacy_client=client)
             if not journal.version:
                 journal = replace(journal, version=1, herdr_session=saved_pane.session, terminal_id=saved_pane.terminal)
                 journal.save(path)
             if journal.destination:
-                saved_pane.verify(client)
                 start = restart.SavedProfileDestination(saved_pane, journal.destination)
             else:
                 if not journal.launch_marker:
@@ -5518,7 +5546,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                     row = plan.member.staff_row(record)
                     if row is None or row.kind != "worker":
                         continue
-                    policy = worker_panes.checked_role_policy(worker_panes.dispatch_role(row))
+                    policy = worker_panes.checked_role_policy(worker_panes.dispatch_role(row), member=row)
                     if isinstance(policy, worker_panes.StartRefused):
                         role_failures[session] = StopFailed(plan.identity, f"{policy.reason.value}: {policy.detail}")
                     else:

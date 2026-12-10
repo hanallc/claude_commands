@@ -351,7 +351,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   6. *test*: `prepare_checkpoint` merges `origin/main` before test selection.
      For a docs-only checkpoint, the merge skips the tests and reports the number of changed paths.
      Git compares the exact checkpoint to its merge base with the destination before the checkpoint merge.
-     The docs-only rule requires every changed path to be a Markdown file under `docs/plans/` or `docs/as-built/`.
+     The docs-only rule requires every changed path to be a regular Markdown file under `docs/` or a `README.md`. No `*test*.py` file in the checkpoint or the destination may name the path. Any other file brings back the tests.
      Git checks both paths in a rename. A batch skips tests when every checkpoint meets this rule.
      Main changes that join the merge do not affect this decision. The push and promotion checks still apply.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
@@ -1010,6 +1010,9 @@ Other state changes receive one refusal line.
 3. Mark its answer read with `investigation.py read --id I<n>`.
 4. List waiting investigations with `investigation.py list`.
 5. Include read investigations with `investigation.py list --all`.
+6. Remove an entry from Review with `investigation.py remove --id I<n>`. Use `--owner <staff ID>` for an entry that a descendant owns.
+
+The remove command keeps the native record as List evidence. It refuses a missing entry or an entry outside the caller's staff chain.
 
 Answer and read commands accept `--owner <staff id>` to select another owner's record.
 The native answer command accepts an initial investigation answer without a Review exchange.
@@ -1043,6 +1046,12 @@ New answers mark the navigation entry until the user visits the page.
   `OUTSTANDING` is `<SHOWRUNNER_STATE_DIR>/outstanding/<showrunner staff id>.json`.
   A missing `open_for_user` key preserves the existing items.
   A new question requires its full text.
+  When a title occurs more than once, the command uses its first entry.
+  For an open question or a reminder, the command keeps the stored fields.
+  A rewrite needs a title free of conflicts with open items, sibling entries, and other rewrites in the submission.
+  The title check includes the legacy questions that the list writer keeps.
+  A submitted question without a live record needs review, even if its title and body match a legacy entry.
+  The command ignores outer whitespace when it checks for title conflicts in rewrites and resends.
   The `questions` command uses the same fast check and model review as `ask`.
 
 - `ask --ask "<one line>" [--context "<why now>"] [--item "<entry>" ...] [--recommend "<choice and why>"] [--choice "<answer>" ...] [--unit <unit>]` files a reviewed question without a reply to the user.
@@ -1054,14 +1063,41 @@ New answers mark the navigation entry until the user visits the page.
   This applies to drafts with or without parts and to results that hold the draft.
   A change to the draft, including spaces between parts, requires a new draft verdict.
   The cache reuses independent verdicts for unchanged parts with the same rules, date, and time zone.
-  The check keeps each passed sentence. A later draft fails only on a new or changed sentence, or on one that failed before.
-  A sentence that a model pass did not name stays passed, so a fault that the pass missed in it is not named later.
-  This is the accepted cost of a check that ends (morty, Dec 3).
+  The check keeps passed sentences across edits.
+  After a refusal, the check can keep earlier findings that still match sentences that need review.
+  The rewrite request includes those findings. An accepted draft clears the findings for later drafts.
   On each save, the cache removes verdicts more than seven days old and verdicts without a valid save time.
   It removes the record of a draft inactive for seven days.
   If a cache lock stays busy until the deadline, the filing command holds the draft.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
+  A filing with a stable key can receive one model refusal. Fixed rules apply on every retry.
+  List fields and efficiency candidates show the original refusal.
+  For other drafts, the check can ask for one rewrite after a code or model rule fails.
+  The rewrite keeps the `ask` title and the proposal file stem exact.
+  A finding in one of those fields gives the original refusal without a rewrite.
+  The check runs the code rules again. It sends the original draft and the entire rewrite to the model.
+  The model must confirm that the rewrite preserves every fact, number, name, and choice in a valid verdict.
+  The rewrite and its check must preserve quoted words exactly.
+  If the rewrite passes, the refusal shows it and asks the writer to send it again only if it is clear and accurate.
+  The registration command prints the rewrite verbatim after its report line.
+  The writer can also send their own corrected text.
+  The cache accepts the checked rewrite for the request without a model call on the same local date.
+  A rewrite with a revised `questions` title uses the key for that title.
+  The filing command prepares the rewrite with the same field rules it uses for submitted drafts.
+  Image answers trim outer whitespace. The file checker converts line endings to LF.
+  If the command cannot file the prepared fields, it shows the original refusal.
+  The approval key uses the exact title. It converts CRLF to LF and removes outer whitespace from the full draft.
+  The file checker distinguishes opening prose from an indented code block.
+  If a lock or write fails during cleanup, the check reports the error and accepts the approved draft.
+  An edit to the rewrite follows the normal check.
+  If the rewrite fails or its model is unavailable, the refusal shows the original findings.
+  The command saves an answer to Nate's question on the first call.
+  If the review confirms that a rewrite keeps the original facts, the command saves the rewrite.
+  If the first review fails without rule findings, the command saves the original answer.
+  The command also saves the original answer if the rewrite check fails, times out, or returns an invalid verdict.
+  If the initial model check is unavailable, filing records that result. A cached verdict for an unchanged part can still hold the draft.
+  Mark read checks the words for a question under the List write lock. That check uses only the fast rules.
   A quote that differs from the draft keeps the draft on hold.
   A quote can join lines from several parts with `; ` or a line break. Each piece must be in the draft.
   If the model is unavailable, `ask` records the reason.
@@ -1325,7 +1361,7 @@ An unstaffed session requires an explicit native id and an explicit unit name.
     A missing pane launch record does not make a resolved staff worker unknown.
     `scripts/message/morty_identity.py` supplies the native ID on the producer staff row named `morty`.
     `CodexProcessThreads` reads it one time for each report. A process with that ID produces no anomaly.
-    `unit_phases.send_anomalies` sends all lines once to `unit_anomalies_to` from `config/production.conf` (`sdlc`).
+    `unit_phases.send_anomalies` sends all lines once to the holder of the duty in `unit_anomalies_to`.
     The same text to the same recipient sends once inside `units_anomaly_repeat_minutes`.
     A failed send adds one anomaly line and preserves the table and exit code.
   - **Pause and exit:** `agents pause <unit> --why "<why>"` records `paused: {since, by, why}` and stops the workers.
