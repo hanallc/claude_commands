@@ -209,12 +209,16 @@ def review_file_keys(identity: str) -> tuple[BatchRecipientKey, LegacyReviewHold
     return BatchRecipientKey(identity), LegacyReviewHoldKey(identity)
 
 
-def direct_review_keys(session: str, member: StaffRow | None) -> tuple[BatchRecipientKey, ...]:
-    if member is None:
-        return review_file_keys(session)
-    if isinstance(batch_wait(member.kind), NoBatchWait):
-        return review_file_keys(member.id)
-    return ()
+def legacy_review_keys(*identities: str) -> tuple[LegacyReviewHoldKey, ...]:
+    return tuple(LegacyReviewHoldKey(identity) for identity in dict.fromkeys(identities) if identity)
+
+
+def direct_review_keys(session: str, member: StaffRow | None, *, previous_session: str = ""
+                       ) -> tuple[BatchRecipientKey, ...]:
+    if member is not None and isinstance(batch_wait(member.kind), BatchWait):
+        return ()
+    identity = session if member is None else member.id
+    return BatchRecipientKey(identity), *legacy_review_keys(identity, previous_session)
 
 
 @dataclass(frozen=True)
@@ -406,7 +410,7 @@ def _read_batch_record(path: Path) -> dict[str, object]:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
-    if not text.strip():
+    if not path.name.startswith(DIRECTOR_BATCH_PREFIX) and not text.strip():
         return {}
     record = cast(object, json.loads(text))
     if not isinstance(record, dict):
@@ -1090,7 +1094,11 @@ def _pause_transfer_needs_recovery(key: BatchRecipientKey, state: RecipientBatch
 
     if key.value.startswith(DIRECTOR_BATCH_PREFIX):
         return any(not _director_pause_transfer_is_saved(transfer) for transfer in state.paused)
-    return bool(state.paused) and not PauseFiles(staff.StaffId(key.value), state.paused[0].resume_key).path.exists()
+    if not state.paused:
+        return False
+    resume_key = state.paused[0].resume_key
+    files = PauseFiles.for_key(resume_key) or PauseFiles(staff.StaffId(key.value), resume_key)
+    return not files.path.exists()
 
 
 def _stop_completed_timer(key: BatchRecipientKey, state: RecipientBatchState, *,
@@ -1194,9 +1202,12 @@ def start_director_batch_release(identity: StaffId) -> None:
     _start_release(_director_recovery_command("_recover-director-groups", identity))
 
 
-def start_legacy_review_release(session: str) -> None:
+def start_legacy_review_release(session: str, *, previous_session: str = "") -> None:
     send = Path(__file__).resolve().with_name("send.py")
-    _start_release([sys.executable, str(send), "release-legacy-review", session])
+    command = [sys.executable, str(send), "release-legacy-review", session]
+    if previous_session:
+        command.extend(("--previous-session", previous_session))
+    _start_release(command)
 
 
 def record_user_prompt(key: BatchRecipientKey, at: float) -> None:
@@ -1213,9 +1224,9 @@ def record_user_prompt(key: BatchRecipientKey, at: float) -> None:
             _ = _schedule_pending(key, state, at)
 
 
-def deliver_at_session_start(key: BatchRecipientKey) -> None:
+def deliver_at_session_start(key: BatchRecipientKey, *, session: str = "", previous_session: str = "") -> None:
     path = key.state_path
-    due = has_saved_review(LegacyReviewHoldKey(key.value))
+    due = any(has_saved_review(hold) for hold in legacy_review_keys(key.value, session, previous_session))
     try:
         with read_and_format_review(path):
             if path.exists():
@@ -1228,7 +1239,10 @@ def deliver_at_session_start(key: BatchRecipientKey) -> None:
     except ReviewFileError as error:
         report_review_error(error)
     if due:
-        _start_release(_release_command(key))
+        command = _release_command(key)
+        if previous_session:
+            command.extend(("--previous-session", previous_session))
+        _start_release(command)
 
 
 def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
@@ -1345,13 +1359,16 @@ def reserved_batch(key: BatchRecipientKey) -> ReservedMessageBatch | NoReservedM
 def reserved_batch_path(group_id: str) -> Path | None:
     """Find the reservation in a batch or a legacy hold."""
     read_error: Exception | None = None
-    for directory in (_batch_directory(), _legacy_hold_directory()):
+    batches = _batch_directory()
+    # Only the batch directory can contain a director reservation.
+    for directory in (batches, _legacy_hold_directory()):
         try:
             paths = list(directory.iterdir())
         except FileNotFoundError:
             continue
         except OSError as error:
-            read_error = error
+            if directory == batches:
+                read_error = error
             continue
         for path in paths:
             if path.suffix != ".json":
@@ -1359,7 +1376,8 @@ def reserved_batch_path(group_id: str) -> Path | None:
             try:
                 release = _read_batch_record(path).get("releasing")
             except (OSError, ValueError, RecursionError, AttributeError) as error:
-                read_error = error
+                if directory == batches:
+                    read_error = error
                 continue
             if isinstance(release, dict) and cast(dict[str, object], release).get("id") == group_id:
                 return path
@@ -1552,22 +1570,34 @@ def complete_pause_transfers(files: PauseFiles, resume_key: str, at: float, dire
         return
     hold = DirectorPauseHold(files.identity, files.continuation_key, SealedContinuation())
     keys = read_message_keys(directory, require_readable=True)
-    transfers: list[SavedBatchPauseTransfer] = []
-    for key in (*review_file_keys(files.identity), *pause_director_batch_keys(files.identity)):
+    transfers = [transfer for saved in legacy_pause_transfers(files).values() for transfer in saved]
+    for key in (BatchRecipientKey(files.identity), *pause_director_batch_keys(files.identity)):
         path = key.state_path
-        try:
-            if path.exists():
-                with _locked(path):
-                    transfers.extend(_read_state(path).paused)
-        except BATCH_READ_ERRORS as error:
-            if not isinstance(key, LegacyReviewHoldKey):
-                raise
-            report_review_error(ReviewFileError(path, error))
+        if path.exists():
+            with _locked(path):
+                transfers.extend(_read_state(path).paused)
     for transfer in sorted(transfers, key=lambda entry: min(item.sent for item in entry.messages)):
         if (files.owns_transfer(transfer.resume_key)
                 and (transfer.resume_key == resume_key or resume_key == files.followup_key)
                 and not _pause_transfer_was_accepted(transfer, keys)):
             hold.keep_review(transfer.messages, at, batch_receipt=transfer.receipt)
+
+
+def legacy_pause_transfers(files: PauseFiles) -> dict[LegacyReviewHoldKey, tuple[SavedBatchPauseTransfer, ...]]:
+    """Find transfers owned by this pause, including holds named for former sessions."""
+    transfers: dict[LegacyReviewHoldKey, tuple[SavedBatchPauseTransfer, ...]] = {}
+    for path in sorted(_legacy_hold_directory().glob("*.json")):
+        if path.stem.startswith("."):
+            continue
+        try:
+            with read_and_format_review(path):
+                saved = tuple(transfer for transfer in _read_state(path).paused if files.owns_transfer(transfer.resume_key))
+        except ReviewFileError as error:
+            report_review_error(error)
+            continue
+        if saved:
+            transfers[LegacyReviewHoldKey(path.stem)] = saved
+    return transfers
 
 
 def pause_director_batch_keys(identity: StaffId) -> tuple[BatchRecipientKey, ...]:
@@ -1625,7 +1655,7 @@ def finish_director_pause_transfers(files: PauseFiles, at: float, directory: Pat
 
 
 def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory: Path, *, schedule: bool = True,
-                                   completed_pause: PauseFiles | None = None) -> None:
+                                   completed_pause: PauseFiles | None = None, pause: PauseFiles | None = None) -> None:
     path = key.state_path
     if not path.exists():
         return
@@ -1636,11 +1666,15 @@ def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory
         keys = read_message_keys(directory, require_readable=True)
         pending: list[SavedBatchPauseTransfer] = []
         releasing = state.releasing
+        recipient = key.value if pause is None else pause.identity
         for transfer in state.paused:
+            if pause is not None and not pause.owns_transfer(transfer.resume_key):
+                pending.append(transfer)
+                continue
             if isinstance(releasing, ReservedMessageBatch) and releasing.receipt == transfer.receipt:
                 releasing = NoReservedMessageBatch.EMPTY
             if _pause_transfer_was_accepted(transfer, keys):
-                record_released_acceptances(transfer.messages, f"staff:{key.value}", at, directory=directory,
+                record_released_acceptances(transfer.messages, f"staff:{recipient}", at, directory=directory,
                                             require_readable=True)
             else:
                 pending.append(transfer)

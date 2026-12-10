@@ -1562,6 +1562,29 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(len(self.relayed), 3)
         self.assertIn("Saved producer report.", self.batch_text(self.relayed[-1]))
 
+    def test_continuation_recovers_a_legacy_transfer_named_for_the_session(self) -> None:
+        at = self.producer_batch()
+        row = replace(self.pause_producer(at), id=staff.StaffId("fixed-recipient"))
+        self.staff_rows["recipient"] = row
+        hold = review_hold.LegacyReviewHoldKey(row.current_session)
+        reports = write_legacy_hold(hold.state_path, at.timestamp())
+        key = review_hold.BatchRecipientKey(row.id)
+        with (mock.patch.object(review_hold.DirectorPauseHold, "keep_review", side_effect=OSError("fixture refusal")),
+              redirect_stderr(io.StringIO())):
+            _ = send.release_producer_batch(key)
+        self.assertTrue(review_hold.has_producer_batch(hold))
+        self.assertEqual(self.relayed, [])
+
+        resume = self.resume_recipient(row)
+        self.assertEqual(send.send(resume).outcome, "sent")
+        self.assertIn(review_hold.PAUSE_FILE_NOTICE, self.relayed[-1].text)
+        saved = self.continuation_file().read_text(encoding="utf-8")
+        for report in reports:
+            self.assertEqual(saved.count(report), 1)
+        self.assertFalse(review_hold.has_producer_batch(hold))
+        self.assertEqual(send.send(resume).outcome, "skipped")
+        self.assertEqual(len(self.relayed), 1)
+
     def test_failed_continuation_keeps_messages_after_pause_is_restored(self) -> None:
         row = self.pause_recipient()
         path = self.paused_message("impl", "Report before resume.")
@@ -2998,6 +3021,34 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         delivered = "\n".join(self.batch_text(message) for message in self.relayed)
         for report in (*saved, *held):
             self.assertEqual(delivered.count(report), 1)
+
+    def test_clear_releases_a_legacy_hold_from_the_previous_session(self) -> None:
+        from scripts.hooks import staff_session_identity
+
+        at = self.producer_batch().timestamp()
+        row = replace(self.staff_rows["recipient"], id=staff.StaffId("fixed-recipient"))
+        self.staff_rows["recipient"] = row
+        previous = staff.StaffId("before-clear")
+        hold = review_hold.LegacyReviewHoldKey(previous)
+        reports = write_legacy_hold(hold.state_path, at)
+        proof = staff_session_identity.ClaudeIdentityHandoff(123, "fixture start", previous, row.current_session)
+        hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
+        main = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
+        payload = json.dumps({"session_id": row.current_session, "source": "clear", "hook_event_name": "SessionStart"})
+        with (mock.patch("sys.stdin", io.StringIO(payload)),
+              mock.patch.object(staff_session_identity, "prove", return_value=proof),
+              mock.patch.object(review_hold, "_start_release") as launch,
+              redirect_stdout(io.StringIO()) as output):
+            main()
+            launch.assert_called_once()
+            command = cast(list[str], launch.call_args.args[0])[2:]
+            self.assertEqual(send.main(command), 0, output.getvalue())
+            self.assertEqual(send.main(command), 0, output.getvalue())
+        delivered, = self.relayed
+        self.assertEqual(delivered.to, f"uds:{self.root / 'recipient.sock'}")
+        for report in reports:
+            self.assertEqual(self.batch_text(delivered).count(report), 1)
+        self.assertFalse(review_hold.has_producer_batch(hold))
 
     def test_bad_batch_does_not_hide_the_hold_for_the_same_key(self) -> None:
         for fault in ("malformed", "unreadable", "timestamp", "format"):
@@ -5867,6 +5918,25 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
         self.assertTrue(send.once_accepted(batch.receipt))
         self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+
+    def test_unreadable_legacy_hold_does_not_block_a_director_receipt(self) -> None:
+        key = review_hold.BatchRecipientKey.director("recipient")
+        receipt = "producer-batch:director-group"
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(receipt)
+        archive.parent.mkdir(parents=True)
+        record: dict[str, object] = {
+            "id": "director-group", "reason": "Fixture archive", "messages": [], "relay_limit_reached": False,
+        }
+        _ = archive.write_text(json.dumps(record), encoding="utf-8")
+        hold = review_hold.LegacyReviewHoldKey("unrelated").state_path
+        hold.parent.mkdir(parents=True)
+        _ = hold.write_text("{invalid", encoding="utf-8")
+        send.record_once(receipt)
+
+        self.assertTrue(send.recover_once(receipt))
+        record["relay_limit_reached"] = True
+        _ = archive.write_text(json.dumps(record), encoding="utf-8")
+        self.assertFalse(send.recover_once(receipt))
 
     def test_director_group_uses_the_scan_timeout_for_its_report(self) -> None:
         at = self.director_batch()

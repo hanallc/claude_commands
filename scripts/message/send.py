@@ -7075,6 +7075,12 @@ def finish_pause_delivery(options: Options, files: review_hold.PauseFiles, resul
             if files.sealed_path.exists():
                 at = now().timestamp()
                 review_hold.record_resumed_producer_batches(review_hold.BatchRecipientKey(str(files.identity)), at, STATE)
+                for key in review_hold.legacy_pause_transfers(files):
+                    try:
+                        with review_hold.read_and_format_review(key.state_path):
+                            review_hold.record_resumed_producer_batches(key, at, STATE, schedule=False, pause=files)
+                    except review_hold.ReviewFileError as error:
+                        review_hold.report_review_error(error)
                 review_hold.finish_director_pause_transfers(files, at, STATE)
     except (OSError, ValueError) as error:
         return Result("pending", f"pause follow-up: {error}")
@@ -8225,7 +8231,8 @@ def _pause_delivery(message: Message) -> PauseDelivery:
 
 
 def release_producer_batch(key: review_hold.BatchRecipientKey, *,
-                           urgent_id: str = "", timer_unit: str = "", report_limit_stdout: bool = False) -> Result:
+                           urgent_id: str = "", timer_unit: str = "", report_limit_stdout: bool = False,
+                           previous_session: str = "") -> Result:
     if key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
         return release_due_director_batches(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), timer=True,
                                              report_limit_stdout=report_limit_stdout)
@@ -8236,9 +8243,10 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
         if (row is None or isinstance(review_hold.batch_wait(row.kind), review_hold.NoBatchWait)
                 or isinstance(row.exited, staff.Exited) or isinstance(row.retirement, staff.RetiredProducer)):
             return Result("failed", f"staff ID {key.value} has no current producer or showrunner")
-        keys: tuple[review_hold.BatchRecipientKey, ...] = review_hold.review_file_keys(identity)
-        if row.current_session != identity:
-            keys = (*keys, review_hold.LegacyReviewHoldKey(row.current_session))
+        previous = membership.by_current_session(previous_session) if previous_session else None
+        if previous is not None and previous.id != row.id:
+            return Result("refused", "the previous session belongs to another staff member")
+        keys = (key, *review_hold.legacy_review_keys(identity, row.current_session, previous_session))
         return release_review_files(keys, FixedStaffLookup.for_member(row, membership),
                                     review_hold.director_pause(row, directory=STATE),
                                     grouped=True, urgent_id=urgent_id, timer_unit=timer_unit)
@@ -8843,9 +8851,14 @@ def release_director_batch_for_lifecycle(session: str, *, stopped: bool = False)
             break
 
 
-def release_legacy_review(session: str, membership: staff.StaffSnapshot) -> Result:
+def release_legacy_review(session: str, membership: staff.StaffSnapshot, *, previous_session: str = "") -> Result:
     row = membership.by_current_session(session)
-    keys = review_hold.direct_review_keys(session, row)
+    if previous_session:
+        previous = membership.by_current_session(previous_session)
+        if row is not None and previous is not None and row.id != previous.id:
+            return Result("refused", "the previous session belongs to another staff member")
+        row = row or previous
+    keys = review_hold.direct_review_keys(session, row, previous_session=previous_session)
     if not review_files_present(keys):
         return Result("skipped", "no old review messages are due")
     identity = staff.StaffId(session) if row is None else row.id
@@ -9920,11 +9933,14 @@ def main(argv: list[str]) -> int:
                     print(line, file=sys.stderr if code else sys.stdout)
                     return code
             return EXIT["failed"]
-        case ["release-producer-batch", identity] | ["release-producer-batch", identity, _]:
+        case ["release-producer-batch", identity] | ["release-producer-batch", identity, _] | [
+            "release-producer-batch", identity, "--previous-session", _
+        ]:
             try:
                 key = review_hold.BatchRecipientKey(identity)
+                previous = argv[3] if len(argv) == 4 else ""
                 result = (release_batch_from_timer(key, argv[2]) if len(argv) == 3
-                          else release_producer_batch(key, report_limit_stdout=True))
+                          else release_producer_batch(key, report_limit_stdout=True, previous_session=previous))
             except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
                 result = Result("failed", f"producer batch: {error}")
             if not isinstance(result, DirectorLimitUndeliverable):
@@ -9934,13 +9950,14 @@ def main(argv: list[str]) -> int:
             result = release_due_director_batches(session)
             print(f"{result.outcome.upper()}: {result.detail}")
             return EXIT[result.outcome]
-        case ["release-legacy-review", session]:
+        case ["release-legacy-review", session] | ["release-legacy-review", session, "--previous-session", _]:
             try:
                 try:
                     membership = staff.local_snapshot()
                 except staff.StaffAbsent:
                     membership = staff.StaffSnapshot(())
-                result = release_legacy_review(session, membership)
+                previous = argv[3] if len(argv) == 4 else ""
+                result = release_legacy_review(session, membership, previous_session=previous)
             except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
                 result = Result("failed", f"saved review messages: {error}")
             print(f"{result.outcome.upper()}: {result.detail}")

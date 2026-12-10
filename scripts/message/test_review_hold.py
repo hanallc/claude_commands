@@ -312,6 +312,8 @@ class ProducerBatchTests(unittest.TestCase):
         self.assertEqual(batch.messages, (message,))
 
     def test_session_start_requests_release_for_the_current_producer(self) -> None:
+        from scripts.hooks import staff_session_identity
+
         before = staff.StaffRow(STAFF_ID, "producer", "Planner", staff.StaffRoot(),
                                 current_session=staff.StaffId("before-clear"))
         after = staff.StaffRow(STAFF_ID, "producer", "Planner", staff.StaffRoot(),
@@ -323,15 +325,20 @@ class ProducerBatchTests(unittest.TestCase):
         payload = json.dumps({"session_id": after.current_session, "source": "clear",
                               "hook_event_name": "SessionStart"})
         timers = FakeProducerTimers(self.root)
-        for row, offset, stopped, releases in (
-            (before, 60, False, False),
-            (after, 59, False, False),
-            (after, 59, True, False),
-            (after, 60, False, True),
+        for row, offset, stopped, releases, has_clear_proof in (
+            (before, 60, False, False, False),
+            (after, 59, False, False, False),
+            (after, 59, True, False, False),
+            (after, 60, False, True, False),
+            (after, 62, False, True, True),
         ):
             with (self.subTest(session=row.current_session, offset=offset, stale_timer=stopped),
                   mock.patch("sys.stdin", io.StringIO(payload)),
                   mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,)))):
+                if has_clear_proof:
+                    _ = write_legacy_hold(review_hold.LegacyReviewHoldKey(before.current_session).state_path, FIRST_AT)
+                handoff = staff_session_identity.ClaudeIdentityHandoff(
+                    123, "fixture start", before.current_session, after.current_session)
                 launch = mock.Mock()
                 process = SimpleNamespace(run=subprocess.run, Popen=launch, DEVNULL=subprocess.DEVNULL,
                                           TimeoutExpired=subprocess.TimeoutExpired)
@@ -339,7 +346,9 @@ class ProducerBatchTests(unittest.TestCase):
                 original, = timers.active_callbacks()
                 if stopped:
                     timers.stop(original)
-                with mock.patch.object(review_hold, "subprocess", process):
+                with (mock.patch.object(review_hold, "subprocess", process),
+                      mock.patch.object(staff_session_identity, "prove", return_value=handoff,
+                                        side_effect=None if has_clear_proof else staff.StaffRefused("no handoff"))):
                     main()
                 if stopped:
                     replacement, = timers.active_callbacks()
@@ -347,9 +356,19 @@ class ProducerBatchTests(unittest.TestCase):
                 if releases:
                     launch.assert_called_once()
                     command = cast(list[str], launch.call_args.args[0])
-                    self.assertEqual(command[-2:], ["release-producer-batch", str(STAFF_ID)])
+                    expected = ["release-producer-batch", str(STAFF_ID)]
+                    if has_clear_proof:
+                        expected.extend(("--previous-session", before.current_session))
+                    self.assertEqual(command[2:], expected)
                 else:
                     launch.assert_not_called()
+
+    def test_blank_director_batch_keeps_recovery_active(self) -> None:
+        path = review_hold.BatchRecipientKey.director("director").state_path
+        path.parent.mkdir(parents=True)
+        _ = path.write_text(" \n", encoding="utf-8")
+        self.assertEqual(review_hold.scan_director_batches().unreadable, (path,))
+        self.assertTrue(review_hold.director_batch_needs_retry("director"))
 
 
 
