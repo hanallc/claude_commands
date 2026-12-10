@@ -1714,6 +1714,11 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
                (('answer', 'question') if inline else ('answer',)) if studio_answer else item.actions)
     if linked is not None and not actions and not acknowledge:
         return ''
+    selected = NoMatchingVerdictAction.ABSENT
+    if linked is not None:
+        source = item.source
+        assert isinstance(source, review_items.ChangeSource)
+        selected = linked_verdict_action(change_review.current_verdict(source.row))
     for index, action in enumerate(actions):
         if (action == 'read' and isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
                 and not item.unread_answer):
@@ -1725,7 +1730,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
                           if action == page_frame.VerdictAction.WORKS else page_frame.SendWithoutName.UNAVAILABLE)
             button = page_frame.verdict_button(
                 page_frame.VerdictItemType.CHANGE, page_frame.VerdictAction(action), primary=primary,
-                selected=linked is not None and linked_change_verdict(item) == action,
+                selected=selected == action,
                 receiver=receiver, with_words=with_words)
         else:
             style = ' class="primary"' if primary else ''
@@ -2049,13 +2054,18 @@ def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot
     return found
 
 
-def linked_change_verdict(item: ReviewItem) -> str:
-    source = item.source
-    assert isinstance(source, review_items.ChangeSource)
-    verdict = change_review.linked_verdict(source.row)
-    if change_review.lands(verdict):
-        return 'works'
-    return 'not works' if re.match(r'^not works(?:\s|:|$)', verdict, re.IGNORECASE) else ''
+class NoMatchingVerdictAction(Enum):
+    ABSENT = 'no matching verdict action'
+
+
+def linked_verdict_action(verdict: change_review.CurrentChangeVerdict) -> page_frame.VerdictAction | NoMatchingVerdictAction:
+    if verdict.kind is change_review.ChangeVerdictKind.WORKS:
+        return page_frame.VerdictAction.WORKS
+    if verdict.kind is change_review.ChangeVerdictKind.NOT_WORKS and re.match(
+        r'^not works(?:\s|:|$)', verdict.words, re.IGNORECASE,
+    ):
+        return page_frame.VerdictAction.NOT_FIXED
+    return NoMatchingVerdictAction.ABSENT
 
 
 def linked_change_state(item: ReviewItem) -> ReviewState:
