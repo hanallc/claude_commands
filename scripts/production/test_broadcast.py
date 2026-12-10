@@ -1766,6 +1766,18 @@ class BroadcastTests(unittest.TestCase):
             self.assertIn(f"{row.name} - not reached: {row.reach.reason}", output)
         self.assertNotIn("addressless", output)
 
+    def test_announcement_counts_each_unnamed_blind_reviewer_once(self) -> None:
+        reviewer = replace(entry("", "", role="worker"), status="running",
+                           reach=roster.CannotReceiveMessages("blind reviewer"),
+                           assignment=roster.WorkerAssignment("review", "/fixture/run", "review", "adversary"))
+        self.rows = [entry("local", "session:local"), reviewer, replace(reviewer)]
+        self.refreshed_rows = list(reversed(self.rows))
+        code, output, errors = self.run_main("--announcement", "--all", "Update")
+        self.assertEqual((code, errors), (0, ""), output)
+        self.assertEqual(set(self.sent_texts()), {"session:local"})
+        self.assertIn("2 sessions not sent (no error)", output.splitlines())
+        self.assertNotIn("blind reviewer", output)
+
     def test_announcement_skips_refresh_when_groups_have_no_workers(self) -> None:
         producer = str(uuid4())
         self.rows.append(entry("producer", f"session:{producer}"))
@@ -1811,6 +1823,27 @@ class BroadcastTests(unittest.TestCase):
                     self.assertIn("broadcast: roster: staff membership: unreadable staff", errors.splitlines())
         self.assertCountEqual([command[1] for command in self.sends()], ["session:local", "worker:run/late"] * 2)
         self.assertCountEqual([command[1] for command in self.peer_sends()], ["session:peer-a", "session:peer-b"])
+
+    def test_announcement_uses_roster_roles_when_both_staff_reads_fail(self) -> None:
+        runner, director = self.rows[0], self.rows[2]
+        unknown = entry("unknown", "session:unknown")
+        with (patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff")),
+              patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("unreadable local staff"))):
+            for flag, group, known in (("--showrunners", "showrunners", runner),
+                                       ("--units", "unit directors", director)):
+                with self.subTest(flag=flag):
+                    self.rows = [unknown, known]
+                    code, output, errors = self.run_main("--announcement", flag, "Update")
+                    self.assertEqual(code, 0, output + errors)
+                    self.assertIn("Sent to 1 sessions.", output.splitlines())
+
+                    self.rows = [unknown]
+                    code, output, errors = self.run_main("--announcement", flag, "Update")
+                    self.assertEqual(code, 1, output + errors)
+                    reason = "the roster cannot identify recipients while staff membership is unreadable"
+                    self.assertIn(f"Sessions not reached - {group} ({reason})", output.splitlines())
+                    self.assertIn("Sent to 0 sessions.", output.splitlines())
+        self.assertEqual(set(self.sent_texts()), {"session:id-hana", "session:id-trunk"})
 
     def test_announcement_reports_blocked_roster_when_a_group_needs_name_resolution(self) -> None:
         for selector, name, group in (("--of", "trunk", "--workers"), ("--production", "hana", "--units")):

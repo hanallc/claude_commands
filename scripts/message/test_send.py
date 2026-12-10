@@ -7356,6 +7356,20 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.send("--text", body).outcome, "held")
         self.assertEqual([message.text for message in self.relayed], [body] * 4)
 
+    def test_local_announcement_reaches_the_live_session_when_staff_cannot_be_read(self) -> None:
+        self.session("recipient", "Recipient")
+        args = ["--here", "--to", "session:recipient", "--from", "test", "--text", "Read the report."]
+        unreadable = staff.StaffUnreadable("unreadable staff")
+        with (mock.patch.object(staff, "snapshot", side_effect=unreadable),
+              mock.patch.object(staff, "local_snapshot", side_effect=unreadable),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+            with self.assertRaises(send.RecipientStaffLookupFailed):
+                _ = send.main(args)
+            self.assertEqual(self.relayed, [])
+            self.assertEqual(send.main([*args, "--announcement"]), 0, output.getvalue())
+        delivered, = self.relayed
+        self.assertEqual((delivered.to, delivered.text), (f"uds:{self.root / 'recipient.sock'}", "Read the report."))
+
     def test_announcement_passes_the_repeat_guard_in_a_producer_batch(self) -> None:
         _ = self.producer_batch()
         _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")

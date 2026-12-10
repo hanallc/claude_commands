@@ -7330,7 +7330,15 @@ def send_with_membership(options: Options) -> Result:
     except staff.StaffUnreadable as error:
         reason = f"staff lookup for {options.to!r}: {error}"
         print(f"send.py: {reason}", file=sys.stderr)
-        raise RecipientStaffLookupFailed(reason) from error
+        native_announcement = (options.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT
+                               and isinstance(options.scope, LocalOnly)
+                               and isinstance(options.selection, RosterLookup)
+                               and options.to.startswith((SESSION_PREFIX, CODEX_PREFIX, SOCKET_PREFIX))
+                               and not (options.key or options.owner_generation or options.delivery_id
+                                        or options.broadcast_retry or options.director_release))
+        if not native_announcement:
+            raise RecipientStaffLookupFailed(reason) from error
+        membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
     if not isinstance(options.recipient_identity, LogicalRecipientIdentity):
         return _send(options, membership=membership)
     identity = Message(options.recipient_identity.name, options.sender or default_sender(),

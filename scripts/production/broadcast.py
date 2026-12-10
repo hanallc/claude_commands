@@ -24,6 +24,7 @@ import shlex
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -526,6 +527,7 @@ def _broadcast(
         staff_recipients: set[str] = set()
         seen_sessions: set[tuple[str, str]] = set()
         selected_workers = workers_without_retry.copy()
+        blind_reviews: Counter[tuple[str, ...]] = Counter()
         for entry in rows:
             if roster.is_sender(entry, identity) or started_during_send and entry.role != "worker":
                 continue
@@ -536,6 +538,9 @@ def _broadcast(
                 if announcement:
                     key = (("pane", entry.pane.session, entry.pane.pane)
                            if entry.role != "worker" and isinstance(entry.pane, HerdrPlace) else _worker_key(entry))
+                    if not entry.name and entry.reach == roster.CannotReceiveMessages("blind reviewer"):
+                        blind_reviews[key] += 1
+                        key = ("blind reviewer", *key, str(blind_reviews[key]))
                     omitted_sessions.add(key)
                 continue
             groups_with_recipients.update(groups)
@@ -1095,9 +1100,16 @@ def _orchestrate(
                                delivery_id if share_id else "", retry_only=retry_only,
                                initiator_staff_failure=machine_failures.get(here, ""))
         if here not in machine_failures:
-            if isinstance(membership, staff.StaffUnreadable) and Producers() in here_texts:
-                deliveries.append(_producer_failure(membership))
-                del here_texts[Producers()]
+            if isinstance(membership, staff.StaffUnreadable):
+                if Producers() in here_texts:
+                    deliveries.append(_producer_failure(membership))
+                    del here_texts[Producers()]
+                if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
+                    for group in here_texts:
+                        if isinstance(group, (Showrunners, UnitDirectors)) and not any(
+                                selects(group, entry) for entry in entries):
+                            deliveries.append(Delivery(Recipient(_group_name(group)), "not reached",
+                                "the roster cannot identify recipients while staff membership is unreadable"))
             deliveries.extend(_broadcast(sender, here_texts, entries, scope, producer_names, message_kind,
                                          delivery_id, identity, retry_only=retry_only, membership=record))
         if peer is not None:
