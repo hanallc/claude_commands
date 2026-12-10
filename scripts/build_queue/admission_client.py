@@ -2398,7 +2398,7 @@ def down_alert() -> int:
         message = (f"The build queue service has not answered for {configuration.silence_seconds:g} seconds. Builds wait.\n"
                    "The service restarts by itself. Read journalctl -u build-admission.service.\n"
                    f"If the user must act, push the phone with this command: {restart}")
-        session_outcome = send(session_send_argv(BUILDS_SESSION, sender="build-admission", lint_settings=settings), message)
+        session_outcome = send(session_send_argv(BUILDS_SESSION, sender="build-admission", lint_settings=settings, urgent=False), message)
         release_outcomes = ("failed", "refused", "retry")
         retained = session_outcome not in release_outcomes
         if session_outcome not in ("sent", "kept"):

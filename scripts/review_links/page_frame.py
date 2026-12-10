@@ -53,6 +53,56 @@ LIST_ROW_TOGGLE_SCRIPT = """function setListRowToggle(button, expanded, label){
 """
 
 
+def counted_fold_html(panel_id: str, label: str, count: int, content: str) -> str:
+    """Render a closed fold with a count in its label."""
+    panel = html.escape(panel_id, quote=True)
+    return ('<button type="button" class="list-log-toggle" data-log-toggle aria-expanded="false"'
+            + f' aria-controls="{panel}" id="{panel}-toggle"><span class="list-chevron" aria-hidden="true">›</span>'
+            + f'{html.escape(label)} <b>{count}</b></button>'
+            + f'<div class="list-log-fold" id="{panel}" hidden>{content}</div>')
+
+
+COUNTED_FOLD_STYLE = '''
+.list-log-toggle{display:inline-flex;align-items:center;gap:8px;margin-top:16px;padding:5px 12px;border:1px solid var(--line);
+ border-radius:999px;background:transparent;color:var(--ink);font:inherit;font-size:13px;cursor:pointer}
+.list-log-toggle b{color:var(--ink-2);font-weight:600}
+.list-log-toggle .list-chevron{color:var(--ink-3)}
+.list-log-toggle[aria-expanded="true"] .list-chevron{transform:rotate(90deg)}
+.list-log-fold{margin-top:10px;padding:12px 16px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+'''
+
+COUNTED_FOLD_SCRIPT = r'''function createCountedFolds(keyFor) {
+ const openFolds = new Set();
+ function show(button, open) {
+  const panel = button.nextElementSibling;
+  if (!panel?.matches('.list-log-fold')) return;
+  button.setAttribute('aria-expanded', String(open));
+  panel.hidden = !open;
+ }
+ return {
+  handleClick(event) {
+   if (event.defaultPrevented || event.button !== 0 || !(event.target instanceof Element)) return false;
+   const button = event.target.closest('[data-log-toggle]');
+   if (!button) return false;
+   const open = button.getAttribute('aria-expanded') !== 'true';
+   show(button, open);
+   const key = keyFor(button);
+   if (key) {
+    if (open) openFolds.add(key);
+    else openFolds.delete(key);
+   }
+   return true;
+  },
+  restore(root) {
+   for (const button of root.querySelectorAll('[data-log-toggle]')) {
+    if (openFolds.has(keyFor(button))) show(button, true);
+   }
+  }
+ };
+}
+'''
+
+
 def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> str:
     key = f"{keeper}/L{number}"
     fields = {"item": key}
@@ -989,7 +1039,7 @@ def console_dialog(dialog_id: str, title_id: str, title: str, body: str, *,
 CONSOLE_DIALOG_STYLE = '''
 [data-console-dialog] {
  position: fixed; inset: 0; box-sizing: border-box; margin: auto; padding: 0;
- width: min(560px, calc(100vw - 32px)); max-width: none;
+ width: min(var(--console-dialog-width-limit, 560px), calc(100vw - 32px)); max-width: none;
  max-height: calc(100dvh - 2 * max(16px, var(--page-window-top, 16px)));
  color: var(--ink, #f0efec); background: var(--card, #1a1a19); border: 1px solid var(--line, #34332f);
  border-radius: 12px; box-shadow: 0 20px 60px #0006; overflow: hidden;
@@ -1057,6 +1107,53 @@ function bindConsoleDialog(dialog,close){
 
 
 CONSOLE_DIALOG_ASSETS = f'<style>{CONSOLE_DIALOG_STYLE}</style><script>{CONSOLE_DIALOG_SCRIPT}</script>'
+
+
+# A page outside the Studio shows one List item in the Studio's own item overlay (List 2626).
+# The frame holds the Studio page in its item-only mode, so the item has the Studio code and style.
+STUDIO_CARD_HOST = ('<style>iframe[data-studio-card-host]{position:fixed;inset:0;width:100%;height:100%;'
+                    + 'border:0;background:transparent;z-index:2147483647}'
+                    + 'iframe[data-studio-card-host]:not([data-open]){visibility:hidden;pointer-events:none}</style>'
+                    + '<script>' + r'''
+// prepare() loads the Studio once, so a later open() shows the item at once. release() removes the frame.
+var studioCard=studioCard ?? (()=>{
+ let frame=null,returnFocus=null,pending=null;
+ const ready=()=>frame?.contentWindow?.studioCardOnly;
+ const show=()=>{
+  if(!pending || !ready()) return;
+  frame.toggleAttribute('data-open',true);
+  frame.focus();
+  ready().open(pending);
+  pending=null;
+ };
+ function prepare(){
+  if(frame) return;
+  frame=document.createElement('iframe');
+  frame.setAttribute('data-studio-card-host','');
+  frame.title='List item';
+  frame.addEventListener('studio-card-ready',show);
+  frame.addEventListener('studio-card-closed',()=>{
+   frame.removeAttribute('data-open');
+   const target=returnFocus;returnFocus=null;
+   target?.focus({preventScroll:true});
+  });
+  frame.src=''' + json.dumps(STUDIO_PAGE_PATH) + r''';
+  document.body.append(frame);
+ }
+ // key is the List key "<keeper>/L<number>"; focus returns to returnTo when the item closes.
+ function open(key,returnTo){
+  prepare();
+  returnFocus=returnTo ?? document.activeElement;
+  pending=key;
+  show();
+ }
+ function release(){
+  frame?.remove();
+  frame=null;pending=null;returnFocus=null;
+ }
+ return {prepare,open,release};
+})();
+''' + '</script>')
 
 
 LIST_ITEM_DIALOG = (

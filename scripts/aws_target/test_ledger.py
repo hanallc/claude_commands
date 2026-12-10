@@ -4120,6 +4120,34 @@ class SpotPriceEvidenceTests(CostFixture):
         self.assertEqual(snapshot.records, expected)
         self.assertEqual(set(snapshot.index.rows), {'first', 'second'})
 
+    def test_ranking_history_keeps_capacity_streaks_when_rows_are_appended(self) -> None:
+        path = ledger.CostLedger(self.state).launch_history_path
+        reader = ledger.GateSpendingReader(self.state)
+        pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
+        offer = {'region': pair[0], 'instance_type': pair[1], 'availability_zone': pair[2]}
+        launched = {**offer, 'time': 90, 'attempt': 'first-launch', 'result': 'launched'}
+        refused = {**offer, 'result': 'refused', 'error_code': 'InsufficientInstanceCapacity'}
+        store.append_line(path, launched)
+        for at in range(100, 200):
+            store.append_line(path, {**refused, 'time': at})
+        before = reader.read_ranking_launch_history(300, lambda: 200)
+        self.assertEqual(tuple(before.capacity_refusal_streaks(190, 200, 6)), ((pair, 199, 6),))
+        self.assertEqual(tuple(before.capacity_refusal_streaks(190, 200, 18)), ((pair, 199, 18),))
+
+        store.append_line(path, {**launched, 'time': 200, 'attempt': 'late-launch', 'launched_at': 197.5})
+        store.append_line(path, {**refused, 'time': 201})
+        store.append_line(path, {**launched, 'time': 202})
+        with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
+            current = reader.read_ranking_launch_history(300, lambda: 202)
+            self.assertEqual(decode.call_count, 3)
+
+        expected = ((pair, 201, 3),)
+        self.assertEqual(tuple(current.capacity_refusal_streaks(190, 202, 18)), expected)
+        self.assertEqual(tuple(before.capacity_refusal_streaks(190, 200, 6)), ((pair, 199, 6),))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            cold = pool.submit(reader.read_ranking_launch_history, 300, lambda: 202).result()
+        self.assertEqual(tuple(cold.capacity_refusal_streaks(190, 202, 18)), expected)
+
     def test_cold_report_reader_leaves_valid_and_damaged_launch_indexes_untouched(self) -> None:
         path = ledger.CostLedger(self.state).launch_history_path
         index_path = path.with_suffix('.index.sqlite')

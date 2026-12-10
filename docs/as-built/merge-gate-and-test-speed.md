@@ -557,8 +557,8 @@ During an account move, Claude's shell cleanup sends SIGTERM to the background p
 A detached gate runs in a separate process session and continues after the move.
 The supervisor uses the caller's staff ID to send the result message to the current session.
 The log is beside the run record in `<run folder>/detached_runs/`.
-The next start in that folder deletes each delivered run's record and log.
-When the result arrives, copy the log to keep it as evidence.
+Pass close and the next start in that folder delete each delivered run's record and log.
+The gate result stays in buildlog `gate_runs`: the commit, tree, status, selection and module count.
 
 A Claude session uses this form: a unit director, a showrunner or a worker.
 Set `RUN_FOLDER` to the unit director's `SESSION_DIR` or the showrunner's `STATE_DIR`.
@@ -783,7 +783,7 @@ The current and base graphs share one cache read and one cache update.
 The selector extracts missing base facts only when it builds the base graph for a removed Python file.
 The parent reads the missing source text and sorts it by length, longest first.
 The parent assigns each path to the slice with the lowest total text length.
-`affected.extract.processes` sets the worker count. `config/gate.conf` sets this value to eight.
+`affected_tests.extract.processes` sets the worker count. `config/gate.conf` sets this value to eight.
 The parent starts all workers before it sends any source text.
 Each worker receives its slice and sends one list of indexed results through its own pipe.
 The worker code and the fact extractor are in `scripts/production/source_facts.py`, so a spawn worker imports only that module.
@@ -808,7 +808,7 @@ The selection skips records from `mac-linux`.
 A changed config file selects each module that reads it in its source or in its config read record. A module with no record is selected.
 A folder scan that the source facts cannot resolve, such as an `os.walk` over a computed folder, matches every changed file.
 A module with both a folder scan record and a content read record uses those records in place of its unresolved scans.
-The newest full run with records must be inside `affected.record_max_age_hours` (`config/gate.conf`, 48 hours).
+The newest full run with records must be inside `affected_tests.record_max_age_hours` (`config/gate.conf`, 48 hours).
 With older records or no such full run, a tree with an unresolved scan runs the full suite.
 The reason is `read records are <h> h old; limit 48 h` or `no full run has read records`.
 A replay supplies its own records and always uses them.
@@ -1327,6 +1327,9 @@ A filing failure holds the undecided checkpoints before publication.
 The group records a return separately from a delivery.
 
 Resend the same batch to resume its saved group.
+After each group gate or publication attempt, the runner loads the installed code and resumes the saved group.
+The runner reuses the saved gate result unless the base or gate policy changed.
+It retains the merge lock across this reload.
 A resumed publication checks origin before it retries a push.
 An accepted push resumes at promotion or completion.
 A search limit resumes from the saved position when main and the base are the same.
