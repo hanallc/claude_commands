@@ -32,7 +32,7 @@ import sys
 import time
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime, timezone, tzinfo
+from datetime import datetime, timezone
 from decimal import Decimal, DecimalException
 from enum import Enum, StrEnum
 from functools import lru_cache
@@ -43,7 +43,6 @@ from threading import Lock
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from zoneinfo import ZoneInfo
 
-from scripts.lib.user_zone import user_zone as setting_zone  # noqa: E402
 from scripts.lib import conf
 from scripts.lib.agent_program import resolve_program
 from scripts.maintenance.schedule import IntervalHistory
@@ -318,17 +317,6 @@ class ClaudeAccountsInUse:
 WEEK_MINUTES = 7 * 24 * 60
 FIVE_HOUR_MINUTES = 5 * 60
 EASTERN = ZoneInfo("America/New_York")
-
-
-def user_zone() -> tzinfo:
-    """Use a running production's zone, or the user's zone setting when none runs."""
-    try:
-        from scripts.production import showrunners
-
-        zone = next((runner["zone"] for runner in showrunners.registered_showrunners()), "")
-    except (ImportError, OSError):
-        zone = ""
-    return ZoneInfo(zone) if zone else setting_zone()
 
 
 @dataclass(frozen=True)

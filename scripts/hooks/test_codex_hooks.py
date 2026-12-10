@@ -27,6 +27,7 @@ from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_case
 
 from scripts.astra import astra_work
 from scripts.hooks import codex_hooks
+from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
@@ -342,7 +343,7 @@ class CodexHookInstallerTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=INSTALLER.resolve().parents[2])))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.home = self.root / "home"
         self.home.mkdir()
         self.codex_home = self.root / "codex-home"
@@ -363,7 +364,15 @@ class CodexHookInstallerTests(unittest.TestCase):
             "PATH": str(bin_dir),
         }
         copies_config = self.root / "fixture-config/copies.conf"
-        _ = write_config_fixture(copies_config, "guard_timeout_seconds=10\n")
+        copies_config.parent.mkdir()
+        _ = copies_config.write_text(
+            f"remote_registry={self.root / 'copy-mirrors'}\n"
+            + "# range: 0.001..\ngit_timeout_seconds=30\n"
+            + "# range: 0.001..\nguard_timeout_seconds=10\n"
+            + "# whole: 1..\nguard_choice_limit=32\n"
+            + "# whole: 1..\nmax_shell_work=131072\n"
+            + "# whole: 1..\nmax_syntax_depth=32\n"
+            + "allow.copies/copies.py=The fixture allows the copy command.\n", encoding="utf-8")
         self.environment["CONF_DIR"] = str(copies_config.parent)
         _ = self.environment.pop("CODEX_BIN", None)
         _ = self.environment.pop("STUB_DISABLED", None)
@@ -372,10 +381,11 @@ class CodexHookInstallerTests(unittest.TestCase):
         _ = self.environment.pop("STUB_REFUSE", None)
 
     def run_installer(self, action: str, cwd: Path | None = None, *,
-                      private_home: Path | None = None, check_workspace: bool = False) -> subprocess.CompletedProcess[str]:
+                      private_home: Path | None = None, check_workspace: bool = False,
+                      continuing: bool = False) -> subprocess.CompletedProcess[str]:
         args = [action]
         if private_home is not None:
-            args.extend(("--private-role-home", str(private_home)))
+            args.extend(("--private-continuing-home" if continuing else "--private-role-home", str(private_home)))
         if check_workspace:
             args.append("--check-workspace")
         if process_boundary_for_case(self):
@@ -511,7 +521,26 @@ class CodexHookInstallerTests(unittest.TestCase):
         installed = self.run_installer("install", private_home=self.codex_home)
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
         if claude:
-            installed = self.run_installer("install-claude", private_home=self.root / "claude-home")
+            home = self.root / "claude-home"
+            home.mkdir()
+            script = codex_hooks.PythonHookScript
+            groups: tuple[tuple[str, dict[str, str], tuple[str, ...]], ...] = (
+                ("PreToolUse", {"matcher": "Bash"}, ("fixture-check",)),
+                ("SessionStart", {"matcher": "startup|resume|clear|compact"}, (
+                    script("session-start-pane-record.py").command(),
+                    script("session-start-direct-resume.py").command(),
+                    script("showrunner-compaction.py").command(),
+                )),
+                ("PreCompact", {}, (script("pre-compact-marker.py", ("--family", "claude")).command(),)),
+                ("Stop", {}, (script("hook_dispatch.py", ("stop",)).command(),
+                              script("stop-direct-continue.py").command())),
+                ("UserPromptSubmit", {}, (script("user-prompt-submit-conversation-pause.py").command(),)),
+            )
+            settings = {"hooks": {event: [{**matcher, "hooks": [
+                {"type": "command", "command": command} for command in commands
+            ]}] for event, matcher, commands in groups}}
+            _ = (home / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+            installed = self.run_installer("install-claude", private_home=home)
             self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
 
     def private_registration(self, event: str, suffix: str, *, family: str = "codex",
@@ -596,8 +625,10 @@ raise SystemExit(codex_hooks.main())
         self.prepare_private_hooks(claude=True)
         checked = self.run_installer("check", private_home=self.codex_home)
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        for role_hook in ("shell-checks", "role-tool", "role-start", "role-prompt", "role-stop"):
+        for role_hook in ("shell-checks", "role-tool", "role-start", "role-prompt", "role-stop", "role-end"):
             self.assertIn(f"{role_hook} codex hook: trusted", checked.stdout)
+        _ = subprocess.run(["git", "init", "--quiet", str(self.root)], env=fixture_git_environment(self.root),
+                           capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
         self.environment["STUB_DISABLED_WORKSPACE"] = str(self.root)
         role_tool = self.private_registration("PreToolUse", "role-tool codex")
         for disabled in (False, True):
@@ -608,19 +639,15 @@ raise SystemExit(codex_hooks.main())
                 self.assertEqual(workspace.returncode, int(disabled), workspace.stdout + workspace.stderr)
                 if disabled:
                     self.assertIn("the checkout has no trusted native role hook", workspace.stderr)
-        checkout = INSTALLER.parents[2]
-        live_settings = cast(dict[str, object], json.loads((checkout / "settings.json").read_text(encoding="utf-8")))
-        live_hooks = cast(dict[str, list[dict[str, object]]], live_settings["hooks"])
-        for event, suffix, matcher in (("PreToolUse", "role-tool claude", "*"),
-                                        ("SessionStart", " --restore-role", "startup|resume|clear|compact")):
-            private_command = self.private_registration(event, suffix, family="claude", matcher=matcher)
-            self.assertNotIn(private_command, [
-                handler.get("command") for group in live_hooks[event]
-                for handler in cast(list[dict[str, object]], group["hooks"])
-            ])
+        self.assertEqual(self.private_registration("PreToolUse", "fixture-check", family="claude", matcher="Bash"),
+                         "fixture-check")
+        script = codex_hooks.PythonHookScript
+        start = [handler["command"] for group in self.private_claude_groups("SessionStart")
+                 for handler in cast(list[dict[str, object]], group["hooks"])]
+        self.assertEqual(start, [script("session-start-pane-record.py").command(),
+                                 script("session-start-pane-record.py", ("--restore-role",)).command(),
+                                 script("showrunner-compaction.py", ("--restore-role",)).command()])
         self.assertIn("Use read-only access.", (self.codex_home / "AGENTS.md").read_text(encoding="utf-8"))
-        for path in (checkout / "CLAUDE.md", checkout / "codex/AGENTS-messaging.md"):
-            self.assertNotIn("## Staff assignments", path.read_text(encoding="utf-8"))
         for family in ("claude", "codex"):
             command = self.private_registration("PreToolUse", f"role-tool {family}", family=family)
             unbound_env = {**self.environment, "PATH": os.environ["PATH"]}
@@ -655,6 +682,55 @@ raise SystemExit(codex_hooks.main())
                             self.assertEqual(decision["hookEventName"], "PreToolUse")
                             self.assertEqual(decision["permissionDecision"], "deny")
                             self.assertTrue(decision["permissionDecisionReason"])
+
+    def test_continuing_private_homes_keep_tools_after_install(self) -> None:
+        shared = self.home / ".claude"
+        shared.mkdir()
+        (shared / "scripts").symlink_to(INSTALLER.parents[2] / "scripts", target_is_directory=True)
+        _ = self.environment.pop("CODEX_HOME", None)
+        _ = self.environment.pop("CLAUDE_CONFIG_DIR", None)
+        shared_settings = shared / "settings.json"
+        _ = shared_settings.write_text('{"hooks": {}}\n', encoding="utf-8")
+        instructions = (shared / "CLAUDE.md", self.home / ".codex/AGENTS.md")
+        for path in instructions:
+            path.parent.mkdir(exist_ok=True)
+            _ = path.write_text("# Shared instructions\n", encoding="utf-8")
+        claude_home = self.root / "claude-home"
+        claude_home.mkdir()
+        tool = "printf 'Write check ran\n'"
+        initial = {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [
+            {"type": "command", "command": tool, "timeout": 1},
+        ]}]}}
+        for family, action, home, path in (
+            ("codex", "install", self.codex_home, self.hooks_file),
+            ("claude", "install-claude", claude_home, claude_home / "settings.json"),
+        ):
+            with self.subTest(family=family):
+                path.parent.mkdir(exist_ok=True)
+                _ = path.write_text(json.dumps(initial))
+                fresh = self.run_installer(action, private_home=home, continuing=True)
+                self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+                self.assertNotIn(f"role-tool {family}", path.read_text())
+
+                design = self.run_installer(action, private_home=home)
+                self.assertEqual(design.returncode, 0, design.stdout + design.stderr)
+                self.assertIn(f"role-tool {family}", path.read_text())
+                restored = self.run_installer(action, private_home=home, continuing=True)
+                self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
+                self.assertNotIn(f"role-tool {family}", path.read_text())
+                command = self.private_registration("PreToolUse", tool, family=family)
+                selected_home = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
+                result = self.replay_hook(command, {"hook_event_name": "PreToolUse", "tool_name": "Write"},
+                                          environment={selected_home: str(home)})
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "Write check ran\n", ""))
+        settings = shared_settings.read_text(encoding="utf-8")
+        self.assertNotIn("role-tool claude", settings)
+        self.assertNotIn("--restore-role", settings)
+        self.assertEqual(settings, '{"hooks": {}}\n')
+        for path in instructions:
+            shared_instructions = path.read_text(encoding="utf-8")
+            self.assertNotIn("## Staff assignments", shared_instructions)
+            self.assertEqual(shared_instructions, "# Shared instructions\n")
 
     def test_registered_document_job_tools_enforce_named_edits_for_both_clients(self) -> None:
         checkout = self.root.resolve() / "checkout"
@@ -724,7 +800,10 @@ raise SystemExit(codex_hooks.main())
 
         self.prepare_private_hooks(claude=True)
         configuration = Path(self.environment["CONF_DIR"])
-        _ = write_config_fixture(configuration / "compaction_marker.conf", "retention_hours=24\n")
+        _ = (configuration / "compaction_marker.conf").write_text("# range: 0.001..\nretention_hours=24\n", encoding="utf-8")
+        _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n", encoding="utf-8")
+        _ = (configuration / "build_folders.conf").write_text(
+            f"roots.session={self.root / 'sessions'}\n", encoding="utf-8")
         models = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}})
         for family in ("claude", "codex"):
             names = ("producer", "showrunner", "unit", "worker", "designer", "reviewer")
@@ -824,7 +903,7 @@ raise SystemExit(codex_hooks.main())
 
     def replay_staff_start(self, family: str, session: str, source: str, env: dict[str, str]) -> str:
         if family == "claude":
-            restore = self.private_registration("SessionStart", "session-start-direct-resume.py\" --restore-role",
+            restore = self.private_registration("SessionStart", "session-start-pane-record.py\" --restore-role",
                                                 family=family, matcher="startup|resume|clear|compact")
             commands = [restore]
             if source in ("resume", "compact"):
@@ -1029,7 +1108,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.prepare_private_hooks()
         checked = self.run_installer("check", cwd=self.root, private_home=self.codex_home, check_workspace=True)
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        for name in ("shell-checks", "role-tool", "role-start", "role-prompt", "role-stop"):
+        for name in ("shell-checks", "role-tool", "role-start", "role-prompt", "role-stop", "role-end"):
             self.assertIn(f"{name} codex hook: trusted", checked.stdout.splitlines())
 
     def test_private_shell_check_denies_git_stash(self) -> None:
