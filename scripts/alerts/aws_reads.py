@@ -27,7 +27,7 @@ def send_notice(key: str, message: str, timeout: float) -> bool:
     if not switch.allowed(AWS_PAGE_READ_ALERT):
         return True
     command = send_argv('--to', 'bob', '--from', 'AWS page', '--key', key, '--once-per-key',
-                        '--timeout', f'{timeout:g}', '--text', message)
+                        '--timeout', f'{timeout:g}', '--text', message, urgent=False)
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=False,
                                 timeout=send_budget.seconds(timeout))
