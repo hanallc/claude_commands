@@ -27,7 +27,7 @@ from scripts.lib import conf
 from scripts.for_you.action import ActionStore, ActionStoreError, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, change_routing, investigation, proposal_issue, proposals_table
-from scripts.production import delivery_state, producer_map, record_store, staff, the_list, update_registration
+from scripts.production import delivery_state, list_exchange, producer_map, record_store, staff, the_list, update_registration
 from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
@@ -587,16 +587,26 @@ class ReviewSnapshot:
         except (FileNotFoundError, the_list.ListError) as error:
             raise LookupError(message) from error
         request = ListReviewKeys.for_items((item,))
-        request = ListReviewKeys(frozenset(k for k in request.open if review_key(k) == key),
-                                 frozenset(k for k in request.closed if review_key(k) == key))
-        selected = self.list_reviews(root, request)
+        opened = frozenset(k for k in request.open if review_key(k) == key)
+        closed = frozenset(k for k in request.closed if review_key(k) == key)
+        if (key.startswith('question/') and item.state is not the_list.ItemState.CLOSED
+                and any(exchange.source_key == key and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+                        and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                        for exchange in item.filed_exchanges)):
+            opened = opened | {key}
+        selected = self.list_reviews(root, ListReviewKeys(opened, closed))
         if selected:
             return next(iter(selected.values()))
         raise LookupError(message)
 
     def list_inline_body(self, root: Path, key: str, address: str) -> bytes:
         """Render the open Question that belongs to this List item."""
-        item = self.refresh_list_copy(root, self.list_review_at(root, address, key))
+        try:
+            item = self.refresh_list_copy(root, self.list_review_at(root, address, key))
+        except LookupError as error:
+            raise LookupError('This question is no longer open.') from error
+        if not studio_question_open(item):
+            raise LookupError('This question is no longer open.')
         if not studio_question_at(item, address):
             raise LookupError('This question is no longer open on this item.')
         assets: dict[str, str] = {}
