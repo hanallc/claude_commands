@@ -714,6 +714,7 @@ let openItem=null,openNeedsRecord=false,focusShowOnClose=false;
 // Changes when a row opens or closes; never on a remount, a snapshot or a link to the open row.
 let openSession=0;
 let shownRevision,statusError='',savedDisplayFailed=false;
+let linkedReadError='',missingLinkNotice='';
 let itemRequest=null;
 const measured=new Map(),mounted=new Map(),windowGaps=[];
 const resize=typeof ResizeObserver==='function' ? new ResizeObserver(()=>scheduleWindow()) : null;
@@ -885,6 +886,10 @@ function drawDetailStatus(){
  detailError.textContent=error;
 }
 function itemError(message){statusError=message;drawDetailStatus();}
+function itemLinkError(message){
+ linkedReadError=message;
+ if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice || linkedReadError);
+}
 function queueItemUpdate(item,update){
  if(item!==openItem){update?.(item,recordDetails(item));return;}
  if(update){
@@ -956,6 +961,8 @@ function returnItemDetail(){
  itemRequest=null;
  savedDisplayFailed=false;
  statusError='';
+ linkedReadError='';
+ missingLinkNotice='';
  delete openItem.openDetails;
  recordDetails(openItem).replaceChildren(...viewDetail.childNodes);
  inlineView.remove();
@@ -1474,7 +1481,8 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   const message=linkedItem && missingLinkedItem && openItem?.dataset.key!==linkedItem ? options.missingItem(linkedItem) : '';
   const inside=openItem && message;
   showActionFailure(missingItem,inside ? '' : message);
-  if(detailLinkNotice) showActionFailure(detailLinkNotice,inside || '');
+  missingLinkNotice=inside || '';
+  if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice || linkedReadError);
  }
  const group=content.querySelector('[data-clear-linked-reviews]');
  if(group) group.hidden=!hasFilterKeys();
@@ -1597,14 +1605,16 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
   notice?.scrollIntoView({block:'nearest',behavior:'instant'});
   return;
  }
- const row=mountedTarget.querySelector('.list-row');
  if(mountedTarget.hidden) return;
  if(!focusTarget){
   if(revealInView && !options.mount){
    const session=openSession;
    // The Console shows Studio after it sends the destination.
    requestAnimationFrame(()=>{
-    if(openSession!==session || openItem!==mountedTarget) return;
+    if(openSession!==session || openItem?.dataset.key!==key) return;
+    // A refresh can replace the row before this frame.
+    const row=visibleRecordRow(openItem);
+    if(!row) return;
     const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
     const box=row.getBoundingClientRect();
     if(box.height>0 && (box.top<inset || box.bottom>innerHeight))
@@ -1613,6 +1623,7 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
   }
   return;
  }
+ const row=mountedTarget.querySelector('.list-row');
  highlightedRow?.removeAttribute('data-record-highlight');
  clearTimeout(highlightTimer);
  // The frozen top can change size after its last measure, so measure it before the scroll.
@@ -1712,7 +1723,7 @@ function bind(){
 }
 return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updateItemDetail,presentItemRevision,
  preserveRecordRowTop,holdLog,restoreLog,
- startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
+ startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,itemLinkError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
  canSubmit(form,key){
   return openItem && !openItem.hidden && location.hash===placeHash && openItem.dataset.key===key &&
    opened.has(key) && detailMissing.hidden && viewDetail.contains(form);
