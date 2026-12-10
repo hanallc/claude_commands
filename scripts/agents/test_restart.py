@@ -4688,8 +4688,14 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 account = (accounts.NamedAccount("claude2", home) if family == "claude" else
                            accounts.CodexWorkersAccount("codex1", home))
 
+                launched_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+                user_at = launched_at + timedelta(seconds=1)
+                assistant_at = launched_at + timedelta(seconds=2)
                 now = [0.0]
                 intervals: list[float] = []
+
+                def wall_time(_tz: timezone) -> datetime:
+                    return launched_at
 
                 def advance(seconds: float) -> None:
                     now[0] += seconds
@@ -4697,7 +4703,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                     if transcript_case is TranscriptAfterRestart.REMOVED:
                         source.unlink()
                     if family == "claude" and transcript_case is TranscriptAfterRestart.ASSISTANT:
-                        work = {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "assistant",
+                        work = {"timestamp": assistant_at.isoformat(), "type": "assistant",
                                 "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "fixture"}]}}
                         write_text_atomic(source, source.read_text() + json.dumps(work) + "\n")
 
@@ -4732,7 +4738,8 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                                                                      TranscriptAfterRestart.REMOVED, TranscriptAfterRestart.TORN_LINE)
                                  else ("assistant",)):
                         payload: dict[str, object] = {"role": role, "content": message if role == "user" else "Resumed work"}
-                        rows.append({"timestamp": datetime.now(timezone.utc).isoformat(),
+                        at = user_at if role == "user" else assistant_at
+                        rows.append({"timestamp": at.isoformat(),
                                      "type": role if family == "claude" else "response_item",
                                      "message" if family == "claude" else "payload": payload})
                     previous = source.read_text()
@@ -4754,8 +4761,8 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                       patch.object(accounts, "configured_launch_account", return_value=account),
                       patch.object(worker, "restore", side_effect=restore_worker),
                       patch.object(herdr, "launch_prepared_agent", side_effect=launched) as launch,
-                      patch.object(time, "monotonic", side_effect=lambda: now[0]),
-                      patch.object(time, "sleep", side_effect=advance),
+                      patch.object(restart, "datetime", wraps=datetime, now=wall_time),
+                      patch.object(restart, "time", wraps=time, monotonic=lambda: now[0], sleep=advance),
                       redirect_stdout(io.StringIO()) as output):
                     self.assertEqual(restart.restart(only=tuple(str(item.id) for item in requested)), 0)
                 expected_launches = [row.name, held.name] if transcript_case is TranscriptAfterRestart.HELD_AND_WORKER else [row.name]
