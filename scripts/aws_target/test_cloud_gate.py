@@ -1175,7 +1175,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_gate_fixture_has_estimate_headroom(self) -> None:
         fixture = Path(__file__).with_name('fixtures') / 'cloud_gate.conf'
-        self.assertEqual(conf.read(fixture).number(cloud_gate.ESTIMATE_HEADROOM_PERCENT_KEY), 25)
+        self.assertIn('estimate_headroom_percent=25', fixture.read_text(encoding='utf-8').splitlines())
 
     def test_one_slow_module_launches_in_the_pass_without_headroom(self) -> None:
         self.configure_gate('result_margin_s=218.79')
