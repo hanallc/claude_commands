@@ -321,7 +321,7 @@ if(orgSwitch && orgView){{
   try{{
    const response=await fetch(actionPath+'?'+query,{{cache:'no-store',signal:listRequestSignal()}});
    if(!response.ok) throw new Error('HTTP '+response.status);
-   const markup=await response.text();
+   const markup=await readCompleteDetail(response);
    if(read===orgRead && !orgDrag && !orgSaves && orgShown()) applyOrgChart(markup);
   }}catch(_){{
    if(read===orgRead && !orgView.firstElementChild)

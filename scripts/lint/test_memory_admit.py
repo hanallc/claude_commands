@@ -135,6 +135,7 @@ class SnapshotCompatibilityTests(unittest.TestCase):
                 }, admission_records.RunningStep)
 
 GIB = admission_records.GIB
+MIB = 1024 * 1024
 NOW = datetime(2026, 10, 6, 22, 0, tzinfo=UTC)
 NOW_EPOCH = NOW.timestamp()
 HISTORY_AT = NOW - timedelta(seconds=1)
@@ -4219,11 +4220,12 @@ class HostMemoryAdmissionTests(MemoryQueueFixture):
         _ = (service / "memory.current").write_text("1048576")
         result = self.pass_for(400, need=22, free=60)
         self.assertEqual((result.decision.state, result.decision.charged), ("admit", 0))
-        head = self.head(22)
+        # The head can never fit natedev (60 GiB less the 3 GiB safety), so it starts alone (List 2671).
+        head = self.head(58)
         row = gate.read_waiter(head)
         row["priority_since"] = NOW_EPOCH
         _ = head.write_text(json.dumps(row))
-        result = self.pass_for(300, need=22, free=20)
+        result = self.pass_for(300, need=58, free=20)
         self.assertEqual(result.decision.state, "admit")
 
 
@@ -4720,7 +4722,8 @@ class QueueApiTests(MemoryQueueFixture):
     def test_drained_head_starts_below_memory_floor_and_a_younger_check_cannot_take_its_place(self) -> None:
         running = self.running(100, 12)
         self.readings[100] = admission_records.MeasuredMemory(3 * GIB, anonymous=admission_records.AnonymousRunUse(3 * GIB))
-        path = self.head(19.3)
+        # The head can never fit natedev (60 GiB less the 3 GiB safety), so it starts alone (List 2671).
+        path = self.head(58)
         row = gate.read_waiter(path)
         row["priority_since"] = NOW_EPOCH
         _ = path.write_text(json.dumps(row))
@@ -4732,7 +4735,7 @@ class QueueApiTests(MemoryQueueFixture):
         self.assertIsInstance(view.waiting[0].reason, admission_records.HeadAdmissionStatus)
         self.assertEqual(cast(admission_records.HeadAdmissionStatus, view.waiting[0].reason).decision.state, 'admit')
         self.assertEqual(view.waiting[1].reason, admission_records.StartSpacingWait(NOW_EPOCH + 5))
-        head = self.pass_for(pid=300, need=19.3, free=21.9)
+        head = self.pass_for(pid=300, need=58, free=21.9)
         self.assertLess(int(21.9 * GIB), head.decision.threshold)
         self.assertIsInstance(head.admission, gate.ProposedAdmission)
 
@@ -4848,11 +4851,11 @@ class ProgressKeepAsideTests(unittest.TestCase):
                 assert isinstance(room, admission_records.MemoryRoom)
                 self.assertEqual(room.kept, kept)
 
-    def test_matched_test_progress_replaces_baseline_but_the_growing_peak_keeps_its_frozen_margin(self) -> None:
+    def test_matched_test_progress_charges_the_window_peak_with_the_frozen_margin_and_not_the_peak_so_far(self) -> None:
         row = self.reservation("nextest", need=20 * GIB)
         baseline = admission_records.TestPhaseNeed(8 * GIB, 5, 8, 8, "same_width", margin=1.25)
         profile = self.profile("test:1", 3 * GIB)
-        for peak, expected in ((2 * GIB, 15 * GIB // 4), (10 * GIB, 25 * GIB // 2)):
+        for peak, expected in ((2 * GIB, 15 * GIB // 4), (10 * GIB, 15 * GIB // 4)):
             with self.subTest(peak=peak):
                 reading = admission_records.MeasuredMemory(20 * GIB, anonymous=admission_records.AnonymousRunUse(GIB),
                     peak_history=admission_records.TestPhaseStarted(90, peak, baseline))
@@ -6778,6 +6781,25 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(capped.decision.run_limit, admission_records.RunLimitWait(2, 2, "hana", "natedev"))
         self.assertIsInstance(peer.admission, gate.ProposedAdmission)
         self.assertIsInstance(peer.decision.room.basis, admission_records.StartsAlone)
+
+    def test_a_step_alone_waits_for_room_unless_it_can_never_fit(self) -> None:
+        # natedev Dec 10: agents held the memory, and steps started alone with a need above the room (List 2671).
+        # Rows of queue_times.jsonl: need, room. The host total is 43939 MiB.
+        policy = admission_policy_fixture()
+        total = 43939 * MIB
+        cases = {
+            "hide2404 doc, 16:02:33 HKT": (17001684992, 9695213158, "hold", admission_records.DoesNotFit),
+            "p17 nextest, 16:26:19 HKT": (14272770048, 4257085030, "hold", admission_records.DoesNotFit),
+            "a need above all memory": (total, 4257085030, "admit", admission_records.StartsAlone),
+        }
+        for label, (need, room, state, basis) in cases.items():
+            with self.subTest(label):
+                _ = self.waiting(300, need, 20, step="doc")
+                inputs = replace(self.snapshot_inputs(),
+                    host=admission_records.HostMemory(room + policy.safety_bytes, total, 39902 * MIB, 2851 * MIB))
+                row, = gate.admission_pass(inputs, inputs.now, policy).rows
+                self.assertEqual(row.decision.state, state)
+                self.assertIsInstance(row.decision.room.basis, basis)
 
     def limit_full_inputs(self, repository: str) -> tuple[admission_records.QueueInputs, admission_records.AdmissionPolicy]:
         """Fill the natedev limit of one repository with a started run (pid 90)."""
