@@ -72,7 +72,7 @@ def copies_environment(root: Path, *, repository: str = "",
         for folder in dict.fromkeys((config, root)):
             registry = folder / "build_targets.conf"
             if not registry.exists() or key not in conf.settings(registry.read_text()):
-                _ = memory_test_support.write_config_fixture(registry, f"{key}=unlimited\n")
+                _ = memory_test_support.write_config_fixture(registry, f"{key}=99\n")
     return {
         **private.environment,
         "HOME": str(root),

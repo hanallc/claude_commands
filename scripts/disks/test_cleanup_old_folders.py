@@ -1081,6 +1081,31 @@ assert not loaded, sorted(loaded)
             lsof.assert_not_called()
         self.assertFalse(path.exists())
 
+    def test_a_process_with_more_capabilities_than_the_caller_does_not_keep_a_folder(self) -> None:
+        # The kernel hides the paths of such a process, as of systemd and kwin. The sweep does not count it.
+        path = self.candidate()
+        self.write_settings(str(path))
+        proc, pid = self.proc_fixture()
+        uid = os.geteuid()
+        _ = (pid / "status").write_text(
+            f"Uid: {uid} {uid} {uid} {uid}\nState: S\nThreads: 1\nCapPrm: 0000000800000000\n")
+        _ = (pid / "comm").write_text("fixture-capable\n")
+        (pid / "cwd").symlink_to(self.home, target_is_directory=True)
+        readlink = os.readlink
+
+        def read_cwd(path: bytes | str | Path) -> bytes | str:
+            name = os.fsdecode(path)
+            if name == str(pid / "cwd"):
+                raise PermissionError(errno.EACCES, "denied", path)
+            return readlink(path) if isinstance(path, bytes) else readlink(name)
+
+        with (mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc)),
+              mock.patch.object(os, "readlink", side_effect=read_cwd)):
+            status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertNotIn("open file scan is incomplete", output)
+        self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
+
     def test_missing_environ_keeps_the_row_until_the_process_exits(self) -> None:
         path = self.candidate()
         self.write_settings(str(path))

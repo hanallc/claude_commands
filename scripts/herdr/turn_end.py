@@ -10,6 +10,7 @@ except FileNotFoundError:
 import hashlib
 import io
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -256,7 +257,12 @@ def _latest_turn_notice(run: Path, parent: staff.StaffRow, identity: staff.Staff
 
 
 def _native_sender(row: staff.StaffRow) -> str:
-    prefix = "session:" if isinstance(staff.backend(row), staff.ClaudeBackend) else "codex:"
+    from scripts.production.development_roles import is_test_role
+
+    family = row.ownership
+    claude = (family.family == "claude" if isinstance(family, staff.RecordedOwnership) and is_test_role(row.name)
+              else isinstance(staff.backend(row), staff.ClaudeBackend))
+    prefix = "session:" if claude else "codex:"
     return prefix + str(row.current_session)
 
 
@@ -876,7 +882,33 @@ def _wait_for_result_input(target: ResultInputWait) -> bool:
 
 def handle(event: WorkerEvent, *, owner: staff.StaffId | WorkerByThread = WorkerByThread.LOOKUP) -> TurnOutcome:
     """Send the decided notice after releasing the worker lock."""
+    if event.kind is EventKind.TURN_END and os.environ.get("DOCUMENT_JOB"):
+        from scripts.astra import astra_work
+
+        folder = astra_work.job_from_environment()
+        if folder is not None:
+            return _document_job_turn(event, folder)
     return _handle_event(event, owner)
+
+
+def _document_job_turn(event: WorkerEvent, folder: Path) -> TurnOutcome:
+    from scripts.astra import astra_work
+    from scripts.production import document_job
+
+    job = document_job.document_job_at_stop(folder)
+    if not isinstance(job.launch, astra_work.JobLaunchProved) or job.launch.native_id != event.thread_id:
+        return TurnOutcome.IGNORED
+    if isinstance(job.outcome, astra_work.JobStillRunning):
+        active = staff.resolve_document_job(staff.snapshot(), event.thread_id)
+        if not isinstance(active, staff.ActiveDocumentJob) or active.binding.job_id != job.id:
+            return TurnOutcome.IGNORED
+        reply = event.reply
+        if not reply and isinstance(event.native_stop, dict) and isinstance(path := event.native_stop.get("transcript_path"), str):
+            reply = document_job.document_job_reply(folder, job, event.thread_id, path)
+        if not document_job.save_document_job_outcome(folder, event.thread_id, reply):
+            return TurnOutcome.NO_DONE
+    _ = document_job.recover_document_job(folder)
+    return TurnOutcome.DONE
 
 
 def _handle_event(event: WorkerEvent, owner: staff.StaffId | WorkerByThread, *,
@@ -1545,6 +1577,15 @@ def _handle_locked(event: WorkerEvent,
         return _ignored(event, "no staff row for the current thread")
     if row.kind != "worker":
         return _ignored(event, "the staff row is not a worker", row.name)
+    if event.kind is EventKind.TURN_END and isinstance(row.job_binding, staff.DocumentJobBinding):
+        from scripts.astra import astra_work
+
+        pointer = astra_work.document_jobs_root() / "pending" / row.job_binding.job_id
+        try:
+            folder = Path(pointer.read_text(encoding="utf-8").strip())
+        except FileNotFoundError:
+            return TurnOutcome.RETRY_EVIDENCE
+        return _document_job_turn(event, folder)
     parent = record.parent_of(row)
     if parent is None:
         return _ignored(event, "the worker has no parent", row.name)
@@ -1853,12 +1894,21 @@ def _handle_locked(event: WorkerEvent,
                 path = Path(delivery.reply_file)
                 worker.save_reply(path.with_name(f"{path.stem}_stage1_{instance}{path.suffix}"), reply)
             if delivery.early_ready and Path(delivery.early_ready).exists():
+                from scripts.production.development_roles import is_test_role
+
                 completion_id = worker_panes.stage_two_completion_id(instance)
                 diff = delivery.early_ready.removesuffix(".ready") + ".diff"
                 line = (f"Stage 2: the final diff is at {json.dumps(diff)}. "
                         + delivery.line.replace(f"DONE {instance}", f"DONE {completion_id}"))
                 delivery = replace(delivery, line=line, completion_id=completion_id)
-                progress_history.save_dispatch_delivery(run, instance, delivery)
+                if is_test_role(row.name):
+                    try:
+                        progress_history.prepare_assignment_delivery(run, row.id, instance, delivery)
+                    except (OSError, ValueError) as error:
+                        _log_hook_event(event, f"Stage two remains pending. {error}", row.name)
+                        return TurnOutcome.WAITING_ON_STAGE_TWO
+                else:
+                    progress_history.save_dispatch_delivery(run, instance, delivery)
                 if needs_verification:
                     pending_path.unlink(missing_ok=True)
                 notice_handled_here = True
@@ -1899,11 +1949,15 @@ def _handle_locked(event: WorkerEvent,
 def report_quota_refusals() -> list[str]:
     """Report a pane Codex worker's quota refusal once per pass; Codex runs no Stop hook for that turn."""
     from scripts.accounts import refusal_watch
+    from scripts.production.development_roles import is_test_role
     from scripts.whoami import agent_accounts, note_file, quota_alert
 
     record = staff.local_snapshot()
     lines: list[str] = []
+    manual = bool(quota_alert.quota_test_role())
     for row in record.rows:
+        if manual and not is_test_role(row.name):
+            continue
         parent = record.parent_of(row)
         recorded = progress_history.recorded_dispatch_run(row.id)
         if row.kind != "worker" or parent is None or not isinstance(recorded, progress_history.RecordedDispatchRun):
@@ -1918,9 +1972,11 @@ def report_quota_refusals() -> list[str]:
             continue
         try:
             stopped = quota_alert.StoppedWorker(str(parent.current_session), row.name)
-            lines += quota_alert.blocked(list(note_file.read_notes()), agent_accounts.codex_account(backend.codex_home),
-                                         window=refusal.window, refused_at=refusal.refused_at, stopped=stopped)
-            progress_history.record_quota_refusal(recorded.directory, active.instance_id, refusal.entry_id)
+            result = quota_alert.blocked(list(note_file.read_notes()), agent_accounts.codex_account(backend.codex_home),
+                                        window=refusal.window, refused_at=refusal.refused_at, stopped=stopped)
+            lines.extend(result.lines)
+            if not manual or isinstance(result, quota_alert.RefusalRecordedAndRouted):
+                progress_history.record_quota_refusal(recorded.directory, active.instance_id, refusal.entry_id)
         except (OSError, ValueError) as error:
             lines.append(f"anomaly: {row.name}: quota refusal not reported: {' '.join(str(error).splitlines())}")
     return lines
@@ -1976,6 +2032,11 @@ def retry_pending_done(run: Path, worker_name: str = "") -> None:
 def main(arguments: list[str] | None = None) -> int:
     args = sys.argv[1:] if arguments is None else arguments
     try:
+        if args == ["retry-document-notices"]:
+            from scripts.production import document_job
+
+            document_job.retry_document_jobs()
+            return 0
         if len(args) == 2 and args[0] == "stage-ready":
             record = staff.snapshot()
             parent = worker_admission.parent(record, staff_id=staff.runtime_id())

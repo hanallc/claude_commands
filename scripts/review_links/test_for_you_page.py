@@ -3,23 +3,30 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import shutil
 import tempfile
 import unittest
+from contextlib import closing
 from dataclasses import replace
+from errno import EACCES, EAGAIN
+from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
 from typing import cast
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
+from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionListItem, ActionStore, WordDecision
 from scripts.lib import conf
+from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import producer_map, staff, update_registration
+from scripts.production import producer_map, record_store, refused_actions, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
-from scripts.review_links import change_page, for_you, for_you_page, item_links, page_frame, review_submissions
+from scripts.review_links import answer_sources, change_page, for_you, for_you_page, item_links, page_frame, review_submissions
 from scripts.review_links.list_page_test_support import ListPageFixture, NOW, OWNER
 from scripts.review_links.test_page_frame import window_probe_results
 from scripts.statusline import rebuild_row
@@ -162,16 +169,47 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn('<ul><li><strong>Approve the move</strong>. The draft moves to the archive.</li>'
                       + '<li><strong>Keep the draft</strong>. The draft stays in its current folder.</li></ul>', markup)
 
+    def test_refusal_cards_copy_a_command_in_a_long_fence(self) -> None:
+        command = "cat > example.md <<'END'\n```\nAnswers\n<example> & text\n```\nEND"
+        for length in (4, 6):
+            with self.subTest(length=length):
+                fence = "`" * length
+                reason = (f"The permission check refused this command.\n\n{fence}sh\n{command}\n{fence}\n\n"
+                          + "Why the unit ran the command\n\nThe example needs an update.\n\nAnswers\n\n"
+                          + "- **Approve**. Write the example.\n- **Keep**. Leave the example as it is.")
+                row = for_you.ForYouRow("question/fixture", "action", "Update the example", "", "", "",
+                                       "fixture", reason, "", "", "open", "automatic", "")
+
+                markup = for_you_page.card(row)
+
+                self.assertIn(page_frame.copy_code_block(command), markup)
+                self.assertEqual(markup.count("data-copy-code"), 1)
+                self.assertEqual(markup.count("<h3>Answers</h3>"), 1)
+                self.assertIn("<h3>Why the unit ran the command</h3>", markup)
+
+    def test_refusal_does_not_open_a_block_at_an_inline_triple_backtick_span(self) -> None:
+        reason = "```example``` remains in the text.\n\nAnswers\n\n```\nKeep the draft.\n```"
+        row = for_you.ForYouRow("question/fixture", "action", "Check the example", "", "", "",
+                               "fixture", reason, "", "", "open", "automatic", "")
+
+        markup = for_you_page.card(row)
+
+        self.assertIn("<h3>Answers</h3>", markup)
+        self.assertIn(page_frame.copy_code_block("Keep the draft."), markup)
+        self.assertEqual(markup.count('data-copy-code'), 1)
+
     def test_each_kind_shows_its_close_line_next_to_clear(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Restore GitHub access", "github-warmup", "mac", "",
                                "fixture", "GitHub access expired on the Mac.", "", "", "open", "manual", "")
-        auto = for_you_page.card(replace(row, card_kind=for_you.GITHUB_ACCESS_CARD))
+        zone = ZoneInfo("America/New_York")
+        auto = for_you_page.card(replace(row, created_at="2026-11-19T01:00:00+00:00",
+                                        card_kind=for_you.GITHUB_ACCESS_CARD), zone=zone)
         store = ActionStore(Path(self.enterContext(tempfile.TemporaryDirectory())))
         word = store.add(title="Hana waits for your word", command="yes (type in the hana tab)",
                          machine="natedev", cwd="/fixture/repo", requested_by="fixture",
                          reason="The user must answer.", waits="Release", concerns="hana",
                          dedupe_key="hana-word-release")
-        legacy = for_you_page.card(for_you.action_row(word, "fixture"))
+        legacy = for_you_page.card(for_you.action_row(word, "fixture"), zone=zone)
         manual = for_you_page.card(replace(row, title="Release waits for your Go", command="Go", tab="Release"))
         for markup, message in ((auto, "Closes by itself when GitHub access works on the Mac."),
                                 (legacy, "You clear this card when it is done."),
@@ -181,6 +219,32 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn("Type this in the Release tab.", manual)
         self.assertIn("<p>GitHub access expired on the Mac.</p>", manual)
         self.assertIn("Type in the hana tab.", legacy)
+        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 20:00 EST</time>', auto)
+
+    def test_invalid_request_time_keeps_both_cards_on_the_page(self) -> None:
+        settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(settings / "review_links.conf")
+        _ = write_config_fixture(settings / "console.conf")
+        _ = write_config_fixture(settings / "user_zone.conf", "zone=America/New_York\n")
+        valid = for_you.ForYouRow("action/valid", "action", "Confirm the layout", "Go", "natedev", "",
+                                 "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual", "")
+        for key, created_at in (
+            ("action/bad", "invalid"),
+            ("question/bad", "2026-02-30T09:00"),
+            ("action/bad", "9999-12-31T23:59:59-23:59"),
+        ):
+            with self.subTest(key=key, created_at=created_at):
+                bad = replace(valid, key=key, title="Check the report", created_at=created_at)
+                snapshot = for_you.ForYouSnapshot((bad, valid), ())
+                with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": ""}),
+                      patch.object(for_you, "read_for_console", return_value=snapshot)):
+                    markup = for_you_page.render().decode()
+
+                self.assertEqual(markup.count('class="for-you-card"'), 2)
+                self.assertIn("Check the report", markup)
+                self.assertIn("Confirm the layout", markup)
+                self.assertEqual(markup.count("<dt>Requested</dt><dd>Not recorded</dd>"), 1)
+                self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 20:00 EST</time>', markup)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
     def test_word_card_shows_the_decision_and_only_the_words_to_type(self) -> None:
@@ -243,7 +307,8 @@ class ForYouPageTests(unittest.TestCase):
 
         setup = br"""<script>
 const realFetch=window.fetch.bind(window);
-window.fetch=(url,options)=>realFetch(url===location.pathname ? '/fresh' : url,options);
+let cut=false;
+window.fetch=(url,options)=>realFetch(url===location.pathname ? (cut ? '/cut' : '/fresh') : url,options);
 const realNow=Date.now.bind(Date),realInterval=window.setInterval.bind(window);
 let elapsed=0,tick;
 Date.now=()=>realNow()+elapsed;
@@ -268,19 +333,109 @@ window.setInterval=(fn,delay)=>delay===1000 ? (tick=fn,0) : realInterval(fn,dela
   elapsed=121000;
   tick();
   check(status.dataset.state==='Late','The recovered frame must be Late after 120 seconds.');
+  const cards=document.querySelector('[data-for-you-cards]');
+  cut=true;
+  document.querySelector('[data-for-you-retry]').click();
+  const cutEnd=performance.now()+5000;
+  while(status.dataset.state!=='Failed'){
+   check(performance.now()<cutEnd,'The frame accepted a cut response.');
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+  check(cards.isConnected && !cards.querySelector('[data-test-cut]'),'The frame keeps its cards after a cut response.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
         failed = for_you_page.unavailable().replace(b"</head>", setup + b"</head>", 1)
         failed = failed.replace(b"</body>", probe + b"</body>", 1)
-        self.assertEqual(window_probe_results({for_you_page.PAGE_PATH: failed, "/fresh": recovered},
+        cut = recovered.replace(b'<div data-for-you-cards', b'<div data-for-you-cards data-test-cut', 1)[:-1]
+        self.assertEqual(window_probe_results({for_you_page.PAGE_PATH: failed, "/fresh": recovered, "/cut": cut},
                                               for_you_page.PAGE_PATH, "chrome"), [[]])
 
 
 class ForYouStudioTests(ListPageFixture):
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
-    def test_escape_returns_from_the_studio_item_to_for_you(self) -> None:
+    def test_clear_accepts_the_card_with_an_unknown_creation_time(self) -> None:
+        store = ActionStore(self.root / "actions")
+        action = store.add(title="Check the report", command="Go", machine="natedev", cwd="/fixture",
+                           requested_by=OWNER.id, reason="Only you can give the Go.",
+                           waits="Release", concerns="console", dedupe_key="report")
+        path = store.folder / f"{action.key.removeprefix('action/')}.json"
+        _ = path.write_text(json.dumps({**action.record_fields(), "created_at": None}), encoding="utf-8")
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(store.folder),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              self.studio_review_server() as origin,
+              closing(HTTPConnection(urlsplit(origin).netloc, timeout=15)) as connection):
+            connection.request("GET", for_you_page.PAGE_PATH)
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            markup = response.read().decode()
+            self.assertIn("<dt>Requested</dt><dd>Not recorded</dd>", markup)
+            token = re.search(r'data-clear-token="([^"]+)"', markup)
+            card = re.search(r'data-clear-id="(action/[^"]+)"', markup)
+            assert token is not None and card is not None
+            fields = {"token": token[1], "card": card[1]}
+            headers = {"Origin": origin, "Content-Type": "application/x-www-form-urlencoded"}
+            for _ in range(2):
+                connection.request("POST", for_you_page.CLEAR_PATH, urlencode(fields), headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200, response.read())
+            connection.request("GET", for_you_page.PAGE_PATH)
+            self.assertNotIn("Check the report", connection.getresponse().read().decode())
+        saved = store.get(action.key)
+        self.assertEqual((saved.status, saved.created_at, saved.evidence), ("done", "", "Cleared in For you."))
+
+    def refusal_card_fixture(self, *, filed: bool) -> update_registration.QuestionRecord:
+        folder = record_store.default_question_folder(OWNER.id)
+        record = update_registration.QuestionRecord(folder / f"question-{OWNER.id}-refusal-{uuid4().hex}.md",
+            OWNER.id, OWNER.id, update_registration.OutstandingItem(
+                since=NOW.astimezone(user_zone()).strftime("%Y-%m-%dT%H:%M"),
+                text="Confirm the file move", asked_by=OWNER.id,
+                question="The permission check refused the move.\n\n    mv draft.md archive/\n\n"
+                         + "The archive needs the draft. May the unit move it?", permission_refusals=["fixture"]), "open")
+        update_registration.write_question_record(record)
+        if filed:
+            answer_sources.file_saved_question(record, staff.snapshot(), required=True)
+        return record
+
+    def test_close_item_saves_the_refusal_and_its_studio_item_once(self) -> None:
+        for filed in (False, True):
+            with self.subTest(filed=filed):
+                record = self.refusal_card_fixture(filed=filed)
+                with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                              "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+                      patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+                      self.studio_review_server() as origin,
+                      closing(HTTPConnection(urlsplit(origin).netloc, timeout=15)) as connection):
+                    connection.request("GET", for_you_page.PAGE_PATH)
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    markup = response.read().decode()
+                    token = re.search(r'data-clear-token="([^"]+)"', markup)
+                    card = re.search(r'data-clear-id="(close-refusal/[^"]+)"', markup)
+                    self.assertIn("data-for-you-close>Close item</button>", markup)
+                    self.assertNotIn("Until delivered", markup)
+                    assert token is not None and card is not None
+                    fields = {"token": token[1], "card": card[1]}
+                    headers = {"Origin": origin, "Content-Type": "application/x-www-form-urlencoded"}
+                    for _ in range(2):
+                        connection.request("POST", for_you_page.CLEAR_PATH, urlencode(fields), headers)
+                        response = connection.getresponse()
+                        body = response.read()
+                        self.assertEqual(response.status, 200, body)
+                    connection.request("GET", for_you_page.PAGE_PATH)
+                    self.assertNotIn(card[1], connection.getresponse().read().decode())
+                closed = update_registration.read_question_record(record.path, record.owner)
+                self.assertEqual(closed.status, "closed")
+                self.assertEqual(closed.item.get("review_log", "").count("Closed in Studio."), 1)
+                route = the_list.exchange_reservation(update_registration.staff_question_source_key(record))
+                if filed:
+                    assert isinstance(route, the_list.ExchangeDestination)
+                    row = the_list.load(route.destination.keeper, f"L{route.destination.number}")
+                    self.assertIs(row.state, the_list.ItemState.CLOSED)
+                    self.assertEqual(row.closing_words, "Closed in For you.")
+
+    def refusal_draft(self) -> tuple[staff.StaffRow, update_registration.RefusalQuestion]:
         production = self.root / "production.md"
         _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.root)], check=True)
         _ = production.write_text("# Build validation\n\n## Production Context\n- **Merge branch:** main\n")
@@ -290,10 +445,60 @@ class ForYouStudioTests(ListPageFixture):
                               unit_type=staff.UnitDetails("direct"))
         members = staff.StaffSnapshot(tuple(owner if row.id == owner.id else row for row in staff.snapshot().rows) + (unit,))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in members.rows]}))
-        draft = update_registration.RefusalQuestion(
+        return unit, update_registration.RefusalQuestion(
             f"{unit.id}/{unit.current_session}/refusal", "it cannot move the file", "mv old new",
             "The permission check refused the command.", "The archive needs the file.",
             (("Move it", "The archive gets the file."), ("Keep it", "The file stays here.")))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio fault test.")
+    def test_studio_filing_fault_shows_the_latest_reason_until_retry(self) -> None:
+        unit, draft = self.refusal_draft()
+        path = self.root / "private-list.md"
+        locked = BlockingIOError(EAGAIN, "The lock is busy", str(self.root / "question-numbers.lock"))
+        permission = PermissionError(EACCES, "Permission denied", str(path))
+        unreadable = the_list.IncompleteListScan(str(permission))
+        unreadable.__cause__ = permission
+        for error, reason in ((locked, "Another process holds a lock."),
+                              (unreadable, "The List file could not be read.")):
+            with (patch.object(the_list, "scan_list_records", side_effect=error),
+                  self.assertRaises(OSError) as raised):
+                _ = update_registration.file_refusal_question(unit, NOW, draft)
+            self.assertIs(raised.exception, error)
+            saved, = update_registration.question_records_for_owner(OWNER.id, strict=True)
+            self.assertEqual(saved.item.get("studio_filing_error"), reason)
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(refused_actions, "retry_minutes", return_value=1),
+              patch.object(review_submissions, "move_reply_proofs"),
+              self.studio_review_server() as origin):
+            browser = self.firefox()
+            url = origin + for_you_page.PAGE_PATH
+            probe = r"""
+const card=document.querySelector('[data-action^="question/"]');
+return {
+ fault:card.querySelector('[role="status"]')?.textContent ?? '',
+ links:[...card.querySelectorAll('a')].map(link=>[link.textContent,new URL(link.href).pathname]),
+};
+"""
+            with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                self.assertEqual(browser.script(probe, []), {
+                    "fault": ("This question is not ready to answer yet. The List file could not be read. "
+                              "It is tried again each minute."),
+                    "links": [],
+                })
+                question = update_registration.file_refusal_question(unit, NOW, draft)
+                self.assertNotIn("studio_filing_error", question.item)
+                _ = browser.command("WebDriver:Navigate", {"url": url})
+                browser.wait_for_load(url)
+                self.assertEqual(browser.script(probe, []), {
+                    "fault": "", "links": [["Open question", page_frame.STUDIO_PAGE_PATH]],
+                })
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
+    def test_escape_returns_from_the_studio_item_to_for_you(self) -> None:
+        unit, draft = self.refusal_draft()
         question = update_registration.file_refusal_question(unit, NOW, draft)
         snapshot = for_you.read(self.root / "config/statusline.conf", include_running_revision=False)
         row, = [row for row in snapshot.open_rows if row.is_question_card]
@@ -368,7 +573,7 @@ const fetch=frame.contentWindow.fetch.bind(frame.contentWindow);
 const timer=setTimeout(()=>done(-1),10000);
 frame.contentWindow.fetch=async(url,options)=>{
  const result=await fetch(url,options);
- if(options?.method==='POST' && String(url).includes('review')){
+ if(options?.method==='POST' && new URL(url,frame.contentWindow.location.href).pathname==='/console/studio/card'){
   clearTimeout(timer);done(result.status);
  }
  return result;

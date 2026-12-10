@@ -13,6 +13,22 @@ The [worker design](long-lived-workers.md#staff-membership-and-dispatch) defines
 
 ## How it works
 
+### Fresh document jobs
+
+The test designer and reviewer jobs save a numeric receipt under the job ID.
+`scripts/usage/collect.py` writes the receipt through `write_job_usage`.
+The receipt identifies the host, role, family, native session, and job outcome.
+It records measured turns and distinguishes complete capture from an unmeasured interval.
+The collector imports measurements from the receipt.
+
+1. Save a copy of the job transcript in the receipt folder.
+2. Close the job pane.
+3. Check the native process ID and start time.
+4. Save the final numeric usage receipt.
+5. Publish cleanup completion.
+
+Recovery uses the same job ID and preserves the usage totals.
+
 ### Role log: `scripts/usage/agents_log.py`
 
 The code that assigns a role records it when it assigns it, in an append-only `<state_dir>/agents.jsonl` on each machine. `state_dir()` is `USAGE_STATE_DIR` when set, else `~/.local/state/usage-model`.
@@ -158,6 +174,20 @@ It identifies the source event in the history file, including a finding's title 
 - A `review` role with no lens is `lens_state = 'unrecorded'`.
 
 `reattribute` re-resolves every stored turn of the machine on every pass, so a late role-log line corrects earlier turns without adding rows. An `unreadable` role log leaves stored attribution as it was.
+
+### Staff attribution and its effect on live data
+
+The collector also attributes each native turn to its staff role, family and job at event time. It reads a job-keyed usage receipt for test roles (`is_test_role`). For live data, these are the only differences from the role-log attribution above:
+
+1. Four tables for staff attribution exist. They stay empty for live data.
+2. When a replaced transcript file gives a turn with a different model, `codex_turn_corrections` gets one side row.
+3. Each collector pass reads the staff record once. A failed read writes one stderr line.
+4. The report lists show the `family` and `job` dimensions and five raw token metrics.
+
+Two other paths read the staff record:
+
+- `/new_item` does one silent local staff read for each unnamed Mac caller.
+- Each scheduled notice does one staff read.
 
 ### Command use
 
