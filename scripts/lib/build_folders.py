@@ -711,10 +711,10 @@ def hold_checkout_publication(*checkouts: Path) -> Generator[None]:
 
 
 def hold_path_changes(paths: Iterable[Path], *,
-                      extra: Iterable[PublicationName] = ()) -> AbstractContextManager[PublicationHold]:
+                      extra: Iterable[PublicationName] = (), wait: bool = False) -> AbstractContextManager[PublicationHold]:
     """Hold changed names in the configured roots."""
     names = (*path_change_names(paths), *extra)
-    return hold_publication_names(names, extend=True) if names else nullcontext(EmptyPublicationHold())
+    return hold_publication_names(names, extend=True, wait=wait) if names else nullcontext(EmptyPublicationHold())
 
 
 def path_change_names(paths: Iterable[Path], *, build: Path | None = None,

@@ -1433,9 +1433,11 @@ def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
                                                                   command_use=command_use))
         _ = claims.enter_context(snapshot_inputs(source, policy, movable=release is not None))
         tree = folder / "source"
-        tree.mkdir()
-        origin = prepare_requested_source(tree, source, policy, merge)
-        write_snapshot_origin(tree, origin, policy)
+        # Keep the prefix through preparation so each Git command can use the same hold.
+        with build_folders.hold_path_changes((tree,), wait=True):
+            tree.mkdir()
+            origin = prepare_requested_source(tree, source, policy, merge)
+            write_snapshot_origin(tree, origin, policy)
         token = ADMISSION_SOURCE_COPIES.set((*ADMISSION_SOURCE_COPIES.get(),
             AdmissionSourceCopy(tree, copy_source(source))))
         try:
