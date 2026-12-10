@@ -6774,26 +6774,27 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertIsInstance(peer.admission, gate.ProposedAdmission)
 
         path, waiter = inputs.ordered[1]
-        oversized = replace(inputs, ordered=[inputs.ordered[0], (path, {**waiter, "need": 70 * GIB})],
-            host=admission_records.HostMemory(60 * GIB, 60 * GIB, 40 * GIB, 40 * GIB))
+        oversized = replace(inputs, ordered=[inputs.ordered[0], (path, {**waiter, "need": 70 * GIB})])
         capped, peer = gate.admission_pass(oversized, oversized.now, policy).rows
         self.assertEqual(capped.decision.run_limit, admission_records.RunLimitWait(2, 2, "hana", "natedev"))
         self.assertIsInstance(peer.admission, gate.ProposedAdmission)
         self.assertIsInstance(peer.decision.room.basis, admission_records.StartsAlone)
 
-    def test_a_step_alone_waits_when_its_need_exceeds_memory_and_free_swap(self) -> None:
-        # natedev 16:04 HKT Dec 10: agents held the memory, and a 15.8 GiB doc step started alone (List 2671).
-        _ = self.waiting(300, 15832 * MIB, 20, step="doc")
-        swap_total = 39902 * MIB
-        snapshot = self.snapshot_inputs()
+    def test_a_step_alone_waits_for_room_unless_it_can_never_fit(self) -> None:
+        # natedev Dec 10: agents held the memory, and steps started alone with a need above the room (List 2671).
+        # Rows of queue_times.jsonl: need, room. The host total is 43939 MiB.
         policy = admission_policy_fixture()
-        available = 9246 * MIB + policy.safety_bytes
-        cases = ((2851 * MIB, "hold", admission_records.DoesNotFit),
-                 (7000 * MIB, "admit", admission_records.StartsAlone))
-        for swap_free, state, basis in cases:
-            with self.subTest(swap_free=swap_free):
-                inputs = replace(snapshot,
-                    host=admission_records.HostMemory(available, 43939 * MIB, swap_total, swap_free))
+        total = 43939 * MIB
+        cases = {
+            "hide2404 doc, 16:02:33 HKT": (17001684992, 9695213158, "hold", admission_records.DoesNotFit),
+            "p17 nextest, 16:26:19 HKT": (14272770048, 4257085030, "hold", admission_records.DoesNotFit),
+            "a need above all memory": (total, 4257085030, "admit", admission_records.StartsAlone),
+        }
+        for label, (need, room, state, basis) in cases.items():
+            with self.subTest(label):
+                _ = self.waiting(300, need, 20, step="doc")
+                inputs = replace(self.snapshot_inputs(),
+                    host=admission_records.HostMemory(room + policy.safety_bytes, total, 39902 * MIB, 2851 * MIB))
                 row, = gate.admission_pass(inputs, inputs.now, policy).rows
                 self.assertEqual(row.decision.state, state)
                 self.assertIsInstance(row.decision.room.basis, basis)
