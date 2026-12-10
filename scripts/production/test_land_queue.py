@@ -452,6 +452,28 @@ class LandQueueTests(unittest.TestCase):
         _ = group.close()
         land_queue.release_group(group_id)
 
+    def test_a_row_with_no_list_item_is_refused_alone(self) -> None:
+        self._private_list()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        self._add_approved("unit-1 l1", "1" * 40)
+        self._add_approved("noitem 2", "2" * 40)
+        self._add_approved("unit-3 l1", "3" * 40)
+        reason = "2222222222 names no List item; nothing was pushed."
+
+        def check(unit: str, _destination: str, _branch: str, line: str) -> None:
+            self.assertIn(f"{unit} ", line)
+            if unit == "noitem":
+                raise production_doc.Refusal(reason)
+
+        with patch.object(merge_checkpoint, "validate_queued_checkpoint", side_effect=check):
+            claim = land_queue.claim_group()
+            status, listing, _ = self.run_line("list")
+        assert claim is not None
+        group = merge_group_record.load(claim.group_id)
+        self.assertEqual([member.row.unit for member in group.members], ["unit-1", "unit-3"])
+        self.assertEqual(status, 0)
+        self.assertIn(f"noitem 2: {'2' * 9} (noitem: {reason})", listing)
+
     def test_group_claims_five_compatible_rows_in_line_order(self) -> None:
         self._private_list()
         item = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})

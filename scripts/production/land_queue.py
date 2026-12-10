@@ -775,6 +775,7 @@ def _claim_request(row: LineItem) -> BatchEntry | None:
 
 
 def _checked_claim_request(row: LineItem) -> BatchEntry | str:
+    """The claim entry of a row, or why the row stays out of every group."""
     from scripts.production.merge_checkpoint import validate_queued_checkpoint
 
     entry = _claim_request(row)
@@ -783,7 +784,7 @@ def _checked_claim_request(row: LineItem) -> BatchEntry | str:
     if not row.get("bump"):
         destination, branch, _ = _target(row)
         try:
-            validate_queued_checkpoint(entry.row.unit, destination, branch)
+            validate_queued_checkpoint(entry.row.unit, destination, branch, entry.invocation)
         except (CheckpointRefusal, OSError, ValueError, staff.StaffRefused) as error:
             return f"{entry.row.unit}: {error}"
     return entry

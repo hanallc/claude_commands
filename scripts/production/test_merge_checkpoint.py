@@ -297,6 +297,19 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
         submit.assert_called_once_with(self.promote)
 
+    def test_a_queued_row_must_name_its_list_item_before_the_claim(self) -> None:
+        fixture_list_items(self.env, 2467)
+        plain = self.checkpoint(subject="plain work")
+        line = shlex.join(("alpha", "2", plain, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers plain work."))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with self.assertRaisesRegex(production_doc.Refusal, f"{plain[:10]} names no List item"):
+                merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production", line)
+            merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production", f"{line} --list-item L2467")
+            with self.assertRaisesRegex(production_doc.Refusal, "is not in .* or on origin/alpha-branch"):
+                merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production",
+                                                            line.replace(plain, "f" * 40))
+
     def test_unnumbered_checkpoint_merge_keeps_the_item_for_ci(self) -> None:
         fixture_list_items(self.env, 2467)
         checkpoint = self.checkpoint(

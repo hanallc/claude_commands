@@ -1272,6 +1272,9 @@ A refusal releases that worker's claim and returns the same request ID without a
 The queue refuses approval or migration for a checkpoint with a live bump claim.
 A group skips checkpoints with live bump claims.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
+Before the claim, the queue resolves the List items of each row the way the merge does.
+It fetches the unit branch when the merge checkout lacks the commit.
+A row whose items are not clear stays out of every group, and `list` shows its reason. The other rows still claim.
 Under the queue lock, it writes the batch file and group record before it marks each row as claimed.
 The group record saves the request ID for each member.
 `recover-group` finds interrupted work, failed filings, and requested search resumes before the next claim.

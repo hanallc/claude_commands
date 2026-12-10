@@ -684,13 +684,25 @@ def _checkpoint_staff(production: Production, name: str, record: staff.StaffSnap
     return selected, parent, rows, main_checkout
 
 
-def validate_queued_checkpoint(unit: str, destination: str, branch: str) -> None:
-    """Check the unit and destination before the queue claims the row."""
+def validate_queued_checkpoint(unit: str, destination: str, branch: str, line: str) -> None:
+    """Check the unit, the destination and the List items before the queue claims the row."""
+    from scripts.production import merge_records
+
     record = staff.snapshot()
     production = read_production(destination, record)
     if (production.name, production.merge_branch) != (destination, branch):
         raise Refusal(f"The destination {destination} does not use merge branch {branch}.")
     _ = _checkpoint_staff(production, unit, record)
+    request = _batch_request(line, "land line row", destination, "")
+    checkout = request.production.checkout
+    if not _has_commit(checkout, request.commit):
+        _ = fetch_origin_unit_branch(checkout, request.unit.branch, "--no-write-fetch-head")
+        if not _has_commit(checkout, request.commit):
+            raise Refusal(f"{request.commit[:10]} is not in {checkout} or on origin/{request.unit.branch}.")
+    try:
+        _ = request_items(request, branch)
+    except merge_records.MergeRecordRefused as error:
+        raise Refusal(str(error)) from error
 
 
 def request_from(args: argparse.Namespace) -> MergeRequest:
@@ -1328,6 +1340,27 @@ def merge_subject(request: MergeRequest) -> str:
             + checkpoint_merge_target(request.commit, request.production.merge_branch))
 
 
+def merge_message(request: MergeRequest) -> str:
+    """The merge commit message before the List item trailer."""
+    message = merge_subject(request) + "\n\n" + ("Phase plan shrink." if isinstance(request.kind, ShrinkCommit)
+                                                  else "Closing as-built docs." if isinstance(request.kind, AsBuiltCommit)
+                                                  else request.delivers)
+    return message + ("\n\n" + "\n".join(request.trailer) if request.trailer else "")
+
+
+def _has_commit(checkout: Path, commit: str) -> bool:
+    return git(checkout, "cat-file", "-e", f"{commit}^{{commit}}").returncode == 0
+
+
+def request_items(request: MergeRequest, base: str) -> tuple[str, ...]:
+    """The List items of a checkpoint merge into base. Raise MergeRecordRefused when they are not clear."""
+    from scripts.production import merge_records
+
+    return merge_records.delivery_items(request.production.checkout, merge_records.DeliveryKind.MERGE, request.commit,
+                                        base, phase=request.phase, subject=merge_message(request),
+                                        list_item=request.list_item)
+
+
 def merged_checkpoint(request: MergeRequest) -> str:
     return merge_evidence(request.production, request.commit)
 
@@ -1374,14 +1407,9 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     short = request.commit[:7]
     from scripts.production import merge_records
 
-    message = merge_subject(request) + "\n\n" + ("Phase plan shrink." if isinstance(request.kind, ShrinkCommit)
-                                                  else "Closing as-built docs." if isinstance(request.kind, AsBuiltCommit)
-                                                  else request.delivers)
-    if request.trailer:
-        message += "\n\n" + "\n".join(request.trailer)
+    message = merge_message(request)
     try:
-        items = merge_records.delivery_items(checkout, merge_records.DeliveryKind.MERGE, request.commit, "HEAD",
-                                             phase=request.phase, subject=message, list_item=request.list_item)
+        items = request_items(request, "HEAD")
     except merge_records.MergeRecordRefused as error:
         raise checkpoint_gate.Stop("merge", "held", str(error), "name the List item, then send the checkpoint again") from error
     item = request.list_item or (items[0] if len(items) == 1 and not merge_records.phase_item(request.phase) else "")
