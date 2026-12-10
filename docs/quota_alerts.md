@@ -58,7 +58,7 @@ A new weekly period starts when the reported reset is at least half a week after
 A missing reading or a forecast at or after the reset leaves the push available for a later check.
 The expiry template requires current approval before sending.
 
-Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota restored:` notice or instruction to start no new work. `/quota_ack` and its acknowledgement state are removed. `/quota_refresh` still refreshes readings when the user reports a reset; routing restoration is recorded in the moves journal without a session notice. A scheduled move consumes its entry when its group selection is recorded, keeps the usual safe shutdown/showrunner notices, and sends no phone alert.
+Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota restored:` notice or instruction to start no new work. `/quota_ack` and its acknowledgement state are removed. `/quota_refresh` refreshes readings after the user reports a reset. A scheduled move consumes its entry when its group selection is recorded, keeps the usual safe shutdown/showrunner notices, and sends no phone alert.
 
 When `claude_credit_accounts` excludes an account, the quota pass checks its current weekly reading.
 Numbered account launch preparation uses the same weekly check as the stop.
@@ -191,7 +191,9 @@ Each template requires current approval.
 The Accounts page shows the next move for Codex workers.
 Use `accounts.py next` to edit the workers queue.
 Workers entries have no hold in minutes.
-A move to Claude holds until the source account's weekly reset, even if Codex has room earlier.
+A queued move to Claude changes the saved worker assignments.
+A named Claude account serves those launches until the operator changes the route.
+A quota reset does not change the saved family.
 Entries run once in log order and leave the log after a recorded move.
 A refused move keeps its entry.
 The workers queue uses the Codex target report from the current pass.
@@ -199,7 +201,6 @@ It treats a weekly reset at or before the check time as an unavailable reading.
 
 Above 0% and at or below 2%, Codex can send one phone reminder per episode.
 The first pending workers entry suppresses this reminder, even when it targets the current account.
-An open scheduled Claude hold also suppresses this reminder.
 At 0%, the pass runs the zero-quota check and sends no low-quota reminder.
 A pending workers entry or an open Claude hold can stop the default move.
 A delivered reminder stays delivered across zero and later readings until the weekly reset.
@@ -223,9 +224,8 @@ The caller supplies `--stopped <session id> <worker>`.
 Unknown directors receive no message; a waiting follow keeps its continuation.
 
 Zero quota, credits forecasts, Codex-to-Codex moves and unknown-account refusals write log lines without session delivery.
-The alert pass still sends phone pushes and the natedev prompt notice and writes move journal rows.
-The alert pass records restoration only in `moves.jsonl` as `routed back` or `routing not restored`.
-`/quota_refresh` sends no notices.
+The alert pass sends phone pushes and writes move journal rows.
+`/quota_refresh` sends the workers-back notice when it clears no-worker mode.
 Showrunners keep no held quota-alert list.
 `always` adds recipients to the running showrunners for Claude five-hour notices, Claude no-room notices, and blocked account move notices.
 
@@ -253,7 +253,10 @@ The log says `workers moved from <old> to <new>: <old> refused (<window> limit u
 That follow starts `Continue where you stopped.` before held messages when the new home becomes available or its wait ends.
 An exited command leaves its rerun to the director.
 
-When no other Codex account has room, the existing Claude fallback changes assignments and its notice names the earliest reset. A failed move to the picked home also opens that fallback; the notice names the failed move and its cause. Owed assignments return when the selected Codex account can work and its refusal has resolved; assignments changed by the user meanwhile stay as chosen. A refusal from an outgoing account changes no role or assignments. A refusal creates no weekly episode. The natedev session shows fallback changes on the user's next prompt.
+When no other Codex account has room, workers wait for Codex capacity.
+The refusal notice gives the earliest known reset.
+A refusal from an outgoing account changes no role or assignment.
+A refusal creates no weekly episode.
 
 Each Codex pass fixes one worker selection, identity and checked home's live reading with its observation time. Spare accounts raise no low alert; making one spare preserves its episode until its own quota recovers or resets. Unknown identity preserves episodes and pending holds.
 
@@ -262,9 +265,8 @@ Codex move advice names its account and says `workers move to <picked> when Code
 Codex five-hour markers belong to a home's signed-in account and suppress repeated log lines during a low spell. Cleanup still retires queued Codex relays and escalation holds from older versions when the account changes, including when the selected account has no usage window. Unknown identity leaves that state alone. Claude notices continue independently.
 
 A proved turn refusal carries the account that served the native conversation.
-An unknown refusing identity opens no fallback.
+An unknown refusing identity cannot move workers.
 A release failure or failed reviewer preparation command is not a provider refusal.
-Fallback state distinguishes no fallback, an account-owned fallback, and a legacy fallback with an unknown owner.
 
 `~/.local/state/accounts/moves.jsonl` records each transition under an append lock.
 Entries share the time, tool, subject, and stable move id.
@@ -287,53 +289,28 @@ Advice reads the saved store.
 
 `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py burn --since <ISO> [--until <ISO>]` reports points spent per observed day for each account and the roles it served. It reads `~/.local/state/agent-notes/readings.jsonl` and `~/.local/state/accounts/roles.jsonl`; before 2026-10-13 00:00 UTC, the login in `~/.claude`'s note label identifies historical showrunner usage. From that cutover onward, readings are labeled by account alone, with no role attribution. Historical unit directory selections resolve to the note label of that directory's login before matching readings. An unreadable historical identity refuses the report; it never picks a note label without one. Role changes split the report, including when unit directors share the account in `~/.claude`. Decreases between paired readings measure spend; an increase in remaining allowance starts a new span, so a weekly refill never becomes negative spend. Window edges and role changes within an observation interval divide its spend in proportion to elapsed time. Unobserved time and the interval across a refill contribute neither spend nor observed days. One reading alone gives no rate. `--until` defaults to now; an ISO timestamp without an offset is interpreted in the user's zone, set in `~/.claude/config/user_zone.conf`. The command reads local data and launches nothing.
 
-## Automatic move to Claude
+## Worker family and quota recovery
 
-`codex_workers.move_to_claude` in `config/accounts.conf` selects the policy for Codex workers.
+The quota policy keeps the saved worker family.
+An operator can select a worker account now or queue the move on the Accounts page.
+Both actions use the same worker move and record the operator as the source.
+The next worker launch uses the saved family.
+The account picker can move Codex workers to another Codex account.
 
-| Value | Policy |
-| --- | --- |
-| Absent | Disable automatic fallback to Claude. |
-| `off` | Disable automatic fallback to Claude. This is the shipped default. |
-| `on` | Restore the previous automatic move to Claude for live roles. |
+When no Codex account has room, no-worker mode starts on the workers account host.
+If a quota refresh confirms Codex capacity, it ends no-worker mode and sends the workers-back notice.
+A test role uses private state and delivery.
 
-The quota pass uses the same setting with both model registry formats.
-The config reader warns about an invalid value and tries to recover a committed value.
-If recovery fails, the quota pass uses `off`.
-
-`QUOTA_TEST_ROLE` isolates test delivery and child processes for a test role with private `HOME` and quota state.
-A role with this marker keeps manual family selection with either setting.
-
-### Manual family selection
-
-An operator request can change the saved family.
-With the setting off, an account move queued on the Accounts page still runs, including a move to Claude.
-Quota refusal, credits-off exhaustion and recovery keep the saved family.
-The pass records and closes each pending legacy family change once.
-It keeps the current family, including an operator edit after the legacy change.
-The next worker launch reads the saved family.
-
-The account picker can still move Codex workers to another Codex account.
-Queued account moves and known reset times remain part of its advice.
-When no Codex account has room, no-worker mode starts on the worker account host and the user receives a push.
-
-The phone credit forecast gives the balance and run-out information.
-The log can also name an eligible Codex account, a queued move or a known reset time.
-The refusal notice names the account that refused work and reports the current work state.
-Its action tells the user where to add credits for that account.
-
-The credits-off notice reports the observed wait or pause.
-The notice names no destination, because a receipt does not record the account.
-A retry checks the current worker and queue state before it sends the notice.
-
-`/quota_refresh` reports the observed account state without sending a notice when the key is `off`.
-It keeps the saved family.
+The credit forecast gives the balance and run-out estimate.
+The log can name an eligible Codex account, a queued move, or a known reset time.
+The refusal notice names the account and reports whether workers wait or pause.
+Its action tells the user where to add credits.
 
 ## Codex weekly usage at zero
 
 `codex_credit_accounts` in `config/accounts.conf` names the Codex accounts that may spend paid credits. Every other Codex account uses only its included usage. The setting follows the account label, including a numbered account held in `~/.codex`.
 
-At 0% weekly with a future refill, the workers' selected account opens one zero episode. The catalog text is logged once and sent to the phone. A failed phone delivery retries every pass; sessions receive no copy. The separate low reminder remains one phone push per episode; it has no session alert or repeat. A scheduled move to Claude holds until its source reset and prevents the zero policy from undoing the move. A refill, fresh positive reading or selection of another account closes the zero episode silently.
+At 0% weekly with a future refill, the workers' selected account opens one zero episode. The catalog text is logged once and sent to the phone. A failed phone delivery retries every pass; sessions receive no copy. The separate low reminder remains one phone push per episode; it has no session alert or repeat. A refill, fresh positive reading or selection of another account closes the zero episode silently.
 
 With a workers entry queued, the paid credit title says that the account uses credits until the move.
 A known refusal reset makes the workers wait on the current account until that reset.
@@ -345,7 +322,7 @@ A weekly window with usage left needs no reset time.
 That move sends no alert or move note.
 Without included room, workers spend their current account's paid credits.
 Each pass checks for included usage; available room causes a move and closes the paid episode without an alert.
-A queued move or open Claude fallback keeps control.
+A queued move takes priority.
 The opening notice shows the balance in the title.
 With credits off, workers prefer included usage in both windows and the soonest weekly refill.
 Only when no account has weekly room can they move to another account's paid credits.
@@ -353,9 +330,7 @@ The title of `quota.codex_workers_moved` names the exhausted account and the acc
 If the target spends paid credits, the title says so.
 The pane move stops the live agent before it resumes the conversation.
 The request records `cause: credits off`, separately from provider refusal.
-Without room, or after a failed move, the pass routes Codex assignments to Claude.
-A row whose function has no Claude set stays on Codex and starts no switch.
-The Claude workers route file gets a write only when its stored values change.
+Without room, or after a failed move at weekly zero, the pass starts no-worker mode.
 The pass checks every Codex account at weekly zero with credits off.
 The quota pass takes the workers move run lock without waiting.
 It skips the stop if the move holds the lock.
@@ -404,19 +379,10 @@ The quota pass retries failed reports separately from cleanup.
 Only a zero cleanup result records completion.
 The quota pass retries a failed cleanup.
 A failed move counts as no room. It writes its `failed` record and no `no room` record.
-Assignment changes are live in the same pass, even while a landing holds main. Main gets them at the next notes pass that finds main free.
-The notice `quota.codex_workers_stay` is one line: `<account> is empty; we're in self-actualize mode; worker work moves to <units>`.
-`<units>` is the Claude account of the units group in the role map.
-When the role map cannot be read or has no units account, the line says `the units account`.
+The notice `quota.codex_workers_stay` reports the wait or pause.
+The pass saves the earliest known reset for the wait.
 With credits off and a workers entry queued, the stop also applies at weekly zero.
-A queued entry can leave a worker running and spending credits before the move.
-The entry stays queued and the line is `<account> is empty; workers wait for their queued move`.
-A failed switch to Claude can send `quota.codex_refused`.
-The picker must find no Codex account that can take work before the sender attempts this push.
-The existing Claude hold and retry rules still apply.
-An episode saved with the older values (`reset`, `reason`, `fallback`) renders with only its account and outcome.
-Old outcome words change to the new ones: “work moves to Claude” becomes the self-actualize line, “workers wait for their next entry” becomes “workers wait for their queued move”, and “work could not move” sends `quota.codex_refused`.
-The fallback remains until that refill or the selected account recovers.
+The entry stays queued and the notice says that workers wait for their queued move.
 Turning credits on permits recovery when the selected account can work.
 An account with credits off cannot buy room from its credit balance.
 

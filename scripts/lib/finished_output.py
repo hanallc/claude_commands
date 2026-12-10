@@ -19,8 +19,13 @@ import time
 from typing import TYPE_CHECKING, Literal, TypeGuard, cast, overload, override
 
 from scripts.agents import staff_folders
+from scripts.buildlog.filesystem import folder_file_blocks as folder_file_blocks
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, git_files, machines, removal_guard
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.cargo_output import (
+    FINGERPRINT_DIR as FINGERPRINT_DIR, RUSTC_INFO as RUSTC_INFO, build_trees,
+    find_build_trees as find_build_trees, is_cargo_target as is_cargo_target,
+)
 from scripts.lib.cargo_target_config import (
     NoCargoManifest, cargo_build_folder, cargo_folder_settings, cargo_home_folder, cargo_workspace_manifest,
 )
@@ -52,8 +57,6 @@ MAC_TARGET_ARGUMENT = re.compile(r"(?:^|\s)--target-dir(?:=|\s+)(\S+)")
 DOC_DIR = "doc"
 DOC_LOCK_NAME = ".lock"
 LOCK_NAMES = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
-FINGERPRINT_DIR = ".fingerprint"
-RUSTC_INFO = ".rustc_info.json"
 HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
 INCREMENTAL_DIR = "incremental"
 DAY_SECONDS = 86_400
@@ -371,67 +374,6 @@ def mac_process_table_use(processes: MacProcessTable | BuildProcessScanUnavailab
     return NoBuildProcessUse()
 
 
-def build_trees(root: str, *, lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-                check_cancelled: Callable[[], None] = lambda: None) -> list[str]:
-    """Directories under root that hold a .fingerprint/ dir."""
-    if isinstance(lint_settings, UseConfiguredValue):
-        lint_settings = conf.read("lint")
-    return find_build_trees(root, lint_settings.whole("sweep_max_tree_depth"),
-                            lint_settings=lint_settings, check_cancelled=check_cancelled)
-
-
-def find_build_trees(root: str, depth: int, *,
-    lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-    check_cancelled: Callable[[], None],
-    profile_markers: tuple[str, ...] = (FINGERPRINT_DIR,),
-) -> list[str]:
-    if isinstance(lint_settings, UseConfiguredValue):
-        lint_settings = conf.read("lint")
-    trees: list[str] = []
-    frontier = [root]
-    for _ in range(depth + 1):
-        next_frontier: list[str] = []
-        for directory in frontier:
-            check_cancelled()
-            if directory != root and is_cargo_target(directory, lint_settings=lint_settings, check_cancelled=check_cancelled):
-                continue
-            if any(os.path.isdir(os.path.join(directory, marker)) for marker in profile_markers):
-                trees.append(directory)
-                continue
-            try:
-                with os.scandir(directory) as entries:
-                    next_frontier.extend(
-                        entry.path for entry in entries if entry.is_dir(follow_symlinks=False)
-                    )
-            except OSError:
-                continue
-        frontier = next_frontier
-    return trees
-
-
-def has_cargo_tag(directory: str) -> bool:
-    """Check whether the cache tag identifies Cargo output."""
-    from scripts.lib import scratch
-
-    try:
-        with open(os.path.join(directory, scratch.CACHE_TAG), "rb") as handle:
-            return scratch.CARGO_TAG_LINE in handle.read(512).decode("utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return False
-
-
-def is_cargo_target(directory: str, *,
-    lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-    check_cancelled: Callable[[], None] = lambda: None,
-) -> bool:
-    """Check whether Cargo built output in this directory."""
-    from scripts.lib import scratch
-
-    return (os.path.isfile(os.path.join(directory, RUSTC_INFO))
-            or (os.path.isfile(os.path.join(directory, scratch.CACHE_TAG)) and has_cargo_tag(directory)
-                and bool(build_trees(directory, lint_settings=lint_settings, check_cancelled=check_cancelled))))
-
-
 @dataclass(frozen=True)
 class TargetLocksAcquired:
     held: list[int]
@@ -627,29 +569,6 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
                     protected[root] = BuildHoldTarget(holder.name)
                     break
     return protected
-
-
-InodeKey = tuple[int, int]
-
-
-def folder_file_blocks(directory: str, excluded: Collection[str] = ()) -> Iterator[tuple[InodeKey, int]]:
-    frontier = [directory]
-    while frontier:
-        try:
-            with os.scandir(frontier.pop()) as entries:
-                listed = list(entries)
-        except OSError:
-            continue
-        for entry in listed:
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if stat.S_ISDIR(info.st_mode):
-                if entry.path not in excluded:
-                    frontier.append(entry.path)
-            else:
-                yield (info.st_dev, info.st_ino), info.st_blocks * 512
 
 
 def _folder_file_bytes(directory: str) -> int:

@@ -204,7 +204,8 @@ def _launch(verb: str, arguments: list[str]) -> int:
             prepared = replace(prepared, model_configuration=configuration)
             if member is not None and member.kind != "session":
                 claude_arguments.extend(models_registry.compact_window_arguments(
-                    member.kind, session_id=options.session_id, configuration=configuration))
+                    member.kind, member=member, record=record, session_id=options.session_id,
+                    configuration=configuration))
         with ExitStack() as locks:
             switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
             if owner is not None and isinstance(owner.code_mode, staff.CodeMode):

@@ -10,9 +10,11 @@
 
 A permission alert to the user opens a case: stall_watch.py opens one after its prompt push, and send.py
 after an auto_mode.refused push. A new case sends its owner one message with the steps. An open or started
-case for the same session and the same commands counts one more alert instead. The owner is the showrunner
-of the session's production (--production, else the production mark the session's processes carry), or the
-natedev session when there is none or it is not running. The case's transcript belongs to the affected session:
+case for the same session and the same commands counts one more alert instead. The production's showrunner
+gets the notice when its socket is available. Otherwise, the message-owner-notices duty sets the recipient.
+The notice stays pending if the duty has no holder.
+The --production option or the session's production mark identifies the production.
+The case's transcript belongs to the affected session:
 --transcript, else the newest transcript of the live session on this machine that --session names, else none.
 
 A case keeps the permission event time, the commands, and the alert's waits sentence, sender and key.
@@ -59,6 +61,7 @@ from scripts.lib import conf
 
 from scripts.notify import push_texts  # noqa: E402
 from scripts.message import session_send, sessions  # noqa: E402
+from scripts.message.address import STAFF_PREFIX
 from scripts.production import showrunners  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production import staff  # noqa: E402
@@ -68,8 +71,6 @@ STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state
 SEND = Path(os.environ.get("RCA_SEND") or session_send.SEND_SCRIPT)
 CALL = "~/.claude/scripts/lib/py ~/.claude/scripts/message/rca.py"
 PROJECTS = Path.home() / ".claude" / "projects"
-# The owner when the session has no production, or its showrunner does not run.
-NATEDEV = "natedev"
 SENDER = "rca"
 REMIND_AFTER = timedelta(minutes=30)
 # The completed outcome of each owner message and reminder, after a line with its time and key.
@@ -226,23 +227,20 @@ def production_of(report: Report) -> str:
     return row.name
 
 
-def owner_address(production: str, *, deadline: float = math.inf) -> str:
-    """Where the case's owner gets messages: the production's showrunner, else the natedev session."""
-    if not production or monotonic() >= deadline:
-        return NATEDEV
+def showrunner_address(production: str, record: staff.StaffSnapshot, *, deadline: float) -> str | None:
+    """Get the socket address of the production's showrunner."""
+    if not production:
+        return None
     try:
-        record = staff.snapshot()
         for row in staff.active(record, "showrunner"):
-
-            name = row.name
-            if name == production:
+            if row.name == production:
                 socket = showrunners.socket_for(f"session:{row.current_session}", deadline=deadline)
-                return f"uds:{socket}" if socket else NATEDEV
-        return NATEDEV
+                return f"uds:{socket}" if socket else None
     except TimeoutError:
         raise
     except (OSError, ValueError):
-        return NATEDEV
+        return None
+    return None
 
 
 def kind_of(command: str) -> str:
@@ -304,10 +302,16 @@ def send(argv: list[str], *, seconds: float | ConfiguredSendBudget = ConfiguredS
 
 def tell_owner(case: Case, *, reminder: bool = False, deadline: float = math.inf) -> str:
     """Wait for the owner delivery before a one-shot caller exits; return its failure, or empty on success."""
+    if monotonic() >= deadline:
+        return "owner delivery budget exhausted; retained for the next pass"
     key = f"rca-{case['id']}" + ("-remind" if reminder else "")
     try:
-        argv = ["--to", owner_address(case["production"], deadline=deadline), "--from", SENDER, "--key", key,
-                "--text", owner_message(case, reminder=reminder)]
+        record = staff.snapshot()
+        address = showrunner_address(case["production"], record, deadline=deadline)
+        if address is None:
+            holder = staff.require_duty_holder(record, staff.Duty.MESSAGE_OWNER_NOTICES)
+            address = f"{STAFF_PREFIX}{holder.id}"
+        argv = ["--to", address, "--from", SENDER, "--key", key, "--text", owner_message(case, reminder=reminder)]
         STATE.mkdir(parents=True, exist_ok=True)
         with open(STATE / OWNER_LOG, "a", encoding="utf-8") as log:
             _ = log.write(f"{now().isoformat()} {key}\n")
@@ -323,7 +327,7 @@ def tell_owner(case: Case, *, reminder: bool = False, deadline: float = math.inf
                     else:
                         current["owner_told"] = True
                     save(current)
-    except OSError as error:
+    except (OSError, conf.Unusable, staff.StaffRefused) as error:
         return str(error)
     return "" if sent else outcome or "send.py failed"
 
