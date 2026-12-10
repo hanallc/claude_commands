@@ -172,12 +172,23 @@ class SendAttempt(NamedTuple):
     outcome: Outcome
     detail: str
     failed_before_submission: bool = False
+    staff_problem: str = ""
 
 
-def _broadcast_membership(requested: bool) -> staff.StaffSnapshot | staff.StaffUnreadable | None:
+class DeliveryAttempt(NamedTuple):
+    delivery: Delivery
+    failed_before_submission: bool = False
+    staff_problem: str = ""
+
+
+def _broadcast_membership(
+    requested: bool, *, announcement: bool = False,
+) -> staff.StaffSnapshot | staff.StaffUnreadable | None:
     if not requested:
         return None
     try:
+        if announcement:
+            return replace(staff.snapshot(), production=False)
         return staff.initial_snapshot()
     except staff.StaffUnreadable as error:
         return error
@@ -302,6 +313,13 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> SendAt
         outcome = result.header.outcome
         detail = result.header.detail
         if outcome == "sent":
+            if announcement:
+                prefix = f"send.py: staff lookup for {session!r}: "
+                for line in done.stderr.splitlines():
+                    if line.startswith(prefix):
+                        _ = sys.stderr.write(line + "\n")
+                        reason = " ".join(line.removeprefix(prefix).split())
+                        return SendAttempt("sent", "", staff_problem=STAFF_PROBLEM + reason)
             return SendAttempt("sent", "")
         if qualified and outcome == "skipped":
             from scripts.message.send import BROADCAST_RECIPIENT_CHANGED, is_once_accepted_skip
@@ -337,7 +355,7 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> SendAt
 
 def send(session: str, sender: str, text: str, *options: str) -> str:
     """Return a delivery error or an empty string for an accepted message."""
-    outcome, detail, _ = _send_message(session, sender, text, *options)
+    outcome, detail, _, _ = _send_message(session, sender, text, *options)
     return (detail or outcome) if outcome in ("skipped", "NOT sent", "not reached") else ""
 
 
@@ -353,6 +371,13 @@ def _recorded_test_recipient(entry: roster.RosterEntry) -> bool:
 
 def _held_design_role(entry: roster.RosterEntry) -> bool:
     return entry.role in ("astra-designer", "astra-reviewer") or isinstance(entry.assignment, roster.HeldDesignRole)
+
+
+def _worker_stopped(entry: roster.RosterEntry) -> bool:
+    return roster.is_closed_worker(entry) or (
+        entry.role == "worker" and isinstance(entry.reach, roster.CannotReceiveMessages)
+        and entry.status.partition(";")[0] == "stopped"
+    )
 
 
 def _eligible_recipient(entry: roster.RosterEntry, message_kind: SessionMessageKind, *, producer: bool = False) -> bool:
@@ -466,16 +491,19 @@ def _save_peer_proof(delivery_id: str, request: str, chosen: Sequence[tuple[rost
 def _retry_peer_proof(sender: str, kind: SessionMessageKind, delivery_id: str,
                       proof: PeerBroadcastProof, scope: roster.RosterScope) -> list[Delivery]:
     deliveries: list[Delivery] = []
+    staff_problems: dict[str, None] = {}
     for address, text in proof.recipients.items():
         try:
             options = ("--delivery-id", f"broadcast:{delivery_id}:{address}", "--broadcast-retry")
             if isinstance(scope, roster.ThisMachine) and not os.environ.get("BROADCAST_CLOSING_MACHINES"):
                 options = (*options, "--here")
-            outcome, detail, _ = _send(address, sender, text, kind, *options)
+            outcome, detail, _, staff_problem = _send(address, sender, text, kind, *options)
+            if staff_problem:
+                staff_problems[staff_problem] = None
         except OSError as error:
             outcome, detail = "NOT sent", str(error)
         deliveries.append(Delivery(Recipient(address, delivery_id=delivery_id), outcome, detail))
-    return deliveries
+    return [*deliveries, *(_machine_not_sent(roster.machine_name(), reason, kind) for reason in staff_problems)]
 
 
 def _save_peer_dispositions(delivery_id: str, chosen: Sequence[tuple[roster.RosterEntry, str, bool, str]],
@@ -590,7 +618,7 @@ def _broadcast(
     chosen = choose(entries)
     retryable = save_proof(chosen)
 
-    def deliver(chosen_entry: tuple[roster.RosterEntry, str, bool, str]) -> tuple[Delivery, bool]:
+    def deliver(chosen_entry: tuple[roster.RosterEntry, str, bool, str]) -> DeliveryAttempt:
         entry, text, is_producer, receipt = chosen_entry
         shown = roster.shown_name(entry)
         producer_name = producer_names.get(_native_id(entry), "")
@@ -604,12 +632,12 @@ def _broadcast(
         match entry.reach:
             case roster.CannotReceiveMessages():
                 if announcement:
-                    return Delivery(recipient, "not reached", entry.reach.reason), True
+                    return DeliveryAttempt(Delivery(recipient, "not reached", entry.reach.reason), True)
                 if receipt:
-                    return Delivery(recipient, "NOT sent", _unreachable(entry, entry.reach)), False
-                return Delivery(recipient, "no live session", _unreachable(entry, entry.reach)), False
+                    return DeliveryAttempt(Delivery(recipient, "NOT sent", _unreachable(entry, entry.reach)))
+                return DeliveryAttempt(Delivery(recipient, "no live session", _unreachable(entry, entry.reach)))
             case roster.Messageable("") if announcement:
-                return Delivery(recipient, "not reached", "no roster address"), True
+                return DeliveryAttempt(Delivery(recipient, "not reached", "no roster address"), True)
             case roster.Messageable(address):
                 try:
                     options = ("--here",)
@@ -618,58 +646,62 @@ def _broadcast(
                         options = ("--delivery-id", receipt)
                         if isinstance(scope, roster.ThisMachine) and not os.environ.get("BROADCAST_CLOSING_MACHINES"):
                             options = (*options, "--here")
-                    outcome, detail, failed_before_submission = _send(
+                    outcome, detail, failed_before_submission, staff_problem = _send(
                         address, sender, f"{text}\n\n{last}", message_kind, *options)
                 except OSError as error:
                     if announcement:
-                        return Delivery(recipient, "not reached", " ".join(str(error).split())), False
-                    return Delivery(recipient, "NOT sent", str(error)), False
+                        return DeliveryAttempt(Delivery(recipient, "not reached", " ".join(str(error).split())))
+                    return DeliveryAttempt(Delivery(recipient, "NOT sent", str(error)))
                 if outcome == "kept" and is_producer:
-                    return Delivery(Recipient(producer_names[_native_id(entry)], address, recipient.delivery_id),
-                                    "held", detail), False
-                return Delivery(recipient, outcome, detail), failed_before_submission
+                    producer = Recipient(producer_names[_native_id(entry)], address, recipient.delivery_id)
+                    return DeliveryAttempt(Delivery(producer, "held", detail))
+                return DeliveryAttempt(Delivery(recipient, outcome, detail), failed_before_submission, staff_problem)
 
     refreshed: list[tuple[roster.RosterEntry, str, bool, str]] = []
     late_results: list[Delivery] = []
-    closed_after_attempt: set[tuple[str, ...]] = set()
+    late_attempts: list[DeliveryAttempt] = []
+    stopped_after_attempt: set[tuple[str, ...]] = set()
     staff_problems = dict.fromkeys(problem for problem in roster_problems if problem.startswith(STAFF_PROBLEM))
     with ThreadPoolExecutor(max_workers=AT_ONCE) as pool:
         attempts = list(pool.map(deliver, chosen))
-        results = [result for result, _ in attempts]
+        results = [attempt.delivery for attempt in attempts]
         if refresh_workers:
             workers_without_retry.update(
-                _worker_key(entry) for (entry, _, _, _), (_, failed_before_submission) in zip(chosen, attempts, strict=True)
-                if entry.role == "worker" and not failed_before_submission)
+                _worker_key(entry) for (entry, _, _, _), attempt in zip(chosen, attempts, strict=True)
+                if entry.role == "worker" and not attempt.failed_before_submission)
             try:
-                refreshed_roster = _read_roster(roster.ThisMachine(), _broadcast_membership(True),
+                refreshed_roster = _read_roster(roster.ThisMachine(), _broadcast_membership(True, announcement=True),
                                                 allow_unreadable_staff=True)
             except (OSError, ValueError) as error:
                 refreshed_roster = roster.Roster([], [str(error)])
             _print_roster_diagnostics(refreshed_roster)
             staff_problems.update(dict.fromkeys(problem for problem in refreshed_roster.problems
                                                if problem.startswith(STAFF_PROBLEM)))
-            closed_workers = {_worker_key(entry) for entry in refreshed_roster.entries if roster.is_closed_worker(entry)}
-            closed_after_attempt = {
-                _worker_key(entry) for (entry, _, _, _), (result, before_submission) in zip(chosen, attempts, strict=True)
-                if entry.role == "worker" and before_submission and result.outcome == "not reached"
-                and _worker_key(entry) in closed_workers
+            stopped_workers = {_worker_key(entry) for entry in refreshed_roster.entries if _worker_stopped(entry)}
+            stopped_after_attempt = {
+                _worker_key(entry) for (entry, _, _, _), attempt in zip(chosen, attempts, strict=True)
+                if entry.role == "worker" and attempt.failed_before_submission and attempt.delivery.outcome == "not reached"
+                and _worker_key(entry) in stopped_workers
             }
             refreshed = choose(refreshed_roster.entries, started_during_send=True)
             if refreshed:
                 retryable = save_proof([*chosen, *refreshed], extend=retryable)
+                late_attempts = list(pool.map(deliver, refreshed))
                 late_results = [result._replace(outcome=SENT_AFTER_START) if result.outcome == "sent" else result
-                                for result, _ in pool.map(deliver, refreshed)]
+                                for result in (attempt.delivery for attempt in late_attempts)]
     if peer and retryable:
         _save_peer_dispositions(delivery_id, [*chosen, *refreshed], [*results, *late_results])
     retried = {_worker_key(entry) for entry, _, _, _ in refreshed}
-    if replaced_attempts := retried | closed_after_attempt:
-        results = [result for (entry, _, _, _), (result, before_submission) in zip(chosen, attempts, strict=True)
-                   if not before_submission or entry.role != "worker" or _worker_key(entry) not in replaced_attempts]
-        running_workers.difference_update(closed_after_attempt - retried - workers_without_retry)
+    if replaced_attempts := retried | stopped_after_attempt:
+        results = [attempt.delivery for (entry, _, _, _), attempt in zip(chosen, attempts, strict=True)
+                   if not attempt.failed_before_submission or entry.role != "worker" or _worker_key(entry) not in replaced_attempts]
+        running_workers.difference_update(stopped_after_attempt - retried - workers_without_retry)
     empty = [Delivery(GroupWithoutMembers(group), "no live session", "")
              for group in texts if group not in groups_with_recipients]
     if omitted := len(omitted_sessions - running_workers):
         results.append(Delivery(OmittedSessions(omitted), "no live session", ""))
+    staff_problems.update(dict.fromkeys(attempt.staff_problem for attempt in [*attempts, *late_attempts]
+                                       if attempt.staff_problem))
     unreadable = [_machine_not_sent(roster.machine_name(), reason, message_kind) for reason in staff_problems]
     return [*results, *late_results, *proof_failure, *empty, *unreadable]
 
@@ -1198,7 +1230,8 @@ def main(arguments: list[str]) -> int:
     producer_group_selected = any(flag == "--producers" for flag, _ in pairs)
     production_scope = any(flag in ("--production", "--resolved-production") for flag, _ in pairs)
     unit_scope = any(flag == "--of" for flag, _ in pairs)
-    membership = _broadcast_membership(announcement or production_scope or producer_group_selected)
+    membership = _broadcast_membership(announcement or production_scope or producer_group_selected,
+                                       announcement=announcement)
     here = roster.machine_name()
     machine_failures: dict[str, str] = {}
     roster_problems: Sequence[str] = ()

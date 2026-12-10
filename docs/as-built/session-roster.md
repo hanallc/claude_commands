@@ -616,9 +616,11 @@ The roster keeps these rows for direct sends and other readers.
 - For an announcement to a group that includes workers, each machine reads its roster again after its first send pass.
   It sends to selected workers that start during the first pass.
   It retries a worker only when the first send failed before submission.
-  If the second read proves the worker closed after a failure before submission, the gray count includes the worker.
+  If the second read proves the worker stopped or closed after a failure before submission, the gray count includes it.
   Each read prints roster problems as diagnostics and uses the rows it can read.
   A failed staff read appears in the announcement report and causes exit 1.
+  A missing staff file counts as a failed read.
+  The command prints the sender's staff diagnostic even when delivery succeeds.
   A message that `send.py` forwards to a worker's director counts as delivered.
   A Mac worker can miss the announcement if it starts after the Mac refresh while the first local pass is still sending.
   Recorded test recipients keep their staff identity for delivery and retry.

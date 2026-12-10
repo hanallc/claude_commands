@@ -93,6 +93,8 @@ if os.environ.get("TRACK_ACCEPTANCES"):
 if to in os.environ.get("KEPT_FOR", "").split():
     print(f"KEPT: {to} is in a review; delivered at its end")
 else:
+    if reason := os.environ.get("SEND_STAFF_ERROR"):
+        print(f"send.py: staff lookup for {to!r}: {reason}", file=sys.stderr)
     print("SENT: delivered")
 """.replace("__TEST_HANG_GUARD_SECS__", str(TEST_HANG_GUARD_SECS))
 
@@ -158,7 +160,6 @@ class BroadcastTests(unittest.TestCase):
             + "broadcast.SEND = Path(os.environ.get('BROADCAST_SEND') or os.environ['SAFE_PEER_SEND'])\n"
             + "roster.machine_name = lambda: 'mac'\n"
             + "roster.remote.other_machine = lambda: 'fixture'\n"
-            + "if 'STAFF_FILE' not in os.environ: broadcast.staff.initial_snapshot = lambda: broadcast.staff.StaffSnapshot(())\n"
             + "reads = 0\n"
             + "def read_roster(environment, scope, **kwargs):\n"
             + "    global reads\n"
@@ -171,6 +172,8 @@ class BroadcastTests(unittest.TestCase):
             encoding="utf-8",
         )
         peer_driver.chmod(0o755)
+        staff_file = self.root / "empty-staff.json"
+        _ = staff_file.write_text(staff.StaffSnapshot(()).encode(), encoding="utf-8")
         self.environment = {
             **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root), "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
             "SSH_RECORD": str(self.root / "ssh.jsonl"),
@@ -183,6 +186,7 @@ class BroadcastTests(unittest.TestCase):
             "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
             "ROSTER_RUN_ROOT": str(self.root / "runs"),
             "ROSTER_CODEX_SOCKET": str(self.root / "no-daemon.sock"),
+            "STAFF_FILE": str(staff_file),
         }
         self.rows = [
             entry("hana", "session:id-hana", role="showrunner",
@@ -1504,7 +1508,7 @@ class BroadcastTests(unittest.TestCase):
             ((local,), f"mac ({reason})"),
         ):
             with self.subTest(failure=failure), patch.object(
-                    staff, "initial_snapshot", return_value=staff.StaffSnapshot((runner, *units))):
+                    staff, "snapshot", return_value=staff.StaffSnapshot((runner, *units))):
                 result, output, errors = self.run_main("--announcement", "--production", "hana", "--units", "rule",
                                                        here=False, SSH_FAIL="1")
                 self.assertEqual(result, 1, output + errors)
@@ -1528,7 +1532,7 @@ class BroadcastTests(unittest.TestCase):
         del self.rows[0]
         self.rows[1] = replace(self.rows[1], showrunner=roster.ProductionWithoutRunningShowrunner("hana"))
         reason = "ssh: connection refused"
-        with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((runner, local, peer))):
+        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((runner, local, peer))):
             result, output, errors = self.run_main("--announcement", "--production", "session:id-hana", "--units", "rule",
                                                    here=False, SSH_FAIL="1")
         self.assertEqual(result, 1, output + errors)
@@ -1662,7 +1666,7 @@ class BroadcastTests(unittest.TestCase):
         cases: tuple[tuple[tuple[str, ...], str], ...] = (((), "NOT sent"), (("--announcement",), "not reached"))
         for count, (flags, outcome) in enumerate(cases, start=1):
             with self.subTest(outcome=outcome), patch.object(
-                    staff, "initial_snapshot", side_effect=staff.StaffUnreadable("fixture read failed")):
+                    staff, "snapshot", side_effect=staff.StaffUnreadable("fixture read failed")):
                 result, output, errors = self.run_main(*flags, "--production", "hana", "--units", "rule", here=False,
                                                        roster_reads=0, STAFF_FILE=str(peer_staff))
                 self.assertEqual(result, 1, output + errors)
@@ -1811,7 +1815,7 @@ class BroadcastTests(unittest.TestCase):
         retained = staff.StaffSnapshot(())
         for flag in ("--showrunners", "--units"):
             with (self.subTest(flag=flag),
-                  patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff")) as read,
+                  patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("unreadable staff")) as read,
                   patch.object(staff, "local_snapshot", return_value=retained),
                   patch.object(self, "fixture_roster", wraps=self.fixture_roster) as roster_read):
                 code, output, errors = self.run_main("--announcement", flag, "Update", here=False)
@@ -1829,7 +1833,7 @@ class BroadcastTests(unittest.TestCase):
         self.rows = [entry("local", "session:local"), entry("", "codex:local-thread", kind="codex"), self.rows[1]]
         self.refreshed_rows = [entry("late", "worker:run/late", role="worker")]
         self.peer_rows = [replace(entry(name, f"session:{name}"), machine="mac") for name in ("peer-a", "peer-b")]
-        with (patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff")),
+        with (patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("unreadable staff")),
               patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("unreadable local staff"))):
             for here, sent, extra in ((True, 3, ()), (False, 5, ("--producers", "Producer update"))):
                 with self.subTest(here=here):
@@ -1843,10 +1847,33 @@ class BroadcastTests(unittest.TestCase):
                               ["session:local", "codex:local-thread", "worker:run/late"] * 2)
         self.assertCountEqual([command[1] for command in self.peer_sends()], ["session:peer-a", "session:peer-b"])
 
+    def test_announcement_reports_a_missing_staff_file_and_keeps_delivery(self) -> None:
+        self.rows = [entry("local", "session:local")]
+        staff_file = self.root / "missing-staff.json"
+        with patch.dict(os.environ, {"STAFF_FILE": str(staff_file)}), self.assertRaises(staff.StaffAbsent) as absent:
+            _ = staff.snapshot()
+        reason = str(absent.exception)
+        code, output, errors = self.run_main("--announcement", "--all", "Update",
+                                             STAFF_FILE=str(staff_file), SEND_STAFF_ERROR=reason)
+        self.assertEqual(code, 1, output + errors)
+        self.assertEqual(output.splitlines().count(f"Sessions not reached - fixture (staff membership: {reason})"), 1)
+        self.assertIn(f"send.py: staff lookup for 'session:local': {reason}", errors.splitlines())
+        self.assertEqual(output.splitlines()[-1], "Sent to 1 sessions.")
+        self.assertEqual([command[1] for command in self.sends()], ["session:local"])
+
+    def test_announcement_reports_staff_failure_during_a_successful_send(self) -> None:
+        self.rows = [entry("director", "session:director", role="unit director")]
+        reason = "cannot read staff record: file missing during send"
+        code, output, errors = self.run_main("--announcement", "--units", "Update", SEND_STAFF_ERROR=reason)
+        self.assertEqual(code, 1, output + errors)
+        self.assertIn(f"Sessions not reached - fixture (staff membership: {reason})", output.splitlines())
+        self.assertEqual(errors, f"send.py: staff lookup for 'session:director': {reason}\n")
+        self.assertEqual(output.splitlines()[-1], "Sent to 1 sessions.")
+
     def test_announcement_uses_roster_roles_when_both_staff_reads_fail(self) -> None:
         runner, director = self.rows[0], self.rows[2]
         unknown = entry("unknown", "session:unknown")
-        with (patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff")),
+        with (patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("unreadable staff")),
               patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("unreadable local staff"))):
             for flag, group, known in (("--showrunners", "showrunners", runner),
                                        ("--units", "unit directors", director)):
@@ -1867,7 +1894,7 @@ class BroadcastTests(unittest.TestCase):
     def test_announcement_reports_blocked_roster_when_a_group_needs_name_resolution(self) -> None:
         for selector, name, group in (("--of", "trunk", "--workers"), ("--production", "hana", "--units")):
             with (self.subTest(selector=selector),
-                  patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff"))):
+                  patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("unreadable staff"))):
                 code, output, errors = self.run_main("--announcement", selector, name, group, "Update", roster_reads=0)
                 self.assertEqual(code, 1, output + errors)
                 self.assertEqual([line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)],
@@ -1880,7 +1907,7 @@ class BroadcastTests(unittest.TestCase):
         self.peer_rows = [replace(entry("peer", "session:peer"), machine="mac")]
         staff_file = self.root / "staff.json"
         _ = staff_file.write_text("{", encoding="utf-8")
-        with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(())):
+        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())):
             code, output, errors = self.run_main("--announcement", "--all", "Update", here=False,
                                                  STAFF_FILE=str(staff_file))
         self.assertEqual(code, 1, output + errors)
@@ -1940,6 +1967,17 @@ class BroadcastTests(unittest.TestCase):
         self.assertIn("Sessions not reached - closed (failed: worker message delivery unconfirmed:", output)
         self.assertEqual([command[1] for command in self.sends()], [address, address])
 
+    def test_announcement_counts_a_stopped_worker_with_an_open_pane_after_a_failed_send(self) -> None:
+        address = "worker:run/impl"
+        worker = entry("impl", address, role="worker")
+        self.rows = [worker]
+        status = "stopped; pane w1:p2"
+        self.refreshed_rows = [replace(worker, status=status, reach=roster.CannotReceiveMessages(status))]
+        code, output, errors = self.run_main("--announcement", "--workers", "Update", FAIL_FIRST_FOR=address)
+        self.assertEqual((code, errors), (0, ""), output)
+        self.assertEqual([command[1] for command in self.sends()], [address])
+        self.assertEqual(output.splitlines(), ["1 session not sent (no error)", "Sent to 0 sessions."])
+
     def test_announcement_refresh_sends_to_same_named_workers_in_other_units(self) -> None:
         first = entry("impl", "worker:first/impl", role="worker", director=roster.UnderDirector("first", "", ""))
         second = entry("impl", "worker:second/impl", role="worker", director=roster.UnderDirector("second", "", ""))
@@ -1984,7 +2022,7 @@ class BroadcastTests(unittest.TestCase):
         self.rows = [entry("local", "session:local")]
         self.refreshed_rows = [entry("late", "worker:run/late", role="worker")]
         membership = staff.StaffSnapshot(())
-        with (patch.object(staff, "initial_snapshot", side_effect=[membership, staff.StaffUnreadable("refresh failed")]),
+        with (patch.object(staff, "snapshot", side_effect=[membership, staff.StaffUnreadable("refresh failed")]),
               patch.object(staff, "local_snapshot", return_value=membership)):
             code, output, errors = self.run_main("--announcement", "--all", "Update")
         self.assertEqual(code, 1, output + errors)
