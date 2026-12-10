@@ -354,6 +354,19 @@ window.fetch = async (url, options) => {
             "large": ["≈1.0 TiB", 1024 * GIB, "1.0 TiB", "0.98 TiB", "≈0.98 TiB", 99.9 * GIB, "99.9 GiB"],
         })
 
+    def test_the_status_line_finishes_a_read_when_the_size_report_is_missing(self) -> None:
+        self.assert_status_scenario(r"""
+function render(){}
+const fetch=async(url)=>url===DATA_FILE ? jsonReply({drives:[]}) : new Response(null,{status:404});
+START
+(async()=>{
+ await pageRefresh.refresh();
+ if(parts.word.textContent!=='Live') throw new Error(`Expected Live, got ${parts.word.textContent}.`);
+ if(elements['sizes-missing'].hidden!==false) throw new Error('The missing report message must be visible.');
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
     def test_the_status_line_keeps_old_sizes_and_recovers_after_timeout_or_refusal(self) -> None:
         self.assert_status_scenario(r"""
 const failures=[],check=(value,label)=>{if(!value) failures.push(label);};

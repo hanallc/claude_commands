@@ -831,17 +831,18 @@ async function loadDisks(supersede = false, current = () => true) {
   if (!report && data?.version === 2) throw new Error("The size report is not available.");
   capacity = drives;
   show(report);
-  if (!report) return;
   finishMeasure(report);
-  if (!measuring && Date.now() / 1000 - report.updated_at >= settings.cache_seconds) {
+  if (report && !measuring && Date.now() / 1000 - report.updated_at >= settings.cache_seconds) {
     try {
       await askMeasure(current);
     } catch (error) {
       if (current()) showActionFailure(measureFailure, error.message);
     }
   }
-  if (current()) return {readAt: report.updated_at, renderSeconds: report.render_seconds,
-    answeredAt: Date.now() / 1000, busy: measuring ? "Measuring…" : ""};
+  if (!current()) return;
+  const answeredAt = Date.now() / 1000;
+  return {readAt: report ? report.updated_at : answeredAt, renderSeconds: report ? report.render_seconds : 0,
+    answeredAt, busy: measuring ? "Measuring…" : ""};
 }
 const updateSessions = sessionsView(document.getElementById("sessions"));
 stepTip.hoverTips(document.getElementById("tip"), tipFor, fitSessionTip);
