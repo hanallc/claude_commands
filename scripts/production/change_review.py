@@ -59,6 +59,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.console_text import check as console_text
+from scripts.notify.review import ConsoleDraft
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic  # noqa: E402
 from scripts.lib import build_folders, conf, main_push_lock, unit_runs  # noqa: E402
@@ -2295,7 +2296,7 @@ def record_entry(check: str, *, hidden: bool = True) -> bool:
     """Whether a CHECK cell is the text of a record entry; the cell goes on with the You see words."""
     from scripts.production import delivery_store
 
-    words = (delivery_store.ENTRY_CHECK, delivery_store.HIDDEN_CHECK) if hidden else (delivery_store.ENTRY_CHECK,)
+    words = (*delivery_store.ENTRY_CHECKS, delivery_store.HIDDEN_CHECK) if hidden else delivery_store.ENTRY_CHECKS
     return _plain(check).startswith(words)
 
 
@@ -3179,7 +3180,7 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
         if carrier is None:
             continue
         hidden = saved.no_visible_change
-        change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.words())
+        change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.summary())
         check, see = delivery_store.entry_words(saved)
         # The entry is text only: no code path of the merge or the publisher makes a picture for it.
         line = SEPARATOR.join((_record_cell(change), check, see, f"item {saved.item}", RECORD_CELL))
@@ -3286,6 +3287,46 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
     if missing:
         raise ChangeReviewError("the change is not added to its item: " + ", ".join(missing) + "; main did not move")
     return [row.markdown for row in written]
+
+
+# List 2649: the Review log names this closer, so a row that the backfill closed never reads as nate's verdict.
+BACKFILL_CLOSER = "List 2649 backfill"
+
+
+def close_backfilled_entries(keys: Collection[tuple[str, str]], verdict: str, production: Path, day: date, *,
+                             write: bool = True) -> list[str]:
+    """List 2649: move each open entry row of keys to Reviewed as the backfill tool, not as nate.
+
+    keys holds (item, short merge) pairs. Only a row with the check words of a record entry and no verdict moves.
+    No verdict exchange runs, so no verdict message goes to a unit or a showrunner. Return the closed row ids;
+    without write, return the ids that would close and change nothing.
+    """
+    folder = lists_directory()
+    closed: list[str] = []
+    for path in sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []:
+        for row in review_snapshot(path).pending:
+            found = _HASH.search(row.get("Merged", ""))
+            if (found is None or (_plain(row.get(ITEM, "")), found[0][:SHORT]) not in keys
+                    or row.get("Verdict") or not record_entry(row.get(CHECK, ""))):
+                continue
+            if not write or _edit(path, production, day, _backfill_close(path, row["#"], verdict, day),
+                                  lambda _: f"backfill close {row['#']}"):
+                closed.append(f"{_owner(path)}/{row['#']}")
+    return closed
+
+
+def _backfill_close(path: Path, row: str, verdict: str, day: date) -> Callable[[list[str]], bool]:
+    def write(lines: list[str]) -> bool:
+        columns, first, end = _table(path, lines, SECTION)
+        index = next((index for index in range(first, end) if lines[index].startswith(f"| {row} |")), None)
+        if index is None:
+            return False
+        cells = dict(zip(columns, _table_cells(lines.pop(index), columns)))
+        append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), BACKFILL_CLOSER, f"closed: {verdict}"))
+        _move_to_reviewed(path, lines, cells, verdict, day)
+        return True
+
+    return write
 
 
 def remove_changes(merge: str, production: Path) -> list[str]:
@@ -6259,16 +6300,37 @@ def _list(options: CommandLine) -> Path:
     return Path(options.list).expanduser() if options.list else production_list(options.production)
 
 
-def _visible(options: CommandLine, key: review.QuestionKey) -> Visible:
-    """The change, how to try it and what the user sees, from --change, --check and --see."""
-    change = _words("change", options.change)
-    for name, value in (("check", options.check), ("see", options.see)):
+def _visible_fields(change: str, check: str, see: str) -> Visible:
+    change = _words("change", change)
+    for name, value in (("check", check), ("see", see)):
         if not value.strip():
             _ = _words(name, value)
-    item = Visible(change, options.check.strip(), options.see.strip())
+    return Visible(change, check.strip(), see.strip())
+
+
+def _visible_draft(item: Visible) -> ConsoleDraft:
+    return ConsoleDraft(f"## {item.change}\n\n{item.check}\n\nYou see: {item.see}", item.change)
+
+
+def _prepare_change_rewrite(draft: ConsoleDraft) -> ConsoleDraft:
+    heading, heading_break, body = draft.text.partition("\n\n")
+    steps, result_label, result = body.partition("\n\nYou see: ")
+    if (not heading_break or not result_label or "\n\nYou see: " in result
+            or not heading.startswith("## ") or heading[3:].strip() != draft.title.strip()):
+        raise ValueError("The rewrite needs a change, check steps, and a result.")
     try:
-        console_text.require(f"## {item.change}\n\n{item.check}\n\nYou see: {item.see}", "change",
-                             identity=key, title=item.change, refusal=ChangeReviewError)
+        return _visible_draft(_visible_fields(draft.title, steps, result))
+    except ChangeReviewError as error:
+        raise ValueError(str(error)) from error
+
+
+def _visible(options: CommandLine, key: review.QuestionKey) -> Visible:
+    """Read the change, check steps, and result from the command line."""
+    item = _visible_fields(options.change, options.check, options.see)
+    draft = _visible_draft(item)
+    try:
+        console_text.require(draft.text, "change", identity=key, title=draft.title,
+                             refusal=ChangeReviewError, prepare_rewrite=_prepare_change_rewrite)
     except ChangeReviewError as error:
         if not options.request_id:
             raise
@@ -6846,7 +6908,6 @@ def _run(options: CommandLine) -> int:
             if rows:
                 print("\n".join(rows))
         case "add-changes":
-            # List 2607 (Opus read point 9): the pre-push hook names this command for a push with no showrunner.
             if not options.merged:
                 raise ChangeReviewError("add-changes needs --merged <the tip that goes to main>")
             for row in add_changes(Path(options.repo), production_doc(options.production), "main", options.merged):

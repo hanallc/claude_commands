@@ -9808,7 +9808,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                 if recipient is not ReadCurrentRecipient.CURRENT and recipient not in (
                         item.owner, keeper, feedback_recipient(item)):
                     raise ListError("The question recipient changed. Check it again before sending.")
-                console_text.require(page_request.words, "list field", refusal=ListError)
+                console_text.require_fast(page_request.words, "list field", refusal=ListError)
         if prepared is not None:
             prepared.save_changes()
             if shown:
