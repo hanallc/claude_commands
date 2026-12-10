@@ -3784,11 +3784,17 @@ class GateLaunchTransaction:
     close_gate: Callable[[str, int], None]
     _recheck_gate_booking: Callable[[Path, str, int], str]
 
-    def check_launch_booking(self, settings_path: Path, attempt: str, now: int) -> str:
+    def check_launch_booking(self, settings_path: Path, attempt: str, now: int, *,
+                             close_before: Callable[[], bool] | None = None) -> str:
         reason = self._recheck_gate_booking(settings_path, attempt, now)
-        if reason:
+        if reason and (close_before is None or close_before()):
             self.close_gate(attempt, now)
         return reason
+
+
+class _CheckGateLaunchBooking(Protocol):
+    def __call__(self, settings_path: Path, attempt: str, now: int, *,
+                 close_before: Callable[[], bool] | None = None) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -3798,7 +3804,7 @@ class GateBookingTransaction:
     saved_charges: Callable[[Path], None]
     reserve_gate: Callable[[Path, GateReservation], GateReserved | GateCapReached | GateAttemptEnded]
     gate_owner: Callable[[str, GateWorkerOwner, float], None]
-    check_launch_booking: Callable[[Path, str, int], str]
+    check_launch_booking: _CheckGateLaunchBooking
 
 
 class CostLedger:
@@ -3868,15 +3874,19 @@ class CostLedger:
             raise LedgerUnavailable(f'ledger evidence is unavailable: {error}') from error
 
     @staticmethod
+    def _check_migration_target(source: Path, target: Path) -> None:
+        live_folders = (Path.home() / '.local/state/build-targets/aws', build_targets_state_root() / 'aws')
+        for folder in (path.resolve() for path in (source, *live_folders)):
+            if target.is_relative_to(folder) or folder.is_relative_to(target):
+                raise LedgerUnavailable('the migration target overlaps the source or live ledger')
+
+    @staticmethod
     def migrate_gate_start_copy(source: Path, target: Path, settings_path: Path, now: int) -> None:
         """Build a version 3 pair in a scratch folder and leave the source read-only."""
         if target.is_symlink():
             raise LedgerUnavailable('the migration target is a symlink')
         source, target = source.resolve(), target.resolve()
-        live_folders = (Path.home() / '.local/state/build-targets/aws', build_targets_state_root() / 'aws')
-        for folder in (source, *(path.resolve() for path in live_folders)):
-            if target.is_relative_to(folder) or folder.is_relative_to(target):
-                raise LedgerUnavailable('the migration target overlaps the source or live ledger')
+        CostLedger._check_migration_target(source, target)
         if target.exists():
             raise LedgerUnavailable('the migration target already exists')
 
@@ -3897,9 +3907,13 @@ class CostLedger:
     def gate_start_migration_report(self, settings_path: Path, gate_settings: conf.ConfigRead,
                                     now: int) -> tuple[dict[str, object], bool]:
         """Compare a scratch copy and its migrated ledger at the same spending time."""
+        # Avoid gettempdir(), which can test the directory by writing a file.
+        parent = Path(os.environ.get('TMPDIR') or '/tmp').resolve()
+        root = parent / f'ledger-dry-run-{uuid4().hex}'
+        self._check_migration_target(self.directory, root)
         inputs = self.gate_start_inputs(settings_path)
-        with TemporaryDirectory(prefix='ledger-dry-run-') as temporary:
-            root = Path(temporary)
+        root.mkdir(mode=0o700)
+        try:
             copy = CostLedger(root / 'source')
             copy.directory.mkdir()
             policy = root / settings_path.name
@@ -3913,18 +3927,21 @@ class CostLedger:
                     _ = copytree(path, target)
                 else:
                     _ = copy2(path, target)
-            if self.gate_start_inputs(settings_path) != inputs:
-                raise SpendingInputsChanged('Cost files changed during the migration copy')
-
             legacy = copy._read()
             now = _gate_start_time(now, legacy.gate_reservations)
+            if self.reconcile_gpu_closure_copies(legacy, now):
+                copy._save(legacy)
+            if self.gate_start_inputs(settings_path) != inputs:
+                raise SpendingInputsChanged('Cost files changed during the migration copy')
             with ExitStack() as locks:
                 if any(isinstance(row.state, GpuClosureCopyPending) for row in legacy.gpu_closure_copies):
-                    # Keep the saved reserves. A scratch folder cannot tell if a live copy is active.
+                    # Preserve the source lock observations for both comparisons.
                     controller = copy._gpu_upload_directory / 'controller.lock'
                     controller.parent.mkdir(parents=True)
                     _ = locks.enter_context(exclusive(controller))
                 return copy._compare_gate_start_migration(root / 'version-3', policy, gate_settings, legacy, now)
+        finally:
+            rmtree(root)
 
     def _compare_gate_start_migration(self, staging: Path, settings_path: Path, gate_settings: conf.ConfigRead,
                                       legacy: LedgerEvidence, now: int) -> tuple[dict[str, object], bool]:
@@ -4933,21 +4950,22 @@ class CostLedger:
                      launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND,
                      observation: GateRuntimeObservation | None = None,
                      instance_not_found: bool = False,
-                     require_unsent: bool = False,
+                     unsent_client_token: str | None = None,
                      lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available',
                      settings_path: Path | None = None) -> None:
         """Preserve termination and clear quota refusals only with a later launch send."""
         if not isinstance(outcome, GateRunning) and self._has_gate_start():
             update = partial(self._update_gate_resolution, attempt=attempt, outcome=outcome, instance_type=instance_type,
                 expected_owner=expected_owner, cleanup=cleanup, launch_sent_at=launch_sent_at,
-                observation=observation, instance_not_found=instance_not_found, require_unsent=require_unsent, price=False)
+                observation=observation, instance_not_found=instance_not_found,
+                unsent_client_token=unsent_client_token, price=False)
             self._close_gate_start(self.directory, settings_path or account_settings_path(), attempt, outcome.at,
                                    update, lock_wait=lock_wait)
             return
         with self._locked(lock_wait=lock_wait, gate_only=True) as state:
             if self._update_gate_resolution(state, attempt, outcome, instance_type=instance_type,
                     expected_owner=expected_owner, cleanup=cleanup, launch_sent_at=launch_sent_at,
-                    observation=observation, instance_not_found=instance_not_found, require_unsent=require_unsent,
+                    observation=observation, instance_not_found=instance_not_found, unsent_client_token=unsent_client_token,
                     price=state.gate_start_record is None):
                 self._save(state)
 
@@ -4957,7 +4975,7 @@ class CostLedger:
                                 cleanup: GateCleanupTargets | GateCleanupNotStarted = GATE_CLEANUP_NOT_STARTED,
                                 launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND,
                                 observation: GateRuntimeObservation | None = None, instance_not_found: bool = False,
-                                require_unsent: bool = False, price: bool = True) -> bool:
+                                unsent_client_token: str | None = None, price: bool = True) -> bool:
         booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)
         if not isinstance(expected_owner, NoGateCleanupOwnerCheck) and not (
                 isinstance(cleanup, GateCleanupTargets) and booking is not None
@@ -4968,8 +4986,8 @@ class CostLedger:
                     or not booking.state.confirms(cleanup.instances)):
                 raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
             return False
-        if require_unsent and (booking is None or not isinstance(booking.state, GateLaunchPending)
-                              or booking.client_token):
+        if unsent_client_token is not None and (booking is None or not isinstance(booking.state, GateLaunchPending)
+                                                or booking.client_token not in ('', unsent_client_token)):
             raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the booking has launch evidence')
         termination_observed_at = outcome.at if isinstance(outcome, GateTerminated) else None
         running_started_at: int | None = None

@@ -725,9 +725,12 @@ A retry keeps the first outcome for an unchanged booking.
 A history row can change only if the booking ID matches, the open booking changed, and the close revision is newer.
 A crash can leave a provisional absence in history while the booking stays open.
 The worker retries a conflicted close within the request or cleanup deadline.
+After the deadline, the worker leaves settlement pending for reconciliation.
 The worker keeps the launch decline if settlement remains pending.
 Confirmed termination retries use the same termination evidence.
-`aws_target.py migrate-ledger` compares versions 2 and 3 on a temporary copy.
+`aws_target.py migrate-ledger` compares versions 2 and 3 in a temporary folder outside the live ledger folder.
+It checks the source locks to settle abandoned GPU copies in the comparison.
+It releases the reserve for an abandoned copy with no parts at risk.
 It reports the exact spending totals, admission decisions, and installed writers that need version 3 support.
 `--apply` requires part 2b.
 An older request uses the record's spending time if that time is later.

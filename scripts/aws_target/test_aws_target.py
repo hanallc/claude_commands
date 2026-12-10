@@ -23,11 +23,13 @@ from unittest import mock
 from scripts.alerts import active, switch
 from scripts.aws_target import aws_target, aws_trial, deploy, key_refusal, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
 from scripts.lib import atomic_file, conf
+from scripts.lib.file_lock import exclusive
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.fixture_conf_keys import python_key_reads
 
@@ -105,6 +107,52 @@ class LedgerMigrationTests(CostFixture):
         self.assertEqual(set(ledger.mapping(report['admission'])), {'ordinary', 'exempt', 'day_boundary', 'month_boundary'})
         self.assertEqual(set(ledger.mapping(report['installed_writers_without_version_3'])), {str(installed)})
         self.assertEqual({path.name: path.read_bytes() for path in self.state.iterdir()}, previous)
+
+    def test_dry_run_refuses_scratch_inside_the_source_or_live_folder_before_writing(self) -> None:
+        live = self.root / 'targets' / 'aws'
+        live.mkdir(parents=True)
+        alias = self.root / 'scratch-alias'
+        alias.symlink_to(live, target_is_directory=True)
+        book = ledger.CostLedger(self.state)
+        gate_settings = conf.read_or_repository('cloud_gate')
+        now = instant('2026-01-31T23:59:30+00:00')
+        for parent in (self.state, live, alias):
+            with (self.subTest(parent=parent),
+                  mock.patch.dict(os.environ, {'TMPDIR': str(parent), 'BUILD_TARGETS_STATE_DIR': str(live.parent)}),
+                  mock.patch.object(Path, 'mkdir') as mkdir,
+                  self.assertRaisesRegex(ledger.LedgerUnavailable, 'overlaps the source or live ledger')):
+                _ = book.gate_start_migration_report(self.settings, gate_settings, now)
+            mkdir.assert_not_called()
+
+    def test_dry_run_releases_an_unused_copy_reserve_after_its_worker_exits(self) -> None:
+        now = instant('2026-01-15T12:00:00+00:00')
+        self.text_setting('accounting_zone', 'UTC')
+        book = ledger.CostLedger(self.state)
+        book.observe(ledger.InstanceObservation(now - 1, 'terminated', 'fixture'))
+        book.record_inventory(ledger.ResourceInventory(
+            now - 1, (ledger.PricedResource('fixture-fixed', Decimal(0)),), 'fixture'))
+        trial = ledger.GateTrialBudget('copy-trial', Decimal(50))
+        transfer = ledger.GpuClosureCopy('copy', trial, 'bucket', 'key',
+            ledger.GpuBundleTransfer(100, Decimal(21)), now - 1, COUNTED_IN_DAILY_LIMIT)
+        with book.transaction() as state:
+            state.gpu_closure_copies.append(transfer)
+        previous = book.path.read_bytes()
+        controller = self.state / 'gpu-size-trial' / 'uploads' / 'controller.lock'
+        controller.parent.mkdir(parents=True)
+        gate_settings = conf.read_or_repository('cloud_gate')
+
+        with exclusive(controller):
+            active, active_matches = book.gate_start_migration_report(self.settings, gate_settings, now)
+        abandoned, abandoned_matches = book.gate_start_migration_report(self.settings, gate_settings, now)
+
+        self.assertTrue(active_matches)
+        self.assertTrue(abandoned_matches)
+        for version in ('version_2', 'version_3'):
+            self.assertIn(trial.trial_id, ledger.mapping(active[version + '_all_trial_totals']))
+            self.assertEqual(ledger.mapping(abandoned[version + '_all_trial_totals']), {})
+            self.assertEqual(ledger.mapping(ledger.mapping(active['admission'])['ordinary'])[version], 'daily_limit')
+            self.assertEqual(ledger.mapping(ledger.mapping(abandoned['admission'])['ordinary'])[version], 'allowed')
+        self.assertEqual(book.path.read_bytes(), previous)
 
     def test_apply_refuses_before_it_reads_the_ledger(self) -> None:
         with (mock.patch.object(sys, 'argv', ['aws_target.py', 'migrate-ledger', '--apply']),

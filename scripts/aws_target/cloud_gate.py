@@ -1249,19 +1249,22 @@ class GateWorker:
                     owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown, deadline: float, *,
                     cleanup: ledger.GateCleanupTargets | ledger.GateCleanupNotStarted = ledger.GATE_CLEANUP_NOT_STARTED,
                     observation: ledger.GateRuntimeObservation | None = None, instance_not_found: bool = False,
-                    unsent_launch_path: Path | None = None) -> bool:
+                    unsent_launch_path: Path | None = None, unsent_client_token: str = '') -> bool:
         """Retry the local close with the same owner and end evidence."""
         pause_s = settings().number('result_poll_s')
         lock_wait = ledger.LedgerLockDeadline(time.monotonic() + max(0, deadline - self.clock()), pause_s)
-        while True:
+        while self.clock() < deadline:
             try:
                 if unsent_launch_path is not None:
                     with suppress(FileNotFoundError):
                         launch = read(unsent_launch_path)
                         if 'arguments' in launch or 'instance' in launch:
                             return False
+                if self.clock() >= deadline:
+                    return False
                 self.book.resolve_gate(attempt, outcome, expected_owner=owner, cleanup=cleanup, observation=observation,
-                    instance_not_found=instance_not_found, require_unsent=unsent_launch_path is not None,
+                    instance_not_found=instance_not_found,
+                    unsent_client_token=unsent_client_token if unsent_launch_path is not None else None,
                     lock_wait=lock_wait, settings_path=self.settings_path)
                 return True
             except (ledger.GateCleanupSuperseded, ledger.GateCleanupInProgress):
@@ -1275,8 +1278,17 @@ class GateWorker:
                 if remaining <= 0:
                     return False
                 self.pause(min(pause_s, remaining))
-                if self.clock() >= deadline:
-                    return False
+        return False
+
+    def settle_unlaunched(self, folder: Path, request: dict[str, object],
+                          owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown, *, client_token: str = '') -> None:
+        """Preserve the original decline if the booking cannot close."""
+        try:
+            _ = self.settle_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())),
+                owner, ledger.instant(request, 'expires'), unsent_launch_path=folder / 'launch.json',
+                unsent_client_token=client_token)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print('Gate settlement remains pending. ' + str(error), file=sys.stderr)
 
     def cleanup_timeout(self, operation: Literal['terminate-instances', 'describe-instances'],
                         deadline: float) -> float | Literal['deadline reached']:
@@ -1735,8 +1747,7 @@ class GateWorker:
         pin = saved_pin(request)
         values = settings()
         def decline_without_launch(decline: CloudDeclined) -> CloudDeclined:
-            _ = self.settle_gate(attempt, ledger.GateAbsent(int(self.clock())), booking.owner, expires,
-                                 unsent_launch_path=path)
+            self.settle_unlaunched(folder, request, booking.owner)
             return decline
 
         if refusal := pin.off_box_refusal(values):
@@ -1840,6 +1851,7 @@ class GateWorker:
         skipped_for_time = False
         fallback_logged = False
         launch_refusal: CloudDeclined | None = None
+        prepared_token = ''
         ranked_variants = ((choice, False) for choice in range(index, launch_end))
         for offset, use_history_only in chain(ranked_variants, fallback_variants):
             if use_history_only and split is not None:
@@ -1965,9 +1977,9 @@ class GateWorker:
                                 launch_booking = hold.enter_context(
                                     self.book.gate_launch_transaction(attempt, self.box_region, self.settings_path,
                                                                       client_token=client_token))
+                                prepared_token = client_token
                                 self.size_vcpus = vcpus
                                 if not fresh_assignment and self.clock() >= expires:
-                                    launch_booking.close_gate(attempt, int(self.clock()))
                                     hold.close()
                                     record_lifetime_stop(request, 'launch refused')
                                     return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
@@ -1976,13 +1988,11 @@ class GateWorker:
                                     'requesting', self.size_vcpus, 0, self.clock(), stage='launch'))
                                 self.publish_use()
                             def close_unsent_booking() -> None:
-                                if earlier_call_may_have_launched:
+                                if earlier_call_may_have_launched or self.clock() >= expires:
                                     return
-                                now = int(self.clock())
-                                if launch_booking is None:
-                                    self.book.resolve_gate(attempt, ledger.GateAbsent(now), settings_path=self.settings_path)
-                                else:
-                                    launch_booking.close_gate(attempt, now)
+                                hold.close()
+                                access.close()
+                                self.settle_unlaunched(folder, request, booking.owner, client_token=prepared_token)
                             # The stack lock does not wait. Keep it through the AWS call.
                             _ = access.enter_context(
                                 gate_source.source_write_access(self.book.directory, ledger.text(deployment, 'deployment_id'))
@@ -2002,7 +2012,8 @@ class GateWorker:
                                 return permission
                             if launch_booking is not None:
                                 if fresh_assignment:
-                                    reason = launch_booking.check_launch_booking(self.settings_path, attempt, int(self.clock()))
+                                    reason = launch_booking.check_launch_booking(self.settings_path, attempt,
+                                        int(self.clock()), close_before=lambda: self.clock() < expires)
                                     if reason:
                                         return CloudDeclined(reason)
                                 hold.close()
@@ -2094,8 +2105,7 @@ class GateWorker:
                 split = defer_launch(offset, vcpus, times, reserve_s, split,
                                      use_history_only=use_history_only, has_slow_estimate=bool(slow))
                 save(path, {**saved_order, 'variant': offset + 1})
-        self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())),
-                               settings_path=self.settings_path)
+        self.settle_unlaunched(folder, request, booking.owner, client_token=prepared_token)
         if launch_refusal is not None and split is None:
             return launch_refusal
         if skipped_for_time:
@@ -2112,7 +2122,7 @@ class GateWorker:
                 for row in ledger.rows({'Contents': listing.get('Contents', [])}, 'Contents')}
 
     def _start(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
-               new_launch: bool) -> str | CloudDeclined:
+               new_launch: bool, owner: ledger.GateWorkerOwner) -> str | CloudDeclined:
         with ExitStack() as stack:
             with self._cli_timing.step('launch_access'):
                 _ = stack.enter_context(self._launch_access(request, deployment))
@@ -2125,7 +2135,7 @@ class GateWorker:
                     with self._cli_timing.step('launch_switch'):
                         permission = self.launch_switch(request)
                     if isinstance(permission, CloudDeclined):
-                        self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())), settings_path=self.settings_path)
+                        self.settle_unlaunched(folder, request, owner)
                         return permission
                     uploads = [(gate_source.object_key(request), gate_source.archive_path(folder, request))]
                 elif request['source_key']:
@@ -2170,7 +2180,9 @@ class GateWorker:
         result_seen_at: int | ledger.GateResultNotReceived = ledger.GATE_RESULT_NOT_RECEIVED
         paired = request.get('task') == 'paired'
         instance = ''
+        owner = None
         try:
+            expires = ledger.instant(request, 'expires')
             step = self._cli_timing.step
             if isinstance(self.dispatch, gate_dispatch.GateDispatchRecord) and not (folder / 'launch.json').exists():
                 with step('launch_switch'):
@@ -2220,18 +2232,20 @@ class GateWorker:
                 identity = process_start(os.getpid())
                 if not isinstance(identity, Started):
                     raise ValueError('The worker has no readable process identity')
-                owner = ledger.GateWorkerOwner(os.getpid(), identity.start, str(folder.resolve()))
+                worker_owner = ledger.GateWorkerOwner(os.getpid(), identity.start, str(folder.resolve()))
                 with step('gate_owner'):
-                    booking.gate_owner(attempt, owner, self.clock())
+                    booking.gate_owner(attempt, worker_owner, self.clock())
+                owner = worker_owner
                 if new_launch and claim is not None:
                     if previous is not None:
                         with step('charges'):
                             booking.saved_charges(self.settings_path)
                     with step('check_launch_booking'):
-                        reason = booking.check_launch_booking(self.settings_path, attempt, int(self.clock()))
+                        reason = booking.check_launch_booking(self.settings_path, attempt, int(self.clock()),
+                                                             close_before=lambda: self.clock() < expires)
                     if reason:
                         return {'status': 'fallback', 'reason': reason}
-            launched = self._start(folder, request, deployment, new_launch=new_launch)
+            launched = self._start(folder, request, deployment, new_launch=new_launch, owner=owner)
             if isinstance(launched, CloudDeclined):
                 return worker_declined(launched)
             instance = launched
@@ -2442,11 +2456,8 @@ class GateWorker:
                 return {'status': 'interrupted', 'reason': str(error), 'interruption_code': interruption_code}
             if instance and not paired and isinstance(error, (GateMachineLost, OSError, AwsUnavailable, subprocess.SubprocessError)):
                 return {'status': RetryableCloudFailure.LOST.value, 'reason': admin_secrets.redact(str(error))}
-            launch = read(folder / 'launch.json') if (folder / 'launch.json').exists() else {}
-            # A saved token or instance means AWS may have accepted the launch.
-            if 'arguments' not in launch and 'instance' not in launch:
-                with suppress(ledger.GateCleanupInProgress):
-                    self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())), settings_path=self.settings_path)
+            if owner is not None:
+                self.settle_unlaunched(folder, request, owner)
             return {'status': 'fallback', 'reason': str(error)}
         finally:
             if request.get('source_form') == gate_source.SOURCE_FORM and request.get('task') != 'paired':
