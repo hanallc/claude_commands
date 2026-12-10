@@ -3556,7 +3556,9 @@ select.select([], [], [], 2)
         self.assertEqual(adopted["remote_host"], retained["remote_host"])
         script = cleanup["args"][-1]
         self.assertNotIn("kill ", script)
-        self.assertEqual((self.stub_directory / "selector-answer").read_text().splitlines(), ["leftovers=1", "rc=0"])
+        # The leftover carries no run token, so the cleanup names it and sends it no signal.
+        self.assertEqual((self.stub_directory / "selector-answer").read_text().splitlines(),
+                         ["leftover_unsignaled pid=41 command=[idle_inject/4]", "leftovers=1", "rc=0"])
 
     def test_claim_stub_preserves_the_host_and_worktree_during_cleanup_handoff(self) -> None:
         kept = self.write_kept_claim(legacy=True)
