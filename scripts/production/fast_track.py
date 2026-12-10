@@ -8,12 +8,13 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import fcntl
 import fnmatch
+from functools import partial
 import hashlib
 import json
 import locale
@@ -29,7 +30,7 @@ import time
 from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import build_folders, cancellation, conf
+from scripts.lib import build_folders, cancellation, conf, process_group
 from scripts.lib.copy_record import CopyError
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.atomic_file import write_text_atomic
@@ -39,6 +40,7 @@ from scripts.production.gate_modules import FAST_TRACK_IMPORTS, read_import_path
 
 CHECK_ENV_EXCLUSIONS = ("PYTHONUNBUFFERED", "REFUSAL_WATCH_INVENTORY", "STAFF_OPERATION_FD")
 CHECK_LIMIT_REFUSAL = "over the fast-track time limit; use the normal path"
+GATE_CLEANUP_SECONDS = 10
 
 
 class Refused(Exception):
@@ -366,10 +368,47 @@ def mark_reviewed(unit: str, commits: list[str], review_pass: str) -> None:
                 save_attempt(path, attempt)
 
 
+def wait_for_check_gate(process: subprocess.Popen[str], tree: Path, terminate: Callable[[], None], *,
+                        deadline: float, state: Path) -> int:
+    try:
+        status = process.wait(timeout=max(0, deadline - time.monotonic()))
+    except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        with cancellation.defer_cleanup_signals():
+            terminate()
+            try:
+                _ = process.wait(timeout=GATE_CLEANUP_SECONDS)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    process_group.send_process_group(process.pid, signal.SIGKILL)
+                _ = process.wait()
+            recover_check_gate(tree, state)
+        if isinstance(error, KeyboardInterrupt):
+            raise
+        raise Refused(CHECK_LIMIT_REFUSAL) from error
+    if time.monotonic() >= deadline:
+        recover_check_gate(tree, state)
+        raise Refused(CHECK_LIMIT_REFUSAL)
+    return status
+
+
+def recover_check_gate(tree: Path, state: Path) -> None:
+    identity = hashlib.sha256(os.fsencode(tree.resolve())).hexdigest()
+    recovery_directory = state / "active-runs" / identity
+    if recovery_directory.is_dir():
+        from scripts.production import gate as gate_runner
+        from scripts.production.gate_modules import GateRefused
+
+        try:
+            gate_runner.recover_gate_directory(recovery_directory, own_directory=recovery_directory)
+        except (OSError, GateRefused) as error:
+            raise Refused(f"fast-track time limit; gate cleanup failed: {error}") from error
+
+
 def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], imports: tuple[str, ...],
                   deadline: float) -> None:
     from scripts.build_queue.first_step import FirstStepRefused
     from scripts.copies import copies
+    from scripts.production import land_runs
 
     command = ["./scripts/lib/py", "scripts/production/gate.py", "--tests-only"]
     for module in sorted(modules):
@@ -377,6 +416,7 @@ def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], impor
             raise Refused(f"test module must be in a suite folder under scripts/: {module}")
         command.extend(("--module", module.relative_to("scripts").as_posix()))
     args = copies.CopyArguments(repo=str(repo), owner=owner)
+    state = land_runs.state_dir().resolve()
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise Refused(CHECK_LIMIT_REFUSAL)
@@ -384,13 +424,16 @@ def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], impor
                             (threading.get_ident(), signal.SIGTERM))
     excluded = {key: os.environ.pop(key) for key in CHECK_ENV_EXCLUSIONS if key in os.environ}
     try:
-        assignments = {FAST_TRACK_IMPORTS: json.dumps(imports)} if imports else None
+        assignments = {"GATE_STATE_DIR": str(state)}
+        if imports:
+            assignments[FAST_TRACK_IMPORTS] = json.dumps(imports)
         # Install the handler before the timer can stop copy preparation.
         with copies.term_ends_run():
             try:
                 cancellation.start_masked_thread(timer)
                 status = copies.run_copy(args, command, copies.CommittedSource(commit), copies.NO_MERGE,
-                                         assignments=assignments)
+                                         assignments=assignments,
+                                         wait_for_gate=partial(wait_for_check_gate, deadline=deadline, state=state))
             finally:
                 with cancellation.defer_cleanup_signals():
                     timer.cancel()
