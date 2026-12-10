@@ -27,7 +27,9 @@ Use the `agents` program.
   Active unit retirement checks the checkout and its mirrors on the worktree host before it transfers duties or starts removal.
   Update `copies.py` on the named host if the mirror check reports a usage error.
   If a remote retirement reply is missing, run the command again with the same staff ID.
+  If the retirement commands use incompatible versions, update the command on the named machine before retrying.
   If live processes or a retained mirror block active checkout cleanup, retirement exits with status 1 and keeps the journal.
+  If retirement keeps the checkout and a retained mirror blocks copy cleanup, it exits with status 0 and keeps the journal.
   For a showrunner, retire or transfer its units first. Detach or retire its child showrunners first.
   Use a staff ID when a unit and a showrunner have the same name.
   The command checks and removes old retired unit records before it retires the showrunner.

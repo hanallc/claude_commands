@@ -299,6 +299,9 @@ Publication holds the mirror lease, enters admission, then takes `records.lock`.
 Active unit retirement checks the mirrors registered on the worktree host. Checkout cleanup uses that registry.
 The check contacts the host of each selected mirror. A usage error tells the user to update `copies.py` on that host.
 If a mirror check cannot reach its host, retirement reports incomplete checks before it changes the staff record.
+An older caller can still use the read-only mirror check on the peer.
+During cleanup, a retained mirror returns status 1 if retirement will remove an active checkout.
+If retirement keeps the checkout, a retained mirror returns status 0 and cleanup remains pending.
 Publication waits for the staff slot up to `staff.operation_lock_seconds` or the caller's remaining deadline, whichever is shorter.
 After the wait, publication reads the staff owner again even if the slot remains busy.
 Publication refuses a pending cleanup receipt or an absent owner.
