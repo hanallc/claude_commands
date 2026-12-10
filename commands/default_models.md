@@ -21,6 +21,7 @@ Relay the script's stdout and stderr exactly, except status output — see below
 No arguments prints every function's active family and resolved rows (one `task=… family=… agent=… effort=… tier=…` line per row); `/default_models <function>` prints that function's rows for **both** families — each carrying an extra `active=yes|no` field before `tier` — followed by a `# current family: X` comment line, with examples tuned to it. Both forms are followed by a blank line and the usage/examples block. **Always render the row lines as a markdown table** — never relay them raw. Use columns `task | family | word | agent | effort | tier` for the no-argument form, and `task | family | word | agent | effort | active | tier` for the `/default_models <function>` form. Render the `# current family: X` line as plain text immediately after the table. `word` is the configured model-family word; `agent` is its current resolved slug. Rows naming a full slug omit `word`; use the slug in both columns. Codex words resolve to the highest visible version in `~/.codex/models_cache.json` with a known `[codex.agents]` effort row. Equal numeric versions use slug order. An unresolved word appears as `<word> (unresolved: <reason>)`; status keeps printing the remaining rows. Claude words remain CLI aliases that Claude resolves to the latest model. An empty effort field means the agent CLI default; `tier` is the codex speed tier — `inherit(<x>)` means no registry tier, so `~/.codex/config.toml` gives `<x>`, and `-` marks a claude row, which never takes one; `active=no` means the row is stored but dormant — switching the function's family is what makes it live. Relay the usage/examples block after the table in a code block, and any warnings or errors exactly as printed.
 
 `/default_models skills` prints the unique list of configured skills (one per line, no usage block) — relay it as-is.
+After migration, the list also includes functions configured only in `[roles]`, and function status shows `active=yes` on a role-only function's role rows.
 
 Family resolution and catalog sync read the cache through `scripts/lib/codex_models_cache.py`. Missing, empty or malformed files retry for two seconds, then report `the models cache could not be read` with the path. `no Codex model` means a complete cache lacks the requested model.
 
@@ -46,6 +47,9 @@ These model settings do not set the number of style units or tickets.
 
 The switch is rejected if any row in the target family set is invalid.
 
+In the approved form, the command puts the target family first in the `role` or `role.name` row.
+It keeps and reports a role without an entry for the target family.
+
 ## Switch every function at once
 
 ```text
@@ -53,6 +57,13 @@ The switch is rejected if any row in the target family set is invalid.
 ```
 
 A bare family name — no function — moves every switchable `[assignments]` entry to that family, exact-task overrides included. One-family functions stay pinned. It is validated wholesale first: one switchable function missing a set for that family, or one invalid row in any of them, rejects the whole switch and leaves the registry untouched.
+
+After migration, a bare family name also switches role profiles with a configured target pair.
+The sweep keeps each role that lacks a target pair and prints a `# kept …` line after the switch line, for example:
+
+```text
+# kept [roles] unit on claude: no codex pair for production.director
+```
 
 On success it prints `# switched every function to <family>` followed by the no-argument status output (rows in `task | family | word | agent | effort | tier` form) and the usage block. Render the `# switched …` line as plain text first, then the rows per the Status rules above.
 
@@ -100,6 +111,10 @@ Render the receipt as plain text, then render the function's rows and usage as d
 
 Writes `codex_service_tier` (or `codex_service_tier.<subtask>`, which beats it) in `[<function>.options]`, for every function with a codex set, one function, or one row. `inherit` deletes the key: a row then follows its function, a function `~/.codex/config.toml`. A wider level clears the row keys beneath it. Claude rows never take a tier — Claude fast mode bills extra usage — so a tier on a function running claude is stored dormant.
 
+In the approved form, the command writes the key in `[service_tiers]`.
+`direct.test fast` sets `worker.test=fast`.
+`direct.test inherit` removes the row so the pass follows `worker`.
+
 It prints a `# set …` or `# cleared …` line, then `/default_models <function>` output for a function or row, or no-argument status output for every function. Render the `#` line as plain text first, then the rows per the Status rules above.
 
 ## Examples
@@ -114,6 +129,8 @@ It prints a `# set …` or `# cleared …` line, then `/default_models <function
 /default_models direct.review sol:max              set agent and effort for one subtask
 /default_models cli.merge_branch sonnet            set cli.merge_branch.claude.model
 /default_models direct fast                        every codex worker row on the fast tier
+/default_models direct.test flex                   set the test pass tier to flex
+/default_models direct.test inherit                restore the test pass to the worker tier
 /default_models direct.review inherit              review follows direct's tier again
 ```
 
@@ -125,5 +142,6 @@ A family switch within the active family keeps the role's agent and effort.
 A change to another family uses its configured pair or names the role row to edit.
 An agent change within the active family keeps the role's effort.
 An agent change across families uses the target pair's effort when available and the role's effort otherwise.
-Tier edits for tasks with role profiles write `[role_service_tiers]`.
+A model edit keeps the other family entry.
+A CLI family switch writes the `<tool>.family` rows in `cli.conf`.
 Use `/set_model` to preview a group or change a named profile.

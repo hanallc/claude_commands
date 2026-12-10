@@ -257,7 +257,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
         configuration = Path(os.environ["CONF_DIR"])
-        _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=fixture\nalways=\n")
+        _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=showrunner-faults\nalways=\n")
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(private_publication_peer(self.root))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
@@ -514,8 +514,9 @@ class PromoteShowrunnerTests(unittest.TestCase):
                         cwd: Path, _selected: accounts.ClaudeLaunchAccount,
                         *, identity: add_showrunner.ShowrunnerLaunch,
                         before_prompt: Callable[[herdr.SessionTranscript], object],
-                        configuration: models_registry.LaunchModelConfiguration) -> herdr.PromptSubmitted:
-            _ = configuration
+                        configuration: models_registry.LaunchModelConfiguration,
+                        profile: models_registry.ResolvedProfile | None) -> herdr.PromptSubmitted:
+            _ = configuration, profile
             self.assertEqual((resume, cwd), (SESSION, self.worktree))
             self.assertEqual(identity.session_id, SESSION)
             _ = before_prompt(herdr.SessionTranscript(_selected.dir, SESSION))

@@ -3984,6 +3984,61 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertIs(result, worker.DispatchSubmission.SUBMITTED)
             self.assertEqual(self.agent.compactions, [(current.pane, before)])
 
+    def test_live_dispatch_preserves_staff_exceptions(self) -> None:
+        current = self.opened("impl-live")
+        for error in (staff.StaffRefused("staff refused"), staff.StaffUnreadable("staff unreadable")):
+            with (self.subTest(error=type(error).__name__),
+                  patch.object(worker, "_dispatch_ready", return_value=current),
+                  patch.object(worker, "_compact_before_dispatch"),
+                  patch.object(worker, "_agent_command", side_effect=error),
+                  redirect_stderr(io.StringIO()) as output):
+                with self.assertRaises(type(error) if isinstance(error, staff.StaffRefused) else OSError) as raised:
+                    _ = worker.dispatch_turn(self.fixture.parent.id, current, self.fixture.world, "prompt", "stage",
+                                             run=self.run_dir, instance_id="pass",
+                                             before_input=lambda _: worker_panes.CloseAllowed())
+                if isinstance(error, staff.StaffRefused):
+                    self.assertIs(raised.exception, error)
+                else:
+                    self.assertIs(raised.exception.__cause__, error)
+                    self.assertEqual(str(raised.exception), f"staff unreadable; prompt delivered to pane {current.pane}")
+                self.assertEqual(output.getvalue(), "")
+
+    def test_confirmed_live_dispatch_does_not_read_recovery_authority(self) -> None:
+        current = self.opened("impl-live")
+        completion = "saved-stage"
+        saved = {"confirmed_delivery_ids": [completion], "assignment_recovery": {"completion_id": completion}}
+        with (staff.supplied_snapshot(staff.snapshot()),
+              patch.object(progress_history, "dispatch_submission_record", return_value=saved),
+              patch.object(staff, "authority_snapshot", wraps=staff.authority_snapshot) as authority,
+              patch.object(worker, "_agent_command") as send_prompt):
+            result = worker.dispatch_turn(self.fixture.parent.id, current, self.fixture.world, "prompt", completion,
+                                          run=self.run_dir, instance_id="pass",
+                                          before_input=lambda _: worker_panes.CloseAllowed())
+        self.assertIs(result, worker.DispatchSubmission.SUBMITTED)
+        authority.assert_not_called()
+        send_prompt.assert_not_called()
+
+    def test_renamed_live_worker_uses_base_dispatch_for_an_unconfirmed_stage(self) -> None:
+        suffix = uuid4().hex[:8]
+        opened = self.opened(f"i1716-{suffix}-3-worker")
+        live = replace(opened, row=staff.rename(opened.row.id, f"live-{suffix}"))
+        instance = str(uuid4())
+        completion = f"{instance}-2"
+        saved = {"assignment_recovery": {"completion_id": completion}}
+        hold = worker_panes.DispatchHoldsWorker("fixture hold")
+        with (staff.supplied_snapshot(staff.snapshot()),
+              patch.object(progress_history, "dispatch_submission_record", return_value=saved),
+              patch.object(staff, "authority_snapshot", wraps=staff.authority_snapshot) as authority,
+              patch.object(worker, "dispatch_receipt", return_value=worker.DispatchNotSubmitted()),
+              patch.object(worker, "_agent_command") as send_prompt,
+              redirect_stderr(io.StringIO()) as errors):
+            result = worker.dispatch_turn(self.fixture.parent.id, live, self.fixture.world, "prompt", completion,
+                                          run=self.run_dir, instance_id=instance, before_input=lambda _: hold)
+        self.assertIs(result, worker.ExitCode.BUSY)
+        self.assertIn("fixture hold", errors.getvalue())
+        authority.assert_not_called()
+        send_prompt.assert_not_called()
+
     def test_long_dispatch_waits_without_submitting_again(self) -> None:
         self.agent.finish_after = 3
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
@@ -4355,7 +4410,7 @@ class WorkerCommandTests(unittest.TestCase):
             worker.DispatchPrompt(dispatch_id, include_stage_two=True), worker.DoneReply(dispatch_id))
         self.assertEqual(receipt.receipt, worker.DispatchSubmitted(stale_done))
 
-    def test_ended_pass_waits_for_the_saved_second_stage_reply_before_close(self) -> None:
+    def test_ended_pass_closes_before_the_second_stage_reply_and_recovers_it_later(self) -> None:
         for status in ("interrupted", "canceled"):
             for stopped in (False, True):
                 with self.subTest(status=status, stopped=stopped):
@@ -4390,22 +4445,18 @@ class WorkerCommandTests(unittest.TestCase):
                         self.assertNotIn(pane, self.fixture.world.locations)
                         self.assertEqual(staff.snapshot().by_id(row.id), row)
                         self.assertFalse(self.reply.exists())
-                    if status == "interrupted":
-                        self.assertIsInstance(worker_panes.close(parent, worker_name), worker_panes.Kept)
-                    final = f"The second stage is complete.\nDONE {second_id}"
-                    self.agent.append(pane, "assistant", final)
                     if stopped:
                         worker.save_reply(self.reply, f"DONE {instance}")
                         self.assertTrue(self.fixture.world.stop(row, self.fixture.world))
                         self.assertIsInstance(worker_panes.observe_worker(parent, row, staff.snapshot()),
                                               worker_panes.StoppedWorker)
-                        if status == "interrupted":
-                            with redirect_stderr(io.StringIO()):
-                                self.assertIs(worker.end(parent, worker_name), worker.ExitCode.KEPT)
-                            self.assertEqual(staff.snapshot().by_id(row.id), row)
-                            self.assertIn(pane, self.fixture.world.locations)
                     if status == "interrupted":
-                        self.assertIsInstance(worker_panes.close(parent, worker_name), worker_panes.Kept)
+                        self.assertIsInstance(worker_panes.close(parent, worker_name), worker_panes.Closed)
+                        self.assertNotIn(pane, self.fixture.world.locations)
+                        self.assertEqual(staff.snapshot().by_id(row.id), row)
+                    final = f"The second stage is complete.\nDONE {second_id}"
+                    self.agent.append(pane, "assistant", final)
+                    if status == "interrupted":
                         self.assertEqual(self.finish(name), turn_end.TurnOutcome.LATE_DONE)
                     else:
                         self.assertIsInstance(progress_history.hook_completion(
@@ -7677,7 +7728,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(worker_panes.worker_pass(row, self.run_dir), {})
 
         def reap(_directory: str) -> list[str]:
-            request = worker._parked_restore_request.get()
+            request = worker.current_parked_restore_request()
             assert isinstance(request, worker.ParkedRestoreRequest)
             request.started_panes[row.id] = "w2:p1"
             return ["orphan"]
@@ -7700,7 +7751,8 @@ class WorkerCommandTests(unittest.TestCase):
         families: dict[staff.WorkerRole, Literal["claude", "codex"]] = {"review": "claude", "astra-reviewer": "codex"}
 
         def launch_policy(role: staff.WorkerRole,
-                          family: Literal["claude", "codex", "assigned"] = "assigned") -> worker_panes.LaunchPolicy:
+                          family: Literal["claude", "codex", "assigned"] = "assigned",
+                          **_options: object) -> worker_panes.LaunchPolicy:
             selected = families[role] if family == "assigned" else family
             settings = models_registry.LaunchSettings(selected, "fixture", "high", "")
             return worker_panes.LaunchPolicy(settings, "read-only", "plan")
@@ -9244,6 +9296,105 @@ class WorkerCommandTests(unittest.TestCase):
                     case.assertEqual(code, worker.ExitCode.OK, errors)
                     case.assertIn('"review"', output)
                     case.assertEqual(len(case.fixture.world.launches), launches + 1)
+
+    def test_unnamed_add_with_unreadable_registry_preserves_the_legacy_refusal(self) -> None:
+        until = datetime.now(timezone.utc) + timedelta(hours=1)
+        hold = test_holds.add_fixture_hold("codex", self.prompt, until)
+        self.assertEqual(hold.returncode, 0, hold.stdout + hold.stderr)
+        registry = self.fixture.root / "unreadable-models.conf"
+        registry.mkdir()
+        with self.assertRaises(OSError) as unreadable:
+            _ = registry.read_text()
+        staff_before = staff.snapshot().encode()
+        state = self.run_dir / unit_runs.STATE_FILE
+        state_before = state.read_bytes()
+        with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""}):
+            self.assertEqual(self.command("add", "impl"),
+                             (worker.ExitCode.REFUSED, "",
+                              f"invalid role configuration: impl: {unreadable.exception}\n"))
+        self.assertEqual(staff.snapshot().encode(), staff_before)
+        self.assertEqual(state.read_bytes(), state_before)
+        self.assertEqual(self.fixture.world.launches, [])
+        self.assertEqual(self.agent.submitted, [])
+
+    def test_named_worker_holds_use_the_member_family_and_account(self) -> None:
+        claude = self.fixture.worker("impl2")
+        codex = self.fixture.worker("i1716-00e4a339-6-codex")
+        _ = staff.set_worker_role(claude.id, staff.KnownWorkerRole("impl"))
+        _ = staff.set_worker_role(codex.id, staff.KnownWorkerRole("test"))
+        registry = self.fixture.root / "conf/models.conf"
+        roles = {f"worker.{claude.id}.model": "claude:opus:high", f"worker.{codex.id}.model": "codex:gpt-fixture:high"}
+        catalog = {"codex.agents": {"gpt-fixture": "high"}, "claude.agents": {"opus": "high"}}
+        until = datetime.now(timezone.utc) + timedelta(hours=1)
+        hold = test_holds.add_fixture_hold("codex", self.prompt, until)
+        self.assertEqual(hold.returncode, 0, hold.stdout + hold.stderr)
+        before = len(self.fixture.world.launches)
+        _ = write_registry(registry, catalog | {"assignments": {"direct": "codex", "direct.impl": None},
+                            "direct.codex": {"impl": "gpt-fixture:high"}}, update=True)
+        for row in (claude, codex):
+            with self.subTest(legacy_worker=row.name):
+                code, _, errors = self.command("add", "impl", "--name", row.name)
+                self.assertEqual(code, worker.ExitCode.REFUSED, errors)
+                self.assertIn(test_holds.WORKER_HOLD_QUOTE, errors)
+        self.assertEqual(len(self.fixture.world.launches), before)
+        _ = write_registry(registry, {"roles": roles | {"worker.implement.model": "codex:gpt-fixture:high"}}, update=True)
+        code, _, errors = self.command("add", "impl", "--name", claude.name)
+        self.assertEqual(code, worker.ExitCode.OK, errors)
+        self.assertEqual(len(self.fixture.world.launches), before + 1)
+        self.assertEqual(self.fixture.world.requests[-1][0], "claude")
+        _ = write_registry(registry, {"roles": roles | {"worker.implement.model": "claude:opus:high"}}, update=True)
+        state = self.run_dir / "progress_history_state.json"
+        command = ("assign", "impl", str(self.prompt), "--session-dir", str(self.run_dir), "--slot", codex.name,
+                   "--phase", "8", "--kind", "impl", "--launcher-command", '["assign.sh"]', "--to", codex.id)
+        before_dispatch = state.read_bytes()
+        code, _, errors = self.command(*command)
+        self.assertEqual(code, worker.ExitCode.REFUSED, errors)
+        self.assertIn(test_holds.WORKER_HOLD_QUOTE, errors)
+        removed = test_holds.end_fixture_hold(hold.stdout.strip(), self.prompt)
+        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        bound = worker_panes.bind_worker_launch(staff.snapshot(), self.fixture.parent,
+            staff.WorkerName.parse(codex.name), "impl")
+        self.assertIsInstance(bound, worker_panes.WorkerLaunchBinding)
+        assert isinstance(bound, worker_panes.WorkerLaunchBinding)
+        for scope in (f"account:{bound.configured.account.label}", "workers"):
+            with self.subTest(scope=scope):
+                held = test_holds.add_fixture_hold(scope, self.prompt, until)
+                self.assertEqual(held.returncode, 0, held.stdout + held.stderr)
+                code, _, errors = self.command(*command)
+                self.assertEqual(code, worker.ExitCode.REFUSED, errors)
+                self.assertIn(test_holds.WORKER_HOLD_QUOTE, errors)
+                removed = test_holds.end_fixture_hold(held.stdout.strip(), self.prompt)
+                self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        self.assertEqual(state.read_bytes(), before_dispatch)
+        self.assertEqual(len(self.fixture.world.launches), before + 1)
+        self.assertEqual(self.agent.submitted, [])
+
+    def test_assign_binds_and_records_explicit_worker_model_and_effort(self) -> None:
+        name = "i1716-00e4a339-6-explicit-model"
+        row = self.fixture.worker(name, family="codex")
+        current = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
+        self.fixture.world.add(current, "w1:p1", family="codex", live=False)
+        _ = write_registry(self.fixture.root / "conf/models.conf", {
+            "roles": {"worker.implement.model": "claude:opus:high", f"worker.{current.id}.model": "codex:gpt-fixture:high"},
+            "codex.agents": {"gpt-fixture": "high", "gpt-explicit": "medium"},
+        }, update=True)
+        with patch.object(pane_record, "RECORD_DIR", pane_launch.record_directory()):
+            code, _, errors = self.command("assign", "impl", str(self.prompt), "--session-dir", str(self.run_dir),
+                "--slot", name, "--phase", "8", "--kind", "impl", "--launcher-command", '["assign.sh"]',
+                "--name", name, "--model", "gpt-explicit", "--effort", "medium")
+            self.assertEqual(code, worker.ExitCode.OK, errors)
+            row = staff.by_id(current.id)
+            assert row is not None
+            saved = pane_record.launch_for_session(str(row.current_session))
+        family, arguments, _ = self.fixture.world.requests[-1]
+        self.assertEqual(family, "codex")
+        self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-explicit")
+        self.assertIn('model_reasoning_effort="medium"', arguments)
+        assert saved is not None
+        self.assertEqual(saved["model"], "gpt-explicit")
+        self.assertIn('model_reasoning_effort="medium"', saved.get("codex_policy", ()))
+        self.assertEqual(worker_panes.worker_pass(row, self.run_dir).get("called_agent"),
+                         {"model": "gpt-explicit", "effort": "medium"})
 
     def test_showrunner_native_identity_selects_only_its_own_children(self) -> None:
         other = fixture_member("showrunner", name="other")

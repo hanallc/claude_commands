@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
-from scripts.lint.memory_test_support import copy_config_file_fixture
+from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.checkout_test_support import python_tool_source
 
@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from uuid import uuid4
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
@@ -37,12 +38,15 @@ from scripts.direct import assign, progress_history
 from scripts.herdr import herdr, pass_notices, side_pane, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import live_detached_run, prepare_recorder_history
 from scripts.lib import atomic_file, copy_record, process_start, scratch, unit_runs
-from scripts.message import send
+from scripts.message import codex_daemon, roster, send
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff, test_worker, worker, worker_admission
 from scripts.production.staff_test_support import fixture_runtime_id, fixture_session, fixture_worker
 from scripts.whoami import agent_accounts, note_file, quota_alert
+
+
+REAL_SEND_ROUTE = send._send  # pyright: ignore[reportPrivateUsage]
 
 
 class NativeHookEntryTests(unittest.TestCase):
@@ -196,6 +200,70 @@ class TurnEndTests(unittest.TestCase):
         self.case = test_worker.WorkerCommandTests("runTest")
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
+
+    def codex_caller(self, row: staff.StaffRow, host: str) -> roster.Roster:
+        entry = roster.RosterEntry(
+            machine=host, kind="codex", role="unit director", name=row.name, status="idle",
+            reach=roster.Messageable(f"codex:{row.current_session}"), cwd=str(self.case.fixture.root),
+            showrunner=roster.NoShowrunner(), director=roster.DirectsUnit(row.name), assignment=roster.NotAWorker(),
+            thread=roster.CodexThread(row.current_session),
+            daemon=codex_daemon.CodexDaemon(self.case.fixture.root, self.case.fixture.root / "codex.sock"),
+        )
+        return roster.Roster([entry], [])
+
+    def test_a_late_worker_result_follows_its_director_once_after_a_move(self) -> None:
+        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/machines.conf",
+                                     Path(os.environ["CONF_DIR"]) / "machines.conf")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
+                                 "# range: 1..\ndelivery_receipt_days=7\n")
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        name = f"{prefix}-worker"
+        run = self.case.run_dir
+        self.assertIs(self.case.dispatch(name), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        passed = worker_panes.worker_pass(row, run)
+        instance = str(passed["instance_id"])
+        self.case.agent.complete(pane)
+        parent = staff.rename(self.case.fixture.parent.id, f"{prefix}-director")
+        started = datetime.now(timezone.utc)
+        parent = staff.publish_owner(parent, parent.current_session, "codex", "natedev", started_at=started)
+        owner = staff.resolve_owner(staff.snapshot(), parent.id)
+        assert isinstance(owner, staff.StaffOwner)
+        successor = staff.native_id(fixture_runtime_id(f"{prefix}-successor"))
+        selected: list[str] = []
+        accepted: list[tuple[str, str]] = []
+
+        def queue(_daemon: codex_daemon.CodexDaemon, thread: str, text: str, *,
+                  before_request: Callable[[], None], **_options: object) -> codex_daemon.Queued:
+            before_request()
+            accepted.append((thread, text))
+            return codex_daemon.Queued()
+
+        def route_notice(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
+            if selected:
+                return REAL_SEND_ROUTE(options, membership=membership)
+            selected.append(options.to)
+            assert isinstance(parent.ownership, staff.RecordedOwnership)
+            fenced = replace(parent, ownership=replace(parent.ownership, fenced=True))
+            atomic_file.write_text_atomic(staff.record_path(), replace(
+                membership, rows=tuple(fenced if member.id == parent.id else member for member in membership.rows)).encode())
+            moved = staff.publish_owner(fenced, successor, "codex", "mac", started_at=started)
+            with patch.object(roster, "roster", return_value=self.codex_caller(moved, "mac")):
+                return REAL_SEND_ROUTE(options, membership=staff.snapshot())
+
+        with (patch.object(send, "_send", side_effect=route_notice),
+              patch.object(send, "machine", return_value="mac"),
+              patch.object(codex_daemon, "queue", side_effect=queue)):
+            self.assertIs(self.case.finish(name), turn_end.TurnOutcome.DONE)
+            _ = self.case.finish(name)
+        (thread, text), = accepted
+        (original_address,) = selected
+        self.assertEqual(original_address.partition(":")[2], owner.native_session)
+        self.assertEqual(thread, successor)
+        self.assertIn(f"pass {instance}", text)
+        self.assertTrue(pass_notices.is_settled(run, instance, "done"))
+        self.assertTrue(staff.delivery_recorded(owner.staff_id, f"worker-completion:{instance}:done"))
 
     def parked_worker_with_run(self) -> tuple[staff.StaffRow, Path, detached_runs.RunRecord]:
         self.case.agent.finish_after = 1
@@ -656,23 +724,90 @@ class TurnEndTests(unittest.TestCase):
                 def account_at(home: Path) -> agent_accounts.KnownCodexAccount | agent_accounts.UnknownCodexAccount:
                     return account if home == account_home else agent_accounts.UnknownCodexAccount(home, "fixture has no sign-in")
 
-                with (patch.object(quota_alert, "blocked", return_value=["workers moved"]) as blocked,
+                result = (quota_alert.RefusalNotHandled(["director relay failed"]) if shared_sessions
+                          else quota_alert.RefusalRecordedAndRouted(["workers moved"]))
+                with (patch.object(quota_alert, "blocked", return_value=result) as blocked,
                       patch.object(agent_accounts, "codex_account", side_effect=account_at),
-                      patch.dict(os.environ, {"CODEX_HOME": str(Path.home() / ".codex") if shared_sessions else str(account_home)}),
+                      patch.dict(os.environ, {"QUOTA_TEST_ROLE": "",
+                                             "CODEX_HOME": str(Path.home() / ".codex") if shared_sessions else str(account_home)}),
                       patch.object(note_file, "read_notes", return_value=iter(()))):
                     self.assertEqual(turn_end.report_quota_refusals(), [])
                     # A later refusal in the same pass sends no second notice.
-                    for timestamp, expected in ((refused_at, ["workers moved"]), ("2026-11-10T19:35:00+00:00", [])):
+                    for timestamp, expected in ((refused_at, result.lines), ("2026-11-10T19:35:00+00:00", [])):
                         with worker_admission.transcript_source(row, backend).open("a", encoding="utf-8") as stream:
                             _ = stream.write(json.dumps({"type": "event_msg", "timestamp": timestamp, "payload": {
                                 "type": "task_complete", "last_agent_message": None, "error": {
                                     "message": "You’ve hit your usage limit. Try again at Nov 15th, 2026 1:34 PM.",
                                     "codex_error_info": "usage_limit_exceeded"}}}) + "\n")
                         self.assertEqual(turn_end.report_quota_refusals(), expected)
+                        self.assertTrue(worker_panes.worker_pass(row, self.case.run_dir).get("quota_refusal"))
                         self.assertEqual(turn_end.report_quota_refusals(), [])
                 blocked.assert_called_once_with([], account, window=refusals.UnknownWindow(),
                     refused_at=quota_alert.RefusedAt(datetime.fromisoformat(refused_at)),
                     stopped=quota_alert.StoppedWorker(str(self.case.fixture.parent.current_session), row.name))
+
+    def test_manual_quota_refusal_retries_the_same_entry_until_relay_accepts(self) -> None:
+        root = self.case.fixture.root
+        name = f"i1716-{uuid4().hex[:8]}-1-impl"
+        _ = write_registry(root / "conf/models.conf", {"assignments": {"direct": "codex"}})
+        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
+                                     root / "conf/accounts.conf")
+        self.case.agent.finish_after = 1
+        self.assertIs(self.case.dispatch(name), worker.DispatchSubmission.SUBMITTED)
+        row = self.case.agent.row(self.case.agent.submitted[-1][0])
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        account = agent_accounts.KnownCodexAccount(backend.codex_home, "worker@example.invalid", "codex1")
+        refused_at = datetime.fromisoformat("2026-11-10T19:30:00+00:00")
+        refusal = refusal_watch.TranscriptRefusal("fixture-manual-refusal", quota_alert.RefusedAt(refused_at),
+                                                  refusals.KnownWindow("weekly"), "Weekly limit")
+        no_workers = agent_accounts.NoWorkersHome("fixture has no workers home reading")
+        readings = quota_alert.CodexAlertPassReadings(no_workers, no_workers, ())
+        run = self.case.run_dir
+        recipient = f"session:{self.case.fixture.parent.current_session}"
+        relay_keys: list[str | None] = []
+
+        def queue_relay(command: list[str], *, input: str, **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(command[command.index("--to") + 1], recipient)
+            self.assertIn("--once-per-key", command)
+            key = command[command.index("--key") + 1] if "--key" in command else None
+            relay_keys.append(key)
+            send.enqueue(send.Message(recipient, "quota_alert", "", input, key), "fixture director offline", refused_at)
+            if len(relay_keys) == 1:
+                raise subprocess.TimeoutExpired(command, 1)
+            return subprocess.CompletedProcess(command, 1, "QUEUED: fixture director offline\n", "")
+
+        with (patch.dict(os.environ, {"QUOTA_TEST_ROLE": name}),
+              patch.object(refusal_watch, "transcript_refusal", return_value=refusal) as transcript,
+              patch.object(agent_accounts, "codex_account", return_value=account),
+              patch.object(note_file, "read_notes", return_value=[]),
+              patch.object(quota_alert, "resolve_codex_readings", return_value=readings),
+              patch.object(quota_alert, "_save_codex_readings"),
+              patch.object(quota_alert, "_finish_workers_transitions"),
+              patch.object(quota_alert, "workers_entry_pending", return_value=False),
+              patch.object(quota_alert, "STATE", root / "quota-alert.json"),
+              patch.object(send, "STATE", root / "message-state"),
+              patch("scripts.whoami.quota_alert.subprocess.run", side_effect=queue_relay),
+              patch.object(refusals, "stored_reading", return_value=refusals.NoWindow()),
+              patch.object(refusals, "store_file", return_value=root / "refusals.json")):
+            queue = send.queue_for(recipient)
+            first = turn_end.report_quota_refusals()
+            self.assertIn("timed out", first[0])
+            self.assertNotIn("quota_refusal", worker_panes.worker_pass(row, run))
+            saved = refusals.load()
+            self.assertEqual(len(saved), 1)
+            queued, = send.read_queue(queue)
+
+            second = turn_end.report_quota_refusals()
+            self.assertIn("QUEUED: fixture director offline", second[0])
+            self.assertEqual(worker_panes.worker_pass(row, run)["quota_refusal"], refusal.entry_id)
+            self.assertEqual(send.read_queue(queue), [queued])
+            expected_key = f"quota-refusal:{name}:{refused_at.isoformat()}"
+            self.assertEqual(queued["key"], expected_key)
+            self.assertEqual(relay_keys, [expected_key, expected_key])
+            self.assertEqual(turn_end.report_quota_refusals(), [])
+            self.assertEqual(refusals.load(), saved)
+            self.assertEqual(transcript.call_count, 2)
 
     def test_a_codex_worker_fable_weekly_refusal_keeps_its_window(self) -> None:
         root = self.case.fixture.root
@@ -2875,7 +3010,7 @@ class TurnEndTests(unittest.TestCase):
         self.assertNotIn("payload", worker_lifecycle.read_json_object(pending))
         code, listing, _ = self.case.command("list", "--json")
         self.assertEqual(code, 0)
-        self.assertIn("transcript verification", listing)
+        self.assertIn("worker DONE", listing)
 
         if stop_text is not None:
             self.assertEqual(detached_runs.worker_results(run / detached_runs.DETACHED_RUNS_DIR,
@@ -3713,7 +3848,7 @@ class TurnEndTests(unittest.TestCase):
         marker = pending.read_bytes()
         code, listing, _ = self.case.command("list", "--json")
         self.assertEqual(code, 0)
-        self.assertIn("transcript verification", listing)
+        self.assertIn("worker DONE", listing)
 
         self.case.agent.complete(pane)
         self.case.agent.notice_failures = 1
@@ -3728,7 +3863,7 @@ class TurnEndTests(unittest.TestCase):
         code, listing, _ = self.case.command("list", "--json")
         self.assertEqual(code, 0)
         self.assertIn(str(row.id), listing)
-        self.assertNotIn("transcript verification", listing)
+        self.assertNotIn("worker DONE", listing)
 
     def test_assignment_retries_the_unsettled_done_notice(self) -> None:
         self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)

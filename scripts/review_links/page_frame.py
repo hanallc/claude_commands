@@ -53,6 +53,56 @@ LIST_ROW_TOGGLE_SCRIPT = """function setListRowToggle(button, expanded, label){
 """
 
 
+def counted_fold_html(panel_id: str, label: str, count: int, content: str) -> str:
+    """Render a closed fold with a count in its label."""
+    panel = html.escape(panel_id, quote=True)
+    return ('<button type="button" class="list-log-toggle" data-log-toggle aria-expanded="false"'
+            + f' aria-controls="{panel}" id="{panel}-toggle"><span class="list-chevron" aria-hidden="true">›</span>'
+            + f'{html.escape(label)} <b>{count}</b></button>'
+            + f'<div class="list-log-fold" id="{panel}" hidden>{content}</div>')
+
+
+COUNTED_FOLD_STYLE = '''
+.list-log-toggle{display:inline-flex;align-items:center;gap:8px;margin-top:16px;padding:5px 12px;border:1px solid var(--line);
+ border-radius:999px;background:transparent;color:var(--ink);font:inherit;font-size:13px;cursor:pointer}
+.list-log-toggle b{color:var(--ink-2);font-weight:600}
+.list-log-toggle .list-chevron{color:var(--ink-3)}
+.list-log-toggle[aria-expanded="true"] .list-chevron{transform:rotate(90deg)}
+.list-log-fold{margin-top:10px;padding:12px 16px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+'''
+
+COUNTED_FOLD_SCRIPT = r'''function createCountedFolds(keyFor) {
+ const openFolds = new Set();
+ function show(button, open) {
+  const panel = button.nextElementSibling;
+  if (!panel?.matches('.list-log-fold')) return;
+  button.setAttribute('aria-expanded', String(open));
+  panel.hidden = !open;
+ }
+ return {
+  handleClick(event) {
+   if (event.defaultPrevented || event.button !== 0 || !(event.target instanceof Element)) return false;
+   const button = event.target.closest('[data-log-toggle]');
+   if (!button) return false;
+   const open = button.getAttribute('aria-expanded') !== 'true';
+   show(button, open);
+   const key = keyFor(button);
+   if (key) {
+    if (open) openFolds.add(key);
+    else openFolds.delete(key);
+   }
+   return true;
+  },
+  restore(root) {
+   for (const button of root.querySelectorAll('[data-log-toggle]')) {
+    if (openFolds.has(keyFor(button))) show(button, true);
+   }
+  }
+ };
+}
+'''
+
+
 def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> str:
     key = f"{keeper}/L{number}"
     fields = {"item": key}
@@ -92,6 +142,26 @@ class NoShownOwner:
     """There is no staff name to show in the page heading."""
 
 
+def console_owner(members: staff.StaffSnapshot, identity: staff.StaffId) -> staff.OwnerResolution:
+    """Resolve test ownership and keep the existing route for live rows."""
+    from scripts.production.development_roles import is_test_role
+
+    row = members.by_id(identity)
+    if row is not None and not is_test_role(row.name):
+        return staff.LegacyOwner(row)
+    return staff.resolve_owner(members, identity)
+
+
+def owner_row(members: staff.StaffSnapshot, identity: staff.StaffId) -> staff.StaffRow | None:
+    """Find the staff row for a console label or document."""
+    owner = console_owner(members, identity)
+    if isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)):
+        return owner.row
+    if isinstance(owner, (staff.OwnerFenced, staff.OwnerStopped)):
+        return owner.owner.row
+    return members.by_id(identity)
+
+
 RESERVED_PAGE_ACTIONS = frozenset(("new-item", "owner"))
 
 
@@ -111,6 +181,7 @@ def owner_control(page: str, owner: staff.StaffRow | NoShownOwner, members: staf
 
     name = ""
     if isinstance(owner, staff.StaffRow):
+        owner = owner_row(members, owner.id) or owner
         rendered = staff_names.StaffNames(members).html(owner.id, owner.name)
         name = f'<span class="page-owner-name">{rendered}</span>'
     button = ""
@@ -423,6 +494,14 @@ def item_type_symbols() -> str:
             + symbols + '</svg>')
 
 
+# Register the Console handler before the Review links appear.
+CONSOLE_LINK_SCRIPT = """<script>
+if (window.frameElement?.consoleLinkHandler) {
+ document.addEventListener('click', window.frameElement.consoleLinkHandler);
+}
+</script>"""
+
+
 def title(text: str, page: str, version: str = "", *, status_companion: str = "",
           frozen_controls: str = "", status_options: Mapping[str, object] | None = None) -> str:
     """Build the title, refresh status, and optional frozen controls."""
@@ -442,7 +521,7 @@ def title(text: str, page: str, version: str = "", *, status_companion: str = ""
                         ('Failed', 'triangle-alert'), ('Paused', 'circle-pause')))
     heading = f'<h1 class="page-title">{html.escape(text)}</h1>'
     controls = f'<div data-page-top-controls>{frozen_controls}</div>' if frozen_controls else ''
-    return (PAGE_TOP + heading
+    return ((CONSOLE_LINK_SCRIPT if page == "review" else '') + PAGE_TOP + heading
             + '<p class="page-status" data-page-status data-state="Reading" role="status" aria-live="off" '
             + f'data-status-options="{html.escape(json.dumps(options), quote=True)}" '
             + (f'data-script-version="{version}" ' if version else '') + 'data-page-facts>'
@@ -501,6 +580,34 @@ SAVE_TIMEOUT_SCRIPT = r'''function saveTimeoutWords(error,seconds=pageRequestSec
  return error?.name==='TimeoutError' ? 'No answer in '+seconds+' s. The save can still finish.' : '';
 }
 '''
+# The HTML parser discards an incomplete marker start tag.
+STUDIO_DETAIL_END = '<meta data-studio-detail-complete="">'
+_DETAIL_END = STUDIO_DETAIL_END.encode()
+_DETAIL_BODY_START = b'<body>'
+_DETAIL_SUFFIX = _DETAIL_BODY_START + _DETAIL_END
+DETAIL_END_SCRIPT = ('\nconst studioDetailEnd=' + json.dumps(STUDIO_DETAIL_END)
+                     + ';\nconst studioDetailSuffix=' + json.dumps(_DETAIL_SUFFIX.decode()) + r''';
+function hasDetailEnd(text){return text.endsWith(studioDetailEnd);}
+async function readCompleteDetail(response,unavailable){
+ const text=await response.text();
+ if(!hasDetailEnd(text)) throw new Error(unavailable);
+ const suffix=text.endsWith(studioDetailSuffix) ? studioDetailSuffix : studioDetailEnd;
+ return text.slice(0,-suffix.length);
+}
+''')
+
+
+def complete_detail(content: bytes) -> bytes:
+    """Mark the end of a complete HTML response."""
+    if content.endswith(_DETAIL_SUFFIX):
+        return content
+    trimmed = content.rstrip(b' \t\r\n\f')
+    if trimmed.endswith(_DETAIL_END):
+        content = trimmed[:-len(_DETAIL_END)].removesuffix(_DETAIL_BODY_START) + content[len(trimmed):]
+    # A body start keeps the marker in the body of a title-only page.
+    return content + _DETAIL_SUFFIX
+
+
 TYPING_QUIET_SCRIPT = r'''function pageTypingPause(seconds){
  const quietTime=seconds*1000;
  const textField=field=>field?.isContentEditable ||
@@ -1003,7 +1110,7 @@ CONSOLE_DIALOG_ASSETS = f'<style>{CONSOLE_DIALOG_STYLE}</style><script>{CONSOLE_
 
 
 LIST_ITEM_DIALOG = (
-    '<style>#review-bug-dialog{width:min(1060px,calc(100vw - 32px))}'
+    CONSOLE_LINK_SCRIPT + '<style>#review-bug-dialog{width:min(1060px,calc(100vw - 32px))}'
     + '#review-bug-dialog .review-bug-content{display:flex;padding:0}'
     + '#review-bug-dialog iframe{width:100%;height:72dvh;border:0}</style>'
     + console_dialog('review-bug-dialog', 'review-bug-title', 'List item',

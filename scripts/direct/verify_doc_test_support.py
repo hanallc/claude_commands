@@ -149,7 +149,7 @@ class VerifyDocFixture(unittest.TestCase):
         self.executable(tools / "rustc", '#!/bin/sh\nprintf "rustc fixture\\n"\n')
         _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
-            + "lanes.natedev.workspace=unlimited\n"
+            + "lanes.natedev.workspace=99\n"
             + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         for name in ("ssh", "rsync", "scp", "gh", "systemd-run"):
             self.executable(tools / name, "#!/bin/sh\nexit 99\n")

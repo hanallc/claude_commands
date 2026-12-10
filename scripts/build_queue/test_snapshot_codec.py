@@ -512,6 +512,11 @@ class SnapshotCodecTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = codec.parse_snapshot_value({**saved, "kind": "NatedevHeld"}, records.BehindHead)
 
+    def test_a_saved_mac_queue_route_reads_as_a_macos_route(self) -> None:
+        # A nightly Mac run that waits across the List 2602 reload saved this route; it must still read.
+        saved: dict[str, object] = {"kind": "MacQueueRoute", "target": "mac"}
+        self.assertEqual(codec.parse_snapshot_value(saved, target_config.StepRoute), target_config.MAC_ONLY)
+
     def test_gpu_capacity_wait_keeps_its_shape_in_a_field_with_no_wait_behind_the_head(self) -> None:
         waiting = wait_reply(records.NeedsMemory()).snapshot
         decision = replace(waiting.decision, gpu=records.GpuSlotWait(1, 1))
@@ -532,27 +537,8 @@ class SnapshotCodecTests(unittest.TestCase):
                 gpu = cast(object, getattr(cast(object, getattr(older_snapshot, "decision")), "gpu", None))
                 self.assertEqual(type(gpu).__name__, "NoneType" if revision == "7fdfd9a6a" else "GpuSlotWait")
 
-    def test_pinned_clients_read_an_unlimited_cloud_wait_and_view(self) -> None:
-        base = head_reading()
-        reading = wire.CloudQueueRead(base.view, base.explanation, base.ordered,
-                                     cloud_slots=None, cloud_gate_stale_pushes=0)
-        waiting = wire.CloudSlotWait(2, None)
-        wait = replace(wait_reply(records.NeedsMemory()), reason=waiting, text=waiting.text)
-        for revision in (*OLDER_CLIENTS, CI_CLIENT, "1be2f8932", "429f57a6c"):
-            with self.subTest(revision=revision), pinned_snapshot_reader(revision) as (_parse, _schema, pinned):
-                parse_reply = cast(Callable[[str], object], getattr(pinned, "parse_reply"))
-                lines = (wire.encode_reply(wait), wire.encode_reply(wire.ViewReply(reading)))
-                self.assertEqual(wire.parse_reply(lines[0]), wait)
-                self.assertEqual(wire.parse_reply(lines[1]), wire.ViewReply(reading))
-                old_wait, old_view = map(parse_reply, lines)
-                old_reason = cast(object, getattr(old_wait, "reason"))
-                old_reading = cast(object, getattr(old_view, "reading"))
-                self.assertEqual(cast(object, getattr(old_reason, "slots")), 0)
-                self.assertEqual(cast(object, getattr(old_reading, "cloud_slots")), 0)
-
-    def test_repository_run_limits_keep_the_legacy_integer_map(self) -> None:
-        limits = records.RepositoryRunLimits({"natedev.capped": 2, "natedev.closed": 0, "natedev.open": None},
-                                             configured=True)
+    def test_repository_run_limits_write_the_integer_map(self) -> None:
+        limits = records.RepositoryRunLimits({"natedev.capped": 2, "natedev.closed": 0}, configured=True)
         written = cast(dict[str, object], codec.snapshot_value(limits))
         self.assertEqual(written["by_machine_and_repository"], {"natedev.capped": 2, "natedev.closed": 0})
         self.assertEqual(codec.parse_snapshot_value(written, records.RepositoryRunLimits), limits)

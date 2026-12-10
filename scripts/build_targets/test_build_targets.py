@@ -78,6 +78,29 @@ def setUpModule() -> None:
     _ = cast(object, unittest.enterModuleContext(mock.patch.dict(os.environ, interpreter_cache_environment(cache_home))))
 
 
+class HanaGpuCommandTests(unittest.TestCase):
+    def test_legacy_machine_flags_do_not_pin_the_assignment(self) -> None:
+        from scripts.aws_target.daily_limit import OutsideDailyLimit
+        from scripts.aws_target.gate_pin import NO_PIN
+        from scripts.build_queue import admission_wire as wire, execution_identity
+
+        assignment = placement.PlacementAssignment("episode", "attempt",
+            placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", claim_state.WHOLE_MAC),
+            execution_identity.SourceKeyKnown("fixture-source"),
+            placement.SubmittingOwner("fixture-local", 123, "fixture-start"), NoOwningSession(), 0)
+        argv = ["build_targets.py", "run-hana-gpu", "--assignment-file", "assignment", "--repo-root", "/fixture/hana",
+                "--package", "hana", "--result-file", "result", "--box-type", "g6.2xlarge", "--region=eu-south-1",
+                "--outside-daily-limit", "fixture approval", "--", "cargo", "nextest"]
+
+        with (mock.patch.object(sys, "argv", argv),
+              mock.patch.object(wire, "read_assignment", return_value=wire.Assignment(assignment)),
+              mock.patch("scripts.aws_target.hana_placement_adapter.run_gpu_assignment", return_value=0) as run):
+            self.assertEqual(build_targets.main(), 0)
+
+        run.assert_called_once_with(assignment, Path("/fixture/hana"), "hana", ("cargo", "nextest"), Path("result"),
+                                    kind="test", pin=NO_PIN, daily_limit=OutsideDailyLimit("fixture approval"))
+
+
 class FolderInvocationTests(NotificationGuardedTestCase):
     def test_probe_recovery_copies_under_the_fixed_mac_holder(self) -> None:
         args = build_targets.CliArguments()
@@ -830,7 +853,7 @@ class StatusTests(IsolatedBuildTargetTest):
     def test_command_uses_config_order_and_recorded_hold(self) -> None:
         config = self.write_config(
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-            + "enabled.natedev=on\nlanes.natedev.hana=unlimited\n"
+            + "enabled.natedev=on\nlanes.natedev.hana=99\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\nenabled.mac=on\n"
         )
         self.write_block()
@@ -1286,6 +1309,31 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                     repo, "", kind, command, NoOwningSession(), "fixed-source", selection=Pinned("mac"))
                 mac, = (candidate for candidate in constraints.candidates if candidate.destination.target == "mac")
                 self.assertEqual(mac.eligibility, expected)
+
+    def test_a_waiting_step_reads_the_repository_policy_again(self) -> None:
+        # List 2602: the request keeps the places; the queue reads their fixed eligibility again at each pass.
+        _ = self.enterContext(mock.patch.object(
+            claim_state, "mac_repository_identity",
+            return_value=fixture_mac_mirror(self.root, ".claude", "https://fixture.invalid/.claude")))
+        constraints = build_targets.fixed_placement_constraints(
+            self.root, "portable", "doc", ("cargo", "doc"), NoOwningSession(), "fixed-source", selection=ROUTED)
+        mac, = (candidate for candidate in constraints.candidates if candidate.destination.target == "mac")
+        self.assertEqual(mac.eligibility, placement.FixedExclusion("offload_exclude"))
+        _ = self.settings.write_text("".join(line for line in self.settings.read_text().splitlines(keepends=True)
+                                             if not line.startswith("offload_exclude..claude=")))
+        self.assertEqual(build_targets.current_fixed_eligibility(constraints, target_config.ANY_ELIGIBLE_TARGET)["mac"],
+                         placement.AllowedHost())
+        self.assertEqual(build_targets.current_fixed_eligibility(replace(constraints, repository="hana"),
+                                                                 target_config.ANY_ELIGIBLE_TARGET), {})
+        # The client made the route local because the configuration excluded the Mac at the ask: read it again.
+        configured_local = target_config.LocalRequired("offload_exclude")
+        self.assertEqual(build_targets.current_fixed_eligibility(
+            constraints, configured_local, local_from_configuration=True)["mac"], placement.AllowedHost())
+        # The caller chose natedev (--local): the Mac stays excluded, even when the reasons read the same.
+        for route in (target_config.LOCAL_CALLER, configured_local):
+            with self.subTest(route=route):
+                self.assertEqual(build_targets.current_fixed_eligibility(constraints, route)["mac"],
+                                 placement.FixedExclusion(route.reason))
 
     def test_copy_folder_names_keep_the_repository_linux_only_policy(self) -> None:
         # A prepared or merged copy is a shared clone in a folder that is not named for the repository.

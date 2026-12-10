@@ -75,25 +75,8 @@ def record_field_names(schema: type) -> tuple[str, ...]:
     return tuple(member.name for member in fields(schema))
 
 
-def wire_slot_count(record: dict[str, object], field: str, *, writing: bool) -> dict[str, object]:
-    """Keep an integer for older readers and mark an unlimited count for current readers."""
-    if writing and record[field] is None:
-        legacy_count = 0
-        if field == "slots" and record["kind"] == "GpuTestSlots":
-            limits = cast(dict[str, int | None], record["by_repository"])
-            legacy_count = max((limit for limit in limits.values() if limit is not None), default=1)
-        return {**record, field: legacy_count, "unlimited_slot_count": True}
-    if not writing and record.get("unlimited_slot_count") is True:
-        return {**record, field: None}
-    return record
-
-
 def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> dict[str, object]:
     """Keep existing wire fields compatible with the pinned client."""
-    if schema.__name__ in ("GpuTestSlots", "CloudSlotWait"):
-        return wire_slot_count(record, "slots", writing=writing)
-    if schema.__name__ == "CloudQueueRead":
-        record = wire_slot_count(record, "cloud_slots", writing=writing)
     if writing and "job" in record and record["job"] == {"kind": "GateJobNotRecorded"}:
         del record["job"]
     if (schema.__module__ == "scripts.build_queue.placement"
@@ -132,16 +115,7 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         if record.get("report") == {"kind": "NoTerminalReport"}:
             del record["report"]
     if schema.__module__ == "scripts.build_queue.admission_records":
-        if schema.__name__ == "RepositoryRunLimits":
-            key = "by_machine_and_repository"
-            if writing:
-                limits = cast(dict[str, int | None], record[key])
-                if None in limits.values():
-                    return {**record, key: {lane: limit for lane, limit in limits.items() if limit is not None},
-                            "lanes_with_unlimited": limits}
-            elif "lanes_with_unlimited" in record:
-                return {**record, key: record["lanes_with_unlimited"]}
-        elif writing and schema.__name__ == "QueueInputs":
+        if writing and schema.__name__ == "QueueInputs":
             # Pinned clients require this inactive field in the wire record.
             record = {**record, "override": {"kind": "NoHeadAdmissionOverride"}}
         elif writing and schema.__name__ == "MemoryRoom":
@@ -413,7 +387,8 @@ MACHINE_CHOICE_SUFFIX = "_machine_choice"
 LEGACY_WAIT_SUFFIXES = (GPU_SLOT_SUFFIX, HOME_HOLD_SUFFIX, OLD_HOME_HOLD_SUFFIX, CARGO_FOLDER_SUFFIX, BUILD_SPACE_SUFFIX,
                         RUN_LIMIT_SUFFIX, MACHINE_CHOICE_SUFFIX)
 # Records written before List 846 carry the old kind of a renamed record class.
-OLD_RECORD_KINDS = {"NatedevHeld": "HomeHeld"}
+# A Mac queue run saved before List 2602 named the Mac; it now asks for any macOS target.
+OLD_RECORD_KINDS = {"NatedevHeld": "HomeHeld", "MacQueueRoute": "MacOnly"}
 
 
 @lru_cache(maxsize=None)

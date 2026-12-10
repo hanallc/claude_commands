@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -185,29 +186,36 @@ def _perform(part: Part) -> int:
             readings = quota_alert.codex_alert_pass(workers, reports, observed)
             from scripts.agents import stop_resume
             # An automatic move from this part runs in its own systemd unit, so the part time limit never ends it.
-            with stop_resume.detached_moves():
+            manual = bool(quota_alert.quota_test_role())
+            with nullcontext() if manual else stop_resume.detached_moves():
                 lines = [*agent_notes.watch_usage(reports, selection, workers, readings),
-                         *quota_alert.alert(list(note_file.read_notes()), selection=selection, codex_readings=readings),
-                         *live_settings.publish_waiting(), *mac_wake.start()]
+                         *quota_alert.alert(list(note_file.read_notes()), selection=selection, codex_readings=readings)]
+                if not manual:
+                    lines.extend(live_settings.publish_waiting())
+                    lines.extend(mac_wake.start())
             for line in lines:
                 print(line)
         else:
             agent_notes.mark_tier(codex_pacer.tick(list(note_file.read_notes())))
     elif part is Part.REFUSALS:
-        from scripts.whoami import agent_notes
-        from scripts.accounts import accounts, refusal_watch
-        from scripts.whoami import agent_accounts, note_file
-        def refresh_refusal_usage() -> None:
-            refreshed = agent_notes.refresh_usage(accounts.claude_account_selection(),
-                agent_accounts.observe_workers_home(), agent_notes.claude_note_logins(note_file.read_notes()))
-            for line in refreshed.messages:
-                print(line)
-        from scripts.agents import stop_resume
+        from scripts.whoami import quota_alert
 
-        with stop_resume.detached_moves():
-            for line in refusal_watch.run(recover_units=False, refresh_usage=refresh_refusal_usage):
-                print(line)
+        if not quota_alert.quota_test_role():
+            from scripts.accounts import accounts, refusal_watch
+            from scripts.agents import stop_resume
+            from scripts.whoami import agent_accounts, agent_notes, note_file
+
+            def refresh_refusal_usage() -> None:
+                refreshed = agent_notes.refresh_usage(accounts.claude_account_selection(),
+                    agent_accounts.observe_workers_home(), agent_notes.claude_note_logins(note_file.read_notes()))
+                for line in refreshed.messages:
+                    print(line)
+
+            with stop_resume.detached_moves():
+                for line in refusal_watch.run(recover_units=False, refresh_usage=refresh_refusal_usage):
+                    print(line)
         from scripts.herdr import turn_end
+
         for line in turn_end.report_quota_refusals():
             print(line)
     elif part is Part.WATCHDOG:

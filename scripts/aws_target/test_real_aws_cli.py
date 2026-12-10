@@ -46,8 +46,8 @@ P = ParamSpec('P')
 
 # Reuse fake calls. The source check identifies uncovered call sites.
 SCENARIOS = {
-    'test_aws_target.HanaDiskCheckTests': (
-        'test_an_absent_disk_closes_the_open_storage_row',),
+    'test_aws_target.CpuGateImageAlertTests': (
+        'test_missing_image_alert_waits_for_configured_check_and_repeat_intervals',),
     'test_aws_target.SpotPlacementTests': (
         'test_refusals_pause_growth_until_the_next_hour_and_keep_partial_scores',),
     'test_measurement.MeasurementTests': (
@@ -62,6 +62,7 @@ SCENARIOS = {
         'test_cpu_gate_image_recovers_or_removes_an_interrupted_upload_and_registration',
         'test_regional_stack_whose_first_create_failed_is_removed_before_the_new_deploy',
         'test_gate_setup_proves_each_saved_gpu_type_and_the_result_transfer',
+        'test_gate_trial_commands_change_only_the_home_stack_type_parameter',
         'test_quota_request_uses_admin_credentials_and_continues_after_regional_failures',
         'test_down_removes_regional_stack_and_copied_image_before_snapshot',
         'test_down_removes_only_the_deployments_lazy_gpu_buckets',
@@ -78,6 +79,7 @@ SCENARIOS = {
         'test_scaler_key_cleans_stale_and_unconfirmed_keys',
         'test_remove_gate_image_switches_to_the_official_image_before_deleting_the_gate_image',
         'test_remove_gate_image_reads_events_when_the_update_wait_fails',
+        'test_remove_hana_snapshots_checks_both_before_deletion',
     ),
     'test_cloud_gate.CloudGateTests': (
         'test_expired_pending_sweep_searches_both_regions',

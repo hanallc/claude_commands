@@ -25,6 +25,7 @@ from types import ModuleType
 from unittest import mock
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 from typing import cast, override
 from zoneinfo import ZoneInfo
@@ -60,7 +61,7 @@ from scripts.production import session_staff, unit_lookup
 from scripts.lib import conf_reads
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, copy_config_file_fixture, write_config_fixture
 
 
 SCRIPT = Path(__file__).with_name("stall_watch.py")
@@ -258,6 +259,7 @@ class StallWatchTests(unittest.TestCase):
             "production": "# range: 0..\nprompt_alert_seconds=60\n",
             "rca": "# range: 0.001..\nsend_seconds=300\n",
             "staff": ("# range: 0.001..\noperation_lock_seconds=30\n# range: 0.001..\nremote_seconds=20\n"
+                      + "# range: 1..\ndelivery_receipt_days=7\n"
                       + f"producer_workspace=producers\nproducer_folder_root={self.root / 'producers'}\n"),
             "shutdown": "# range: 5e-324..\nstart_seconds=20\n# range: 5e-324..\nstay_seconds=10\n",
         }
@@ -371,6 +373,12 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
         digest = hashlib.sha256(b"showrunner\0unit-one").hexdigest()
         stretch = self.state / f"{digest}.json"
         _ = stretch.write_text('{"since": 17}\n')
+        generation_marks = {
+            self.state / f"{row.id}.1.json": '{"since": 17}\n',
+            self.state / f"{row.id}.2.json": '{"since": 42}\n',
+        }
+        for path, content in generation_marks.items():
+            _ = path.write_text(content)
         source = self.state / f"{digest}.prompt.json"
         old_key = "stall-watch:prompt:showrunner:unit-one"
         prompt = stall_watch.PromptWait(session_id=unit_session("unit-one"), created=START,
@@ -400,6 +408,7 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
             self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns)
                               for path in self.state.iterdir()}, before)
             self.assertEqual((self.state / f"{row.id}.json").read_text(), '{"since": 17}\n')
+            self.assertEqual({path: path.read_text() for path in generation_marks}, generation_marks)
             watch = stall_watch.watched_staff_unit("showrunner", "unit-one", row)
             self.assertIsNotNone(stall_watch.end_prompt(watch))
             retire = stall_watch.end_prompt(watch)
@@ -462,13 +471,74 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
             watch = stall_watch.watched_staff_unit("receiver", "renamed", moved)
             self.assertEqual((watch.stretch_path, watch.prompt_path, watch.prompt_key), before)
 
+    def test_legacy_unit_with_a_codex_pane_is_skipped_before_staff_row_lookup(self) -> None:
+        pane = session_staff.LabeledSession(
+            "unit-one", session_staff.ClaudeNotRunning(), herdr.HerdrPlace("agents", "w1:p3"),
+            process=session_staff.ProvedCodexPaneProcess(456, "codex"),
+            identity=session_staff.LiveSession(unit_session("unit-one")),
+        )
+        observed = session_staff.LabeledProductions({"showrunner": {pane.unit: pane}})
+        self.assertEqual(observed.checked_unit("showrunner", pane.unit), session_staff.ProvedLiveUnit(pane))
+        with (mock.patch.object(session_staff, "group_labeled_sessions", return_value=observed),
+              mock.patch.object(unit_lookup, "unit_row", wraps=unit_lookup.unit_row) as lookup):
+            result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lookup.assert_not_called()
+        self.assertEqual(self.sent(), [])
+
+    def test_a_new_owner_starts_an_idle_stretch_without_the_old_owner_marks(self) -> None:
+        _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/machines.conf", self.root / "machines.conf")
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        row = fixture_member("unit", name=f"{prefix}-unit", parent=parent.id)
+        before = datetime.fromtimestamp(START, ZoneInfo("UTC"))
+        row = staff.publish_owner(row, row.current_session, "claude", local_machine(), started_at=before)
+        self.state.mkdir(exist_ok=True)
+        with mock.patch.object(stall_watch, "STATE_DIR", self.state):
+            watch = stall_watch.watched_staff_unit(parent.name, row.name, row)
+            stall_watch.save_stretch(watch.stretch_path, stall_watch.Stretch(
+                pane_hash="unchanged", since=START, bump_sent=True, tell_sent=True, reported_status="idle"))
+            successor = staff.publish_owner(row, staff.native_id(fixture_runtime_id(f"{prefix}-successor")),
+                                            "codex", local_machine(), started_at=before)
+            next_watch = stall_watch.watched_staff_unit(parent.name, row.name, successor)
+            stretch = stall_watch.read_stretch(next_watch.stretch_path, "unchanged", START + 30)
+            stall_watch.save_stretch(next_watch.stretch_path, stretch)
+            self.assertFalse(watch.stretch_path.exists())
+        self.assertEqual(stretch["since"], START + 30)
+        self.assertFalse(stretch["bump_sent"])
+        self.assertFalse(stretch["tell_sent"])
+
+    def test_save_stretch_continues_after_an_old_generation_file_cannot_be_removed(self) -> None:
+        blocked = self.root / "owner.1.json"
+        obsolete = self.root / "owner.2.json"
+        current = self.root / "owner.3.json"
+        blocked.touch()
+        obsolete.touch()
+        stretch = stall_watch.Stretch(pane_hash="idle", since=START, bump_sent=False, tell_sent=False, reported_status="")
+        unlink = Path.unlink
+
+        def remove(path: Path, *, missing_ok: bool = False) -> None:
+            if path == blocked:
+                raise PermissionError("fixture cannot remove the file")
+            unlink(path, missing_ok=missing_ok)
+
+        errors = io.StringIO()
+        with (mock.patch.object(Path, "glob", return_value=iter((blocked, obsolete))),
+              mock.patch.object(Path, "unlink", autospec=True, side_effect=remove), redirect_stderr(errors)):
+            stall_watch.save_stretch(current, stretch)
+        self.assertEqual(json.loads(current.read_text()), stretch)
+        self.assertTrue(blocked.exists())
+        self.assertFalse(obsolete.exists())
+        self.assertIn(str(blocked), errors.getvalue())
+        self.assertIn("fixture cannot remove the file", errors.getvalue())
+
     def configure(self, runners: dict[str, list[str]], *, stall_minutes: int = 5) -> None:
         """Give each showrunner an update timer, a production doc and staff rows for its units. Use the staff name."""
         _ = self.config.write_text((f"""# range: 0..
 threshold_percent=1
 # range: 0..
 stall_minutes={stall_minutes}
-faults_to=natedev
+faults_to=showrunner-faults
 always=natedev
 """))
         for session, units in runners.items():
@@ -2057,6 +2127,25 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(self.prompt_followups()[1:], [RETIRE])
         self.assertFalse(self.prompt_state().exists())
         self.assertEqual(len(self.prompt_notices()), 1)
+
+    def test_a_stopped_owner_without_a_pane_retires_its_saved_prompt_alert(self) -> None:
+        _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/machines.conf", self.root / "machines.conf")
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        row = fixture_member("unit", name=f"{prefix}-unit", parent=parent.id)
+        started = datetime.fromtimestamp(START - 180, ZoneInfo("UTC"))
+        row = staff.publish_owner(row, row.current_session, "claude", local_machine(), started_at=started)
+        _ = staff.set_hold(row.id, staff.Exited(started.isoformat(), prefix, "fixture stop"))
+        self.state.mkdir(exist_ok=True)
+        with mock.patch.object(stall_watch, "STATE_DIR", self.state):
+            watch = stall_watch.watched_staff_unit(parent.name, row.name, row)
+        stall_watch.save_prompt(watch.prompt_path, stall_watch.PromptWait(
+            session_id=row.current_session, created=START - 150, key=watch.prompt_key,
+            since=START - 150, alerted=True, tool="tool", retiring=False))
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups(), [{**RETIRE, "key": watch.prompt_key}])
+        self.assertFalse(watch.prompt_path.exists())
 
     def test_a_prompt_that_never_alerted_sends_no_retire(self) -> None:
         self.panes["unit-one"]["agent_status"] = "blocked"
