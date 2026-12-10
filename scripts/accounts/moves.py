@@ -10,7 +10,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Collection, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -2060,6 +2060,51 @@ def member_move_claim(member: staff.StaffId, identity: str) -> MemberMoveClaim |
     claim = read_member_move_claims(member).admitted
     if isinstance(claim, MemberMoveClaim) and move_claim_matches_member(claim.request, member, identity):
         return claim
+    return NoAdmittedMemberMove.NONE
+
+
+@dataclass(frozen=True)
+class ObservedAdmittedMoveClaim:
+    """Bind an admitted claim to the file version that proves it."""
+
+    path: Path
+    version: os.stat_result
+
+    def still_held(self) -> bool:
+        try:
+            current = self.path.stat()
+        except OSError:
+            return False
+        return (os.path.samestat(current, self.version) and current.st_mtime_ns == self.version.st_mtime_ns
+                and current.st_ctime_ns == self.version.st_ctime_ns)
+
+
+def _observe_admitted_claim(path: Path, matches: Callable[[MemberMoveRequest], bool]
+                            ) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
+    try:
+        observed = ObservedAdmittedMoveClaim(path, path.stat())
+        claim = _read_member_move_claims(path).admitted
+        if isinstance(claim, MemberMoveClaim) and matches(claim.request) and observed.still_held():
+            return observed
+    except (OSError, ValueError):
+        pass
+    return NoAdmittedMemberMove.NONE
+
+
+def observe_member_move_claim(member: staff.StaffId, identity: str) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
+    return _observe_admitted_claim(_member_move_claim_path(member),
+                                  lambda request: move_claim_matches_member(request, member, identity))
+
+
+def observe_native_group_claim(identity: str) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
+    """Read atomically replaced claim files without the move lock."""
+    def matches(request: MemberMoveRequest) -> bool:
+        return isinstance(request.driver, NativeGroupMove) and request.driver.identity == identity
+
+    for path in member_move_claim_folder().glob("native-*"):
+        observed = _observe_admitted_claim(path, matches)
+        if isinstance(observed, ObservedAdmittedMoveClaim):
+            return observed
     return NoAdmittedMemberMove.NONE
 
 
