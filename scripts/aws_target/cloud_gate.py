@@ -1776,12 +1776,17 @@ class GateWorker:
             return gate_startup_seconds(self.book.directory, self.clock(), window)
 
         @cache
+        def history_limit(vcpus: int) -> gate_record.GateTimeLimit | gate_record.NoGateTimeLimit:
+            if request.get('task') == 'paired':
+                return gate_record.NoGateTimeLimit('paired trial')
+            if request.get('named_modules') is True:
+                return gate_record.NoGateTimeLimit('named modules')
+            targeted = mode == gate.SuiteMode.TARGETED.value and not request.get('full', False)
+            return gate.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
+
         def launch_budget(vcpus: int) -> GateLaunchBudget:
             deadline = GateLaunchDeadline(expires, float('inf'))
-            if request.get('task') == 'paired' or request.get('named_modules') is True:
-                return GateLaunchBudget(deadline)
-            targeted = mode == gate.SuiteMode.TARGETED.value and not request.get('full', False)
-            budget = gate.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
+            budget = history_limit(vcpus)
             if self.clock() >= expires or not isinstance(budget, gate_record.GateTimeLimit) or budget.seconds <= 0:
                 return GateLaunchBudget(deadline)
             assert isinstance(budget.history_factor, float)

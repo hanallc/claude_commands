@@ -2586,6 +2586,28 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 booking = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
                 self.assertIsInstance(booking.state, ledger.GateAbsent)
 
+    def test_launch_reads_the_current_result_margin_after_the_pack_wait(self) -> None:
+        self.current_files_fixture()
+        self.configure_gate('result_margin_s=60')
+        self.request['expires'] = int(self.now) + 180
+        cloud_gate.save(self.folder / 'request.json', self.request)
+
+        @contextmanager
+        def wait_for_pack(_path: Path, _seconds: float) -> Generator[LockResult]:
+            self.advance(30)
+            self.configure_gate('result_margin_s=100')
+            yield LockResult.ACQUIRED
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=self.fake), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        with (mock.patch.object(cloud_gate, 'exclusive_within', side_effect=wait_for_pack),
+              mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(80, 2.0))):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+
+        self.assertTrue(any('put-object' in call and 'source/attempt.pack' in call for call in self.fake.commands))
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before launch'})
+        self.assertEqual(self.fake.launches, [])
+
     def test_current_files_launch_refuses_while_teardown_has_the_lock(self) -> None:
         from scripts.aws_target.controller_lock import account_stack_lock
         from scripts.lib.file_lock import LockResult
