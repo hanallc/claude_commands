@@ -3,15 +3,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import chdir, closing, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO, StringIO
 import json
 import os
 import shutil
 from pathlib import Path
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -25,6 +27,8 @@ from unittest.mock import patch
 from scripts.accounts import accounts, moves, pane_moves, role_map, unit_watchdog
 from scripts.agents import catch_up, pane_record, remote, restart, stop_resume
 from scripts.agents.stop_results import ClaudeUp, shutdown_state_root
+from scripts.aws_target import ledger
+from scripts.aws_target.ledger_test_support import install_cost_settings
 from scripts.backup import state_backup, state_backup_peer
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
 from scripts.direct import pass_record, phase_reservation, progress_history
@@ -328,6 +332,49 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
             self.assertTrue(evidence_stage.is_file())
             self.assertEqual(set(self.backup()["manifest"]["files"]), {"paired-trials/a/b/result.json"})
         self.assertFalse(self.send_log.exists())
+
+    def test_backup_and_restore_pair_the_ledger_with_the_sqlite_snapshot(self) -> None:
+        now = int(datetime(2026, 1, 15, tzinfo=UTC).timestamp())
+        legacy = ledger.CostLedger(self.root / "legacy")
+        settings = self.root / "config" / "aws_target.conf"
+        install_cost_settings(settings)
+        legacy.record_inventory(ledger.ResourceInventory(now, (), "fixture"))
+        request = ledger.GateReservation("closed", now, now + 3600, Decimal(1), Decimal(0),
+                                         ledger.GateRunning("i-closed"), region="us-east-2", instance_type="m7a.4xlarge")
+        with legacy.transaction() as state:
+            state.gate_reservations.extend((request, replace(request, attempt="pending", state=ledger.GateRunning("i-pending"))))
+        legacy.stage_gate_start(self.source, settings, now)
+        book = ledger.CostLedger(self.source)
+        name = ledger.GATE_BOOKING_HISTORY_NAME
+        with closing(sqlite3.connect(self.source / name)) as live:
+            self.assertEqual(live.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            book.resolve_gate("closed", ledger.GateTerminated(now + 600, "i-closed"), settings_path=settings)
+            with patch.object(ledger.CostLedger, "_publish_gate_start", side_effect=OSError("fixture publication stopped")):
+                with self.assertRaisesRegex(OSError, "fixture publication stopped"):
+                    book.resolve_gate("pending", ledger.GateTerminated(now + 600, "i-pending"), settings_path=settings)
+            self.assertGreater((self.source / (name + "-wal")).stat().st_size, 0)
+            last = self.backup()
+        self.assertEqual(set(last["manifest"]["files"]), {name, book.path.name})
+        directory = self.root / "restored"
+        result = self.command("restore", str(self.mac_folder / last["archive"]), "--into", str(directory))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        restored = ledger.CostLedger(directory)
+        self.assertEqual(restored.read_snapshot(), book.read_snapshot())
+        self.assertEqual([row.attempt for row in restored.read_open_gate_evidence().gate_reservations], ["pending"])
+        self.assertEqual(restored.read_gate_booking("closed"), book.read_gate_booking("closed"))
+        with closing(sqlite3.connect(directory / name)) as saved:
+            self.assertEqual(saved.execute("SELECT attempt FROM bookings ORDER BY booking_number").fetchall(),
+                             [("closed",), ("pending",)])
+
+        incomplete = self.root / "incomplete.tar.gz"
+        with tarfile.open(incomplete, "w:gz") as bundle:
+            bundle.add(book.path, arcname=book.path.name)
+        self.write_checksum(incomplete)
+        missing_history = self.root / "missing-history"
+        result = self.command("restore", str(incomplete), "--into", str(missing_history))
+        self.assertIn("the gate ledger and history do not match", result.stderr)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(missing_history.exists())
 
     def test_second_run_is_unchanged_and_status_lists_last_copy(self) -> None:
         # The empty status starts the script itself, so the command line start keeps its test.

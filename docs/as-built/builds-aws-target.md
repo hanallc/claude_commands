@@ -702,7 +702,11 @@ The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and
 `CostLedger.migrate_gate_start_copy` reads a legacy ledger and its pricing inputs from a source folder.
 It publishes both files together in a new scratch folder after it checks that the source revision still matches.
 It keeps the original booking facts and uses the saved pricing inputs to calculate the spending totals.
-Admission uses the saved closed charges while the input revision and accounting day match.
+For a migrated ledger, admission reads ended bookings before it takes the lock.
+It adds their charges in the version 2 order to preserve the same Decimal rounding.
+The backup stages the ledger before it takes an SQLite snapshot of the history.
+Backup and restore check that the snapshot contains the ledger's ended bookings.
+Other staged ledgers use grouped closed charges while the input revision and accounting day match.
 It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
 The worker prepares spending before it acquires `cost-ledger.lock` and checks the revision before it replaces the record.
 The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.

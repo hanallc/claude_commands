@@ -1877,6 +1877,34 @@ class LedgerTests(CostFixture):
         self.assertFalse(live.exists())
         self.assertEqual(list(existing.iterdir()), [])
 
+    def test_migration_keeps_the_legacy_monthly_rounding_order(self) -> None:
+        midnight = self.start + 86400
+        now = midnight + 600
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', now, self.start, midnight,
+                                                           Decimal(100), Decimal(0), Decimal(0), ()))
+        request = ledger.GateReservation('request', now, now + 60, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.extend(replace(request, attempt=f'ended-{index}', at=midnight,
+                state=ledger.GateTerminated(midnight + 60, f'i-{index}')) for index in range(2))
+        migrated, grouped, legacy = (self.root / name for name in ('migrated', 'grouped', 'legacy-totals'))
+        ledger.CostLedger.migrate_gate_start_copy(self.state, migrated, self.settings, now)
+        self.book.stage_gate_start(grouped, self.settings, now)
+        for folder in (migrated, grouped):
+            (folder / 'charges').symlink_to(self.state / 'charges')
+            self.assertIsInstance(ledger.CostLedger(folder).reserve_gate(self.settings, request), ledger.GateReserved)
+        self.assertIsInstance(self.book.reserve_gate(self.settings, request), ledger.GateReserved)
+        self.book.stage_gate_start(legacy, self.settings, now)
+
+        def monthly(folder: Path) -> object:
+            document = ledger.mapping(cast(object, json.loads((folder / self.book.path.name).read_text())))
+            return ledger.mapping(document['spending_totals'])['monthly']
+
+        self.assertEqual(monthly(migrated), monthly(legacy))
+        self.assertNotEqual(monthly(grouped), monthly(legacy))
+
     def test_migration_leaves_no_output_if_the_bills_change(self) -> None:
         self.inventory(self.start)
         output = self.root / 'output'
