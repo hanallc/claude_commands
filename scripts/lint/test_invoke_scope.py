@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from dataclasses import dataclass
 from typing import cast
@@ -465,7 +466,8 @@ buildlog_sample_anon "$1" "$2" "$$"
                     shell.kill()
                     _ = shell.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
                 if sampler_pid and self.process_running(sampler_pid):
-                    os.kill(sampler_pid, signal.SIGKILL)
+                    with suppress(ProcessLookupError):
+                        os.kill(sampler_pid, signal.SIGKILL)
                 if shell.stdout is not None:
                     shell.stdout.close()
 

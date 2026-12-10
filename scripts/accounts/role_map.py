@@ -920,16 +920,17 @@ class RecordedAutoMoves:
 
 
 def recorded_auto_moves(path: Path) -> RecordedAutoMoves | UnreadableAutoMoveHistory:
-    """Recorded choices consume their entries even if log removal was interrupted."""
+    """Recover the journal, then read the IDs of recorded auto moves."""
     try:
         worker_names.recover_pending_journal(path, role_history=True)
     except (OSError, ValueError) as error:
         print(f"account moves: anomaly: cannot read recorded auto moves: {error}")
         return UnreadableAutoMoveHistory()
-    return _read_recorded_auto_moves(path)
+    return read_auto_move_history(path)
 
 
-def _read_recorded_auto_moves(path: Path) -> RecordedAutoMoves | UnreadableAutoMoveHistory:
+def read_auto_move_history(path: Path) -> RecordedAutoMoves | UnreadableAutoMoveHistory:
+    """Read the IDs of recorded auto moves from the current journal."""
     try:
         text = path.read_bytes()
         lines = text.splitlines(keepends=True)
@@ -978,7 +979,7 @@ def repair_selected_auto_moves(entries: tuple[AutoMoveTarget, ...], now: datetim
                 recorded = recorded_auto_moves(history)
             else:
                 _recover_locked_role_history(history)
-                recorded = _read_recorded_auto_moves(history)
+                recorded = read_auto_move_history(history)
             if isinstance(recorded, UnreadableAutoMoveHistory):
                 return recorded
             path = groups_file()
