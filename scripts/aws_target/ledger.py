@@ -3918,10 +3918,10 @@ class CostLedger:
     def requires_gate_history(self) -> bool:
         """Identify the ledger format that requires the SQLite history."""
         try:
-            document = cast(object, json.loads(self.path.read_text()))
+            document = mapping(cast(object, json.loads(self.path.read_text())))
         except (FileNotFoundError, ValueError):
             return False
-        return isinstance(document, dict) and mapping(document).get('version') == _GATE_START_VERSION
+        return document.get('version') == _GATE_START_VERSION
 
     def read_open_gate_evidence(self) -> LedgerEvidence:
         """Read the bookings and quota refusals used for placement and cleanup."""
