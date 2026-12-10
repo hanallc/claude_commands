@@ -1223,6 +1223,29 @@ def take_next(*, retry_filing: RetryFiling | None = None) -> str:
     return claim.group_id if claim is not None else ""
 
 
+def approve_daily_limit_use(group_id: str, words: str, approved_by: str) -> None:
+    """Check and record one approved run of a group outside the AWS daily limit (List 2683).
+
+    Only a production in outside_daily_limit_productions of merge_checkpoint.conf can use the words, and the showrunner
+    of the group's production approves each use. The monthly limit still counts the run.
+    """
+    from scripts.lib import conf
+    from scripts.production import merge_group_record
+
+    group = merge_group_record.load(group_id)
+    production = group.pinned.production
+    # With no key, no production can use the words.
+    allowed: tuple[str, ...] = conf.read("merge_checkpoint").value("outside_daily_limit_productions",
+                                                                   lambda value: tuple(value.split()), default=())
+    if production not in allowed:
+        raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} applies only to a merge group of {' or '.join(allowed) or 'no production'}; "
+                      + f"group {group_id} merges into {production}.")
+    if approved_by != production:
+        raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} needs --approved-by {production}: the showrunner of {production} "
+                      + "approves each use.")
+    _ = group.record_daily_limit_use(" ".join(words.split()), approved_by)
+
+
 def run_claim(group_id: str, *, inherited_merge_fd: int | None = None, daily_limit_words: str = "") -> int:
     """Run the saved group, including after the runner reloads its code."""
     from scripts.production import checkpoint_gate, merge_checkpoint, merge_group_record
@@ -1354,6 +1377,8 @@ def parser() -> argparse.ArgumentParser:
         if name == "run-group":
             _ = subcommand.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
                                         help="nate's words that put the merge tests of the group outside the daily limit")
+            _ = subcommand.add_argument("--approved-by", default="",
+                                        help="the showrunner of the group's production, who approves this use")
     _ = commands.add_parser("list", help="print the line")
     return root
 
@@ -1407,6 +1432,8 @@ def main(argv: list[str] | None = None) -> int:
             case "resume-group":
                 resume_group(args.group_id)
             case "run-group":
+                if args.daily_limit_words.strip():
+                    approve_daily_limit_use(args.group_id, args.daily_limit_words, args.approved_by or "")
                 return run_claim(args.group_id, daily_limit_words=args.daily_limit_words)
             case _:
                 print(listing())

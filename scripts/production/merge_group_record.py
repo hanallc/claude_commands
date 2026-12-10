@@ -177,6 +177,14 @@ class ReturnEntry:
 
 
 @dataclass(frozen=True)
+class DailyLimitUse:
+    """One approved run of the group outside the AWS daily limit (List 2683)."""
+    words: str
+    approved_by: str
+    time: str
+
+
+@dataclass(frozen=True)
 class Counts:
     changes: int
     active: int
@@ -305,6 +313,7 @@ class GroupRecord:
     contains: dict[str, frozenset[str]] | None = None
     conflicts: tuple[bisect.MergeConflict, ...] = ()
     scope: frozenset[str] = frozenset()
+    daily_limit_uses: tuple[DailyLimitUse, ...] = ()
     returns: tuple[ReturnEntry, ...] = ()
     active: tuple[Row, ...] = ()
     upstream_commit: str = ""
@@ -711,6 +720,11 @@ class GroupRecord:
                         if member.outcome is bisect.Outcome.PENDING else member for member in self.members)
         return replace(self, members=members)
 
+    def record_daily_limit_use(self, words: str, approved_by: str) -> GroupRecord:
+        """Save the words and the approver of a run outside the daily limit before the run starts."""
+        use = DailyLimitUse(words, approved_by, datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        return self._save(lambda current: replace(current, daily_limit_uses=(*current.daily_limit_uses, use)))
+
     def update_member_inputs(self, inputs: Mapping[Row, tuple[str, str]]) -> GroupRecord:
         """Save new invocations and item references for pending rows."""
         return self._save(lambda current: current._with_member_inputs(inputs))
@@ -1006,6 +1020,12 @@ class _ReturnJSON(TypedDict):
     inputs: NotRequired[_IntentInputsJSON | None]
 
 
+class _DailyLimitUseJSON(TypedDict):
+    words: str
+    approved_by: str
+    time: str
+
+
 class _IntentInputsJSON(TypedDict):
     main: str
     rows: list[tuple[str, str, str]]
@@ -1040,6 +1060,7 @@ class _GroupJSON(TypedDict):
     contains: dict[str, list[str]] | None
     conflicts: list[_ConflictJSON]
     scope: list[str]
+    daily_limit_uses: NotRequired[list[_DailyLimitUseJSON]]
     returns: list[_ReturnJSON]
     active: list[tuple[str, str, str]]
 
@@ -1169,6 +1190,7 @@ def _read(path: Path) -> GroupRecord:
         conflicts=tuple(bisect.MergeConflict(conflict["base_commit"], tuple(conflict["row_commits"]), conflict["row"])
                         for conflict in data["conflicts"]),
         scope=frozenset(data["scope"]),
+        daily_limit_uses=tuple(DailyLimitUse(**use) for use in data.get("daily_limit_uses", [])),
         returns=tuple(_return_entry(entry) for entry in data["returns"]),
         active=tuple(Row(*row) for row in data["active"]),
         upstream_commit=data.get("upstream_commit", ""),

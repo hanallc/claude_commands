@@ -92,7 +92,8 @@ Use its group ID to resume an interrupted claim or retry a failure receipt.
 Recovery reads the saved members of old groups.
 Call `land_queue.py claim-group` if there is no group to recover.
 Dispatch `land_queue.py run-group <id>` for the recovered or new group through the merge worker.
-When nate put the merge runs outside the AWS daily limit, add `--outside-daily-limit "<his words>"` to `run-group`.
+When nate put the merge runs outside the AWS daily limit, add `--outside-daily-limit "<his words>" --approved-by <production>` to `run-group`.
+The showrunner of that production approves each use. The monthly limit still counts the run.
 </MergeQueue>
 
 ## Worker dispatch
