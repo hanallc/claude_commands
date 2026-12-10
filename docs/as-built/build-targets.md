@@ -156,10 +156,14 @@ The Mac maintenance block remains available through `/build:mac block` and `/bui
 SSH holds use the same holder files and release cycles in `~/.local/state/build-hold-targets/<target>/`.
 The queue reads each hold before placement and checks it again under the release lock before it grants launch permission.
 A pinned step waits at its queue position. A step with more options can use an available target.
-For SSH targets, the enforcer reads the controller and its process identity from the saved placement records.
-Clear signals controllers for work on that target and for requests that can only use that target.
-Drain keeps controllers that already have launch permission for the target.
-The controller runs the provider's normal cancellation and cleanup when it receives TERM.
+For SSH targets, the enforcer reads the launch holder of each started step from the saved placement records.
+A queued step needs no stop: the queue gives it no launch permission while the target is held.
+Clear stops a Mac step that `verify.sh` runs through `offload.py` alone. The run asks the queue for the step again after the release.
+The `mac-linux` launch holder is the gate process itself, so clear stops the whole gate. A direct `offload.py` call also stops as a whole.
+A run that stops as a whole gets the restart notice, as on natedev.
+The runner runs the provider's normal cancellation and cleanup when it receives TERM.
+The enforcer waits `TERM_GRACE_SECONDS` plus `leftover_timeout_s` for the exit, then sends one KILL.
+Drain keeps the run of each started step by `BUILDLOG_RUN`, as on natedev, so each later `verify.sh` call of the run passes.
 
 `clear` stops existing queued gates and running builds outside the hold's allow rules.
 `drain` keeps existing runs that work until they finish, also between their steps; a run that only waits waits for the release.
@@ -337,7 +341,7 @@ The runner, the claim and the block are covered in [mac-test-offload.md](mac-tes
 
 | Command | Script | Role |
 | --- | --- | --- |
-| `/build:hold` | `build_hold.py` | Clear or drain a named target with Nate's verified words. Release a named target, check for quiet, or show natedev holds. |
+| `/build:hold` | `build_hold.py` | Clear or drain a named target with Nate's verified words. Release a named target or check for quiet. `/build:status` shows the holds by target. |
 | `/build:mac` | `mac_test.py` | Block a target with Nate's verified words. Unblock the target, settle and show its state, or audit Mac packages. |
 | `/build:status` | `build_targets.py status [--probe]` | Reads each target's state and kept claims. Shows the holder's showrunner and unit when its session is known. |
 | `/build:bump <selector>`, `/build:bump clear [unit]` | `build_queue.py` | Saves a unit priority change with the user's words. A bare command prints usage and the Builds page link. |

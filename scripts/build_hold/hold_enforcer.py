@@ -21,6 +21,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -113,24 +114,17 @@ def admitted_processes() -> frozenset[build_hold.ProcessIdentity]:
 TERM_GRACE_SECONDS = 2
 
 
-@dataclass(frozen=True)
-class RemoteStep:
-    """A started step on a held target: the local runner of the step and the run that owns it."""
-    runner: build_hold.ProcessIdentity
-    run: build_hold.ProcessIdentity
-
-
-def remote_steps(target: str) -> tuple[RemoteStep, ...]:
-    """Read each started step on the target that a local runner controls.
+def remote_runners(target: str) -> frozenset[build_hold.ProcessIdentity]:
+    """Read the local runner of each started step on the target.
 
     A queued step needs no stop: the queue gives it no launch permission while the target is held.
     """
     try:
         state = admission_service.read_state(store.root() / "admission")
     except FileNotFoundError:
-        return ()
+        return frozenset()
     host = store.host_name()
-    steps: list[RemoteStep] = []
+    runners: set[build_hold.ProcessIdentity] = set()
     for key in state.current_assignments.values():
         saved = state.assignments.get(key)
         if saved is None:
@@ -143,13 +137,51 @@ def remote_steps(target: str) -> tuple[RemoteStep, ...]:
                 or not isinstance(saved.permission, placement.PermissionConsumed)
                 or not isinstance(runner, placement.ClaimHolderIdentity) or runner.host != host):
             continue
-        steps.append(RemoteStep(build_hold.ProcessIdentity(runner.pid, runner.start_time),
-                                build_hold.ProcessIdentity(assignment.owner.pid, assignment.owner.start_time)))
-    return tuple(steps)
+        runners.add(build_hold.ProcessIdentity(runner.pid, runner.start_time))
+    return frozenset(runners)
 
 
-def remote_runners(target: str) -> frozenset[build_hold.ProcessIdentity]:
-    return frozenset(step.runner for step in remote_steps(target))
+def step_runs_again(process: build_hold.AuditProcess, processes: Mapping[int, build_hold.AuditProcess]) -> bool:
+    """Tell if the stopped runner is an offload.py step under a verify.sh call that asks for the step again.
+
+    The Mac Linux holder is the gate process itself, and a direct offload.py call has no verify.sh call above it:
+    a stop ends the whole run.
+    """
+    target = python_target(process.argv[1:]) if process.argv and Path(process.argv[0]).name.startswith("python") else ()
+    return (bool(target) and Path(target[0]).name == "offload.py"
+            and any(verify_arguments(parent.argv) for parent in build_hold.audit_ancestors(process, processes)))
+
+
+def kept_remote_runs(target: str, processes: Mapping[int, build_hold.AuditProcess]) -> tuple[build_hold.ProcessIdentity, ...]:
+    """Keep the run of each started step on the target, as natedev does.
+
+    BUILDLOG_RUN names the run. A step with no recorded run keeps its outermost gate, or its runner.
+    """
+    kept: list[build_hold.ProcessIdentity] = []
+    for runner in sorted(remote_runners(target), key=lambda identity: identity.pid):
+        process = processes.get(runner.pid)
+        if process is None or process.identity != runner:
+            continue
+        lineage = (process, *build_hold.audit_ancestors(process, processes))
+        runs = recorded_runs({runner}, processes)
+        gates = [item.identity for item in lineage if is_outermost_gate(item, build_hold.audit_ancestors(item, processes))]
+        kept.extend(runs or gates or (runner,))
+    return tuple(dict.fromkeys(kept))
+
+
+def stop_step_runner(identity: build_hold.ProcessIdentity, proc_root: Path, *,
+                     signal_process: Callable[[int, int], None] = os.kill,
+                     clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> None:
+    """Send TERM to a step runner and confirm its exit; a runner that ignores TERM gets one KILL.
+
+    The KILL ends the stop, so the enforcer does not send TERM again on its next pass.
+    """
+    signal_process(identity.pid, signal.SIGTERM)
+    if runner_ended(identity, proc_root, clock=clock, sleep=sleep):
+        return
+    if build_hold.process_start_time(identity.pid, proc_root) == identity.start_time:
+        with suppress(ProcessLookupError):
+            signal_process(identity.pid, signal.SIGKILL)
 
 
 def runner_ended(identity: build_hold.ProcessIdentity, proc_root: Path, *,
@@ -379,11 +411,10 @@ def drain_identities(
     The drain keeps the run and the outermost working process of its step.
     A gate that only waits under no taken run is not kept: it waits for the release like new work.
     """
-    if target := hold_target():
-        # Keep the run, not only its step runner: the next step of a kept run asks as the run.
-        return tuple(dict.fromkeys(step.run for step in remote_steps(target)
-                                   if build_hold.process_start_time(step.run.pid, proc_root) == step.run.start_time))
     processes = build_hold.read_audit_processes(proc_root, build_hold.DRAIN_BUILD_AUDIT)
+    if target := hold_target():
+        # Keep the run, not only its step runner: each later verify.sh call of a kept run passes the hold.
+        return kept_remote_runs(target, processes)
     admission: admission_service.ServiceState | AdmissionUnreadable
     try:
         admission = admission_state()
@@ -637,19 +668,23 @@ def stop_waiting_run(
     ancestors = build_hold.audit_ancestors(process, processes)
     recipients = notice_recipients(run.owner, build_hold.run_agent(process, ancestors))
     entry = restart_entry(detached, process, (process, *ancestors), recipients, proc_root)
-    if hold_target():
+    target = hold_target()
+    step_only = bool(target) and step_runs_again(process, processes)
+    if step_only:
         # The run asks the queue for the step again and waits for the release, so it needs no restart notice.
         entry, recipients = NO_RUN_NOTICE, ()
     elif isinstance(detached, DetachedRun) and isinstance(entry, dict):
         recipients = (entry["session_id"],)
 
     def stop(request_id: str) -> bool:
-        if target := hold_target():
+        if target and identity not in remote_runners(target):
+            return False
+        if step_only:
             # Stop only the step runner on the held target; the run and its steps on other machines go on.
-            if identity not in remote_runners(target) or not gate_is_current():
+            if not gate_is_current():
                 return False
-            signal_process(identity.pid, signal.SIGTERM)
-            return runner_ended(identity, proc_root)
+            stop_step_runner(identity, proc_root, signal_process=signal_process)
+            return True
         if isinstance(detached, DetachedRun):
             supervised = detached
             return detached_runs.stop_command(
@@ -664,7 +699,7 @@ def stop_waiting_run(
     if not stop_with_restart_notice(build, holder, proc_root, identity, entry, recipients, stop,
                                     build_hold.register_wait, runner_record=runner_record):
         return RunIdentityChanged(run)
-    if isinstance(detached, NoDetachedRun) and not hold_target():
+    if isinstance(detached, NoDetachedRun) and not step_only:
         for item in processes.values():
             if (process in build_hold.audit_ancestors(item, processes)
                     and not isinstance(keeping_holder(item, build_hold.audit_ancestors(item, processes),

@@ -2106,9 +2106,11 @@ The shared `default_target=natedev` key selects the target when the word is abse
 natedev and each configured SSH target (for example `mac` and `mac-linux`) support these commands.
 Each target keeps its own holder, release and enforcer records.
 An unknown name, AWS, or `all` returns exit 2 with `build_hold: unknown hold target <name>; valid targets: ...` and changes no target.
-A clear on an SSH target stops only the step that runs on that target. The run and its steps on natedev and AWS go on.
+A clear on an SSH target stops a Mac step that `verify.sh` runs through `offload.py` alone. The run and its steps on natedev and AWS go on.
 The run asks the queue for the stopped step again, and the step waits until the release.
-A drain on an SSH target keeps each run that has a started step there. All steps of a kept run finish, as on natedev.
+On `mac-linux`, the gate process holds the launch, so a clear stops the whole gate. A direct `offload.py` call also stops as a whole. Both get the restart notice.
+A runner that ignores TERM gets one KILL after `TERM_GRACE_SECONDS` plus `leftover_timeout_s`.
+A drain on an SSH target keeps the run of each started step there, by `BUILDLOG_RUN`. All steps and `verify.sh` calls of a kept run finish, as on natedev.
 The queue never waits for the release lock when it gives a launch permission. A busy lock answers `build hold changing`, and the runner asks again.
 Use `/build:mac block <why>` and `/build:mac unblock` for a Mac maintenance block.
 

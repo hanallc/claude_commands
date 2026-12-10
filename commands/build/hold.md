@@ -23,8 +23,12 @@ Repeated calls add checked PID and start-time pairs to the same keep list.
 The command stops existing queued gates and running work outside the allow rules.
 It keeps the sole holder's work, explicit keep entries and their children, user terminal work, and shared sccache work.
 On natedev, live Mac or AWS claims keep their runs.
-On an SSH target, clear stops only the step that runs on that target. It sends TERM to the local step runner and confirms that the runner exited.
+On an SSH target, clear stops the work that holds the launch on that target.
+A Mac step that `verify.sh` runs through `offload.py` stops alone. The enforcer sends TERM to the local step runner and confirms that the runner exited.
 The run and its steps on natedev and AWS go on. The stopped step waits for the release and then runs again.
+On `mac-linux`, the gate process holds the launch, so clear stops the whole gate. A direct `offload.py` call also stops as a whole.
+A run that stops as a whole gets the restart notice, as on natedev.
+A runner that ignores TERM gets one KILL after the cleanup wait (`TERM_GRACE_SECONDS` plus `leftover_timeout_s` in `mac_test.conf`).
 A queued step for that target needs no stop: it waits for the release.
 Unreadable work records delay enforcement.
 The release notifies stopped sessions.
@@ -40,7 +44,8 @@ Other CI requests stay queued until release.
 
 On natedev, the command keeps CI workers, builds that the enforcer could stop, and outermost gates that hold work.
 A gate holds work when it has a cargo child, an admission reservation, a live Mac or AWS claim, or a remote waiter.
-On an SSH target, the command keeps each run that has a started step on that target. Every step of a kept run finishes, as on natedev.
+On an SSH target, the command keeps the run of each started step on that target. `BUILDLOG_RUN` names the run, as on natedev.
+Every `verify.sh` call and step of a kept run finishes. A step with no recorded run keeps its outermost gate.
 The command publishes the hold and repeats discovery before it starts the enforcer.
 The second discovery adds only processes whose boot-relative start ticks do not exceed the publication bound.
 A concurrent release ends the command without restoring the hold.
