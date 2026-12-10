@@ -6,7 +6,7 @@ import os
 import subprocess
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
@@ -14,6 +14,14 @@ from unittest import mock
 from scripts.production import change_review, delivery_store, merge_records, showrunners, staff, the_list
 from scripts.production.merge_records import DeliveryKind, MergeRecordRefused
 
+
+class _FixedClock(datetime):
+    """A clock that reads one moment each time, so two plans of the same delivery give the same record."""
+
+    @classmethod
+    @override
+    def now(cls, tz: tzinfo | None = None) -> datetime:
+        return datetime(2026, 12, 10, 3, 52, 19, tzinfo=tz or UTC)
 
 class _Listed(dict[str, object]):
     """A List that holds every item except the absent ones."""
@@ -145,6 +153,8 @@ class MergeRecordTests(unittest.TestCase):
         _ = self.git("merge", "-q", "--no-ff", "-m", f"Merge alpha phase l12 ({fast[:7]}) into main", fast)
         merge = self.git("rev-parse", "HEAD")
         plain = self.commit("plain.txt", "plain work")
+        # One clock for the rehearsal and the write: a second boundary between them changes no record (load red 12-10).
+        _ = cast(object, self.enterContext(mock.patch.object(merge_records, "datetime", _FixedClock)))
         rehearsal = merge_records.backfill(self.repo, "2000-01-01", write=False, branch="main")
         self.assertEqual(merge_records.records(), [])
         by_commit = {row.delivery.commit: row for row in rehearsal}
