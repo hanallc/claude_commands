@@ -423,7 +423,7 @@ class ListPageDeliveryTests(ListPageFixture):
         _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo_seconds}\n")
         reviews: list[investigation.Investigation] = []
         for number in (1, 2):
-            review = investigation.file(OWNER.id, f"Find the cause {number}", "Read the failed check.",
+            review = investigation.write_record(OWNER.id, f"Find the cause {number}", "Read the failed check.",
                                          waiting_why="Work continues.")
             item = self.add(f"Read linked answer {number}", number=number)
             key = review_items.investigation_record_key(review)
@@ -658,7 +658,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         root = self.root / "reviews"
         for kind in the_list.ReportKind:
             with self.subTest(kind=kind):
-                native = investigation.file(OWNER.id, "Check the menu", "The menu hides half the choices.",
+                native = investigation.write_record(OWNER.id, "Check the menu", "The menu hides half the choices.",
                                             waiting_why="sdlc checks the menu.")
                 report = the_list.ListReport(kind, review_items.investigation_record_key(native), native.question)
                 destination = the_list.file_report(MORTY.id, report, native.title, owner=OWNER.id, producer=DWIGHT.id,
@@ -756,7 +756,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         words = "The menu still hides the last choice."
         for scenario in ("both pending", "owner pending", "owner failed", "owner failed and alerted"):
             with self.subTest(scenario=scenario):
-                native = investigation.file(OWNER.id, "Check the menu", words, waiting_why="sdlc checks the menu.")
+                native = investigation.write_record(OWNER.id, "Check the menu", words, waiting_why="sdlc checks the menu.")
                 report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native), words)
                 destination = the_list.file_report(MORTY.id, report, native.title, owner=OWNER.id, producer=DWIGHT.id,
                                                    unit="", source="nate")

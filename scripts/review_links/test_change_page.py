@@ -728,7 +728,7 @@ class ChangePageTests(unittest.TestCase):
     def test_native_review_replies_release_the_delivery_lock_and_recheck_the_question(self) -> None:
         from scripts.production import investigation
 
-        report = investigation.file(self.unit.id, "Why did it stop?", "Find the cause.",
+        report = investigation.write_record(self.unit.id, "Why did it stop?", "Find the cause.",
                                     waiting_why="The owner must find the cause.")
         keys = (self.file_user_question(), f"investigation/{report.owner}/{report.id}")
         status = change_page.DeliveryStatus(self.root)

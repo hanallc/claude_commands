@@ -4224,8 +4224,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(the_list.original_question_link(the_list.load(MORTY.id, item.id)), key)
 
     def test_review_links_keep_order_history_and_repeat_without_writes(self) -> None:
-        first = investigation.file(OWNER.id, "First review", "Read the first result.", waiting_why='The owner must complete the investigation.')
-        second = investigation.file(OWNER.id, "Second review", "Read the second result.", waiting_why='The owner must complete the investigation.')
+        first = investigation.write_record(OWNER.id, "First review", "Read the first result.", waiting_why='The owner must complete the investigation.')
+        second = investigation.write_record(OWNER.id, "Second review", "Read the second result.", waiting_why='The owner must complete the investigation.')
         identities = (f"{OWNER.name}/{first.id}", f"{OWNER.name}/{second.id}")
         keys = tuple(f"investigation/{OWNER.id}/{review.id}" for review in (first, second))
         item = self.add()
@@ -4518,7 +4518,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         rows = tuple(replace(row, doc=staff.LiveDoc(local_machine(), folder)) if row.id == MORTY.id
                      else row for row in members.rows)
         _ = staff.record_path().write_text(replace(members, rows=rows).encode())
-        report = investigation.file(OWNER.id, "Read the result", "Check the result.", waiting_why="Check the result.")
+        report = investigation.write_record(OWNER.id, "Read the result", "Check the result.", waiting_why="Check the result.")
         item = self.add()
         with (patch.object(change_review, "lists_directory", return_value=self.root),
               self.assertNoLogs(review_items.__name__, level="WARNING")):
@@ -5083,7 +5083,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(len(the_list.load(MORTY.id, item.id).asks), 1)
 
     def test_review_commands_resolve_keys_and_refuse_ambiguous_shown_ids(self) -> None:
-        _ = investigation.file(OWNER.id, "First review", "Read the result.", waiting_why='The owner must complete the investigation.')
+        _ = investigation.write_record(OWNER.id, "First review", "Read the result.", waiting_why='The owner must complete the investigation.')
         first = review_items.investigation_items(staff.snapshot())[0]
         second = replace(first, key="proposal/other/I1", type=review_items.ReviewType.PROPOSAL,
                          source=review_items.ProposalLedgerSource(self.root / "proposals.md"))
@@ -5133,7 +5133,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                          the_list.ReviewLinksChanged("Unlinked reviews", (third.key, second.key, first.key)))
 
     def test_review_options_keep_shown_ids_separate_from_exact_keys(self) -> None:
-        _ = investigation.file(OWNER.id, "Review the result", "Read the result.", waiting_why='The owner must complete the investigation.')
+        _ = investigation.write_record(OWNER.id, "Review the result", "Read the result.", waiting_why='The owner must complete the investigation.')
         base = review_items.investigation_items(staff.snapshot())[0]
         first = replace(base, id="natedev/C1", key="natedev/C1")
         second = replace(base, id=first.id, key="hanadocs/C1", type=review_items.ReviewType.PROPOSAL,
@@ -7392,7 +7392,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                   patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / case)})):
                 config = self.list_config.with_name("console.conf")
                 _ = config.write_text(f"page.list.owner={MORTY.id}\n")
-                native = investigation.file(RUNNER.id, "Check the report", "Keep the report.",
+                native = investigation.write_record(RUNNER.id, "Check the report", "Keep the report.",
                                             waiting_why="The owner checks the report.")
                 source = investigation.review_record_path(native.owner, native.id)
                 evidence = f"investigation/{native.owner}/{native.id}"
@@ -7504,7 +7504,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(the_list.load(MORTY.id, foreign_item.id), foreign_item)
 
     def test_shared_records_preserve_investigation_format_and_separate_folders(self) -> None:
-        investigation_item = investigation.file(MORTY.id, "Find the cause", "Why?\n\n## Answer\n\nKeep this text.", waiting_why='The owner must complete the investigation.')
+        investigation_item = investigation.write_record(MORTY.id, "Find the cause", "Why?\n\n## Answer\n\nKeep this text.", waiting_why='The owner must complete the investigation.')
         item = self.add()
         self.assertEqual((investigation_item.id, item.id), ("I1", "L1"))
         self.assertEqual(the_list.load(MORTY.id, item.id), item)

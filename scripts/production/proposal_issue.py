@@ -24,6 +24,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import cached_property
+from importlib import import_module
 from itertools import chain
 from pathlib import Path
 from typing import cast
@@ -509,6 +510,12 @@ def number(paths: list[Path], today: date) -> list[str]:
         return lines
 
 
+def _file_list_report(path: Path, members: staff.StaffSnapshot, owner: staff.StaffId) -> None:
+    file_report = cast(Callable[[Path, staff.StaffSnapshot, staff.StaffId], object],
+                       import_module("scripts.review_links.decision_items").file_proposal)
+    _ = file_report(path, members, owner)
+
+
 def publish_numbered_draft(path: Path, draft_file: Path, today: date) -> str:
     """Review a private draft and publish it with a proposal number."""
     path = path.parent.resolve() / path.name
@@ -517,17 +524,26 @@ def publish_numbered_draft(path: Path, draft_file: Path, today: date) -> str:
         raise Refusal("The draft must be an unnumbered proposal.")
     _review_numbering_body(path, body)
 
-    with _folder_lock(path.parent), issue_lock(path):
-        if path.exists() or path.is_symlink():
-            raise FileExistsError(f"The proposal already exists: {path}")
-        with proposal_numbers() as numbers:
+    with _folder_lock(path.parent):
+        with issue_lock(path), proposal_numbers() as numbers:
             issue, text, _ = _numbering_input(path, draft_file)
             if text != selected_text:
                 raise Refusal(f"{path}: the reviewed proposal draft changed.")
-            write = _numbered_proposal(issue, text, numbers.next_id(path.parent), today, new_record=True)
-            with numbers.write(write.path, write.identity, write.owner, new_record=True):
-                _require_moved(write.path, write.text)
-                record_store.create_record_text(write.path, write.text)
+            if path.exists() or path.is_symlink():
+                current, current_text, _ = _numbering_input(path, path)
+                identity = current.value(NUMBER_FIELD)
+                if path.is_symlink() or not NUMBER.fullmatch(identity):
+                    raise FileExistsError(f"The proposal already exists: {path}")
+                write = _numbered_proposal(issue, text, identity, today, new_record=True)
+                fields = ("date_modified", REVIEW_LOG_FIELD)
+                if remove_fields(current_text, fields, path)[0] != remove_fields(write.text, fields, path)[0]:
+                    raise FileExistsError(f"The proposal already exists: {path}")
+            else:
+                write = _numbered_proposal(issue, text, numbers.next_id(path.parent), today, new_record=True)
+                with numbers.write(write.path, write.identity, write.owner, new_record=True):
+                    _require_moved(write.path, write.text)
+                    record_store.create_record_text(write.path, write.text)
+        _file_list_report(path, staff.snapshot(), write.owner)
     console_text.clear_refusal(console_text.key_for_identity("proposal", str(path)))
     return f"number {path.name}: {write.identity}"
 
@@ -1205,7 +1221,8 @@ def create(path: Path, project: str, short: str, proposed_by: str, tags: list[st
             inherited[key] = staff_reference(inherited[key], kind).id
     if result_file is not None and (result_file.exists() or result_file.is_symlink()):
         raise FileExistsError(f"The result file already exists: {result_file}")
-    with _folder_lock(path.parent), proposal_numbers() as numbers:
+    with _folder_lock(path.parent), ExitStack() as allocation:
+        numbers = allocation.enter_context(proposal_numbers())
         members = staff.snapshot()
         if owner is None:
             owner = _proposal_owner(path.parent, proposed_by, members, strict=True)
@@ -1217,8 +1234,9 @@ def create(path: Path, project: str, short: str, proposed_by: str, tags: list[st
         records = tuple(record_store.stored_paths(folders, strict=True))
         stores = DecisionStores(owner, members, strict=True)
         if (existing := _existing_decision(path, keys, records, folders, stores, strict=True)) is not None:
+            allocation.close()
             with _creation_result(result_file, existing):
-                pass
+                _file_list_report(existing, members, owner)
             filed_at(existing)
             return False
         draft = _decision_text(path, template, project, short, proposed_by, tags, keys, count, body, today,
@@ -1229,13 +1247,16 @@ def create(path: Path, project: str, short: str, proposed_by: str, tags: list[st
             destination = _free_proposal_path(path, identity, names)
             text, _ = set_fields(draft, {NUMBER_FIELD: identity, "production_id": owner}, destination)
             try:
-                with (_creation_result(result_file, destination),
-                      numbers.write(destination, identity, owner, new_record=True)):
-                    record_store.create_record_text(destination, text)
+                with _creation_result(result_file, destination):
+                    with numbers.write(destination, identity, owner, new_record=True):
+                        record_store.create_record_text(destination, text)
+                    allocation.close()
+                    _file_list_report(destination, members, owner)
             except record_store.OccupiedRecordPath:
                 if _same_decision(destination, keys, stores, strict=True):
+                    allocation.close()
                     with _creation_result(result_file, destination):
-                        pass
+                        _file_list_report(destination, members, owner)
                     filed_at(destination)
                     return False
                 names.add(destination.name)

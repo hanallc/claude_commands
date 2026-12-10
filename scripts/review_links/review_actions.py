@@ -20,6 +20,7 @@ from scripts.lib import atomic_file, conf
 from scripts.lib.user_zone import user_zone
 from scripts.nightly_review import candidates
 from scripts.production import change_review, change_routing, investigation, proposal_issue, record_store, staff, the_list, update_registration
+from scripts.production.issues import Issue
 from scripts.production.production_doc import Production
 from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
 from scripts.review_links import page_frame, picture_links, question_path, question_record, reply_tokens, review_events
@@ -487,7 +488,7 @@ def resume_efficiency(item: review_items.ReviewItem) -> None:
         index = int(identity[1:])-1
         if index >= len(lines) or lines[index] != source.line:
             raise review_items.ReviewRecordChanged('The efficiency ledger entry changed.')
-        head, separator, result = lines[index].partition(' — ')
+        head, separator, result = review_items.split_efficiency_line(lines[index])
         if result.startswith('deferred'):
             lines[index] = head+separator+re.sub(r'^deferred\b', 'proposed', result, count=1)
             atomic_file.write_text_atomic(source.path, '\n'.join(lines)+'\n')
@@ -808,6 +809,7 @@ def submission_list_receipt(saved: review_submissions.SavedSubmission,
             key = review_items.submission_review_key(saved)
             if isinstance(report, the_list.ListReport):
                 verified = (report.submission_scope == saved.key
+                            and (report.evidence_key == key or report.original_evidence_key == key)
                             and investigation.list_destination_has_submission(destination, saved.key))
             else:
                 verified = (key in item.reviews or key == the_list.original_question_link(item)
@@ -975,6 +977,18 @@ def _ensure_list_filing(saved: review_submissions.SavedSubmission) -> None:
                 except the_list.ListError as error:
                     raise OSError(f"Cannot file {saved.id} on the List: {error}") from error
         return
+    if isinstance(record, Issue) and not isinstance(route, review_submissions.NoListFiling):
+        members = staff.snapshot()
+        if isinstance(route, review_submissions.ListFilingUnavailable):
+            route = review_submissions.retry_list_filing_route(saved, route, members)
+        file_report = cast(Callable[[review_submissions.SavedSubmission, review_submissions.ListFilingRoute,
+                                     staff.StaffSnapshot, Path], investigation.ListDestination],
+                           import_module("scripts.review_links.decision_items").file_sent_proposal)
+        try:
+            _ = file_report(saved, route, members, reservation)
+        except the_list.ListError as error:
+            raise OSError(f"Cannot file {saved.id} on the List: {error}") from error
+        return
     if isinstance(route, review_submissions.NoListFiling):
         if record_store.saved_path_exists(reservation):
             raise OSError(f"Cannot find the reserved List route for {saved.id}.")
@@ -1032,7 +1046,8 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
         if isinstance(stored, change_page.ReviewMessagePage) and stored_request and stored.saved.get('submission_delivered'):
             review_submissions.clear_initial_delivery(address)
             return SubmissionDeliveries(assignee=copy)
-        if (address.kind is new_item_dialog.SubmissionKind.QUESTION
+        if (address.kind is new_item_dialog.SubmissionKind.PROPOSAL
+                or address.kind is new_item_dialog.SubmissionKind.QUESTION
                 and not (stored_request and isinstance(intent, change_page.DeliveryIntent))):
             _ensure_list_filing(saved)
         if not saved.awaiting_reply:

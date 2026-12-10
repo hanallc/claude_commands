@@ -1496,7 +1496,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         _ = the_list.link(MORTY.id, item.id, ("sdlc/C1", "sdlc/C2"), source="morty")
         extra = self.add("Check the linked reviews at short heights", number=112)
         _ = the_list.link(MORTY.id, extra.id, ("sdlc/C3", "sdlc/C4", "sdlc/C5"), source="morty")
-        waiting = investigation.file(OWNER.id, "Check the waiting review", "Check the waiting review",
+        waiting = investigation.write_record(OWNER.id, "Check the waiting review", "Check the waiting review",
                                      waiting_why="The owner checks the error.")
         waiting_key = f"investigation/{waiting.owner}/{waiting.id}"
         waiting_item = self.add("Check the linked reviews that are waiting", number=113)
@@ -1598,8 +1598,9 @@ async function inspect(){
  const waitingTop=waitingRow.getBoundingClientRect().top;
  // A phone shows the card full screen, and the List reflows under it at the full width.
  const reflows=matchMedia('(max-width:680px)').matches;
- check(dialog.open && waitingCard.querySelector('[data-key="'+waitingKey+'"][data-state="Waiting"]'),
-  'The summary opens the linked Waiting card.');
+ check(dialog.open && waitingCard.location.pathname==='/console/studio/card' &&
+  waitingCard.querySelector('[data-key="'+waitingKey+'"][data-state="Waiting"]'),
+  'The summary opens the linked Waiting card on Studio.');
  check(heading()==='Item 113 · Check the linked reviews that are waiting',
   'The window heading names the item number and title.');
  check(win.recordIsOpen(waitingRow),'The summary opens its item behind the window.');
@@ -1741,8 +1742,8 @@ async function inspect(){
   await new Promise(resolve=>reviewFrame.addEventListener('load',resolve,{once:true}));
   await animationFrames(window);
   const entries=JSON.parse(reviewFrame.contentDocument.querySelector('[data-review-index]').textContent).r;
-  check(entries.some(entry=>entry[0]===waitingKey) && entries.every(entry=>entry[0]!=='sdlc/C2'),
-   'The Review index includes the Waiting card and excludes the Done card.');
+  check(entries.every(entry=>entry[0]!==waitingKey && entry[0]!=='sdlc/C2'),
+   'The Review index excludes the Waiting investigation and the Done change.');
   check(listFrame.hidden && !dialog.open,'Changing the console page closes an idle card.');
   document.querySelector('.nav-entry[data-page="studio"]').click();
   await animationFrames(win);

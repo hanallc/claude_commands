@@ -180,7 +180,7 @@ class TidyWrappedTests(unittest.TestCase):
         closed = review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.BUG, child.id, 2))
         self.assertTrue(review_submissions.answer(closed.key, "Fixed", closed.reply_token))
         _ = investigation.mark_read(child.id, closed.id)
-        native = investigation.file(child.id, "Native report", "Keep the unit filing in its native store.",
+        native = investigation.write_record(child.id, "Native report", "Keep the unit filing in its native store.",
                                     waiting_why="Check the report")
         originals = {item.key: item.path.read_bytes() for item in saved}
 
@@ -435,7 +435,7 @@ class TidyWrappedTests(unittest.TestCase):
         doc, child, parent = self.review_wrap_fixture()
         request = self.user_request(new_item_dialog.SubmissionKind.BUG, child.id)
         sent = review_submissions.submit(request)
-        other = investigation.file(parent.id, "Parent report", "Keep the parent report.", waiting_why="Check it")
+        other = investigation.write_record(parent.id, "Parent report", "Keep the parent report.", waiting_why="Check it")
         other_path = investigation.folder(parent.id) / f"{other.id}.md"
         occupied = self.write(other_path.with_name(f"{sent.id}.md"),
                               other_path.read_text().replace(f'id: "{other.id}"', f'id: "{sent.id}"', 1))

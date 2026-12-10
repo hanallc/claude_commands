@@ -71,6 +71,7 @@ Denied tonight:
 class CandidatesTests(unittest.TestCase):
     root: Path = Path()
     note: Path = Path()
+    keeper: staff.StaffId = staff.StaffId("")
 
     @override
     def setUp(self) -> None:
@@ -80,11 +81,14 @@ class CandidatesTests(unittest.TestCase):
         self.root = Path(folder.name)
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = fixture_member("showrunner", name="review")
+        self.keeper = fixture_member("producer", name="morty").id
         _ = self.enterContext(mock.patch.object(staff, "caller_identity", return_value=""))
         configuration = self.root / "config"
         configuration.mkdir()
         _ = write_config_fixture(configuration / "nightly_review.conf",
                                  "title_characters=90\nstate_folder=nightly-review\n")
+        _ = write_config_fixture(configuration / "console.conf", f"page.list.owner={self.keeper}\n")
+        _ = write_config_fixture(configuration / "the_list.conf")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         self.note = self.root / "nightly improvement list.md"
         with contextlib.ExitStack() as environment:
@@ -660,13 +664,10 @@ class CandidatesTests(unittest.TestCase):
         unit = fixture_member("unit", name="tests", parent=owner.id)
         unit = staff.update_current_session(unit.current_session, staff.native_id(fixture_runtime_id("review-restarted")))
         worker = fixture_member("worker", name="writer", parent=unit.id)
-        for caller, source, has_staff in (("", "", True), (owner.current_session, "", True),
-                                          (unit.current_session, unit.id, True), (worker.current_session, "", True),
-                                          ("", "", False)):
-            with (self.subTest(caller=caller, has_staff=has_staff),
+        for caller, source in (("", ""), (owner.current_session, ""),
+                               (unit.current_session, unit.id), (worker.current_session, "")):
+            with (self.subTest(caller=caller),
                   mock.patch.object(staff, "caller_identity", return_value=caller)):
-                if not has_staff:
-                    (self.root / "staff.json").unlink()
                 _ = (self.root / "ledger.md").write_text("- 2026-10-11 config: Earlier — proposed\n", encoding="utf-8")
                 expected = [line.replace(" — proposed", f" [by: {source}] — proposed")
                             if source else line for line in untagged]
@@ -677,6 +678,13 @@ class CandidatesTests(unittest.TestCase):
                 self.assertEqual([each.title for each in candidates.ranked(ledger)][:2],
                                  ["Run the GPU tests 8 at a time", "The reload tests share one port"])
                 self.assertEqual(self.run_main(["record", str(report)]), (0, "nothing new to record\n", ""))
+
+        rows = the_list.records(self.keeper)
+        self.assertEqual(len(rows), len(untagged))
+        for row in rows:
+            assert isinstance(row.report, the_list.ListReport)
+            self.assertIs(row.report.kind, the_list.ReportKind.EFFICIENCY)
+            self.assertIn(the_list.Tag("efficiency"), row.tags)
 
     def test_record_keeps_a_line_whose_outcome_was_already_written(self) -> None:
         night = self.root / "2026-10-12"

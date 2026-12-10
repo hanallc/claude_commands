@@ -2046,6 +2046,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         content = owned_document(page, "review")
                         prepared = snapshot.page_gzip if page is snapshot.page and content is page else b""
                         cache_gzip = True
+            except review_page.OpenStudioReport as target:
+                location = target.url
             except (OSError, ValueError) as error:
                 print(f"review-links review: {error}", file=sys.stderr)
                 status = 503
@@ -3250,6 +3252,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 details = saved.details
                 edited = isinstance(saved, review_submissions.EditedSubmission)
                 response: dict[str, object] = {"id": saved.id, "key": created.key, "version": created.version}
+                if not review_page.shows_on_review(created.item):
+                    response["studio_report"] = review_page.studio_report_url(created.item)
                 if isinstance(saved.attachments, review_submissions.UnavailableAttachments):
                     if not valid_token:
                         self.json_response(403, {"code": "stale_token", "error": STALE_NEW_ITEM_TOKEN})
@@ -3289,10 +3293,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         primary.page.saved["owner"] if isinstance(primary, change_page.MessageDelivery)
                         and isinstance(primary.page, change_page.ReviewMessagePage) else saved.owner)
                     record = saved.record
-                    if ((isinstance(record, investigation.Investigation) and record.belongs_on_list) or on_list
+                    if ((isinstance(record, investigation.Investigation) and record.belongs_on_list)
+                            or saved.kind is new_item_dialog.SubmissionKind.PROPOSAL or on_list
                             or isinstance(request, new_item_dialog.NewItemRequest)
                             and request.page_recipient == new_item_dialog.PageRecipient.PRODUCER):
                         response.update(review_actions.submission_list_receipt(saved, created.members))
+                        if saved.kind is new_item_dialog.SubmissionKind.PROPOSAL and "list_url" in response:
+                            response["studio_report"] = response["list_url"]
                 if pending or (main_request is not None and list_page_request
                                and isinstance(screenshot, new_item_dialog.PageScreenshot)):
                     if review_submissions.PAGE_SCREENSHOT not in details.images:
@@ -3516,7 +3523,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 body, version = server.review_cache.studio_inline_body(snapshot, key, item)
             else:
                 body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
-                                            allow_shown_id=allow_shown_id)
+                                            allow_shown_id=allow_shown_id,
+                                            surface=review_page.CardSurface.STUDIO_LINKED)
+        except review_page.OpenStudioReport as target:
+            self.redirect(target.url)
+            return
         except LookupError as error:
             status = 404
             if legacy:
@@ -3586,6 +3597,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         try:
             with server.list_store_access(), server.staff_read_scope():
+                if "report" in fields:
+                    view = (review_page.StudioReportView.LINKED_CARD
+                            if fields.get("view") == [review_page.StudioReportView.LINKED_CARD.value]
+                            else review_page.StudioReportView.PAGE)
+                    try:
+                        report = server.review_cache.get().studio_report(server.root, fields["report"][0], view=view)
+                    except review_page.OpenStudioReport as target:
+                        self.redirect(target.url)
+                    except LookupError:
+                        self.send_error(404)
+                    else:
+                        self.html_response(200, owned_document(report, "studio")
+                                           if view is review_page.StudioReportView.PAGE else report)
+                    return
                 page = (server.studio_cache.read(query) if server.mode is ServerMode.LIVE
                         else server.studio_document(query))
         except (OSError, ValueError) as error:

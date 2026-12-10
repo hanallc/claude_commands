@@ -1970,7 +1970,7 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function listFilingSkipped(data) {
-  // New item receipts have a Review version. A receipt without a List number saved only the Review item.
+  // A receipt with a version and no List number confirms only the record save.
   return typeof data.version === 'string' && (!Number.isInteger(data.list_number) || data.list_number < 1);
  }
 
@@ -2724,19 +2724,30 @@ function bindDraft(dialog, fresh = false) {
   savedItem = item;
   const saved = Boolean(item);
   const scheduled = saved && item.id.startsWith('L');
+  const url = item?.studio_report;
+  const place = typeof url === 'string' && URL.canParse(url, location.origin)
+   ? new URL(url, location.origin) : null;
+  const studio = place?.origin === location.origin && place.pathname === '/console/studio.html';
+  const locationText = studio ? ' in Studio' : missingListRow && !item.attachment_warning ? ' in Review' : '';
   confirmation.textContent = scheduled
    ? ['Saved List item ' + item.id.slice(1) + '.', item.receipt?.replace(/ List item [1-9][0-9]*\.$/, ''),
       ...(item.readback || []), item.notice_warning].filter(Boolean).join('\n')
-   : missingListRow ? 'Saved ' + item.id + ' in Review. No List row was filed.'
-   : saved ? ['Saved ' + item.id + '.', item.attachment_warning].filter(Boolean).join('\n') : '';
-  const url = studioReceiptUrl(item);
-  if (url) {
+   : saved ? ['Saved ' + item.id + locationText + '.' +
+      (missingListRow && locationText ? ' No List row was filed.' : ''), item.attachment_warning]
+      .filter(Boolean).join('\n') : '';
+  const receiptUrl = studioReceiptUrl(item);
+  if (receiptUrl) {
    const text = confirmation.textContent;
    const end = text.indexOf('.');
    const link = node('a', text.slice(0, end + 1));
-   link.href = url;
+   link.href = receiptUrl;
    link.target = '_top';
    confirmation.replaceChildren(link, text.slice(end + 1));
+  } else if (studio) {
+   const link = node('a', 'Open ' + item.id + ' on Studio');
+   link.href = __STUDIO_PLACE__ + encodeURIComponent(place.pathname + place.search + place.hash);
+   link.target = '_top';
+   confirmation.append('\n', link);
   }
   confirmation.hidden = savedControls.hidden = !saved;
   body.hidden = saved && !scheduled;
@@ -3126,7 +3137,7 @@ function bindDraft(dialog, fresh = false) {
   }
   if (saved?.attachment_warning) {
    if (!dialog.open) showDialog();
-   showConfirmation(saved);
+   showConfirmation(saved, {missingListRow: onList && listFilingSkipped(saved)});
    dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
   } else if (saved) {
    releasePageCapture(usedPreview);

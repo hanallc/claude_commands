@@ -18,25 +18,28 @@ except FileNotFoundError:
     pass
 
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from scripts.console_text import check as console_text
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.nightly_review import candidates
-from scripts.production import investigation, proposal_issue, staff, the_list
+from scripts.production import investigation, proposal_issue, proposals_table, record_store, staff, the_list
 from scripts.production import issues
 from scripts.production.issues import Issue
-from scripts.review_links import efficiency_reviews, review_actions, review_items, review_link
+from scripts.review_links import efficiency_reviews, review_actions, review_items, review_link, review_submissions
 from scripts.review_links.review_events import NoMark, ReviewMark
 
-USAGE = "usage: decision_items.py move <efficiency|proposal> [--write]"
+USAGE = ("usage: decision_items.py move <efficiency|proposal> [--write]\n"
+         "       decision_items.py add-improvement <owner-id> <title>")
 
 
 def efficiency_words(line: str) -> str:
     """Name the ledger outcome that closed the line."""
-    return "The efficiency ledger records: " + line.partition(" — ")[2].strip() + "."
+    return "The efficiency ledger records: " + review_items.split_efficiency_line(line)[2].strip() + "."
 
 
 def proposal_words(issue: Issue) -> str:
@@ -89,37 +92,93 @@ class MovePlan:
     close: list[tuple[investigation.ListDestination, str]]
 
 
-def file_item(decision: Decision, item: review_items.ReviewItem, members: staff.StaffSnapshot) -> investigation.ListDestination:
-    """File one record as a List item with its tags, then mark its Review card as moved."""
-    route = the_list.report_route(item.owner, members)
-    expected = the_list.moved_report_candidate(route.keeper, item.key)
-    filed: list[investigation.ListDestination] = []
-
-    def file_current() -> None:
-        report = the_list.ListReport(decision.report, item.key, decision.words(item))
-        destination = the_list.file_report(
-            route.keeper, report, " ".join(item.title.split()),
-            owner=item.owner or the_list.UnassignedOwner.NOT_RECORDED, producer=route.producer,
-            unit=route.unit, source=decision.source)
-        the_list.verify_report_destination(destination, report)
-        filed.append(destination)
-
-    marker = f"moved to List item {expected.number}"
-    if any(event.words == marker for event in item.log):
-        file_current()
+def file_item(decision: Decision, item: review_items.ReviewItem, members: staff.StaffSnapshot, *,
+              filing: review_submissions.ListFilingRoute | None = None,
+              reservation: Path | the_list.NextNumber | investigation.ListDestination = the_list.NextNumber.AVAILABLE,
+              submission_scope: str = "") -> investigation.ListDestination:
+    """File one report and confirm its List destination before saving the move marker."""
+    if filing is None:
+        route = the_list.report_route(item.owner, members)
+        owner = item.owner or the_list.UnassignedOwner.NOT_RECORDED
+        source = decision.source
     else:
-        review_actions.record_action(item, marker, check=file_current)
-    destination = filed[-1]
+        route = the_list.ReportRoute(filing["keeper"], filing["producer"], filing["unit"])
+        owner = filing["owner"]
+        source = filing["source"]
+    report = the_list.ListReport(decision.report, item.key, decision.words(item), submission_scope)
+    destination = the_list.file_report(route.keeper, report, " ".join(item.title.split()),
+                                       owner=owner, producer=route.producer, unit=route.unit,
+                                       source=source, reservation=reservation)
+    the_list.verify_report_destination(destination, report)
+    marker = f"moved to List item {destination.number}"
+    current_marker = next((event.words for event in reversed(item.log) if review_items.list_move_event(event)), "")
+    if current_marker != marker:
+        review_actions.record_action(item, marker)
     identity = f"L{destination.number}"
-    if destination.number != expected.number:
-        raise the_list.ListError(f"{item.id} moved to {identity}, not L{expected.number}. Run the move again.")
     saved = the_list.load(destination.keeper, identity)
     for tag in decision.tags:
         if tag not in saved.tags:
-            saved = the_list.add_tag(destination.keeper, identity, tag, source=decision.source)
-    if item.state is review_items.ReviewState.DONE and saved.state is not the_list.ItemState.CLOSED:
-        _ = the_list.close(destination.keeper, identity, closing_words(item), source=decision.source)
+            saved = the_list.add_tag(destination.keeper, identity, tag, source=source)
+    if (item.state is review_items.ReviewState.DONE and saved.state is not the_list.ItemState.CLOSED
+            and not approved(item)):
+        _ = the_list.close(destination.keeper, identity, closing_words(item), source=source)
     return destination
+
+
+def file_proposal(path: Path, members: staff.StaffSnapshot, owner: staff.StaffId) -> investigation.ListDestination:
+    """File the List row for a saved proposal issue."""
+    issue = Issue(review_items.proposal_path(path), issues.frontmatter(path))
+    item = review_items.issue_item(issue, owner, members, zone=user_zone())
+    return file_item(DECISIONS["proposal"], item, members)
+
+
+def file_sent_proposal(saved: review_submissions.SavedSubmission, route: review_submissions.ListFilingRoute,
+                       members: staff.StaffSnapshot, reservation: Path) -> investigation.ListDestination:
+    item = review_items.submission_item(saved, members)
+    return file_item(DECISIONS["proposal"], item, members, filing=route,
+                     reservation=reservation, submission_scope=saved.key)
+
+
+def file_efficiencies(ledger: Path, indexes: Iterable[int], lines: list[str],
+                      members: staff.StaffSnapshot) -> None:
+    """File each saved candidate with its stable ledger index."""
+    docs = tuple(doc for member in members.rows if (doc := record_store.local_document(member)) is not None)
+    owner = next((identity for path, identity in review_items.production_efficiency_ledgers(members, docs, None)
+                  if path == ledger), staff.StaffId(""))
+    reviews = efficiency_reviews.read(ledger)
+    zone = user_zone()
+    for index in indexes:
+        review = reviews.get(f"E{index + 1}", efficiency_reviews.EfficiencyReview())
+        item = review_items.efficiency_item(ledger, index, lines[index], review, owner, members, zone)
+        _ = file_item(DECISIONS["efficiency"], item, members)
+
+
+def add_improvement(owner: staff.StaffId, title: str, members: staff.StaffSnapshot) -> investigation.ListDestination:
+    """Save a proposed improvement and file its List row under the same ledger lock."""
+    member = members.by_id(owner)
+    doc = record_store.local_document(member)
+    ledgers = proposals_table.improvement_ledgers(doc) if doc is not None else []
+    if len(ledgers) != 1:
+        raise ValueError("Select a production with one Improvement queue ledger.")
+    if not title or title != title.strip() or record_store.has_line_break(title) or proposals_table.BACKLOG_FILE.search(title):
+        raise ValueError("Use one title without a file reference.")
+    ledger = ledgers[0]
+    console_text.require(title, "proposal")
+    _ = the_list.report_route(owner, members)
+    zone = user_zone()
+    today = datetime.now(zone).date().isoformat()
+    with efficiency_reviews.ledger_lock(ledger):
+        lines = proposals_table.read_lines(ledger, sources=[])
+        existing = next((match for line in lines if (match := proposals_table.BACKLOG_LINE.fullmatch(line))
+                         and proposals_table.BACKLOG_FILE.sub("", match["title"]) == title), None)
+        if existing is not None and existing["state"] != "proposed":
+            raise ValueError("The Improvement queue already has a deferred entry with this title.")
+        if existing is None:
+            write_text_atomic(ledger, "\n".join((*lines, f"- {today} {title} — proposed")) + "\n")
+        row = proposals_table.Row("plan backlog", title, existing["date"] if existing else today,
+                                  proposals_table.REVIEW_STATE)
+        item = review_items.improvement_item(ledger, row, owner, members, zone)
+        return file_item(DECISIONS["proposal"], item, members)
 
 
 def plan(decision: Decision, members: staff.StaffSnapshot) -> MovePlan:
@@ -148,7 +207,8 @@ def closed_proposals(read: set[str]) -> list[tuple[investigation.ListDestination
     for entry in the_list.display_list_records(include_closed=False):
         report = entry.item.report
         if (not isinstance(report, the_list.ListReport) or report.kind is not the_list.ReportKind.PROPOSAL
-                or report.evidence_key in read or not report.evidence_key.startswith("proposal/")):
+                or report.evidence_key in read or not report.evidence_key.startswith("proposal/")
+                or report.evidence_key.startswith("proposal/" + proposals_table.BACKLOG_KEY)):
             continue
         path = Path(report.evidence_key.removeprefix("proposal/"))
         fields = issues.frontmatter(path)
@@ -207,7 +267,8 @@ def record_decision(item: the_list.ListItem, decision: the_list.ListDecision) ->
     report = item.report
     assert isinstance(report, the_list.ListReport)
     if report.kind is the_list.ReportKind.PROPOSAL:
-        record_proposal_decision(item, Path(report.evidence_key.removeprefix("proposal/")), decision)
+        if not report.evidence_key.startswith("proposal/" + proposals_table.BACKLOG_KEY):
+            record_proposal_decision(item, Path(report.evidence_key.removeprefix("proposal/")), decision)
     else:
         record_efficiency_decision(item, report.evidence_key, decision)
 
@@ -271,6 +332,14 @@ def main(arguments: list[str]) -> int:
             return move(kind, write=False)
         case ["move", kind, "--write"] if kind in DECISIONS:
             return move(kind, write=True)
+        case ["add-improvement", owner, title]:
+            try:
+                destination = add_improvement(staff.StaffId(owner), title, staff.snapshot())
+            except (OSError, ValueError, staff.StaffRefused) as error:
+                print(f"Cannot file the improvement: {error}", file=sys.stderr)
+                return 1
+            print(f"List item {destination.number}")
+            return 0
         case _:
             print(USAGE, file=sys.stderr)
             return 2

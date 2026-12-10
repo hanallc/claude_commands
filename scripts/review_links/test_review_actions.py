@@ -169,7 +169,7 @@ class WaitingActionTests(unittest.TestCase):
         words = 'Keep the saved explanation.  \n'
         for recovery in ('startup', 'retry'):
             with self.subTest(recovery=recovery):
-                record = investigation.file(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
+                record = investigation.write_record(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
                 _ = investigation.answer(owner, record.id, 'The cause is known.')
                 key = review_items.investigation_record_key(record)
                 item = next(item for item in review_items.read(root) if item.key == key)
@@ -204,7 +204,7 @@ class WaitingActionTests(unittest.TestCase):
     def test_unsaved_mark_read_cannot_claim_a_later_requests_words(self) -> None:
         owner = self.fixture.fixture.unit.id
         root = self.fixture.root
-        record = investigation.file(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
+        record = investigation.write_record(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
         key = review_items.investigation_record_key(record)
         words = 'Keep this explanation.'
 
@@ -245,7 +245,7 @@ class WaitingActionTests(unittest.TestCase):
     def test_startup_releases_an_unsaved_mark_read_for_the_same_form(self) -> None:
         owner = self.fixture.fixture.unit.id
         root = self.fixture.root
-        record = investigation.file(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
+        record = investigation.write_record(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
         key = review_items.investigation_record_key(record)
         _ = change_page.console_folder(root)
         snapshot = review_page.build_snapshot(root)
@@ -314,7 +314,7 @@ class WaitingActionTests(unittest.TestCase):
 
         owner = self.fixture.fixture.unit.id
         for report_kind in investigation.InvestigationKind:
-            record = investigation.file(owner, f'Check the {report_kind}', 'What caused this?',
+            record = investigation.write_record(owner, f'Check the {report_kind}', 'What caused this?',
                                         waiting_why=fixtures.WHY, kind=report_kind)
             _ = investigation.answer(owner, record.id, 'The cause is known.')
         for kind in review_items.REVIEW_TYPES:

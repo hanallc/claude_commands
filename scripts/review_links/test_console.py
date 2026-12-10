@@ -587,7 +587,7 @@ addEventListener('load',async()=>{
                                     changes={})
                 late = the_list.close(keeper, late.id, "The check passed.", source="test")
                 dialog_draft = the_list.update(keeper, dialog_draft.id, {"related_to": (second.number,)}, source="test")
-                linked_review = investigation.file(keeper, "Check the result", "Read item 2262.", waiting_why="Work continues.")
+                linked_review = investigation.write_record(keeper, "Check the result", "Read item 2262.", waiting_why="Work continues.")
                 review_key = review_items.investigation_record_key(linked_review)
                 second = the_list.link(keeper, second.id, (review_key,), source="test")
                 draft = the_list.update(keeper, draft.id, {"related_to": (closed.number, dialog_draft.number)},
@@ -602,8 +602,9 @@ addEventListener('load',async()=>{
                 closed_rows = list_page.render_closed_rows(root)
                 with (patch.object(change_browser, "browser_manifest", return_value=("test-token", "")),
                       patch.object(review_items, "read", return_value=list(review_records.values()))):
-                    review_card = complete_studio_detail(review_page.build_snapshot(root).body(
-                        review_key, view=review_page.ReviewBodyView.STUDIO_QUESTION).decode()).encode()
+                    review_card = review_page.build_snapshot(root).linked_card(
+                        root, review_key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
+                        surface=review_page.CardSurface.STUDIO_LINKED)
             second_target = item_links.ItemLinkTarget(str(keeper), second.number, second.title, False)
             second_link = item_links.link_html(
                 "Then check item 2264.", {second.number: second_target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)
@@ -1049,7 +1050,7 @@ addEventListener('load',async()=>{
         root = self.root / "snapshots"
         owner = staff.StaffId("orphan-owner")
         self.assertEqual(console.news(root, pages, "changes"), ())
-        item = investigation.file(owner, "Find the cause", "Why?", waiting_why='The owner must complete the investigation.')
+        item = investigation.write_record(owner, "Find the cause", "Why?", waiting_why='The owner must complete the investigation.')
         self.assertEqual(console.news(root, pages, "changes"), ())
         ready = investigation.answer(owner, item.id, "Found it.")
         self.assertEqual(investigations_page.waiting_investigations(console.NewsRequest(root)),

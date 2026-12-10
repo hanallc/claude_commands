@@ -53,7 +53,7 @@ def require_current_waiting(item: review_items.ReviewItem) -> None:
         line = lines[index] if 0 <= index < len(lines) else ''
         same_record = line == source.line
         review = efficiency_reviews.read(source.path).get(identity, efficiency_reviews.EfficiencyReview())
-        state = review_items.efficiency_state(line.partition(' — ')[2], review)
+        state = review_items.efficiency_state(review_items.split_efficiency_line(line)[2], review)
     if state != review_items.ReviewState.WAITING:
         raise NoOpenQuestion('The item is not Waiting.')
     if not same_record:

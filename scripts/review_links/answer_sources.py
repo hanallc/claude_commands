@@ -2270,7 +2270,8 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.S
         return absent
 
     marker = next((event.words for event in reversed(item.log) if review_items.list_move_event(event)), "")
-    if not marker:
+    ledger_proposal = isinstance(source, review_items.ProposalLedgerSource)
+    if not marker and not ledger_proposal:
         return absent
     expected: tuple[the_list.ReportKind, ...]
     match item.type:
@@ -2293,7 +2294,7 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.S
     matches = the_list.unique_destinations(
         investigation.ListDestination(entry.keeper, entry.item.number)
         for entry in candidates if isinstance(report := entry.item.report, the_list.ListReport)
-        and report.kind in expected and marker == f"moved to List item {entry.item.number}")
+        and report.kind in expected and (ledger_proposal or marker == f"moved to List item {entry.item.number}"))
     return matches[0] if len(matches) == 1 else absent
 
 

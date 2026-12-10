@@ -5583,7 +5583,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_review_window_clears_frozen_controls(self) -> None:
-        review = investigation.file(OWNER.id, "Check the result", "Read the review.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Check the result", "Read the review.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         for number in range(1, 19):
             item = self.add(f"Item {number}", number=number)
@@ -6736,7 +6736,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_evidence_opens_only_reviews_linked_to_the_item(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         output = io.StringIO()
         with redirect_stdout(output):
@@ -6808,7 +6808,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_close_restores_the_source_row_after_refresh(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         for number in range(1, 19):
             item = self.add(f"Item {number}", number=number)
@@ -6846,7 +6846,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_rejects_a_cut_review_card(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -6905,7 +6905,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_shows_the_missing_review_card(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         with self.studio_review_server() as origin:
@@ -6927,7 +6927,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_reports_a_cut_review_card_after_it_hides(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         send = serve.ReviewLinksHandler.send_encoded_response
@@ -6957,7 +6957,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_clears_a_hidden_source_review_failure_after_recovery_or_close(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", the_list.ItemState.NEW, number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         _ = self.add("Keep Working available", the_list.ItemState.WORKING, number=2)
@@ -7021,7 +7021,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_shows_the_review_card_while_its_image_loads(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         release_image = threading.Event()
@@ -7064,7 +7064,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_refresh_reads_the_current_linked_review(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         key = review_items.investigation_record_key(review)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -7098,7 +7098,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_mark_read_updates_the_item_behind_the_window(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         item = self.add("Read the linked answer", number=1)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -8495,7 +8495,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
 
     def test_list_detail_uses_a_published_done_review(self) -> None:
         root = self.root / 'reviews'
-        report = investigation.file(OWNER.id, 'Find the cause', 'Why did it stop?',
+        report = investigation.write_record(OWNER.id, 'Find the cause', 'Why did it stop?',
                                     waiting_why='The owner must complete the investigation.')
         _ = investigation.answer(OWNER.id, report.id, 'The cause is known.')
         _ = investigation.mark_read(OWNER.id, report.id)
@@ -8528,7 +8528,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
                 OWNER.id, OWNER.id, "Check " + identity, state, times, (), (), source))
             return key
 
-        question = investigation.file(OWNER.id, "Find the cause", "Why did it stop?", waiting_why='The owner must complete the investigation.')
+        question = investigation.write_record(OWNER.id, "Find the cause", "Why did it stop?", waiting_why='The owner must complete the investigation.')
         _ = investigation.answer(OWNER.id, question.id, "The cause is known.")
         answer = review_items.investigation_items(staff.snapshot())[0]
         waiting, done = review_items.ReviewState.WAITING, review_items.ReviewState.DONE

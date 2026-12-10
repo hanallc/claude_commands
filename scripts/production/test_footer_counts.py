@@ -219,7 +219,7 @@ class FooterCountsTests(unittest.TestCase):
         doc = self.doc(f"- **Change review:** `{listing}`", f"- **Proposals:** {folder}",
                        f"- **Improvement queue:** {ledger}", f"- **Efficiency ledger:** `{efficiency}`")
         with accepting_console_text():
-            item = investigation.file(self.production, "Find the cause", "What caused this?",
+            item = investigation.write_record(self.production, "Find the cause", "What caused this?",
                                       waiting_why="The owner must complete the investigation.")
             _ = investigation.answer(self.production, item.id, "The cause is known.")
         self.assertEqual(review_items.investigations(doc, staff.snapshot()), 1)

@@ -63,7 +63,7 @@ class InvestigationTests(unittest.TestCase):
 
     def test_answer_saves_a_refused_draft_in_its_simple_form(self) -> None:
         """List 2495: an Investigation answer is never refused. A failed draft saves in its simple form."""
-        report = investigation.file(OWNER.id, "Find the cause", "Why did it stop?", waiting_why="The owner answers.")
+        report = investigation.write_record(OWNER.id, "Find the cause", "Why did it stop?", waiting_why="The owner answers.")
         draft = "Read /tmp/result.txt."
         simple = "The download stopped when the disk filled."
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
@@ -95,7 +95,7 @@ class InvestigationTests(unittest.TestCase):
 
     def test_answer_saves_the_words_when_the_reader_gives_no_rewrite(self) -> None:
         """List 2495: a model refusal with no rewrite saves the words as given, at the first call."""
-        report = investigation.file(OWNER.id, "Find the cause", "Which check failed?",
+        report = investigation.write_record(OWNER.id, "Find the cause", "Which check failed?",
                                     waiting_why="The owner answers.")
         first = "The check failed."
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
@@ -107,7 +107,7 @@ class InvestigationTests(unittest.TestCase):
             self.assertEqual(investigation.load(OWNER.id, report.id).answer, first)
 
     def test_answer_reviews_without_the_owner_lock_and_refuses_a_changed_record(self) -> None:
-        report = investigation.file(OWNER.id, "Find the cause", "Which check failed?",
+        report = investigation.write_record(OWNER.id, "Find the cause", "Which check failed?",
                                     waiting_why="The owner answers.")
         answer = "The first check failed."
         lock = investigation.state_root() / "investigation-locks" / (OWNER.id + ".lock")
@@ -152,7 +152,7 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(investigation.load(OWNER.id, "I1"), ready)
 
     def test_f079_new_investigation_keeps_the_answer_at_a_late_collision(self) -> None:
-        first = investigation.file(OWNER.id, "First report", "Check the result.", waiting_why="The owner answers.")
+        first = investigation.write_record(OWNER.id, "First report", "Check the result.", waiting_why="The owner answers.")
         _ = investigation.answer(OWNER.id, first.id, "The peer answered.")
         original = investigation.folder(OWNER.id) / "I1.md"
         content = original.read_bytes()
@@ -162,7 +162,7 @@ class InvestigationTests(unittest.TestCase):
             if path == collision:
                 _ = original.rename(path)
 
-        saved = investigation.file(OWNER.id, "Second report", "Check the other result.",
+        saved = investigation.write_record(OWNER.id, "Second report", "Check the other result.",
                                    waiting_why="The owner answers.", before_write=sync_answer)
         self.assertEqual(collision.read_bytes(), content)
         self.assertEqual(investigation.load(OWNER.id, first.id).answer, "The peer answered.")
@@ -172,8 +172,8 @@ class InvestigationTests(unittest.TestCase):
     def test_file_without_staff_uses_existing_store_ids(self) -> None:
         staff_file = self.root / "staff.json"
         staff_file.unlink()
-        first = investigation.file(OTHER.id, "First report", "Why?", waiting_why="The owner answers.")
-        second = investigation.file(OWNER.id, "Second report", "Why?", waiting_why="The owner answers.")
+        first = investigation.write_record(OTHER.id, "First report", "Why?", waiting_why="The owner answers.")
+        second = investigation.write_record(OWNER.id, "Second report", "Why?", waiting_why="The owner answers.")
         self.assertEqual((first.id, second.id), ("I1", "I2"))
         self.assertEqual(investigation.load(OTHER.id, first.id), first)
         self.assertEqual(investigation.load(OWNER.id, second.id), second)
@@ -190,7 +190,7 @@ class InvestigationTests(unittest.TestCase):
     def test_file_refuses_an_unreadable_staff_record(self) -> None:
         _ = (self.root / "staff.json").write_text("invalid staff record")
         with self.assertRaises(staff.StaffUnreadable):
-            _ = investigation.file(OWNER.id, "Check the result", "Why?", waiting_why="The owner answers.")
+            _ = investigation.write_record(OWNER.id, "Check the result", "Why?", waiting_why="The owner answers.")
         self.assertEqual(investigation.records(OWNER.id), [])
 
     def test_legacy_record_without_kind_is_an_investigation(self) -> None:
@@ -207,7 +207,7 @@ class InvestigationTests(unittest.TestCase):
                          investigation.InvestigationKind.INVESTIGATION)
 
     def test_moves_refuse_invalid_states_and_preserve_exact_repeats(self) -> None:
-        item = investigation.file(OWNER.id, "Find the cause", "What caused this?", waiting_why='The owner must complete the investigation.')
+        item = investigation.write_record(OWNER.id, "Find the cause", "What caused this?", waiting_why='The owner must complete the investigation.')
         path = investigation.folder(OWNER.id) / f"{item.id}.md"
         for args in (("read", "--id", item.id), ("answer", "--id", item.id, "--text", " ")):
             with self.subTest(args=args):
@@ -313,7 +313,7 @@ class InvestigationTests(unittest.TestCase):
         token = reply_tokens.derive(proof)
         details = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), (),
                                                    reply_proof=proof)
-        report = investigation.file(OWNER.id, "Find the cause", "Which check failed?",
+        report = investigation.write_record(OWNER.id, "Find the cause", "Which check failed?",
                                     waiting_why="The owner answers.", submission=details)
         path = investigation.folder(OWNER.id) / f"{report.id}.md"
         key = new_item_dialog.submission_key(kind, OWNER.id, report.id, request)
@@ -337,14 +337,14 @@ class InvestigationTests(unittest.TestCase):
 
     def test_all_owners_number_records_under_one_lock(self) -> None:
         def file_one(number: int) -> str:
-            return investigation.file(OWNER.id, f"Find cause {number}", "What caused this?", waiting_why='The owner must complete the investigation.').id
+            return investigation.write_record(OWNER.id, f"Find cause {number}", "What caused this?", waiting_why='The owner must complete the investigation.').id
 
         with ThreadPoolExecutor(max_workers=4) as writers:
             identities = list(writers.map(file_one, range(12)))
         self.assertEqual(set(identities), {f"I{number}" for number in range(1, 13)})
         _ = investigation.answer(OWNER.id, "I12", "Found it.")
         _ = investigation.mark_read(OWNER.id, "I12")
-        self.assertEqual(investigation.file(OWNER.id, "Another cause", "What caused this?", waiting_why='The owner must complete the investigation.').id, "I13")
+        self.assertEqual(investigation.write_record(OWNER.id, "Another cause", "What caused this?", waiting_why='The owner must complete the investigation.').id, "I13")
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             self.assertEqual(self.command("file", "--title", "Other cause", "--question", "Why?"), (0, "I14\n", ""))
             self.assertEqual(len(self.command("list")[1].splitlines()), 1)
@@ -393,7 +393,7 @@ class InvestigationTests(unittest.TestCase):
         folder = investigation.folder(OWNER.id)
         watched = [folder, folder / "archive", folder.parent / "archive"]
         self.assertEqual(sources, watched)
-        item = investigation.file(OWNER.id, "Cause", "Why?", waiting_why='The owner must complete the investigation.')
+        item = investigation.write_record(OWNER.id, "Cause", "Why?", waiting_why='The owner must complete the investigation.')
         sources.clear()
         self.assertEqual(investigation.records(OWNER.id, sources=sources), [item])
         path = investigation.folder(OWNER.id) / "I1.md"
@@ -410,7 +410,7 @@ class InvestigationTests(unittest.TestCase):
             self.assertEqual(investigation.folder(OWNER.id), self.root / ".local/state/showrunner" / OWNER.id / "investigations")
 
     def test_records_and_list_skip_a_bad_record_and_watch_its_path(self) -> None:
-        item = investigation.file(OWNER.id, "Cause", "Why?", waiting_why='The owner must complete the investigation.')
+        item = investigation.write_record(OWNER.id, "Cause", "Why?", waiting_why='The owner must complete the investigation.')
         path = investigation.folder(OWNER.id) / "I2.md"
         _ = path.write_text("bad")
         sources: list[Path] = []
@@ -429,8 +429,8 @@ class InvestigationTests(unittest.TestCase):
                 self.assertEqual(path.read_text(), "bad")
 
     def test_f078_records_skip_an_unreadable_renamed_record(self) -> None:
-        first = investigation.file(OWNER.id, "First", "Why?", waiting_why="The unit answers.")
-        second = investigation.file(OWNER.id, "Second", "Why?", waiting_why="The unit answers.")
+        first = investigation.write_record(OWNER.id, "First", "Why?", waiting_why="The unit answers.")
+        second = investigation.write_record(OWNER.id, "Second", "Why?", waiting_why="The unit answers.")
         folder = investigation.folder(OWNER.id)
         blocked = (folder / f"{first.id}.md").rename(folder / "renamed.md")
         _ = investigation.answer(OWNER.id, second.id, "The answer")
@@ -457,7 +457,7 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual((row.owner, row.producer), (owner.id, LIST_KEEPER.id))
 
     def test_corrupt_records_keep_their_files_and_allocated_numbers(self) -> None:
-        item = investigation.file(OWNER.id, "Cause", "Why?", waiting_why='The owner must complete the investigation.')
+        item = investigation.write_record(OWNER.id, "Cause", "Why?", waiting_why='The owner must complete the investigation.')
         path = investigation.folder(OWNER.id) / "I2.md"
         bad_time = (path.parent / "I1.md").read_text().replace('id: "I1"', 'id: "I2"')
         bad_time = bad_time.replace(f'filed: {json.dumps(item.filed)}', 'filed: "bad"')
@@ -481,10 +481,10 @@ class InvestigationTests(unittest.TestCase):
                     _ = investigation.load(OWNER.id, "I2")
                 if text == b"\xff":
                     with self.assertRaisesRegex(OSError, "I2.md"):
-                        _ = investigation.file(OWNER.id, "Next cause", "Why?", waiting_why='Await the findings.')
+                        _ = investigation.write_record(OWNER.id, "Next cause", "Why?", waiting_why='Await the findings.')
                     self.assertEqual(path.read_bytes(), text)
                     path.unlink()
-                next_item = investigation.file(OWNER.id, "Next cause", "Why?", waiting_why='The owner must complete the investigation.')
+                next_item = investigation.write_record(OWNER.id, "Next cause", "Why?", waiting_why='The owner must complete the investigation.')
                 self.assertEqual(next_item.id, identity)
                 self.assertEqual(investigation.load(OWNER.id, identity), next_item)
                 if text != b"\xff":
@@ -492,7 +492,7 @@ class InvestigationTests(unittest.TestCase):
                 (path.parent / filename).unlink()
 
     def test_load_checks_required_times_and_empty_times_for_each_state(self) -> None:
-        item = investigation.file(OWNER.id, "Cause", "Why?", waiting_why='The owner must complete the investigation.')
+        item = investigation.write_record(OWNER.id, "Cause", "Why?", waiting_why='The owner must complete the investigation.')
         path = investigation.folder(OWNER.id) / f"{item.id}.md"
         for state in investigation.InvestigationState:
             if state == investigation.InvestigationState.ANSWER_READY:

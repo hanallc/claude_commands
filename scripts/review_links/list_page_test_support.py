@@ -2559,7 +2559,7 @@ window.fixtureRefreshList=async()=>{
 
     def file_repaired_report(self, title: str, instructions: str = "Open the menu.", *,
                              kind: the_list.ReportKind = the_list.ReportKind.BUG) -> the_list.ListItem:
-        native = investigation.file(OWNER.id, title, "The menu hides choices.", waiting_why="sdlc checks the menu.")
+        native = investigation.write_record(OWNER.id, title, "The menu hides choices.", waiting_why="sdlc checks the menu.")
         report = the_list.ListReport(kind, review_items.investigation_record_key(native), native.question)
         destination = the_list.file_report(MORTY.id, report, native.title, owner=OWNER.id, producer=DWIGHT.id,
                                            unit="", source="nate")

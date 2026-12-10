@@ -274,29 +274,30 @@ def report_candidates(night: str, lines: list[str]) -> list[Candidate]:
     return [proposal, *(item_candidate(night, scope, kind, text) for kind, text in items)]
 
 
-def _recorded(candidate: Candidate, lines: list[str]) -> bool:
+def _recorded_index(candidate: Candidate, lines: list[str]) -> int | None:
     complete = re.compile(re.escape(candidate.head)
                           + r"(?: \[gain/week: [^\]]+\])?(?: \[by: [^\]]+\])? — "
                           + r"(?:proposed|deferred|accepted|declined|done|relayed)(?:[ ,].*)?")
-    return any(complete.fullmatch(line) is not None for line in lines)
+    return next((index for index, line in enumerate(lines) if complete.fullmatch(line)), None)
 
 
 def record(report: Path) -> int:
     lines = read_lines(report)
-    candidates = report_candidates(report.parent.name, lines)
-    if not candidates:
+    entries_to_save = report_candidates(report.parent.name, lines)
+    if not entries_to_save:
         print(f"candidates: {report} has no `# <title>` and `**Target:**` to record", file=sys.stderr)
         return 1
     identity = staff.caller_identity()
-    caller = staff.snapshot().by_current_session(identity) if identity else None
+    members = staff.snapshot()
+    caller = members.by_current_session(identity) if identity else None
     by = caller.id if caller is not None and caller.kind == "unit" else ""
     ledger = state_root() / "ledger.md"
     try:
         known = read_lines(ledger)
         reviewed: list[tuple[Candidate, review.QuestionKey]] = []
         reasons: list[str] = []
-        for index, candidate in enumerate(candidates):
-            if _recorded(candidate, known):
+        for index, candidate in enumerate(entries_to_save):
+            if _recorded_index(candidate, known) is not None:
                 continue
             console_text.require((candidate.title, candidate.scope, candidate.gain_text),
                                  "efficiency candidate")
@@ -313,17 +314,27 @@ def record(report: Path) -> int:
             known = read_lines(ledger)
             new: list[str] = []
             for candidate, _ in reviewed:
-                if _recorded(candidate, known):
+                if _recorded_index(candidate, known) is not None:
                     continue
-                # Remove an incomplete line before adding the full record.
-                known = [line for line in known if not candidate.line.startswith(line) or not line]
-                known.append(candidate.line)
+                # Keep the positions of the previously saved ledger lines.
+                incomplete = next((index for index, line in enumerate(known)
+                                   if line and candidate.line.startswith(line)), None)
+                if incomplete is None:
+                    known.append(candidate.line)
+                else:
+                    known[incomplete] = candidate.line
                 new.append(candidate.line)
-            if not new:
-                print("nothing new to record")
-            else:
+            if new:
                 print("\n".join(new), flush=True)
                 write_text_atomic(ledger, "\n".join(known) + "\n")
+            indexes = [index for candidate in entries_to_save if
+                       (index := _recorded_index(candidate, known)) is not None]
+            decision_items = import_module(DECISION_ITEMS)
+            file_rows = cast(Callable[[Path, list[int], list[str], staff.StaffSnapshot], None],
+                             decision_items.file_efficiencies)
+            file_rows(ledger, indexes, known, members)
+            if not new:
+                print("nothing new to record")
             for _, key in reviewed:
                 console_text.clear_refusal(key)
             open_candidates = ordered(known)

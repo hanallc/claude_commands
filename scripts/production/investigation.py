@@ -523,11 +523,20 @@ def _filing_title(title: str) -> str:
     return normalized
 
 
-def file(owner: staff.StaffId, title: str, question: str, *, waiting_why: str = "",
+def file(owner: staff.StaffId, title: str, question: str, *, waiting_why: str = "") -> Investigation:
+    """File an Investigation and its List row."""
+    file_report = cast(Callable[[staff.StaffId, str, str, str, staff.StaffSnapshot], AbstractContextManager[str]],
+                       import_module("scripts.production.the_list").file_cli_investigation)
+    with file_report(owner, title, question, waiting_why, staff.snapshot()) as identity:
+        filed = identity
+    return load(owner, filed)
+
+
+def write_record(owner: staff.StaffId, title: str, question: str, *, waiting_why: str = "",
          kind: InvestigationKind = InvestigationKind.INVESTIGATION,
          submission: new_item_dialog.SubmissionOrigin = _NO_REVIEW_SUBMISSION,
          before_write: Callable[[str, Path], None] = lambda _id, _path: None) -> Investigation:
-    """File an Investigation with the next number on this machine."""
+    """Save the native record for a filing that manages its List row."""
     _ = _filing_title(title)
     if not question.strip():
         raise InvestigationError("question must not be empty")
@@ -600,7 +609,7 @@ def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str, *, 
         else:
             check_title(requested.title)
             with file_for_list(InvestigationPurpose.LIST_INVESTIGATION):
-                report = file(owner, title, question, waiting_why=reason)
+                report = write_record(owner, title, question, waiting_why=reason)
             path = _record_path(store, report.id)
         yield path, report
         current = read_review_record(path)
