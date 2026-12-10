@@ -574,6 +574,7 @@ Routing arrivals and ordering that queue are the showrunner's calls.
 <MergeCheckpoint>
 Input: the unit, phase, hash, shots, and `review trial:` line from its notice.
 Read the phase start time from the unit's `phase_started` record in `progress_history`.
+Read the gate result from buildlog `gate_runs` by the hash, not from a log path.
 
 The showrunner first judges the following points. A held judgment returns the
 notice to the unit director before any merge command runs:
@@ -612,26 +613,30 @@ notice to the unit director before any merge command runs:
    rule and the fix, and do not merge. Never ask the user whether a visible
    defect matters. User rule 2026-10-01 (nightly review): the unit judges its
    own shots before it moves on, so holds are not found after it has.
-4. **Producer code review.** A change that carries a top item waits for
-   <ProducerCodeReview/>. Merge it only after its producer answers `reviewed, go`.
-5. **Run the checkpoint.** Name the production whose repo holds the checkpoint as the destination.
+4. **Queue the checkpoint.** Name the production whose repo holds the checkpoint as the destination.
    Give the order to a merge unit that serves the destination under `commands/unit/merge.md`.
    Use a merge unit under the destination's showrunner or one of its ancestors.
-   Without a merge unit, start a detached run:
-   `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start --session-dir "<STATE_DIR>"
-   --label "merge <unit> phase <phase>" -- ~/.claude/scripts/lib/py
-   ~/.claude/scripts/production/merge_checkpoint.py --production
-   <destination production> <unit> <phase> <hash> --started <ISO>
-   --review-trial "<the complete review trial: line>"
-   --delivers "<one line of what the phase delivers>"`.
-   Group pending notices by destination production.
-   Use one batch file per destination. Keep its notices in arrival order.
-   Write each item's arguments after `--production` as shell words on a separate line in `<file>`.
-   Use the same detached start for `merge_checkpoint.py --production <destination production> --batch <file>`.
+   Queue each checkpoint with `land_queue.py add "<label>" --invocation "<arguments after --production NAME>" --destination <production> --branch <branch> --policy <policy>`.
+   Start the invocation with `<unit> <phase> <hash> --started <ISO> --review-trial <line> --delivers <summary>`.
+   Give the List item with `--item` and include `--list-item` in the invocation.
+   Convert each free old row with `land_queue.py migrate --label "<label>" --destination <production> --branch <branch> --policy <policy>`.
+   Add `--invocation "<checkpoint arguments>"` for an old row with one commit and no batch file.
+   `migrate` refuses an old row with several explicit commits and no batch file and keeps the row.
+   Run `list` to get the split labels and record approval for each exact commit.
+   Use `add --replace` for a free row with a new checkpoint.
+   Use `withdraw` to remove a free row. Wait for a claimed group to finish before adding its replacement.
+5. **Producer go.** Apply <ProducerCodeReview/> to top items while their rows wait.
+   Record `reviewed, go` with `add --approved-by <producer>` when you queue the row.
+   If the go arrives later, use `land_queue.py approve --label "<label>" --commit <hash> --by <producer>`.
+   The showrunner must have the go message of that producer for that exact commit. It never approves on its own word.
+   Get a new go for each replacement.
+6. **Run the checkpoint.**
+   Follow <MergeQueue/> in `commands/unit/merge.md` to dispatch the line.
+   Without a merge unit, start its command with `detached_runs.py start --session-dir <STATE_DIR> -- <command>`.
    Stop a detached merge with `detached_runs.py stop --reason "<why>" <record>`.
    A showrunner can always stop its own merge batch.
    Keep each item's flags on its line.
-   Use single commands for `--bump` and child handoffs.
+   Set `--bump` on a bump row. Use single commands for child handoffs.
    Add one `--trailer <line>` per required attribution line. Use
    `--regime trial` if the broad review used the craft lens. The default regime is `after`.
    Use `--holds <K>` for the number of held checkpoints in this phase.
@@ -652,9 +657,7 @@ notice to the unit director before any merge command runs:
    in a detached clone in the background; red goes to the unit and the
    showrunner, green to the showrunner. It refuses `--shrink`, `--as-built`
    and `--from-child`. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
-   A single checkpoint reruns red packages. A fresh batch can drop one row after module probes prove its failure.
-   If a survivor rebuild stops before publication, resend the same full batch.
-   Return every stopped row to its requester. Proceed with the next queued item.
+   A group bisects red results and publishes each green part. Follow its recorded holds and returns.
    Read the `send <unit>:` lines on every exit, including exit 0. Send each line to its unit director.
    A `merge director:` line names red tests or modules that are red on the
    base without the checkpoint. It goes to the merge director, who repairs
@@ -724,13 +727,11 @@ each item in its `related_to` and `blocked_by`.
    send its producer one message in the same turn. Give the item number, the
    repo or worktree path, the branch, the base hash, the tip hash, and one line
    on what changed.
+   If the producer's session is unavailable, send the change to Morty.
+   Morty reviews in the producer's place.
 2. **Wait in the line.** The review runs while the change waits in the merge
    line. Do not hold its test run for the review.
-3. **Merge on the answer.** Merge the change only after the producer answers
-   `reviewed, go`. Only the producer answers; a peer word for it is not the answer.
-   If the producer's session is not live, send the change to morty. morty
-   reviews in its place.
-4. **Findings.** Findings come to you. Decide the repair and send it to the unit.
+3. **Findings.** Findings come to you. Decide the repair and send it to the unit.
    Send the repaired change to the producer again, with the new tip hash and
    the changed files only.
 </ProducerCodeReview>
