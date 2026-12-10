@@ -54,7 +54,7 @@ from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue import kill_action, memory_trace, rustc_cpu, scheduled_runs
 from scripts.build_queue.memory_files import PAGE_NAME, PAGE_SOURCE
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
-from scripts.build_queue.test_scheduled_runs import READ_AT, SYNC
+from scripts.build_queue.test_scheduled_runs import READ_AT, SYNC, TimerFixture
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
 from scripts.build_queue.test_target_availability import MAC, NATEDEV, snapshot
@@ -1311,9 +1311,9 @@ class MemoryFeedTests(unittest.TestCase):
 
     @staticmethod
     def finished_schedule_refresh(reader: scheduled_runs.ScheduledRuns,
-                                  now: datetime) -> Future[scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable]:
-        future: Future[scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable] = Future()
-        future.set_result(scheduled_runs.report_timeline(reader, now))
+                                  now: datetime) -> Future[scheduled_runs.Timeline]:
+        future: Future[scheduled_runs.Timeline] = Future()
+        future.set_result(reader.refresh(now))
         return future
 
     def test_unplaced_mac_runs_appear_on_the_page_and_send_one_message(self) -> None:
@@ -4965,7 +4965,7 @@ const refresh = createPageRefresh(tick);
 
     def test_the_live_feed_publishes_while_the_scheduled_history_read_is_pending(self) -> None:
         timeline: scheduled_runs.Timeline = {"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": []}
-        pending: Future[scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable] = Future()
+        pending: Future[scheduled_runs.Timeline] = Future()
         report_path = self.output / memory_feed.REPORT_NAME
 
         def advance(_seconds: float) -> None:
@@ -4987,6 +4987,47 @@ const refresh = createPageRefresh(tick);
         refresh.assert_called_once()
         report = cast(dict[str, object], json.loads(report_path.read_text()))
         self.assertEqual(report["scheduled_runs"], timeline)
+
+    def test_a_failed_scheduled_refresh_publishes_the_card_error_and_keeps_the_feed_live(self) -> None:
+        pending: Future[scheduled_runs.Timeline] = Future()
+
+        def advance(_seconds: float) -> None:
+            if pending.done():
+                raise FeedStopped
+            pending.set_exception(TypeError("malformed scheduled history"))
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())) as queue,
+              mock.patch.object(scheduled_runs, "start_refresh", return_value=pending),
+              mock.patch.object(time, "sleep", side_effect=advance),
+              self.assertRaises(FeedStopped)):
+            _ = memory_feed.main([])
+
+        self.assertEqual(queue.call_count, 2)
+        page = cast(dict[str, object], json.loads((self.output / "memory.json").read_text()))
+        self.assertIs(page["ok"], True)
+        report = cast(dict[str, object], json.loads((self.output / memory_feed.REPORT_NAME).read_text()))
+        self.assertEqual(report["scheduled_runs"], {"error": "Scheduled runs are unavailable."})
+
+    def test_scheduled_runs_lists_the_director_group_scan_without_the_recovery_timers(self) -> None:
+        scan = "director-group-scan-linux"
+        recovery = (
+            "director-group-recovery-linux-bf892bd02fbddc3b19ec1c94",
+            "director-group-recovery-linux-32ab9393aefa17b666bb98bc",
+            "director-group-recovery-linux-a32c5015001b5525cd8f1790",
+            "director-group-recovery-linux-0b383fef32c01eb9e0de9c6f",
+            "director-group-recovery-linux-e2f66caaee5c7f68cbaf7e28",
+            "director-group-recovery-linux-582ff163bb6e67d144a7373b",
+        )
+        fixture = TimerFixture((scan, *recovery))
+        with mock.patch.object(subprocess, "run", side_effect=fixture.run):
+            timers = scheduled_runs.read_timers()
+
+        self.assertEqual(timers.missing, [])
+        timer, = timers.known
+        self.assertEqual((timer.name, timer.service, timer.label),
+                         (f"{scan}.timer", f"{scan}.service", "Director group scan"))
+        self.assertEqual(timer.description, "Restarts recovery for saved director message groups.")
 
     def test_mac_readings_follow_the_configured_refresh_window(self) -> None:
         for interval, expected in ((30, [710001, 710001, 710002]), (60, [710001, 710001, 710001])):

@@ -6040,14 +6040,21 @@ def main(argv: Sequence[str]) -> int:
         if refresh_report:
             report_sections = report_reading(configuration.history_days)
             report_costs = aws_costs.read_saved_costs(int(time.time()))
-            if args.once:
-                timeline = scheduled_runs.report_timeline(schedule, datetime.now(UTC))
-            elif timeline_refresh is None:
-                timeline_refresh = scheduled_runs.start_refresh(schedule, datetime.now(UTC))
             last_refresh_request = requested
             next_report_at = now + configuration.report_refresh_seconds
-        if timeline_refresh is not None and timeline_refresh.done():
-            timeline = timeline_refresh.result()
+        try:
+            if refresh_report:
+                if args.once:
+                    timeline = schedule.refresh(datetime.now(UTC))
+                elif timeline_refresh is None:
+                    timeline_refresh = scheduled_runs.start_refresh(schedule, datetime.now(UTC))
+            if timeline_refresh is not None and timeline_refresh.done():
+                timeline = timeline_refresh.result()
+                timeline_refresh = None
+                refresh_report = True
+        except Exception as error:
+            print(f"Scheduled runs: {error}", file=sys.stderr)
+            timeline = {"error": "Scheduled runs are unavailable."}
             timeline_refresh = None
             refresh_report = True
         if refresh_report:

@@ -12,13 +12,12 @@ import json
 import os
 import re
 import subprocess
-import sys
 from threading import Thread
 from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import parse_qs
 from zoneinfo import ZoneInfo
 
-from scripts.build_queue.scheduled_run_texts import TIMER_TEXT
+from scripts.build_queue.scheduled_run_texts import TIMER_TEXT as SCHEDULED_TIMER_TEXT
 from scripts.lib import machines
 from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
@@ -37,6 +36,11 @@ NIGHTLY = "claude-nightly.service"
 INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
 NIGHTLY_RESULT_ID = re.compile(r"(?<![0-9A-Za-z_-])[0-9a-f]{24}(?![0-9A-Za-z_-])")
 NIGHTLY_OUTPUT = r"(--- [A-Za-z0-9_./-]+\.py exit=[0-9-]+ ---|claude-nightly: (red|green)( \(exit [0-9]+\))?)"
+TRANSIENT_TIMER_PREFIXES = ("producer-batch-", "director-group-recovery-")
+TIMER_TEXT = {
+    **SCHEDULED_TIMER_TEXT,
+    "director-group-scan-linux.timer": ("Director group scan", "Restarts recovery for saved director message groups."),
+}
 
 type RunStatus = Literal["passed", "failed"]
 
@@ -126,7 +130,7 @@ class Timers:
 
 def command(*args: str, allow_no_matches: bool = False) -> str:
     result = subprocess.run(args, capture_output=True, text=True, errors="replace", check=False,
-                            timeout=45, env={**os.environ, "LC_ALL": "C"})
+                            env={**os.environ, "LC_ALL": "C"})
     if not (allow_no_matches and result.returncode == 1 and not result.stderr and not result.stdout):
         result.check_returncode()
     return result.stdout
@@ -193,7 +197,7 @@ def timer_inventory() -> dict[str, dict[str, object]]:
     if not isinstance(rows, list):
         raise ValueError("expected a systemd timer list")
     return {name: row for value in cast(list[object], rows) if (row := json_object(value))
-              and (name := text(row, "unit")).endswith(".timer") and not name.startswith("producer-batch-")}
+              and (name := text(row, "unit")).endswith(".timer") and not name.startswith(TRANSIENT_TIMER_PREFIXES)}
 
 
 def path_conditions_by_service() -> dict[str, set[str]]:
@@ -393,21 +397,13 @@ class ScheduledRuns:
                                                                  "passed" if kind == PASSED else "failed")
 
 
-def report_timeline(reader: ScheduledRuns, now: datetime) -> Timeline | TimelineUnavailable:
-    try:
-        return reader.refresh(now)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        print(f"Scheduled runs: {error}", file=sys.stderr)
-        return {"error": "Scheduled runs are unavailable."}
-
-
-def start_refresh(reader: ScheduledRuns, now: datetime) -> Future[Timeline | TimelineUnavailable]:
+def start_refresh(reader: ScheduledRuns, now: datetime) -> Future[Timeline]:
     """Read journal history without delaying the live memory feed."""
-    result: Future[Timeline | TimelineUnavailable] = Future()
+    result: Future[Timeline] = Future()
 
     def refresh() -> None:
         try:
-            result.set_result(report_timeline(reader, now))
+            result.set_result(reader.refresh(now))
         except Exception as error:
             result.set_exception(error)
 
