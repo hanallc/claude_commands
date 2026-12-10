@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import errno
 import hashlib
+import io
 import json
 import multiprocessing
 import os
@@ -21,11 +22,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from typing import ClassVar, cast, final, override
 import unittest
 from unittest.mock import patch
 
-from scripts.lib import build_folders, zone
+from scripts.lib import build_folders, conf, zone
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -337,6 +339,7 @@ class FastTrackTests(MergeCheckpointFixture):
             "scripts/sample/check_probe.py": CHECK_PROBE,
             "scripts/sample/note.txt": "before\n",
             "scripts/production/add_unit.py": "VALUE = 'staff writer'\n",
+            "scripts/production/staff.py": "VALUE = 'staff'\n",
             "scripts/sample/bridge.py": "from scripts.production.add_unit import VALUE\n",
             **{f"folder/file{number}.txt": "before\n" for number in range(6)},
             "scripts/sample/test_item.py": DIRECT_TEST,
@@ -376,7 +379,7 @@ class FastTrackTests(MergeCheckpointFixture):
         self.control = self.root / "fast-track-control"
         self.control.mkdir()
         self.env.update({
-            "GATE_BASEDPYRIGHT": "basedpyright",
+            "GATE_BASEDPYRIGHT": "basedpyright", "UNIT_HISTORY_DIR": str(self.root / "history"),
             "FAST_TRACK_STATE_DIR": str(self.records_dir),
             "FAST_TRACK_TEST_EVENTS": str(self.events_path), "FAST_TRACK_TEST_CONTROL": str(self.control),
             "FAST_TRACK_TEST_LOCK": str(self.common_directory / "main-push.lock"),
@@ -386,8 +389,8 @@ class FastTrackTests(MergeCheckpointFixture):
         self.settings = {
             "max_changed_lines": 100, "max_files": 10, "check_time_limit_seconds": 30,
             "max_push_attempts": 2, "fetch_lock_attempts": 3, "fetch_lock_wait_seconds": 0,
-            "refused_paths": ["scripts/production/add_unit.py", "scripts/production/gate.py", "scripts/agents/*.py",
-                              "private-hooks/", "**/staff.json"],
+            "refused_paths": ["scripts/production/add_unit.py", "scripts/production/gate.py",
+                              "scripts/production/staff.py", "scripts/agents/*.py", "private-hooks/", "**/staff.json"],
         }
         self.save_config()
         self.executable(self.bin / "basedpyright", TYPE_TOOL)
@@ -504,7 +507,7 @@ owner.verify=verify
 
     def fast_track(self, *paths: str) -> subprocess.CompletedProcess[str]:
         return self.command("--unit", "alpha", "--production", self.production_name,
-                            "--why", "repair the sample", *(paths or ("scripts/sample/item.py",)))
+                            "--why", "List 1: repair the sample", *(paths or ("scripts/sample/item.py",)))
 
     def change_module(self) -> None:
         self.write(self.unit, "scripts/sample/item.py", MODULE.replace('VALUE = "before"', 'VALUE = "after"'))
@@ -720,14 +723,18 @@ owner.verify=verify
         self.save_config()
         self.assert_refused(self.fast_track("folder"), "folder/file0.txt")
 
-    def test_python_imports_of_refused_repo_modules_are_refused_transitively(self) -> None:
-        for source in ("from scripts.production.add_unit import VALUE\n",
-                       "from .bridge import VALUE\n",
-                       "from scripts.production import add_unit\n",
-                       "import scripts.production.add_unit\n"):
+    def test_python_imports_of_refused_repo_modules_are_accepted(self) -> None:
+        sources = ("from scripts.production.add_unit import VALUE\n",
+                   "from .bridge import VALUE\n",
+                   "from scripts.production import add_unit\n",
+                   "import scripts.production.add_unit\n")
+        for index, source in enumerate(sources):
             with self.subTest(source=source):
-                self.write(self.unit, "scripts/sample/entry.py", source)
-                self.assert_refused(self.fast_track("scripts/sample/entry.py"), "scripts/production/add_unit.py")
+                path = f"scripts/sample/entry{index}.py"
+                self.write(self.unit, path, source)
+                result = self.fast_track(path)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.git("show", f"main:{path}", cwd=self.origin), source.strip())
         self.assertEqual(self.observations("types"), [])
 
     def test_agents_cannot_bypass_the_staff_writer_refusal(self) -> None:
@@ -749,7 +756,7 @@ owner.verify=verify
                        "FAST_TRACK_COMMIT_RELEASE": str(release),
                        "PATH": str(pause_bin) + os.pathsep + self.env["PATH"]}
         with subprocess.Popen([sys.executable, str(COMMAND), "--unit", "beta",
-                               "--production", self.production_name, "--why", "repair the sample",
+                               "--production", self.production_name, "--why", "List 1: repair the sample",
                                "scripts/sample/item.py"], cwd=self.unit, env=environment,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as beta:
             try:
@@ -856,10 +863,13 @@ owner.verify=verify
             self.doc.unlink()
             self.doc = valid_doc
             self.production_name = "valid-production"
+            from scripts.agents import remote
             from scripts.production import staff
             from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+            # The document is on this host, so its showrunner, and through it its change list, is found on any host.
             with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
-                _ = fixture_member("showrunner", name=self.production_name, doc=staff.LiveDoc("natedev", valid_doc))
+                _ = fixture_member("showrunner", name=self.production_name,
+                                   doc=staff.LiveDoc(remote.local_machine(), valid_doc))
         else:
             _ = self.git("restore", "--staged", "--worktree", "scripts/sample/item.py", cwd=self.unit)
             self.write(self.unit, "local.txt", "unrelated local commit\n")
@@ -1181,12 +1191,14 @@ owner.verify=verify
         _ = self.git("merge", "--ff-only", "production", cwd=self.promote)
         self.change_module()
 
-        result = self.fast_track()
+        result = self.command("--unit", "alpha", "--production", self.production_name,
+                              "--why", "List item 1: repair the sample", "scripts/sample/item.py")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         tip = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
         row, = self.records()
         self.assertEqual((row["unit"], row["commit"], row["review"]), ("alpha", tip, "pending"))
+        self.assertIn("Change-Review-Item: L1", self.git("show", "-s", "--format=%B", tip, cwd=self.origin).splitlines())
         tests = self.observations("test")
         self.assertEqual({row["module"] for row in tests}, {"test_item", "test_item_extra"})
         for observed in tests:
@@ -1211,7 +1223,7 @@ owner.verify=verify
         tip = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
         self.assertNotEqual(tip, self.initial)
         self.assertEqual(self.git("show", "-s", "--format=%B", tip, cwd=self.origin),
-                         "fast-track(alpha): repair the sample\n\nFast-Track: alpha")
+                         "fast-track(alpha): List 1: repair the sample\n\nFast-Track: alpha\nChange-Review-Item: L1")
         self.assertEqual(self.git("show", f"{tip}:scripts/sample/item.py", cwd=self.origin),
                          MODULE.replace('VALUE = "before"', 'VALUE = "after"').strip())
         self.assertEqual((self.unit / "scripts/sample/item.py").read_text(), MODULE)
@@ -1245,7 +1257,7 @@ owner.verify=verify
             self.assertEqual(self.build_folder_state(clone), "free")
         row, = self.records()
         self.assertEqual((row["unit"], row["commit"], row["why"], row["review"]),
-                         ("alpha", tip, "repair the sample", "pending"))
+                         ("alpha", tip, "List 1: repair the sample", "pending"))
         self.assertRegex(str(row["patch_sha256"]), r"^[0-9a-f]{64}$")
         self.assertTrue(datetime.fromisoformat(str(row["time"]).replace("Z", "+00:00")).isoformat().endswith("+00:00"))
 
@@ -1291,7 +1303,7 @@ owner.verify=verify
 
     def test_sensitive_paths_are_refused_before_any_check(self) -> None:
         paths = (
-            "scripts/production/add_unit.py", "scripts/production/gate.py",
+            "scripts/production/add_unit.py", "scripts/production/gate.py", "scripts/production/staff.py",
             "scripts/agents/fixture.py", "private-hooks/nested/check.py", "state/private/staff.json",
         )
         for path in paths:
@@ -1344,6 +1356,12 @@ owner.verify=verify
         result = self.fast_track()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.observations("types"), [])
+
+    def test_a_reason_that_names_no_list_item_is_refused_before_the_push(self) -> None:
+        self.change_module()
+        result = self.command("--unit", "alpha", "--production", self.production_name,
+                              "--why", "repair the sample", "scripts/sample/item.py")
+        self.assert_refused(result, 'names no List item; nothing was pushed. Fix: start the fast-track reason')
 
     def test_red_gate_test_prevents_the_push(self) -> None:
         self.write(self.unit, "scripts/sample/item.py", MODULE.replace('VALUE = "before"', 'VALUE = "incorrect"'))
@@ -1522,6 +1540,62 @@ with gate.gate_recovery(repo):
         self.assertEqual([entry["review"] for entry in rows[1:]], ["pending", "pending"])
         pending = self.command("--pending", "--unit", "no-such")
         self.assertEqual((pending.returncode, pending.stdout), (0, ""))
+
+
+class FastTrackTakeBackTests(unittest.TestCase):
+    """List 2607 (Opus read point 4): the record goes only after its entries are off their items."""
+
+    def test_a_failed_take_back_keeps_the_record_and_a_good_one_discards_it(self) -> None:
+        from scripts.production import change_review, delivery_store, production_doc
+
+        commit = "a" * 40
+        doc = Path("/fixture/production.md")
+        for failure in (True, False):
+            output, errors = io.StringIO(), io.StringIO()
+            with (self.subTest(failure=failure),
+                  patch.object(production_doc, "read_production", return_value=SimpleNamespace(doc=doc)),
+                  patch.object(change_review, "remove_changes", return_value=["keeper/C1"],
+                               side_effect=change_review.ChangeReviewError("list locked") if failure else None) as remove,
+                  patch.object(delivery_store, "discard") as discard,
+                  redirect_stdout(output), redirect_stderr(errors)):
+                fast_track.take_back(commit, "fixture")
+                remove.assert_called_once_with(commit, doc)
+                if failure:
+                    discard.assert_not_called()
+                    self.assertIn("its record stays: list locked", errors.getvalue())
+                else:
+                    discard.assert_called_once_with(commit, commit)
+                    self.assertIn("taken off: keeper/C1", output.getvalue())
+
+    def test_a_push_that_never_reached_main_is_taken_back_once_main_moves(self) -> None:
+        """List 2607 tip 4: after a failed main read kept the entries, the next reconcile takes them back once."""
+        commit, repo, path = "c" * 40, Path("/unit"), Path("/attempts/one.json")
+        row = {"unit": "alpha", "repo": str(repo), "commit": commit, "time": "2026-12-10T00:00:00+00:00"}
+        attempt = cast(fast_track.PushAttempt, cast(object, {"restore": {"record": row}, "base": "b" * 40,
+                                                              "publication": "prepared", "production": "fixture"}))
+        runner = fast_track.GitRunner()
+        with (patch.object(fast_track, "attempts", return_value=[(path, attempt)]),
+              patch.object(fast_track, "read_attempt", return_value=attempt),
+              patch.object(fast_track, "record_lock", return_value=nullcontext()),
+              patch.object(fast_track, "fetch_main"), patch.object(fast_track, "save_attempt"),
+              patch.object(fast_track, "is_on_main", return_value=False),
+              patch.object(runner, "git", return_value="d" * 40 + "\n"),
+              patch.object(fast_track, "take_back") as take_back):
+            for _ in range(2):
+                _ = fast_track.reconcile(runner, repo, "alpha", settings_read=cast(conf.ConfigRead, cast(object, None)))
+        take_back.assert_called_once_with(commit, "fixture")
+        self.assertEqual(attempt["publication"], "not_published")
+
+    def test_a_main_that_cannot_be_read_keeps_the_entries(self) -> None:
+        """Opus read tip 2c, point 2: the push can be on main when its reply was lost, so a failed read takes nothing back."""
+        def failed(*_arguments: object) -> str:
+            raise OSError("network down")
+
+        runner = SimpleNamespace(git=failed)
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.assertTrue(fast_track.landed_after_all(cast(fast_track.GitRunner, cast(object, runner)), Path("/copy"), "b" * 40))
+        self.assertIn("its entries and record stay: network down", errors.getvalue())
 
 
 if __name__ == "__main__":

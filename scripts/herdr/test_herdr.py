@@ -9,7 +9,7 @@ from importlib import import_module
 import io
 import ctypes
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -109,6 +109,17 @@ def native_process_commands(pid: int, *, generations: tuple[herdr.AgentProcessId
           patch.object(session_records, "process_start", side_effect=process_start)):
         yield
 
+
+
+def capture_sourced(client: herdr.Herdr) -> list[str]:
+    """Record the text of each launch script file the pane shell sources; the launch removes the file."""
+    sourced: list[str] = []
+
+    def source(_pane: str, command: list[str], **_options: str) -> None:
+        sourced.append(Path(command[1]).read_text(encoding="utf-8"))
+
+    cast(Mock, client.run_in_pane).side_effect = source
+    return sourced
 
 class ClaudeForegroundSocket(NamedTuple):
     """A fixture socket response that identifies one foreground Claude process."""
@@ -1625,14 +1636,14 @@ class PromptSubmissionTests(unittest.TestCase):
 
     def test_inaccessible_projects_directory_blocks_an_opening_send(self) -> None:
         self.submit_on_type = True
-        iterdir = Path.iterdir
+        scandir = os.scandir
 
-        def list_projects(path: Path) -> Iterable[Path]:
-            if path == self.transcript.config_dir / "projects":
+        def list_projects(path: str | os.PathLike[str]) -> object:
+            if Path(path) == self.transcript.config_dir / "projects":
                 raise PermissionError("fixture projects directory denied")
-            return iterdir(path)
+            return scandir(path)
 
-        with patch.object(Path, "iterdir", list_projects):
+        with patch.object(os, "scandir", side_effect=list_projects):
             outcome = self.submit(timeout_ms=1000)
         assert isinstance(outcome, herdr.PromptNotSubmitted)
         self.assertIn("transcript unreadable", outcome.reason)
@@ -3424,6 +3435,7 @@ class LaunchDestinationTests(StaffTestCase):
         cast(Mock, client.command_terminal).return_value = "fork-terminal"
         started = cast(Mock, client.start_agent)
         started.return_value = herdr.PromptSubmissionNotRequired()
+        sourced = capture_sourced(client)
         prepared = herdr.PreparedAgentEnvironment(self.root, {"HOME": str(self.root)},
                                                   frozenset({"CLAUDE_CONFIG_DIR"}))
         arguments = ["--resume", source, "--fork-session", "-n", "clone"]
@@ -3440,8 +3452,9 @@ class LaunchDestinationTests(StaffTestCase):
         setup = cast(Mock, client.run_in_pane).call_args
         assert setup is not None
         self.assertEqual(setup.kwargs["terminal"], "fork-terminal")
-        command = shlex.join(cast(list[str], setup.args[1]))
-        result = subprocess.run([BASH_BINARY, "-c", command + '\nprintf "%s" "${CLAUDE_CONFIG_DIR-unset}"'],
+        self.assertEqual(cast(list[str], setup.args[1])[0], ".")
+        command = sourced[-1]
+        result = subprocess.run([BASH_BINARY, "-c", command + 'printf "%s" "${CLAUDE_CONFIG_DIR-unset}"'],
                                 env={"CLAUDE_CONFIG_DIR": "/server/account"}, text=True,
                                 capture_output=True, check=True)
         self.assertEqual(result.stdout, "unset")
@@ -3622,6 +3635,31 @@ class LaunchDestinationTests(StaffTestCase):
                 self.assertEqual(prepared.env, expected)
                 self.assertEqual(prepared.unset_environment & removed, removals)
 
+    def test_a_long_environment_with_a_quote_reaches_the_pane_shell(self) -> None:
+        value = "it's " + "x" * 20_000
+        environment = {"PATH": os.defpath, "LONG_FIXTURE": value}
+        client = Mock(spec=herdr.Herdr)
+        cast(Mock, client.panes).return_value = [{"pane_id": "launched-pane", "terminal_id": "terminal"}]
+        typed: list[str] = []
+        sourced: list[str] = []
+
+        def run_in_pane(_pane: str, command: list[str], **_options: str) -> None:
+            typed.append(shlex.join(command))
+            sourced.append(Path(command[1]).read_text(encoding="utf-8"))
+
+        cast(Mock, client.run_in_pane).side_effect = run_in_pane
+        with (patch.object(herdr, "Herdr", return_value=client),
+              patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
+            _ = herdr.launch_prepared_agent("agents", herdr.ExistingPane("launched-pane", "terminal"),
+                herdr.PreparedAgentEnvironment(self.root, environment), "codex", [],
+                herdr.NoOpeningPrompt(), 5000, agent="existing")
+        self.assertLess(len(typed[0]), 512)
+        self.assertFalse(Path(shlex.split(typed[0])[1]).exists())
+        shell = subprocess.run([shutil.which("zsh") or "/bin/zsh", "-dfi"],
+            input=f'{sourced[0]}\nprint -r -- "$LONG_FIXTURE"\n', cwd=self.root,
+            env={**environment, **fixture_zsh_environment()}, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertIn(value, shell.stdout.splitlines(), shell.stderr)
+
     def test_every_launch_keeps_the_shell_after_the_agent_returns(self) -> None:
         for kind in ("claude", "codex"):
             purposes = ("worker", "unit", "side", "existing") if kind == "codex" else ("worker", "unit", "side")
@@ -3645,6 +3683,7 @@ class LaunchDestinationTests(StaffTestCase):
                         client = Mock(spec=herdr.Herdr)
                         cast(Mock, client.result).return_value = {"pane": {"pane_id": "launched-pane"}}
                         cast(Mock, client.panes).return_value = [{"pane_id": "launched-pane", "terminal_id": "terminal"}]
+                        sourced = capture_sourced(client)
                         with (patch.dict(os.environ, inherited if purpose == "side" else {}),
                               patch.object(herdr, "Herdr", return_value=client),
                               patch.object(herdr, "open_tab", return_value="launched-pane") as opened,
@@ -3658,9 +3697,7 @@ class LaunchDestinationTests(StaffTestCase):
                         if kind == "codex" and isinstance(destination, herdr.SplitPane):
                             options = cast(tuple[str, ...], cast(Mock, client.result).call_args.args)
                             self.assertFalse(any(option.startswith(("TMPDIR=", "CLAUDE_SESSION_FOLDER=")) for option in options))
-                        script = cast(list[str], cast(Mock, client.run_in_pane).call_args.args[1])[1]
-                        command = shlex.join(["eval", script])
-                        setup = (command + "\n") * setups
+                        setup = (sourced[-1] + "\n") * setups
                         shell = subprocess.run([shutil.which("zsh") or "/bin/zsh", "-dfi"],
                             input=(f'{kind}() {{ print agent-returned; '
                                    'print -r -- "$TMPDIR $CLAUDE_SESSION_FOLDER"; return 23; }\n'
@@ -3723,7 +3760,11 @@ class LaunchDestinationTests(StaffTestCase):
 
     def test_a_member_claude_launch_starts_in_the_member_session_folder(self) -> None:
         member = fixture_member("showrunner", name="boss")
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"AGENT_NOTES_DIR": str(Path.home() / "launch-notes")})))
+        registry = self.root / "models.conf"
+        _ = registry.write_text("[production.claude]\nshowrunner=opus:high\n[claude.agents]\nopus=high\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "AGENT_NOTES_DIR": str(Path.home() / "launch-notes"), "MODELS_CONFIG_FILE": str(registry),
+        })))
         create_staff_launch_claude_account("claude2", "claude2@example.invalid")
         account = self.root / "folder-account"
         account.mkdir()
@@ -3879,7 +3920,10 @@ with open({str(published)!r}, 'w') as output:
                     return {"pane": {"pane_id": "worker-pane"}}
                 cast(Mock, client.result).side_effect = process_info
                 def run_command(pane: str, command: list[str], *, terminal: str = "") -> None:
+                    if command[0] == ".":
+                        sourced.append(Path(command[1]).read_text(encoding="utf-8"))
                     run_in_pane(cast(herdr.Herdr, client), pane, command, terminal=terminal)
+                sourced: list[str] = []
                 cast(Mock, client.run_in_pane).side_effect = run_command
                 def start(*_args: object, **_kwargs: object) -> herdr.PromptSubmissionNotRequired:
                     events.append("start")
@@ -3920,27 +3964,26 @@ with open({str(published)!r}, 'w') as output:
                     self.assertEqual(cast(Mock, client.result).call_args_list,
                                      [call("pane", "process-info", "--pane", "worker-pane")])
                     self.assertEqual(events, ["process-info", "start"])
-                    command = cast(list[str], cast(Mock, client.run_in_pane).call_args.args[1])
-                    self.assertIn("CODEX_HOME=/account", command[1])
-                    self.assertIn("cd -- /tmp", command[1])
+                    self.assertIn("CODEX_HOME=/account", sourced[-1])
+                    self.assertIn("cd -- /tmp", sourced[-1])
 
     def test_existing_pane_removes_legacy_labels_in_a_private_shell(self) -> None:
         client = Mock(spec=herdr.Herdr)
         cast(Mock, client.panes).return_value = [{"pane_id": "worker", "terminal_id": "terminal-one"}]
+        sourced = capture_sourced(client)
         prepared = herdr.PreparedAgentEnvironment(self.root, {
             "CODEX_THREAD_ID": "replacement-native-id", "KEPT_SETTING": "kept"})
         with (patch.object(herdr, "Herdr", return_value=client),
               patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
             _ = herdr.launch_prepared_agent("agents", herdr.ExistingPane("worker", "terminal-one"),
                 prepared, "codex", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
-        command = cast(list[str], cast(Mock, client.run_in_pane).call_args.args[1])
         legacy = "SHOWRUNNER_" + "UNIT"
         unit_id = legacy + "_ID"
         shell_environment = {"PATH": os.environ["PATH"], legacy: "old production", unit_id: "old",
                              "SHOWRUNNER_EXTRA": "old value=with spaces", "CODEX_THREAD_ID": "old-native-id"}
         query = (f"; printf '%s\\n' \"${{{legacy}-unset}}\" \"${{{unit_id}-unset}}\" "
                  '"${SHOWRUNNER_EXTRA-unset}" "$CODEX_THREAD_ID" "$KEPT_SETTING"')
-        result = subprocess.run([shutil.which("sh") or "/bin/sh", "-c", command[1] + query],
+        result = subprocess.run([shutil.which("sh") or "/bin/sh", "-c", sourced[-1].rstrip("\n") + query],
                                 env=shell_environment, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ["unset", "unset", "unset", "replacement-native-id", "kept"])
@@ -3999,20 +4042,20 @@ with open({str(published)!r}, 'w') as output:
         cast(Mock, client.pane_activity).return_value = herdr.PaneAtShell()
         cast(Mock, client.startup_processes).return_value = herdr.PaneStartupObservation(herdr.PaneShell(123), herdr.PaneAtShell())
         lock = "STAFF_ROW_FD_0e8d7a1b-61d3-464c-98df-92de4ec0114c"
+        sourced = capture_sourced(client)
         with (patch.dict(os.environ, {lock: "99"}), patch.object(herdr, "Herdr", return_value=client), patch.object(herdr.nix_env, "ensure", return_value=herdr.nix_env.NoEnvrc({"PATH": "/bin", "CLAUDE_CONFIG_DIR": str(self.root / "account"), lock: "99"})), patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
             prepared = herdr.prepare_agent_environment("/tmp", {}, frozenset({"EXCLUDED_TOKEN"}))
             self.assertIsInstance(prepared, herdr.PreparedAgentEnvironment)
             _ = herdr.launch_prepared_agent("agents", herdr.ExistingPane("worker", "terminal-one"),
                 cast(herdr.PreparedAgentEnvironment, prepared), "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
-        command = cast(list[str], cast(Mock, client.run_in_pane).call_args.args[1])
-        removed = command[1].split("unset ", 1)[1].split(" && export", 1)[0].split()
+        removed = sourced[-1].split("unset ", 1)[1].split(" && export", 1)[0].split()
         self.assertNotIn(lock, removed)
         self.assertNotIn(lock, herdr.child_environment({lock: "99"}))
         self.assertIn("EXCLUDED_TOKEN", removed)
         self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", removed)
         check = "import os; print(os.environ.get('EXCLUDED_TOKEN', 'absent'), os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', 'absent'), os.environ.get('HERDR_PANE_ID', 'absent'), os.environ.get('CLAUDE_CONFIG_DIR', 'absent'))"
         probe = shlex.join([sys.executable, "-c", check])
-        script = "claude() { " + probe + "; }\nalias claude=" + shlex.quote("CLAUDE_CONFIG_DIR=/wrong " + probe) + "\n" + command[1] + "\nclaude\n"
+        script = "claude() { " + probe + "; }\nalias claude=" + shlex.quote("CLAUDE_CONFIG_DIR=/wrong " + probe) + "\n" + sourced[-1] + "claude\n"
         shell = subprocess.run(["zsh", "-c", script],
             env={**os.environ, "EXCLUDED_TOKEN": "stale", "CLAUDE_CODE_OAUTH_TOKEN": "stale", "HERDR_PANE_ID": "worker"},
             capture_output=True, text=True, check=True)
@@ -4485,6 +4528,42 @@ class HerdrTests(unittest.TestCase):
               patch.object(client, "run", side_effect=run)):
             yield commands
 
+    def test_codex_clone_reads_the_footer_below_a_short_draft(self) -> None:
+        from scripts.agents import clone_session
+        from scripts.lib import models_registry
+
+        client = self.herdr
+        pane, identity = "w1:p1", "clone-source"
+        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture-start", {})
+        launch = herdr.ForegroundLaunch(process, 42, str(self.root), ["codex"])
+        source = clone_session.CloneSource(identity, pane, "codex", launch, staff.NotAClone())
+        screen = "› A short draft\n\n  gpt-6.2-astra xhigh"
+        with (patch.object(client, "run", side_effect=[screen]),
+              patch.object(client, "command_terminal", return_value="fixture-terminal"),
+              patch.object(client, "native_session", return_value=identity)):
+            live = clone_session._live_settings(source, client, self.root)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(live, models_registry.LaunchSettings("codex", "gpt-6.2-astra", "xhigh", ""))
+
+    def test_reverse_transcript_read_starts_at_the_last_complete_record(self) -> None:
+        class MeasuredTranscript(io.BytesIO):
+            bytes_read: int = 0
+
+            @override
+            def read(self, size: int | None = -1) -> bytes:
+                block = super().read(size)
+                self.bytes_read += len(block)
+                return block
+
+        prefix = b"older\n" * 65536
+        long_record = b"x" * 150000
+        stream = MeasuredTranscript(prefix + long_record + b"\nlatest\nunfinished")
+        records = herdr.complete_transcript_lines_from_end(stream)
+        self.assertEqual(next(records), b"latest")
+        self.assertLess(stream.bytes_read, len(prefix))
+        self.assertEqual(next(records), long_record)
+        self.assertEqual(next(records), b"older")
+        records.close()
+
     def test_answer_question_checks_the_target_with_the_expected_composer_before_each_key(self) -> None:
         client = self.herdr
         pane, session, text = "w1:p1", "fixture-question", "Use JSON."
@@ -4583,7 +4662,7 @@ class HerdrTests(unittest.TestCase):
         text = "/model gpt-6.2-sol --reasoning=high"
         for draft in ("", "typed text", " "):
             screen = f"Earlier output\n  › {draft}\n\n  gpt-6.1-sol medium"
-            responses = [screen, screen, ""]
+            responses = [screen, ""]
             with (self.subTest(draft=draft),
                   patch.dict(os.environ, {"CONVERSATION_PAUSE_STATE_DIR": str(self.root / "evidence")}),
                   patch.object(client, "readiness",
@@ -4595,45 +4674,134 @@ class HerdrTests(unittest.TestCase):
                 transport.attach_mock(native, "conversation")
                 transport.attach_mock(destination, "terminal")
                 transport.attach_mock(run, "run")
-                reads = [
-                    call("pane", "read", pane, "--source", "recent-unwrapped", "--lines", "60", deadline=math.inf),
-                    call("pane", "read", pane, "--source", "visible", "--format", "ansi"),
-                ]
+                reads = [call("pane", "read", pane, "--source", "visible", "--format", "ansi")]
                 if draft:
                     with self.assertRaisesRegex(herdr_types.HerdrFailure, "^has unsent text$"):
-                        _ = client.idle_command(pane, terminal, text, target=session, codex=True)
+                        client.idle_command(pane, terminal, text, target=session, codex=True)
                     self.assertEqual(run.call_args_list, reads)
                 else:
-                    self.assertEqual(client.idle_command(pane, terminal, text, target=session, codex=True),
-                                     ("Earlier output",))
+                    client.idle_command(pane, terminal, text, target=session, codex=True)
                     self.assertEqual(run.call_args_list, [*reads, call("agent", "prompt", pane, text)])
                 self.assertEqual([step[0] for step in transport.mock_calls],
-                                 ["run", "conversation", "terminal", "run"] + ([] if draft else ["run"]))
+                                 ["conversation", "terminal", "run"] + ([] if draft else ["run"]))
 
-    def test_idle_command_refuses_a_conversation_that_changes_during_the_history_read(self) -> None:
+    def test_idle_command_still_requires_idle_by_default(self) -> None:
+        client = self.herdr
+        with (patch.object(client, "readiness",
+                           return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
+              patch.object(client, "run") as run):
+            with self.assertRaisesRegex(herdr_types.HerdrFailure, "the pane is not idle"):
+                client.idle_command("w1:p1", "terminal-1", "/resume", target="fixture-submission", codex=True)
+        run.assert_not_called()
+
+    def test_working_claude_command_submits_while_output_scrolls(self) -> None:
+        client = self.herdr
+        pane, terminal, target = "w1:p1", "terminal-1", "fixture-submission"
+        output_rows = 1100
+
+        def read_screen(pane_id: str) -> str:
+            nonlocal output_rows
+            self.assertEqual(pane_id, pane)
+            output_rows += 1
+            return f"Output line {output_rows}\n\n────────\n❯ \n────────\n  Opus 5.5 medium\n"
+
+        def pane_rows(*arguments: str) -> dict[str, object]:
+            self.assertEqual(arguments, ("pane", "get", pane))
+            return {"pane": {"scroll": {"viewport_rows": 6, "max_offset_from_bottom": output_rows,
+                                        "offset_from_bottom": 0}}}
+
+        with (patch.dict(os.environ, {"CONVERSATION_PAUSE_STATE_DIR": str(self.root / "evidence")}),
+              patch.object(client, "readiness",
+                           return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
+              patch.object(client, "check_command_target") as check_target,
+              patch.object(client, "_prompt") as prompt,
+              patch.object(client, "result", side_effect=pane_rows) as get,
+              patch.object(client, "_visible_screen", side_effect=read_screen) as visible):
+            client.idle_command(pane, terminal, "/effort high", target=target, codex=False, allow_working=True)
+        self.assertEqual(visible.call_args_list, [call(pane), call(pane)])
+        check_target.assert_called_once_with(pane, terminal, target=target, codex=False)
+        get.assert_not_called()
+        prompt.assert_called_once_with(pane, "/effort high")
+
+    def test_working_command_refuses_a_draft_that_appears_after_the_first_composer_read(self) -> None:
+        client = self.herdr
+        pane, terminal, session = "w1:p1", "terminal-1", "fixture-submission"
+        empty = "Earlier output\n  › \n\n  gpt-6.1-sol medium"
+        screen = empty
+
+        def read_composer(_pane: str) -> str:
+            nonlocal screen
+            observed = screen
+            screen = empty.replace("› ", "› typed text")
+            return observed
+
+        with (patch.object(client, "readiness",
+                           return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
+              patch.object(client, "read", return_value=empty) as scrollback,
+              patch.object(client, "native_session", return_value=session),
+              patch.object(client, "command_terminal", return_value=terminal),
+              patch.object(client, "_visible_screen", side_effect=read_composer) as visible,
+              patch.object(client, "_prompt") as submit):
+            with self.assertRaisesRegex(herdr_types.HerdrFailure, "^has unsent text$"):
+                client.idle_command(pane, terminal, "/model gpt-6.2-sol --reasoning=high",
+                                    target=session, codex=True, allow_working=True)
+        self.assertEqual(visible.call_args_list, [call(pane), call(pane)])
+        submit.assert_not_called()
+        scrollback.assert_not_called()
+
+    def test_socket_request_uses_the_remaining_deadline_for_each_exchange_step(self) -> None:
+        now = 100.0
+        fragments = iter((b'{"result":', b'{"ok":true}}\n'))
+
+        def connected(address: str) -> None:
+            nonlocal now
+            self.assertTrue(address.endswith("/herdr.sock"))
+            now += 0.125
+
+        def sent(request: bytes) -> None:
+            nonlocal now
+            self.assertTrue(request.endswith(b"\n"))
+            now += 0.125
+
+        def receive(size: int) -> bytes:
+            nonlocal now
+            self.assertGreater(size, 0)
+            now += 0.0625
+            return next(fragments)
+
+        set_timeout = Mock()
+        stream = SimpleNamespace(connect=connected, sendall=sent, recv=receive, settimeout=set_timeout)
+        with (patch.object(time, "monotonic", side_effect=lambda: now), operation_deadline.within(100.5),
+              patch("socket.socket", return_value=nullcontext(stream))):
+            self.assertEqual(herdr.session_socket_request("fixture", "pane.process_info"), {"ok": True})
+        self.assertEqual(set_timeout.call_args_list, [call(0.5), call(0.375), call(0.25), call(0.1875)])
+
+    def test_working_command_refuses_a_conversation_that_changes_during_the_first_composer_read(self) -> None:
         client = self.herdr
         pane, terminal, session = "w1:p1", "terminal-1", "fixture-submission"
         text = "/model gpt-6.2-sol --reasoning=high"
+        screen = "Earlier output\n  › \n\n  gpt-6.1-sol medium"
         conversation = session
 
-        def read_history(pane: str, lines: int, *, joined: bool, ansi: bool, deadline: float = math.inf) -> str:
+        def read_composer(pane_id: str) -> str:
             nonlocal conversation
-            del pane, lines, joined, ansi, deadline
+            self.assertEqual(pane_id, pane)
             conversation = "replacement"
-            return "Earlier output\n  › \n\n  gpt-6.1-sol medium"
+            return screen
 
         def read_conversation(_pane: str, _kind: str, _timeout: float) -> str:
             return conversation
 
         with (patch.dict(os.environ, {"CONVERSATION_PAUSE_STATE_DIR": str(self.root / "evidence")}),
               patch.object(client, "readiness",
-                           return_value={"agent_status": herdr.AgentStatus.IDLE, "interactive_ready": True}),
+                           return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
               patch.object(client, "native_session", side_effect=read_conversation),
               patch.object(client, "command_terminal", return_value=terminal),
-              patch.object(client, "read", side_effect=read_history),
-              patch.object(client, "run") as run):
+              patch.object(client, "_visible_screen", side_effect=read_composer) as visible,
+              patch.object(client, "run", return_value=screen) as run):
             with self.assertRaisesRegex(herdr_types.HerdrFailure, "the conversation changed"):
-                _ = client.idle_command(pane, terminal, text, target=session, codex=True)
+                client.idle_command(pane, terminal, text, target=session, codex=True, allow_working=True)
+        visible.assert_called_once_with(pane)
         run.assert_not_called()
 
     def test_timed_out_prose_keeps_its_source_in_the_delayed_hook(self) -> None:
@@ -5473,15 +5641,16 @@ class HerdrTests(unittest.TestCase):
         _ = shutil.copy2(Path(herdr.__file__).with_name("place.py"), isolated / "place.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("herdr_types.py"), isolated / "herdr_types.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("pane_launch.py"), isolated / "pane_launch.py")
+        _ = shutil.copy2(Path(herdr.__file__).with_name("launch_records.py"), isolated / "launch_records.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("message_proof.py"), isolated / "message_proof.py")
         message = isolated.parent / "message"
         copy_session_modules(message)
         _ = shutil.copytree(Path(herdr.__file__).resolve().parents[1] / "lib", isolated.parent / "lib", dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__", "test_*"))
         for relative in ("accounts/moves.py", "accounts/role_map.py", "accounts/worker_names.py",
-                         "agents/member_launch.py", "agents/remote.py", "agents/stop_results.py",
+                         "agents/member_launch.py", "agents/remote.py", "agents/staff_record.py", "agents/stop_results.py",
                          "agents/worker_lifecycle.py", "message/session_send.py", "whoami/note_file.py",
-                         "production/production_doc.py", "production/production_names.py",
+                         "production/development_roles.py", "production/production_doc.py", "production/production_names.py",
                          "production/showrunners.py", "production/staff.py", "production/behavior_check.py"):
             destination = isolated.parent / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -5894,17 +6063,16 @@ class HerdrTests(unittest.TestCase):
                 json.dumps({"result": {"process_info": {"shell_pid": 998070 + n}}}))
         process_reads: list[str] = []
         def server(*_arguments: object) -> object:
-            replies = io.StringIO()
+            replies = io.BytesIO()
             def send(data: bytes) -> None:
                 request = cast(dict[str, object], json.loads(data.splitlines()[0]))
                 params = cast(dict[str, object], request["params"])
                 pane = str(params["pane_id"])
                 process_reads.append(pane)
-                _ = replies.write(json.dumps({"id": pane, "result": {"process_info": {
-                    "shell_pid": 998070 + int(pane[-1])}}}) + "\n")
+                _ = replies.write((json.dumps({"id": pane, "result": {"process_info": {
+                    "shell_pid": 998070 + int(pane[-1])}}}) + "\n").encode())
                 _ = replies.seek(0)
-            return nullcontext(SimpleNamespace(connect=Mock(), sendall=send, settimeout=Mock(),
-                                                makefile=Mock(return_value=replies)))
+            return nullcontext(SimpleNamespace(connect=Mock(), sendall=send, settimeout=Mock(), recv=replies.read))
 
         for repeated_scope in (False, True):
             with self.subTest(repeated_scope=repeated_scope):
@@ -6349,12 +6517,21 @@ class HerdrTests(unittest.TestCase):
         prepared = herdr.PreparedAgentEnvironment(self.root,
             {"TERM": "dumb", "COLORTERM": "", "KEPT_SETTING": "kept"},
             frozenset({"TERM", "COLORTERM", "REMOVED_SETTING"}))
-        launched = herdr.launch_prepared_agent("fixture", herdr.ExistingPane("w1:p1", "terminal-one"),
-            prepared, "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
+        write_script = herdr._launch_script_file  # pyright: ignore[reportPrivateUsage]
+        sourced: list[str] = []
+
+        def keep_text(script: str) -> Path:
+            path = write_script(script)
+            sourced.append(path.read_text(encoding="utf-8"))
+            return path
+
+        with patch.object(herdr, "_launch_script_file", side_effect=keep_text):
+            launched = herdr.launch_prepared_agent("fixture", herdr.ExistingPane("w1:p1", "terminal-one"),
+                prepared, "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
         self.assertIsInstance(launched.outcome, herdr.PromptSubmissionNotRequired)
-        command, = [command for command in self.commands()
-                    if command[2:4] == ["pane", "run"] and command[5].startswith("eval ")]
-        script = shlex.split(command[5])[1]
+        _command, = [command for command in self.commands()
+                     if command[2:4] == ["pane", "run"] and command[5].startswith(". ")]
+        script, = sourced
         exports = shlex.split(script.split(" && export ", 1)[1])
         removals = shlex.split(script.rsplit("unset ", 1)[1].split(" && export ", 1)[0])
         self.assertIn("KEPT_SETTING=kept", exports)
@@ -9364,7 +9541,7 @@ class SavedLayoutTests(unittest.TestCase):
             ("producer", "second-producer", "producers"))
         configuration = self.root / "configuration"
         configuration.mkdir()
-        _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n")
+        _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n# range: 1..\ndelivery_receipt_days=7\n")
         write_session_retries_fixture(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         for kind, name, workspace in cases:
@@ -9374,7 +9551,7 @@ class SavedLayoutTests(unittest.TestCase):
                 record = staff.StaffSnapshot((row,))
                 self.assertEqual(client.saved_row_tab(row.id, row.name, herdr.row_workspace(row, record, row.name)),
                                  herdr.NewTab(workspace, name))
-        _ = (configuration / "staff.conf").write_text("producer_workspace=crew\n")
+        _ = (configuration / "staff.conf").write_text("producer_workspace=crew\n# range: 1..\ndelivery_receipt_days=7\n")
         producer = staff.StaffRow(staff.StaffId("producer-row"), "producer", "custom-producer", staff.STAFF_ROOT,
                                   current_session=staff.StaffId("producer-current"))
         self.assertEqual(client.saved_row_tab(producer.id, producer.name,
@@ -9383,7 +9560,7 @@ class SavedLayoutTests(unittest.TestCase):
         self.assertEqual(client.saved_row_tab("missing-row", "unit", "production"),
                          herdr.NewTab("production", "unit"))
 
-        _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n")
+        _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n# range: 1..\ndelivery_receipt_days=7\n")
         owner = fixture_member("producer", name="owner")
         other = fixture_member("producer", name="other-owner")
         for case, binding, native, launch_owner in (

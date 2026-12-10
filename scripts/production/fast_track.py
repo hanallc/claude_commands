@@ -8,7 +8,6 @@ except FileNotFoundError:
     pass
 
 import argparse
-import ast
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -244,12 +243,12 @@ def patch_counts(runner: GitRunner, repo: Path, patch: bytes) -> list[tuple[str,
     return counts
 
 
-def check_size(runner: GitRunner, repo: Path, counts: list[tuple[str, int, int]], config: FastTrackLimits) -> None:
+def check_size(counts: list[tuple[str, int, int]], config: FastTrackLimits) -> None:
     if sum(added + removed for _, added, removed in counts) > config.max_changed_lines:
         raise Refused("max_changed_lines exceeded")
     if len(counts) > config.max_files:
         raise Refused("max_files exceeded")
-    check_paths(runner, repo, [path for path, _, _ in counts], config)
+    check_paths([path for path, _, _ in counts], config)
 
 
 def refused_path(path: str, config: FastTrackLimits) -> bool:
@@ -257,65 +256,10 @@ def refused_path(path: str, config: FastTrackLimits) -> bool:
                for pattern in config.refused_paths)
 
 
-def imported_paths(runner: GitRunner, repo: Path, path: str) -> set[str]:
-    source = repo / path
-    if source.is_file():
-        text = source.read_text()
-    else:
-        text = runner.git(repo, "show", f"HEAD:{path}")
-    try:
-        tree = ast.parse(text, filename=path)
-    except SyntaxError as error:
-        raise Refused(f"invalid Python module {path}: {error}") from error
-    imported: set[str] = set()
-    for node in ast.walk(tree):
-        modules: list[tuple[Path, str]] = []
-        if isinstance(node, ast.Import):
-            modules.extend((Path(path).parent, alias.name) for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            directory = Path(path).parent
-            if node.level:
-                for _level in range(node.level - 1):
-                    directory = directory.parent
-            module = node.module or ""
-            modules.append((directory if node.level else Path(path).parent, module))
-            modules.extend((directory if node.level else Path(path).parent,
-                            ".".join(part for part in (module, alias.name) if part))
-                           for alias in node.names if alias.name != "*")
-        for directory, module in modules:
-            relative = Path(*module.split(".")) if module else Path()
-            roots = (directory,) if isinstance(node, ast.ImportFrom) and node.level else (directory, Path())
-            for root in roots:
-                candidate = root / relative
-                files = (candidate.with_suffix(".py"), candidate / "__init__.py") if module else (candidate / "__init__.py",)
-                found = next((p for p in files if (repo / p).is_file()), None)
-                if found is not None:
-                    imported.add(found.as_posix())
-                    # A package initializer can import a refused module as well.
-                    for parent in found.parents:
-                        initializer = parent / "__init__.py"
-                        if (repo / initializer).is_file():
-                            imported.add(initializer.as_posix())
-                    break
-    return imported
-
-
-def check_paths(runner: GitRunner, repo: Path, paths: list[str], config: FastTrackLimits) -> None:
+def check_paths(paths: list[str], config: FastTrackLimits) -> None:
     for path in paths:
         if refused_path(path, config):
             raise Refused(f"refused path: {path}")
-        if not path.endswith(".py"):
-            continue
-        pending = [path]
-        seen: set[str] = set()
-        while pending:
-            dependency = pending.pop()
-            if dependency in seen:
-                continue
-            seen.add(dependency)
-            if refused_path(dependency, config):
-                raise Refused(f"refused import: {path} imports {dependency}")
-            pending.extend(imported_paths(runner, repo, dependency) - seen)
 
 
 def state_file() -> Path:
@@ -471,9 +415,9 @@ def check_command(command: list[str], repo: Path, environment: dict[str, str], d
         raise Refused(f"fast check failed: {' '.join(command)}")
 
 
-def fast_check(runner: GitRunner, repo: Path, paths: list[str], config: FastTrackLimits) -> None:
+def fast_check(repo: Path, paths: list[str], config: FastTrackLimits) -> None:
     deadline = time.monotonic() + config.check_time_limit_seconds
-    check_paths(runner, repo, paths, config)
+    check_paths(paths, config)
     python_paths = [Path(p) for p in paths if p.endswith(".py")]
     python_files = [p for p in python_paths if (repo / p).is_file()]
     modules: set[Path] = set()
@@ -692,6 +636,10 @@ def reconcile(runner: GitRunner, repo: Path, unit: str, *, finish: bool = False,
                 row = attempt["restore"]["record"]
                 if not is_on_main(runner, repo, row["commit"]):
                     if runner.git(repo, "rev-parse", "origin/main").strip() != attempt["base"]:
+                        # List 2607: main moved past the base without the commit, so the push never landed.
+                        # A failed main read after the push kept its entries; this step takes them back.
+                        if attempt["publication"] != "not_published":
+                            take_back(row["commit"], attempt["production"])
                         attempt["publication"] = "not_published"
                         save_attempt(path, attempt)
                     continue
@@ -774,13 +722,53 @@ def commit_identity(runner: GitRunner, repo: Path) -> list[str]:
     return options
 
 
+def landed_after_all(runner: GitRunner, copy: Path, commit: str) -> bool:
+    """Whether main has the commit, read again from origin.
+
+    A failed read counts as on main, so the entries and the record stay (Opus read tip 2c, point 2): the remote
+    can hold a push whose reply the client lost, and an entry too many is a smaller fault than a change with none.
+    """
+    try:
+        _ = runner.git(copy, "fetch", "origin", "main")
+        return is_on_main(runner, copy, commit)
+    except (Refused, OSError, subprocess.SubprocessError) as error:
+        print(f"fast-track: {commit[:10]}: main cannot be read, so its entries and record stay: {error}",
+              file=sys.stderr, flush=True)
+        return True
+
+
+def take_back(commit: str, production: str) -> None:
+    """List 2607 (Opus read point 4): a commit that never reached main takes its entries off, then its record.
+
+    A failed take-back keeps the record, so the entry still names a delivery and a later take-back finds it.
+    """
+    from scripts.production import change_review, delivery_store, production_doc
+
+    try:
+        taken = change_review.remove_changes(commit, production_doc.read_production(production).doc)
+    except (change_review.ChangeReviewError, production_doc.Refusal, OSError) as error:
+        print(f"fast-track: {commit[:10]}: the change was not taken off its item; its record stays: {error}",
+              file=sys.stderr, flush=True)
+        return
+    delivery_store.discard(commit, commit)
+    if taken:
+        print(f"fast-track: {commit[:10]} did not reach main; taken off: {', '.join(taken)}", flush=True)
+
+
 def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: str, paths: list[str],
                selection: SelectedPatch, config: FastTrackLimits, settings_read: conf.ConfigRead) -> str:
     # Only a push loads the copy, gate and land code; --pending and --mark-reviewed start without it.
     from scripts.copies import copies
     from scripts.lib import land_main, main_push_lock
-    from scripts.production import checkpoint_gate
+    from scripts.production import change_review, checkpoint_gate, merge_records, production_doc
+    from scripts.production import promotion as publication
 
+    message = f"fast-track({unit}): {why}\n\nFast-Track: {unit}"
+    work_item = change_review.fast_track_work_item(why)
+    if isinstance(work_item, change_review.WorkListItem):
+        message += f"\n{change_review.WORK_ITEM_TRAILER}: {work_item.identity}"
+    elif not change_review.named_work_items((), (why,)):
+        raise Refused(merge_records.refusal(merge_records.DeliveryKind.FAST_TRACK, "this patch"))
     patch = selection.patch
     digest = hashlib.sha256(patch).hexdigest()
     with build_folders.tool_folder("fast-track") as temporary:
@@ -798,30 +786,43 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
                 _ = runner.git(copy, "checkout", "--detach", "--force", base)
                 _ = runner.git(copy, "clean", "-ffdq")
                 _ = runner.git(copy, "apply", "--3way", str(patch_file))
-                fast_check(runner, copy, paths, config)
-                _ = runner.git(copy, *identity, "commit", "-m", f"fast-track({unit}): {why}\n\nFast-Track: {unit}")
+                fast_check(copy, paths, config)
+                _ = runner.git(copy, *identity, "commit", "-m", message)
                 commit = runner.git(copy, "rev-parse", "HEAD").strip()
-                row = PushRecord(patch_sha256=digest, unit=unit, commit=commit, why=why,
-                                 time=datetime.now(UTC).isoformat(), review="pending", repo=str(repo),
-                                 paths=paths, review_pass="")
-                _ = prepare_attempt(runner, repo, row, selection, base, production, copy)
                 try:
-                    with main_push_lock.main_push_lock(repo):
-                        _ = runner.git(copy, "fetch", "origin", "main")
-                        if runner.git(copy, "rev-parse", "origin/main").strip() != base:
-                            continue
-                        landed = land_main.land(copy, commit)
-                        print(land_main.hook_report(landed.hook), flush=True)
-                except checkpoint_gate.Stop as error:
+                    _ = merge_records.record_delivery(copy, merge_records.DeliveryKind.FAST_TRACK, commit, base, commit,
+                                                      "main", subject=message)
+                except merge_records.MergeRecordRefused as error:
                     raise Refused(str(error)) from error
-                except land_main.LandError as error:
-                    # A writer outside the shared lock can move origin during push.
-                    _ = runner.git(copy, "fetch", "origin", "main")
-                    if not is_on_main(runner, copy, commit):
-                        _ = reconcile(runner, repo, unit, settings_read=settings_read)
-                        if runner.git(copy, "rev-parse", "origin/main").strip() != base:
-                            continue
+                landed_here = False
+                try:
+                    row = PushRecord(patch_sha256=digest, unit=unit, commit=commit, why=why,
+                                     time=datetime.now(UTC).isoformat(), review="pending", repo=str(repo),
+                                     paths=paths, review_pass="")
+                    _ = prepare_attempt(runner, repo, row, selection, base, production, copy)
+                    try:
+                        with main_push_lock.main_push_lock(repo):
+                            _ = runner.git(copy, "fetch", "origin", "main")
+                            if runner.git(copy, "rev-parse", "origin/main").strip() != base:
+                                continue
+                            publication.add_changes(copy, production_doc.read_production(production).doc, "main", commit)
+                            landed = land_main.land(copy, commit)
+                            print(land_main.hook_report(landed.hook), flush=True)
+                    except checkpoint_gate.Stop as error:
                         raise Refused(str(error)) from error
+                    except land_main.LandError as error:
+                        # A writer outside the shared lock can move origin during push.
+                        _ = runner.git(copy, "fetch", "origin", "main")
+                        if not is_on_main(runner, copy, commit):
+                            _ = reconcile(runner, repo, unit, settings_read=settings_read)
+                            if runner.git(copy, "rev-parse", "origin/main").strip() != base:
+                                continue
+                            raise Refused(str(error)) from error
+                    landed_here = True
+                finally:
+                    # A landed push that then failed is on main: its record and entry stay (review finding 3).
+                    if not landed_here and not landed_after_all(runner, copy, commit):
+                        take_back(commit, production)
                 try:
                     _ = reconcile(runner, repo, unit, finish=True, paths=tuple(paths), published_commit=commit, settings_read=settings_read)
                 except (Refused, OSError, ValueError, KeyError) as error:
@@ -874,7 +875,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise Refused("no change")
             counts = patch_counts(runner, repo, patch)
             paths = [path for path, _, _ in counts]
-            check_size(runner, repo, counts, config)
+            check_size(counts, config)
             commit = push_patch(runner, repo, args.production, args.unit, args.why.strip(), paths, selection, config, settings_read)
         print(f"fast-track {args.unit} pushed main at {commit[:12]}")
         return 0

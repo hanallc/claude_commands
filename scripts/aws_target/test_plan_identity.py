@@ -30,7 +30,6 @@ TAG = {'Key': 'ManagedBy', 'Value': 'aws-build-plan-identity'}
 PROOF_CALLS = ['get-caller-identity', 'describe-availability-zones', 'simulate-principal-policy']
 POLICY_READS = ['get-caller-identity', 'get-policy', 'get-user', 'list-access-keys', 'get-policy-version']
 STACKS = (
-    plan_identity.PlanStack('us-east-1', 'fixture-hana'),
     plan_identity.PlanStack('us-east-2', 'fixture-build'),
     plan_identity.PlanStack('us-west-2', 'fixture-build-gates-us-west-2'),
 )
@@ -214,9 +213,7 @@ class PlanIdentityTests(unittest.TestCase):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         settings = home / 'aws_target.conf'
         _ = settings.write_text('region=us-east-2\nstack_name=fixture-build\n# range: 0.001..\naws_timeout_s=15\n')
-        _ = (home / 'cloud_gate.conf').write_text('regions=us-east-2 us-west-2\n'
-            + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
-        _ = (home / 'hana_aws.conf').write_text('region=us-east-1\nstack_name=fixture-hana\n')
+        _ = (home / 'cloud_gate.conf').write_text('regions=us-east-2 us-west-2\n')
         self.settings: Path = settings  # pyright: ignore[reportUninitializedInstanceVariable]
         self.path: Path = home / '.config/aws-build/plan.gpg'  # pyright: ignore[reportUninitializedInstanceVariable]
         self.commands: Commands = Commands(self.path)  # pyright: ignore[reportUninitializedInstanceVariable]
@@ -245,7 +242,7 @@ class PlanIdentityTests(unittest.TestCase):
             'budgets:ViewBudget', 'ce:GetCostAndUsage', 'cloudformation:ListStacks',
             'ec2:DescribeAvailabilityZones', 'ec2:DescribeImages', 'ec2:DescribeInstanceTypeOfferings',
             'ec2:DescribeInstances', 'ec2:DescribeRouteTables', 'ec2:DescribeSpotPriceHistory',
-            'ec2:DescribeSubnets', 'ec2:DescribeVolumes', 'ec2:DescribeVpcs', 'servicequotas:GetServiceQuota',
+            'ec2:DescribeSubnets', 'ec2:DescribeVpcs', 'servicequotas:GetServiceQuota',
             'servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota', 'sts:GetCallerIdentity',
         ]
         stack_reads = [
@@ -256,7 +253,6 @@ class PlanIdentityTests(unittest.TestCase):
         iam_reads = ['iam:GetUser', 'iam:SimulatePrincipalPolicy']
         s3_reads = ['s3:ListBucket']
         stacks = [
-            'arn:aws:cloudformation:us-east-1:000000000000:stack/fixture-hana/*',
             'arn:aws:cloudformation:us-east-2:000000000000:stack/fixture-build/*',
             'arn:aws:cloudformation:us-west-2:000000000000:stack/fixture-build-gates-us-west-2/*',
         ]
@@ -293,7 +289,7 @@ class PlanIdentityTests(unittest.TestCase):
         self.assertIn('read setup inputs, applied service quotas, and quota request history', self.output.getvalue())
 
     def test_setup_refuses_a_wildcard_in_the_configured_stack(self) -> None:
-        _ = self.settings.with_name('hana_aws.conf').write_text('region=us-east-1\nstack_name=fixture-hana*\n')
+        _ = self.settings.write_text('region=us-east-2\nstack_name=fixture-build*\n# range: 0.001..\naws_timeout_s=15\n')
         self.assertEqual(self.run_deploy('plan-identity', '--approve-resources'), 1)
         self.assertIn('A plan stack name is invalid.', self.errors.getvalue())
         self.assertEqual(self.commands.arguments, [])
@@ -429,8 +425,7 @@ class PlanIdentityTests(unittest.TestCase):
         original = self.path.read_bytes()
         for region in ('us-west-1', 'eu-west-1'):
             with self.subTest(region=region):
-                _ = self.settings.with_name('cloud_gate.conf').write_text(f'regions=us-east-2 {region}\n'
-                    + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
+                _ = self.settings.with_name('cloud_gate.conf').write_text(f'regions=us-east-2 {region}\n')
                 previous_default = self.commands.default_version
                 old_versions = set(self.commands.versions) - {previous_default}
                 self.commands.operations.clear()
@@ -438,7 +433,7 @@ class PlanIdentityTests(unittest.TestCase):
                 self.assertEqual(self.commands.operations, [
                     *POLICY_READS, 'list-policy-versions', *(['delete-policy-version'] * len(old_versions)),
                     'create-policy-version', *PROOF_CALLS])
-                stacks = (*STACKS[:2], plan_identity.PlanStack(region, f'fixture-build-gates-{region}'))
+                stacks = (*STACKS[:1], plan_identity.PlanStack(region, f'fixture-build-gates-{region}'))
                 document = self.commands.versions[self.commands.default_version]
                 self.assertEqual(cast(object, json.loads(document)), plan_identity.policy_document(OWNER, tuple(sorted(stacks))))
                 self.assertEqual(self.path.read_bytes(), original)

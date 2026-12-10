@@ -146,8 +146,9 @@ class FakeClient(herdr.Herdr):
                     opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
                     publication: herdr.LaunchPublicationTiming = herdr.LaunchPublicationTiming.ON_START,
                     claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                    codex_switch_terminal: str = "",
                     ) -> herdr.PromptSubmissionNotRequired:
-        _ = (kind, opening, timeout_ms, publication, claude_pane)
+        _ = (kind, opening, timeout_ms, publication, claude_pane, codex_switch_terminal)
         if not any(row["pane_id"] == pane for row in self.rows):
             self.rows.append({"pane_id": pane, "label": name, "workspace_id": "w1",
                               "terminal_id": pane + "-terminal"})
@@ -240,7 +241,7 @@ class PaneRecordRecoveryTests(unittest.TestCase):
             _ = write_config_fixture(configuration / source.name)
         write_machine_config(configuration)
         _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-        registry = write_registry(configuration / "models.conf", {"producers": {"alpha": "claude:opus:max"}})
+        registry = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(registry.parent)})))
         for pid in (123, 4242):
             self.native_processes[pid] = herdr.NativeAgentProcess(herdr.EnvironmentThread(self.row.current_session),

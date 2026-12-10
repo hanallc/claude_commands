@@ -57,6 +57,13 @@ Every action runs:
 
 On exit 1 report its one line.
 
+## Commit lines
+
+The merge gate requires a `Change-Review:` line on each incoming non-merge commit, regardless of its subject.
+A commit can omit the line if every changed file is Markdown or matches a test path.
+Use `Change-Review: none — <reason>` when the commit has no visible result.
+Every supplied line must follow the format.
+
 ## Find the list
 
 Every action finds the list from its production, written `[--production <name>]` below:
@@ -89,9 +96,8 @@ A row requires a change the user can check now, merged where they run it and liv
 Until then, add no row.
 `add --merged` refuses a hash that is not on `origin/main`.
 
-For a change the user should check that no checkpoint `Change-Review:` line
-carries: a showrunner's own change, a fix outside a run, or a change nobody
-sees in the app, such as a table's columns or a status line.
+Use this action for a ready change without a commit review line.
+This includes a change to a command's output, such as a table column or a status line.
 
 ```sh
 … add [--production <name>] --change "<what changed for you>" --check "<how to try it: where and what to type>" --see "<what you see>" [--merged <hash>] [--urgency <level>] [--due <ISO>] [--after C<n>] [--image <png> | --output <text file>]
@@ -112,15 +118,16 @@ check cell is `<how to try it> You see: <what you see>`. Pass `--merged` when a
 commit holds the change. The Merged cell holds the date and time of the add, in the
 user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new row's id, such as `C12`.
 
-`add`, `list-ready`, and `live` first save the row with an empty `Item` cell.
-They use one List item whose `reviews` key names the row.
-A join record can show that a link belongs to an older row.
-If the join moved the List links, publication can use a link added after the join.
-If no item qualifies, publication creates an item and removes that key from all other items in the same List write.
-A second edit fills the `Item` cell. If item filing or the edit fails, the command keeps the row and prints a warning.
-If an add fails during the write, repeat the original command with the reported `--request-id`.
-The row stores its request ID after publication.
-A join preserves the request ID.
+Name the List item of each change with `add --item L123` or `| item L123` in its `Change-Review` line.
+Publication then tries `Change-Review-Item`, the digits in the subject scope, and the nearest recorded checkpoint on the first-parent line.
+`add --merged` finds the merge that carries a supplied row commit.
+It searches `origin/main` if the production's merge branch lacks the commit.
+With a merge ID, it searches for the row in that merge's own commits.
+It uses the same checkpoint row selection as `list-ready`.
+One List item carries all changes to its work. Publication creates a separate item when no work item resolves.
+A producer can run `change_review.py move-item --row OWNER/C123 --from L456 --item L789` to correct a separate item created in error. The command moves the change to its work item. It refuses a separate item with Nate's answer or verdict.
+Repeat the command after a write failure. Use the reported `--request-id` for an interrupted `add`.
+The retry can finish a saved row after the checkpoint's phase item changes.
 
 ## backfill-items
 
@@ -175,7 +182,7 @@ Use `edit --row <id> --image <png>` to attach or replace an image on an existing
 Use `add --output <text file>` or `edit --row <id> --output <text file>` to attach rendered text.
 Pass one of `--image` and `--output`. Other actions refuse these options except `image`.
 An image replacement deletes the old image after the row is written.
-For a checkpoint, register the image first:
+Register the image before you write the commit line.
 
 ```sh
 … image --image <png>
@@ -232,6 +239,40 @@ It adds only that merge's lines that wait for the named step, after the merge re
 A step with no matching line gives an error.
 A repeated call adds nothing.
 A hash outside `origin/main` takes the same refusal as `add --merged`.
+
+## add-changes
+
+The git pre-push hook adds the entries of a main push for the calling showrunner's production.
+The hook knows the caller only from a Claude session found by its process.
+A Codex caller, or a caller that is no showrunner, gets a refusal that names this command:
+
+```sh
+… add-changes --repo <checkout> --production <showrunner> --merged <tip>
+```
+
+It fetches `origin main`, then adds an entry for each recorded merge in `origin/main..<tip>` that has none.
+A merge with a change for an item stops the push when the production has no change list.
+The refusal names the fix: the `- **Change review:**` line and a root showrunner on staff.
+A repeated call adds nothing.
+Push again after it.
+Each git step of the add stops after `git_step_timeout_seconds` in `config/change_review.conf`.
+The push then stops, and the main push lock is free again.
+
+## Backfill delivery records
+
+A merge to main from before the delivery records has no record, so it gets no entry.
+Rehearse the backfill first. It lists each record it would save and saves nothing:
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/merge_records.py backfill --since <date> --repo <checkout>
+```
+
+Each line gives the kind, the commit, its subject, the items and the commit count.
+`foreign:` names a commit whose own item trailer names another item.
+`fast-track:` names a fast-track commit inside another delivery; the fast track is also its own delivery.
+`refused:` names a delivery that names no List item, or an item that is not on the List.
+Read the flagged lines, then run the same command with `--write` to save the records.
+A delivery that already has a record is not listed.
 
 ## edit
 
@@ -490,7 +531,7 @@ refused; it still ends the row's scratch folders.
 Use this action when the user withdraws an open or reviewed change.
 
 ```sh
-… withdraw [--production <name>] --row <id> --reason "<the user's words>"
+… withdraw [--production <name>] --row <id> --reason "<the user's words>" [--off-item]
 ```
 
 Pass the displayed ID, such as `hana/C386`.
@@ -498,7 +539,13 @@ The row moves to Reviewed with the verdict `withdrawn`.
 The Review log keeps the user's words, the withdrawal time and any previous verdict.
 A repeat with the same words leaves the history unchanged.
 Like a verdict, it ends the row's scratch task and sends the row's try folder to removal.
+The row stays on its List item as withdrawn.
 Wait for any pending verdict message before you withdraw the row.
+
+An entry that a merge added from its delivery record can be on the wrong item.
+move-item refuses such an entry, so withdraw it with `--off-item` to repair it.
+`--off-item` also takes the row's link off its List item.
+The delivery record keeps its item, so add-changes for that merge adds the entry to the same item again.
 
 ## Validate
 

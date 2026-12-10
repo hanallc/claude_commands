@@ -263,7 +263,7 @@ const loadBodies=()=>{},rememberItem=()=>{};
 const createTable=createRecordTable;
 {
 const createRecordTable=options=>createTable({...options,entries:undefined,mount:undefined});
-''' + review_page.REVIEW_QUEUE_SCRIPT + table_script + r'''
+''' + review_page.REVIEW_CARD_BODY_SCRIPT + review_page.REVIEW_QUEUE_SCRIPT + table_script + r'''
 view.place();view.apply(false);
 if(parkOpenCard){
  view.opened.add('sdlc/C1830');view.apply(false);

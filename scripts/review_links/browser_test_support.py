@@ -29,7 +29,7 @@ from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirector
                                              short_socket_directory)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import console
+from scripts.review_links import console, page_frame
 
 
 def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[str, str]
@@ -793,7 +793,6 @@ STATUS_PAGES = (
     ("aws", "AWS", "cloud", "AWS", 3900),
     ("aws_machines", "AWS Machines", "server", "AWS Machines", 3900),
     ("builds", "Builds", "hammer", "Builds", 15),
-    ("delivered", "Delivered", "package-check", "Delivered", 45),
     ("disks", "Disks", "hard-drive", "Disks", 600),
     ("images", "Mockups", "image", "Mockups", 45),
     ("list", "List", "list-checks", "The List", 45),
@@ -896,6 +895,7 @@ const nativeFetch=fetch, nativeTimeout=setTimeout, intervals=new Map();
 let timerId=0, wall=Date.now(), perf=0, statusVisibility='visible', mode='good', reads=0, measureFails=false, saveFails=false;
 const pending=[], errors=[];
 const original=MARKUP, savedReading=READING, expectedPeriod=PERIOD, failedPage=FAILED_PAGE;
+const detailEnd=DETAIL_END, marked=original.endsWith(detailEnd);
 if(original.includes('<title>Builds</title>')) mode='retained';
 if(original.includes('<title>Disks</title>')) measureFails=true;
 Date.now=()=>wall;
@@ -909,13 +909,15 @@ addEventListener('unhandledrejection',event=>errors.push(String(event.reason)));
 const payload=()=>({...savedReading,read_at:wall/1000,measured_at:wall/1000,render_seconds:.42});
 function response(status=200){
  const doc=new DOMParser().parseFromString(mode==='cached' ? failedPage : original,'text/html');
+ doc.querySelector('meta[data-studio-detail-complete]')?.remove();
  const facts=doc.querySelector('[data-page-status]');
  facts.dataset.readAt=wall/1000;facts.dataset.renderSeconds=.42;
  const root=doc.querySelector('[data-accounts],[data-review-content],[data-images],[data-investigations],[data-list],[data-review]');
  if(root) root.dataset.loaded='true';
  const aws=doc.querySelector('#aws-prices-data');
  if(aws) aws.textContent=JSON.stringify({...JSON.parse(aws.textContent),read_at:wall/1000,render_seconds:.42});
- return {ok:status===200,status,text:async()=>doc.documentElement.outerHTML,json:async()=>payload(),
+ const end=marked ? (mode==='cut' ? detailEnd.slice(0,-1) : detailEnd) : '';
+ return {ok:status===200,status,text:async()=>doc.documentElement.outerHTML+end,json:async()=>payload(),
   headers:{get:()=>null}};
 }
 window.fetch=async(url,options={})=>{
@@ -937,7 +939,8 @@ window.fetch=async(url,options={})=>{
  return response();
 };
 </script>'''
-    setup = (setup.replace('MARKUP', json.dumps(markup).replace('</', '<\\/'))
+    setup = (setup.replace('DETAIL_END', json.dumps(page_frame.STUDIO_DETAIL_END))
+             .replace('MARKUP', json.dumps(markup).replace('</', '<\\/'))
              .replace('READING', json.dumps(reading).replace('</', '<\\/'))
              .replace('PERIOD', str(period_seconds * 1000))
              .replace('FAILED_PAGE', json.dumps(failed_markup).replace('</', '<\\/')))
@@ -1062,6 +1065,10 @@ window.fetch=async(url,options={})=>{
   checkReviewSticky();
   checkMeasure();
   check(reads===count,'the age clock does not read');
+  if(marked && root && !root.matches('[data-review]')){
+   mode='cut';await read();
+   check(state()==='Failed' && root.isConnected,'a cut HTML read keeps the current page');
+  }
   mode='failed';await read();
   check(state()==='Failed' && !part('age').hidden && part('reason').textContent==='HTTP 502',
    'a real failed read retains the shown data time');

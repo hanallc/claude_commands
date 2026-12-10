@@ -4,7 +4,7 @@ from __future__ import annotations
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_records
 
-from scripts.lint.memory_test_support import write_pressure_reading
+from scripts.lint.memory_test_support import write_config_fixture, write_pressure_reading
 
 from dataclasses import replace
 import json
@@ -747,8 +747,8 @@ class CloudQueueViewTests(unittest.TestCase):
     def cloud_model(self) -> tuple[queue_view.QueueModel, QueueFixture]:
         fixture = self.enterContext(QueueFixture(captured=False))
         empty_mac_reading(fixture)
-        write_memory_config(fixture.root / "build_admission.conf",
-            cloud_gate_slots="1", cloud_gate_stale_pushes="3")
+        write_memory_config(fixture.root / "build_admission.conf", cloud_gate_stale_pushes="3")
+        _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.claude-aws.claude_commands=1\n")
         _ = (fixture.root / "cloud_gate.conf").write_text(
             "[cloud_gate]\n# range: 5e-324..\nlog_push_s=5\n"
             + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
@@ -769,6 +769,8 @@ class QueueViewTests(QueueViewFixtureTests):
     def test_service_queries_keep_repository_and_step_separate_after_admission(self) -> None:
         for repository in ("hana", "repository nextest"):
             with self.subTest(repository=repository), AdmissionFixture() as fixture:
+                _ = write_config_fixture(fixture.root / "build_targets.conf",
+                                         f"lanes.natedev.{repository}=99\n")
                 fixture.free(0)
                 fixture.hold_starts()
                 original = fixture.request(step="nextest")

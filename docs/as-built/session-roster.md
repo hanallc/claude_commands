@@ -42,6 +42,21 @@ It returns open waits in start order; the newest wait on a target replaces its e
 `phase_waits.phase_waits` excludes unit waits.
 The Units board reads these reasons from the run events it already reads.
 
+A director's declared turn wait belongs to the phase when exactly one phase is open.
+With zero or several open phases, the declaration names the work in a unit wait.
+If a new declaration names different work, the recorder ends the old unit wait as `Unclosed` and starts a new wait.
+The recorder removes the status prefix from the work and capitalizes its first letter.
+The unit wait records the supplier's name or `the user` in `wait_by`.
+If the recorder cannot find one supplier name, it records `a peer`.
+The board uses `the answer arrives` as the condition for ending the wait.
+An explicit address prefix names the supplier.
+Without a prefix, a declaration that contains the word `peer` leaves the supplier unresolved.
+For other supplier declarations, the recorder uses the run's showrunner when available.
+A direct reply or a verified postmaster forward from the named supplier ends a supplier wait.
+Typed input or a verified user relay from the showrunner ends a user wait.
+The prompt hook removes `turn_wait.json` when it ends either wait.
+Unit waits leave phase pause time and ETA unchanged.
+
 | Source | Where | Gives |
 |---|---|---|
 | Showrunner registrations | notifier timers under `~/.local/state/notifier/showrunner-*` (`NOTIFIER_STATE_DIR`), via `showrunners.registered_showrunners()` | Owner staff id; staff supplies the current session, name, and document; native records supply the socket |
@@ -245,8 +260,9 @@ An in-flight notice blocks a second notice for one send budget.
 A worker's owner is its director.
 Other staff senders use their first showrunner ancestor.
 The notice addresses a staff owner by its staff id, so two units with one name stay distinct.
-Senders without a staff row use `failed_lookup_owners` from `send.conf`, then `unit_anomalies_to` from `production.conf`.
-Staff senders without a parent also use `unit_anomalies_to`.
+`failed_lookup_owners` in `send.conf` maps senders without a staff row to duties.
+If the map has no entry, use the duty in `unit_anomalies_to` from `production.conf`.
+Staff senders without a parent also use the duty in `unit_anomalies_to`.
 The detector sends notices as `send.py` and ignores failures from that sender.
 Detector errors print one stderr line and preserve the failed send's result.
 
@@ -592,13 +608,15 @@ The roster keeps these rows for direct sends and other readers.
   Each selected non-worker with `CannotReceiveMessages` prints the refusal from `send.py`.
   These refusals do not affect the sent count or the exit status.
 - Broadcast reports the `KEPT` reason when the sender saves a message for a producer batch or a pause continuation.
-  A kept message leaves the sent count and exit status unchanged.
+  The summary counts kept messages separately. A kept message leaves the exit status unchanged.
 - Without `--here`, `ssh <other machine> env -u CODEX_THREAD_ID -u CLAUDE_CODE_SESSION_ID [BROADCAST_SEND=...] BROADCAST_CLOSING_MACHINES=... broadcast.py --here --from <sender> <same groups>` runs in parallel (120 s timeout); its lines print under `<host>: `. The replay spells an all-workers group `--all-workers` (accepted by `main`, absent from `USAGE`) so it does not inherit an earlier `--of`. ssh exit 255, a timeout, or a nonzero exit with no `NOT sent` line yields `<host>: NOT sent: <why>`.
 - `--of` is resolved once across both machines before any delivery: one director gives its machine and address; several give exit 2 with `<target> matches more than one unit director:` and their addresses; none gives `unknown unit <target>; known units:`. If the other machine is not reached, `--of` sends nothing: one `NOT sent` line, exit 1. `--of` without a following `--workers` is a usage error.
 - `--production` resolves a showrunner's staff name or session address across both machines before delivery.
   An unknown or ambiguous target exits 2 and lists the known or matching showrunners.
-  Any roster problem on either machine stops the whole command before delivery.
-  The command prints one `NOT sent: <first problem>` line and exits 1.
+  A staff read failure stops delivery on the affected machine.
+  The report names each missed unit that the roster or staff record identifies.
+  The other machine delivers when it can prove the production and its members.
+  Other roster problems stop the command before delivery. The command reports the first problem and exits 1.
   Roster warnings permit delivery.
   A scope without a later `--units` exits 2 with the usage line.
   The closing line names `unit directors of <production>`.
@@ -716,7 +734,9 @@ Release recalculates the priority of a kept decision.
   Use `send.py --urgent` for urgent messages.
 - **Codex sessions** read `~/.codex/AGENTS.md`, workers included. Codex has no scriptable list, so its text points to `roster.py`, `send.py` and `broadcast.py` for every kind. `codex/AGENTS-messaging.md` is the source: listing, sending, groups, messaging the user, "Outcomes and recovery", partly missing results, the message rules, the sandbox rerun, the images and links rules, and the user-specified behavior rule.
 - Both texts carry the same outcome and recovery words.
-- `scripts/message/install_codex_agents.py [--machine HOST] [--agents-file PATH]` writes that text into `~/.codex/AGENTS.md` between `<!-- claude-messaging: begin -->` and `<!-- claude-messaging: end -->`:
+- `scripts/message/install_codex_agents.py [--machine HOST] [--agents-file PATH | --codex-home PATH]` installs that text in `AGENTS.md`.
+  The default file is `~/.codex/AGENTS.md`. Use `--codex-home` to select the file in a private account.
+  The installer writes between `<!-- claude-messaging: begin -->` and `<!-- claude-messaging: end -->`.
   - No markers: appends the block, creating the file and parent if needed.
   - Exactly one begin and one end, begin first: replaces only the block.
   - Any other marker state: exits 1 with the file unchanged.

@@ -35,6 +35,7 @@ from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.mac_test.mirror_root import (
     MacMirrorRoot, RESOLVE_MAC_REPOSITORY as RESOLVE_MAC_REPOSITORY, ResolveMacRepository as ResolveMacRepository,
 )
+from scripts.production.hold_words import HoldWords, WordsNotRecorded
 
 if TYPE_CHECKING:
     from scripts.buildlog.repository import MacSourceRepository
@@ -143,6 +144,7 @@ class PendingMacBlock:
     showrunner: Showrunner
     ci: CiSwitch
     waiting_on: WaitingOn
+    words: HoldWords | WordsNotRecorded = WordsNotRecorded()
 
 
 @dataclass(frozen=True)
@@ -157,6 +159,7 @@ class ActiveMacBlock:
     showrunner: Showrunner
     ci: CiSwitch
     free_message: FreeMessage
+    words: HoldWords | WordsNotRecorded = WordsNotRecorded()
 
 
 MacBlockState = NoMacBlock | PendingMacBlock | ActiveMacBlock
@@ -312,12 +315,44 @@ def _reservation_fingerprint(claim_id: str, episode: str, attempt: str, pid: int
 class MacWatchOrigin(TypedDict):
     mirror_root: str
     machine_id: str
+    boot_session_uuid: NotRequired[str]
+    restart_boot_session_uuid: NotRequired[str]
 
 
-def mac_machine_id(value: object) -> str | None:
+def _mac_uuid(value: object) -> str | None:
     if isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", value):
         return value.lower()
     return None
+
+
+def mac_machine_id(value: object) -> str | None:
+    return _mac_uuid(value)
+
+
+@dataclass(frozen=True)
+class MacAttemptBoot:
+    """Identify the Mac boot observed for an exact attempt."""
+
+    machine_id: str
+    session_uuid: str
+
+
+class MacAttemptBootUnavailable:
+    """The Mac did not supply both UUIDs for the attempt."""
+
+
+class MacRestartNotConfirmed:
+    """The attempt has no proof of a restart."""
+
+
+MAC_RESTART_NOT_CONFIRMED = MacRestartNotConfirmed()
+
+
+def mac_attempt_boot(machine: object, boot: object) -> MacAttemptBoot | MacAttemptBootUnavailable:
+    machine_uuid, session_uuid = _mac_uuid(machine), _mac_uuid(boot)
+    if machine_uuid is None or session_uuid is None:
+        return MacAttemptBootUnavailable()
+    return MacAttemptBoot(machine_uuid, session_uuid)
 
 
 def read_mac_watch_origin(value: object) -> MacWatchOrigin | None:
@@ -329,9 +364,16 @@ def read_mac_watch_origin(value: object) -> MacWatchOrigin | None:
     if machine_id is None or not isinstance(root, str):
         return None
     try:
-        return {"mirror_root": MacMirrorRoot(root).relative, "machine_id": machine_id}
+        origin: MacWatchOrigin = {"mirror_root": MacMirrorRoot(root).relative, "machine_id": machine_id}
     except conf.Unusable:
         return None
+    boot = _mac_uuid(fields.get("boot_session_uuid"))
+    if boot is not None:
+        origin["boot_session_uuid"] = boot
+        restart = _mac_uuid(fields.get("restart_boot_session_uuid"))
+        if restart is not None and restart != boot:
+            origin["restart_boot_session_uuid"] = restart
+    return origin
 
 
 class RemoteJobClaim(ClaimOwnerRecord):
@@ -341,6 +383,7 @@ class RemoteJobClaim(ClaimOwnerRecord):
     mac_watch_origin: NotRequired[MacWatchOrigin]
     cleanup_pending: NotRequired[bool]
     cleanup_request_id: NotRequired[str]
+    cleanup_given_back: NotRequired[Literal[True]]
     # A takeover saves the ended owner here, so a failed cleanup gives the claim back to it.
     cleanup_previous_pid: NotRequired[int]
     cleanup_previous_proc_start: NotRequired[str]
@@ -392,8 +435,8 @@ class MacMirrorIdentity:
     fence_directory: str
     fence_generation: str = field(default="", kw_only=True)
 
-    def for_new_claim(self) -> Self:
-        fence = mac_claim_stem(self.key)
+    def for_new_claim(self, *, prefix: str = "") -> Self:
+        fence = mac_claim_stem(prefix + self.key)
         return replace(self, claim_file=f"{fence}.json", fence_directory=fence, fence_generation="")
 
     def for_remote_claim(self) -> Self:
@@ -827,6 +870,14 @@ def locked(path: Path, *, wait: bool = True,
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
+@contextmanager
+def shared_lock(path: Path) -> Generator[None, None, None]:
+    """Read an existing lock without waiting or creating state."""
+    with path.open("rb") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield
+
+
 def read_json_object(path: Path) -> dict[str, object] | None:
     values = _read_json_object(path)
     if isinstance(values, StateFileReadFailed):
@@ -948,6 +999,8 @@ def decode_run(values: dict[str, object], path: Path, *, moved_from_claim: bool 
         if values["cleanup_pending"] is not True:
             raise StateReadError(f"{path} has an invalid cleanup_pending")
         remote["cleanup_pending"] = True
+        if values.get("cleanup_given_back") is True:
+            remote["cleanup_given_back"] = True
         if "cleanup_request_id" in values:
             request_id = required_string(values, "cleanup_request_id", path)
             if not request_id:

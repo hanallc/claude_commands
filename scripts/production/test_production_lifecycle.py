@@ -25,6 +25,7 @@ import unittest
 from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
+from uuid import uuid4
 
 
 from scripts.production import fake_unit_host
@@ -32,7 +33,7 @@ from scripts.copies import copies
 from scripts.production import investigation
 from scripts.production import merge_checkpoint, production_lifecycle, promotion as publication
 from scripts.production import showrunners
-from scripts.herdr import worker_panes
+from scripts.herdr import herdr, worker_panes
 from scripts.agents import shutdown, stop_resume
 from scripts.production import showrunner_tree
 from scripts.production.fake_unit_host import HostedUnit
@@ -42,23 +43,22 @@ from scripts.production import log_backup, production_admission, production_doc,
 from scripts.production import tidy_wrapped
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.production_names import (
-    BACKUP_CHECKOUT, CARGO_LINER_PRODUCTION, GUARD_READY_FILE, LEGACY_COPIES, LIVE_DOCUMENT_SUFFIX,
+    BACKUP_CHECKOUT, CARGO_LINER_PRODUCTION, LEGACY_COPIES, LIVE_DOCUMENT_SUFFIX,
     MERGE_CHECKOUT_FIELD, MOVE_RECORD,
 )
 from scripts.usage import agents_log
 from scripts.worktree import worktrees
 from scripts.production.staff_test_support import StaffTestCase, unit_membership
 from scripts.production.production_lifecycle_test_support import LifecycleFixture
-from scripts.production.merge_checkpoint_test_support import save_promotion_verdict
+from scripts.production.merge_checkpoint_test_support import fixture_review_message, save_promotion_verdict
 from scripts.production.cli_fixture import invoke_cli, production_paths
-from scripts.production.add_showrunner_test_support import write_guard_proof
-from scripts.lib import conf, land_main, origin_deletion
+from scripts.lib import build_folders, conf, land_main, origin_deletion, output_sweep_request
 from scripts.lib.atomic_file import prepared_replacement
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.main_push_lock_test_support import publish_after_contender
-from scripts.message import session_records
+from scripts.message import roster, session_records
 
 
 def setUpModule() -> None:
@@ -145,10 +145,11 @@ class LifecycleTests(LifecycleFixture):
         tip, index = self.git("rev-parse", "main"), (common / "index").read_bytes()
         offset = timezone(timedelta(hours=-5))
         now = datetime.now(UTC).astimezone(offset)
+        approval_args = ("--production", target.name, "--executor", executor.name,
+                         "--window-start", (now - timedelta(minutes=1)).isoformat(),
+                         "--window-end", (now + timedelta(minutes=10)).isoformat())
         with mock.patch.object(production_lifecycle, "require_approval_terminal"):
-            approved = self.run_lifecycle("approve-move", "--production", target.name,
-                "--executor", executor.name, "--window-start", (now - timedelta(minutes=1)).isoformat(),
-                "--window-end", (now + timedelta(minutes=10)).isoformat())
+            approved = self.run_lifecycle("approve-move", *approval_args)
         self.assertEqual(approved.returncode, 0, approved.stdout + approved.stderr)
         approval = cast(dict[str, object], json.loads(approved.stdout))
         self.assertEqual(approval["status"], {"kind": "open"})
@@ -157,10 +158,15 @@ class LifecycleTests(LifecycleFixture):
         approval_path = self.state / "showrunner" / target.id / MOVE_RECORD
         original_approval = approval_path.read_bytes()
         _ = self.env.pop("CODEX_THREAD_ID", None)
+        self.env["CLAUDE_CODE_SESSION_ID"] = executor.current_session
+        from_agent = self.run_lifecycle("approve-move", *approval_args)
+        self.assertNotEqual(from_agent.returncode, 0, from_agent.stdout)
+        self.assertIn("outside an agent session", from_agent.stdout + from_agent.stderr)
+        self.assertEqual(approval_path.read_bytes(), original_approval)
         for caller, changes, diagnostic in (
-            (target, {}, "approval must name this production, executor, and both destinations"),
+            (target, {}, "approval must name this production and executor"),
             (executor, {"destinations": {"live_doc": str(live_doc), "log": str(self.checkout / "other.log")}},
-             "approval must name this production, executor, and both destinations"),
+             "approval must name both move destinations"),
             (executor, {"window_start": (now.astimezone(UTC) + timedelta(minutes=1)).isoformat()},
              "requires an open approval within its window"),
         ):
@@ -278,6 +284,42 @@ class LifecycleTests(LifecycleFixture):
         self.assertEqual((self.doc.read_bytes(), self.staff.staff_file.read_bytes()), before)
         for row in (runner, alpha, beta, child):
             self.assertEqual(staff.by_id(row.id), row)
+
+    def test_wrap_checks_duties_before_removing_any_worktree(self) -> None:
+        runner, _, beta, _ = self.staff_tree()
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        for holder in (beta, runner):
+            with self.subTest(holder=holder.name):
+                _ = staff.move_duty(duty, holder.id)
+                record = staff.snapshot()
+                member = record.by_id(holder.id)
+                assert member is not None
+                with self.assertRaises(staff.StaffRefused) as refusal:
+                    _ = staff.hand_over_retirement_duties(record, member, None)
+                before = self.doc.read_bytes(), self.staff.staff_file.read_bytes(), self.calls()
+                with mock.patch.object(showrunners, "tell_others") as tell:
+                    result = self.run_lifecycle("wrap", "--no-ci")
+                tell.assert_not_called()
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(f"retire: held — {refusal.exception}", result.stdout)
+                self.assertTrue(self.alpha.is_dir())
+                self.assertTrue(self.beta.is_dir())
+                self.assertEqual((self.doc.read_bytes(), self.staff.staff_file.read_bytes(), self.calls()), before)
+
+    def test_wrap_checks_for_duties_assigned_during_ci_before_cleanup(self) -> None:
+        _, _, beta, _ = self.staff_tree()
+
+        def assign_duty(*_arguments: object) -> None:
+            _ = staff.move_duty(staff.Duty.SCRATCH_FOLDER_CLEANER, beta.id)
+
+        with (mock.patch.object(production_lifecycle, "ci_steps", side_effect=assign_duty),
+              mock.patch.object(showrunners, "tell_others") as tell):
+            result = self.run_lifecycle("wrap", "--no-ci")
+        tell.assert_not_called()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(f"{beta.name} holds scratch-folder-cleaner.", result.stdout)
+        self.assertTrue(self.alpha.is_dir())
+        self.assertTrue(self.beta.is_dir())
 
     def test_open_excludes_the_log_once_and_rerun_keeps_the_shared_exclude_file(self) -> None:
         result = self.run_lifecycle("open", "--no-ci", "--session", "test-showrunner")
@@ -742,6 +784,33 @@ class LifecycleTests(LifecycleFixture):
         common_dir = Path(self.git("rev-parse", "--git-common-dir"))
         self.assertIn("production.log", (self.checkout / common_dir / "info/exclude").read_text())
 
+    def test_legacy_open_and_wrap_submit_sweeps_after_main_pushes(self) -> None:
+        submitted: list[str] = []
+
+        def record_submission(source: Path) -> None:
+            self.assertEqual(source, self.checkout)
+            submitted.append(self.git("rev-parse", "refs/heads/main", cwd=self.origin))
+
+        with mock.patch.object(output_sweep_request, "submit_unused_folder_sweep", side_effect=record_submission):
+            with self.subTest(action="open"):
+                self.write(self.doc, self.doc.read_text().replace("`production`", "`main`"))
+                _ = self.git("commit", "-am", "Use main for the fixture production")
+                result = self.run_lifecycle("open", "--no-ci", "--session", "test-showrunner")
+                self.assert_step(result, "ok")
+                self.assertEqual(submitted, [self.git("rev-parse", "HEAD")])
+                self.assertEqual(self.git("rev-parse", "--abbrev-ref", "@{upstream}"), "origin/main")
+            with self.subTest(action="wrap"):
+                submitted.clear()
+                self.running()
+                _ = self.git("switch", "main")
+                _ = self.git("merge", "--ff-only", "production")
+                self.write(self.doc, self.doc.read_text().replace("`production`", "`main`"))
+                _ = self.git("commit", "-am", "Wrap a production that uses main")
+                before_wrap = self.git("rev-parse", "HEAD")
+                result = self.run_lifecycle("wrap", "--no-ci")
+                self.assert_step(result, "ok")
+                self.assertEqual(submitted, [before_wrap, self.git("rev-parse", "HEAD")])
+
     def test_open_needs_no_session_name(self) -> None:
         snapshot = Path(self.enterContext(tempfile.TemporaryDirectory())) / "fixture"
         _ = shutil.copytree(self.root, snapshot)
@@ -752,7 +821,7 @@ class LifecycleTests(LifecycleFixture):
                 denied = invoke_cli(update_registration, update_registration.main,
                     ["register", "--production", name], self.env, checkout, production_state=True)
                 self.assert_step(denied, "failed")
-                self.assertIn(GUARD_READY_FILE, denied.stdout)
+                self.assertIn("new productions require Merge checkout", denied.stdout)
                 usage.assert_not_called()
 
         for form in ("unlisted legacy", "legacy", "enrolled"):
@@ -780,7 +849,7 @@ class LifecycleTests(LifecycleFixture):
                     for arguments in (("load",), ("load", "--resume"), ("open",)):
                         result = self.run_lifecycle(arguments[0], *arguments[1:], "--production", newcomer.name)
                         self.assert_step(result, "failed")
-                        self.assertIn(GUARD_READY_FILE, result.stdout)
+                        self.assertIn("new productions require Merge checkout", result.stdout)
                     self.assertEqual((new_doc.read_bytes(), self.git("rev-parse", "HEAD"), self.calls()), before)
                     self.assertFalse((self.state / "showrunner/admission" / f"{newcomer.id}.json").exists())
                     continue
@@ -795,28 +864,13 @@ class LifecycleTests(LifecycleFixture):
                 receipt = self.state / "showrunner/admission" / f"{self.owner_id()}.json"
                 receipt.unlink()
                 live, integration = self.enroll_document()
-                before = live.read_bytes(), self.git("rev-parse", "HEAD", cwd=integration)
-                timer = self.state / "notifier" / f"showrunner-{self.owner_id()}"
-                saved_timer = timer.rename(timer.with_name("saved-fixture-timer"))
-                calls = self.calls()
-                assert_registration_refused("example", integration)
-                self.assertFalse(timer.exists())
-                self.assertEqual(self.calls(), calls)
-                for action in ("load", "open"):
-                    result = self.run_lifecycle(action)
-                    self.assert_step(result, "failed")
-                    self.assertIn(GUARD_READY_FILE, result.stdout)
-                _ = saved_timer.rename(timer)
-                self.assertEqual((live.read_bytes(), self.git("rev-parse", "HEAD", cwd=integration)), before)
-                write_guard_proof(self.root, self.state / "showrunner", self.checkout)
                 for name, folder in (("alpha", self.alpha), ("beta", self.beta)):
                     self.write(folder / ".unit.toml", f'plan = "docs/plans/{name}.md"\nresponsibilities = []\n')
                 _ = self.git("rm", "docs/plans/alpha.md", cwd=integration)
                 _ = self.git("commit", "-m", "Prepare an untracked unit plan", cwd=integration)
                 self.write(integration / "docs/plans/alpha.md", "# Alpha plan\n")
                 main = self.git("symbolic-ref", "HEAD"), self.git("rev-parse", "HEAD"), self.git("ls-files", "--stage")
-                with mock.patch.object(production_doc, "GUARD_REPOSITORY", self.checkout):
-                    result = self.run_lifecycle("open")
+                result = self.run_lifecycle("open")
                 self.assert_step(result, "ok")
                 self.assertIn("doc: ok — running", result.stdout)
                 self.assertEqual(self.git("ls-files", "--", str(live), str(self.log)), "")
@@ -826,7 +880,6 @@ class LifecycleTests(LifecycleFixture):
                 self.assertEqual(self.git("show", "--format=", "--name-only", "HEAD", cwd=integration),
                                  "docs/plans/alpha.md")
                 self.assertIn('"basis": "guard and document"', receipt.read_text())
-                (self.state / "showrunner" / GUARD_READY_FILE).unlink()
                 with mock.patch.object(agents_log, "append"):
                     registered = invoke_cli(update_registration, update_registration.main,
                         ["register", "--production", "example"], self.env, integration, production_state=True)
@@ -846,7 +899,6 @@ class LifecycleTests(LifecycleFixture):
             self.assert_step(result, "failed")
             self.assertIn("this showrunner has no admission receipt", result.stdout)
             self.assertIn(command, result.stdout)
-            self.assertNotIn(GUARD_READY_FILE, result.stdout)
         self.assertFalse((admission / f"{self.owner_id()}.json").exists())
 
     def test_open_skips_missing_plan_then_commits_it_on_rerun(self) -> None:
@@ -1756,6 +1808,19 @@ esac
         self.assertIn("alpha", result.stdout)
         self.assertTrue(self.alpha.exists())
 
+    def test_wrap_retains_checkouts_and_rows_when_publication_is_held(self) -> None:
+        self.merged_units()
+        before = self.staff.staff_file.read_bytes()
+        with mock.patch.object(build_folders, "hold_checkout_publication",
+                               side_effect=BlockingIOError("publication name is held")) as hold:
+            result = self.run_lifecycle("wrap", "--no-ci")
+        hold.assert_called_once()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("publication name is held", result.stdout + result.stderr)
+        self.assertTrue(self.alpha.is_dir())
+        self.assertTrue(self.beta.is_dir())
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
+
     def test_wrap_without_ci_retires_units_removes_notifier_and_reports(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             snapshot = Path(temporary) / "snapshot"
@@ -1774,7 +1839,7 @@ esac
                     else:
                         self.write(self.alpha / "alpha-1.txt", "alpha work\n")
                         _ = self.git("add", "alpha-1.txt", cwd=self.alpha)
-                        _ = self.git("commit", "-m", "alpha work", cwd=self.alpha)
+                        _ = self.git("commit", "-m", fixture_review_message("alpha work"), cwd=self.alpha)
                         alpha = self.git("rev-parse", "HEAD", cwd=self.alpha)
                         _ = self.git("push", "origin", "alpha-branch", cwd=self.alpha)
                         _ = self.git("cherry-pick", "--no-commit", alpha)
@@ -1890,7 +1955,8 @@ esac
 
                         with (mock.patch.dict(os.environ, self.env),
                               mock.patch.object(log_backup, "run_process_group", run_backup_command)):
-                            self.assertEqual(log_backup.backup_all(backups, state, staff.snapshot(), backup_mirror, 10), 1)
+                            # The Mac mirror is missing: the local backup is saved, and that failure alone sends no alert.
+                            self.assertEqual(log_backup.backup_all(backups, state, staff.snapshot(), backup_mirror, 10), 0)
                         tip = self.git("rev-parse", "HEAD", cwd=repository)
                         self.assertFalse(mirror.exists())
                         edit = b"\r\nAdded during CI.\r\n"
@@ -2222,6 +2288,46 @@ esac
         self.assertIn("children: held — kid still reports to example", explicit_product.stdout)
         self.assertTrue(kid.exists())
         self.assertEqual(self.sent(), [])
+
+        codex_child = f"i1716-{uuid4().hex[:8]}-1-codex-child"
+        self.showrunner(codex_child)
+        _ = self.reports_to(codex_child, "example")
+        owner = staff.by_id(self.owner_id(codex_child))
+        assert owner is not None
+        _ = staff.publish_owner(owner, owner.current_session, "codex", remote.local_machine(),
+                                started_at=datetime.now(timezone.utc))
+        membership = staff.snapshot()
+        cases = ((herdr.LiveConversation("codex", (200,)), f"{codex_child}, kid still report"),
+                 (herdr.StoppedConversation(), "kid still reports"))
+        for reach, reason in cases:
+            with (self.subTest(reach=reach),
+                  mock.patch.object(herdr, "read_conversation", return_value=reach),
+                  self.assertRaises(production_lifecycle.LifecycleStop) as stopped):
+                production_lifecycle.refuse_running_children("example", membership)
+            self.assertEqual((stopped.exception.step, stopped.exception.state), ("children", "held"))
+            self.assertTrue(str(stopped.exception).startswith(reason), str(stopped.exception))
+
+        peer_child = f"i1716-{uuid4().hex[:8]}-1-claude-child"
+        self.showrunner(peer_child)
+        _ = self.reports_to(peer_child, "example")
+        peer_owner = staff.by_id(self.owner_id(peer_child))
+        assert peer_owner is not None
+        peer_host = remote.other_machine()
+        _ = staff.publish_owner(peer_owner, peer_owner.current_session, "claude", peer_host,
+                                started_at=datetime.now(timezone.utc))
+        membership = staff.snapshot()
+        peer_entry = roster.RosterEntry(peer_host, "claude", "showrunner", peer_child, "idle",
+            roster.Messageable(f"session:{peer_owner.current_session}"), str(self.root),
+            roster.RunsProduction(peer_child), roster.NoDirector(), roster.NotAWorker(),
+            session=roster.ClaudeSession(peer_owner.current_session))
+        for entries, reason in (([peer_entry], f"{peer_child}, kid still report"), ([], "kid still reports")):
+            with (self.subTest(peer_entries=entries),
+                  mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                  mock.patch.object(roster, "peer_roster", return_value=roster.Roster(entries, [])),
+                  self.assertRaises(production_lifecycle.LifecycleStop) as stopped):
+                production_lifecycle.refuse_running_children("example", membership)
+            self.assertEqual((stopped.exception.step, stopped.exception.state), ("children", "held"))
+            self.assertTrue(str(stopped.exception).startswith(reason), str(stopped.exception))
 
     def test_wrap_detaches_and_tells_a_style_child_without_retiring_its_work(self) -> None:
         self.merged_units()

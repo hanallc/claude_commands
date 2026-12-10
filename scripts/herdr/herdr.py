@@ -33,6 +33,7 @@ import socket
 import shlex
 import stat
 import subprocess
+import tempfile
 import math
 import sys
 import time
@@ -46,7 +47,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence, Set
 from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never, NotRequired, TextIO, TypedDict, Protocol, cast, final, overload, override
 
 
@@ -499,6 +500,21 @@ def complete_transcript_offset(stream: BinaryIO) -> int:
     return 0
 
 
+def complete_transcript_lines_from_end(stream: BinaryIO) -> Generator[bytes]:
+    """Read complete transcript lines in reverse order."""
+    end = complete_transcript_offset(stream)
+    pending: bytes | None = None
+    while end:
+        start = max(0, end - 65536)
+        _ = stream.seek(start)
+        block = stream.read(end - start)
+        lines = (block[:-1] if pending is None else block + pending).split(b"\n")
+        if start:
+            pending = lines.pop(0)
+        yield from reversed(lines)
+        end = start
+
+
 @dataclass
 class TranscriptCursor:
     """The complete new turns seen by one submission, with per-file byte positions."""
@@ -712,15 +728,8 @@ class NoComposer:
 
 @dataclass(frozen=True)
 class ComposerRegion:
-    start: int
     end: int
     input: ComposerInput
-
-
-@dataclass(frozen=True)
-class CommandScreen:
-    history: tuple[str, ...]
-    footer: tuple[str, ...]
 
 
 class _OpeningComposer(Enum):
@@ -785,7 +794,7 @@ def _composer_region(screen: str, *, codex: bool = False) -> ComposerRegion | No
                         or any(line.strip() and not line.startswith("  ") for line in lines[end:])):
                     break
                 draft = "\n".join((typed[index][marker.end():], *typed[index + 1:end])).rstrip("\xa0")
-                return ComposerRegion(index, end, ComposerInput(draft))
+                return ComposerRegion(end, ComposerInput(draft))
         return NoComposer()
     closing_borders = [i for i, line in enumerate(lines) if re.fullmatch(r"\s*[─━-]{3,}\s*", line)]
     if not closing_borders:
@@ -805,7 +814,7 @@ def _composer_region(screen: str, *, codex: bool = False) -> ComposerRegion | No
     if not region:
         return NoComposer()
     region[0] = re.sub(r"^[❯>][ \xa0]?", "", region[0])
-    return ComposerRegion(start, closing + 1, ComposerInput("\n".join(region).rstrip("\xa0")))
+    return ComposerRegion(closing + 1, ComposerInput("\n".join(region).rstrip("\xa0")))
 
 
 def _composer_input(screen: str) -> ComposerInput | NoComposer:
@@ -813,15 +822,6 @@ def _composer_input(screen: str) -> ComposerInput | NoComposer:
     if isinstance(region, NoComposer):
         return region
     return ComposerInput("\n".join(line.strip() for line in region.input.text.split("\n")))
-
-
-def _command_history(recent: str, *, codex: bool) -> tuple[str, ...]:
-    region = _composer_region(recent, codex=codex)
-    lines = recent.splitlines()
-    history = lines[:region.start] if isinstance(region, ComposerRegion) else lines
-    while history and not history[-1].strip():
-        _ = history.pop()
-    return tuple(history)
 
 
 def prompt_recipient_process(session_id: str) -> PromptRecipientProcess | PromptRecipientUnavailable:
@@ -2944,8 +2944,8 @@ class Herdr:
         cwd = json_text(owner.cwd, "Codex launch cwd")
         if not Path(cwd).is_absolute():
             raise ValueError("Codex launch working folder is unavailable")
-        entry = pane_launch.launch(pane, session_id, cwd, legacy_identity.without_legacy_identity(environment),
-                                   ["codex", *arguments], kind="codex")
+        command = member_launch.codex_command(arguments, environment=legacy_identity.without_legacy_identity(environment))
+        entry = pane_launch.launch(pane, session_id, cwd, command.environment, command.argv, kind="codex")
         entry["pid"], entry["proc_start"] = owner.pid, started
         return entry
 
@@ -2953,10 +2953,12 @@ class Herdr:
                     opening: OpeningPrompt | NoOpeningPrompt, timeout_ms: int, *,
                     publication: LaunchPublicationTiming = LaunchPublicationTiming.ON_START,
                     claude_pane: ClaudePaneLaunch | ClaudePaneData = ClaudePaneData.LOOK_UP_MEMBER,
+                    codex_switch_terminal: str = "",
                     ) -> PromptSubmitOutcome | PromptSubmissionNotRequired:
         """Start once, then prove the opening prompt arrived as this session's user turn."""
         with reboot_lock():
-            return self._start_agent(name, pane, kind, agent_arguments, opening, timeout_ms, publication, claude_pane)
+            return self._start_agent(name, pane, kind, agent_arguments, opening, timeout_ms, publication, claude_pane,
+                                     codex_switch_terminal=codex_switch_terminal)
 
     def _claude_pane_member(self, name: str, arguments: list[str]) -> session_folder.Member | session_folder.FolderOwner:
         flags = claude_flags.parse_claude_flags(arguments[:arguments.index("--")] if "--" in arguments else arguments)
@@ -3026,7 +3028,7 @@ class Herdr:
 
     def _start_agent(self, name: str, pane: str, kind: str, agent_arguments: list[str],
                      opening: OpeningPrompt | NoOpeningPrompt, timeout_ms: int, publication: LaunchPublicationTiming,
-                     claude_pane: ClaudePaneLaunch | ClaudePaneData,
+                     claude_pane: ClaudePaneLaunch | ClaudePaneData, *, codex_switch_terminal: str = "",
                      ) -> PromptSubmitOutcome | PromptSubmissionNotRequired:
         forget_pane_evidence(self.session, pane)
         _check_agent_arguments(kind, agent_arguments)
@@ -3047,7 +3049,14 @@ class Herdr:
                 except (TimeoutError, HerdrLaunchRefused) as error:
                     raise HerdrFailure(f"{name}: Claude did not become ready before the deadline", "agent_not_ready") from error
             else:
+                if kind == "codex":
+                    command = member_launch.codex_command(agent_arguments)
+                    kind, agent_arguments = command.program, command.arguments
                 while True:
+                    if codex_switch_terminal:
+                        forget_pane_evidence(self.session, pane)
+                        if self.command_terminal(pane) != codex_switch_terminal:
+                            raise HerdrFailure(f"{pane}: the switch terminal changed", "wrong_target")
                     result = self.start_command(
                         self.argv("agent", "start", _agent_name(name), "--kind", kind, "--pane", pane,
                                   "--timeout", str(attempt_timeout_ms), "--", *agent_arguments),
@@ -3064,6 +3073,8 @@ class Herdr:
                         continue
                     break
         except HerdrFailure as error:
+            if codex_switch_terminal and error.code == "wrong_target":
+                raise
             screen = ""
             if error.code == "agent_not_ready":
                 try:
@@ -3341,20 +3352,32 @@ class Herdr:
         if self.command_terminal(pane) != terminal:
             raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
 
+    def footer(self, pane: str, *, codex: bool) -> tuple[str, ...]:
+        """Read the footer from the active terminal screen."""
+        screen = self.run("pane", "read", pane, "--source", "detection")
+        composer = _composer_region(screen, codex=codex)
+        return tuple(screen.splitlines()[composer.end:]) if isinstance(composer, ComposerRegion) else ()
+
     def command_footer(self, pane: str, terminal: str, *, target: str, codex: bool) -> tuple[str, ...]:
-        """Read the live footer for the verified conversation."""
-        visible = self._visible_screen(pane)
-        self.check_command_target(pane, terminal, target=target, codex=codex)
-        active = _composer_region(visible, codex=codex)
-        return tuple(_prompt_screen(visible).splitlines()[active.end:]) if isinstance(active, ComposerRegion) else ()
+        """Read the footer from the active terminal screen for the verified conversation."""
+        footer = self.footer(pane, codex=codex)
+        try:
+            self.check_command_target(pane, terminal, target=target, codex=codex)
+        except subprocess.TimeoutExpired:
+            operation_deadline.check()
+            raise
+        return footer
 
-    def command_screen(self, pane: str, terminal: str, *, target: str) -> CommandScreen:
-        recent = self.read(pane, 60, joined=True, ansi=False)
-        footer = self.command_footer(pane, terminal, target=target, codex=False)
-        return CommandScreen(_command_history(recent, codex=False), footer)
+    def _check_empty_command_composer(self, pane: str, *, codex: bool) -> None:
+        region = _composer_region(self._visible_screen(pane), codex=codex)
+        if isinstance(region, NoComposer):
+            raise HerdrFailure(f"{pane}: the native composer is unknown", "wrong_target")
+        if region.input.text:
+            raise HerdrFailure("has unsent text", "wrong_target")
 
-    def idle_command(self, pane: str, terminal: str, text: str, *, target: str, codex: bool) -> tuple[str, ...]:
-        """Submit to an empty composer and return the history before submission."""
+    def idle_command(self, pane: str, terminal: str, text: str, *, target: str, codex: bool,
+                     allow_working: bool = False) -> None:
+        """Submit to an empty composer."""
         record = (script_prompts.prepare_record(pane, text, deadline=worker_lifecycle.effective_deadline())
                   if script_prompts.needs_record(text) else None)
         if record is not None:
@@ -3362,15 +3385,15 @@ class Herdr:
         sent = False
         try:
             ready = self.readiness(pane)
-            if not ready["interactive_ready"] or not ready["agent_status"].idle:
+            status = ready["agent_status"]
+            if not ready["interactive_ready"] or not (status.idle or allow_working and status == AgentStatus.WORKING):
+                if allow_working:
+                    raise HerdrFailure(f"{pane}: the pane is not ready for a model command", "wrong_target")
                 raise HerdrFailure(f"{pane}: the pane is not idle", "wrong_target")
-            history = _command_history(self.read(pane, 60, joined=True, ansi=False), codex=codex)
+            if not codex or allow_working:
+                self._check_empty_command_composer(pane, codex=codex)
             self.check_command_target(pane, terminal, target=target, codex=codex)
-            region = _composer_region(self._visible_screen(pane), codex=codex)
-            if isinstance(region, NoComposer):
-                raise HerdrFailure(f"{pane}: the native composer is unknown", "wrong_target")
-            if region.input.text:
-                raise HerdrFailure("has unsent text", "wrong_target")
+            self._check_empty_command_composer(pane, codex=codex)
             sent = True
             self._prompt(pane, text)
         except HerdrCommandNotStarted:
@@ -3382,7 +3405,6 @@ class Herdr:
                     record.trim()
                 else:
                     record.path.unlink(missing_ok=True)
-        return history
 
     def _wait_for_submit(self, receipt: Callable[[], PromptSubmitted | TranscriptReadable | TranscriptUnreadable],
                          deadline: float) -> PromptSubmitted | None:
@@ -5283,6 +5305,23 @@ def codex_resume_thread(pid: int) -> str:
     raise ValueError(launch.reason)
 
 
+_CODEX_VALUE_OPTIONS = {"-c", "--config", "--enable", "--disable", "-m", "--model",
+                        "-C", "--cd", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",
+                        "--local-provider", "-i", "--image", "--add-dir", "--remote", "--remote-auth-token-env"}
+_CODEX_SHORT_VALUE_OPTIONS = {"-c", "-m", "-C", "-p", "-s", "-a", "-i"}
+
+
+def codex_option(argument: str, remaining: Iterator[str], *,
+                 extra_value_options: Sequence[str] = ()) -> tuple[str, str]:
+    """Read one Codex argument. Accept separated and attached option values."""
+    name, separator, value = argument.partition("=")
+    if name in _CODEX_VALUE_OPTIONS or name in extra_value_options:
+        return name, value if separator else next(remaining, "")
+    if len(argument) > 2 and argument[:2] in _CODEX_SHORT_VALUE_OPTIONS:
+        return argument[:2], argument[2:].removeprefix("=")
+    return argument, ""
+
+
 def _codex_launch_argument(pid: int) -> LaunchArgument | StartingCodexPane | CodexLaunchIdentityUnknown:
     """Classify the launch arguments without requiring a conversation identity."""
     unavailable = f"pid {pid}: Codex launch identity is unavailable"
@@ -5297,18 +5336,9 @@ def _codex_launch_argument(pid: int) -> LaunchArgument | StartingCodexPane | Cod
     if is_codex_process(arguments):
         options = iter(arguments[2:] if Path(arguments[0]).name in {"node", "nodejs"} else arguments[1:])
         fresh = True
-        value_options = {"-c", "--config", "--enable", "--disable", "-m", "--model",
-                         "-C", "--cd", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",
-                         "--local-provider", "-i", "--image", "--add-dir", "--remote", "--remote-auth-token-env"}
-        for option in options:
-            option_name, separator, option_value = option.partition("=")
-            if separator and option_name in value_options:
-                option = option_name
-            elif len(option) > 2 and option[:2] in {"-c", "-m", "-C", "-p", "-s", "-a", "-i"}:
-                option, option_value = option[:2], option[2:].removeprefix("=")
-            elif option in value_options:
-                option_value = next(options, "")
-            if option in value_options:
+        for argument in options:
+            option, option_value = codex_option(argument, options)
+            if option in _CODEX_VALUE_OPTIONS:
                 if not option_value or option_value.startswith("-"):
                     fresh = False
                     unknown = CodexLaunchIdentityUnknown(f"{unavailable}: missing or invalid option value")
@@ -6110,13 +6140,24 @@ def _session_socket(name: str) -> Path:
 
 
 def session_socket_request(session: str, method: str, **params: object) -> dict[str, object]:
-    """Send a request to the session socket without the herdr binary."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
-        stream.settimeout(PROGRAM_TIMEOUT_SECONDS)
-        stream.connect(str(_session_socket(session)))
-        stream.sendall((json.dumps({"id": "herdr-tabs", "method": method, "params": params}) + "\n").encode())
-        with stream.makefile("r", encoding="utf-8") as reply:
-            response = decode_object(reply.readline(), f"herdr {method}")
+    """Send a socket request within the operation deadline and the transport limit."""
+    with (operation_deadline.within(time.monotonic() + PROGRAM_TIMEOUT_SECONDS),
+          socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream):
+        address = str(_session_socket(session))
+        request = (json.dumps({"id": "herdr-tabs", "method": method, "params": params}) + "\n").encode()
+        stream.settimeout(operation_deadline.remaining())
+        stream.connect(address)
+        stream.settimeout(operation_deadline.remaining())
+        stream.sendall(request)
+        reply = bytearray()
+        while True:
+            stream.settimeout(operation_deadline.remaining())
+            chunk = stream.recv(65536)
+            reply.extend(chunk)
+            if not chunk or b"\n" in chunk:
+                break
+        operation_deadline.check()
+    response = decode_object(reply.partition(b"\n")[0].decode(), f"herdr {method}")
     if "error" in response:
         error = json_object(response["error"], f"herdr {method} error")
         raise HerdrFailure(json_text(error.get("message"), "socket error"))
@@ -7195,6 +7236,11 @@ class ExistingPane:
     terminal: str
 
 
+@dataclass(frozen=True)
+class ProfileSwitchPaneLaunch(ExistingPane):
+    """Keep the saved pane and terminal through startup."""
+
+
 class ConfiguredAccountEnvironment(Protocol):
     @property
     def ACCOUNT_LAUNCH_VARIABLES(self) -> frozenset[str]: ...
@@ -7258,6 +7304,10 @@ def prepare_agent_environment(cwd: str, environment: dict[str, str],
     berth_key = pane_launch.BERTH_SESSION_ENV
     if berth_key in environment and berth_key not in unset_environment:
         launch_environment[berth_key] = environment[berth_key]
+    if environment.get(pane_launch.BERTH_BOUND_ENV) == "1":
+        for key in (pane_launch.BERTH_BOUND_ENV, "UNIT_RUN_DIR"):
+            if key in environment and key not in unset_environment:
+                launch_environment[key] = environment[key]
     return PreparedAgentEnvironment(directory, launch_environment,
                                     unset_environment | (os.environ.keys() - launch_environment.keys()))
 
@@ -7279,6 +7329,15 @@ class CodexLaunchRead(Enum):
 
 class LaunchClientSource(Enum):
     NEW = "create a client for this launch"
+
+
+def _launch_script_file(script: str) -> Path:
+    """Write the launch script to a private file that removes itself when the shell sources it."""
+    descriptor, name = tempfile.mkstemp(prefix="herdr-launch-", suffix=".sh")
+    path = Path(name)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        _ = handle.write(f"rm -f -- {shlex.quote(name)}\n{script}\n")
+    return path
 
 
 def agent_alias_script(kind: str, environment: Mapping[str, str]) -> str:
@@ -7390,7 +7449,10 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
         unset = (prepared.unset_environment | accounts.ACCOUNT_LAUNCH_VARIABLES) - env.keys()
         prepared = replace(prepared, env=env, unset_environment=frozenset(unset),
                            claude_home=pane_launch.SelectedClaudeAccount.USE_SELECTION)
-        agent_arguments = [*configured.arguments(), *member_launch.without_settings(configured.account.tool, agent_arguments)]
+        if kind == "codex":
+            agent_arguments = member_launch.codex_command(agent_arguments, settings=configured).arguments
+        else:
+            agent_arguments = [*configured.arguments(), *member_launch.without_settings("claude", agent_arguments)]
         if isinstance(opening, OpeningPrompt) and isinstance(opening.transcript, SessionTranscript) and kind == "claude":
             opening = replace(opening, transcript=replace(opening.transcript, config_dir=Path(selected["CLAUDE_CONFIG_DIR"])))
     if kind == "claude":
@@ -7434,6 +7496,8 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             options.extend(["--env", f"{key}={value}"])
         result = client.result(*options)
         pane = json_text(json_object(result.get("pane"), "herdr split pane").get("pane_id"), "herdr split pane id")
+    elif isinstance(destination, ProfileSwitchPaneLaunch):
+        pane, terminal = destination.pane, destination.terminal
     else:
         panes = client.panes()
         moved = next((row for row in panes if destination.terminal
@@ -7458,7 +7522,13 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                       'unset "${legacy_label%%=*}";; esac; done; '
                       f"cd -- {shlex.quote(str(prepared.directory))} && "
                       f"unset {shlex.join(sorted(key for key in removals if not key.startswith('HERDR_') and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key)))} && export {exports}")
-        client.run_in_pane(pane, ["eval", script], terminal=terminal)
+        script_file = _launch_script_file(script)
+        try:
+            # A typed line has a tty length limit; a full environment is longer, so the shell sources a file.
+            client.run_in_pane(pane, [".", str(script_file)], terminal=terminal)
+        except BaseException:
+            script_file.unlink(missing_ok=True)
+            raise
         server_name = agent_name if isinstance(agent_name, str) else agent
         forget_pane_evidence(name, pane)
         try:
@@ -7470,10 +7540,14 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                     raise HerdrFailure(f"{pane}: the fork terminal changed", "wrong_target")
                 outcome = client.start_agent(server_name, pane, kind, agent_arguments, opening, timeout_ms,
                                              publication=LaunchPublicationTiming.AFTER_FORK_CHECKS, **launch_options)
+            elif isinstance(destination, ProfileSwitchPaneLaunch) and kind == "codex":
+                outcome = client.start_agent(server_name, pane, kind, agent_arguments, opening, timeout_ms,
+                                             codex_switch_terminal=terminal)
             else:
                 outcome = start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
                                       agent=server_name, **launch_options)
         finally:
+            script_file.unlink(missing_ok=True)
             forget_pane_evidence(name, pane)
     except (HerdrFailure, OSError, subprocess.SubprocessError) as error:
         if isinstance(destination, ForkTab):

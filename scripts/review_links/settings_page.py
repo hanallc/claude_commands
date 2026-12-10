@@ -317,9 +317,9 @@ def save_studio_closed(root: Path, value: str) -> bool:
 def _studio_closed_form(shown: bool, token: str) -> str:
     # The button submits the next state, so the form also works without its script.
     following = StudioClosed.OFF if shown else StudioClosed.ON
-    switch = (f'<button type="submit" name="studio-closed" value="{following.value}" class="mac-switch" role="switch" '
-              + f'aria-checked="{str(shown).lower()}" aria-label="Show closed items in The Studio" '
-              + 'aria-describedby="studio-closed-help"><i></i></button>')
+    switch = setting_controls.switch(
+        "Show closed items in The Studio", on=shown,
+        binding=setting_controls.SwitchSubmit("studio-closed", following.value, "studio-closed-help"))
     control = record_table.labelled_chip_row(
         "Show closed items in The Studio", switch, filter_key="studio-closed",
         label_html='<strong>Show closed items in The Studio</strong><span id="studio-closed-help">'
@@ -373,7 +373,7 @@ def unlock_card() -> str:
                                       step=setting.step, value=live, live=live, decimals=0)
             + setting_controls.go_button("github-unlock-go", "Go", page=console_tune.SETTINGS_PAGE,
                                          key=github_unlock.UNLOCK_DAYS_KEY)
-            + '</div>' + (f'<ul class="unlock-machines">{machines}</ul>' if machines else '')
+            + f'</div><ul class="unlock-machines">{machines}</ul>'
             + '<p class="unlock-note">Each machine uses the new time at its next relock check, '
             + 'a few minutes later. A Go does not need github-warmup. '
             + 'A machine that is locked stays locked until you run github-warmup on it.</p>'
@@ -407,13 +407,13 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
 
 
 def _document(content: str, script: str = "") -> bytes:
-    return ('''<!doctype html><html lang="en"><head><meta charset="utf-8">
+    return page_frame.complete_detail(('''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Settings</title><style>'''
             + console_theme.CSS + page_frame.STYLE + '</style>' + record_table.STYLE + '<style>'
             + setting_controls.STYLE + STYLE
             + '</style></head><body><main><h1 class="page-title">Settings</h1>'
             + content + '</main><script>' + script
-            + page_frame.CONSOLE_READY_SCRIPT + '</script></body></html>').encode("utf-8")
+            + page_frame.CONSOLE_READY_SCRIPT + '</script></body></html>').encode("utf-8"))
 
 
 STYLE = '''
@@ -438,28 +438,19 @@ background:none}
 #github-unlock .card-help{color:var(--ink-2);font-size:15px}
 .unlock-control{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:16px;margin-top:14px}
 .unlock-machines{list-style:none;margin:14px 0 0;padding:0;border-top:1px solid var(--line)}
+.unlock-machines:empty{display:none}
 .unlock-machines li{display:grid;grid-template-columns:96px minmax(0,1fr);gap:12px;padding:8px 0;
 border-bottom:1px solid var(--line);font-size:15px}
 .unlock-machines span{color:var(--ink-2)}
 .unlock-note{margin:10px 0 0;color:var(--ink-2);font-size:15px}
 @media(max-width:650px){.unlock-control{grid-template-columns:minmax(0,1fr)}}
 .card [data-filter-row=studio-closed]>div{padding:0;border:0;background:none}
-/* The macOS switch: a capsule track with a round white knob; off is gray with the knob left, on is blue. */
-.card [data-filter-row=studio-closed] button.mac-switch{all:unset;position:relative;display:inline-block;flex:none;
-width:38px;height:22px;border-radius:11px;background:rgba(120,120,128,.36);cursor:pointer;transition:background-color .15s}
-.card [data-filter-row=studio-closed] button.mac-switch i{position:absolute;top:2px;left:2px;width:18px;height:18px;
-border-radius:50%;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.18),0 1.5px 4px rgba(0,0,0,.32);transition:left .15s}
-.card [data-filter-row=studio-closed] button.mac-switch[aria-checked=true]{background:#0a84ff}
-.card [data-filter-row=studio-closed] button.mac-switch[aria-checked=true] i{left:18px}
-.card [data-filter-row=studio-closed] button.mac-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-@media(prefers-reduced-motion:reduce){.card [data-filter-row=studio-closed] button.mac-switch,
-.card [data-filter-row=studio-closed] button.mac-switch i{transition:none}}
 '''
 
 STUDIO_CLOSED_SCRIPT = r'''
 (() => {
  const form=document.getElementById('studio-closed'), error=document.getElementById('studio-closed-error');
- const button=form.querySelector('button.mac-switch');
+ const button=form.querySelector('button[name=studio-closed]');
  const select=shown=>{button.setAttribute('aria-checked',String(shown));button.value=shown ? 'off' : 'on';};
  form.addEventListener('submit',async event=>{
   event.preventDefault();
@@ -577,11 +568,26 @@ SCRIPT = r'''
 })();
 '''
 
-UNLOCK_SCRIPT = r'''
+UNLOCK_SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''
 (() => {
  const root=document.getElementById('github-unlock-days'), go=document.getElementById('github-unlock-go');
  if(!root || !go) return;
+ const card=document.getElementById('github-unlock');
  const slider=pageSettingControls.connectSlider(root);
+ let newestRead=0;
+ go.addEventListener('setting-saved',async()=>{
+  const read=++newestRead;
+  try{
+   const response=await fetch(location.href,{cache:'no-store'});
+   if(!response.ok) throw new Error('Settings could not be read.');
+   const page=new DOMParser().parseFromString(await readCompleteDetail(response,'Settings could not be read.'),'text/html');
+   const machines=page.querySelector('#github-unlock .unlock-machines');
+   if(!machines) throw new Error('GitHub unlock could not be read.');
+   if(read===newestRead) card.querySelector('.unlock-machines').replaceWith(machines);
+  }catch(_){
+   if(read===newestRead) location.reload();
+  }
+ });
  pageSettingControls.connectGo(go,slider,null,()=>({
   summary:'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+' days.'
  }));

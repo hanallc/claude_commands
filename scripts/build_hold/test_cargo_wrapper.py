@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -16,9 +17,11 @@ from typing import override
 from unittest import mock
 
 from scripts.lib import build_folder_lock, build_folders, test_hang_guard
+from scripts.lib.build_copies_test_support import record_legacy_worktree
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.worktree import worktree_records, worktrees
 
 from scripts.build_hold import cargo_folder
 from scripts.build_hold.override_guard import require_checkout
@@ -201,6 +204,39 @@ class CargoWrapperTest(unittest.TestCase):
         self.assertTrue(self.python_log.exists())
         self.assertFalse(self.scope_log.exists())
 
+    def test_detached_worktree_build_uses_recorded_output(self) -> None:
+        build = self.root / "build"
+        checkout = self.root / "detached"
+        output = build / "proof/unit/legacy"
+        with (mock.patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "assignments")}),
+              mock.patch.object(build_folders, "build_root", return_value=build)):
+            record = record_legacy_worktree(self.root, checkout, output)
+            worktree_records.git(checkout, "checkout", "--detach", record.base).check_returncode()
+            self.assertEqual(cargo_folder.assigned_output(checkout), cargo_folder.LinkedOutput(output))
+            other = build / "other/unit/legacy"
+            worktrees.write_record(replace(
+                record, layout=worktree_records.RecordedWorktreeOutput("unit", "legacy", other),
+            ))
+            self.assertRaisesRegex(ValueError, "recorded output", cargo_folder.assigned_output, checkout)
+
+    def test_recorded_output_refuses_another_worktrees_git_directory(self) -> None:
+        build = self.root / "build"
+        checkout = self.root / "first"
+        other = self.root / "second"
+        output = build / "proof/unit/legacy"
+        with (mock.patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "assignments")}),
+              mock.patch.object(build_folders, "build_root", return_value=build)):
+            record = record_legacy_worktree(self.root, checkout, output)
+            repo = Path(record.repo)
+            worktree_records.git(repo, "worktree", "add", "--detach", str(other), record.base).check_returncode()
+            self.assertEqual(cargo_folder.assigned_output(checkout), cargo_folder.LinkedOutput(output))
+            _ = (checkout / ".git").write_bytes((other / ".git").read_bytes())
+            listed = worktree_records.git(repo, "worktree", "list", "--porcelain").stdout
+            self.assertIn(f"worktree {checkout}\n", listed)
+            self.assertIn(f"worktree {other}\n", listed)
+            self.assertRaisesRegex(ValueError, "back-pointer names a different checkout",
+                                   cargo_folder.assigned_output, checkout)
+
     def test_cargo_retries_when_the_output_parent_moves_after_lock_open(self) -> None:
         parent = self.root / "output-root" / "unit"
         parent.mkdir(parents=True)
@@ -217,6 +253,7 @@ class CargoWrapperTest(unittest.TestCase):
             return descriptor
 
         with (ExitStack() as locks,
+              mock.patch.dict(os.environ, config_environment(self.root / "publication-config")),
               mock.patch.object(build_folders, "build_root", return_value=parent.parent),
               mock.patch.object(build_folder_lock, "open_lock", side_effect=move_parent),
               mock.patch(f"{module}._workspace", return_value=workspace),

@@ -15,7 +15,7 @@ from scripts.lib.fixture_test_support import register_fixture_class_cleanup, set
 from scripts.agents import detached_runs
 from scripts.production import session_staff, staff
 from scripts.production.staff_test_support import (
-    build_fixture_sessions, fixture_member, fixture_runtime_id, isolated_staff_file, unit_membership,
+    build_fixture_sessions, fixture_member, fixture_runtime_id, isolated_staff_file, private_publication_peer, unit_membership,
 )
 from scripts.direct.verify_tree_cancel_test_support import cancellation_lines, VerifyTreeCancelFixture
 from scripts.direct.verify_token_wait_test_support import VERIFY
@@ -82,9 +82,9 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
             fixture.addCleanup(process.wait, timeout=TEST_HANG_GUARD_SECS)
             return process
 
-        # Only the message transport uses a private fixture.
         with patch.dict(os.environ, environment, clear=True), \
                 isolated_staff_file(fixture.root / "staff.json", environment), \
+                private_publication_peer(fixture.root), \
                 patch.object(subprocess, "Popen", side_effect=capture), \
                 contextlib.chdir(fixture.workspace), contextlib.redirect_stdout(io.StringIO()) as output:
             parent = unit_membership("fixture", identity)

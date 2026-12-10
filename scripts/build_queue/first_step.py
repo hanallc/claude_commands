@@ -28,7 +28,8 @@ from scripts.build_queue.admission_wire import (
 )
 from scripts.build_queue.placement import MAC_LINUX_START_UNCONFIRMED
 from scripts.lib.build_steps import (
-    CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS,
+    CLAIM_FAILURE_SUFFIX, GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS,
+    GATE_UNSETTLED_LAUNCH_STATUS,
     OtherCommand, VerifyCommand, command_job, command_program, gate_job_from_process, parse_command_program,
     read_step_names, verify_command,
 )
@@ -89,7 +90,7 @@ GatePlacement = OwnedGatePlacement | InheritedGatePlacement
 
 
 def is_gate_placement_exit(status: int) -> bool:
-    return status in (GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS)
+    return status in (GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS)
 
 
 def close_gate_preserving_status(cleanup: Callable[[], None]) -> None:
@@ -148,10 +149,12 @@ class FirstStepAdmission:
         client.write_assignment(self.assignment_file, self.grant.grant)
         self._hand_gate(self.grant)
 
-    def run_gate(self, run: Callable[[], subprocess.CompletedProcess[str]]) -> subprocess.CompletedProcess[str]:
+    def run_gate(self, run: Callable[[], subprocess.CompletedProcess[str]], *,
+                 machine_failure_only: bool = False) -> subprocess.CompletedProcess[str]:
         """Run the gate and retry only when the queue permits a new attempt."""
         grant = self.grant
-        result = (run_gate_with_placement(run, self.assignment_file, grant.request, self.place_again)
+        result = (run_gate_with_placement(run, self.assignment_file, grant.request, self.place_again,
+                                         machine_failure_only=machine_failure_only)
                   if isinstance(grant, OwnedGatePlacement) else run())
         self.preserve_exit_status = is_gate_placement_exit(result.returncode)
         return result
@@ -265,6 +268,8 @@ def run_gate_with_placement(
     assignment_file: Path,
     request: wire.PlacementRequest,
     place_again: Callable[[wire.PlacementRequest], None],
+    *,
+    machine_failure_only: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Retry a gate within the scope that owns its original placement request.
 
@@ -272,13 +277,16 @@ def run_gate_with_placement(
     """
     while True:
         result = run()
-        if not is_gate_placement_exit(result.returncode):
+        if (not is_gate_placement_exit(result.returncode)
+                or machine_failure_only and result.returncode != GATE_MACHINE_FAILURE_STATUS):
             return result
         try:
             previous = read_assignment(assignment_file).assignment
             if not assignment_matches_request(previous, request):
                 raise wire.AdmissionUnavailable('the gate assignment does not match the request')
             destination = previous.destination
+            if result.returncode == GATE_MACHINE_FAILURE_STATUS and destination.provider != 'scaler':
+                return result
             mac_linux = destination.provider == 'ssh' and destination.target == 'mac-linux'
             retry_notice = ''
             if result.returncode == GATE_PRELAUNCH_REFUSED_STATUS:
@@ -319,7 +327,7 @@ def run_gate_with_placement(
             if retry_notice:
                 print(retry_notice, flush=True)
         except Exception as error:
-            if result.returncode == GATE_UNSETTLED_LAUNCH_STATUS:
+            if result.returncode in (GATE_MACHINE_FAILURE_STATUS, GATE_UNSETTLED_LAUNCH_STATUS):
                 detail = f'Gate placement blocked during launch settlement. {error}\n'
                 stderr = f'{result.stderr.rstrip()}\n{detail}' if result.stderr else detail
                 return subprocess.CompletedProcess(request.constraints.command, result.returncode, result.stdout, stderr)
@@ -440,7 +448,7 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
                   sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.PlacementRequest:
-    from scripts.build_targets.gate_targets import natedev_only_flag, home_only_reason, scaler_candidate
+    from scripts.build_targets.gate_targets import natedev_only_flag, home_only_reason, requested_scaler_candidate
 
     arguments = tuple(command)
     flag = natedev_only_flag(arguments)
@@ -465,7 +473,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
     candidates: list[placement.PlacementCandidate] = []
     for name in ordered_names:
         if name in scalers:
-            named = (scaler_candidate(registry, scalers[name]),)
+            named = (requested_scaler_candidate(registry, scalers[name]),)
         else:
             fixed = builder(source, '', 'final', arguments, session, source_key, target_config.ANY_ELIGIBLE_TARGET,
                 Pinned(name), writes_tree=False)
