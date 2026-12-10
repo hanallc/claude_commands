@@ -704,6 +704,18 @@ class AccountTests(unittest.TestCase):
                     EXAMPLE_FIRST_LINE + f"\n{MODEL_TOKENS} | {expected_second_line}\n",
                 )
 
+    def test_status_line_has_the_model_and_tokens_alone_on_line_two_without_other_parts(self) -> None:
+        documents = (
+            self.status_line_input(),
+            self.status_line_input() | {"rate_limits": None},
+        )
+        for document in documents:
+            with self.subTest(document=document):
+                self.assertEqual(
+                    self.render_status_line(document),
+                    EXAMPLE_FIRST_LINE + f"\n{MODEL_TOKENS}\n",
+                )
+
 
 
 if __name__ == "__main__":

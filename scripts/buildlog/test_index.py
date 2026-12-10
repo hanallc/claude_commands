@@ -817,6 +817,19 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(index.update(), 0)
         self.assertTrue(active_path.is_file())
 
+    def test_update_removes_a_fresh_legacy_index_and_its_sidecars(self) -> None:
+        _ = configure_cleanup(self, self.root)
+        self.write(self.host_file, step("retained"))
+        self.assertEqual(index.update(), 1)
+        legacy = self.root / "index.sqlite"
+        paths = [legacy, *(legacy.with_name(legacy.name + suffix) for suffix in SQLITE_SIDECARS)]
+        for path in paths:
+            _ = path.write_bytes(b"legacy index")
+        self.assertEqual(index.update(), 0)
+        for path in paths:
+            self.assertFalse(path.exists(), path.name)
+        self.assertEqual(self.ids(), ["retained"])
+
     def test_update_finishes_interrupted_index_cleanup_and_removes_orphan_sidecars(self) -> None:
         config = configure_cleanup(self, self.root)
         _ = write_config_fixture(config / "buildlog.conf", "index_unused_days=1")
@@ -824,7 +837,7 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(index.update(), 1)
         old = time.time() - 2 * 86400
         unlink = Path.unlink
-        for name in ("index-" + "a" * 64 + ".sqlite", "index-" + "c" * 64 + ".sqlite.building"):
+        for name in ("index.sqlite", "index-" + "a" * 64 + ".sqlite", "index-" + "c" * 64 + ".sqlite.building"):
             with self.subTest(name=name):
                 obsolete = self.root / name
                 paths = [obsolete, *(obsolete.with_name(name + suffix) for suffix in SQLITE_SIDECARS)]

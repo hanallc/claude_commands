@@ -21,7 +21,7 @@ from scripts.production import showrunners, staff
 from scripts.production.staff_test_support import StaffTestCase, production_membership, recorded_showrunner, fixture_member
 from scripts.production import showrunner_tree
 from scripts.production.proposals_table import ADD_ON_STATE, IN_PROGRESS_STATE, REVIEW_STATE, Row
-from scripts.lib import unit_runs
+from scripts.lib import conf, unit_runs
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
 # Importable once proposals_table has put scripts/direct on the path.
@@ -263,6 +263,20 @@ class ProposalsTableTests(StaffTestCase):
                 self.runs_of({plan: [Path("/history/runs/run-new.jsonl"), Path("/history/runs/run-old.jsonl")]}):
             rows = proposals_table.unit_add_on_rows("footer", plan)
         self.assertEqual(sorted(row.proposal for row in rows), ["Former-folder add-on", "New-folder add-on"])
+
+    def test_the_table_keeps_one_line_per_row_and_cuts_a_long_title(self) -> None:
+        _ = write_config_fixture(self.root / "config/proposals_table.conf", "title_width=60\nstate_width=80\n")
+        long_title = "word " * 40
+        text = proposals_table.table([Row("unit | one", "first\nsecond", "2026-10-12", REVIEW_STATE),
+                                      Row("unit", long_title, "2026-10-12", long_title)])
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "| Proposed by | Proposal | Date | State |")
+        self.assertEqual(lines[2], "| unit \\| one | first second | 2026-10-12 | waiting for your review |")
+        cells = lines[3].removesuffix(" |").split(" | ")
+        self.assertTrue(cells[1].endswith("…") and cells[3].endswith("…"))
+        settings = conf.read("proposals_table")
+        self.assertLessEqual(len(cells[1]), settings.whole("title_width"))
+        self.assertLessEqual(len(cells[3]), settings.whole("state_width"))
 
     def test_config_widths_change_where_the_table_cuts_cells(self) -> None:
         config = self.write("config/proposals_table.conf", "# whole: 1..\ntitle_width=10\n# whole: 1..\nstate_width=15\n")

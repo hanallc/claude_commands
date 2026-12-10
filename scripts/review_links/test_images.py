@@ -251,6 +251,12 @@ class ChangeImageTests(ImagesFixture):
 
 class ImagesTests(ImagesFixture):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+
+    def test_unknown_image_owners_stay_plain(self) -> None:
+        record = self.register()
+        unknown = record.copy()
+        unknown["owner"] = "missing-owner"
+        self.assertIn('Unknown session: missing-owner</dd>', images.card(unknown, "private", staff.snapshot(), 2))
     def test_selecting_an_image_at_viewport_top_clears_the_frozen_header(self) -> None:
         _ = self.register()
         owner = self.owner
