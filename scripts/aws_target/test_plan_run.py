@@ -665,13 +665,12 @@ shared_usd_per_month=1
                 self.assertEqual(self.calls_in(region), calls)
 
     def test_busy_account_stack_lock_refuses_the_plan_before_aws(self) -> None:
-        with account_stack_lock(self.state) as access:
+        with account_stack_lock(self.state, shared=True) as access:
             self.assertIs(access, LockResult.ACQUIRED)
             status, output = self.run_plan()
         self.assertEqual(status, 1, output)
         self.assertEqual(output, 'plan run: refused: up --workload gates --plan: '
-                                 + 'Another command is using the AWS account stack. '
-                                 + 'Run the same command again when that command ends.\n')
+                                 + 'Gate launches hold the AWS account lock. Try again in a minute.\n')
         self.assertEqual(self.calls, [])
 
     def test_account_stack_lock_excludes_writes(self) -> None:
@@ -691,8 +690,8 @@ shared_usd_per_month=1
             for command, run in operations:
                 with self.subTest(command=command), self.assertRaises(deploy.DeploymentRefused) as error:
                     _ = run()
-                self.assertEqual(str(error.exception), f'{command}: Another command is using the AWS account stack. '
-                                 + 'Run the same command again when that command ends.')
+                self.assertEqual(str(error.exception),
+                                 f'{command}: Gate launches hold the AWS account lock. Try again in a minute.')
                 refused.append(command)
 
         self.on_aws_call = check_exclusion

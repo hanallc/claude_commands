@@ -83,9 +83,8 @@
 # --local "<reason>" runs on natedev for a test that cannot pass on macOS.
 # --target <name> selects one configured target, including natedev.
 # The command waits for that target without a fallback.
-# With --target hana-gpu, --box-type <type> and --region <region> pin the box,
-# and --outside-daily-limit "<nate's words>" puts the run outside
-# daily_limit_usd.
+# With --target hana-gpu, --outside-daily-limit "<nate's words>" puts the run
+# outside daily_limit_usd.
 #
 # A manual run without a worker session always runs the tests.
 # UNIT_RUN_DIR, UNIT_SESSION_DIR or --session-dir enables saved results.
@@ -300,7 +299,7 @@ parse_routing_arguments() {
                 fi
                 PINNED_TARGET=$2
                 ;;
-            --box-type|--region|--outside-daily-limit)
+            --outside-daily-limit)
                 if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
                     printf 'verify.sh: %s needs a value.\n' "$1" >&2
                     exit 2
@@ -394,7 +393,7 @@ parse_routing_arguments() {
         fi
     fi
     if [[ ${#GPU_RUN_FLAGS[@]} -gt 0 && "$PINNED_TARGET" != hana-gpu ]]; then
-        echo 'verify.sh: --box-type, --region and --outside-daily-limit need --target hana-gpu.' >&2
+        echo 'verify.sh: --outside-daily-limit needs --target hana-gpu.' >&2
         exit 2
     fi
     if [[ -n "$PINNED_TARGET" ]]; then
@@ -409,6 +408,7 @@ parse_routing_arguments() {
 
 
 # The queue reads this case pattern to find the options that take a value.
+# The pattern includes the old box flags for saved commands on the Builds page.
 verify_option_takes_value() {
     case "$1" in
         --tree|--test|--name|--run-ignored|--features|--filter|--gpu-tests|--bin|--example|--target|--env|--fetch|--mac|--local|--box-type|--region|--outside-daily-limit)
@@ -2941,7 +2941,7 @@ cancel_tree_run() {
     if [[ -n "${TOKEN_WAITER_FILE:-}" ]]; then
         rm -f "$TOKEN_WAITER_FILE" "${TOKEN_WAITER_FILE}.again"
     fi
-    exec 9>&-
+    if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
     [[ -z "${MAC_LOG_FILE:-}" ]] || rm -f "$MAC_LOG_FILE"
     [[ -z "${MAC_RESULT_FILE:-}" ]] || rm -f "$MAC_RESULT_FILE"
     local changed_path=""
@@ -3171,7 +3171,7 @@ forward_mac_runner_signal() {
         fi
     fi
     if [[ -n "$MAC_LOG_FILE" ]]; then
-        exec 9>&-
+        if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
         rm -f "$MAC_LOG_FILE"
     fi
     note_event interrupted "$SECONDS" 0 "" 0 "$exit_status"
@@ -3269,7 +3269,9 @@ try_mac_test() {
     fi
     MAC_LOG_FILE="$(mktemp "$HOLD_WAIT_DIR/mac-output.XXXXXX")"
     # Both tee processes inherit this descriptor before a signal removes the file.
-    exec 9>>"$MAC_LOG_FILE"
+    # A free descriptor keeps an inherited lease descriptor open; a fixed number can close it.
+    MAC_LOG_FD=$(first_free_fd 74)
+    eval "exec $MAC_LOG_FD>>"'"$MAC_LOG_FILE"'
     if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then step_state on_natedev
     elif [[ "$selected_is_mac" == 1 ]]; then step_state on_mac
     else step_state on_ssh "$selected_target"; fi
@@ -3303,14 +3305,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     runner_stdout_fd=$(first_free_fd 74)
     eval "exec $runner_stdout_fd> "'>(
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a /dev/fd/9
+        exec tee -a "/dev/fd/$MAC_LOG_FD"
     )'
     runner_stdout_pid=${!:-}
     runner_stderr_fd=$(first_free_fd 74)
     eval "exec $runner_stderr_fd> "'>(
         eval "exec $runner_stdout_fd>&-"
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a /dev/fd/9 >&2
+        exec tee -a "/dev/fd/$MAC_LOG_FD" >&2
     )'
     runner_stderr_pid=${!:-}
     MAC_RUNNER_PRIOR_JOB=${!:-}
@@ -3397,7 +3399,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         BUILDLOG_MAC_REASON=runner
         BUILDLOG_MAC_S=""
         BUILDLOG_MAC_HOLDER=""
-        exec 9>&-
+        if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
         rm -f "$MAC_LOG_FILE"
         MAC_LOG_FILE=""
         export BUILDLOG_TARGET=""
@@ -3433,7 +3435,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             if [[ "$result_word" == declined && -n "$result_seconds" ]]; then
                 printf '%s\n' "$result_seconds" >> "$BUILDLOG_HOLD_WAIT_FILE"
             fi
-            exec 9>&-
+            if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
             rm -f "$MAC_LOG_FILE"
             MAC_LOG_FILE=""
             export BUILDLOG_TARGET=""
@@ -3446,7 +3448,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             return
             ;;
         failed|prelaunch_failed)
-            exec 9>&-
+            if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
             rm -f "$MAC_LOG_FILE"
             MAC_LOG_FILE=""
             if [[ "${linux_coverage:-0}" == 1 ||
@@ -3462,7 +3464,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             if [[ "$MAC_FETCH_GIVEN" == 1 && "$result_fetch" != fetched ]]; then
                 if [[ "$FILTER_RUN" == 1 ]]; then BUILDLOG_MAC=passed_filter; else BUILDLOG_MAC=passed_full; fi
                 printf 'verify.sh: FAIL: the tests passed on the Mac, but --fetch %s brought nothing back (%s).\n' "$MAC_FETCH" "$result_fetch" >&2
-                exec 9>&-
+                if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
                 note_event failed "$SECONDS" 0 "" 0 2
@@ -3470,7 +3472,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             fi
             MAC_PASSED=1
             if [[ "$MAC_FINISH_CALL" == 0 ]]; then
-                exec 9>&-
+                if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
                 if [[ "$selected_target" == hana-gpu && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
@@ -4025,12 +4027,6 @@ placement_once() {
     fi
     if [[ -n "${PINNED_TARGET:-}" ]]; then
         placement_args+=(--target "$PINNED_TARGET")
-        if [[ "$PINNED_TARGET" == hana-gpu ]]; then
-            local gpu_flag
-            for ((gpu_flag = 0; gpu_flag < ${#GPU_RUN_FLAGS[@]}; gpu_flag += 2)); do
-                [[ "${GPU_RUN_FLAGS[gpu_flag]}" != --region ]] || placement_args+=(--region "${GPU_RUN_FLAGS[gpu_flag+1]}")
-            done
-        fi
     elif [[ "${STEP_FORCE_MAC:-0}" != 0 ]]; then
         placement_args+=(--target mac)
     fi
@@ -4703,7 +4699,7 @@ cache_record() {
 # seconds, what a reuse saves.
 record_mac_pass() {
     local log=$1 mac_seconds=${2%%.*}
-    exec 9>&-
+    if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
     if [[ -z "${CACHE_DIR}" ]] || ! mkdir -p "${CACHE_DIR}"; then
         rm -f "$log" "${RUN_LOG}"
         RUN_LOG=""

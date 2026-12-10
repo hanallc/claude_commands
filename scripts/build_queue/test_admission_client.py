@@ -1154,6 +1154,9 @@ print("placement image", flush=True)
             (("--mac-only",), placement.TemporaryExclusion("off"), 2),
             (("--mac-only",), placement.FixedExclusion("repo"), 2),
             (("--mac-only",), placement.FixedExclusion("linux_only"), 2),
+            # List 2602: the step fact "needs macOS" places like --mac-only, with no machine name.
+            (("--needs", "macos"), placement.TemporaryExclusion("busy"), 78),
+            (("--needs", "macos"), placement.FixedExclusion("repo"), 2),
             (("--target", "mac"), placement.TemporaryExclusion("busy"), 78),
             (("--target", "mac"), placement.TemporaryExclusion("blocked"), 78),
             (("--target", "mac"), placement.TemporaryExclusion("unreachable"), 78),
