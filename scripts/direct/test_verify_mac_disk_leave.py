@@ -222,7 +222,10 @@ class StepRetryPermissionTests(unittest.TestCase):
                             routing=target_config.LocalRequired("requires local files") if local_only == "1"
                                     else target_config.ANY_ELIGIBLE_TARGET,
                             writes_tree=writes_tree == "1")
-                        request = replace(request, constraints=constraints)
+                        # The client sends the route that built the constraints; the queue reads them again with it.
+                        request = replace(request, constraints=constraints, route=target_config.step_route(
+                            local=False, mac_only=False, target="", writes_tree=writes_tree == "1",
+                            local_reason="requires local files" if local_only == "1" else ""))
                         reasons = dict(ordered)
                         for candidate in constraints.candidates:
                             if candidate.destination.provider == "local":
