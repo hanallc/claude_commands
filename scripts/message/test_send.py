@@ -8434,6 +8434,48 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         delivered, = self.relayed
         self.assertEqual((delivered.to, delivered.text), (f"uds:{self.root / 'recipient.sock'}", "Read the report."))
 
+    def test_claude_announcement_from_a_known_sender_reaches_the_socket_without_staff(self) -> None:
+        body = "Read the report."
+        sender = "fixture-sender"
+        unreadable = staff.StaffUnreadable("unreadable staff")
+        received: list[bytes] = []
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(self.root / "recipient.sock"))
+            listener.listen()
+            listener.settimeout(3)
+            self.session("recipient", "Recipient")
+
+            def launch(command: list[str], prompt: str, *_args: object) -> tuple[int, str, str]:
+                target = cast(str, json.loads(next(line[6:] for line in prompt.splitlines() if line.startswith("- to: "))))
+                payload = guarded_payload(command, target, body)
+                with socket.socket(socket.AF_UNIX) as client, listener.accept()[0] as peer:
+                    client.settimeout(3)
+                    peer.settimeout(3)
+                    client.connect(target[4:])
+                    client.sendall(relay_wire(payload))
+                    client.shutdown(socket.SHUT_WR)
+                    with peer.makefile("rb") as request:
+                        received.append(request.read())
+                    peer.sendall(b"ok")
+                    self.assertEqual(client.recv(2), b"ok")
+                return 0, stream(INIT, call(STAND_IN, target=target, summary=body), answer(OK)), ""
+
+            with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": sender}),
+                  mock.patch.object(staff, "snapshot", side_effect=unreadable),
+                  mock.patch.object(staff, "local_snapshot", side_effect=unreadable),
+                  mock.patch.object(send, "relay", REAL_RELAY),
+                  mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+                  mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+                  mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+                  mock.patch("scripts.whoami.mac_fallback_token.prepare_child", return_value=False),
+                  mock.patch.object(send, "run", side_effect=launch), redirect_stderr(io.StringIO())):
+                result = send.send(local_options(["--to", "session:recipient", "--from", "fixture",
+                                                  "--announcement", "--text", body]))
+        self.assertEqual(result.outcome, "sent", result.detail)
+        wire, = received
+        self.assertIn(body.encode(), wire)
+        self.assertIn(f"codex:{sender}".encode(), wire)
+
     def test_announcement_passes_the_repeat_guard_in_a_producer_batch(self) -> None:
         _ = self.producer_batch()
         _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
@@ -15862,6 +15904,27 @@ class PaneWorkerMessageTests(unittest.TestCase):
         prompt, = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
         self.assertEqual(prompt[2], pane)
         self.assertIn("Start the build.", prompt[3])
+
+    def test_worker_announcement_uses_the_live_roster_when_staff_is_unreadable(self) -> None:
+        from scripts.herdr import herdr
+
+        worker, pane, observed = self.live_codex_worker()
+        address = f"worker:{self.fixture.parent.name}/{worker.name}"
+        unreadable = staff.StaffUnreadable("unreadable staff")
+        with (mock.patch.object(staff, "snapshot", side_effect=unreadable),
+              mock.patch.object(staff, "local_snapshot", side_effect=unreadable),
+              mock.patch.object(roster, "roster", return_value=observed) as read_roster,
+              mock.patch.object(herdr, "Herdr", return_value=self.fixture.world), redirect_stderr(io.StringIO())):
+            result = self.deliver(address, "Read the report.", "--announcement")
+            self.assertEqual(result.outcome, "sent", result.detail)
+            for entry in (replace(observed.entries[0], status=f"stopped; pane {pane}"),
+                          replace(observed.entries[0], thread=roster.NoCodexThread())):
+                read_roster.return_value = roster.Roster([entry], [])
+                result = self.deliver(address, "Do not submit this report.", "--announcement")
+                self.assertEqual(result.outcome, "failed", result.detail)
+        prompt, = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
+        self.assertEqual(prompt[2], pane)
+        self.assertIn("Read the report.", prompt[3])
 
     def test_skip_closed_at_pane_recheck_keeps_default_holder_forward(self) -> None:
         from scripts.herdr import worker_panes

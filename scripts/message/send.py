@@ -862,6 +862,7 @@ class Message:
     message_kind: review_hold.SessionMessageKind = review_hold.SessionMessageKind.ORDINARY
     acceptance: SendAcceptance = field(default=OrdinarySendAcceptance(), compare=False, repr=False)
     review_ask: str = ""
+    relay_membership: staff.StaffSnapshot | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.shown_sender:
@@ -4427,7 +4428,8 @@ def _registry_name_matches(to: str, entries: list[roster.RosterEntry]) -> list[r
 
 def _matched_recipient(
     to: str, matches: list[roster.RosterEntry], destination: LocalOnly | NamedMachine,
-) -> SessionRecipient | RemoteDelivery:
+    *, roster_worker: bool = False,
+) -> SessionRecipient | RemoteDelivery | RecipientLookupFailed:
     from scripts.message import roster
 
     if len(matches) > 1:
@@ -4435,6 +4437,8 @@ def _matched_recipient(
     entry = matches[0]
     if isinstance(entry.reach, roster.CannotReceiveMessages):
         _cannot_receive_message(entry)
+    if roster_worker and to.startswith(WORKER_PREFIX):
+        return _roster_worker_recipient(entry)
     if isinstance(entry.thread, roster.CodexThread) and to == f"session:{entry.thread.thread_id}":
         if isinstance(destination, NamedMachine):
             return RemoteDelivery(destination.host, f"codex:{entry.thread.thread_id}")
@@ -4446,6 +4450,27 @@ def _matched_recipient(
             return RemoteDelivery(destination.host, f"session:{entry.session.session_id}", selected_conversation=True)
         return RemoteDelivery(destination.host, entry.reach.address)
     return _messageable_recipient(entry)
+
+
+def _roster_worker_recipient(entry: roster.RosterEntry) -> SessionRecipient | RecipientLookupFailed:
+    from scripts.herdr import herdr
+    from scripts.message import roster
+
+    status, _, pane_id = entry.status.partition("; pane ")
+    if (entry.role != "worker" or roster.is_closed_worker(entry)
+            or status not in ("running", "working", "idle", "done")):
+        return RecipientLookupFailed(f"{entry.name}: the roster does not verify a running worker")
+    if address := roster.native_session_address(entry):
+        return ClaudeRecipient(address)
+    if isinstance(entry.thread, roster.CodexThread) and entry.thread.thread_id:
+        address = f"codex:{entry.thread.thread_id}"
+        pane = entry.pane
+        if pane_id and isinstance(pane, roster.NoHerdrPane) and isinstance(entry.daemon, roster.NotDaemonSession):
+            # The roster reports worker panes in the shared herdr session.
+            pane = HerdrPlace(herdr.shared_session(), pane_id)
+        if isinstance(pane, HerdrPlace) or isinstance(entry.daemon, codex_daemon.CodexDaemon):
+            return _messageable_recipient(replace(entry, reach=roster.Messageable(address), pane=pane))
+    return RecipientLookupFailed(f"{entry.name}: the roster does not verify a native delivery route")
 
 
 def _closed_codex_worker(entry: roster.RosterEntry) -> bool:
@@ -4576,7 +4601,7 @@ def _peer_has_live_session(host: str, address: str) -> bool:
 def resolve_recipient(
     target: str | FixedStaffLookup, scope: RecipientResolutionScope, observed: roster.Roster, *,
     membership: staff.StaffSnapshot | None = None, records: list[sessions.SessionRecord] | None = None,
-    skip_closed: bool = False,
+    skip_closed: bool = False, roster_worker: bool = False,
 ) -> DeliveryRoute:
     """Resolve locally first and require a current staff row for a fixed staff lookup."""
     from scripts.message import roster
@@ -4656,7 +4681,7 @@ def resolve_recipient(
                     return RemoteDelivery(result.destination.host, to if native else staff_queue_key(director.id),
                                           selected_conversation=native)
                 return RecipientLookupFailed(result.entries[0].reach.reason)
-            route = _matched_recipient(to, result.entries, result.destination)
+            route = _matched_recipient(to, result.entries, result.destination, roster_worker=roster_worker)
             if (isinstance(route, RemoteDelivery) and route.selected_conversation
                     and isinstance(member, staff.StaffRow)):
                 return RemoteDelivery(route.host, staff_queue_key(member.id))
@@ -5710,7 +5735,10 @@ def _staff_relay_fallback() -> accounts.ClaudeLaunchAccount | accounts.LegacyHom
 def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.LegacyHomeLaunch:
     from scripts.accounts import accounts, role_map
 
-    member = _relay_sender_row(message.stamp)
+    membership = message.relay_membership
+    if membership is None and message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT:
+        membership = staff.StaffSnapshot(())
+    member = _relay_sender_row(message.stamp, membership)
     if isinstance(member, NoStaffSender):
         return accounts.account_for_unscoped_launch(os.environ)
 
@@ -7531,6 +7559,15 @@ def _send_once_attempt(options: Options, key: str) -> Result:
     return result
 
 
+def _roster_announcement(options: Options) -> bool:
+    return (options.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT
+            and isinstance(options.scope, LocalOnly)
+            and isinstance(options.selection, RosterLookup)
+            and options.to.startswith((SESSION_PREFIX, CODEX_PREFIX, SOCKET_PREFIX, WORKER_PREFIX))
+            and not (options.key or options.owner_generation or options.delivery_id
+                     or options.broadcast_retry or options.director_release))
+
+
 def send_with_membership(options: Options) -> Result:
     try:
         membership = (staff.snapshot() if options.to != USER
@@ -7538,13 +7575,7 @@ def send_with_membership(options: Options) -> Result:
     except staff.StaffUnreadable as error:
         reason = f"staff lookup for {options.to!r}: {error}"
         print(f"send.py: {reason}", file=sys.stderr)
-        native_announcement = (options.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT
-                               and isinstance(options.scope, LocalOnly)
-                               and isinstance(options.selection, RosterLookup)
-                               and options.to.startswith((SESSION_PREFIX, CODEX_PREFIX, SOCKET_PREFIX))
-                               and not (options.key or options.owner_generation or options.delivery_id
-                                        or options.broadcast_retry or options.director_release))
-        if not native_announcement:
+        if not _roster_announcement(options):
             raise RecipientStaffLookupFailed(reason) from error
         membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
     if not isinstance(options.recipient_identity, LogicalRecipientIdentity):
@@ -9159,7 +9190,16 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         elif isinstance(stamp, CodexSender):
             identities.add(stamp.thread_id)
         participants = roster.MessageParticipants(frozenset(identities))
-    observed = (roster.roster(os.environ, roster.ThisMachine(), membership=membership, registry=registry,
+    roster_worker = (target.startswith(WORKER_PREFIX) and _roster_announcement(options)
+                     and membership.completeness is staff.StaffCompleteness.INCOMPLETE)
+    roster_membership = membership
+    if roster_worker:
+        # Use retained rows to find live workers. Route each send with the roster evidence.
+        try:
+            roster_membership = staff.local_snapshot()
+        except staff.StaffUnreadable:
+            pass
+    observed = (roster.roster(os.environ, roster.ThisMachine(), membership=roster_membership, registry=registry,
                              participants=participants) if needs_recipient_roster or needs_sender_roster
                 else roster.Roster([], []))
     raw_socket = not fixed and target.startswith("uds:")
@@ -9196,7 +9236,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         try:
             selected = options.selection if isinstance(options.selection, FixedStaffLookup) else target
             route = resolve_recipient(selected, options.scope, observed, membership=membership, records=running,
-                                      skip_closed=options.skip_closed)
+                                      skip_closed=options.skip_closed, roster_worker=roster_worker)
         except RecipientNameMissing as error:
             from scripts.message import failed_lookup
 
@@ -9668,7 +9708,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             else:
                 assert isinstance(plan, RelayAttempt)
                 live = records
-                relay_message = replace(message, to=plan.message.to, claude_attempt=plan.message.claude_attempt)
+                relay_message = replace(message, to=plan.message.to, claude_attempt=plan.message.claude_attempt,
+                                        relay_membership=membership if announcement else None)
                 postmaster_recipient = _postmaster_recipient(plan, live, membership)
                 entry_id = postmaster.new_entry_id()
                 try:
