@@ -2390,6 +2390,53 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_card_host_opens_the_studio_item_overlay_on_another_page(self) -> None:
+        """dwight 12-10 (List 2626): another page shows a List item in the Studio's own overlay, and Esc closes one level."""
+        item = self.add("Show the item from the Builds page", number=2626)
+        style, script = (re.search(f"<{tag}>(.*?)</{tag}>", page_frame.STUDIO_CARD_HOST, re.S) for tag in ("style", "script"))
+        assert style is not None and script is not None
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.chrome().navigate(origin + "/studio-card-host")
+            self.studio_review_check(r"""
+ document.head.insertAdjacentHTML('beforeend','<style>'+__STYLE__+'</style>');
+ document.body.innerHTML='<button id="opener">Open</button>';
+ (0,eval)(__SCRIPT__);
+ let parentEscapes=0;
+ document.addEventListener('keydown',event=>{if(event.key==='Escape') parentEscapes++;});
+ const wait=async(predicate,message)=>{
+  for(const end=performance.now()+10000;!predicate();await new Promise(resolve=>setTimeout(resolve,10)))
+   if(performance.now()>end) throw new Error(message);
+ };
+ const opener=document.querySelector('#opener');
+ opener.focus();
+ studioCard.open(__KEY__,opener);
+ const frame=document.querySelector('iframe[data-studio-card-host]');
+ const studio=()=>frame.contentDocument;
+ const overlay=()=>studio()?.querySelector('[data-list-linked-overlay]');
+ await wait(()=>frame.hasAttribute('data-open') && overlay()?.querySelector('[data-list-item-content]'),
+  'The item does not open in the Studio overlay.');
+ check(studio().documentElement.hasAttribute('data-list-card-only'),'The frame shows the Studio in item-only mode.');
+ check(studio().querySelector('[data-list-review-dialog]').open,'The Studio item overlay is open.');
+ check(overlay().querySelector('[data-list-item]').dataset.number==='2626','The overlay shows the asked item.');
+ check(overlay().querySelector('[data-title-editor]'),'The item is editable as in the Studio overlay.');
+ check(getComputedStyle(studio().querySelector('[data-list]')).display==='none','The Studio table takes no layout.');
+ check(frame.contentWindow.getComputedStyle(studio().body).visibility==='hidden','The Studio page stays hidden.');
+ (studio().activeElement || studio().body).dispatchEvent(
+  new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ await wait(()=>!frame.hasAttribute('data-open'),'Escape does not close the item.');
+ check(document.activeElement===opener,'Focus goes back to the opener.');
+ check(parentEscapes===0,'Escape closes only the item and does not reach the page.');
+ studioCard.open(__KEY__,opener);
+ await wait(()=>frame.hasAttribute('data-open') && overlay()?.querySelector('[data-list-item-content]'),
+  'The prepared frame does not open the item again.');
+ check(document.querySelectorAll('iframe[data-studio-card-host]').length===1,'A second open keeps one frame.');
+ studioCard.release();
+ check(!document.querySelector('iframe[data-studio-card-host]'),'Release removes the frame.');
+""".replace("__STYLE__", json.dumps(style.group(1))).replace("__SCRIPT__", json.dumps(script.group(1)))
+                .replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_overlay_close_handles_missing_item_and_returns_focus(self) -> None:
         _ = self.linked_overlay_fixture()
         with self.studio_review_server() as origin:
