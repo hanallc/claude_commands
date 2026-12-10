@@ -1170,8 +1170,43 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         selected = [f'scripts/fixture/{module}' for module in modules]
         times = cloud_gate.slow_module_seconds([*selected, 'scripts/fixture/test_missing.py'], 2)
         self.assertEqual(times, dict.fromkeys(selected, 16))
-        self.assertEqual(cloud_gate.module_run_estimate(list(times.values()), 2), 24)
-        self.assertEqual(cloud_gate.module_run_estimate([times[selected[0]]], 2), 16)
+        self.assertEqual(cloud_gate.module_run_estimate(list(times.values()), 2, 1), 24)
+        self.assertEqual(cloud_gate.module_run_estimate([times[selected[0]]], 2, 1.25), 20)
+
+    def test_gate_fixture_has_estimate_headroom(self) -> None:
+        fixture = Path(__file__).with_name('fixtures') / 'cloud_gate.conf'
+        self.assertEqual(conf.read(fixture).number(cloud_gate.ESTIMATE_HEADROOM_PERCENT_KEY), 25)
+
+    def test_one_slow_module_launches_in_the_pass_without_headroom(self) -> None:
+        self.configure_gate('result_margin_s=218.79')
+        module, = cast(list[str], self.request['modules'])
+        with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(2000, 2.0)),
+              mock.patch.object(cloud_gate, 'slow_module_seconds', return_value={module: 900.0}),
+              mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=cloud_gate.GateStartupUnmeasured())):
+            outcome = self.execute()
+
+        self.assertEqual(outcome['status'], 'complete')
+        self.assertEqual(len(self.fake.launches), 1)
+
+    def test_capacity_refusal_does_not_start_the_pass_without_headroom(self) -> None:
+        self.configure_gate('result_margin_s=218.79')
+        self.fake.spot_history['fixture-region'] = [
+            dict(InstanceType=size, AvailabilityZone='a', SpotPrice=price,
+                 Timestamp=datetime.fromtimestamp(self.now, UTC).isoformat())
+            for size, price in (('m7a.8xlarge', '0.20'), ('m7a.4xlarge', '0.30'))]
+        self.fake.refusals = ['InsufficientInstanceCapacity']
+
+        def slow_times(modules: Sequence[str], vcpus: int) -> dict[str, float]:
+            return dict.fromkeys(modules, 700.0 if vcpus == 32 else 900.0)
+
+        with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(2000, 2.0)),
+              mock.patch.object(cloud_gate, 'slow_module_seconds', side_effect=slow_times),
+              mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=cloud_gate.GateStartupUnmeasured())):
+            outcome = self.execute()
+
+        self.assertEqual(outcome['status'], 'fallback')
+        self.assertEqual([launch['InstanceType'] for launch in self.fake.launches], ['m7a.8xlarge'])
+        self.assertEqual(cloud_gate.read(self.folder / 'launch.json')['variant'], 1)
 
     def test_gate_without_a_history_limit_does_not_check_startup(self) -> None:
         self.request['expires'] = int(self.now + 20)
@@ -2766,7 +2801,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.execute()['status'], gate_dispatch.AWS_CLOSED)
         self.assertEqual([launch['InstanceType'] for launch in self.fake.launches], ['m7a.8xlarge', 'm7a.4xlarge'])
 
-    def test_unauthorized_variant_leaves_the_deferred_variant_available(self) -> None:
+    def test_unauthorized_variant_leaves_the_deferred_variant_available_without_headroom(self) -> None:
+        self.configure_gate(f'{cloud_gate.ESTIMATE_HEADROOM_PERCENT_KEY}=0')
         variants = tuple(cloud_gate.GateLaunchVariant('fixture-region', size, 'fixture-a', 'a')
                          for size in ('m7a.8xlarge', 'm7a.4xlarge'))
         module, = cast(list[str], self.request['modules'])

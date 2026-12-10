@@ -520,7 +520,8 @@ This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate
 If `CONF_DIR` selects a fixture file, any key without repository fallback must exist in that fixture.
 An invalid live value also causes a refusal.
 The gate increases its slow-history runtime estimate by `estimate_headroom_percent`.
-If no plan fits with headroom, the gate checks again without headroom.
+If no plan fits in time, the gate checks again without headroom.
+A capacity or API refusal in the first pass prevents the second pass.
 The gate uses the checkout value when the installed file lacks this key.
 It uses the cheapest live Spot offer within the cap.
 List order breaks an exact price tie.
