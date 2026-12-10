@@ -1278,6 +1278,8 @@ The group record saves the request ID for each member.
 `recover-group` also finds groups held by a merge record refusal that identifies one checkpoint.
 The runner returns that checkpoint with the refusal and plans the remaining rows again.
 If published main contains a checkpoint, the group records it as merged and continues with the remaining checkpoints.
+A saved refusal does not return a row whose batch line changed; the group gates the new line.
+A List that reads as empty is a read fault: the group stays held and returns no row.
 Recovery restores each claim by request ID.
 `recover-group` and `run-group` rebuild a missing batch from the saved members, including for Phase 5 groups.
 `run-group` uses the saved batch and releases the rows when the group ends.

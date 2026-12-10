@@ -5113,7 +5113,7 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
         land_queue.hold_group_rows(group, map(_group_list_destination, group.hold.items))
         return _report_group_hold(batch, group, group.hold)
     if group.hold is not None:
-        if (refusal := group.held_input_refusal()) is not None:
+        if (refusal := group.held_input_refusal()) is not None and not _group_inputs_changed(batch, group):
             group = group.begin_input_return(refusal, _group_log(group, refusal.subset_id))
         elif group.hold.reason is merge_group_record.HoldReason.FILING_FAILED:
             _restore_group_filing_holds(group)

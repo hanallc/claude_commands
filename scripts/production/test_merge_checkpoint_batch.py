@@ -3162,6 +3162,19 @@ if not changed.exists():
         self.assertEqual(self.group().group_id, held.group_id)
         self.assert_input_refusal_returns_only_beta(alpha, beta, delta)
 
+    def test_saved_refusal_does_not_return_a_row_whose_line_was_corrected(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, names_item=False)
+        delta = self.row("delta", 3)
+        with self.gate(lambda _: self.red()):
+            held = self.save_legacy_merge_record_hold(alpha, beta, delta)
+            result = self.batch(alpha, GroupRow(beta.unit, beta.commit, beta.item, beta.path, True), delta)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        group = self.group()
+        self.assertEqual(group.group_id, held.group_id)
+        self.assertFalse(group.returns)
+        self.assertEqual([member.outcome for member in group.members], [merge_bisect.Outcome.MERGED] * 3)
+
     def test_saved_group_completes_a_row_already_on_main_and_merges_the_rest(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2, names_item=False)

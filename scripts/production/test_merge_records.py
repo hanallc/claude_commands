@@ -33,6 +33,9 @@ class _Listed(dict[str, object]):
     def __contains__(self, key: object) -> bool:
         return key not in self.absent
 
+    def __bool__(self) -> bool:
+        return True
+
 
 class MergeRecordTests(unittest.TestCase):
     root: Path = Path()
@@ -103,9 +106,25 @@ class MergeRecordTests(unittest.TestCase):
         """Opus read tip 2c, point 8: an empty List is no reason to skip the check; a skip made a stray item."""
         source, merge = self.unit_merge("work for List 12")
         with mock.patch.object(the_list, "change_item_records", return_value={}), \
-                self.assertRaisesRegex(MergeRecordRefused, "names L12, which is not on the List; nothing was pushed"):
+                self.assertRaisesRegex(MergeRecordRefused, "the List reads as empty; nothing was pushed") as refused:
             _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
         self.assertEqual(merge_records.records(), [])
+        # An empty List is a read fault: the group stays held and returns no row.
+        self.assertNotIsInstance(refused.exception, merge_records.DeliveryInputRefused)
+        self.assertEqual(merge_records.saved_merge_input_refusal(str(refused.exception)), "")
+
+    def test_a_saved_input_refusal_names_its_commit(self) -> None:
+        _ = self.git("checkout", "-q", "-b", "unit")
+        source = self.commit("a.txt", "plain work")
+        with self.assertRaises(merge_records.DeliveryInputRefused) as unnamed:
+            _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, "main", phase="2")
+        named, merge = self.unit_merge("work for List 99999", phase="3")
+        with self.assertRaises(merge_records.DeliveryInputRefused) as unlisted:
+            _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, named, f"{merge}^1", phase="3")
+        self.assertEqual(merge_records.saved_merge_input_refusal(str(unnamed.exception)), source[:10])
+        self.assertEqual(merge_records.saved_merge_input_refusal(str(unlisted.exception)), named[:10])
+        self.assertEqual(merge_records.saved_merge_input_refusal(f"merge {source[:10]}: the List cannot be read (x); "
+                                                                 + "nothing was pushed"), "")
 
     def test_a_retry_replaces_its_record_and_keeps_one_per_source_and_item(self) -> None:
         source, merge = self.unit_merge("work for List 12")

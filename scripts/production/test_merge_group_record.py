@@ -402,6 +402,35 @@ class MergeGroupRecordTests(unittest.TestCase):
         assert record.plan is not None
         return bisect.next_action(record.plan)
 
+    def test_complete_on_main_merges_the_row_and_keeps_the_rest_pending(self) -> None:
+        red = bisect.GateResult(_TIP, _TREE, (_X,), {_X: bisect.Failed(frozenset({"X"}))})
+        record = self._start_plan(self._create(_A, _B), red).begin(Step.PLANNING)
+
+        saved = load(record.complete_on_main(frozenset({_B}), _NEW_MAIN).group_id)
+
+        self.assertEqual([(member.outcome, member.published_tip) for member in saved.members],
+                         [(bisect.Outcome.PENDING, ""), (bisect.Outcome.MERGED, _NEW_MAIN)])
+        assert saved.plan is not None
+        self.assertIn(bisect.RowResult(_B.commit, bisect.Outcome.MERGED), saved.plan.decided)
+        self.assertEqual(self._action(saved), bisect.Run(bisect.Purpose.BISECT, _MAIN, (_A.commit,)))
+        self.assertIs(saved.step, Step.PLANNING)
+
+    def test_complete_on_main_of_every_row_ends_the_plan(self) -> None:
+        red = bisect.GateResult(_TIP, _TREE, (_X,), {_X: bisect.Failed(frozenset({"X"}))})
+        record = self._start_plan(self._create(_A, _B), red).begin(Step.PLANNING)
+
+        saved = load(record.complete_on_main(frozenset({_A, _B}), _NEW_MAIN).group_id)
+
+        self.assertEqual(saved.counts.pending, 0)
+        self.assertIsNone(self._action(saved))
+
+    def test_held_input_refusal_needs_a_saved_no_verdict_hold(self) -> None:
+        red = bisect.GateResult(_TIP, _TREE, (_X,), {_X: bisect.Failed(frozenset({"X"}))})
+        record = self._start_plan(self._create(_A, _B), red)
+        self.assertIsNone(record.held_input_refusal())
+        held = record.update(hold=Hold(HoldReason.FILING_FAILED, (), Release.RESEND))
+        self.assertIsNone(held.held_input_refusal())
+
     def test_recovery_observes_a_saved_main_failure_once_before_retrying(self) -> None:
         red = bisect.GateResult(_TIP, _TREE, (_X,), {_X: bisect.Failed(frozenset({"X"}))})
         record = self._start_plan(self._create(_A), red).begin(Step.GATING)
