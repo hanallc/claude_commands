@@ -2504,7 +2504,7 @@ class MergeGroupBatchTests(GroupBatchFixture):
             saved = merge_group_record.create((member,), pinned, upstream_commit=self.start)
             with land_queue.edited() as rows:
                 rows.append({"label": "example batch", "batch": str(path), "commits": [], "added": STARTED,
-                             "destination": "example"})
+                             "destination": "example", "branch": "production"})
 
         with self.gate(lambda _: self.red()):
             result = self.batch(alpha, approve=False)
@@ -2569,6 +2569,30 @@ class MergeGroupBatchTests(GroupBatchFixture):
         self.assertEqual(result.returncode, 0, self.last_batch_output)
         self.assertEqual([(member.approved_by, member.approved_commit) for member in self.group().members],
                          [("fixture-producer", row.commit) for row in (alpha, beta)])
+
+    def test_missing_list_item_releases_an_unstarted_claim(self) -> None:
+        alpha = self.row("alpha", 1)
+        line = shlex.join((alpha.unit, "2", alpha.commit, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", DELIVERS, "--scratch", str(self.state)))
+        path = self.root / "missing-item.txt"
+        _ = path.write_text(line + "\n", encoding="utf-8")
+        stop = checkpoint_gate.Stop("test", "blocked", "No List item.", "Resubmit with --list-item.")
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            land_queue.add("alpha 2", invocation=line, destination="example", branch="production", policy="all",
+                           approved_by="fixture-producer")
+            with patch.object(merge_checkpoint, "_checkpoint_item", side_effect=stop):
+                result = self.invoke(["--production", "example", "--batch", str(path)])
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("No List item.", result.stdout)
+            queue = land_queue.read_items()
+            assert not isinstance(queue, land_queue.NoLine)
+            row, = queue
+            self.assertEqual(row["commits"], [alpha.commit])
+            self.assertFalse(row.get("claimed_by"))
+            self.assertEqual(self.gates, [])
+            self.assertIsNone(land_queue.recover_group())
+            land_queue.withdraw("alpha 2")
+            self.assertEqual(land_queue.read_items(), [])
 
     def test_run_group_passes_the_claim_to_the_batch_runner(self) -> None:
         alpha = self.row("alpha", 1)

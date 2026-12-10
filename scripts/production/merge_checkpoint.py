@@ -2465,6 +2465,10 @@ def deliver_gate_result(request: MergeRequest, merge_head: str, tip: str) -> Non
         checkpoint_gate.send_result(path, record)
 
 
+class MissingCheckpoint(checkpoint_gate.Stop):
+    """The input commit cannot be resolved."""
+
+
 def resolved_checkpoint(request: MergeRequest, *, local_only: bool = False) -> MergeRequest:
     """Resolve the checkpoint hash and retain its staff snapshot."""
     if request.staff_record is None:
@@ -2477,8 +2481,8 @@ def resolved_checkpoint(request: MergeRequest, *, local_only: bool = False) -> M
     if checkpoint.returncode and same_parent:
         checkpoint = run_git(request.unit.worktree, "rev-parse", "--verify", commit)
     if checkpoint.returncode:
-        raise checkpoint_gate.Stop("ancestry", "failed", f"commit {request.commit} is absent",
-                                   "push the checkpoint and send its hash again")
+        raise MissingCheckpoint("ancestry", "failed", f"commit {request.commit} is absent",
+                                "push the checkpoint and send its hash again")
     return request._replace(commit=checkpoint.stdout.strip())
 
 
@@ -2888,7 +2892,7 @@ def fetch_gate_base(production: ProductionDocument, step: str) -> str:
     return good(git(production.checkout, "rev-parse", upstream), step)
 
 
-def run_single(request: MergeRequest) -> int:
+def run_single(request: MergeRequest, *, bump: land_queue.BumpExecution | None = None) -> int:
     try:
         published = fetch_gate_base(request.production, "gate checkout")
         request = resolved_checkpoint(request)
@@ -2906,6 +2910,8 @@ def run_single(request: MergeRequest) -> int:
         return report_checkpoint_stop(request, checkpoint_gate.Stop(
             "merge", "stopped", "the checkpoint run was stopped", "send this checkpoint again"))
     except checkpoint_gate.Stop as error:
+        if bump is not None and (isinstance(error, MissingCheckpoint) or error.step == "input"):
+            bump.finish(refused=True)
         return report_checkpoint_stop(request, error)
 
 
@@ -4120,6 +4126,10 @@ class _GroupBaseMoved(Exception):
     """The upstream moved beyond the inputs of the saved gate."""
 
 
+class _GroupItemBlocked(checkpoint_gate.Stop):
+    """An unstarted claim needs a List item."""
+
+
 class _ValidationChangedTree(Exception):
     def __init__(self, tip: str) -> None:
         super().__init__(tip)
@@ -4225,6 +4235,11 @@ def _group_main(production: GateProduction) -> str:
 
 def _start_group(batch: _GroupBatch, published: str, claimed: merge_group_record.GroupRecord
                  ) -> merge_group_record.GroupRecord:
+    try:
+        members = tuple(member if member.item else replace(member, item=_checkpoint_item(batch.requests[member.row]).item)
+                        for member in claimed.members)
+    except checkpoint_gate.Stop as error:
+        raise _GroupItemBlocked(error.step, error.state, error.detail, error.message) from error
     production = batch.production
     checkout = production.checkout
     require_closed_merge(checkout)
@@ -4240,8 +4255,6 @@ def _start_group(batch: _GroupBatch, published: str, claimed: merge_group_record
                 for commit in commits}
     pinned = batch.inputs(main, base)
     scope = _group_scope(batch, main, base)
-    members = tuple(member if member.item else replace(member, item=_checkpoint_item(batch.requests[member.row]).item)
-                    for member in claimed.members)
     return claimed._save(lambda current: replace(  # pyright: ignore[reportPrivateUsage]
         current, members=members, pinned=pinned, base_commit=base, contains=contains, scope=scope,
         upstream_commit=published))
@@ -4791,58 +4804,6 @@ def _publish_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecor
             return _resume_group_base(batch, group, upstream, _group_main(batch.production))
 
 
-def _remove_queued_checkpoint(request: MergeRequest) -> None:
-    if isinstance(land_queue.read_items(), land_queue.NoLine):
-        return
-
-    def matches_revision(revision: str) -> bool:
-        if land_queue.HASH.fullmatch(revision):
-            return land_runs.holds((request.commit,), revision)
-        try:
-            resolved = resolved_checkpoint(request._replace(commit=revision))
-        except checkpoint_gate.Stop:
-            return False
-        return resolved.commit == request.commit
-
-    parser = checkpoint_parser(batch_item=True, saved_item=True, require_started=False)
-    with land_queue.edited() as items:
-        remaining: list[land_queue.LineItem] = []
-        for row in items:
-            commits = [queued for queued in row["commits"] if not land_runs.holds((request.commit,), queued)]
-            batch = row["batch"]
-            if batch:
-                try:
-                    lines = Path(batch).read_text(encoding="utf-8").splitlines(keepends=True)
-                except FileNotFoundError:
-                    remaining.append({**row, "commits": commits})
-                    continue
-                kept: list[str] = []
-                for line in lines:
-                    try:
-                        args = parser.parse_args(shlex.split(line))
-                    except (Refusal, ValueError):
-                        kept.append(line)
-                        continue
-                    revision = cast(str | None, args.hash)
-                    if (cast(str | None, args.unit) == request.unit.name
-                            and cast(str | None, args.phase) == request.phase
-                            and revision and matches_revision(revision)):
-                        continue
-                    kept.append(line)
-                if len(kept) != len(lines):
-                    contents = "".join(kept)
-                    batch = ""
-                    if contents.strip():
-                        digest = hashlib.sha256(contents.encode("utf-8")).hexdigest()
-                        path = land_runs.state_dir().absolute() / "groups" / "queue-batches" / f"{digest}.txt"
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        write_text_atomic(path, contents)
-                        batch = str(path)
-            if batch or commits:
-                remaining.append({**row, "batch": batch, "commits": commits})
-        items[:] = remaining
-
-
 def _group_return_log(group: merge_group_record.GroupRecord, plan: merge_bisect.Plan,
                       decision: merge_bisect.RowResult) -> str:
     if decision.conflict is not None:
@@ -4893,7 +4854,6 @@ def _return_group_decisions(batch: _GroupBatch, group: merge_group_record.GroupR
             return_inputs = group.intent_inputs(main=main, rows=tuple(batch.requests))
             if saved is not None and batch_ancestor(production.checkout, request.commit, main):
                 _group_land_receipt(request, group, landed=True, step="", state="", detail="")
-                _remove_queued_checkpoint(request)
                 group = group.cancel_landed_return(member.row)
                 if batch.pending(group):
                     raise _GroupBaseMoved()
@@ -4907,9 +4867,7 @@ def _return_group_decisions(batch: _GroupBatch, group: merge_group_record.GroupR
             ancestor, = decision.with_rows
             commit = plan.row_commits[ancestor]
             detail = f"Held with returned ancestor {commit}. Send a checkpoint without that ancestor."
-            labels = _group_line_labels((request,))
-            if labels:
-                land_queue._add_holds(labels, (f"ancestor:{commit}",))  # pyright: ignore[reportPrivateUsage]
+            land_queue.hold_group_descendant(group, member.row, commit)
             _group_land_receipt(request, group, landed=False, step="red", state="held", detail=detail)
             print(f"send {request.unit.name}: {detail}", flush=True)
             group = group.set_outcome(member.row, decision.outcome)
@@ -4940,7 +4898,6 @@ def _return_group_decisions(batch: _GroupBatch, group: merge_group_record.GroupR
                 saved = replace(saved, receipt=request.commit)
                 entries = tuple(saved if entry.row == saved.row else entry for entry in group.returns)
                 group = group.update(returns=entries)
-            _remove_queued_checkpoint(request)
             group = group.set_outcome(member.row, decision.outcome, failures=saved.failures, log=saved.log,
                                       completion_receipt=saved.receipt)
     if group.step is merge_group_record.Step.RETURNING:
@@ -5095,8 +5052,13 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
             if group.plan != plan:
                 continue
         if plan.stop is merge_bisect.Hold.DONE:
+            if group.counts.pending:
+                raise Refusal(f"Group {group.group_id} still has pending checkpoints.")
             group = _save_group_failure_receipts(batch, group, final=True)
-            done = group.close()
+            try:
+                done = land_queue.close_group(group)
+            except land_queue.Refusal as error:
+                raise Refusal(str(error)) from error
             return int(any(member.outcome is not merge_bisect.Outcome.MERGED for member in done.members))
         if not isinstance(action, merge_bisect.Run):
             return _hold_group(batch, group, plan)
@@ -5173,6 +5135,8 @@ def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None
             raise Refusal(str(error)) from error
         assert claim is not None
         group = merge_group_record.load(claim.group_id)
+    elif group_id is None:
+        group = land_queue.reconcile_group(group.group_id)
     refused = False
     try:
         rows = group.intent_inputs().rows
@@ -5185,7 +5149,7 @@ def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None
     except (BatchStopped, OSError, ValueError, Refusal, staff.StaffRefused, checkpoint_gate.Stop) as error:
         if isinstance(error, BatchStopped):
             return finish_stopped_batch(tuple(batch.requests.values()), group_id=group.group_id)
-        refused = isinstance(error, (Refusal, ValueError, staff.StaffRefused, staff.StaffUnreadable))
+        refused = isinstance(error, (Refusal, ValueError, staff.StaffRefused, staff.StaffUnreadable, _GroupItemBlocked))
         latest = merge_group_record.load(group.group_id)
         stop = error if isinstance(error, checkpoint_gate.Stop) else checkpoint_gate.Stop(
             "batch", "failed", str(error), "Resend the group after you repair the problem.")
@@ -5543,6 +5507,7 @@ def checkpoint_parser(*, batch_item: bool = False, saved_item: bool = False,
     if not batch_item:
         _ = parser.add_argument("--production", required=True)
         _ = parser.add_argument("--batch", type=Path)
+        _ = parser.add_argument("--bump-claim", default="", help=argparse.SUPPRESS)
         _ = parser.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
                                 help="nate's words that put each merge gate of this run outside daily_limit_usd")
     _ = parser.add_argument("unit", nargs="?")
@@ -5605,6 +5570,9 @@ def batch_requests(path: Path, production: str, daily_limit_words: str) -> tuple
 def main() -> int:
     parser = checkpoint_parser()
     args = parser.parse_args()
+    bump_claim = cast(str, args.bump_claim)
+    if bump_claim and (not cast(bool, args.bump) or cast(Path | None, args.batch) is not None):
+        parser.error("--bump-claim requires a single checkpoint with --bump")
     batch = cast(Path | None, args.batch)
     if batch is not None:
         if cast(str | None, args.list_item) is not None:
@@ -5660,15 +5628,28 @@ def main() -> int:
             return 1
     require_unit_arguments(parser, args)
     try:
-        request = request_from(args)
-        owners = [f"{request.unit.name} {request.phase}"]
-        with (checkpoint_stop_signal(), merge_lock(request.production.checkout, request.production.name),
-              land_runs.landing([request.commit], owners)):
-            return run_single(request)
+        with (land_queue.run_bump_claim(bump_claim, sys.argv[1:]) if bump_claim else nullcontext()) as bump:
+            try:
+                request = request_from(args)
+                owners = [f"{request.unit.name} {request.phase}"]
+                if bump is not None:
+                    bump.check_target(request.production.name, request.production.merge_branch)
+                with (checkpoint_stop_signal(), merge_lock(request.production.checkout, request.production.name),
+                      land_runs.landing([request.commit], owners)):
+                    if bump is None:
+                        return run_single(request)
+                    status = run_single(request, bump=bump)
+                    if status == 0:
+                        bump.finish()
+                    return status
+            except (Refusal, land_queue.Refusal, staff.StaffRefused, ValueError):
+                if bump is not None:
+                    bump.finish(refused=True)
+                raise
     except staff.StaffUnreadable as error:
         checkpoint_gate.report("change review", "failed", f"{error}: the staff record is read before the push")
         return 1
-    except (Refusal, staff.StaffRefused, OSError, ValueError) as error:
+    except (Refusal, land_queue.Refusal, staff.StaffRefused, OSError, ValueError) as error:
         checkpoint_gate.report("input", "failed", str(error))
         print(f"send {cast(str, args.unit)}: correct the checkpoint input and resend it")
         return 1

@@ -874,6 +874,52 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         self.assertTrue(publish_repair(self.gate_checkout))
         self.assertNotEqual(self.origin_tip(), self.start)
 
+    def test_group_recovery_keeps_a_held_descendant_without_a_queue_row(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, ancestor=alpha)
+        self.queue_rows(alpha, beta)
+        gate_state = {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}
+        original = merge_checkpoint._return_group_decisions  # pyright: ignore[reportPrivateUsage]
+
+        def stop_after_return(batch: merge_checkpoint._GroupBatch,  # pyright: ignore[reportPrivateUsage]
+                              group: merge_group_record.GroupRecord) -> merge_group_record.GroupRecord:
+            with land_queue.edited() as rows:
+                rows.clear()
+            _ = original(batch, group)
+            raise Killed()
+
+        def verdict(call: group_tests.GroupGateCall) -> tuple[int, str]:
+            return self.red(group_tests.GROUP_X) if "alpha" in call.present else self.red()
+
+        with self.gate(verdict):
+            with (patch.object(merge_checkpoint, "_return_group_decisions", side_effect=stop_after_return),
+                  self.assertRaises(Killed)):
+                _ = self.batch(alpha, beta)
+            saved = self.group()
+            result = self._resume_batch()
+
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.outcomes(alpha=merge_bisect.Outcome.SENT_BACK, beta=merge_bisect.Outcome.HELD_WITH_ANCESTOR)
+        recovered = self.group()
+        self.assertIsNot(recovered.step, merge_group_record.Step.DONE)
+        self.assertEqual(recovered.group_id, saved.group_id)
+        self.assertEqual(recovered.evidence, saved.evidence)
+        with patch.dict("os.environ", gate_state):
+            claim = land_queue.recover_group()
+            self.assertIsNotNone(claim)
+            assert claim is not None
+            self.assertEqual(claim.group_id, saved.group_id)
+        self.queue_rows(beta)
+        with self.gate(verdict):
+            result = self._resume_batch()
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.assertIs(self.group().step, merge_group_record.Step.DONE)
+        with patch.dict("os.environ", gate_state):
+            rows = land_queue.read_items()
+        assert not isinstance(rows, land_queue.NoLine)
+        descendant, = rows
+        self.assertEqual(descendant.get("held_on"), [f"ancestor:{alpha.commit}"])
+
     def test_descendant_does_not_stay_held_after_its_ancestor_merges(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2, ancestor=alpha)
@@ -947,6 +993,8 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             land_queue.add("direct batch", batch="", commits=[beta.commit[:12], delta.commit], first=False, before=None)
             land_queue.add("queued batch", batch=str(batch), commits=[], first=False, before=None)
+            with land_queue.edited() as items:
+                items[-1].update(destination="example", branch="production")
         with self.gate(self._verdict):
             result = self.batch(beta)
         self.assertEqual(result.returncode, 1, self.last_batch_output)
@@ -955,9 +1003,45 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
             queue = land_queue.read_items()
         assert not isinstance(queue, land_queue.NoLine)
         direct, stored = queue
-        self.assertEqual((direct["label"], direct["commits"]), ("direct batch", [delta.commit]))
+        self.assertEqual((direct["label"], direct["commits"]), ("direct batch", [beta.commit[:12], delta.commit]))
         self.assertEqual(stored["label"], "queued batch")
         self.assertEqual(land_queue.batch_commits(stored["batch"]), (land_queue.BatchCommit("delta", "2", delta.commit),))
+
+    def test_return_recovery_keeps_the_same_commit_for_another_destination(self) -> None:
+        beta = self.row("beta", 1)
+        self.queue_rows(beta)
+        gate_state = {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}
+        with patch.dict("os.environ", gate_state):
+            original = land_queue.read_items()
+            assert not isinstance(original, land_queue.NoLine)
+            row, = original
+            invocation = row.get("invocation", "")
+            land_queue.add("other destination", invocation=invocation, destination="other", branch="production",
+                           policy="all")
+            land_queue.add("other branch", invocation=invocation, destination="example", branch="other", policy="all")
+        save = merge_group_record.GroupRecord.update
+
+        def stop_after_receipt(group: merge_group_record.GroupRecord,
+                               **changes: Unpack[merge_group_record._Update],  # pyright: ignore[reportPrivateUsage]
+                               ) -> merge_group_record.GroupRecord:
+            saved = save(group, **changes)
+            if any(entry.receipt for entry in changes.get("returns", ())):
+                raise Killed()
+            return saved
+
+        with self.gate(self._verdict):
+            with patch.object(merge_group_record.GroupRecord, "update", new=stop_after_receipt), self.assertRaises(Killed):
+                _ = self.batch(beta)
+            saved = self.group()
+            self.assertEqual(saved.returns[0].receipt, beta.commit)
+            result = self._resume_batch()
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.outcomes(beta=merge_bisect.Outcome.SENT_BACK)
+        with patch.dict("os.environ", gate_state):
+            queue = land_queue.read_items()
+        assert not isinstance(queue, land_queue.NoLine)
+        self.assertEqual([(row["label"], row["commits"]) for row in queue],
+                         [("other destination", [beta.commit]), ("other branch", [beta.commit])])
 
     def test_return_preserves_a_queued_row_with_a_branch_revision(self) -> None:
         beta = self.row("beta", 1)
@@ -969,6 +1053,8 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         _ = batch.write_text(f"beta 2 {beta.commit}\n{kept}", encoding="utf-8")
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             land_queue.add("queued batch", batch=str(batch), commits=[], first=False, before=None)
+            with land_queue.edited() as items:
+                items[-1].update(destination="example", branch="production")
         _ = batch.write_text(f"--started {shlex.quote(STARTED)} beta 2 {beta.commit}\n{kept}", encoding="utf-8")
 
         with self.gate(self._verdict):
@@ -1168,6 +1254,8 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
         _ = queued.write_text(f"alpha 2 {alpha.commit}\nbeta 2 {beta.commit}\n", encoding="utf-8")
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             land_queue.add("queued batch", batch=str(queued), commits=[], first=False, before=None)
+            with land_queue.edited() as items:
+                items[-1].update(destination="example", branch="production")
         save_outcome = merge_group_record.GroupRecord.set_outcome
 
         def stop_after_the_first_return(group: merge_group_record.GroupRecord, row: land_queue.BatchCommit,

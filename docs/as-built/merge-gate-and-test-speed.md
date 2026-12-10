@@ -1261,16 +1261,28 @@ The showrunner records the producer's go for the exact commit with `add --approv
 It shows `waits for approve` when the row needs approval.
 It adds `by <producer>` when it can find the linked List item's producer.
 `migrate` converts a free old row into one request per commit under the queue lock.
+Each request gets a stable ID when it enters the line.
+Migration gives each resulting request a new ID.
 The showrunner supplies the target and any missing invocation, then records approval for each exact commit.
 `next` is an alias for `claim-group`. It prints the group ID, or prints nothing when no rows qualify.
-`take-bump` gives the first approved bump to the single checkpoint command.
+`take-bump` saves the approved single checkpoint claim before it removes the row.
+Run `take-bump` again to recover the arguments if dispatch stops.
+One worker holds the bump execution lock from input validation through completion.
+A refusal releases that worker's claim and returns the same request ID without approval.
+The queue refuses approval or migration for a checkpoint with a live bump claim.
+A group skips checkpoints with live bump claims.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
 Under the queue lock, it writes the batch file and group record before it marks each row as claimed.
 `recover-group` finds interrupted work, failed filings, and requested search resumes before the next claim.
 `recover-group` and `run-group` rebuild a missing batch from the saved members, including for Phase 5 groups.
 `run-group` uses the saved batch and releases the rows when the group ends.
-The queue saves the final failure receipts before it closes a group with a main-red hold.
-The queue removes merged and returned rows and releases rows held on List items.
+The queue saves final failure receipts before it closes a held group.
+The group keeps its record if the line lacks a pending checkpoint or a checkpoint held on a returned ancestor.
+The queue removes merged and returned requests by ID from the saved group claim.
+For a legacy batch, the claim records an ID for each exact pending member.
+The queue keeps legacy batch rows that lack a branch.
+Withdraw, replacement, migration, and cleanup save the disposition of each row before they change the line.
+Builds reads a preview of the group claims and queue.
 `resume-group` schedules the same group for rows that reach a search limit.
 The units board reads the line to show `<Nth> in line` for a waiting checkpoint.
 

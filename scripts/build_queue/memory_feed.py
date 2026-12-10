@@ -2154,7 +2154,7 @@ def _land_queue_views(members: staff.StaffSnapshot,
     groups = _read_merge_groups() if running or items else {}
     if items:
         try:
-            land_queue._reconcile(items, groups)  # pyright: ignore[reportPrivateUsage]
+            land_queue.preview_groups(items, groups)
         except (OSError, ValueError, land_queue.Refusal) as error:
             print(f"builds: cannot read the land line: {error}", file=sys.stderr)
             items = []

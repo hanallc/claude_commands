@@ -7928,6 +7928,22 @@ const refresh = createPageRefresh(tick);
         self.assertEqual((view.get("round"), view.get("rounds"), view.get("active_items")), (0, [], []))
         self.assertFalse(any("merge_group" in row for row in page["walk"]))
 
+    def test_a_builds_refresh_does_not_save_a_queue_disposition(self) -> None:
+        commit = "a" * 40
+        land_queue.add("alpha 1", invocation=f"alpha 1 {commit} --started __STARTED__",
+                       destination="sdlc", branch="main", policy="all", item="L2467", approved_by="fixture-producer")
+        with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=None):
+            claim = land_queue.claim_group()
+        assert claim is not None
+        group = merge_group_record.load(claim.group_id)
+        _ = group.set_outcome(group.members[0].row, merge_bisect.Outcome.SENT_BACK, completion_receipt=commit)
+        before = land_queue.line_path().read_bytes()
+
+        with mock.patch.object(land_queue, "write_text_atomic", wraps=atomic_file.write_text_atomic) as write:
+            _ = self.feed_json(reservation_reading())
+        write.assert_not_called()
+        self.assertEqual(land_queue.line_path().read_bytes(), before)
+
     def test_a_claimed_group_without_a_land_adds_no_admission_row(self) -> None:
         reading = with_wait_reason(captured_reading(), admission_records.ReadyForAdmission())
         before = self.feed_json(reading)
