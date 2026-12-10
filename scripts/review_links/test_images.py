@@ -4780,18 +4780,123 @@ function refreshImages() {
         record = self.register()
         identity = record["id"]
         directory = images.images_root(self.root)
+        token = images.console_token(self.root)
         image_store.write_answers(directory, image_store.new_answers(record))
         with patch.object(image_store, "read_page_answers", wraps=image_store.read_page_answers) as read:
-            self.assertEqual(image_store.page_answer_index(directory).answers, {})
-            self.assertEqual(image_store.page_answer_index(directory).answers, {})
+            self.assertEqual(images.page_feedback(directory, token)[0].pending, {})
+            self.assertEqual(images.page_feedback(directory, token)[0].pending, {})
             read.assert_called_once_with(directory, identity)
             read.reset_mock()
             with patch.object(change_page, "send_message", return_value="pending"):
                 status, _, payload = self.http("POST", images.PAGE_PATH, self.feedback_body(record, "Keep the border."))
             self.assertEqual(status, 202, payload)
-            self.assertIn(identity, image_store.page_answer_index(directory).answers)
-            self.assertIn(identity, image_store.page_answer_index(directory).answers)
+            self.assertIn(identity, images.page_feedback(directory, token)[0].pending)
+            self.assertIn(identity, images.page_feedback(directory, token)[0].pending)
             read.assert_called_once_with(directory, identity)
+
+    def test_removed_feedback_scan_retries_unreadable_answers_and_skips_completed_answers(self) -> None:
+        completed = self.register("Completed picture")
+        self.assertEqual(self.http("POST", images.PAGE_PATH, self.feedback_body(completed, "Delivered."))[0], 200)
+        images.delete(self.root, completed["id"])
+        removed = self.register("Removed picture")
+        identity = removed["id"]
+        directory = images.images_root(self.root)
+        with patch.object(change_page, "send_message", side_effect=change_page.FinalSendFailure("Offline.")):
+            self.assertEqual(self.http("POST", images.PAGE_PATH, self.feedback_body(removed, "Keep the border."))[0], 503)
+        images.delete(self.root, identity)
+        real_read = image_store.read_page_answers
+        accessible = False
+
+        def read(folder: Path, picture: str) -> image_store.ImageAnswers:
+            if picture == identity and not accessible:
+                raise PermissionError("Fixture denies the answer read.")
+            return real_read(folder, picture)
+
+        with patch.object(image_store, "read_page_answers", side_effect=read) as reader:
+            first = self.http("GET", images.PAGE_PATH)[2]
+            self.assertIn(f"answers for image {identity}".encode(), first)
+            stamp = directory.stat().st_mtime_ns
+            accessible = True
+            reader.reset_mock()
+            next_page = self.http("GET", images.PAGE_PATH)[2]
+            self.assertEqual(directory.stat().st_mtime_ns, stamp)
+            reader.assert_called_once_with(directory, identity)
+        self.assertNotIn(b"Unavailable sources", next_page)
+        self.assertNotIn(b"Completed picture", next_page)
+        self.assertIn(b"Keep the border.", next_page)
+        self.assertIn(b'value="retry"', next_page)
+
+    def test_unsigned_feedback_retries_after_the_picture_record_returns(self) -> None:
+        record = self.register()
+        identity = record["id"]
+        directory = images.images_root(self.root)
+        record_path = directory / identity / image_store.RECORD
+        original = record_path.read_bytes()
+        record_path.unlink()
+        with patch.object(change_page, "send_message", side_effect=change_page.FinalSendFailure("Offline.")):
+            status, _, payload = self.http("POST", images.PAGE_PATH, self.feedback_body(record, "Keep the border."))
+        self.assertEqual(status, 503, payload)
+        saved = image_store.read_answers(directory, identity)
+        self.assertEqual(saved["registered_at"], "")
+        key, = saved["attempts"]
+        _ = record_path.write_bytes(original)
+        self.assertIn(b'value="retry"', self.http("GET", images.PAGE_PATH)[2])
+        token = images.request_token(images.console_token(self.root), identity)
+        retry = urlencode({"image": identity, "token": token, "action": "retry", "retry_key": key})
+        with patch.object(change_page, "send_message", wraps=self.capture) as sender:
+            status, _, payload = self.http("POST", images.PAGE_PATH, retry)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(sender.call_args.kwargs["key"], key)
+        self.assertIn("Keep the border.", self.sent[-1][2])
+        self.assertEqual(record_path.read_bytes(), original)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_waiting_question_keeps_retry_after_failed_check_and_wait_after_queue(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=60\n")
+        record = self.register()
+        identity = record["id"]
+        token = images.request_token(images.console_token(self.root), identity)
+        with patch.object(change_page, "send_message", return_value="pending"):
+            self.assertEqual(self.http("POST", images.PAGE_PATH, self.feedback_body(record, "Keep the border."))[0], 202)
+        question = urlencode({"image": identity, "token": token, "action": "question", "feedback": "Which check passed?"})
+        self.assertEqual(self.http("POST", images.PAGE_PATH, question)[0], 200)
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+        browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}?image={identity}#image={identity}")
+        refresh = """(async () => {
+ const list = document.querySelector('[data-images]');
+ const changed = new Promise((resolve, reject) => {
+   const timer = setTimeout(() => { observer.disconnect(); reject(Error('No refresh.')); }, 5000);
+   const observer = new MutationObserver(() => {
+     if (!list.isConnected) { clearTimeout(timer); observer.disconnect(); resolve(); }
+   });
+   observer.observe(list.parentElement, { childList: true });
+ });
+ TRIGGER
+ await changed;
+ return {words:document.querySelector('.image-answer-words')?.textContent ?? '',
+         retry:!!document.querySelector('button[value=retry]'),
+         field:!!document.querySelector('[data-images] textarea'),
+         notice:document.getElementById('image-action-failure').textContent};
+})()"""
+
+        def refresh_page(trigger: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": refresh.replace("TRIGGER", trigger),
+                                     "awaitPromise": True, "returnByValue": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        with patch.object(change_page, "send_message", side_effect=change_page.FinalSendFailure("Offline.")):
+            failed = refresh_page("window.dispatchEvent(new MessageEvent('message', "
+                                  + "{source:window, origin:location.origin, data:'console-shown'}));")
+        self.assertEqual(failed, {"words": f"Image {identity}: {images.ANSWERS['feedback']}\nKeep the border.",
+                                  "retry": True, "field": False, "notice": ""})
+        queued = send_result.send_outcome(1, "QUEUED: The owner is offline.")
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(unrouted_alert, "message_outcome", return_value=(queued, ""))):
+            sent = refresh_page("document.querySelector('button[value=retry]').click();")
+        self.assertEqual(sent, {"words": "", "retry": False, "field": False,
+                                "notice": "shot-owner · Waits for the recipient to come online."})
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_waiting_question_keeps_pending_feedback_and_the_refresh_names_the_recipient(self) -> None:

@@ -233,40 +233,6 @@ def _read_page_answers(directory: Path, identity: str, _stamp: tuple[int, ...]) 
 
 
 @dataclass(frozen=True)
-class PageAnswerIndex:
-    """Saved attempts and read errors for one version of the picture directory."""
-
-    answers: dict[str, ImageAnswers]
-    errors: dict[str, str]
-
-
-def page_answer_index(directory: Path) -> PageAnswerIndex:
-    try:
-        info = directory.stat()
-    except FileNotFoundError:
-        return PageAnswerIndex({}, {})
-    return _page_answer_index(directory, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
-
-
-@lru_cache(maxsize=4)
-def _page_answer_index(directory: Path, _stamp: tuple[int, ...]) -> PageAnswerIndex:
-    # Atomic answer writes change the directory stamp.
-    answers: dict[str, ImageAnswers] = {}
-    errors: dict[str, str] = {}
-    for identity in saved_answer_ids(directory):
-        try:
-            saved = read_page_answers(directory, identity)
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError, RecursionError) as error:
-            errors[identity] = str(error)
-        else:
-            if saved["attempts"]:
-                answers[identity] = saved
-    return PageAnswerIndex(answers, errors)
-
-
-@dataclass(frozen=True)
 class LivePicture:
     identity: str
 

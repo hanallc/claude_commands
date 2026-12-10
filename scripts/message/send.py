@@ -2368,6 +2368,8 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
                 attempt = pending.get(address)
                 if last is None or attempt is not None and attempt["started"] == last:
                     continue
+                if expired_review_guard_hold(message, state, address, last, at):
+                    continue
                 if at - datetime.fromisoformat(last) < repeat:
                     if live:
                         return RepeatAccepted(still_live(message.key, message.sender, datetime.fromisoformat(last), repeat,
@@ -2391,6 +2393,14 @@ def accepted_wait(state: KeyState, address: str, timestamp: str) -> HandoffWait 
     if handoff is not None and handoff["accepted_at"] == timestamp:
         return HandoffWait(handoff["wait"])
     return HandoffWait.RESUME if state.get("pause_acceptance", {}).get(address) == timestamp else None
+
+
+def expired_review_guard_hold(message: Message, state: KeyState, address: str, timestamp: str, at: datetime) -> bool:
+    if not message.review_delivery or accepted_wait(state, address, timestamp) is not HandoffWait.HELD:
+        return False
+    limits = repeat_guard.configuration()
+    return (not isinstance(limits, repeat_guard.Limits)
+            or (at - datetime.fromisoformat(timestamp)).total_seconds() >= limits.window_seconds)
 
 
 def save_key_handoff(state: KeyState, slot: str, timestamp: str, wait: HandoffWait | None) -> None:
@@ -2418,7 +2428,7 @@ def result_wait(result: Result) -> HandoffWait | None:
 
 def record_acceptance(message: Message, at: datetime, *, push: PushIdentity | None = None,
                       wait: HandoffWait | None = None) -> None:
-    """Only a confirmed transport or recoverable queue/kept handoff enters the repeat window."""
+    """Save an acceptance or a temporary repeat guard hold."""
     if message.key is not None:
         with key_states() as states:
             state = states.setdefault(message.key, {"last": {}})
@@ -3252,6 +3262,8 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
         for alias in addresses:
             timestamp = state["last"].get(alias)
             if timestamp is None:
+                continue
+            if expired_review_guard_hold(message, state, alias, timestamp, at):
                 continue
             earlier = pending.get(alias)
             if earlier is not None and earlier["started"] == timestamp and (
@@ -8043,14 +8055,51 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
     return send_to_holder(reason, text)
 
 
-def _staff_accepted_skip(options: Options, recipient: staff.StaffId, delivery_id: str) -> Result:
-    if options.review_delivery:
-        address = (options.recipient_identity.name if isinstance(options.recipient_identity, LogicalRecipientIdentity)
-                   else staff_queue_key(recipient))
-        state = read_key_states().get(options.key or delivery_id, {"last": {}})
-        if (accepted := state["last"].get(address)) is not None:
-            return RepeatAccepted(ONCE_ACCEPTED, accepted_wait(state, address, accepted)).skipped(review_delivery=True)
-    return Result("skipped", ONCE_ACCEPTED)
+REVIEW_HANDOFF_READ = "the review handoff record was read"
+
+
+def review_handoff(key: str, address: str, staff_id: str, session: str) -> HandoffWait | None:
+    state = read_key_states(require_readable=True).get(key, {"last": {}})
+    timestamp = state["last"].get(address)
+    if timestamp is not None:
+        wait = accepted_wait(state, address, timestamp)
+        if wait is not HandoffWait.HELD:
+            return wait
+    batches = (review_hold.BatchRecipientKey(staff_id), review_hold.BatchRecipientKey.director(session))
+    if any(review_hold.producer_key_is_saved(batch, key) for batch in batches):
+        return HandoffWait.BATCH
+    return None
+
+
+def _staff_accepted_skip(options: Options, owner: staff.StaffOwner, delivery_id: str) -> Result:
+    if not options.review_delivery:
+        return Result("skipped", ONCE_ACCEPTED)
+    address = (options.recipient_identity.name if isinstance(options.recipient_identity, LogicalRecipientIdentity)
+               else staff_queue_key(owner.staff_id))
+    key = options.key or delivery_id
+    waiting = Result("pending", f"Could not read the saved handoff for delivery {delivery_id!r}.")
+    try:
+        host = staff.worktree_host(owner.host)
+        if host == staff.worktree_host(machine()):
+            wait = review_handoff(key, address, owner.staff_id, owner.native_session)
+        else:
+            if isinstance(options.scope, LocalOnly) or (
+                    isinstance(options.scope, NamedMachine) and staff.worktree_host(options.scope.host) != host):
+                return waiting
+            peer = machine_routes.machine_alias(host)
+            if isinstance(peer, machine_routes.MachineNameRefused):
+                return waiting
+            command = f"{REMOTE} {shlex.join(['review-handoff', key, address, owner.staff_id, owner.native_session])}"
+            code, out, _ = run(["ssh", "-o", "BatchMode=yes", peer.alias, command], "",
+                               send_budget.remote_seconds(options.timeout))
+            reply = send_outcome(code, out)
+            if (isinstance(reply, UnconfirmedSendOutcome) or reply.header.outcome != "skipped"
+                    or reply.header.detail != REVIEW_HANDOFF_READ):
+                return waiting
+            wait = reply.header.wait
+    except (OSError, ValueError):
+        return waiting
+    return forwarded_handoff("skipped", ONCE_ACCEPTED, wait, NO_FAILED_PUSH, "")
 
 
 def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
@@ -8068,7 +8117,7 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
             delivery_id = options.key
         if (isinstance(ownership, (staff.OwnerFenced, staff.OwnerStopped)) and delivery_id
                 and not options.owner_generation and staff.delivery_recorded(ownership.owner.staff_id, delivery_id)):
-            return _staff_accepted_skip(options, ownership.owner.staff_id, delivery_id)
+            return _staff_accepted_skip(options, ownership.owner, delivery_id)
         if isinstance(ownership, (staff.OwnerFenced, staff.OwnerUnproved, staff.OwnerStopped)):
             return RecipientNotReached("failed", ownership.reason)
         if not isinstance(ownership, staff.StaffOwner):
@@ -8086,7 +8135,7 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
                 return Result("retry", f"delivery {delivery_id!r} is in progress")
             options = options._replace(recipient_identity=LogicalRecipientIdentity(identity))
         if delivery_id and staff.delivery_recorded(ownership.staff_id, delivery_id):
-            return _staff_accepted_skip(options, ownership.staff_id, delivery_id)
+            return _staff_accepted_skip(options, ownership, delivery_id)
         return _send_staff_owned(options, ownership, delivery_id, membership, delivery_access, notices)
 
 
@@ -8109,13 +8158,13 @@ def _send_staff_owned(options: Options, ownership: staff.StaffOwner, delivery_id
         except staff.StaffRefused as error:
             return RecipientNotReached("failed", str(error))
         if isinstance(reservation, staff.DeliveryRecorded):
-            return _staff_accepted_skip(options, ownership.staff_id, delivery_id)
+            return _staff_accepted_skip(options, ownership, delivery_id)
         if isinstance(reservation, staff.DeliveryReservation):
             return _send_reserved(qualified, ownership, membership, delivery_access, notices, reservation)
         pending = reservation.reservation
         match pending.attempt.proof:
             case "accepted":
-                return (_staff_accepted_skip(options, ownership.staff_id, delivery_id) if _confirm_reserved_delivery(pending)
+                return (_staff_accepted_skip(options, ownership, delivery_id) if _confirm_reserved_delivery(pending)
                         else Result("pending", f"delivery {delivery_id!r} has no saved acceptance"))
             case "rejected":
                 if not staff.release_delivery(pending):
@@ -8152,13 +8201,13 @@ def _send_reserved(options: Options, ownership: staff.StaffOwner, membership: st
                                    owner=ownership)
     except DeliveryReservationLost as error:
         if staff.delivery_recorded(ownership.staff_id, delivery_id):
-            return _staff_accepted_skip(options, ownership.staff_id, delivery_id)
+            return _staff_accepted_skip(options, ownership, delivery_id)
         return Result("retry", str(error))
     if transport.proof == "accepted":
         if _confirm_reserved_delivery(reservation):
             if result.outcome in ("sent", "skipped", "queued", "kept"):
                 return result
-            return _staff_accepted_skip(options, ownership.staff_id, delivery_id)
+            return _staff_accepted_skip(options, ownership, delivery_id)
         return Result("pending", f"{_staff_delivery_uncertainty(delivery_id)}: cannot confirm saved acceptance")
     if transport.proof == "rejected":
         _ = staff.release_delivery(reservation)
@@ -9070,6 +9119,8 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             message.sender, attempt.value, message.text, machine(), started.timestamp(),
             repeat_guard_protected(message)))
         if held.held:
+            if message.review_delivery:
+                record_acceptance(replace(message, to=stable.value), started, wait=HandoffWait.HELD)
             return RepeatGuardHeld("held", f"repeat guard: copy {held.copies} held; owner notice queued")
         reservation = review_hold.reserved_batch(batch_key) if urgent and message.key else review_hold.NoReservedMessageBatch.EMPTY
         if (isinstance(reservation, review_hold.ReservedMessageBatch)
@@ -9985,6 +10036,16 @@ def main(argv: list[str]) -> int:
             print(acknowledge(key))
         case ["reopen", key]:
             print(reopen(key))
+        case ["review-handoff", key, recipient, staff_id, session]:
+            try:
+                wait = review_handoff(key, recipient, staff_id, session)
+            except (OSError, ValueError) as error:
+                print(f"PENDING: Could not read the saved handoff: {error}")
+                return EXIT["pending"]
+            print(f"SKIPPED: {REVIEW_HANDOFF_READ}")
+            if wait is not None:
+                print(HANDOFF_HEADER + wait)
+            return EXIT["skipped"]
         case ["once-receipt", key]:
             files = review_hold.PauseFiles.for_key(key)
             try:

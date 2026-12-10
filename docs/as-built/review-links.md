@@ -3840,7 +3840,7 @@ The card leaves the page when the shared Undo toast appears.
 **Undo** restores the card and focuses the feedback field with the typed words.
 The server saves no answer for an undone send.
 While a send runs, a refresh checks only the script version.
-An image leaves the page while each open question has a live sender or confirmed acceptance.
+An image leaves the page while each open question has a live sender or confirmed acceptance and no feedback needs delivery.
 The page also hides an image while the server recovers its verified delivery on startup.
 A failed or unconfirmed delivery returns the card.
 Only a confirmed failure shows the shared question failure line.
@@ -3883,12 +3883,12 @@ An accepted pause hold completes the handoff for that recipient.
 A retry uses Send's saved acceptance result for the same delivery key.
 If Send cannot confirm acceptance, Mockups keeps the draft and returns HTTP 202.
 The card shows the saved words and the pending status after a reload.
-A card with a waiting question also shows its pending feedback.
+A card with a waiting question shows its saved feedback and **Retry** after a send fails.
 A page refresh checks the existing send with its saved delivery key.
 Pending sends have no **Check send** button.
-Send keeps the queue wait in the acceptance record.
+Send reads the handoff on the recipient's machine when a shared staff receipt confirms acceptance.
 Mockups shows the latest saved answer's wait after a reload or an interrupted reply.
-A repeat guard hold keeps the feedback pending.
+A repeat guard hold keeps the feedback pending until Send can retry it after the guard window.
 The message system releases the original words with the resume continuation.
 The live picture gets `feedback_at` after the transport accepts the answer for every recipient.
 The page then hides the card unless a new question answer needs review.
