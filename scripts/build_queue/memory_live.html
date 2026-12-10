@@ -2417,6 +2417,12 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
     : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
   if (row.merge_group) rows.push(field('', mergeGroupTip(row.merge_group), 'caption'));
+  if (waiting && recorded(row.failed_run_since)) {
+    rows.push(...groupRows([
+      field('Failed run wait', ago(row.failed_run_since, row.since)),
+      field('New run wait', ago(row.since, data.read_at)),
+    ]));
+  }
   // Each gate job carries a changes value. It is empty when the job only tests, and then the Changes line stays hidden.
   const gateJob = typeof row.changes === 'string';
   if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
@@ -2508,7 +2514,7 @@ function machineRunRows(row, data) {
     field('', 'The run continued with the tests that had not passed', 'long')];
 }
 function tipDuration(key, row, data) {
-  const since = key.startsWith('wait:') ? row.since : row.started_at;
+  const since = key.startsWith('wait:') ? row.failed_run_since ?? row.since : row.started_at;
   return recorded(since) ? ago(since, data.read_at) : '';
 }
 function tooltipRows(key, rawData) {
@@ -4891,7 +4897,8 @@ function renderWalk(d) {
     const target = waitingTargetCell(w.targets?.length ? w.targets : w.machine ? [w.machine] : [],
       w.machine_waits?.length ? `machine:${tip}` : "", w.target_machine_kinds);
     const labels = queueRowLabels(w);
-    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name, "", "—", {}, w.merge_group);
+    cells(place, labels, ago(w.failed_run_since ?? w.since, d.read_at), w.pid, target, null, tip, rowClass,
+      "—", w.name, "", "—", {}, w.merge_group);
     const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
