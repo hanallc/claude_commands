@@ -1311,10 +1311,12 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
     """
     read_directories = cache(checkout_safety.process_directories)
 
-    def keeps_checkout(path: Path, locations: tuple[Path, ...], *, saved: bool) -> bool:
+    def keeps_checkout(path: Path, locations: tuple[Path, ...]) -> bool:
         try:
             for location in locations:
-                check_numbered_checkout(path, location, on_kept, saved=saved, read_directories=read_directories)
+                # Only a staged checkout shows a started delete; the checkout at its own path gets the Git checks.
+                check_numbered_checkout(path, location, on_kept, delete_started=location != path,
+                                        read_directories=read_directories)
         except CopyCheckoutKept as error:
             print(f"kept {str(path)!r}: {error}")
             return True
@@ -1368,8 +1370,7 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
     copy_paths: set[Path] = set()
     for path, locations in saved.items():
         if (locations and unused.issuperset(locations)
-                and not keeps_checkout(path, tuple(location for location in locations if os.path.lexists(location)),
-                                       saved=True)):
+                and not keeps_checkout(path, tuple(location for location in locations if os.path.lexists(location)))):
             copy_paths.add(path)
             list_copy(plan, path, root, "saved numbered copy removal", remove=remove_copies)
     finished = [path for path in finished if path in unused]
@@ -1377,7 +1378,7 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         if path not in unused:
             continue
         if isinstance(expiry_candidates[path], build_folders.BuildCopy):
-            if keeps_checkout(path, (path,), saved=False):
+            if keeps_checkout(path, (path,)):
                 continue
             copy_paths.add(path)
             if remove_copies:
@@ -1440,16 +1441,17 @@ PERSON_KEEP_REASONS = frozenset({
 
 
 def check_numbered_checkout(path: Path, location: Path,
-                            on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None], *, saved: bool,
+                            on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None], *, delete_started: bool,
                             read_directories: checkout_safety.ProcessDirectoryScan | None = None,
                             ) -> None:
     """Keep a copy checkout that Git or the process scan cannot prove safe to remove.
 
-    A saved removal passed the Git checks before it was saved, and a stopped delete leaves deleted files.
-    So a saved removal gets only the process check.
+    A started delete renamed the checkout to its stage and can have deleted files in it.
+    So a staged checkout gets only the process check. A saved removal with no started delete gets every check:
+    the hand command and the unit release save a removal with no Git check.
     """
     read = read_directories or checkout_safety.process_directories
-    if saved:
+    if delete_started:
         reason = checkout_safety.checkout_use_reason(location, read_directories=read)
     else:
         reason = checkout_safety.checkout_keep_reason(
@@ -1469,8 +1471,8 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
     checkout_present = os.path.lexists(row.path)
     size = 0
 
-    def check_checkout(location: Path, *, saved: bool) -> None:
-        check_numbered_checkout(row.path, location, on_kept, saved=saved)
+    def check_checkout(location: Path, *, delete_started: bool) -> None:
+        check_numbered_checkout(row.path, location, on_kept, delete_started=delete_started)
 
     try:
         size = _folder_file_bytes(path)

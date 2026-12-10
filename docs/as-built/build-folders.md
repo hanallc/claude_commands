@@ -392,8 +392,10 @@ Numbered copies use the same Git and process checks as finished worktrees before
 The sweep keeps a copy if HEAD is outside `origin/main`, the checkout has changes, or a process works in it.
 The sweep also keeps a copy if it cannot complete the Git or process check.
 Each kept copy gets a line `kept '<copy>': <reason>`. A copy that a process uses gets the reason and the process.
-A saved removal passed the Git checks before it was saved. A delete that stopped leaves deleted files.
-So the sweep checks a saved removal for process use only, and then finishes it.
+A saved removal can come from the hand command or the unit release, which make no Git check.
+So a saved removal whose checkout is still at its own path gets every Git and process check.
+A started delete renamed the checkout to its staging path, and a delete that stopped leaves deleted files there.
+So the sweep checks a staged checkout for process use only, and then finishes the removal.
 The ignored `target/` folder and use stamp are generated files in a numbered copy.
 The sweep checks a saved checkout at its staging path if the checkout still exists there.
 The sweep checks expiry again under the claim and records each removal with the cause `copy release`.

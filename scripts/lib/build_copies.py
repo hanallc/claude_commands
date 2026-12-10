@@ -719,9 +719,12 @@ def release_unit_copies(parent: Path) -> list[CopyRelease]:
 
 
 class CheckoutCheck(Protocol):
-    """Check a copy checkout before its removal; a saved removal passed its Git checks before it was saved."""
+    """Check a copy checkout before its removal.
 
-    def __call__(self, location: Path, /, *, saved: bool) -> None: ...
+    delete_started is true only for a staged checkout: the delete renamed it and can have deleted files in it.
+    """
+
+    def __call__(self, location: Path, /, *, delete_started: bool) -> None: ...
 
 
 def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedBuildFolder,
@@ -751,7 +754,7 @@ def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedB
                 _require_copy_idle(copy, (location,), parent.build_root, claim.missing_alternates,
                                    scope, held, busy_marks, tree.child_lease_fds)
             if check_checkout is not None:
-                check_checkout(location, saved=saved is not None)
+                check_checkout(location, delete_started=False)
             build_folders.mark_numbered_copy_removal(
                 copy, parent=parent, stage=build_folders.StagedRemoval.from_tree(tree))
 
@@ -789,7 +792,7 @@ def _recover_copy_stage(record: build_folders.NumberedCopyRemovalPending,
         _require_copy_idle(copy, (original, stage), parent.build_root, known_missing, scope, held, busy_marks,
                            (*original_fds, *tree.child_lease_fds))
         if check_checkout is not None:
-            check_checkout(stage, saved=True)
+            check_checkout(stage, delete_started=True)
         tree.remove(repair_access=True)
 
     def check_original() -> None:

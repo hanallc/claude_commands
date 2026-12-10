@@ -1150,6 +1150,25 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertIn(f"kept {str(path)!r}: a process works in the checkout", printed)
         self.assertTrue(stage.is_dir())
 
+    def test_saved_removal_with_no_started_delete_keeps_the_git_checks(self) -> None:
+        # The hand command and the unit release save a removal with no Git check.
+        path = self.idle_copy(1)
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        with build_folders.folder_removal_lease(path):
+            build_folders.mark_numbered_copy_removal(record)
+        _ = (path / "untracked.txt").write_text("unsaved work\n")
+        for mode in ("report", "remove"):
+            with self.subTest(mode=mode), mock.patch.object(sweep, "send_sweep_keep") as send:
+                status, printed = self.run_sweep(mode)
+                self.assertEqual(status, 0, printed)
+                self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
+                self.assertNotIn(f"removed numbered copy {str(path)!r}", printed)
+                send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.DIRTY.value)
+        self.assertEqual((path / "untracked.txt").read_text(), "unsaved work\n")
+        self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+        self.assertNotIn('"copy release"', self.records())
+
     def test_report_keeps_a_copy_with_uncommitted_work_off_the_manual_list(self) -> None:
         path = self.idle_copy(1)
         _ = (path / "untracked.txt").write_text("unsaved work\n")
