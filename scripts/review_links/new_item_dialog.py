@@ -1040,12 +1040,14 @@ MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item o
 NO_MOCKUP = "No mockup."
 
 
-def request_words(request: NewItemRequest, maximum: int) -> str:
+def request_words(request: NewItemRequest, maximum: int, *, nate_requested: bool = True) -> str:
     """Check the words, then add the Enhancement prefix and the mockup choice of a Bug or Enhancement."""
     words = read_words(request.words, "Your words", maximum, kind=request.kind)
     if request.kind != SubmissionKind.BUG and request.kind != "enhancement":
         return words
-    return f"{words.rstrip()}\n\n{MOCKUP_FIRST if request.mockup_first else NO_MOCKUP}"
+    if not request.mockup_first:
+        return f"{words.rstrip()}\n\n{NO_MOCKUP}"
+    return f"{words.rstrip()}\n\n{MOCKUP_FIRST}" if nate_requested else words
 
 
 def optional_feedback(words: str) -> str:
