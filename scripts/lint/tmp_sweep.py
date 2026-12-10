@@ -1113,6 +1113,16 @@ def removal_process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable
     return ""
 
 
+def user_process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
+    """Explain why a scan of this user's processes cannot verify scratch use.
+
+    A scan with no proc table and no lsof result names that cause. Kernel-hidden processes do not count.
+    """
+    if isinstance(uses, ProcessUsesUnavailable):
+        return NO_PROC
+    return removal_process_scan_failure(uses)
+
+
 def process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
     if isinstance(uses, ProcessUsesUnavailable):
         return NO_PROC
@@ -1589,7 +1599,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     # The scan keeps only paths under the roots' common folder (/tmp), which entry_uses then sorts.
     prefix = os.path.join(os.path.commonpath(roots.all()), "")
     paths = user_process_uses(proc, prefix)
-    if failure := removal_process_scan_failure(paths):
+    if failure := user_process_scan_failure(paths):
         for root in roots.all():
             for entry in roots.entries(root, unreadable_copies=unreadable_copies):
                 yield KeptEntry(entry.path, failure)
@@ -1775,7 +1785,7 @@ def live_entry_use(path: Path) -> str:
     """Return the process that uses an entry, or a reason the scan failed."""
     root = str(path.resolve())
     paths = user_process_uses(PROC_DIR, (root,))
-    if failure := removal_process_scan_failure(paths):
+    if failure := user_process_scan_failure(paths):
         return failure
     assert isinstance(paths, ProcessUsesKnown)
     return next((f"pid {pid} {how} {name}" for name, pid, how in paths.paths

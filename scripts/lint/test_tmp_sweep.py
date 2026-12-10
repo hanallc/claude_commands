@@ -1213,7 +1213,7 @@ class ProcessUseTests(TmpSweepCase):
             return read_link(path)
 
         with mock.patch.object(sys, "platform", "linux"), mock.patch.object(os, "readlink", side_effect=denied):
-            self.assertEqual(tmp_sweep.removal_process_scan_failure(
+            self.assertEqual(tmp_sweep.user_process_scan_failure(
                 tmp_sweep.user_process_uses(str(self.proc), str(self.tmp))), "")
             result = self.sweep()
         self.assertIn(str(idle.parent), [entry["path"] for entry in result.deleted])
