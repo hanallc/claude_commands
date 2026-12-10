@@ -167,6 +167,24 @@ class NextMovesTests(unittest.TestCase):
             self.assertEqual(next_moves.read_profile_next_moves(), ())
             self.assertEqual(next_moves.read_next_moves(), (account,))
 
+    def test_invalid_profile_row_stays_in_the_log_without_blocking_other_moves(self) -> None:
+        account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
+        profile = self.profile_entry(next_moves.TargetReset(NOW))
+        invalid = next_moves.encode_profile_next_move(replace(profile, id="invalid-profile"))
+        invalid["when"] = {"reset": "invalid date"}
+        path = next_moves.next_moves_file()
+        path.parent.mkdir(parents=True)
+        known = cast(list[dict[str, object]], json.loads(next_moves.encode_next_moves((account,))))
+        _ = path.write_text(json.dumps([invalid, *known, next_moves.encode_profile_next_move(profile)]))
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(next_moves.read_next_moves(), (account,))
+        self.assertIn("skipped entries for unknown groups 'profile-moves'", errors.getvalue())
+        self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+        with next_moves.next_moves_lock():
+            next_moves.write_next_moves(())
+        self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+        self.assertIn(invalid, cast(list[dict[str, object]], json.loads(path.read_text())))
+
     def test_profile_receipt_resumes_after_the_percent_trigger_clears(self) -> None:
         entry = self.profile_entry(next_moves.ProfilePercent("claude1", 5, next_moves.QuotaMeasure.ALL_MODELS))
         next_moves.add_profile_next_move(entry)

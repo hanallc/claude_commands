@@ -470,7 +470,11 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
                 raise NextMoveError("next: expected an entry object")
             fields = cast(dict[str, object], item)
             if fields.get("kind") == "profile":
-                profile = _decode_profile_next_move(fields)
+                try:
+                    profile = _decode_profile_next_move(fields)
+                except (ValueError, TypeError, OverflowError):
+                    unknown_groups.setdefault("profile-moves", []).append(fields)
+                    continue
                 if profile.id in ids:
                     raise NextMoveError("next: duplicate entry id")
                 ids.add(profile.id)
