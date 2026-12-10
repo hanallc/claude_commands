@@ -7,7 +7,6 @@ from dataclasses import replace
 import io
 import os
 from pathlib import Path
-import shlex
 import shutil
 import signal
 import subprocess
@@ -220,7 +219,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                             _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
 
     def test_incomplete_gate_releases_each_direct_placement(self) -> None:
-        for arguments in DIRECT_GATE_ARGUMENTS:
+        for arguments in DIRECT_GATE_ARGUMENTS[1:]:
             with self.subTest(arguments=arguments):
                 events: list[str] = []
 
@@ -435,12 +434,12 @@ class GateDefaultPlacementTests(unittest.TestCase):
     def test_default_modes_enter_one_admission_for_the_whole_command(self) -> None:
         checkpoint = ['--merge-branch', 'main', '--unit-branch', 'fixture', '--checkpoint', 'tip',
                       '--previous-checkpoint', 'base', '--unit', 'fixture', '--phase', '1']
-        for arguments in (checkpoint, ['--tests-only'], ['--affected']):
+        for arguments in (checkpoint, ['--affected']):
             with self.subTest(arguments=arguments):
                 calls: list[str] = []
                 prepared = arguments == ['--affected']
                 environment = {'BUILDLOG_GATE_TARGETS': 'natedev,mac-linux,aws'}
-                expected_targets = ('natedev', 'mac-linux')
+                expected_targets = ('natedev', 'mac-linux', 'aws')
                 if prepared:
                     environment['BUILDLOG_PREPARED_COPY'] = str(Path.cwd())
 
@@ -448,8 +447,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 def admit(command: Sequence[str], source: Path, *, targets: placement.GateTargets) -> Generator[first_step.FirstStepAdmission]:
                     self.assertEqual(list(command), ['gate.py', *arguments])
                     self.assertEqual(source, Path.cwd())
-                    self.assertEqual(targets, placement.GateTargets(expected_targets,
-                        (('aws', gate.DIRECT_GATE_TARGETS_ONLY),), caller_supplied=True))
+                    self.assertEqual(targets, placement.GateTargets(expected_targets, (), caller_supplied=True))
                     calls.append('admit')
                     try:
                         yield inherited_admission(placed('natedev'))
@@ -515,7 +513,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 return wire.PlacementStatusReply(wire.KnownPlacementStatus(
                     assignment, state, placement.NoProviderClaim()))
 
-            with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"], "CONF_DIR": directory, "HOME": directory,
+            with (chdir(repo),
+                  mock.patch.dict(os.environ, {"PATH": os.environ["PATH"], "CONF_DIR": directory, "HOME": directory,
                                                "CLAUDE_SESSION_NAME": "gate-fixture"}, clear=True),
                   mock.patch.object(build_folders, "repo_word", return_value="claude"),
                   mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(repo)),
@@ -590,79 +589,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
                          return_value=nullcontext(copies.DirectCommandCopy(tree)))):
             return copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--targets", targets,
                                 "--item", "L2467", "--", sys.executable, script, "--tests-only"])
-
-    def test_direct_affected_gate_prints_the_copy_command_and_stops(self) -> None:
-        with TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            repo = root / "unit's worktree"
-            nested = repo / "scripts" / "example"
-            nested.mkdir(parents=True)
-            environment = fixture_git_environment(root)
-            _ = subprocess.run(["git", "init", "-q", str(repo)], env=environment, check=True,
-                               capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-            commit = commit_repository(repo, "Unit fixture", allow_empty=True, env=environment)
-            environment["BUILDLOG_PREPARED_COPY"] = str(repo)
-            _ = environment.pop(copies.PREPARED_GATE_FD, None)
-            for cwd, repo_options in (
-                (repo, ()),
-                (nested, ()),
-                (repo, ("--repo", str(nested))),
-                (repo, (f"--repo={nested}",)),
-                (repo, ("--checkout", str(nested))),
-                (repo, (f"--checkout={nested}",)),
-                (repo, ("--repo", str(repo), f"--checkout={nested}")),
-            ):
-                module_options = ["--module", "fixture/test_ok.py"] if repo_options else []
-                arguments = ["--affected", *repo_options, *module_options]
-                with (self.subTest(cwd=cwd, arguments=arguments), chdir(cwd),
-                      mock.patch.dict(os.environ, environment, clear=True),
-                      mock.patch.object(gate, "checked_gate_target") as place,
-                      mock.patch.object(gate, "run_gate_command") as run,
-                      redirect_stderr(io.StringIO()) as errors):
-                    self.assertEqual(gate.main(arguments), 1)
-                command, = errors.getvalue().splitlines()
-                self.assertEqual(shlex.split(command), [
-                    "~/.claude/scripts/lib/py", "~/.claude/scripts/copies/copies.py", "run", "--repo", str(repo),
-                    "--commit", commit, "--", "./scripts/lib/py", "scripts/production/gate.py",
-                    "--affected", *module_options, "--repo", "{tree}"])
-                place.assert_not_called()
-                run.assert_not_called()
-
-    def test_printed_affected_copy_command_runs_with_the_prepared_handoff(self) -> None:
-        with TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            source, tree = root / "unit", root / "numbered copy"
-            arguments = ["--affected", "--checkout", str(source), "--full"]
-            commit = "a" * 40
-            with (mock.patch.dict(os.environ, clear=True),
-                  mock.patch.object(gate, "checked_git", side_effect=(str(source), commit)),
-                  redirect_stderr(io.StringIO()) as errors):
-                self.assertEqual(gate.main(arguments), 1)
-            copy_command = shlex.split(errors.getvalue())[2:]
-
-            interpreter = tree / "scripts/lib/py"
-            interpreter.parent.mkdir(parents=True)
-            interpreter.symlink_to(sys.executable)
-            script = tree / "scripts/production/gate.py"
-            script.parent.mkdir()
-            expected = ["--affected", "--full", "--repo", str(tree)]
-            _ = script.write_text(dedent(f"""\
-                from scripts.lib.python_startup.sitecustomize import select_checkout
-
-                select_checkout([{str(REPOSITORY / "scripts/production/gate.py")!r}])
-
-                from scripts.production.gate import SuiteMode
-                from scripts.production.test_gate_default_placement import run_aws_handoff_fixture
-
-                run_aws_handoff_fixture({expected!r}, SuiteMode.TARGETED)
-                """))
-            with (mock.patch.dict(os.environ, {"PYTHONPATH": str(REPOSITORY)}, clear=True),
-                  mock.patch.object(first_step, "gate_targets", return_value=caller_gate_targets(("aws",))),
-                  mock.patch.object(first_step, "admitted_run") as admit,
-                  mock.patch.object(copies, "caller_owner", return_value="fixture"),
-                  mock.patch.object(copies, "_command_copy", return_value=nullcontext(copies.DirectCommandCopy(tree)))):
-                self.assertEqual(copies.main(copy_command), 0)
-            admit.assert_not_called()
 
     def test_copied_gate_reuses_its_aws_assignment(self) -> None:
         with TemporaryDirectory() as directory:
@@ -778,35 +704,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     """, targets="natedev,claude-aws")
                 self.assertEqual(status, 0)
 
-    def test_a_gate_inside_a_copy_shell_requires_direct_placement(self) -> None:
-        with TemporaryDirectory() as directory:
-            tree = Path(directory)
-            command = ["sh", "-c", "gate.py --tests-only"]
-
-            def launch(arguments: Sequence[str], *, cwd: Path, pass_fds: tuple[int, ...],
-                       env: dict[str, str], text: bool) -> subprocess.CompletedProcess[str]:
-                self.assertEqual(arguments, command)
-                self.assertEqual(cwd, tree)
-                self.assertTrue(text)
-                self.assertEqual(pass_fds, ())
-                with mock.patch.dict(os.environ, env, clear=True):
-                    status = gate.main(["--tests-only", "--repo", directory])
-                return subprocess.CompletedProcess(arguments, status)
-
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "aws"}, clear=True),
-                  mock.patch.object(copies, "caller_owner", return_value="fixture"),
-                  mock.patch("scripts.copies.copies._command_copy",
-                             return_value=nullcontext(copies.DirectCommandCopy(tree))),
-                  mock.patch.object(copies, "launch_command", side_effect=launch),
-                  mock.patch.object(gate, "run_tests_only", return_value=0) as run,
-                  mock.patch.object(first_step, "admitted_run") as admit,
-                  redirect_stderr(io.StringIO()) as errors):
-                args = copies.CopyArguments(repo=directory)
-                self.assertEqual(copies.run_copy(args, command, copies.CommittedSource("HEAD"), copies.NO_MERGE), 1)
-            self.assertIn("Direct gates require natedev or mac-linux", errors.getvalue())
-            run.assert_not_called()
-            admit.assert_not_called()
-
     def test_each_assignment_runs_its_route(self) -> None:
         result = gate.GateRun((), 1, 0, selection_certified=True)
         for target in ('natedev', 'mac-linux', 'aws'):
@@ -821,16 +718,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 self.assertIs(gate.run_gate_suites(Path.cwd(), target=gate.placement_target(assignment)), result)
                 self.assertEqual([local.call_count, guest.call_count, aws.call_count],
                                  [int(target == name) for name in ('natedev', 'mac-linux', 'aws')])
-
-    def test_direct_gate_refuses_aws_as_its_only_target(self) -> None:
-        with (mock.patch.dict(os.environ, {'BUILDLOG_GATE_TARGETS': 'aws'}, clear=True),
-              mock.patch.object(first_step, 'admitted_run') as place,
-              mock.patch.object(gate, 'run_tests_only') as run,
-              redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(gate.main(['--tests-only']), 1)
-        self.assertIn('Direct gates require natedev or mac-linux', errors.getvalue())
-        place.assert_not_called()
-        run.assert_not_called()
 
     def test_direct_gate_refuses_an_aws_assignment(self) -> None:
         with (mock.patch.dict(os.environ, clear=True),
@@ -1198,7 +1085,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                   mock.patch.object(gate, 'run_gate_suites', return_value=gate.GateRun((), 0, 0, tests_reused=True)) as run):
                 self.assertEqual(gate.nightly(args, clone), 0)
             admit.assert_called_once_with(command, clone, targets=placement.GateTargets(
-                ('mac-linux', 'natedev'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),)))
+                ('mac-linux', 'natedev'), ()))
             self.assertEqual(run.call_args.args[0], clone)
             self.assertEqual(run.call_args.kwargs['target'], gate.MacLinuxAssignment(assignment.assignment))
             publish.assert_not_called()

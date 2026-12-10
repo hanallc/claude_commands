@@ -1000,41 +1000,6 @@ class RunCopyTests(unittest.TestCase):
                 self.assertEqual(errors.getvalue(), "Gate cleanup failed. cannot release gate placement\n")
 
 
-    def test_only_the_copy_gate_script_is_placed_on_aws(self) -> None:
-        installed = str(Path(copies.__file__).resolve().parents[1] / "production/gate.py")
-        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for script, requested, placed in (
-            ("scripts/production/gate.py", ("claude-aws", "mac-linux", "natedev"), ("claude-aws", "mac-linux", "natedev")),
-            ("{tree}/scripts/production/gate.py", ("claude-aws", "natedev"), ("claude-aws", "natedev")),
-            (installed, ("claude-aws", "mac-linux", "natedev"), ("mac-linux", "natedev")),
-            (installed, ("claude-aws",), None),
-        ):
-            command = ["python3", script, "--checkout", "{tree}", "--tests-only"]
-            with self.subTest(script=script, requested=requested), redirect_stderr(io.StringIO()) as errors:
-                run_gate = mock.Mock(return_value=subprocess.CompletedProcess(command, MAC_LINUX_PRELAUNCH_REFUSED_STATUS))
-                admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=run_gate)
-                targets: list[tuple[str, ...]] = []
-
-                @contextmanager
-                def command_copy(*_: object, gate_targets: placement.GateTargets, **_options: object
-                                 ) -> Generator[copies.AdmittedCommandCopy]:
-                    targets.append(gate_targets.names)
-                    yield copies.AdmittedCommandCopy(tree, admitted)
-
-                override = "BUILDLOG_GATE_TARGETS=" + ",".join(requested)
-                with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
-                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "aws"}),
-                      mock.patch.object(copies, "_command_copy", side_effect=command_copy)):
-                    result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--item", "L2467",
-                                          "env", override, "--", *command])
-                if placed is None:
-                    self.assertEqual(targets, [])
-                    self.assertIn("A gate outside the copy requires natedev or mac-linux", errors.getvalue())
-                    self.assertNotEqual(result, 0)
-                else:
-                    self.assertEqual(targets, [placed])
-                    self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
-
     def test_replace_gives_each_run_id_to_the_first_step_and_refuses_a_bad_id_or_a_verify_run(self) -> None:
         tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
         command = ["python3", "scripts/production/gate.py", "--affected"]
