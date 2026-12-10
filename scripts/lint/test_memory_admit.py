@@ -135,6 +135,7 @@ class SnapshotCompatibilityTests(unittest.TestCase):
                 }, admission_records.RunningStep)
 
 GIB = admission_records.GIB
+MIB = 1024 * 1024
 NOW = datetime(2026, 10, 6, 22, 0, tzinfo=UTC)
 NOW_EPOCH = NOW.timestamp()
 HISTORY_AT = NOW - timedelta(seconds=1)
@@ -6773,11 +6774,29 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertIsInstance(peer.admission, gate.ProposedAdmission)
 
         path, waiter = inputs.ordered[1]
-        oversized = replace(inputs, ordered=[inputs.ordered[0], (path, {**waiter, "need": 70 * GIB})])
+        oversized = replace(inputs, ordered=[inputs.ordered[0], (path, {**waiter, "need": 70 * GIB})],
+            host=admission_records.HostMemory(60 * GIB, 60 * GIB, 40 * GIB, 40 * GIB))
         capped, peer = gate.admission_pass(oversized, oversized.now, policy).rows
         self.assertEqual(capped.decision.run_limit, admission_records.RunLimitWait(2, 2, "hana", "natedev"))
         self.assertIsInstance(peer.admission, gate.ProposedAdmission)
         self.assertIsInstance(peer.decision.room.basis, admission_records.StartsAlone)
+
+    def test_a_step_alone_waits_when_its_need_exceeds_memory_and_free_swap(self) -> None:
+        # natedev 16:04 HKT Dec 10: agents held the memory, and a 15.8 GiB doc step started alone (List 2671).
+        _ = self.waiting(300, 15832 * MIB, 20, step="doc")
+        swap_total = 39902 * MIB
+        snapshot = self.snapshot_inputs()
+        policy = admission_policy_fixture()
+        available = 9246 * MIB + policy.safety_bytes
+        cases = ((2851 * MIB, "hold", admission_records.DoesNotFit),
+                 (7000 * MIB, "admit", admission_records.StartsAlone))
+        for swap_free, state, basis in cases:
+            with self.subTest(swap_free=swap_free):
+                inputs = replace(snapshot,
+                    host=admission_records.HostMemory(available, 43939 * MIB, swap_total, swap_free))
+                row, = gate.admission_pass(inputs, inputs.now, policy).rows
+                self.assertEqual(row.decision.state, state)
+                self.assertIsInstance(row.decision.room.basis, basis)
 
     def limit_full_inputs(self, repository: str) -> tuple[admission_records.QueueInputs, admission_records.AdmissionPolicy]:
         """Fill the natedev limit of one repository with a started run (pid 90)."""

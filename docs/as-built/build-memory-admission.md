@@ -3377,6 +3377,9 @@ Waiting rows have no machine value. Services lines do not change.
 The admission service admits each running step on its own machine. No per-row protocol field is added.
 `keep_aside_text` explains each admitted run's need, swap-backed use, slot bytes, and kept bytes.
 `RoomCheck.basis` records `Fits`, `StartsAlone`, `WithinSlot`, or `DoesNotFit` in the admission walk.
+When no run of ours is admitted, the first step can start without room (`StartsAlone`).
+It starts only when its need fits the room plus the free swap (List 2671).
+Otherwise it waits with `DoesNotFit`, so memory that agents hold does not admit a step that earlyoom kills.
 `admission_pass` records one `HeadCause` on `HeadAdmissionStatus`.
 `HeadExplanation` retains that cause for the view and release advice.
 The formatters read the captured cause and room without a second room calculation.
