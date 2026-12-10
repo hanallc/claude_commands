@@ -17,6 +17,7 @@ import re
 import socket
 import stat
 import sys
+import time
 from typing import cast, final
 from unicodedata import normalize
 
@@ -574,19 +575,126 @@ class PublicationNameHeld(BlockingIOError):
 @contextmanager
 def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
                       busy: BlockingIOError) -> Generator[int]:
+    """Hold the lock file of one name, and remove the file at release when no process holds it."""
     with build_folder_lock.open_folder_parent(path, state, create=True) as directory:
-        descriptor = build_folder_lock.open_lock(path, directory, create=True)
-        try:
-            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-            timing = probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
-            if not build_folder_lock.take_lock(descriptor, mode, timing):
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        timing = probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
+        deadline = time.monotonic() + timing.wait_seconds if wait else None
+        # A release can remove the lock file between the open and the lock.
+        while True:
+            descriptor = build_folder_lock.open_lock(path, directory, create=True)
+            try:
+                attempt = (timing if deadline is None else build_folder_lock.ProbeTiming(
+                    max(0, deadline - time.monotonic()), timing.retry_seconds))
+                if not build_folder_lock.take_lock(descriptor, mode, attempt):
+                    raise busy
+                if _lock_file_current(path.name + ".lock", directory, descriptor):
+                    break
+            except BaseException:
+                os.close(descriptor)
+                raise
+            os.close(descriptor)
+            if deadline is not None and time.monotonic() >= deadline:
                 raise busy
-            current = os.stat(path.name + ".lock", dir_fd=directory, follow_symlinks=False)
-            if not os.path.samestat(os.fstat(descriptor), current):
-                raise ValueError("a staff publication lock changed")
+        try:
             yield descriptor
         finally:
             os.close(descriptor)
+            # A lock file stays only while a process holds it. Each name made one file that no route removed.
+            with suppress(OSError):
+                _ = remove_unheld_lock(path.name + ".lock", directory)
+
+
+def _lock_file_current(name: str, directory: int, descriptor: int) -> bool:
+    try:
+        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return os.path.samestat(os.fstat(descriptor), current)
+
+
+def remove_unheld_lock(name: str, directory: int) -> bool:
+    """Remove a lock file that no process holds. An open descriptor of another process sees the change."""
+    try:
+        descriptor = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        try:
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not os.path.samestat(os.fstat(descriptor), current):
+            return False
+        os.unlink(name, dir_fd=directory)
+        return True
+    finally:
+        os.close(descriptor)
+
+
+@dataclass(frozen=True)
+class PrunedLocks:
+    """The prefix lock files of one state that a prune removes or keeps."""
+    state: Path
+    unheld: int
+    held: int
+
+
+def prune_unheld_locks(state: Path, *, apply: bool, limit: int | None = None) -> PrunedLocks:
+    """Count the unheld empty prefix lock files. With apply, remove at most limit of them under the release rule."""
+    unheld = held = 0
+    try:
+        directory = os.open(state / "prefixes", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return PrunedLocks(state, 0, 0)
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".lock") or not entry.is_file(follow_symlinks=False):
+                    continue
+                if entry.stat(follow_symlinks=False).st_size:
+                    continue
+                if limit is not None and unheld >= limit:
+                    break
+                if apply:
+                    if remove_unheld_lock(entry.name, directory):
+                        unheld += 1
+                    else:
+                        held += 1
+                    continue
+                if _lock_is_free(entry.name, directory):
+                    unheld += 1
+                else:
+                    held += 1
+    finally:
+        os.close(directory)
+    return PrunedLocks(state, unheld, held)
+
+
+def prune_account_locks(*, apply: bool, limit: int | None = None) -> list[PrunedLocks]:
+    """Prune the lock files of each host state in the account publication folder."""
+    states = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/build-publication"
+    if not states.is_dir():
+        return []
+    return [prune_unheld_locks(state, apply=apply, limit=limit) for state in sorted(states.iterdir()) if state.is_dir()]
+
+
+def _lock_is_free(name: str, directory: int) -> bool:
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(descriptor)
 
 
 type _RootRecord = list[int | str]
@@ -671,6 +779,63 @@ def check_publication_roots(state: Path, names: Collection[VerifiedPublicationNa
                 changed = True
         if changed:
             atomic_file.write_locked_atomic(path, json.dumps(fields, sort_keys=True), mode=0o600)
+
+
+@dataclass(frozen=True)
+class PrunedRoot:
+    """A root record that prune_missing_roots drops or keeps, and why."""
+
+    root: str
+    dropped: bool
+    reason: str
+
+
+def prune_missing_roots(state: Path, *, apply: bool) -> list[PrunedRoot]:
+    """Drop the record of each missing root that has no held name. A dry run writes nothing (List 2635)."""
+    path = state / "roots.json"
+    with publication_lock(state, state / "roots", exclusive=True, wait=True,
+                          busy=BlockingIOError("the staff publication root record is held")):
+        try:
+            fields = cast(dict[str, _RootRecord], json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return []
+        verdicts = [_prune_verdict(state, Path(root)) for root in sorted(fields)]
+        dropped = [verdict.root for verdict in verdicts if verdict.dropped]
+        if apply and dropped:
+            for root in dropped:
+                del fields[root]
+            atomic_file.write_locked_atomic(path, json.dumps(fields, sort_keys=True), mode=0o600)
+    return verdicts
+
+
+def _prune_verdict(state: Path, root: Path) -> PrunedRoot:
+    try:
+        _ = os.lstat(root)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        return PrunedRoot(str(root), False, f"unreadable ({error.strerror})")
+    else:
+        return PrunedRoot(str(root), False, "present")
+    if _root_name_held(state, root):
+        return PrunedRoot(str(root), False, "missing; a name under it is held")
+    return PrunedRoot(str(root), True, "missing; no held name")
+
+
+def _root_name_held(state: Path, root: Path) -> bool:
+    """Each hold takes its root lock shared, so a free exclusive test proves that no name is held."""
+    try:
+        lock = publication_lock_path(state, PublicationKey(root, ()))
+        descriptor = os.open(lock.with_name(lock.name + ".lock"), os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(descriptor)
+    return False
 
 
 @dataclass(frozen=True)
@@ -759,11 +924,16 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
         return
     assert state is not None
     retained = outer if borrow and isinstance(outer, LockedPublicationHold) else None
-    check_publication_roots(state, verified.values(), bind=True)
     prefixes = {PublicationKey(key.root, key.components[:length]) for key in keys
                 for length in range(1, len(key.components) + 1)}
+    # Each hold takes its root lock shared before it binds the root, so prune_missing_roots sees a held name.
+    roots = sorted({PublicationKey(key.root, ()) for key in keys}, key=lambda root: root.root)
     with ExitStack() as held:
         descriptors = list(retained.descriptors) if retained is not None else []
+        for key in roots:
+            descriptors.append(held.enter_context(publication_lock(
+                state, publication_lock_path(state, key), exclusive=False, wait=wait, busy=PublicationNameHeld(key))))
+        check_publication_roots(state, verified.values(), bind=True)
         for key in sorted(prefixes, key=lambda prefix: (prefix.root, len(prefix.components), prefix.components)):
             lock = publication_lock_path(state, key)
             descriptors.append(held.enter_context(publication_lock(
