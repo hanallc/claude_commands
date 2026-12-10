@@ -722,18 +722,29 @@ If the result is missing or names another attempt, the controller treats the box
 
 ### Current files for a gate run
 
-A gate deploy omits `source_tool_paths` from `gate-deployment.json`.
-A new gate with this deployment record clones the public repository from `clone_url` on GitHub.
-For an ordinary gate, the guest fetches an incremental bundle if the candidate has commits beyond `origin/main`.
-The guest loads the configured packages from the saved Nixpkgs revision.
-Revert this change to restore form C when Nate approves List 187.
+Gate deployment checks the pinned Linux tool paths in the Nix binary cache.
+It records the verified paths in `source_tool_paths` in `gate-deployment.json`.
+New gates use a source pack when the deployment has these paths.
+Older deployments without the paths use `clone_url` and an incremental bundle for commits beyond `origin/main`.
 Keep the repository public until an AWS gate proof passes.
 Keep `clone_url` until that proof passes.
 
-With form C, gate setup checks the pinned Linux tool paths in the Nix binary cache and records them in `source_tool_paths`.
 The controller packs the candidate commit and the captured `origin/main` commit with the objects in their trees.
 The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
+The host-wide lock in the build-targets state folder allows one source pack upload at a time.
+The other inputs upload in parallel with their usual timeout.
+The scaler excludes variants that saved history rules out before it calculates the deadline for the pack upload.
+If history excludes all variants, the scaler declines the launch without recording a lifetime limit stop.
+The earlier of the latest eligible launch deadline and the request expiry limits the wait for the host lock.
+The scaler takes the shared account stack lock after the host lock.
+After it takes both locks, the scaler reads the current result margin and recalculates the deadline.
+If the deadline has passed or no time remains, the scaler refuses the upload.
+The upload timeout is the greater of the remaining time and `api_timeout_s`.
+The scaler reads and ranks live Spot offers after the upload.
+It uses the lower of the current Spot cap and the reserved hourly rate to rank offers and set `MaxPrice`.
+The scaler uses the current result margin to check each variant's launch deadline after the upload.
+It checks the deadline again before it sends the launch request.
 Each launch region receives a signed GET and the expected SHA-256.
 The launch journal keeps the client token, instance type, and other launch metadata.
 The worker saves the AWS `LaunchTime` in epoch seconds as `launched_at` in `launch.json` with the instance ID.
@@ -1222,7 +1233,7 @@ A new gate ranks only variants from its deployment.
 An `off` fourth word disables the type for new launches and keeps its kind and vCPUs available for old ledger records.
 A gate can use an enabled type of the kind in `needs.claude-aws.claude_commands`.
 The gate reads that kind and `cap.claude-aws.claude_commands` from `build_targets.conf`.
-When that cap exceeds `spot_max_usd_per_hour`, the gate sends the higher cap as `MaxPrice`. AWS uses the request value for that launch.
+AWS uses the `MaxPrice` in the launch request when it exceeds the template cap.
 The reader uses the tested checkout's value if the live file lacks one of those keys.
 This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
 With `CONF_DIR` set, a missing key in the fixture file causes a refusal.

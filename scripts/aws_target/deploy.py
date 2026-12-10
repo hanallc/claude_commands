@@ -40,7 +40,7 @@ from uuid import uuid4
 
 
 from scripts.aws_target.controller_lock import account_stack_lock, control_lock
-from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_image, ledger, machines, plan_identity, plan_run, quota_requests, remote, teardown
+from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, gate_source, hana_image, ledger, machines, plan_identity, plan_run, quota_requests, remote, teardown
 from scripts.aws_target.quota_amounts import REGION as REGION_NAME
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
@@ -2067,6 +2067,7 @@ class Deployment:
                       registration_reason: str, image_status: dict[str, str]) -> bool:
         from scripts.aws_target import cloud_gate, hana_placement_adapter
 
+        tools = gate_source.prepare_tools(revision, packages)
         api = self._api(settings)
         manifest_path = self.directory / 'gate-deployment.json'
         previous = remote.read_record(manifest_path) if manifest_path.exists() else {}
@@ -2129,7 +2130,7 @@ class Deployment:
             'template': outputs['GateLaunchTemplate'], 'version': outputs['GateLaunchVersion'],
             'security_group': outputs['GateSecurityGroup']}
         manifest: dict[str, object] = {
-            'deployment_id': deployment_id, 'revision': revision,
+            'deployment_id': deployment_id, 'revision': revision, 'source_tool_paths': list(tools),
             'instance_types': cpu_types,
             'gpu_instance_types': gpu_types,
             'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
