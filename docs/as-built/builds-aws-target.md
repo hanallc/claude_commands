@@ -634,6 +634,21 @@ Reconciliation and the expiry sweep retain their existing end times.
 Results include `kernel_boot_at` from `/proc/stat` and `user_data_started_at` from the first user data command.
 Each timestamp is a UTC epoch time from the box.
 Results include `instance_running_at` when a cached instance identity document supplies `pendingTime`.
+At boot, the box log records the first CPU model, microcode and MHz values from `/proc/cpuinfo`.
+It records the kernel release and command line.
+It replaces command line tokens that contain an AMI ID, instance ID, or 12-digit number with `<id>`.
+It reads the instance life cycle, instance type, and availability zone ID in the background with IMDSv2.
+It records the first 12 hexadecimal characters of the AMI ID's SHA-256 hash.
+The guest times a fixed CPU workload on one core, then on all available cores at once.
+It runs the workload after the tools are ready and before it starts the metadata reads or copies the source.
+Periodic log uploads start after the first boot log upload, before tool preparation.
+The boot log records the cpufreq driver and governor, the cpuidle driver and states, and the CPU vulnerability status.
+It also records the transparent huge page settings for enablement and defragmentation.
+At boot and after tests, the log records the aggregate CPU counters in kernel ticks and the total swap in KiB.
+The guest takes the final sample before it waits for the metadata reads.
+The existing final upload carries the sample.
+If the supervisor omits the final sample, the bootstrap or boot shell records it locally with `supervisor=unavailable`.
+A failed read records `unavailable` for that value.
 For a public clone, the result records the start and end of each source step that runs.
 The steps use the prefixes `source_clone`, `source_bundle_get`, `source_bundle_fetch`, `source_checkout`, and `source_tree_check`.
 The result also records `result_summary`, `log_collection`, and `log_put` start and end times for those steps.
