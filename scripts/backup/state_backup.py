@@ -230,7 +230,7 @@ def stage_gate_history(source: Path, source_fd: int, target: Path) -> str:
         return stage_file(snapshot_file, None, relative)
 
 
-def check_gate_pair(folder: Path, *, restore: bool = False) -> None:
+def check_gate_pair(folder: Path) -> None:
     book = CostLedger(folder)
     if book.requires_gate_history():
         try:
@@ -239,7 +239,7 @@ def check_gate_pair(folder: Path, *, restore: bool = False) -> None:
             raise BackupRefused(f"the gate ledger and history do not match: {error}") from error
     elif (folder / GATE_BOOKING_HISTORY_NAME).exists():
         raise BackupRefused("the gate history requires a version 3 cost ledger")
-    elif restore and book.path.exists():
+    elif book.path.exists():
         _ = book.read_snapshot()
 
 
@@ -276,12 +276,7 @@ def snapshot(settings: BackupSettings, staged_files: Path) -> BackupManifest:
                         manifest["files"][relative.as_posix()] = stage_file(file, output, relative)
         # History commits before the ledger. Read the ledger first and validate the pair.
         book = CostLedger(staged_files)
-        try:
-            requires_history = book.requires_gate_history()
-        except LedgerUnavailable:
-            if os.path.lexists(settings.source / GATE_BOOKING_HISTORY_NAME):
-                raise
-            return manifest
+        requires_history = book.requires_gate_history()
         if not book.path.is_file() and os.path.lexists(settings.source / GATE_BOOKING_HISTORY_NAME):
             raise BackupRefused("the gate history requires a readable cost ledger")
         if (requires_history
@@ -462,7 +457,7 @@ def restore(archive: Path, destination: Path, source: Path) -> None:
             stage = Path(temporary) / "files"
             stage.mkdir(mode=0o700)
             extract_archive(data, stage)
-            check_gate_pair(stage, restore=True)
+            check_gate_pair(stage)
             os.rename(stage, destination)
 
 

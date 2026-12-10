@@ -244,6 +244,11 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_bytes(contents)
 
+    def put_ledger(self, description: str = "fixture") -> None:
+        book = ledger.CostLedger(self.source)
+        book.record_inventory(ledger.ResourceInventory(
+            0, (ledger.PricedResource("storage", Decimal(0)),), description))
+
     def replace_setting(self, name: str, old_line: str, new_line: str) -> None:
         path = self.root / "config" / name
         content = path.read_text(encoding="utf-8")
@@ -300,8 +305,9 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
             "cost-ledger.json", "charges/2026-01-15.json", "gate-trial-id.txt", "affinity/zone",
             "release-evidence/region/day/value", "hana/executions/id.txt", "paired-trials/day/run/result.json",
         )
-        for name in included + ("notes.txt", "charges/day/nested.json", "other/cost-ledger.json"):
+        for name in included[1:] + ("notes.txt", "charges/day/nested.json", "other/cost-ledger.json"):
             self.put(name)
+        self.put_ledger()
         self.put("paired-trials/day/run/launch.json", b"X-Amz-Signature=excluded")
         self.put("hana/executions/id.json", b"X-Amz-Credential=excluded")
         outside = self.root / "outside"
@@ -314,7 +320,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
 
     def test_excluded_provider_locks_logs_and_markers_do_not_refuse_backup(self) -> None:
         self.replace_setting("state_backup.conf", "include.patterns = cost-ledger.json", "include.patterns = ** cost-ledger.json")
-        self.put("cost-ledger.json")
+        self.put_ledger()
         self.put("hana/unlisted.txt")
         for name in ("hana/provider/x.json", "release-evidence/worker.lock", "paired-trials/a/b/worker.log",
                      "worker.lock", "worker.log", "up", "gate-up", "unreachable_until"):
@@ -396,11 +402,17 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.assertIn("the cost ledger is unreadable", result.stderr)
         self.assertFalse(destination.exists())
 
+    def test_backup_refuses_a_truncated_ledger_without_history(self) -> None:
+        self.put("cost-ledger.json", b'{"version": 3,')
+        self.check_run_failed(self.command("run"), "the cost ledger is unreadable")
+        self.assertFalse(self.ssh_log.exists())
+        self.assertFalse(self.last_path.exists())
+
     def test_second_run_is_unchanged_and_status_lists_last_copy(self) -> None:
         # The empty status starts the script itself, so the command line start keeps its test.
         empty = self.command_line("status")
         self.assertEqual((empty.returncode, empty.stdout, empty.stderr), (0, "no saved backup\n", ""))
-        self.put("cost-ledger.json")
+        self.put_ledger()
         last = self.backup()
         result = self.command("run")
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "unchanged\n", ""))
@@ -412,7 +424,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.assertEqual(status.stdout, f"{last['time']} {last['archive']} (1 archived)\n")
 
     def test_destination_changes_send_an_unchanged_manifest(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         original = self.backup()
         self.replace_setting("state_backup.conf", "mac.folder = ~/backup folder/aws-state", "mac.folder = ~/new backup")
         new_folder = self.backup()
@@ -432,7 +444,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.assertEqual(self.ssh_log.read_text(encoding="utf-8").splitlines(), ["ssh", "ssh", "ssh"])
 
     def test_legacy_manifest_without_destination_sends_a_new_copy(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         legacy = self.backup()
         del legacy["destination"]
         _ = self.last_path.write_text(json.dumps(legacy), encoding="utf-8")
@@ -470,12 +482,12 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
             self.assertEqual(alert[alert.index("--key") + 1], ALERT_KEY)
 
     def test_lowercase_key_ids_do_not_match_the_exact_patterns(self) -> None:
-        self.put("cost-ledger.json", b"akia" + b"0" * 16 + b" ASIA" + b"a" * 16)
+        self.put_ledger("akia" + "0" * 16 + " ASIA" + "a" * 16)
         self.assertIn("cost-ledger.json", self.backup()["manifest"]["files"])
         self.assertFalse(self.send_log.exists())
 
     def test_mac_refuses_a_symlink_in_a_parent_folder(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         redirected = self.root / "outside/aws-state"
         redirected.mkdir(parents=True)
         redirected.chmod(0o755)
@@ -486,7 +498,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.assertEqual(stat.S_IMODE(redirected.stat().st_mode), 0o755)
 
     def test_interrupt_before_archive_rename_leaves_only_the_checksum(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         self.write_program(self.root / "bin/mv", """
 import os
 import signal
@@ -523,7 +535,7 @@ os.execvp("mv", sys.argv)
         self.assertFalse(self.last_path.exists())
 
     def test_mac_checksum_mismatch_alerts_without_saving_last_and_success_retires_alert(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         self.env["FIXTURE_BAD_MAC_DIGEST"] = "1"
         self.env["FIXTURE_REQUIRE_PENDING_ALERT"] = "1"
         self.check_run_failed(self.command("run"), "the Mac SHA-256 does not match")
@@ -539,11 +551,12 @@ os.execvp("mv", sys.argv)
         self.assertFalse((self.state / "alert-pending").exists())
 
     def test_changed_run_keeps_earlier_archives(self) -> None:
-        self.put("cost-ledger.json", b"first")
+        self.put_ledger("first")
         first = self.backup()
         previous = self.mac_folder / first["archive"]
         earlier_contents = {path: path.read_bytes() for path in (previous, checksum_path(previous))}
-        self.put("cost-ledger.json", b"second")
+        ledger.CostLedger(self.source).record_inventory(ledger.ResourceInventory(
+            1, (ledger.PricedResource("storage", Decimal(1)),), "second"))
         second = self.backup()
         self.assertNotEqual(first["archive"], second["archive"])
         self.assertEqual({path.name for path in self.mac_folder.iterdir()}, {
@@ -843,14 +856,14 @@ os.execvp("mv", sys.argv)
         self.assertFalse(self.send_log.exists())
 
     def test_aws_reports_ssh_status_five_as_a_transport_error(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         self.env["FIXTURE_SSH_EXIT"] = "5"
         result = self.command("run")
         self.check_run_failed(result, "SSH to fixture-mac failed with status 5")
         self.assertEqual(result.stderr, "state_backup: SSH to fixture-mac failed with status 5\n")
 
     def test_aws_run_does_not_load_peer_recovery(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         result = subprocess.run([sys.executable, "-c", """
 import sys
 from scripts.backup import state_backup
