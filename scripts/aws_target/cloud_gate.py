@@ -59,7 +59,6 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNot
 from scripts.lib.process_start import process_start, Started, Unreadable
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive, exclusive_within
-from scripts.lib.sizes import MIB
 from scripts.build_queue import admission_records
 from scripts.production import affected_modules
 from scripts.production.gate_modules import GateRefused, is_test_module
@@ -1164,24 +1163,23 @@ class GateWorker:
         def upload_pack(read_deadline: Callable[[], GateLaunchDeadline]) -> None:
             path = gate_source.archive_path(folder, request)
             key = gate_source.object_key(request)
-            rate = settings().number('source_upload_min_mib_per_s')
-            timeout = max(self.api.timeout_s, path.stat().st_size / MIB / rate)
             state = target_config.build_targets_state_root()
             state.mkdir(parents=True, exist_ok=True)
-            deadline = read_deadline()
-            now = self.clock()
             refusal = 'The gate request expired before the source pack upload'
-            if not deadline.allows(now):
+            deadline = read_deadline()
+            remaining = min(deadline.expires, deadline.latest_launch) - self.clock()
+            if remaining <= 0:
                 raise ValueError(refusal)
-            remaining = min(deadline.expires, deadline.latest_launch) - now
             # Take the host lock before the shared stack lock. Small inputs only take the stack lock.
             with exclusive_within(state / GATE_SOURCE_UPLOAD_LOCK, remaining) as access:
                 if access is LockResult.BUSY:
                     raise ValueError(refusal)
                 with self._launch_access(request, deployment):
-                    if not read_deadline().allows(self.clock()):
+                    deadline = read_deadline()
+                    remaining = min(deadline.expires, deadline.latest_launch) - self.clock()
+                    if remaining <= 0:
                         raise ValueError(refusal)
-                    self._put_launch_input(bucket, key, path, timeout)
+                    self._put_launch_input(bucket, key, path, max(self.api.timeout_s, remaining))
 
         with ThreadPoolExecutor(max_workers=len(uploads) + callable(source_deadline)) as pool:
             writes = [pool.submit(upload_input, key, path) for key, path in uploads]

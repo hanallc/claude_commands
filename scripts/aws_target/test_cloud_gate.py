@@ -78,7 +78,6 @@ from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.process_group import send_process_group
 from scripts.lib.process_start import Gone, Started, Unreadable, process_start
-from scripts.lib.sizes import MIB
 from scripts.build_hold.build_hold_test_support import IsolatedBuildHoldTest, invoke_hold, write_holder
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession, owning_session
 from scripts.build_queue import admission_records, queue_evidence, remote_use
@@ -2377,7 +2376,6 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertTrue(all(row['region'] in ('us-east-2', 'us-west-2') for row in self.book.launches()))
 
     def current_files_fixture(self) -> None:
-        self.configure_gate('# range: 0.001..\nsource_upload_min_mib_per_s=0.25')
         repo = self.root / 'current-files-repo'
         repo.mkdir()
         _ = gate_source.git(repo, 'init', '-q')
@@ -2457,8 +2455,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         cloud_gate.save(folder / 'request.json', request)
         return folder, request
 
-    def test_current_files_upload_uses_its_size_to_set_the_timeout(self) -> None:
+    def test_hung_pack_upload_uses_the_remaining_launch_budget_and_releases_the_lock(self) -> None:
         self.current_files_fixture()
+        lock_path = self.root / 'build-targets' / cloud_gate.GATE_SOURCE_UPLOAD_LOCK
         timeouts: dict[str, object] = {}
 
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
@@ -2467,26 +2466,43 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             key = arguments[arguments.index('--key') + 1]
             timeouts[key] = options['timeout']
             if key.startswith('source/'):
-                return subprocess.CompletedProcess(arguments, 1, '', 'The fixture stops after the upload')
+                with file_lock.exclusive(lock_path, wait=False) as access:
+                    self.assertIs(access, LockResult.BUSY)
+                timeout = cast(float, options['timeout'])
+                self.advance(timeout)
+                raise subprocess.TimeoutExpired('fixture pack upload', timeout)
             return self.fake(arguments, **options)
 
-        for size, rate, timeout in ((20, 0.25, 80), (1, 0.25, 30), (20, 0.5, 40)):
-            with self.subTest(mib=size, rate=rate):
-                self.configure_gate(f'source_upload_min_mib_per_s={rate}')
-                attempt = f'pack-{size}-{rate}'
+        for wait_s, timeout in ((20, 100.0), (110, 30.0)):
+            with self.subTest(wait_s=wait_s):
+                start = int(self.now)
+                self.now = float(start)
+                attempt = f'pack-{wait_s}'
                 folder, request = self.copy_source_upload_attempt(attempt)
-                request['retry_launch'] = {'variant': 0, 'variants': [
-                    dict(region='us-east-2', instance_type='m7a.8xlarge', subnet_id='fixture-a', zone='a')]}
+                request['expires'] = start + 250
                 cloud_gate.save(folder / 'request.json', request)
-                with (folder / gate_source.SOURCE_ARCHIVE).open('wb') as archive:
-                    _ = archive.truncate(size * MIB)
+
+                @contextmanager
+                def acquire_after_wait(path: Path, seconds: float) -> Generator[LockResult]:
+                    self.assertEqual(seconds, 120)
+                    self.advance(wait_s)
+                    with file_lock.exclusive_within(path, seconds - wait_s) as access:
+                        yield access
+
                 worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=transport), self.book,
                     self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
-                self.assertEqual(worker.execute(folder, request, self.deployment),
-                                 {'status': 'fallback', 'reason': 'The fixture stops after the upload'})
+                with (mock.patch.object(cloud_gate, 'exclusive_within', side_effect=acquire_after_wait),
+                      mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(80, 2.0)),
+                      mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=cloud_gate.GateStartupUnmeasured())):
+                    outcome = worker.execute(folder, request, self.deployment)
+                error = subprocess.TimeoutExpired('fixture pack upload', timeout)
+                self.assertEqual(outcome, {'status': 'fallback', 'reason': str(error)})
+                self.assertEqual(self.now, start + wait_s + timeout)
                 self.assertEqual(timeouts[f'source/{attempt}.pack'], timeout)
                 self.assertEqual(timeouts[f'requests/{attempt}.json'], 30)
                 self.assertEqual(timeouts[f'requests/{attempt}.guest.py'], 30)
+                with file_lock.exclusive(lock_path, wait=False) as access:
+                    self.assertIs(access, LockResult.ACQUIRED)
                 self.assertEqual(self.fake.launches, [])
 
     def test_current_files_uploads_serialize_across_workers(self) -> None:
@@ -2549,12 +2565,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         real_access = gate_source.source_write_access
         for attempt, lifetime, elapsed, grant in (
             ('request-expiry', 1, 1, False),
-            ('latest-launch-lock-held', 250, 121, False),
-            ('latest-launch-lock-granted', 250, 121, True),
+            ('latest-launch-lock-held', 250, 120, False),
+            ('latest-launch-lock-granted', 250, 120, True),
         ):
             with self.subTest(attempt=attempt):
+                start = int(self.now)
+                self.now = float(start)
                 folder, request = self.copy_source_upload_attempt(attempt)
-                request.update(expires=int(self.now) + lifetime, retry_launch={'variant': 0, 'variants': [
+                request.update(expires=start + lifetime, retry_launch={'variant': 0, 'variants': [
                     dict(region='us-east-2', instance_type='m7a.8xlarge', subnet_id='fixture-a', zone='a')]})
                 cloud_gate.save(folder / 'request.json', request)
                 inputs_ready = threading.Barrier(2, timeout=TEST_HANG_GUARD_SECS)
@@ -2598,10 +2616,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
                     clock = SimpleNamespace(monotonic=lambda: self.now, sleep=advance_lock_wait)
                     with (mock.patch.object(file_lock, 'time', clock),
+                          mock.patch.object(cloud_gate, 'exclusive_within', wraps=file_lock.exclusive_within) as wait_for_lock,
                           mock.patch.object(gate_source, 'source_write_access', side_effect=track_access),
-                          mock.patch.object(gate, 'read_time_limit', return_value=budget)):
+                          mock.patch.object(gate, 'read_time_limit', return_value=budget),
+                          mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=cloud_gate.GateStartupUnmeasured())):
                         outcome = worker.execute(folder, request, self.deployment)
+                wait_for_lock.assert_called_once_with(lock_path, elapsed)
                 self.assertEqual(len(waits), 1)
+                self.assertEqual(self.now, start + elapsed)
                 self.assertCountEqual(keys, [f'requests/{attempt}.json', f'requests/{attempt}.guest.py'])
                 self.assertEqual(outcome,
                                  {'status': 'fallback', 'reason': 'The gate request expired before the source pack upload'})
@@ -7249,8 +7271,6 @@ print('200', end='')
         deployment: dict[str, object] = {'deployment_id': 'fixture', 'bucket': 'fixture-bucket',
                                          'revision': 'fixture-revision', 'regions': [regional]}
         if current_files:
-            override_fixture_settings(self.root / 'cloud_gate.conf',
-                                      '# range: 0.001..\nsource_upload_min_mib_per_s=0.25')
             deployment['source_tool_paths'] = ['/nix/store/' + 'a' * 32 + '-fixture']
         cloud_gate.save(self.state / 'gate-deployment.json', deployment)
         for number in range(1, 23):

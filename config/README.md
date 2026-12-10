@@ -523,6 +523,7 @@ It uses the cheapest live Spot offer within the cap.
 List order breaks an exact price tie.
 Test machine trials use `test_machines` and `cap.trial=1.00`.
 They also include `log_push_s`, `result_poll_s`, `result_margin_s`, `launch_reply_tries`, `api_timeout_s`, `termination_timeout_s`, and `credential_file`.
+The source pack upload uses the time left until the gate deadline, with `api_timeout_s` as the minimum.
 `spot_quota_request_vcpus=136` requests capacity through `deploy.py quota-request`.
 This covers four 32-vCPU gates and 8 more vCPUs.
 The gate records its own bid and allowance in each reservation.

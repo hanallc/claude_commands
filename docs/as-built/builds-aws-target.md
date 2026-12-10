@@ -711,15 +711,14 @@ Keep `clone_url` until that proof passes.
 The controller packs the candidate commit and the captured `origin/main` commit with the objects in their trees.
 The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
-The pack upload timeout is the greater of `api_timeout_s` and the pack size in MiB divided by `source_upload_min_mib_per_s`.
-The default rate of 0.25 MiB/s gives a 20 MiB pack an 80-second timeout.
 The host-wide lock in the build-targets state folder allows one source pack upload at a time.
 The other inputs upload in parallel with their usual timeout.
-The pack upload timeout starts after the scaler takes the lock.
 The scaler excludes variants that saved history rules out before it calculates the deadline for the pack upload.
 The earlier of the latest eligible launch deadline and the request expiry limits the wait for the host lock.
 The scaler takes the shared account stack lock after the host lock.
-The scaler reads the current result margin and recalculates the deadline before it starts the upload.
+After it takes both locks, the scaler reads the current result margin and recalculates the deadline.
+If the deadline has passed or no time remains, the scaler refuses the upload.
+The upload timeout is the greater of the remaining time and `api_timeout_s`.
 The scaler reads and ranks live Spot offers after the upload.
 It uses the lower of the current Spot cap and the reserved hourly rate to rank offers and set `MaxPrice`.
 The scaler uses the current result margin to check each variant's launch deadline after the upload.
