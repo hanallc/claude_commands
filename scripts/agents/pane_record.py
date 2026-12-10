@@ -291,10 +291,12 @@ def member_compact_window(session_id: str, record: staff.StaffSnapshot | None = 
     """Give the `--autocompact` option for a Claude launch of the staff member that owns `session_id`."""
     from scripts.production import staff
 
-    owner = (staff.initial_snapshot() if record is None else record).by_member_reference(session_id)
+    record = staff.initial_snapshot() if record is None else record
+    owner = record.by_member_reference(session_id)
     if owner is None or owner.kind == "session":
         return []
-    return models_registry.compact_window_arguments(owner.kind, session_id=session_id, configuration=configuration)
+    return models_registry.compact_window_arguments(
+        owner.kind, member=owner, record=record, session_id=session_id, configuration=configuration)
 
 
 class ResumeModeSource(Enum):
@@ -380,7 +382,7 @@ def configured_resume_arguments(entry: PaneLaunch, identity: str, name: str,
     arguments = _resume_arguments(current, claude_settings=ClaudeResumeSettings(model=settings.model), mode=mode)
     if settings.effort:
         arguments.extend(("--effort", settings.effort))
-    arguments.extend(models_registry.compact_window_arguments("producer", configuration=configuration))
+    arguments.extend(models_registry.compact_window_arguments("producer", instance=name, configuration=configuration))
     return arguments
 
 
