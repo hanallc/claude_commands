@@ -16,7 +16,7 @@ import subprocess
 import sys
 import unittest
 from typing import NamedTuple, final, override
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit, command_daily_limit
 from scripts.build_queue.admission_records import ItemRecord
@@ -2302,11 +2302,14 @@ class GroupBatchFixture(MergeCheckpointFixture):
         self.extra_markers: set[str] = set()
         self.gates: list[GroupGateCall] = []
         self.last_batch_output: str = ""
+        self.reload_part: Mock = Mock()
+        self.exec_next_group_part: Callable[[str], None] = merge_checkpoint._exec_next_group_part  # pyright: ignore[reportPrivateUsage]
 
     @override
     def setUp(self) -> None:
         _ = self.enterContext(fsync_skipped())
         super().setUp()
+        self.reload_part = self.enterContext(patch.object(merge_checkpoint, "_exec_next_group_part"))
         self.review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
         self.env.update(GATE_STATE_DIR=str(self.root / "group-state"), BUILDLOG_DIR=str(self.root / "buildlog"))
         self.promotions: str = str(self.promote)
@@ -2722,13 +2725,102 @@ class MergeGroupBatchTests(GroupBatchFixture):
             first_receipts = self.receipts()
             repeated = self.batch(alpha, beta)
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
-        call, = self.gates
-        self.assertEqual(call.present, frozenset({"alpha", "beta"}))
-        self.assertEqual(self.origin_tip(), call.commit)
+        tested, = self.gates
+        self.assertEqual(tested.present, frozenset({"alpha", "beta"}))
+        self.assertEqual(self.origin_tip(), tested.commit)
         self.assertEqual(self.entries(), first_entries)
         self.assertEqual(self.receipts(), first_receipts)
+        self.assertEqual(self.reload_part.call_args_list, [call(self.group().group_id)] * 2)
         self.assert_group_entries(alpha, beta)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
+
+    def invoke_group_reload_image(self, script: str) -> subprocess.CompletedProcess[str]:
+        installed = self.root / "installed"
+        source = str(code_pin.CODE_ROOT)
+        bootstrap = f"""\
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, {source!r})
+from scripts.lib import code_pin, main_push_lock
+from scripts.production import merge_checkpoint
+code_pin.CODE_ROOT = Path({str(installed)!r})
+os.environ['FIXTURE_RUNNER_PID'] = str(os.getpid())
+sys.argv = ['land_queue.py', 'run-group', 'g-fixture']
+with main_push_lock.merge_lock(Path.cwd(), 'example'):
+    merge_checkpoint._exec_next_group_part('g-fixture')
+"""
+        self.write(installed, "scripts/production/merge_checkpoint.py", f"""\
+import sys
+sys.path.insert(0, {source!r})
+{script}
+""")
+        return subprocess.run([sys.executable, "-I", "-B", "-c", bootstrap], cwd=self.checkout,
+                              env=self.env, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+
+    def test_group_reload_keeps_the_code_lock_through_the_named_import(self) -> None:
+        result = self.invoke_group_reload_image("""\
+import fcntl
+from importlib.abc import MetaPathFinder
+import os
+from pathlib import Path
+from unittest import TestCase
+from scripts import production
+from scripts.lib import main_push_lock, waiting_rows
+from scripts.production import gate, land_queue, merge_checkpoint
+assert str(os.getpid()) == os.environ['FIXTURE_RUNNER_PID']
+assert sys.argv[1:] == ['run-group', 'g-fixture']
+_, merge_word, code_word = os.environ[merge_checkpoint.GROUP_RELOAD_ENV].split()
+checkout = Path.cwd()
+merge_path = main_push_lock.common_directory(checkout) / 'showrunner-merge-example.lock'
+code_path = waiting_rows.journal_path().with_suffix('.lock')
+for path, word in ((merge_path, merge_word), (code_path, code_word)):
+    assert os.path.samestat(path.stat(), os.fstat(int(word)))
+    with path.open('a') as other, TestCase().assertRaises(BlockingIOError):
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+imported = False
+
+class CheckImportLock(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        global imported
+        if fullname == 'scripts.production.merge_checkpoint':
+            with code_path.open('a') as other, TestCase().assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            imported = True
+        return None
+
+def run_claim(group_id, *, inherited_merge_fd, daily_limit_words):
+    from scripts.production import merge_checkpoint
+    assert imported
+    assert merge_checkpoint is sys.modules['scripts.production.merge_checkpoint']
+    assert (group_id, inherited_merge_fd, daily_limit_words) == ('g-fixture', int(merge_word), '')
+    assert not os.get_inheritable(inherited_merge_fd)
+    with main_push_lock.merge_lock(checkout, 'example', inherited_fd=inherited_merge_fd):
+        assert main_push_lock.held_merge_lock_fds() == (inherited_merge_fd,)
+    with gate.hold_checkout_code(fcntl.LOCK_EX | fcntl.LOCK_NB):
+        pass
+    return 0
+
+del production.merge_checkpoint
+del sys.modules['scripts.production.merge_checkpoint']
+sys.meta_path.insert(0, CheckImportLock())
+land_queue.run_claim = run_claim
+raise SystemExit(merge_checkpoint.main())
+""")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_group_reload_handles_sigterm_sent_before_the_imports(self) -> None:
+        result = self.invoke_group_reload_image("""\
+import os
+import signal
+os.kill(os.getpid(), signal.SIGTERM)
+assert signal.SIGTERM in signal.sigpending()
+from scripts.production import merge_checkpoint
+raise SystemExit(merge_checkpoint.main())
+""")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("batch: stopped", result.stdout)
 
     def test_package_removed_from_the_candidate_drops_its_gate_command(self) -> None:
         self.production_doc(merge_tests_line="- **Merge tests:** `checkpoint-test`", change_review=self.review)
@@ -2863,10 +2955,12 @@ if not changed.exists():
         self.assertEqual(self.group().members[0].published_tip, tip)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
 
-    def test_green_group_files_its_memory_retry_before_publication(self) -> None:
+    def test_green_group_reloads_before_filing_its_memory_retry(self) -> None:
         alpha = self.row("alpha", 1)
         self.production_doc(merge_tests_line="- **Merge tests:** `verify.sh test p`", change_review=self.review)
         publish = merge_checkpoint.publish_checkpoint
+        steps = Mock()
+        steps.attach_mock(self.reload_part, "reload")
 
         def checked_publish(request: merge_checkpoint.MergeRequest, folder: Path, tip: str, *,
                             before_publish: Callable[[str], None] | None = None) -> str:
@@ -2878,9 +2972,14 @@ if not changed.exists():
             return publish(request, folder, tip, before_publish=before_publish)
 
         with (self.gate(lambda _: (0, f"killed for memory: {GROUP_Y}; retrying once\n")),
-              patch.object(merge_checkpoint, "publish_checkpoint", side_effect=checked_publish) as publication):
+              patch.object(merge_checkpoint, "file_blocking", wraps=merge_checkpoint.file_blocking) as filing,
+              patch.object(merge_checkpoint, "publish_checkpoint", side_effect=checked_publish) as publication,
+              patch.object(land_queue, "close_group", wraps=land_queue.close_group) as close):
+            steps.attach_mock(filing, "file")
+            steps.attach_mock(publication, "publish")
+            steps.attach_mock(close, "close")
             _ = self.batch(alpha)
-        publication.assert_called_once()
+        self.assertEqual([step[0] for step in steps.mock_calls], ["reload", "file", "publish", "reload", "close"])
         self.assertEqual(len(self.gates), 1)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED)
 
@@ -2906,6 +3005,80 @@ if not changed.exists():
         for row in rows:
             self.assertTrue(any(entry.startswith("filing-failed:") and GROUP_Y in entry
                                 for entry in row.get("held_on", [])), row)
+
+    def test_each_part_reloads_after_its_gate_and_publishes_the_saved_tip(self) -> None:
+        self.promotions = ""
+        self.production_doc(merge_tests_line=f"- **Merge tests:** `{GROUP_GATE}`", change_review=self.review)
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        args = ["--production", "example", "--batch", str(self.root / "group-batch.txt")]
+        installed = code_pin.CODE_ROOT / "scripts/production/merge_checkpoint.py"
+        inherited: list[tuple[str, int, int]] = []
+        tested_parts: list[tuple[str, str]] = []
+
+        def verdict(call: GroupGateCall) -> tuple[int, str]:
+            if call.present == frozenset({"alpha", "beta"}) and self.origin_tip("production") == self.start:
+                return self.red(GROUP_X)
+            return self.red()
+
+        def replace_image(_executable: str, _argv: list[str]) -> None:
+            group_id, merge_word, code_word = os.environ[merge_checkpoint.GROUP_RELOAD_ENV].split()
+            merge_fd, code_fd = int(merge_word), int(code_word)
+            for descriptor in (merge_fd, code_fd):
+                self.assertTrue(os.get_inheritable(descriptor))
+                _ = os.fstat(descriptor)
+            self.assertEqual(main_push_lock.held_merge_lock_fds(), (merge_fd,))
+            group = self.group()
+            assert group.plan is not None
+            action = merge_bisect.next_action(group.plan)
+            if isinstance(action, merge_bisect.Publish):
+                self.assertIs(group.step, merge_group_record.Step.PLANNING)
+                self.assertTrue(any(entry.result.green and entry.result.commit == action.commit for entry in group.evidence))
+                tested_parts.append((self.origin_tip("production"), action.commit))
+            inherited.append((group_id, os.dup(merge_fd), os.dup(code_fd)))
+            raise SystemExit(90)
+
+        def resume() -> subprocess.CompletedProcess[str]:
+            group_id, merge_fd, code_fd = inherited.pop()
+            self.assertEqual(group_id, self.group().group_id)
+            result = invoke_checkpoint(args, {**self.env, merge_checkpoint.GROUP_RELOAD_ENV:
+                                              f"{group_id} {merge_fd} {code_fd}"}, self.checkout, self.root)
+            self.last_batch_output += result.stdout + result.stderr
+            return result
+
+        self.reload_part.side_effect = self.exec_next_group_part
+        with self.gate(verdict), patch.object(os, "execv", side_effect=replace_image) as execute:
+            try:
+                result = self.batch(alpha, beta)
+                self.assertEqual(result.returncode, 90, self.last_batch_output)
+                initial = self.group()
+                self.assertEqual(initial.counts.pending, 2)
+                self.assertEqual(self.origin_tip("production"), self.start)
+                self.assertEqual(self.entries(), set())
+                Path(args[-1]).unlink()
+
+                for _ in range(12):
+                    if result.returncode != 90:
+                        break
+                    result = resume()
+                self.assertEqual(result.returncode, 0, self.last_batch_output)
+            finally:
+                for _, merge_fd, code_fd in inherited:
+                    os.close(merge_fd)
+                    os.close(code_fd)
+        reload_args = [sys.executable, "-I", "-B", str(installed), *args]
+        self.assertEqual(execute.call_args_list, [call(sys.executable, reload_args)] * self.reload_part.call_count)
+        self.assertEqual(self.reload_part.call_args_list, [call(initial.group_id)] * execute.call_count)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
+        self.assert_group_entries(alpha, beta)
+        group = self.group()
+        self.assertEqual(group.group_id, initial.group_id)
+        first, second = (member.published_tip for member in group.members)
+        self.assertEqual(tested_parts, [(self.start, first), (first, second)])
+        for tip in (first, second):
+            self.assertEqual(len([gate for gate in self.gates if gate.commit == tip]), 1)
+        self.assertEqual(self.origin_tip("production"), second)
+        self.assertEqual(self.origin_tip(), self.start)
 
     def test_three_rows_keep_two_entries_and_a_separate_return(self) -> None:
         alpha = self.row("alpha", 1)

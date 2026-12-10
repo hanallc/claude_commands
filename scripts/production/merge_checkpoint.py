@@ -164,6 +164,7 @@ PYTHON = str(Path(__file__).resolve().parents[1] / "lib/py")
 CHECKPOINT_PUSH_STARTED = ContextVar("checkpoint_push_started", default=False)
 CHECKPOINT_PUBLISHED = ContextVar("checkpoint_published", default=False)
 DOCS_TESTS_SKIPPED = "tests skipped for docs-only checkpoint"
+GROUP_RELOAD_ENV = "MERGE_CHECKPOINT_GROUP_RELOAD"
 
 
 class ValidateAndPush(NamedTuple):
@@ -4614,8 +4615,8 @@ def _group_land_receipt(request: MergeRequest, group: merge_group_record.GroupRe
         raise checkpoint_gate.Stop(step, "held", error, "Resend the group after you repair the land result store.")
 
 
-def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord, action: merge_bisect.Publish
-                          ) -> merge_group_record.GroupRecord:
+def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord,
+                         action: merge_bisect.Publish) -> merge_group_record.GroupRecord:
     from scripts.production import delivery_store
 
     tip = group.tip
@@ -4801,8 +4802,8 @@ def _remove_group_entries(batch: _GroupBatch, group: merge_group_record.GroupRec
                 delivery_store.discard(source, tip)
 
 
-def _publish_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord, action: merge_bisect.Publish
-                        ) -> merge_group_record.GroupRecord:
+def _publish_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord,
+                        action: merge_bisect.Publish) -> merge_group_record.GroupRecord:
     checkout = batch.production.checkout
     with main_push_lock.main_push_lock(checkout, "merge_checkpoint.group"):
         resume = group.resume_action()
@@ -5012,6 +5013,28 @@ def _abort_group_merge(batch: _GroupBatch, group: merge_group_record.GroupRecord
             _ = good(git(checkout, "merge", "--abort"), "recover group")
 
 
+def _exec_next_group_part(group_id: str) -> None:
+    """Load the installed code with the same arguments and lock ownership."""
+    merge_fd, = main_push_lock.held_merge_lock_fds()
+    script = code_pin.CODE_ROOT / "scripts/production/merge_checkpoint.py"
+    with gate.hold_checkout_code(fcntl.LOCK_SH) as code_fd:
+        _ = sys.stdout.flush()
+        _ = sys.stderr.flush()
+        try:
+            os.set_inheritable(merge_fd, True)
+            os.set_inheritable(code_fd, True)
+            os.environ[GROUP_RELOAD_ENV] = f"{group_id} {merge_fd} {code_fd}"
+            cancellation.check()
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+            try:
+                os.execv(sys.executable, [sys.executable, "-I", "-B", str(script), *sys.argv[1:]])
+            finally:
+                _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        finally:
+            _ = os.environ.pop(GROUP_RELOAD_ENV, None)
+            os.set_inheritable(merge_fd, False)
+
+
 def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstream: str) -> int:
     if group.step is merge_group_record.Step.DONE:
         return int(any(member.outcome is not merge_bisect.Outcome.MERGED for member in group.members))
@@ -5059,10 +5082,12 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
             if group.step is not merge_group_record.Step.GATING:
                 group = group.begin(merge_group_record.Step.GATING)
             group = _run_group_gate(batch, group)
+            _exec_next_group_part(group.group_id)
             continue
         action = merge_bisect.next_action(plan)
         if isinstance(action, merge_bisect.Publish) and group.step is not merge_group_record.Step.RETURNING:
             group = _publish_group_part(batch, group, action)
+            _exec_next_group_part(group.group_id)
             continue
         if group.step is merge_group_record.Step.RETURNING or any(
                 decision.outcome in (merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE,
@@ -5093,6 +5118,7 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
         if group.step is not merge_group_record.Step.GATING:
             group = group.begin(merge_group_record.Step.GATING)
         group = _run_group_gate(batch, group)
+        _exec_next_group_part(group.group_id)
 
 
 def _group_batch(production: GateProduction, requests: tuple[MergeRequest, ...]) -> _GroupBatch:
@@ -5315,6 +5341,7 @@ def acknowledge_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
         result = subprocess.run(session_send.send_argv("--to", address, "--from", request.production.name,
             "--text", f"hand-off {request.checkpoint[:7]} merged as {merge_head[:7]}.",
             "--timeout", "10", send_script=Path(script), python_interpreter=PYTHON,
+            urgent=False,
         ), capture_output=True, text=True, check=False, timeout=15)
         if result.returncode:
             raise Refusal(f"send.py: {failure_detail(result)}")
@@ -5596,7 +5623,34 @@ def batch_requests(path: Path, production: str, daily_limit_words: str) -> tuple
     return requests
 
 
+def _resume_reloaded_group(reload: str) -> int:
+    group_id, merge_word, code_word = reload.split()
+    merge_fd, code_fd = int(merge_word), int(code_word)
+    if min(merge_fd, code_fd) < 3 or merge_fd == code_fd:
+        raise ValueError("The group reload requires two inherited lock descriptors.")
+    try:
+        try:
+            os.set_inheritable(merge_fd, False)
+            os.set_inheritable(code_fd, False)
+            # Import the named module that run_claim uses before releasing the code lock.
+            from scripts.production import merge_checkpoint
+
+            daily_limit_words = ("" if sys.argv[1:2] == ["run-group"] else
+                                 cast(str, merge_checkpoint.checkpoint_parser().parse_args().daily_limit_words))
+        finally:
+            os.close(code_fd)
+        return land_queue.run_claim(group_id, inherited_merge_fd=merge_fd, daily_limit_words=daily_limit_words)
+    finally:
+        os.close(merge_fd)
+
+
 def main() -> int:
+    if reload := os.environ.pop(GROUP_RELOAD_ENV, ""):
+        try:
+            return _resume_reloaded_group(reload)
+        except (land_queue.Refusal, OSError, ValueError) as error:
+            checkpoint_gate.report("input", "failed", str(error))
+            return 1
     parser = checkpoint_parser()
     args = parser.parse_args()
     bump_claim = cast(str, args.bump_claim)
