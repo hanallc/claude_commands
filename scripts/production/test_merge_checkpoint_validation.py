@@ -71,6 +71,19 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertIn("beta", result.process.stdout)
         self.assertIn("shared.txt", result.process.stdout)
     def test_changed_example_gets_its_own_verify_call(self) -> None:
+        self.executable(self.bin / "cargo", '''#!/usr/bin/env python3
+import json
+from pathlib import Path
+import sys
+
+if sys.argv[1:] != ["metadata", "--no-deps", "--format-version", "1"]:
+    sys.exit(99)
+folder = Path.cwd()
+print(json.dumps({"packages": [{
+    "manifest_path": str(folder / "Cargo.toml"),
+    "targets": [{"name": "demo", "kind": ["example"], "src_path": str(folder / "examples/demo.rs")}],
+}]}))
+''')
         self.write(self.unit, "crates/alpha/Cargo.toml", '[package]\nname = "alpha"\nversion = "0.1.0"\n')
         self.write(self.unit, "crates/alpha/examples/demo.rs", "fn main() {}\n")
         _ = self.git("add", "crates/alpha", cwd=self.unit)
@@ -265,7 +278,7 @@ with (state / "validation-locks").open("a") as output:
         subject = f"Merge alpha phase 2 ({sha[:7]}) into production"
         self.assertEqual(self.git("log", "-1", "--format=%B"),
                          subject + "\n\nDelivers one reusable checkpoint command.\n\n"
-                         + "Co-authored-by: Test <test@example.invalid>")
+                         + "Co-authored-by: Test <test@example.invalid>\n\nChange-Review-Item: L1")
     def test_missing_or_empty_delivers_is_refused_before_merge(self) -> None:
         sha = self.checkpoint()
         for delivers in (None, ""):
@@ -336,7 +349,8 @@ with (state / "refreshed-test-locks").open("a") as output:
             completion.unlink()
             refused = self.run_checkpoint(checkpoint)
             self.assertEqual(refused.process.returncode, 1, refused.process.stdout + refused.process.stderr)
-            self.assertIn("red: failed — Expected ']' at the end of a table declaration", refused.process.stdout)
+            self.assertRegex(refused.process.stdout, r"red: failed — [^\n]+/crates/main-proof/Cargo\.toml: "
+                                                     + r"Expected '\]' at the end of a table declaration")
             self.assertEqual(self.git("rev-parse", "HEAD"), before_refresh)
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), before_refresh)
             self.assertEqual(self.git("status", "--porcelain"), "")

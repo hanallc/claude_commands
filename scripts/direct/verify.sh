@@ -35,6 +35,7 @@
 #   --features <list>    check, test, doc, build: enable Cargo features
 #   --no-cache           test, lint: ignore saved results
 #   --attached           build: stay in the foreground; never detach
+#   --item LNNNN        name the List item for all steps
 #   --env <name>         Mac pin: forward a variable; repeat for more
 #   --fetch <folder>     Mac pin: retrieve one ignored folder from the Mac
 #   --session-dir <dir>  use a worker session; put this before the command
@@ -566,6 +567,26 @@ print(" ".join(targets))
         exit 2
     fi
 }
+
+verify_item_args=()
+while (( $# )); do
+    if [[ "$1" == --item ]]; then
+        if [[ ! "${2:-}" =~ ^L[1-9][0-9]*$ ]]; then
+            echo 'verify.sh: Use --item L<number> to name the List item.' >&2
+            exit 2
+        fi
+        export BUILDLOG_ITEM="$2" BUILDLOG_ITEM_SOURCE=SUBMITTED
+        shift 2
+    elif [[ "$1" == --session-dir ]] || verify_option_takes_value "$1"; then
+        verify_item_args+=("${@:1:2}")
+        shift "$(( $# > 1 ? 2 : 1 ))"
+    else
+        verify_item_args+=("$1")
+        shift
+    fi
+done
+set -- "${verify_item_args[@]}"
+unset verify_item_args
 
 VERIFY_QUERY_ARGS=("$@")
 if [[ "${1:-}" == --session-dir ]]; then
@@ -2342,11 +2363,21 @@ if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSI
     VERIFY_SELF="$VERIFY_START_DIR/${BASH_SOURCE[0]##*/}"
     if [[ -n "${VERIFY_SCRIPT_REPO:-}" ]]; then VERIFY_SELF="$VERIFY_SCRIPT_REPO/scripts/direct/verify.sh"; fi
     DETACH_STATUS=0
-    verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" -- \
+    detach_item_args=()
+    if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then detach_item_args+=(--item "$BUILDLOG_ITEM"); fi
+    verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" "${detach_item_args[@]}" -- \
         bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
     finish_verify_detach "$DETACH_STATUS"
 fi
 
+resolve_verify_item() {
+    if [[ -n "${BUILDLOG_ITEM:-}" && "$BUILDLOG_ITEM" != MISSING ]]; then return 0; fi
+    local item args=()
+    if [[ -n "${UNIT_SESSION_DIR:-}" ]]; then args+=(--session-dir "$UNIT_SESSION_DIR"); fi
+    item=$(verify_helper "$STEP_COPIES_SCRIPT" resolve-item "${args[@]}") || return $?
+    read -r BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE <<< "$item"
+    export BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE
+}
 # Set the run identity after detachment so the run owns its queue place.
 # shellcheck source=/dev/null
 source "$VERIFY_START_DIR/../lib/buildlog_run.sh"
@@ -2354,6 +2385,7 @@ buildlog_initialize_run verify_helper "$STEP_RECORD_SCRIPT"
 
 shift
 if (( ${#VERIFY_VERBS[@]} || ${#VERIFY_STEP_LENGTHS[@]} )); then
+    resolve_verify_item || exit $?
     run_verify_verbs
     exit 0
 fi
@@ -2382,6 +2414,7 @@ VERIFY_STEP_COUNT=$(verify_step_count "$CMD")
 
 parse_routing_arguments "$@"
 parse_command_arguments "${ARGS[@]}"
+resolve_verify_item || exit $?
 set -- ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}
 if [[ "$CMD" == final && -z "$VERIFY_PACKAGE" && -z "$PINNED_TARGET" && "$MAC_ONLY" == 0 && "$LOCAL_ONLY" == 0 ]]; then
     if [[ -n "$GPU_TEST_MODE" ]]; then
@@ -4003,6 +4036,7 @@ placement_once() {
         --kind "$CMD" --source-key "$PLACEMENT_SOURCE_KEY" --session-id "$PLACEMENT_SESSION"
         --sidecar "${BUILDLOG_PEAK:+$BUILDLOG_PEAK.cgroup}" --token "$token"
         --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" --shell-state "$PLACEMENT_GRANT_FILE")
+    if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then placement_args+=(--item "$BUILDLOG_ITEM"); fi
     if [[ "${GPU_TEST_MODE:-}" == only && ( "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'cargo nextest'
             || "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'env HANA_GPU_TEST_MODE=only' ) ]]; then
         placement_args+=(--gpu-test-targets "$GPU_TEST_TARGETS")

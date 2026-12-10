@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Literal, TypeVar, cast
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.execution_identity import RunIdentity as RunIdentity
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, GateJobNotRecorded, NotVerifyCall,
+from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, GateJobNotRecorded, ItemRecord, NotVerifyCall,
     StepJob, VerifyStep)
 from scripts.build_targets import target_config
 
@@ -185,6 +185,7 @@ class RunPlace:
     # The caller of the run's first step. A kept place of the run names it.
     session_id: str = field(default="", kw_only=True)
     folder: str = field(default="", kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -201,6 +202,7 @@ class Identity:
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
     # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
     replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -291,6 +293,7 @@ class ServiceEstimateRequest(CallerCode):
     route: target_config.StepRoute = field(default_factory=lambda: records.DIRECT_CARGO, kw_only=True)
     # An older client sends no job start, and the service reads that as NoJobStart.
     job_start: records.CiJobStart = field(default_factory=_no_job_start, kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -847,6 +850,7 @@ class Assignment:
     provider_diagnostics: tuple[placement.BusyProviderDiagnostic, ...] = ()
     mac_disk_exclusions: tuple[str, ...] = ()
     hana_image_stale: bool = False
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -857,6 +861,7 @@ class LocalPlacementGranted:
     provider_diagnostics: tuple[placement.BusyProviderDiagnostic, ...] = ()
     mac_disk_exclusions: tuple[str, ...] = ()
     hana_image_stale: bool = False
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -865,6 +870,7 @@ class FirstAuthorization:
     assignment: placement.PlacementAssignment
     claim: placement.ProviderClaimReference
     sidecar: str = ""
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -975,6 +981,8 @@ def _write_wire_record(value: object) -> object:
               for key, item in cast(dict[str, object], value).items()}
     if "gate_targets" in record and record["gate_targets"] is None:
         del record["gate_targets"]
+    if "item" in record and record["item"] is None:
+        del record["item"]
     if record.get("kind") not in _WIRE_SHAPED_KINDS:
         return record
     if record.get("plan") == {"kind": "NoStepPlan"}:
