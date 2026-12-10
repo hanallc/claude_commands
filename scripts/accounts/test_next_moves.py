@@ -382,6 +382,25 @@ class NextMovesTests(unittest.TestCase):
             self.assertEqual(self.run_profile_queue(NOW), ["unit: Fixture row is busy."])
             self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason="Fixture row is busy."),))
 
+    def test_profile_queue_saves_the_last_reason_and_clears_it_on_later_passes(self) -> None:
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+        failed = CompletedProcess([], 1, "", "Fixture diagnostic.\n  Fixture pending reason. \n\n")
+        quiet = CompletedProcess([], 1, "", " \n")
+        done = CompletedProcess([], 0, "", "Fixture success diagnostic.\n")
+        with patch.object(accounts, "_run_queued_profile_move", side_effect=[failed, quiet, failed, done]):
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: Fixture pending reason."])
+            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason="Fixture pending reason."),))
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: The profile move is pending."])
+            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+            _ = self.run_profile_queue(NOW)
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(accounts.main(["run-queued-profiles", entry.controller_request]), 0)
+            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: ran profile move to codex2"])
+        self.assertEqual(next_moves.read_profile_next_moves(include_finished=True), (replace(entry, outcome="completed"),))
+
     def test_profile_destination_retries_read_failure_and_refuses_a_removed_note(self) -> None:
         from scripts.lib import models_registry
 

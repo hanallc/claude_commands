@@ -1402,6 +1402,8 @@ The profile queue uses the account queue's destination checks.
 An account note read error leaves the move pending for retry.
 A lasting destination error, such as a removed account note, ends the move before it starts.
 **Queued profile moves** shows the pending reason or final refusal. **Cancel move** is available before the controller accepts the request.
+The queue saves the last nonempty line from a failed pass.
+A successful pass or a pass with no error text clears the reason.
 The queue runs and cancels each scope separately when profile requests share an ID.
 The queue sets aside invalid profile rows and repeated profile rows with the same ID and scope.
 Each machine reports a set-aside row once.

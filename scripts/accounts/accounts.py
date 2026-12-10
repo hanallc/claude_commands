@@ -2371,7 +2371,8 @@ def _run_due_profile_moves(identities: tuple[str, ...]) -> list[str]:
                 result = _run_queued_profile_move(entry)
             except OSError as error:
                 result = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=str(error))
-            reason = result.stderr.strip()
+            reason = (next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()), "")
+                      if result.returncode else "")
             with next_moves.next_moves_lock():
                 current = next_moves.find_profile_next_move(next_moves.read_profile_next_moves(), entry.controller_request)
                 if current is None:
@@ -2381,10 +2382,12 @@ def _run_due_profile_moves(identities: tuple[str, ...]) -> list[str]:
                         receipt = _queued_profile_receipt(current)
                         receipt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                         receipt.touch(mode=0o600, exist_ok=True)
+                    if current.reason:
+                        next_moves.update_profile_next_move(current, replace(current, reason=""))
                     continue
                 if result.returncode == 3 and not next_moves.profile_move_admitted(current):
                     next_moves.update_profile_next_move(current, replace(current, outcome="refused", reason=reason))
-                elif reason and reason != current.reason:
+                elif reason != current.reason:
                     next_moves.update_profile_next_move(current, replace(current, reason=reason))
             lines.append(f"{entry.scope.role}: {reason or 'The profile move is pending.'}")
     return lines
