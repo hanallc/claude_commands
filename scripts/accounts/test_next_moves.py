@@ -284,6 +284,21 @@ class NextMovesTests(unittest.TestCase):
         self.assertFalse(path.with_suffix(".profile-notices").exists())
         self.assertIn("next: set aside profile row ", next_moves.list_next_moves())
 
+    def test_next_remove_reports_bad_positions_and_keys_with_remove_usage(self) -> None:
+        for group, key, message in (
+            ("units", "0", "position must be a positive integer"),
+            ("profile-moves", "bad-key", "use a profile row key from next list"),
+        ):
+            with self.subTest(group=group):
+                with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as failure:
+                    _ = accounts.main(["next", "remove", group, key])
+                self.assertEqual(failure.exception.code, 2)
+                *usage, error = errors.getvalue().splitlines()
+                self.assertIn(" next remove ", usage[0])
+                self.assertTrue(" ".join(usage).endswith("GROUP POSITION_OR_KEY"))
+                self.assertTrue(error.endswith(message))
+        self.assertFalse(next_moves.next_moves_file().exists())
+
     def test_duplicate_profile_rows_do_not_block_account_or_profile_moves(self) -> None:
         account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
         profile = self.profile_entry(next_moves.TargetReset(NOW))

@@ -9880,7 +9880,7 @@ def _routing_status_lines(entries: list[moves.JournalEntry], zone: tzinfo) -> li
     return ["Codex work routing:", *lines] if lines else []
 
 
-def _parser() -> argparse.ArgumentParser:
+def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action")
     _ = commands.add_parser("trust", help="trust configured folders in every Claude home")
@@ -10012,7 +10012,7 @@ def _parser() -> argparse.ArgumentParser:
     burn_command = commands.add_parser("burn")
     _ = burn_command.add_argument("--since", required=True)
     _ = burn_command.add_argument("--until", default="")
-    return parser
+    return parser, next_remove
 
 
 def group_half_point_hold(group: ClaudeGroup, now: datetime, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> next_moves.ResolvedHold:
@@ -10448,7 +10448,7 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 print("accounts: exec-prepared requires the agent family and program", file=sys.stderr)
                 return 2
     account_config = read_account_settings(account_config)
-    parser = _parser()
+    parser, next_remove_parser = _parser()
     options = cast(CommandLine, parser.parse_args(argv))
     if options.as_json and options.detail:
         parser.error("--json and --detail cannot be used together")
@@ -10533,12 +10533,14 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 group = options.next_remove_group
                 key = options.next_remove_key
                 if group == "profile-moves":
+                    if not re.fullmatch(r"[0-9a-f]{64}", key):
+                        next_remove_parser.error("use a profile row key from next list")
                     next_moves.remove_set_aside_profile(key)
                 else:
                     try:
                         position = next_moves.GroupPosition(int(key))
                     except ValueError:
-                        parser.error(f"argument next_position: invalid position value: {key!r}")
+                        next_remove_parser.error("position must be a positive integer")
                     next_moves.remove_next_move(group, position)
                     key = str(position.value)
                 print(f"removed {group} {key}")
