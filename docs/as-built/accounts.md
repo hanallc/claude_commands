@@ -1407,7 +1407,8 @@ The queue saves the last nonempty line from a failed pass.
 A successful pass or a pass with no error text clears the reason.
 The queue runs and cancels each scope separately when profile requests share an ID.
 The queue sets aside invalid profile rows and repeated profile rows with the same ID and scope.
-Each machine reports a set-aside row once.
+Outside `next list`, each machine reports a set-aside row once.
+The list shows the warning on each request, including requests from the other machine.
 The set-aside rows appear in queue order in `accounts.py next list`.
 Use `accounts.py next remove profile-moves <key>` to remove a set-aside row.
 Each key is a hash of the row contents.

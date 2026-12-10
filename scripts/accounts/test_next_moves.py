@@ -224,11 +224,9 @@ class NextMovesTests(unittest.TestCase):
         self.assertEqual(len(notices), 3)
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(accounts.main(["next", "list"]), 0)
-        first_key, selected_key, last_key = [
-            line.split()[1].removesuffix(":") for line in output.getvalue().splitlines()
-            if line.startswith("profile-moves ")]
-        for key, notice in zip((first_key, selected_key, last_key), notices, strict=True):
-            self.assertIn(f"next remove profile-moves {key}.", notice)
+        self.assertEqual(output.getvalue().splitlines()[-3:], notices)
+        first_key, selected_key, last_key = (line.rsplit(" ", 1)[-1].removesuffix(".") for line in notices)
+        self.assertEqual(len({first_key, selected_key, last_key}), 3)
         self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
         with next_moves.next_moves_lock():
             next_moves.write_next_moves((account,))
@@ -245,6 +243,31 @@ class NextMovesTests(unittest.TestCase):
         self.assertNotIn(earlier, stored)
         self.assertNotIn(invalid, stored)
         self.assertIn(later, stored)
+
+    def test_remote_next_list_shows_the_profile_warning_without_recording_a_notice(self) -> None:
+        path = next_moves.next_moves_file()
+        path.parent.mkdir(parents=True)
+        invalid = {"kind": "profile", "id": "invalid-profile"}
+        _ = path.write_text(json.dumps([invalid]), encoding="utf-8")
+
+        def remote(arguments: tuple[str, ...]) -> str:
+            with (patch.object(role_map, "is_role_map_host", return_value=True),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            self.assertEqual(errors.getvalue(), "")
+            return output.getvalue()
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=remote) as transport):
+            listed = next_moves.list_next_moves()
+        transport.assert_called_once_with(("next", "list"))
+        self.assertIn("next: set aside profile row ", listed)
+        self.assertIn("Remove it with next remove profile-moves ", listed)
+        self.assertFalse(path.with_suffix(".profile-notices").exists())
+        with redirect_stderr(io.StringIO()) as warning:
+            self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual(listed.splitlines()[-1], warning.getvalue().strip())
+        self.assertEqual(next_moves.list_next_moves(), listed)
 
     def test_duplicate_profile_rows_do_not_block_account_or_profile_moves(self) -> None:
         account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)

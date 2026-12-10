@@ -566,6 +566,10 @@ def _set_aside_profile_key(row: dict[str, object]) -> str:
     return sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
 
 
+def _set_aside_profile_notice(key: str) -> str:
+    return f"next: set aside profile row {key}. Remove it with next remove profile-moves {key}."
+
+
 def _warn_set_aside_profiles(rows: list[dict[str, object]]) -> None:
     folder = next_moves_file().with_suffix(".profile-notices")
     seen: Counter[str] = Counter()
@@ -578,8 +582,7 @@ def _warn_set_aside_profiles(rows: list[dict[str, object]]) -> None:
                 pass
         except OSError:
             continue
-        print(f"next: set aside profile row {key}. Remove it with next remove profile-moves {key}.",
-              file=sys.stderr)
+        print(_set_aside_profile_notice(key), file=sys.stderr)
 
 
 def read_next_move_log_text() -> str:
@@ -1056,10 +1059,10 @@ def _with_watch_state_notice(text: str, holds: dict[str, StartedHold] | WatchSta
 def list_next_moves() -> str:
     if role_map.is_role_map_host():
         queue = _read_next_move_queue()
-        _report_next_move_anomalies(queue)
+        _warn_unknown_groups(group for group in queue.unknown_groups if group != "profile-moves")
         rows = queue.unknown_groups.get("profile-moves", [])
         return "\n".join([render_next_moves(queue.entries),
-                          *(f"profile-moves {_set_aside_profile_key(row)}: set aside" for row in rows)])
+                          *(_set_aside_profile_notice(_set_aside_profile_key(row)) for row in rows)])
     try:
         return role_map.ssh_role_map(("next", "list")).rstrip("\n")
     except role_map.RemoteCommandRefused as error:
