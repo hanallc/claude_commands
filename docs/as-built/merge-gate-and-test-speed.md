@@ -1334,6 +1334,8 @@ The runner reuses the saved gate result unless the base or gate policy changed.
 It retains the merge lock across this reload.
 A resumed publication checks origin before it retries a push.
 An accepted push resumes at promotion or completion.
+A change review scan failure leaves completed checkpoints done and lets the next group claim proceed.
+The next scan for that branch adds the remaining review rows from merged history.
 A search limit resumes from the saved position when main and the base are the same.
 The group files its remaining intermittent and unexplained failures before it archives the completed record.
 The gate logs stay with the group evidence.

@@ -28,7 +28,7 @@ from scripts.production.investigation import ListDestination as ListDestination
 from scripts.production.production_doc import Refusal as CheckpointRefusal
 
 if TYPE_CHECKING:
-    from scripts.production import merge_group_record
+    from scripts.production import merge_bisect, merge_group_record
 
 HASH = re.compile(r"[0-9a-f]{7,40}")
 _ITEM_NUMBER = re.compile(r"L?([1-9][0-9]*)")
@@ -839,7 +839,7 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
     from scripts.production import merge_group_record
 
     with _reconciled() as (items, groups):
-        _release_item_holds(items, groups, retry_filing=retry_filing)
+        _release_finished_groups(items, groups, retry_filing=retry_filing)
         pending = _pending_bump()
         eligible: list[tuple[LineItem, BatchEntry]] = []
         returned: set[BatchCommit] = set()
@@ -1047,15 +1047,42 @@ def _file_final_receipts(group: merge_group_record.GroupRecord,
     return group
 
 
-def _release_item_holds(items: list[LineItem], groups: dict[str, merge_group_record.GroupRecord], *,
-                        retry_filing: RetryFiling | None = None) -> None:
-    from scripts.production import merge_group_record
+def _plan_after_deferred_review(group: merge_group_record.GroupRecord) -> merge_bisect.Plan | None:
+    """Find an older group that saved its completion receipts before the review scan."""
+    from scripts.production import merge_bisect, merge_group_record
+
+    plan = group.plan
+    if (group.step is not merge_group_record.Step.COMPLETING or group.counts.pending or group.hold is not None
+            or plan is None or not isinstance(action := merge_bisect.next_action(plan), merge_bisect.Publish)):
+        return None
+    members = group.members_for_run_rows(action.rows)
+    if not members or any(member.outcome is not merge_bisect.Outcome.MERGED or member.published_tip != group.tip
+                          or not member.completion_receipt for member in members):
+        return None
+    finished = merge_bisect.published(plan, action, group.tip)
+    if finished.stop is merge_bisect.Hold.DONE and not replace_record(group, plan=finished).missing_final_failure_items:
+        return finished
+    return None
+
+
+def _release_finished_groups(items: list[LineItem], groups: dict[str, merge_group_record.GroupRecord], *,
+                             retry_filing: RetryFiling | None = None) -> None:
+    from scripts.production import merge_bisect, merge_group_record
 
     running = land_runs.running_lands()
     for group_id, group in groups.items():
+        if group.step is merge_group_record.Step.DONE or _running(group, running):
+            continue
         hold = group.hold
-        if (group.step is merge_group_record.Step.DONE or hold is None or not hold.items
-                or hold.release is not merge_group_record.Release.ITEMS_CLOSED or _running(group, running)):
+        if (plan := _plan_after_deferred_review(group)) is not None and _retain_group_rows(items, group):
+            if any(member.outcome is merge_bisect.Outcome.HELD_WITH_ANCESTOR for member in group.members):
+                write_text_atomic(line_path(), json.dumps(items, indent=1) + "\n")
+            group = group.begin(merge_group_record.Step.DONE, plan=plan, upstream_commit=group.tip)
+            groups[group_id] = group.close()
+            print(f"change review: deferred — Group {group_id}. The next scan for this branch adds the remaining rows.",
+                  file=sys.stderr)
+            continue
+        if hold is None or not hold.items or hold.release is not merge_group_record.Release.ITEMS_CLOSED:
             continue
         group = groups[group_id] = _file_final_receipts(group, retry_filing)
         if group.missing_final_failure_items or not _retain_group_rows(items, group):
@@ -1078,7 +1105,7 @@ def release_group(group_id: str, *, refused: bool = False) -> None:
                 and group.counts.pending == group.counts.changes and _retain_group_rows(items, group)):
             group = group.close()
         groups[group_id] = group
-        _release_item_holds(items, groups)
+        _release_finished_groups(items, groups)
 
 
 def hold_group_descendant(group: merge_group_record.GroupRecord, member: BatchCommit, ancestor: str) -> None:
@@ -1156,7 +1183,7 @@ def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord]) -> mer
 def recover_group(*, retry_filing: RetryFiling | None = None) -> Claim | None:
     """Find interrupted work or a requested resume before the next claim."""
     with _reconciled() as (items, groups):
-        _release_item_holds(items, groups, retry_filing=retry_filing)
+        _release_finished_groups(items, groups, retry_filing=retry_filing)
         group = _recoverable_group(groups)
         return _saved_claim(group) if group is not None else None
 

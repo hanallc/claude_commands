@@ -1342,10 +1342,10 @@ class LandQueueTests(unittest.TestCase):
                 assert recovered is not None
                 self.assertEqual(recovered.group_id, group.group_id)
 
-    def test_claim_cannot_pass_an_interrupted_group(self) -> None:
+    def test_claim_cannot_pass_a_group_stopped_before_its_push(self) -> None:
         self._private_list()
         self._add_approved("first l1", "a" * 40)
-        first = self._claim()
+        first = self._claim().begin(merge_group_record.Step.PUSHING, tip="1" * 40)
         self._add_approved("later l1", "b" * 40)
         with land_queue.edited() as rows:
             rows[0]["claimed_by"] = ""
@@ -1359,6 +1359,35 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(rows["first l1"].get("claimed_by"), first.group_id)
         self.assertFalse(rows["later l1"].get("claimed_by"))
         self.assertEqual(self.run_line("recover-group"), (0, f"{first.group_id}\n", ""))
+
+    def test_claim_closes_an_older_group_waiting_for_review_publication(self) -> None:
+        self._private_list()
+        self._add_approved("first l1", "a" * 40)
+        base, tip = "1" * 40, "2" * 40
+        first = self._claim().begin(merge_group_record.Step.PLANNING, main_commit=base, base_commit=base)
+        command = merge_bisect.CommandId(".", ("checkpoint-test",))
+        plan = first.start_plan(merge_bisect.GateResult(tip, tip, (command,), {command: merge_bisect.PASSED}))
+        first = first.begin(merge_group_record.Step.COMPLETING, tip=tip, plan=plan)
+        first = first.set_outcome(first.members[0].row, merge_bisect.Outcome.MERGED, published_tip=tip,
+                                  completion_receipt=tip)
+        self._add_approved("later l1", "b" * 40)
+
+        status, output, error = self.run_line("claim-group")
+
+        self.assertEqual(status, 0, error)
+        later, = self._live_groups()
+        self.assertEqual(output, f"{later.group_id}\n")
+        self.assertEqual(error.splitlines(), [f"change review: deferred — Group {first.group_id}. "
+                                              + "The next scan for this branch adds the remaining rows."])
+        done = merge_group_record.load(first.group_id)
+        self.assertIs(done.step, merge_group_record.Step.DONE)
+        assert done.plan is not None
+        self.assertIs(done.plan.stop, merge_bisect.Hold.DONE)
+        self.assertEqual(done.upstream_commit, tip)
+        self.assertEqual(done.members, first.members)
+        self.assertEqual(self._rows()["later l1"].get("claimed_by"), later.group_id)
+        self.assertNotIn("first l1", self._rows())
+        self.assertEqual(self.run_line("recover-group"), (0, f"{later.group_id}\n", ""))
 
     def test_search_limit_keeps_its_rows_for_resume_group(self) -> None:
         self._private_list()

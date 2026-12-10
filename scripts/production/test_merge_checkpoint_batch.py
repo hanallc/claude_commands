@@ -1710,7 +1710,8 @@ if "--validate-only" in args:
 
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), green)
         self.assertEqual(self.git("rev-parse", "HEAD"), start)
-        result = self.invoke(["--production", "example", "--batch", str(batch)])
+        with patch.object(merge_checkpoint, "_exec_next_group_part"):
+            result = self.invoke(["--production", "example", "--batch", str(batch)])
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
@@ -2436,6 +2437,33 @@ class GroupBatchFixture(MergeCheckpointFixture):
 
 @final
 class MergeGroupBatchTests(GroupBatchFixture):
+    def test_next_group_publishes_rows_after_a_review_scan_failure(self) -> None:
+        alpha = self.row("alpha", 1)
+        with (self.gate(lambda _: self.red()),
+              patch.object(merge_checkpoint, "_run_review_publisher",
+                           return_value="publication exceeded its 120-second deadline") as publisher):
+            first = self.batch(alpha)
+
+        self.assertEqual(first.returncode, 0, self.last_batch_output)
+        publisher.assert_called_once()
+        notices = [line for line in first.stdout.splitlines() if line.startswith("change review: deferred")]
+        self.assertEqual(notices, [f"change review: deferred — {self.review}: publication exceeded its 120-second deadline. "
+                                   + "The next scan for this branch adds the remaining rows."])
+        done = self.group()
+        self.assertIs(done.step, merge_group_record.Step.DONE)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED)
+        self.assertEqual(done.members[0].published_tip, self.origin_tip())
+        self.assertNotIn("Change alpha", [row["Change"] for row in change_review.pending(self.review)])
+        beta = self.row("beta", 2)
+
+        with self.gate(lambda _: self.red()):
+            second = self.batch(beta)
+
+        self.assertEqual(second.returncode, 0, self.last_batch_output)
+        self.assertNotEqual(done.members[0].published_tip, self.origin_tip())
+        self.assertCountEqual([row["Change"] for row in change_review.pending(self.review)], ["Change alpha", "Change beta"])
+        self.assert_group_entries(alpha, beta)
+
     def test_pre_group_resume_refuses_to_run_without_a_claim(self) -> None:
         alpha = self.row("alpha", 1)
         line = shlex.join((alpha.unit, "2", alpha.commit, "--started", STARTED, "--review-trial", TRIAL,
