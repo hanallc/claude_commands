@@ -3418,7 +3418,7 @@ def _require_legacy_exclusion(checkout: BatchGateRun, tip: str) -> None:
 
 def _record_batch_stops(rows: tuple[BatchStopNotice, ...], stop: checkpoint_gate.Stop,
                         group_id: str) -> tuple[BatchStopNotice, ...]:
-    """Save stop results under the lock that protects merge results."""
+    """Save stop results without replacing completed results."""
     path = land_runs.results_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path.with_name(path.name + ".lock")):
@@ -3431,7 +3431,11 @@ def _record_batch_stops(rows: tuple[BatchStopNotice, ...], stop: checkpoint_gate
             last = results.get(request.commit)
             if last is not None:
                 state = last.get("state")
-                if (last.get("landed") is True or state in ("returned", "dropped")
+                if last.get("landed") is True and (stop.state == "stopped" or (
+                        last.get("production"), last.get("unit"), last.get("phase")) == (
+                        request.production.name, request.unit.name, request.phase)):
+                    continue
+                if stop.state == "stopped" and (state in ("returned", "dropped")
                         or group_id and last.get("group_id") == group_id and state != "stopped"):
                     continue
             result: land_runs.LandResult = {
@@ -3458,7 +3462,8 @@ def finish_batch_stop(stop: checkpoint_gate.Stop, notices: Iterable[BatchStopNot
     rows = tuple(notices)
     checkpoint_gate.report(stop.step, stop.state, stop.detail.replace("\n", "; "))
     record_errors: list[str] = []
-    if record_results and stop.state == "stopped" and rows:
+    protect_results = bool(group_id) or stop.state == "stopped"
+    if record_results and protect_results and rows:
         try:
             rows = _record_batch_stops(rows, stop, group_id)
         except (OSError, UnicodeDecodeError) as error:
@@ -3466,7 +3471,7 @@ def finish_batch_stop(stop: checkpoint_gate.Stop, notices: Iterable[BatchStopNot
     for request, _, message in rows:
         print(f"send {request.unit.name}: {message}", flush=True)
 
-    if record_results and stop.state != "stopped":
+    if record_results and not protect_results:
         for request, detail, _ in rows:
             if error := land_result_error(request, landed=False, step=stop.step, state=stop.state, detail=detail,
                                          group_id=group_id):

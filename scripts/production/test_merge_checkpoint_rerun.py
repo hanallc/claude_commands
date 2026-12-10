@@ -202,8 +202,8 @@ with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.e
 
     @process_boundary
     def test_interrupted_batch_push_recovers_validation_evidence(self) -> None:
-        for interruption in ("unpublished shared file", "published before validator exit", "before beta merge",
-                             "beta already published", "showrunner has a local edit"):
+        for interruption in ("beta already published", "unpublished shared file", "published before validator exit",
+                             "before beta merge", "showrunner has a local edit"):
             with self.subTest(interruption=interruption):
                 shutil.rmtree(self.root)
                 _ = shutil.copytree(self.fixture_snapshot, self.root)
@@ -247,15 +247,17 @@ with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.e
                 batch = self.root / "batch.txt"
                 lines = [shlex.join(item) for item in batch_items.values()]
                 _ = batch.write_text("\n".join(lines) + "\n")
-                group_tests.seed_legacy_batch(self, lines)
+                with patch.dict("os.environ", self.env):
+                    for unit, invocation in zip(batch_items, lines, strict=True):
+                        land_queue.add(f"{unit} 2", invocation=invocation, destination="example",
+                                       branch="production", policy="all", approved_by="fixture-producer")
 
                 merged_marker = self.state / "rerun-merged-alpha"
                 merge_wrapper = ""
                 if partial:
                     real_git = shutil.which("git")
                     assert real_git is not None
-                    # A shell wrapper: each git call of the checkpoint passes through it, and sh starts fast.
-                    # After the alpha merge, the first run is killed; the rerun only writes the marker.
+                    # Kill the first run after the alpha merge. Record the merge on recovery.
                     git, checkout, merged = (shlex.quote(word) for word in (real_git, str(self.gate_checkout), alpha))
                     merge_wrapper = f"""#!/bin/sh
 eval "last=\\${{$#}}"
@@ -278,16 +280,11 @@ exec {git} "$@"
                 formatter_edit = "operator edit\n"
                 self.executable(self.bin / "validate_and_push.sh", STUB + f"""
 import signal
-import subprocess
 first_attempt = state / "first-push-attempt"
+if {published!r}:
+    raise SystemExit(0)
 if not {partial!r} and not first_attempt.is_file():
     first_attempt.touch()
-    if {published!r}:
-        print("=== STEP: direct push to production ===", flush=True)
-        subprocess.run(["git", "push", "origin", "HEAD:refs/heads/production"],
-                       check=True, timeout=TEST_HANG_GUARD_SECS)
-        print("publication finished", flush=True)
-        print({cause!r}, file=sys.stderr, flush=True)
     os.kill(os.getppid(), signal.SIGKILL)
 else:
     if {showrunner_is_edited!r}:
@@ -298,6 +295,18 @@ else:
     print("!!! VALIDATION FAILED at step: taplo !!!", flush=True)
 raise SystemExit(1)
 """)
+                if published:
+                    event_stub = STUB.split('if name == "ssh":', 1)[0]
+                    self.executable(self.root / "home-stubs/push_direct.sh", event_stub + f"""
+import signal
+import subprocess
+assert args[0] == "--publish-only"
+subprocess.run(["git", "push", "origin", args[1] + ":refs/heads/production"],
+               check=True, timeout=TEST_HANG_GUARD_SECS)
+print("publication finished", flush=True)
+print({cause!r}, file=sys.stderr, flush=True)
+os.kill(os.getppid(), signal.SIGKILL)
+""")
                 args = ["--production", "example", "--batch", str(batch)]
                 interrupted = self.invoke(args)
                 self.assertEqual(interrupted.returncode, -signal.SIGKILL, interrupted.stdout + interrupted.stderr)
@@ -305,64 +314,73 @@ raise SystemExit(1)
                 self.assertEqual(self.git("rev-parse", "HEAD^2", cwd=self.gate_checkout), alpha if partial else beta)
                 self.assertEqual(self.git("rev-parse", "HEAD"), start)
                 self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), combined if published else start)
-                batch_record = Path(self.git("rev-parse", "--path-format=absolute", "--git-path",
-                                             "checkpoint-batches/production"))
-                if partial:
-                    self.assertIn(beta, batch_record.read_text())
-                elif showrunner_is_edited:
-                    self.assertIn(f"green\t{combined}\n", batch_record.read_text())
                 with patch.dict("os.environ", self.env):
+                    claim = land_queue.recover_group()
+                    assert claim is not None
+                    saved = merge_group_record.load(claim.group_id)
                     results_before = land_runs.last_results()
+                self.assertEqual([member.row.commit for member in saved.members], [alpha, beta])
                 if partial:
-                    # The rerun runs in the test process, so the wrapper records the merge and kills nothing.
+                    self.assertIs(saved.step, merge_group_record.Step.GATING)
+                    self.assertEqual(saved.evidence, ())
+                else:
+                    self.assertIs(saved.step, merge_group_record.Step.PUSHING if published
+                                  else merge_group_record.Step.ADDING_ENTRIES)
+                    (evidence,) = saved.evidence
+                    self.assertTrue(evidence.result.green)
+                    self.assertEqual(evidence.commit, combined)
+                gate_attempts = len(self.events("checkpoint-test"))
+                if partial:
                     self.executable(self.bin / "git", merge_wrapper.replace("__ON_MERGE__", ": > " + shlex.quote(str(merged_marker))))
-                result = invoke_checkpoint(args, self.env, self.checkout, self.root)
+                resumed_args = ["--production", claim.destination, "--batch", str(claim.batch)]
+                result = invoke_checkpoint(resumed_args, self.env, self.checkout, self.root)
+                with patch.dict("os.environ", self.env):
+                    recovered = merge_group_record.load(claim.group_id)
+                    results_after = land_runs.last_results()
                 if partial:
-                    # No test run ended green on the interrupted tip, so the rerun merges alpha again.
                     self.assertTrue(merged_marker.exists())
-                    self.assertIn("batch: restart — no test run ended green on", result.stdout)
-                push_log = self.state / f"merge_{alpha[:7]}_push.log"
+                    self.assertEqual(len(self.events("checkpoint-test")), gate_attempts + 1)
+                    self.assertTrue(recovered.evidence[0].result.green)
+                else:
+                    self.assertEqual(len(self.events("checkpoint-test")), gate_attempts)
+                    self.assertEqual(recovered.ledger, saved.ledger)
+                log_folder = Path(self.env["GATE_STATE_DIR"]) / "groups" / "logs" / claim.group_id
+                push_logs = tuple(log_folder.glob(f"merge_{alpha[:7]}_push.log"))
+                self.assertEqual(len(push_logs), 1, result.stdout + result.stderr)
+                push_log, = push_logs
                 if published:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(len(self.events("validate_and_push.sh")), 1)
+                    self.assertEqual(len(self.events("push_direct.sh")), 1)
                     self.assertIn(f"publication finished\n{cause}\n", push_log.read_text())
+                    self.assertIs(recovered.step, merge_group_record.Step.DONE)
+                    self.assertEqual([member.published_tip for member in recovered.members], [combined, combined])
+                    self.assertTrue(all(results_after[commit]["landed"] for commit in (alpha, beta)))
                 else:
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertEqual(len(self.events("validate_and_push.sh")), 1 if partial else 2)
                     self.assertIn(f"error: invalid TOML — log {push_log}", result.stdout)
                     notices = [line for line in result.stdout.splitlines() if line.startswith("send ")]
+                    self.assertEqual([line.split(":", 1)[0] for line in notices],
+                                     ["send alpha"] if beta_already_published else ["send alpha", "send beta"])
+                    self.assertTrue(all(f"error: invalid TOML — log {push_log}" in line for line in notices))
                     if beta_already_published:
-                        # The restart leaves the published beta merge; it resumes before alpha merges again.
-                        self.assertEqual(notices, [
-                            f"send beta: phase 2 merged and pushed as {start}; continue with the next step",
-                            f"send alpha: repair the push failure in {path} and send a new checkpoint",
-                        ])
-                        with patch.dict("os.environ", self.env):
-                            beta_land = land_runs.last_results()[beta]
                         self.assertTrue(results_before[beta]["landed"])
-                        self.assertEqual({**beta_land, "time": ""}, {**results_before[beta], "time": ""})
-                        self.assertFalse(batch_record.exists())
-                        self.assertEqual(self.git("rev-parse", "HEAD"), start)
-                    elif partial:
-                        self.assertEqual(notices, [
-                            f"send alpha: repair the push failure in {path} and send a new checkpoint",
-                            "send beta: nothing was pushed; the push failed in alpha's change; "
-                            + "send this checkpoint again after that repair",
-                        ])
-                        with patch.dict("os.environ", self.env):
-                            beta_land = land_runs.last_results()[beta]
+                        self.assertEqual(results_after[beta], results_before[beta])
+                    else:
+                        beta_land = results_after[beta]
                         self.assertEqual((beta_land["unit"], beta_land["landed"], beta_land["step"], beta_land["state"]),
                                          ("beta", False, "push", "failed"))
-                        self.assertFalse(batch_record.exists())
-                        self.assertEqual(self.git("rev-parse", "HEAD"), start)
-                    else:
-                        self.assertEqual(notices, [f"send {unit}: the showrunner will inspect the failed command"
-                                                   for unit in ("alpha", "beta")])
+                        self.assertEqual(beta_land.get("group_id"), claim.group_id)
+                    alpha_land = results_after[alpha]
+                    self.assertEqual((alpha_land["unit"], alpha_land["landed"], alpha_land["step"], alpha_land["state"]),
+                                     ("alpha", False, "push", "failed"))
+                    self.assertEqual(alpha_land.get("group_id"), claim.group_id)
+                    self.assertIs(recovered.step, merge_group_record.Step.ADDING_ENTRIES)
+                    self.assertEqual(self.git("rev-parse", "HEAD"), start)
                     if showrunner_is_edited:
                         self.assertEqual((self.checkout / path).read_text(), formatter_edit)
-                        self.assertEqual(self.git("rev-parse", "HEAD"), start)
                         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), combined)
-                        self.assertFalse(batch_record.exists())
                     self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
 
     def test_review_rows_written_before_receipt_are_not_duplicated(self) -> None:
@@ -550,6 +568,15 @@ with patch.object(change_review, "publication_changes", side_effect=staff.StaffU
 
 @final
 class MergeGroupRerunTests(group_tests.GroupBatchFixture):
+    def _resume_batch(self, *rows: group_tests.GroupRow) -> subprocess.CompletedProcess[str]:
+        commits = {row.commit for row in rows}
+        path = self.root / "resumed-batch.txt"
+        lines = [member.line for member in self.group().members if not commits or member.row.commit in commits]
+        _ = path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        result = self.invoke(["--production", "example", "--batch", str(path)])
+        self.last_batch_output = result.stdout + result.stderr
+        return result
+
     def _three_rows(self) -> tuple[group_tests.GroupRow, group_tests.GroupRow, group_tests.GroupRow]:
         return self.row("alpha", 1), self.row("beta", 2), self.row("delta", 3)
 
@@ -861,8 +888,7 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
             assert plan is not None
             decision, = (row for row in merge_bisect.results(plan).rows if plan.row_commits[row.row] == beta.commit)
             self.assertIs(decision.outcome, merge_bisect.Outcome.HELD_WITH_ANCESTOR)
-            descendant = group.members[0].row
-            self.assertEqual(descendant.commit, beta.commit)
+            descendant, = (member.row for member in group.members if member.row.commit == beta.commit)
             land_queue._add_holds(("beta 2",), (blocker,))  # pyright: ignore[reportPrivateUsage]
             _ = group.set_outcome(descendant, decision.outcome)
             raise Killed()
@@ -877,7 +903,7 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
             self.outcomes(alpha=merge_bisect.Outcome.PENDING, beta=merge_bisect.Outcome.HELD_WITH_ANCESTOR)
             self.assertEqual(self.group().returns, ())
             _ = self.push_main_change(fixed, "Repair the ancestor's failing test.\n")
-            result = self.batch(beta, alpha)
+            result = self._resume_batch()
 
         self.assertEqual(result.returncode, 0, self.last_batch_output)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
@@ -979,10 +1005,11 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
                         entries = self.entries()
                         production_tip = self.origin_tip("production")
                         main_tip = self.origin_tip()
-                        result = self.batch(*rows)
+                        result = self._resume_batch()
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertEqual(self.group().group_id, interrupted.group_id)
-                    self.assertTrue(entries <= self.entries())
+                    recovered_entries = self.entries()
+                    self.assertTrue(entries <= recovered_entries, (entries, recovered_entries, self.last_batch_output))
                     for tip in (production_tip, main_tip):
                         self.assertEqual(self.git("merge-base", tip, self.origin_tip()), tip)
                     self._check_completed(rows)
@@ -1121,7 +1148,7 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
             (validation_tip,) = validation_tips
             new_main = self.push_main_change(moved, "Advance main.\n")
             previous_calls = len(self.gates)
-            _ = self.batch(alpha, beta)
+            _ = self._resume_batch()
 
         recovered = self.group()
         self.assertEqual(recovered.group_id, interrupted.group_id)
@@ -1167,10 +1194,13 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
             with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
                 rows = land_queue.read_items()
             assert not isinstance(rows, land_queue.NoLine)
-            (row,) = rows
+            row, approved = rows
+            self.assertEqual(row["label"], "queued batch")
+            self.assertEqual(approved["commits"], [beta.commit])
+            self.assertEqual(approved.get("claimed_by"), interrupted.group_id)
             self.assertEqual(land_queue.batch_commits(row["batch"]), (land_queue.BatchCommit("beta", "2", beta.commit),))
             previous_calls = len(self.gates)
-            result = self.batch(beta)
+            result = self._resume_batch(beta)
 
         self.assertEqual(result.returncode, 1, self.last_batch_output)
         recovered = self.group()
@@ -1197,7 +1227,7 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
         self.assertEqual(one_entry[0], rows[0].item)
         interrupted = self.group()
         with self.gate(self._verdict):
-            result = self.batch(*rows)
+            result = self._resume_batch()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         group = self.group()
         self.assertEqual(group.group_id, interrupted.group_id)
@@ -1215,7 +1245,7 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
             self.assertNotEqual(published, self.start)
             self.assertEqual(self.origin_tip(), self.start)
             recorded = self.group()
-            result = self.batch(*rows)
+            result = self._resume_batch()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(self.group().group_id, recorded.group_id)
         self.assertEqual(self.group().members[0].published_tip, published)
