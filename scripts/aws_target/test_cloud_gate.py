@@ -2495,8 +2495,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                       mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(80, 2.0)),
                       mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=cloud_gate.GateStartupUnmeasured())):
                     outcome = worker.execute(folder, request, self.deployment)
-                error = subprocess.TimeoutExpired('fixture pack upload', timeout)
-                self.assertEqual(outcome, {'status': 'fallback', 'reason': str(error)})
+                self.assertEqual(outcome['status'], 'fallback')
+                self.assertIn("Command 'fixture pack upload' timed out", ledger.text(outcome, 'reason'))
                 self.assertEqual(self.now, start + wait_s + timeout)
                 self.assertEqual(timeouts[f'source/{attempt}.pack'], timeout)
                 self.assertEqual(timeouts[f'requests/{attempt}.json'], 30)
