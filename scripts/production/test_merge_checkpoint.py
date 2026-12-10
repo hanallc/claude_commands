@@ -299,7 +299,11 @@ class MergeCheckpointTests(MergeCheckpointFixture):
 
     def test_a_queued_row_must_name_its_list_item_before_the_claim(self) -> None:
         fixture_list_items(self.env, 2467)
-        plain = self.checkpoint(subject="plain work")
+        self.write(self.unit, "src/plain.txt", "plain work\n")
+        _ = self.git("add", "src/plain.txt", cwd=self.unit)
+        _ = self.git("commit", "-m", "plain work", cwd=self.unit, fixture_trailer=False)
+        plain = self.git("rev-parse", "HEAD", cwd=self.unit)
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
         line = shlex.join(("alpha", "2", plain, "--started", STARTED, "--review-trial", TRIAL,
                            "--delivers", "Delivers plain work."))
         with mock.patch.dict(os.environ, self.env, clear=True):
