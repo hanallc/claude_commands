@@ -142,7 +142,9 @@ class CodexForegroundCase(NamedTuple):
 
 
 @contextmanager
-def codex_foreground_cases(folder: Path, *, proc_has_codex_arguments: bool) -> Generator[tuple[CodexForegroundCase, ...]]:
+def codex_foreground_cases(
+    folder: Path, *, proc_has_codex_arguments: bool = False,
+) -> Generator[tuple[CodexForegroundCase, ...]]:
     """Supply foreground observations and private parent reads."""
     codex = {"pid": 456, "name": "codex", "argv": ["codex"], "cwd": str(folder)}
     claude = {"pid": 457, "name": "claude", "argv": ["claude"], "cwd": str(folder)}
