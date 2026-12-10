@@ -187,9 +187,9 @@ class MergeGateTypesTests(GateSuitesFixture):
                           mock.patch.object(showrunners, "tell", return_value=notice_result) as notice,
                           mock.patch.object(gate, "send_nightly_red", return_value=True) as push):
                         if case == "test red":
-                            result = self.run_nightly(production=owner.name)
+                            result = self.run_nightly(production=owner.name, branch=TYPE_CHECK_BRANCH)
                         else:
-                            result = self.run_types_only(branch="main", production=owner.name, report=True)
+                            result = self.run_types_only(branch=TYPE_CHECK_BRANCH, production=owner.name, report=True)
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     first, second = deliver.call_args_list
                     self.assertEqual(first.args[0], f"session:{expected_author.current_session}")
