@@ -3801,7 +3801,6 @@ def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _N
 def group_family(group: ClaudeGroup) -> refusals.ModelFamily | refusals.UnknownFamily:
     """Read the group's model family from the staff model setting in the model registry.
 
-    Producers use producer_defaults.model; showrunners and unit directors use [production.claude].
     An unreadable setting gives an unknown family.
     """
     families = group_model_families(group)
@@ -3824,7 +3823,7 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
         if section != "roles" or not key.startswith(role + ".") or not key.endswith(".model"):
             continue
         try:
-            profile = models_registry.parse_role_profile(value)
+            profile = models_registry.parse_role_profiles(value)[0]
         except ValueError:
             families.add(refusals.UNKNOWN_FAMILY)
         else:
@@ -8197,7 +8196,6 @@ class DiagnosticStream(io.StringIO):
 
 class LaunchWarningKind(Enum):
     ROW_PANE_STARTING = (r"herdr (?P<location>[^:\s]+:\S+): pane is starting", "pane is starting")
-    CODEX_PANE_STARTING = (r"herdr (?P<location>pid [0-9]+): pane is starting", "pane is starting")
     ROW_PANE_EVIDENCE_UNKNOWN = (
         r"herdr (?P<location>[^:\s]+:\S*) tab \S*: pane evidence is unknown: .*; row placement retained",
         "pane evidence is unknown; row placement retained",
@@ -8212,7 +8210,7 @@ class LaunchWarningKind(Enum):
         self.message = message
 
     def example(self, location: str) -> str:
-        if re.fullmatch(r"(?:[A-Za-z0-9_.-]+:w[0-9]+:p[A-Za-z0-9]+|pid [0-9]+)", location):
+        if re.fullmatch(r"[A-Za-z0-9_.-]+:w[0-9]+:p[A-Za-z0-9]+", location):
             return f"herdr {location}: {self.message}"
         return self.message
 
@@ -8341,6 +8339,9 @@ def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
         if not isinstance(warnings, dict):
             raise ValueError("expected launch warnings for the day")
         for name, value in cast(dict[str, object], warnings).items():
+            if name == "CODEX_PANE_STARTING":
+                sanitized = True
+                continue
             kind = LaunchWarningKind[name]
             if not isinstance(value, dict):
                 raise ValueError("expected a launch warning observation")

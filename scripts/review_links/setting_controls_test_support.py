@@ -11,12 +11,14 @@ from scripts.review_links import setting_controls
 
 
 MODEL_CONFIG_FIXTURE = """[roles]
-producer.model=claude:fable:medium
-showrunner.model=claude:opus:high
-unit.model=claude:opus:medium
-unit.compact_window=283800
-designer.model=codex:astra:xhigh
-reviewer.model=codex:astra:xhigh
+producer=claude:fable:medium
+showrunner=claude:opus:high
+unit=claude:opus:medium
+designer=codex:astra:xhigh
+design_reviewer=codex:astra:xhigh
+
+[compact_windows]
+unit=283800
 
 [claude.agents]
 fable=medium,high

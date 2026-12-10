@@ -16,6 +16,7 @@ from scripts.accounts import accounts, moves, role_map, session_state
 from scripts.agents import member_launch, remote, restart, stop_resume
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib import session_folder
+from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff, worker_admission
 from scripts.review_links import accounts_page
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE
@@ -42,9 +43,9 @@ class RoleFamilyPilotTests(unittest.TestCase):
         self.staff_file = self.root / "staff.json"
         self.registry = config / "models.conf"
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1"), "codex2")
-        _ = self.registry.write_text(
-            MODEL_CONFIG_FIXTURE.replace("reviewer.model=codex:astra:xhigh", "reviewer.model=claude:sonnet:medium")
-            + "\n[roles]\nworker.review.model=codex:sol:high\n", encoding="utf-8")
+        _ = write_registry(self.registry, {"roles": {
+            "design_reviewer": "claude:sonnet:medium", "worker.review": "codex:sol:high",
+        }}, base_text=MODEL_CONFIG_FIXTURE)
         _ = (config / "cli.conf").write_text("family=codex\n", encoding="utf-8")
         _ = (config / "review_links.conf").write_text("""# range: 1..60
 page_refresh_seconds=15
@@ -149,8 +150,7 @@ status.accounts.age_limit_seconds=45
         self.assertIn(f'id="model-count-{model}-{effort}-{role}" tabindex="0" aria-label="1: {member.name}"', page)
 
     def test_codex_unit_uses_workers_pool_and_appears_under_units(self) -> None:
-        _ = self.registry.write_text(
-            self.registry.read_text().replace("unit.model=claude:opus:medium", "unit.model=codex:astra:xhigh"))
+        _ = write_registry(self.registry, {"roles": {"unit": "codex:astra:xhigh"}}, update=True)
         launch = member_launch.configured_launch(self.unit.id)
         self.assertEqual((launch.account.label, launch.model, launch.effort), ("codex2", "gpt-6.2-astra", "xhigh"))
         self.assertEqual(launch.arguments(), ["--model", "gpt-6.2-astra", "-c", 'model_reasoning_effort="xhigh"'])

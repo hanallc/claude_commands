@@ -249,6 +249,21 @@ WAIT_MEMORY_LABELS = ("Queue cap", "− Builds", "− Build reserved", "− Earl
 
 
 class MemoryHoverTests(unittest.TestCase):
+    def merge_step_tooltip(self, **group: object) -> list[object]:
+        row = {"key": "merge-step", "kind": "mac-build", "machine": "mac", "name": "fixture: test all",
+               "unit": "fixture", "repository": "hana", "used": 1.5, "started_at": 100, "read_at": 190,
+               "stage": {"kind": "MacBuilding"}, "merge_group": {"id": "g-fixture", "changes": 5, **group}}
+        return cast(list[object], self.page_expression(
+            "tooltipRows('row:merge-step', data).map(field => field.value)", {"read_at": 200, "walk": [row]}))
+
+    def test_step_tooltip_shows_the_merge_group_size(self) -> None:
+        fields = self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0)
+        self.assertIn("Merge group of 5 changes", fields)
+
+    def test_step_tooltip_shows_the_bisect_size_and_outcomes(self) -> None:
+        fields = self.merge_step_tooltip(subset="g-fixture/s4", round=3, active=2, merged=1, sent_back=1)
+        self.assertIn("Bisecting 2 of 5 changes: 1 merged, 1 sent back", fields)
+
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
         wait = limits_view.WaitGroup(limits_view.WaitWords("1 run waits for space.", "{count} runs wait for space."),
                                      ["Test <one>", "Test two"])

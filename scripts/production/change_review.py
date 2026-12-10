@@ -59,6 +59,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.console_text import check as console_text
+from scripts.notify.review import ConsoleDraft
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic  # noqa: E402
 from scripts.lib import build_folders, conf, main_push_lock, unit_runs  # noqa: E402
@@ -6259,16 +6260,37 @@ def _list(options: CommandLine) -> Path:
     return Path(options.list).expanduser() if options.list else production_list(options.production)
 
 
-def _visible(options: CommandLine, key: review.QuestionKey) -> Visible:
-    """The change, how to try it and what the user sees, from --change, --check and --see."""
-    change = _words("change", options.change)
-    for name, value in (("check", options.check), ("see", options.see)):
+def _visible_fields(change: str, check: str, see: str) -> Visible:
+    change = _words("change", change)
+    for name, value in (("check", check), ("see", see)):
         if not value.strip():
             _ = _words(name, value)
-    item = Visible(change, options.check.strip(), options.see.strip())
+    return Visible(change, check.strip(), see.strip())
+
+
+def _visible_draft(item: Visible) -> ConsoleDraft:
+    return ConsoleDraft(f"## {item.change}\n\n{item.check}\n\nYou see: {item.see}", item.change)
+
+
+def _prepare_change_rewrite(draft: ConsoleDraft) -> ConsoleDraft:
+    heading, heading_break, body = draft.text.partition("\n\n")
+    steps, result_label, result = body.partition("\n\nYou see: ")
+    if (not heading_break or not result_label or "\n\nYou see: " in result
+            or not heading.startswith("## ") or heading[3:].strip() != draft.title.strip()):
+        raise ValueError("The rewrite needs a change, check steps, and a result.")
     try:
-        console_text.require(f"## {item.change}\n\n{item.check}\n\nYou see: {item.see}", "change",
-                             identity=key, title=item.change, refusal=ChangeReviewError)
+        return _visible_draft(_visible_fields(draft.title, steps, result))
+    except ChangeReviewError as error:
+        raise ValueError(str(error)) from error
+
+
+def _visible(options: CommandLine, key: review.QuestionKey) -> Visible:
+    """Read the change, check steps, and result from the command line."""
+    item = _visible_fields(options.change, options.check, options.see)
+    draft = _visible_draft(item)
+    try:
+        console_text.require(draft.text, "change", identity=key, title=draft.title,
+                             refusal=ChangeReviewError, prepare_rewrite=_prepare_change_rewrite)
     except ChangeReviewError as error:
         if not options.request_id:
             raise
