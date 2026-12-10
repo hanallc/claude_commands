@@ -805,91 +805,116 @@ def _list_owns_review_actions(item: Investigation) -> bool:
     return saved(f"investigation/{item.owner}/{item.id}", item.submission_scope)
 
 
-def mark_read(owner: staff.StaffId, identity: str, words: str = "", *,
-              check: Callable[[], object] | None = None) -> Investigation:
-    """Mark an answer read once; accept an exact repeat without writing."""
-    store = _store(owner)
-    with store.locked(check=check):
-        path = _record_path(store, identity)
-        item = _load(store, identity, path)
-        _require_no_list_move(item)
-        if item.state == InvestigationState.READ:
-            return item
-        if _list_owns_review_actions(item):
-            raise InvestigationError("Open the report on the List.")
-        if item.state != InvestigationState.ANSWER_READY:
-            raise InvestigationError(f"{identity}: cannot read an investigation in state {item.state}")
-        item = replace(item, state=InvestigationState.READ, read=_now(),
-                       log=(*item.log, ReviewLog(datetime.now(timezone.utc), "nate", "Marked read"+(': '+words if words else ''))))
-        _ = _save(store, item, path)
-        return item
+class InvestigationReviewChanged(InvestigationError):
+    """The selected Investigation changed after Review opened."""
+
+
+@dataclass(frozen=True)
+class InvestigationReviewCopy:
+    """The path and identity of the Investigation shown in Studio."""
+
+    path: Path
+    shown: Investigation
+
+
+class InvestigationPathSelection(Enum):
+    BY_ID = "Read the Investigation with this owner and ID."
 
 
 def review_action(owner: staff.StaffId, identity: str, action: str, words: str, *,
+                  path: InvestigationReviewCopy | InvestigationPathSelection = InvestigationPathSelection.BY_ID,
                   new_reply_proof: reply_tokens.ReplyTokenProof | reply_tokens.MintReplyProof = reply_tokens.MINT_REPLY_PROOF,
-                  check: Callable[[], object] | None = None) -> Investigation:
-    """Record feedback or a question and keep each previous answer in the log."""
-    if not words.strip():
+                  check: Callable[[], object] | None = None, feedback_key: str = "") -> Investigation:
+    """Record a Review action at the selected Investigation path."""
+    return _write_review_action(owner, identity, action, words, path=path, new_reply_proof=new_reply_proof,
+                                check=check, feedback_key=feedback_key)
+
+
+@dataclass(frozen=True)
+class WaitingInvestigationReview:
+    """The Investigation must still wait for the same reply."""
+
+    shown: Investigation
+
+
+def _write_review_action(owner: staff.StaffId, identity: str, action: str, words: str, *,
+                         path: InvestigationReviewCopy | InvestigationPathSelection | WaitingInvestigationReview,
+                         new_reply_proof: reply_tokens.ReplyTokenProof | reply_tokens.MintReplyProof,
+                         check: Callable[[], object] | None, feedback_key: str = "") -> Investigation:
+    check_wait = isinstance(path, WaitingInvestigationReview)
+    if action not in ("read", "log") and not check_wait and not words.strip():
         raise InvestigationError("enter your words")
     store = _store(owner)
     with store.locked(check=check):
-        path = _record_path(store, identity)
-        item = _load(store, identity, path)
+        exact = isinstance(path, InvestigationReviewCopy)
+        target = path.path if exact else _record_path(store, identity)
+        if exact and review_owner(target) != owner:
+            raise InvestigationReviewChanged("The selected investigation changed.")
+        item = _load(store, identity, target)
+        if exact:
+            shown = path.shown
+            if (item.id != shown.id or item.owner != shown.owner or item.filed != shown.filed
+                    or item.submission != shown.submission or item.state != shown.state):
+                raise InvestigationReviewChanged("The selected investigation changed.")
+        waiting = item.state == InvestigationState.OPEN
+        _require_no_list_move(item)
+        if action == "read" and item.state == InvestigationState.READ and not exact and not check_wait:
+            return item
         if _list_owns_review_actions(item):
             raise InvestigationError("Open the report on the List.")
-        replace_wait = (item.state == InvestigationState.OPEN and action == 'question'
-                        and isinstance(new_reply_proof, reply_tokens.ReplyTokenProof)
-                        and isinstance(item.submission, new_item_dialog.ReviewSubmission))
-        if item.state != InvestigationState.ANSWER_READY and not replace_wait:
-            raise InvestigationError(f"{identity}: the answer is no longer ready")
-        words_before = 'Answer: '+item.answer
-        if item.answer and not any(entry.words == words_before for entry in item.log):
-            previous = ReviewLog(datetime.fromisoformat(item.answered), str(owner), words_before)
-            item = replace(item, log=tuple(sorted((*item.log, previous), key=lambda entry: entry.time)))
-        event = ReviewLog(datetime.now(timezone.utc), 'nate', ('feedback sent' if action == 'feedback' else action)+': '+words)
-        if action == 'question':
+        if check_wait and (item.submission != path.shown.submission or not waiting):
+            raise InvestigationReviewChanged("The selected investigation changed.")
+
+        scoped = isinstance(new_reply_proof, reply_tokens.ReplyTokenProof)
+        if action != "log" and not exact and not check_wait and item.state != InvestigationState.ANSWER_READY:
+            if action == "read":
+                raise InvestigationError(f"{identity}: cannot read an investigation in state {item.state}")
+            if not (waiting and action == "question" and scoped
+                    and isinstance(item.submission, new_item_dialog.ReviewSubmission)):
+                raise InvestigationError(f"{identity}: the answer is no longer ready")
+
+        local_time = waiting and not scoped and action != "log"
+        now = datetime.now(user_zone() if local_time else timezone.utc)
+        log = item.log
+        if not waiting and action not in ("read", "log") and item.answer:
+            answer = "Answer: " + item.answer
+            if not any(entry.words == answer for entry in log):
+                previous = ReviewLog(datetime.fromisoformat(item.answered), str(owner), answer)
+                log = tuple(sorted((*log, previous), key=lambda entry: entry.time))
+        label = {"read": "Marked read", "feedback": "feedback sent"}.get(action, action)
+        event = words if action == "log" else label + (": " + words if words else "")
+        entry = ReviewLog(now, "nate", event, feedback_request_id=feedback_key)
+        log = (review_events.append(log, entry) if action == "log" or local_time and not feedback_key
+               else (*log, entry))
+        updated = replace(item, log=log)
+        if action == "question" and (not waiting or scoped):
             submission = item.submission
             if isinstance(submission, new_item_dialog.ReviewSubmission):
-                proof = new_reply_proof if isinstance(new_reply_proof, reply_tokens.ReplyTokenProof) else reply_tokens.mint()
+                proof = new_reply_proof if scoped else reply_tokens.mint()
                 submission = submission.next_reply_wait(item.id, proof)
-            item = replace(item,state=InvestigationState.OPEN,answered='',read='',log=(*item.log,event),
-                           waiting_why=review_events.require_waiting_why(words),submission=submission)
-        else:
-            item = replace(item,state=InvestigationState.READ,read=_now(),log=(*item.log,event))
-        _ = _save(store, item, path)
-        return item
+            updated = replace(updated, state=InvestigationState.OPEN, answered="", read="",
+                              waiting_why=review_events.require_waiting_why(words), submission=submission)
+        elif action != "log" and action != "question":
+            stamp = now.isoformat()
+            updated = replace(updated, state=InvestigationState.READ, answered=item.answered or stamp, read=stamp)
+        return _save(store, updated, target)
+
+
+def mark_read(owner: staff.StaffId, identity: str, words: str = "", *,
+              check: Callable[[], object] | None = None) -> Investigation:
+    """Mark an answer read once; accept an exact repeat without writing."""
+    return review_action(owner, identity, "read", words, check=check)
 
 
 def record_review_log(owner: staff.StaffId, identity: str, words: str, *,
                       check: Callable[[], object] | None = None) -> None:
-    store = _store(owner)
-    with store.locked(check=check):
-        path = _record_path(store, identity)
-        item = _load(store, identity, path)
-        if _list_owns_review_actions(item):
-            raise InvestigationError("Open the report on the List.")
-        event = ReviewLog(datetime.now(timezone.utc), 'nate', words)
-        _ = _save(store, replace(item, log=review_events.append(item.log, event)), path)
+    _ = review_action(owner, identity, "log", words, check=check)
 
 
 def change_waiting(record: Investigation, action: str, words: str, *, check: Callable[[], object] | None = None) -> None:
-    """Update a waiting investigation selected by its owner and ID."""
-    store = _store(record.owner)
-    with store.locked(check=check):
-        path = _record_path(store, record.id)
-        item = _load(store, record.id, path)
-        if _list_owns_review_actions(item):
-            raise InvestigationError("Open the report on the List.")
-        if item.submission != record.submission or item.state != InvestigationState.OPEN:
-            raise InvestigationError("The selected investigation changed.")
-        now = datetime.now(user_zone())
-        label = "Marked read" if action == "read" else "feedback sent" if action == "feedback" else action
-        event = ReviewLog(now, "nate", label + (": " + words if words else ""))
-        log = review_events.append(item.log, event)
-        updated = (replace(item, log=log) if action == "question" else
-                   replace(item, state=InvestigationState.READ, answered=item.answered or now.isoformat(),
-                           read=now.isoformat(), log=log))
-        _ = _save(store, updated, path)
+    """Update a waiting Investigation selected by its owner and ID."""
+    _ = _write_review_action(record.owner, record.id, action, words, path=WaitingInvestigationReview(record),
+                             new_reply_proof=reply_tokens.MINT_REPLY_PROOF, check=check)
 
 
 def set_waiting_why(owner: staff.StaffId, identity: str, text: str) -> None:

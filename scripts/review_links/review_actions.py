@@ -23,7 +23,7 @@ from scripts.production import change_review, change_routing, investigation, pro
 from scripts.production.production_doc import Production
 from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
 from scripts.review_links import page_frame, picture_links, question_path, question_record, reply_tokens, review_events
-from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewLog, ReviewMark
+from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewMark
 
 PY = '~/.claude/scripts/lib/py ~/.claude/scripts/'
 
@@ -51,10 +51,12 @@ def record_action(item: review_items.ReviewItem, words: str, *, root: Path | Non
     if isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
         update_registration.record_review_log(source.record, words, check=check)
     elif isinstance(source, review_items.InvestigationSource):
-        if exact_copy:
-            write_investigation_action(source, 'log', words, check=check)
-        else:
-            investigation.record_review_log(source.record.owner, source.record.id, words, check=check)
+        path = (investigation.InvestigationReviewCopy(source.path, source.record) if exact_copy
+                else investigation.InvestigationPathSelection.BY_ID)
+        try:
+            _ = investigation.review_action(source.record.owner, source.record.id, 'log', words, path=path, check=check)
+        except investigation.InvestigationReviewChanged as error:
+            raise review_items.ReviewRecordChanged(str(error)) from error
     elif isinstance(source, review_items.ChangeSource):
         production = source.assignment.production
         assert isinstance(production, Path)
@@ -1245,48 +1247,6 @@ def message_text(item: review_items.ReviewItem, action: str, words: str) -> str:
     return message
 
 
-def write_investigation_action(source: review_items.InvestigationSource, action: str, words: str, *,
-                               check: Callable[[], object] | None,
-                               proof: reply_tokens.ReplyTokenProof | None = None,
-                               feedback_key: str = '') -> None:
-    """Apply the action to the checked Investigation path."""
-    before = source.record
-    store = investigation.Investigations(before.owner, "investigations", "I", "investigation",
-                                          investigation.InvestigationError)
-    with store.locked(check=check):
-        current = investigation.read_review_record(source.path)
-        if (current.id != before.id or current.owner != before.owner or current.filed != before.filed
-                or current.submission != before.submission or current.state != before.state):
-            raise review_items.ReviewRecordChanged('The selected investigation changed.')
-        if investigation._list_owns_review_actions(current):  # pyright: ignore[reportPrivateUsage]
-            raise investigation.InvestigationError("Open the report on the List.")
-        waiting = current.state == investigation.InvestigationState.OPEN
-        moment = datetime.now(user_zone() if waiting and proof is None and action != 'log' else UTC)
-        log = current.log
-        if not waiting and action in ('question', 'feedback') and current.answer:
-            answer = 'Answer: ' + current.answer
-            if not any(entry.words == answer for entry in log):
-                log = tuple(sorted((*log, ReviewLog(datetime.fromisoformat(current.answered), str(current.owner), answer)),
-                                   key=lambda entry: entry.time))
-        label = {'read': 'Marked read', 'feedback': 'feedback sent'}.get(action, action)
-        event = words if action == 'log' else label + (': ' + words if words else '')
-        entry = ReviewLog(moment, 'nate', event, feedback_request_id=feedback_key)
-        log = (review_events.append(log, entry) if action == 'log' or waiting and proof is None and not feedback_key
-               else (*log, entry))
-        updated = replace(current, log=log)
-        if action == 'question' and (not waiting or proof is not None):
-            submission = current.submission
-            if isinstance(submission, new_item_dialog.ReviewSubmission):
-                submission = submission.next_reply_wait(current.id, proof or reply_tokens.mint())
-            updated = replace(updated, state=investigation.InvestigationState.OPEN, answered='', read='',
-                              waiting_why=review_events.require_waiting_why(words), submission=submission)
-        if action in ('read', 'feedback'):
-            stamp = moment.isoformat()
-            updated = replace(updated, state=investigation.InvestigationState.READ,
-                              answered=current.answered or stamp, read=stamp)
-        _ = investigation._save(store, updated, source.path)  # pyright: ignore[reportPrivateUsage]
-
-
 def investigation_action(item: review_items.ReviewItem, action: str, words: str,
                          status: change_page.DeliveryStatus, *,
                          verify_revision: Callable[[], object] | None = None, feedback_revision: str = '',
@@ -1303,9 +1263,14 @@ def investigation_action(item: review_items.ReviewItem, action: str, words: str,
         raise investigation.InvestigationError('enter your words')
     def save(delivery: ReviewActionWordsDelivery | NoReviewActionWordsDelivery) -> None:
         if exact_copy or isinstance(delivery, ReviewActionWordsDelivery):
-            write_investigation_action(source, action, words, check=verify_revision,
-                                       proof=scoped.proof if isinstance(scoped, ScopedWait) else None,
-                                       feedback_key=delivery.key if isinstance(delivery, ReviewActionWordsDelivery) else '')
+            try:
+                _ = investigation.review_action(
+                    record.owner, record.id, action, words,
+                    path=investigation.InvestigationReviewCopy(source.path, record), check=verify_revision,
+                    new_reply_proof=scoped.proof if isinstance(scoped, ScopedWait) else reply_tokens.MINT_REPLY_PROOF,
+                    feedback_key=delivery.key if isinstance(delivery, ReviewActionWordsDelivery) else '')
+            except investigation.InvestigationReviewChanged as error:
+                raise review_items.ReviewRecordChanged(str(error)) from error
         elif isinstance(scoped, ScopedWait):
             _ = investigation.review_action(record.owner, record.id, action, words, new_reply_proof=scoped.proof, check=verify_revision)
         elif waiting:
