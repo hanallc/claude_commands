@@ -1485,6 +1485,7 @@ class ServiceState:
     planned_slots: dict[str, records.BetweenStepsSlot] = field(default_factory=dict, kw_only=True)
     ended_step_plans: dict[str, wire.RunIdentity] = field(default_factory=dict, kw_only=True)
     machine_permissions: dict[str, wire.MachinePermission] = field(default_factory=dict, kw_only=True)
+    run_steps: dict[str, wire.RunSteps] = field(default_factory=dict, kw_only=True)
     pending_guest_cleanup_actions: tuple[str, ...] = field(default=(), kw_only=True)
     guest_reconcile_starts: dict[str, float] = field(default_factory=dict, kw_only=True)
 
@@ -3206,7 +3207,8 @@ class AdmissionServer:
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  scaler_reader: ScalerReader | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
-                 member_row: Callable[[str], staff.StaffRow | None] | None = None) -> None:
+                 member_row: Callable[[str], staff.StaffRow | None] | None = None,
+                 linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] | None = None) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -3226,6 +3228,9 @@ class AdmissionServer:
         # List 2602: the staff row that a producer names to hold a machine permission.
         self.member_row: Callable[[str], staff.StaffRow | None] = (member_row if member_row is not None
             else lambda reference: staff.local_snapshot().by_member_reference(reference))
+        # List 2602: the queue's own natedev-coverage check, which proves a Linux-only step after a Mac step.
+        self.linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] = (
+            linux_only_after_mac if linux_only_after_mac is not None else named_machines.linux_only_after_mac)
         self.socket_path: Path = socket_path if socket_path is not None else wire.admission_socket_path()
         self.waiters: dict[str, WaitingAdmission] = {}
         self.verify_run_slots: dict[str, VerifyRunSlot] = {}
@@ -3325,6 +3330,8 @@ class AdmissionServer:
         self.ended_step_plans: dict[str, wire.RunIdentity] = {}
         # List 2602: producer permissions to name machines, by the staff id that holds each one.
         self.machine_permissions: dict[str, wire.MachinePermission] = {}
+        # List 2602: the completed steps of each live run, which prove a step fact.
+        self.run_steps: dict[str, wire.RunSteps] = {}
         self.progress_history: progress.ProfileHistory = progress.ProfileHistory(state_dir / "progress_profiles")
         self.progress_captures: progress.CaptureReader = progress.CaptureReader(capture_root)
         try:
@@ -3460,6 +3467,7 @@ class AdmissionServer:
             self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
             self.machine_permissions = {key: permission for key, permission in state.machine_permissions.items()
                                         if not isinstance(permission.run, wire.RunIdentity) or self._run_alive(permission.run)}
+            self.run_steps = {key: steps for key, steps in state.run_steps.items() if self._run_alive(steps.run)}
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
             for pending in state.lifecycle_outbox:
@@ -3672,7 +3680,7 @@ class AdmissionServer:
             mac_outages=self.mac_outages, pending_guest_cleanup_actions=tuple(sorted(self.pending_guest_cleanup_actions)),
             remote_verify_slots=self.remote_verify_slots,
             planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans,
-            machine_permissions=self.machine_permissions)
+            machine_permissions=self.machine_permissions, run_steps=self.run_steps)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
 
@@ -4076,6 +4084,9 @@ class AdmissionServer:
         for key, run in tuple(self.ended_step_plans.items()):
             if not self._run_alive(run):
                 del self.ended_step_plans[key]
+        for key, steps in tuple(self.run_steps.items()):
+            if not self._run_alive(steps.run):
+                del self.run_steps[key]
         for key, slot in list(self.slots.items()):
             if (not self._run_alive(gate.between_steps(slot).run)
                     or not gate.slot_in_force(slot, now)):
@@ -9875,6 +9886,8 @@ done
                                                          self._decline_wait_seconds(), outcome.decline_kind)
                     self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim,
                                                     retry=retry, aws_refusal=aws_refusal)
+                    if isinstance(outcome, placement.AttemptCompleted):
+                        self._record_step(assignment, outcome.status)
                     self._refresh_after_mac_busy_refusal(assignment.destination, terminal)
                 elif previous.outcome == outcome:
                     terminal = (replace(previous, path=path)
@@ -9906,17 +9919,58 @@ done
         if isinstance(connection, NoConnection) or not isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
             return request
         machines = named_machines.requested_machines(request)
-        if not machines and not self.machine_permissions:
+        fact = target_config.step_fact(request.route) if isinstance(request, wire.PlacementRequest) else None
+        if not machines and fact is None and not self.machine_permissions:
             return request
         role = self.caller_role(_peer_pid(connection))
         if not isinstance(role, named_machines.NotProducer):
             return request
         permission = self._run_permission(role.member_id, request.run)
-        if permission is None or (machines and machines != (permission.machine,)):
-            return wire.Refused(named_machines.refusal(machines, role)) if machines else request
-        if machines or not isinstance(request, wire.PlacementRequest):
+        permitted = (permission is not None and set(machines) <= {permission.machine}
+                     and (fact is None or named_machines.fact_machine(fact) == permission.machine))
+        if machines and not permitted:
+            return wire.Refused(named_machines.refusal(machines, role))
+        if fact is not None and not permitted and isinstance(request, wire.PlacementRequest):
+            unproved = self._unproved_fact(fact, request)
+            if unproved:
+                return wire.Refused(named_machines.fact_refusal(fact, unproved))
+        if permission is None or machines or fact is not None or not isinstance(request, wire.PlacementRequest):
             return request
         return replace(request, route=named_machines.permission_route(permission))
+
+    def _unproved_fact(self, fact: target_config.StepFact, request: wire.PlacementRequest) -> str:
+        """Why the queue cannot prove the step fact from the earlier steps of this run, or empty when it can (List 2602).
+
+        macos: a Mac command (shot, install, probe, run), or an earlier lint step of the run failed on the Mac. linux-only: an earlier lint step of the run failed
+        on natedev, or an earlier step ran on a macOS target that skips Linux-only code of this package.
+        """
+        run = request.run
+        steps = (self.run_steps.get(records.run_owner(run.pid, run.start_time), wire.RunSteps(run)).steps
+                 if isinstance(run, wire.RunIdentity) else ())
+        if fact == target_config.StepFact.MACOS:
+            if (request.constraints.command_kind in placement.MAC_RUN_KINDS
+                    or any(step.kind == "lint" and step.macos and step.status != 0 for step in steps)):
+                return ""
+            return "it is not a Mac command, and no earlier lint step of this run failed on the Mac"
+        if any(step.kind == "lint" and step.target == named_machines.LOCAL_MACHINE and step.status != 0 for step in steps):
+            return ""
+        if any(step.macos and self.linux_only_after_mac(step.target, request.constraints) for step in steps):
+            return ""
+        return ("no earlier lint step of this run failed on natedev, and no earlier Mac step of this run "
+                + "skipped Linux-only code of this package")
+
+    def _record_step(self, assignment: placement.PlacementAssignment, status: int) -> None:
+        """Keep the completed step of a run, so a later step of the run can prove a step fact (List 2602)."""
+        request = self.placement_requests.get(assignment.episode)
+        if request is None or not isinstance(request.run, wire.RunIdentity):
+            return
+        kind = request.constraints.command_kind
+        destination = assignment.destination
+        target = named_machines.LOCAL_MACHINE if destination.provider == "local" else destination.target
+        step = wire.StepResult(kind if isinstance(kind, str) else "", target, destination.provider == "mac", status)
+        key = records.run_owner(request.run.pid, request.run.start_time)
+        saved = self.run_steps.get(key, wire.RunSteps(request.run))
+        self.run_steps[key] = replace(saved, steps=(*saved.steps, step))
 
     def _run_permission(self, member_id: str, run: wire.RunIdentity | wire.NoRun) -> wire.MachinePermission | None:
         """The permission of this run; the member's next run takes an unused permission before its end time."""

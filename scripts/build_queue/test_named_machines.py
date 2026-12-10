@@ -18,10 +18,10 @@ import uuid
 from scripts.build_queue import admission_client as client
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire
-from scripts.build_queue import named_machines, placement
+from scripts.build_queue import execution_identity, named_machines, placement
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
-from scripts.build_queue.placement_test_support import placement_request
+from scripts.build_queue.placement_test_support import PlacementFixture, authorize_mac, placement_request
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_targets import target_config
 from scripts.production import staff
@@ -230,28 +230,12 @@ class NamedMachineServiceTests(unittest.TestCase):
             REFUSAL_HEAD
             + "This run asks for mac-linux, and the caller is a Codex worker.")])
 
-    def test_a_macos_route_asks_for_the_mac_except_from_the_nightly_service(self) -> None:
-        # List 2602: only the nightly run may ask for macOS; the kernel puts its process in the nightly service.
-        needs_macos = target_config.step_route(local=False, mac_only=True, target="", writes_tree=False)
-        self.assertEqual(needs_macos, target_config.MAC_ONLY)
-        unit = named_machines.NotProducer("the unit verify")
-        with self.subTest("a unit"):
-            case = self.service()
-            case.role_for(unit)
-            self.assertEqual(case.replies(case.request(names=None, route=needs_macos)), [wire.Refused(
-                REFUSAL_HEAD + "This run asks for mac, and the caller is the unit verify.")])
-        with self.subTest("the nightly Mac run with no Claude session"):
-            case = self.service()
-            case.role_for(named_machines.NotProducer("no Claude session on its process chain"))
-            case.fixture.nightly_caller = lambda pid: pid == os.getpid()
-            self.assertEqual(named_refusals(case.replies(case.request(names=None, route=needs_macos))), [])
-        with self.subTest("the nightly service may not pin a machine"):
-            case = self.service()
-            case.role_for(unit)
-            case.fixture.nightly_caller = lambda pid: True
-            verify_pin = target_config.step_route(local=False, mac_only=False, target="mac", writes_tree=False)
-            self.assertEqual(case.replies(case.request(names=None, route=verify_pin)), [wire.Refused(
-                REFUSAL_HEAD + "This run asks for mac, and the caller is the unit verify.")])
+    def test_a_verify_mac_pin_is_a_named_machine(self) -> None:
+        case = self.service()
+        case.role_for(named_machines.NotProducer("the unit verify"))
+        verify_pin = target_config.step_route(local=False, mac_only=False, target="mac", writes_tree=False)
+        self.assertEqual(case.replies(case.request(names=None, route=verify_pin)), [wire.Refused(
+            REFUSAL_HEAD + "This run asks for mac, and the caller is the unit verify.")])
 
     def test_a_local_route_asks_for_natedev_only_when_the_caller_chose_it(self) -> None:
         refused: list[wire.Reply] = [
@@ -319,6 +303,102 @@ class NamedMachineServiceTests(unittest.TestCase):
         self.assertEqual(case.peers, [])
 
 
+MAC_FACT_REFUSAL = (REFUSAL_HEAD + "This run asks for macos, and the queue cannot prove it: it is not a Mac command, "
+                    + "and no earlier lint step of this run failed on the Mac.")
+LINUX_FACT_REFUSAL = (REFUSAL_HEAD + "This run asks for linux-only, and the queue cannot prove it: no earlier lint step "
+                      + "of this run failed on natedev, and no earlier Mac step of this run skipped Linux-only code of "
+                      + "this package.")
+NEEDS_LINUX = target_config.LocalRequired(target_config.step_fact_local_reason(
+    frozenset({target_config.StepFact.LINUX_ONLY})))
+
+
+class StepFactProofTests(unittest.TestCase):
+    """List 2602 (bob, Dec 9 09:21): the queue proves each step fact from the run's own earlier steps."""
+
+    @cached_property
+    def fixture(self) -> PlacementFixture:
+        return self.enterContext(PlacementFixture())
+
+    def unit_step(self, request: wire.PlacementRequest) -> list[str]:
+        """Send the step from a unit; return the List 2602 refusals."""
+        case = ServiceCase(self.fixture)
+        case.role_for(named_machines.NotProducer("the unit verify"))
+        return named_refusals(case.replies(request))
+
+    def lint_request(self) -> wire.PlacementRequest:
+        request = placement_request(self.fixture)
+        return replace(request, constraints=replace(request.constraints, command_kind="lint"))
+
+    def finish_on_mac(self, request: wire.PlacementRequest, status: int) -> None:
+        """Run the step on the Mac through the queue, and report its exit status."""
+        authorized = authorize_mac(self.fixture, request)
+        _ = self.fixture.server.handle_request(wire.ExecutionReport("done", authorized.assignment, authorized.claim,
+            execution_identity.ExecutionEvidenceUnavailable("the command has ended", self.fixture.clock.now()),
+            placement.AttemptCompleted(status), placement.DispatchPathSettled()))
+
+    def later_step(self, first: wire.PlacementRequest, route: target_config.StepRoute) -> wire.PlacementRequest:
+        """A later step of the same run."""
+        return replace(placement_request(self.fixture), run=first.run, route=route)
+
+    def test_a_hand_needs_macos_is_refused_with_one_line(self) -> None:
+        self.assertEqual(self.unit_step(replace(placement_request(self.fixture), route=target_config.MAC_ONLY)),
+                         [MAC_FACT_REFUSAL])
+
+    def test_a_mac_command_proves_macos(self) -> None:
+        request = placement_request(self.fixture)
+        request = replace(request, route=target_config.MAC_ONLY,
+                          constraints=replace(request.constraints, command_kind="shot"))
+        self.assertEqual(self.unit_step(request), [])
+
+    def test_a_lint_step_that_failed_on_the_mac_proves_macos_for_the_run(self) -> None:
+        first = self.lint_request()
+        self.finish_on_mac(first, 1)
+        self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY)), [])
+        other = replace(self.later_step(first, target_config.MAC_ONLY), run=wire.RunIdentity(first.owner.pid + 1, "other"))
+        self.assertEqual(self.unit_step(other), [MAC_FACT_REFUSAL], "another run has no proof")
+
+    def test_a_lint_step_that_passed_on_the_mac_proves_nothing(self) -> None:
+        first = self.lint_request()
+        self.finish_on_mac(first, 0)
+        self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY)), [MAC_FACT_REFUSAL])
+
+    def test_a_hand_needs_linux_only_is_refused_with_one_line(self) -> None:
+        self.assertEqual(self.unit_step(replace(placement_request(self.fixture), route=NEEDS_LINUX)), [LINUX_FACT_REFUSAL])
+
+    def test_a_mac_step_that_skipped_linux_only_code_proves_linux_only(self) -> None:
+        checked: list[str] = []
+
+        def skipped(target: str, constraints: placement.PlacementConstraints) -> bool:
+            checked.append(f"{target} {constraints.package}")
+            return True
+
+        first = placement_request(self.fixture)
+        self.finish_on_mac(first, 0)
+        self.fixture.linux_only_after_mac = skipped
+        self.assertEqual(self.unit_step(self.later_step(first, NEEDS_LINUX)), [])
+        self.assertEqual(checked, ["mac hana"])
+
+    def test_the_proof_survives_a_service_restart(self) -> None:
+        first = self.lint_request()
+        self.finish_on_mac(first, 1)
+        self.fixture.restart()
+        self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY)), [])
+
+    def test_a_producer_permission_for_the_mac_allows_macos(self) -> None:
+        case = ServiceCase(self.fixture)
+        showrunner = staff_row("showrunner", "builds", SHOWRUNNER_SESSION)
+        self.fixture.member_row = lambda reference: showrunner if reference == "builds" else None
+        case.role_for(named_machines.ProducerCaller("bob"))
+        peer, other = socket.socketpair()
+        with peer, other:
+            _ = self.fixture.server.handle_request(wire.MachinePermissionRequest(
+                "r", "builds", "mac", self.fixture.clock.now() + 600, "Mac proof"), service.Connection(peer))
+        case.role_for(named_machines.NotProducer("the showrunner builds", str(showrunner.id)))
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(named_refusals(case.replies(replace(placement_request(self.fixture),
+                                                                 route=target_config.MAC_ONLY))), [])
+
+
 class CommandWritesTreeTests(unittest.TestCase):
     def test_the_rule_matches_step_writes_tree_in_verify_sh(self) -> None:
         cases = {
@@ -382,10 +462,13 @@ class MachinePermissionTests(unittest.TestCase):
         _, written = self.step(wire.RunIdentity(first.owner.pid + 1, first.owner.start_time))
         self.assertNotIn("pinned", written, "another run of the member is not pinned while the first lives")
 
-    def test_a_flag_that_asks_for_the_permitted_machine_is_still_refused(self) -> None:
+    def test_the_permitted_machine_passes_and_another_machine_is_refused(self) -> None:
         _ = self.allow()
         self.as_showrunner()
-        self.assertEqual(len(named_refusals(self.case.replies(self.case.request(caller_supplied=True, names=("mac",))))), 1)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(named_refusals(self.case.replies(self.case.request(caller_supplied=True, names=("mac",)))), [])
+            self.assertEqual(named_refusals(self.case.replies(self.case.request(caller_supplied=True, names=("natedev",)))),
+                             [REFUSAL_HEAD + "This run asks for natedev, and the caller is the showrunner builds."])
 
     def test_an_unused_permission_ends_at_its_time(self) -> None:
         _ = self.allow()

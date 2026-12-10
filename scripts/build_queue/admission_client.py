@@ -2564,10 +2564,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         mac_only = args.mac_only or target_config.StepFact.MACOS in needs
         local_reason = args.local_reason or target_config.step_fact_local_reason(needs)
         gpu_test_targets = tuple(args.gpu_test_targets.split())
-        registry = (conf.read("build_targets") if mac_only or target_config.StepFact.GPU in needs and not gpu_test_targets
-                    else None)
-        if registry is not None and target_config.StepFact.GPU in needs and not gpu_test_targets:
-            gpu_test_targets = target_config.gpu_targets(registry)
+        registry = conf.read("build_targets") if mac_only else None
         # A Mac-only step is pinned to the configured macOS target, so the routing rule lets a build leave natedev.
         selection = (step_selection.Pinned(args.target) if args.target else
                      step_selection.Pinned(target_config.macos_target(registry)) if registry is not None and mac_only

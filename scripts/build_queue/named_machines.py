@@ -17,6 +17,7 @@ from pathlib import Path
 
 from scripts.agents import detached_run_record, worker_lifecycle
 from scripts.build_queue import admission_wire as wire
+from scripts.build_queue import placement
 from scripts.build_targets import target_config
 from scripts.lib.session_paths import sessions_directory
 from scripts.message import session_records
@@ -103,6 +104,30 @@ def permission_route(permission: wire.MachinePermission) -> target_config.StepRo
 
 def refusal(machines: tuple[str, ...], role: NotProducer) -> str:
     return f"{wire.NAMED_MACHINES_RULE} This run asks for {', '.join(machines)}, and the caller is {role.reason}."
+
+
+def fact_refusal(fact: target_config.StepFact, why: str) -> str:
+    """The refusal of a step fact that the queue cannot prove; a hand --needs gets this line (List 2602)."""
+    return f"{wire.NAMED_MACHINES_RULE} This run asks for {fact}, and the queue cannot prove it: {why}."
+
+
+def fact_machine(fact: target_config.StepFact) -> str:
+    """The machine a step fact sends a step to; a producer's permission for that machine also allows the fact."""
+    return target_config.MAC_TARGET if fact == target_config.StepFact.MACOS else LOCAL_MACHINE
+
+
+def linux_only_after_mac(target: str, constraints: placement.PlacementConstraints) -> bool:
+    """True when the macOS target skips Linux-only code of the package: the queue's own natedev-coverage check."""
+    from scripts.build_targets import build_targets
+    from scripts.lib import conf
+
+    try:
+        registry = conf.read("build_targets")
+        targets = {item.name: item for item in target_config.read_targets(configuration=registry)}
+        return target in build_targets.natedev_followup_targets(constraints, targets, Path(constraints.repository),
+                                                                 constraints.package)
+    except (OSError, conf.Unusable):
+        return False
 
 
 def _process_stat(proc: Path, pid: int) -> _ProcessStat | None:

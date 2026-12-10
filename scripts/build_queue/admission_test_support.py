@@ -141,13 +141,14 @@ class ObservedAdmissionServer(service.AdmissionServer):
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
-                 member_row: Callable[[str], staff.StaffRow | None] | None = None) -> None:
+                 member_row: Callable[[str], staff.StaffRow | None] | None = None,
+                 linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] | None = None) -> None:
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
         super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
                          job_start_reader=job_start_reader, caller_role=caller_role,
-                         member_row=member_row)
+                         member_row=member_row, linux_only_after_mac=linux_only_after_mac)
 
     @override
     def close(self) -> None:
@@ -529,6 +530,9 @@ class AdmissionFixture(ExitStack):
                 lambda pid: named_machines.ProducerCaller("fixture producer"))
             # The test reads no live staff record; a test of a machine permission sets its own rows (List 2602).
             self.member_row: Callable[[str], staff.StaffRow | None] = lambda reference: None
+            # The test reads no live Mac settings; a test of a Linux-only proof sets its own answer (List 2602).
+            self.linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] = (
+                lambda target, constraints: False)
             self.server: ObservedAdmissionServer = self.new_server()
         except BaseException:
             self.close()
@@ -541,7 +545,9 @@ class AdmissionFixture(ExitStack):
                                          before_admission=self.advance_idle_spacing, host_probe=self.read_provider,
                                          job_start_reader=self.read_job_start,
                                          caller_role=lambda pid: self.caller_role(pid),
-                                         member_row=lambda reference: self.member_row(reference))
+                                         member_row=lambda reference: self.member_row(reference),
+                                         linux_only_after_mac=lambda target, constraints: self.linux_only_after_mac(
+                                             target, constraints))
         if start:
             server.start()
         return server

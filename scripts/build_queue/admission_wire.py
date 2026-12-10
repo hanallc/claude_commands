@@ -455,6 +455,22 @@ class MachinePermission:
 
 
 @dataclass(frozen=True)
+class StepResult:
+    """A completed step of a run: its kind, its target, and its exit status (List 2602)."""
+    kind: str
+    target: str
+    macos: bool
+    status: int
+
+
+@dataclass(frozen=True)
+class RunSteps:
+    """The completed steps of one run. The queue reads them to prove a step fact (List 2602)."""
+    run: RunIdentity
+    steps: tuple[StepResult, ...] = ()
+
+
+@dataclass(frozen=True)
 class RunWithdrawRequest(CallerCode):
     """A unit removes one of its own waiting runs from the line (List 590)."""
     request_id: str

@@ -126,14 +126,10 @@ class StepFact(StrEnum):
 
     MACOS = "macos"
     LINUX_ONLY = "linux-only"
-    THIS_HOST = "this-host"
-    GPU = "gpu"
-    NO_COPY = "no-copy"
 
 
 # The reason each fact gives when it keeps a step on this host.
-STEP_FACT_LOCAL_REASONS = {StepFact.LINUX_ONLY: "the package has Linux-only code", StepFact.THIS_HOST: "needs this host",
-                           StepFact.NO_COPY: "cannot use a copy"}
+STEP_FACT_LOCAL_REASONS = {StepFact.LINUX_ONLY: "the package has Linux-only code"}
 
 
 def step_fact_local_reason(facts: frozenset[StepFact]) -> str:
@@ -146,15 +142,19 @@ def local_reason_from_facts(reason: str) -> bool:
     return bool(reason) and set(reason.split("; ")) <= set(STEP_FACT_LOCAL_REASONS.values())
 
 
+def step_fact(route: StepRoute) -> StepFact | None:
+    """The step fact that a route claims: a Mac-only step needs macOS, and a local reason of facts needs Linux (List 2602)."""
+    if isinstance(route, MacOnly):
+        return StepFact.MACOS
+    if isinstance(route, LocalRequired) and local_reason_from_facts(route.reason):
+        return StepFact.LINUX_ONLY
+    return None
+
+
 def macos_target(registry: conf.ConfigRead) -> str:
     """The configured macOS target, which a step that needs macOS uses."""
     return next((target.name for target in read_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)
                  if target.platform == "macos"), MAC_TARGET)
-
-
-def gpu_targets(registry: conf.ConfigRead) -> tuple[str, ...]:
-    """The configured targets with a GPU (gpu_test_targets)."""
-    return tuple(registry.text("gpu_test_targets").split())
 
 
 # Where a step can run, as the caller asked. The placement request carries it to the queue's waiter record.
