@@ -873,6 +873,7 @@ The flag is `gate.py --outside-daily-limit "<his words>"`; the words must not be
 The marked run can start when the day is at its limit.
 The monthly limit still counts the run.
 `merge_checkpoint.py` takes the same flag for a merge run: a single run, a `--batch` run or a `--from-child` hand-off (List 1095).
+`land_queue.py run-group <id>` takes the same flag for a group run, and a code reload of the run keeps the words (List 2683).
 It adds the flag and the words to each Merge tests command, so each gate, rerun, base check, batch probe and bump gate of the run carries them.
 Each Merge tests entry must be gate.py; if one is not, the run stops before any merge.
 

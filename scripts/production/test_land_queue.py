@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shlex
+import sys
 import tempfile
 import unittest
 from collections.abc import Generator
@@ -1103,6 +1104,28 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(results[second.commit]["state"], "stopped")
         self.assertEqual(results[second.commit].get("group_id"), group.group_id)
         self.assertNotIn("send first:", output)
+
+    def test_run_group_passes_the_daily_limit_words_to_the_merge_tests(self) -> None:
+        self._private_list()
+        self._add_approved("first l1", "a" * 40)
+        group = self._claim()
+        words = "nate Dec 1: linus merge runs can pass the daily limit"
+
+        with (patch.object(merge_checkpoint, "batch_requests", side_effect=production_doc.Refusal("Stop here")) as read,
+              patch.object(land_queue, "merge_lock")):
+            status, _, _ = self.run_line("run-group", group.group_id, "--outside-daily-limit", words)
+
+        self.assertEqual(status, 1)
+        self.assertEqual(read.call_args.args[2], words)
+
+    def test_a_reloaded_run_group_keeps_the_daily_limit_words(self) -> None:
+        words = "nate Dec 1: linus merge runs can pass the daily limit"
+        merge_fd, code_fd = os.pipe()
+        with (patch.object(sys, "argv", ["land_queue.py", "run-group", "g-1", "--outside-daily-limit", words]),
+              patch.object(land_queue, "run_claim", return_value=0) as run):
+            self.assertEqual(merge_checkpoint._resume_reloaded_group(  # pyright: ignore[reportPrivateUsage]
+                f"g-1 {merge_fd} {code_fd}"), 0)
+        self.assertEqual(run.call_args.kwargs["daily_limit_words"], words)
 
     def test_run_group_releases_an_unstarted_claim_after_input_refusal(self) -> None:
         self._private_list()

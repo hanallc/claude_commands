@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
 from uuid import uuid4
 
+from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.lib import cancellation, file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.main_push_lock import merge_lock
@@ -1350,6 +1351,9 @@ def parser() -> argparse.ArgumentParser:
     for name, help_text in (("run-group", "run the saved group"), ("resume-group", "request a search limit resume")):
         subcommand = commands.add_parser(name, help=help_text)
         _ = subcommand.add_argument("group_id")
+        if name == "run-group":
+            _ = subcommand.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
+                                        help="nate's words that put the merge tests of the group outside the daily limit")
     _ = commands.add_parser("list", help="print the line")
     return root
 
@@ -1369,6 +1373,7 @@ class Arguments(argparse.Namespace):
     approved_by: str | None = None
     by: str = ""
     group_id: str = ""
+    daily_limit_words: str = ""
     first: bool = False
     before: str | None = None
 
@@ -1402,7 +1407,7 @@ def main(argv: list[str] | None = None) -> int:
             case "resume-group":
                 resume_group(args.group_id)
             case "run-group":
-                return run_claim(args.group_id)
+                return run_claim(args.group_id, daily_limit_words=args.daily_limit_words)
             case _:
                 print(listing())
     except (Refusal, CheckpointRefusal, OSError, ValueError, KeyError, TypeError) as error:

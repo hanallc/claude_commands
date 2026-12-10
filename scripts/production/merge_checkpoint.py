@@ -5634,7 +5634,9 @@ def _resume_reloaded_group(reload: str) -> int:
             # Import the named module that run_claim uses before releasing the code lock.
             from scripts.production import merge_checkpoint
 
-            daily_limit_words = ("" if sys.argv[1:2] == ["run-group"] else
+            # A reload keeps the arguments of its first process: land_queue.py run-group or merge_checkpoint.py.
+            daily_limit_words = (land_queue.parser().parse_args(sys.argv[1:], namespace=land_queue.Arguments())
+                                 .daily_limit_words if sys.argv[1:2] == ["run-group"] else
                                  cast(str, merge_checkpoint.checkpoint_parser().parse_args().daily_limit_words))
         finally:
             os.close(code_fd)
