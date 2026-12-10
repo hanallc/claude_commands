@@ -391,9 +391,6 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> p
     arguments = tuple(command)
     if uses_parent_reservation(arguments):
         return placement.GateTargets((), ())
-    job = command_job(arguments)
-    if isinstance(job, StepJob) and job.step == "test-modules" and os.environ.get(client.RESERVED_STEP_ENV):
-        raise FirstStepRefused("The parent gate reservation is stale or unavailable")
     names = requested or os.environ.get('BUILDLOG_GATE_TARGETS', '')
     if names:
         selected = caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
