@@ -1882,9 +1882,10 @@ class LedgerTests(CostFixture):
         now = midnight + 600
         self.inventory(self.start)
         self.observe(self.start, 'terminated')
-        self.costs({'daily_limit_usd': '200'})
+        self.costs({'daily_limit_usd': '200', 'monthly_limit_usd': '1000'})
+        usage = (ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(100), Decimal(1)),)
         self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', now, self.start, midnight,
-                                                           Decimal(100), Decimal(0), Decimal(0), ()))
+                                                           Decimal(100), Decimal(0), Decimal(0), usage))
         request = ledger.GateReservation('request', now, now + 60, Decimal(1), Decimal(0),
                                          instance_type='m7a.4xlarge', region='us-east-2')
         with self.book.transaction() as state:

@@ -348,6 +348,8 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         name = ledger.GATE_BOOKING_HISTORY_NAME
         with closing(sqlite3.connect(self.source / name)) as live:
             self.assertEqual(live.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            live.execute("BEGIN").close()
+            self.assertEqual(live.execute("SELECT count(*) FROM bookings").fetchone(), (0,))
             book.resolve_gate("closed", ledger.GateTerminated(now + 600, "i-closed"), settings_path=settings)
             with patch.object(ledger.CostLedger, "_publish_gate_start", side_effect=OSError("fixture publication stopped")):
                 with self.assertRaisesRegex(OSError, "fixture publication stopped"):
