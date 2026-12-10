@@ -9759,6 +9759,8 @@ done
                                               profile_repository_name(request.profile))) is not None:
                 return [refused]
             previous = self.placement_requests.get(request.episode)
+            if previous is None and (refused := _missing_item_refusal(request.identity.item)) is not None:
+                return [refused]
             if not self._placement_owner_live(request.owner):
                 if request.owner.host == self.host and not isinstance(self.system_reader, NoSystemReader):
                     pending = self.pending_coordinators.get(request.owner)
@@ -10391,6 +10393,8 @@ done
         configuration = (self.configuration if isinstance(request, (wire.ReleaseRequest, wire.TokenWaitRequest))
                          else self._take_configuration())
         if isinstance(request, (wire.AdmitRequest, wire.LaunchRequest)):
+            if (refused := _missing_item_refusal(request.identity.item)) is not None:
+                return self._mutation_reply(key, refused)
             if not self._live(request.owner):
                 return self._mutation_reply(key, wire.Refused("owner no longer exists"))
             if any(record.owner == request.owner for record in self.reservations.values()):
@@ -11477,6 +11481,21 @@ ADMISSION_CALLERS = {
     "offload.py": "mac_test/offload.py",
     "copy_watch.py": "mac_test/copy_watch.py",
 }
+
+def _missing_item_refusal(item: records.ItemRecord | None) -> wire.Refused | None:
+    if item is not None and item.item:
+        return None
+    from scripts.copies import copies
+
+    try:
+        _ = copies.unresolved_job_item(warn=False)
+    except copies.CopyError as error:
+        return wire.Refused(str(error))
+    except conf.Unusable:
+        # The configuration reader already reported the failure.
+        pass
+    return None
+
 
 def read_state(directory: Path) -> ServiceState:
     return parse_service_state((directory / "state.json").read_text())

@@ -353,6 +353,12 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 **Constraints from prior phases:** Phase 2: `merge_group_record.create` and the `CLAIMED` step. Phase 4: `held_on` and the release rule. Phase 5: a batch file of any size bisects on red and resumes from its group record.
 
+**Known limits (dwight, Dec 10):**
+- The claim repeats the staff and git reads for each row under the queue lock.
+- A Phase 5 row with no destination stays in the line after its group merges.
+- An Escape before the feed reports a finished group leaves the final change list closed (Phase 9).
+- `add --started ''` is accepted by the queue and refused by the runner before the bump claim opens. take-bump then repeats the refused command.
+
 **Acceptance gate:** `test_land_queue.py` and `test_merge_checkpoint_batch.py` pass through the queued test command; `basedpyright` reports 0/0/0.
 
 ### Phase 7 — Every build and test job carries its List item  · status: todo
@@ -436,8 +442,10 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 **Spec:**
 - nate's words: "click on one to get the standard overlay of hte item that we escape out of back tot he queue".
-- Build exactly the approved mockups of List 2626: the icon (waiting and running), the table, and the item overlay from the table. Copy their sizes, colors and text into this Spec when nate approves them. Do not dispatch before that. The mockups show the one-Escape return.
-- Each running and waiting row shows its List item under the owner, or "no item" when the item is `MISSING` (moved from Phase 7; the feed already gives `item`).
+- nate approved two List 2626 mockups on Dec 10 at 07:51 and 07:52 HKT:
+  - ef230be97ae9: the ringed merge icon on the merge row (merge glyph and change count, amber ring) opens a dialog. Title "Merge group: N changes". During a bisect, an amber line "Bisect round R: this test has A of N changes.", one context line, then a table: Item (link), Description (short title), State ("In this test" in amber, "Waits for the next round" muted, or the saved outcome). An Esc chip in the top right corner.
+  - ce8cd726152e: a table row opens the Studio item overlay. nate's words: "as long as it's the same shared code so all formatting and such are the same, i'm good to go". Split (sdlc, Dec 10): queue (builds) builds the item popup as one small shared host in page_frame (the Studio item-only mode in a full-window frame). This phase builds the icon and the change list; a click opens the item through queue's host. This phase builds no overlay and has no copy of its markup or CSS.
+- Still blocked on nate (081be955b046): the item number on each Builds row and the Item column. Do not show the item on live rows before his answer.
 - The step tooltip says "Merge group of N changes"; during a bisect "Bisecting A of N changes: M merged, R sent back" (moved from Phase 8).
 - The table: one row per `merge_group.members` entry: item number, short title and outcome. During a bisect, the table header says "Bisecting A of N changes".
 - A table row is an item link with `ItemLinkTarget.review_dialog` (`item_links.py:111`) and opens `LIST_ITEM_DIALOG` (`page_frame.py:1026`). Opening it closes the table.

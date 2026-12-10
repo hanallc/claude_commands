@@ -103,6 +103,7 @@ class BlockingItemTests(MergeCheckpointFixture):
         _ = log.write_text(f"--- {module} exit=1 ---\n", encoding="utf-8")
         label = "builds main-red"
         land_queue.add(label, batch="", commits=[commit], first=False, before=None)
+        land_queue.approve(label, commit, by="producer")
         with redirect_stdout(io.StringIO()):
             land_queue.hold_filing_failure([label], module, "merge", cause=land_queue.BlockingCause.MAIN_RED,
                                           group_id=group.group_id, log=log)
@@ -121,6 +122,7 @@ class BlockingItemTests(MergeCheckpointFixture):
             _ = log.write_text(f"--- {module} exit=1 ---\n", encoding="utf-8")
             label = f"builds {name}"
             land_queue.add(label, batch="", commits=[commit], first=False, before=None)
+            land_queue.approve(label, commit, by="producer")
             with redirect_stdout(io.StringIO()):
                 land_queue.hold_filing_failure([label], module, "merge", cause=cause, group_id=group.group_id, log=log)
             evidence.append(f"Group {group.group_id}. Test log {log}.")
@@ -433,7 +435,10 @@ class GroupBaseRedTests(group_tests.GroupBatchFixture):
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
         delta = self.row("delta", 3)
-        self.queue_rows(alpha, beta, delta)
+        self.queue_rows(alpha, beta, delta, approved_by=None)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            land_queue.approve("alpha 2", alpha.commit, by="producer")
+            land_queue.approve("beta 2", beta.commit, by="producer")
         with self.gate(lambda _: self.red(group_tests.GROUP_MAIN)):
             _ = self.batch(alpha, beta)
         previous = self.group()
@@ -441,6 +446,8 @@ class GroupBaseRedTests(group_tests.GroupBatchFixture):
         self.assertIs(previous.hold.reason, merge_group_record.HoldReason.MAIN_RED)
         calls = len(self.gates)
 
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            land_queue.approve("delta 2", delta.commit, by="producer")
         with self.gate(lambda _: self.red()):
             result = self.batch(beta, delta)
 

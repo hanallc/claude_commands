@@ -1256,9 +1256,36 @@ Git, executable stand-ins, and selected unit and child-handoff cases retain real
 
 ### Land line
 
-`land_queue.py` keeps the order in which the land runner takes items: `add`, `move`, `remove`, `list`, `next`.
-The runner takes each item with `next` under the line lock, so an item lands once and an edit never loses an item.
-The units board reads the line to show `<Nth> in line` for a checkpoint that waits to land.
+The showrunner records the producer's go for the exact commit with `add --approved-by` or `approve --by`.
+`list` shows why a row cannot enter a group.
+It shows `waits for approve` when the row needs approval.
+It adds `by <producer>` when it can find the linked List item's producer.
+`migrate` converts a free old row into one request per commit under the queue lock.
+Each request gets a stable ID when it enters the line.
+Migration gives each resulting request a new ID.
+The showrunner supplies the target and any missing invocation, then records approval for each exact commit.
+`next` is an alias for `claim-group`. It prints the group ID, or prints nothing when no rows qualify.
+`take-bump` saves the approved single checkpoint claim before it removes the row.
+Run `take-bump` again to recover the arguments if dispatch stops.
+One worker holds the bump execution lock from input validation through completion.
+A refusal releases that worker's claim and returns the same request ID without approval.
+The queue refuses approval or migration for a checkpoint with a live bump claim.
+A group skips checkpoints with live bump claims.
+`claim-group` selects compatible approved rows in line order by destination, branch, and policy.
+Under the queue lock, it writes the batch file and group record before it marks each row as claimed.
+The group record saves the request ID for each member.
+`recover-group` finds interrupted work, failed filings, and requested search resumes before the next claim.
+Recovery restores each claim by request ID.
+`recover-group` and `run-group` rebuild a missing batch from the saved members, including for Phase 5 groups.
+`run-group` uses the saved batch and releases the rows when the group ends.
+The queue saves final failure receipts before it closes a held group.
+The group keeps its record if the line lacks the original request for a pending or held checkpoint.
+The queue removes merged and returned requests by the member's saved request ID.
+The queue keeps rows when the old group record lacks their request IDs.
+Withdraw, replacement, migration, and cleanup save the disposition of each row before they change the line.
+Builds reads a preview of the group claims and queue.
+`resume-group` schedules the same group for rows that reach a search limit.
+The units board reads the line to show `<Nth> in line` for a waiting checkpoint.
 
 ### Queued checkpoint batches
 
