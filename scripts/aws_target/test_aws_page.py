@@ -1152,16 +1152,26 @@ class AwsCombinedTableTests(PageCostFixture):
           "Today shows the cost breakdown inside the limit");
     check(breakdown(yesterday) === "Used $3.00|Fixed $0.62|Hana storage $0.00|Booked rest of running machines $0.00|Total $3.62",
           "Yesterday shows the AWS bill breakdown");
-    check(breakdown(month) === "Used $4.00|Fixed $1.12|Hana storage $0.20|Booked rest of running machines $0.25|Total $5.37",
-          "The month shows the sum of both breakdowns");
+    check(breakdown(month) === "Used $4.00|Fixed $1.12|Hana storage $0.20|Booked rest of running machines $0.25|"
+          + "outside the daily limit $0.50|Total $5.87", "The month breakdown includes the outside spend");
+    const cents = cell => Math.round(Number(cell.innerText.slice(1)) * 100);
+    const monthCosts = [...month.querySelectorAll(".tile-row:not(.sub, .total) .n")].map(cents);
+    const monthTotal = cents(month.querySelector(".tile-row.total .n"));
+    check(monthCosts.reduce((sum, cost) => sum + cost, 0) === monthTotal, "The month costs add up to the Total row");
+    check(monthTotal === cents(month.querySelector(".tile-total .tile-usd")), "The month Total row matches the headline");
     check(note(today).includes("estimate of the $20.00 daily limit"), "Today gives the estimate and daily limit");
     check(note(yesterday).includes("AWS bill so far (it can still change), of the $70.00 daily limit (the highest limit that day)"),
           "Yesterday gives the bill so far and that day's highest limit");
     check(note(month).includes("The monthly limit counts both amounts."), "The month explains its limit");
-    check(today.querySelector(".tile-outside .tile-usd").innerText === "$0.50", "Outside spend stays separate");
+    const todayOutside = today.querySelector(".tile-outside .tile-usd");
+    const monthOutside = month.querySelector(".tile-row.outside .n");
+    check(todayOutside.innerText === "$0.50", "Today shows the outside spend");
+    check(getComputedStyle(monthOutside).color === getComputedStyle(todayOutside).color,
+          "The month and day use the same color for outside spend");
     for (const tile of [today, month]) {
       check(tile.querySelector(".tile-note + .spend-chart .spend-forecast-line"), "The note appears above the chart");
     }
+    check(document.getElementById("spend-note").hidden, "The separate Month forecast line hides when a chart appears");
 """)
 
     def test_a_column_header_sorts_the_price_rows_and_a_second_click_reverses_them(self) -> None:

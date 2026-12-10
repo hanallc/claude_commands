@@ -1059,13 +1059,14 @@ It shows a red edge for a launch refusal, `enabled.claude-aws=off` or an invalid
 It does not show when launches work or when no launch is recorded.
 The Spend card shows Today, Yesterday, and Month to date (Lists 1023 and 1241).
 Each tile puts the UTC day or month at the upper right.
-The card shows Used, Fixed, Booked rest of running machines, and Total inside the daily limit (picture 58b35fc5f5fd).
+The day tiles show Used, Fixed, Booked rest of running machines, and Total inside the daily limit (picture 58b35fc5f5fd).
 Used is Spot and On-Demand machine time. Fixed is the remaining cost and shows its Hana storage cost.
 Booked is the reserved gate and Hana machine time for the rest of the UTC day.
 The day total adds the displayed amounts inside and outside the daily limit, including booked machine time.
 Yesterday uses the AWS bill so far when available and the ledger estimate when there is no bill.
 Yesterday shows the highest daily limit from that day's `aws_target.conf` history (List 1042).
 The month tile sums both amounts for all days of the UTC month and shows the total run count.
+The month breakdown shows the amount outside the daily limit in the warning color and includes it in Total.
 The monthly limit counts spend inside and outside the daily limit.
 The run count includes each launch attempt once.
 Each tile with runs divides the unrounded total by its run count.
@@ -1073,9 +1074,10 @@ The Today chart uses accrued charges inside the daily limit, and the month chart
 Both charts include Cost Explorer fees.
 The month chart adds recorded fees to estimates and uses saved AWS bill totals as recorded.
 The charts show the limit and extend a forecast line from the last saved spend point.
-The forecast uses the fitted slope, with a minimum slope of zero.
+The Today forecast uses the fitted slope, with a minimum slope of zero.
 A forecast at or above the limit says "over the limit".
-The payload keeps the earlier breakdown, note, and forecast for pages that are already open.
+The page shows each available tile's breakdown and note on load and refresh.
+The page hides the separate Month forecast line when a Spend chart appears.
 The buildlog report and the AWS page share `spend.read_spend` and `spend.month_spend`.
 Read spend on the AWS page. The user removed `/aws_spend` on 2026-11-16.
 The hourly buildlog run collects AWS readings and publishes the page.

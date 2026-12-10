@@ -115,7 +115,7 @@ class SpendTile(TypedDict):
     # The label under `usd`, and the amount outside the daily limit beside it; absent on a card with no spend.
     inside: NotRequired[str]
     outside: NotRequired['OutsidePart']
-    # A page that is already open can refresh from this payload.
+    # The Spend card uses these rows on load and refresh.
     breakdown: NotRequired[list['SpendRow']]
 
 
@@ -154,8 +154,8 @@ class OutsidePart(TypedDict):
 class SpendRow(TypedDict):
     label: str
     usd: str
-    # 'sub' is a part of the row above it; 'total' is the sum of the plain rows.
-    kind: Literal['', 'sub', 'total']
+    # A 'sub' row shows part of the preceding cost. The total excludes these rows from its sum.
+    kind: Literal['', 'sub', 'outside', 'total']
 
 
 class LateBillData(TypedDict):
@@ -545,17 +545,24 @@ def without_prices(table: spot_table.Table) -> spot_table.Table:
                    rows=tuple(tuple(row[index] for index in keep) for row in table.rows))
 
 
-def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[str] = ()) -> SpendTile:
+def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[str] = (), *,
+              include_outside: bool = False) -> SpendTile:
     """Build a tile from the amounts rounded to cents."""
-    total = f'${card.used + card.fixed + card.booked:.2f}'
+    total = f'${card.total() if include_outside else card.inside_usd:.2f}'
+    outside: OutsidePart = {'usd': f'${card.outside:.2f}', 'label': 'outside the daily limit'}
+    breakdown: list[SpendRow] = [
+        {'label': 'Used', 'usd': f'${card.used:.2f}', 'kind': ''},
+        {'label': 'Fixed', 'usd': f'${card.fixed:.2f}', 'kind': ''},
+        {'label': 'Hana storage', 'usd': f'${card.hana_storage:.2f}', 'kind': 'sub'},
+        {'label': 'Booked rest of running machines', 'usd': f'${card.booked:.2f}', 'kind': ''},
+    ]
+    if include_outside:
+        breakdown.append({'label': outside['label'], 'usd': outside['usd'], 'kind': 'outside'})
+    breakdown.append({'label': 'Total', 'usd': total, 'kind': 'total'})
     tile: SpendTile = {
         'label': label, 'usd': total, 'note': note, 'inside': 'inside the daily limit',
-        'outside': {'usd': f'${card.outside:.2f}', 'label': 'outside the daily limit'},
-        'breakdown': [{'label': 'Used', 'usd': f'${card.used:.2f}', 'kind': ''},
-                      {'label': 'Fixed', 'usd': f'${card.fixed:.2f}', 'kind': ''},
-                      {'label': 'Hana storage', 'usd': f'${card.hana_storage:.2f}', 'kind': 'sub'},
-                      {'label': 'Booked rest of running machines', 'usd': f'${card.booked:.2f}', 'kind': ''},
-                      {'label': 'Total', 'usd': total, 'kind': 'total'}]}
+        'outside': outside, 'breakdown': breakdown,
+    }
     if words:
         tile['title'] = 'Outside the daily limit: ' + '; '.join(words)
     return tile
@@ -674,11 +681,11 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
     month_days = tuple(day for day in days if day.day.startswith(period))
     words = tuple(dict.fromkeys(words for day in month_days for words in day.outside_daily_limit.words))
     tile = card_tile('Month to date', month.card, f'UTC {period}, of the ${spend.monthly_limit:.2f} monthly limit. '
-                     + 'The monthly limit counts both amounts.', words)
+                     + 'The monthly limit counts both amounts.', words, include_outside=True)
     runs = sum(max(day.runs, day.outside_daily_limit.runs) for day in month_days)
     tile['period'] = period
     unrounded = sum((aws_spend.day_card(day, bill_so_far=day.day < today_key).total() for day in month_days), Decimal(0))
-    tile['readout'] = {'kind': 'month', 'runs': runs, 'total_usd': f'${month.to_date:.2f}',
+    tile['readout'] = {'kind': 'month', 'runs': runs, 'total_usd': tile['usd'],
                        'per_run': spend_per_run(unrounded, runs)}
     points = [(0, Decimal(0))]
     accrued = Decimal(0)
