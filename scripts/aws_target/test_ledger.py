@@ -1806,14 +1806,16 @@ class LedgerTests(CostFixture):
                     snapshot = ledger.CostLedger(folder).read_open_gate_evidence()
                 self.assertEqual([saved.attempt for saved in snapshot.gate_reservations], [booking.attempt])
                 self.assertEqual(snapshot.gate_quota_refusals, [quota])
-                reader = ledger.GateSpendingReader(folder)
-                self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, proposal),
-                                 '' if allows else 'monthly_limit')
-                with closing(sqlite3.connect(folder / 'cost-ledger-history.sqlite')) as db:
+                with closing(sqlite3.connect(folder / 'cost-ledger-history.sqlite')) as db, db:
                     with closing(db.execute('SELECT booking_id, attempt, usage_start, usage_end, seconds, outcome '
                                             + 'FROM bookings')) as result:
                         self.assertEqual(result.fetchall(), [(f"{document['epoch']}:2", ended.attempt,
                             self.start, midnight, 86400, 'terminated')])
+                    if allows:
+                        db.execute('DELETE FROM bookings').close()
+                reader = ledger.GateSpendingReader(folder)
+                self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, proposal),
+                                 '' if allows else 'monthly_limit')
 
     def test_gate_start_staging_refuses_a_changed_spending_revision(self) -> None:
         self.inventory(self.start)
