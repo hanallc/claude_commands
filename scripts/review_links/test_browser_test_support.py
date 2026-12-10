@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -11,7 +13,9 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import Mock, patch
 
+from scripts.lib.process_group import STOP_WAIT_SECONDS
 from scripts.lib.process_supervisor import ManagedProcess, launch
+from scripts.lib.socket_test_support import BROWSER_PREFIX, ShortSocketDirectory
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import browser_test_support
 
@@ -59,6 +63,41 @@ class MarionettePortTests(unittest.TestCase):
             with patch.object(time, "sleep", side_effect=write_port) as sleep:
                 port = browser_test_support.marionette_port(root, firefox, time.monotonic() + 30)
         self.assertEqual((port, sleep.call_count), (2828, 1))
+
+
+class BrowserCleanupTests(unittest.TestCase):
+    def test_interrupt_ends_ownership_before_the_socket_folder_is_removed(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=Path(temporary))
+            folder = Path(sockets.name)
+            with launch([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                        stdin=subprocess.PIPE) as process:
+                browser = browser_test_support.Browser(process, sockets)
+                cleanup = sockets.cleanup
+                wait = process.wait
+
+                def cleanup_after_exit() -> None:
+                    self.assertIsNotNone(process.poll())
+                    cleanup()
+
+                def interrupt_wait(timeout: float | None = None) -> int:
+                    if timeout == STOP_WAIT_SECONDS:
+                        raise KeyboardInterrupt
+                    return wait(timeout)
+
+                try:
+                    with (patch.object(process, "send_group_signal"),
+                          patch.object(process, "wait", side_effect=interrupt_wait),
+                          patch.object(sockets, "cleanup", side_effect=cleanup_after_exit)):
+                        with self.assertRaises(KeyboardInterrupt):
+                            browser.close()
+                    self.assertTrue(browser.closed)
+                    self.assertIsNotNone(process.poll())
+                    self.assertFalse(folder.exists())
+                    browser.close()
+                finally:
+                    process.close()
+                    cleanup()
 
 
 def dev_shm_files(group: int) -> set[str]:

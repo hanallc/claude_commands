@@ -222,8 +222,9 @@ class ManagedProcess[Output: (str, bytes)]:
         if self._closed or os.getpid() != self._owner.owner:
             return
         self._owner.close()
+        # Keep the status pipe open if this wait is interrupted.
+        status = self._guardian.wait(timeout=CLEANUP_SECONDS)
         try:
-            status = self._guardian.wait(timeout=CLEANUP_SECONDS)
             if status:
                 raise ChildProcessError(f"The guardian exited with status {status}.")
             _ = self.wait(0)

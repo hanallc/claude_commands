@@ -78,15 +78,26 @@ class Browser:
         self.process: ManagedProcess[bytes] = process
         self.closed: bool = False
         self.resources: ExitStack = ExitStack()
-        # The process stops before its socket folder goes.
-        if sockets is not None:
-            _ = self.resources.callback(sockets.cleanup)
-        _ = self.resources.callback(process.stop, STOP_WAIT_SECONDS)
+        self._sockets: ShortSocketDirectory | None = sockets
 
     def close(self) -> None:
-        if not self.closed:
-            self.closed = True
+        if self.closed:
+            return
+        try:
             self.resources.close()
+        finally:
+            try:
+                self.process.stop(STOP_WAIT_SECONDS)
+            except KeyboardInterrupt:
+                self.process.close()
+                self._finish_close()
+                raise
+            self._finish_close()
+
+    def _finish_close(self) -> None:
+        if self._sockets is not None:
+            self._sockets.cleanup()
+        self.closed = True
 
     @contextmanager
     def stop_on_error(self) -> Generator[None]:
@@ -189,7 +200,15 @@ class Chrome(Browser):
             self.session_storage_written = False
 
     def stall_text(self) -> str:
-        return chrome_stall_text(self.process, self.last_method, self.last_started)
+        message = chrome_stall_text(self.process, self.last_method, self.last_started)
+        try:
+            with (self.root / "chrome.log").open("rb") as log:
+                size = log.seek(0, os.SEEK_END)
+                _ = log.seek(max(0, size - 8192))
+                stderr = log.read(8192).decode(errors="replace").rstrip()
+        except OSError as error:
+            stderr = str(error)
+        return message + "\nChrome stderr:\n" + (stderr or "(empty)")
 
     def read(self, deadline: float) -> dict[str, object]:
         reader = self.process.stdout
@@ -240,7 +259,7 @@ class Chrome(Browser):
         while data:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([], [writer], [], remaining)[1] or time.monotonic() >= deadline:
-                raise TimeoutError(f"{method}: Chrome did not accept the command")
+                raise TimeoutError(f"Chrome did not accept the command. {self.stall_text()}")
             try:
                 written = os.write(writer.fileno(), data)
             except BlockingIOError:
