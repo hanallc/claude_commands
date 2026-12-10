@@ -732,8 +732,9 @@ def complete_gate_index_in(root: Path) -> Path | NoCompleteGateIndex:
     reused_sql, = expected.pop("gate_reused_modules")
     # Timing reports can use the previous schema during the rebuild.
     modules_sql, = expected["gate_modules"]
-    previous = modules_sql.replace(", input_key TEXT, reuse_evidence TEXT, stop_reason TEXT", "")
-    expected["gate_modules"].update((previous, previous.replace(", used_reads_set INTEGER", "")))
+    without_stop = modules_sql.replace(", stop_reason TEXT", "")
+    previous = without_stop.replace(", input_key TEXT, reuse_evidence TEXT", "")
+    expected["gate_modules"].update((without_stop, previous, previous.replace(", used_reads_set INTEGER", "")))
     current = index_path_in(root)
     candidates: list[tuple[float, Path]] = []
     read_wait = conf.read("buildlog").number("index_read_wait_seconds")

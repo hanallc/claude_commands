@@ -543,7 +543,7 @@ class IndexTests(unittest.TestCase):
         self.write(self.host_file, run, {**run, "id": "other",
                                         "modules": [{**template, "used_reads": ["other.py"]}]})
         columns, key, description = index.TABLES["gate_modules"]
-        legacy_columns = [column for column in columns if column[0] not in {"used_reads_set", "input_key", "reuse_evidence"}]
+        legacy_columns = [column for column in columns if column[0] not in {"used_reads_set", "input_key", "reuse_evidence", "stop_reason"}]
         legacy_indexes = tuple(statement for statement in index.COST_INDEXES if "gate_module_reuse" not in statement)
         with (mock.patch.dict(index.TABLES, {"gate_modules": (legacy_columns, key, description)}),
               mock.patch.object(index, "GATE_MODULE_COLUMNS", legacy_columns),
