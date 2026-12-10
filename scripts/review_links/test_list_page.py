@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -380,32 +380,20 @@ class ListPageTests(ListPageFixture):
                 self.assertIn(list_page.REVIEW_UNAVAILABLE, summary)
                 self.assertNotIn("Reviews done", summary)
 
-    def test_linked_change_card_passes_all_rows_to_the_resolver(self) -> None:
+    def test_linked_change_card_uses_the_last_row_for_its_key(self) -> None:
         item, _, status = self.linked_change_records()
         key = 'sdlc/C1'
-        members = staff.snapshot()
-        current = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
-        earlier = replace(current, title='Earlier change row')
-        resolve = review_page.resolve_list_reviews
-        candidates: list[review_items.ReviewItem] = []
-
-        def track(records: list_page.ReviewRecords, request: review_page.ListReviewKeys | review_page.ListReviewLink,
-                  *, read: Callable[[frozenset[str]], Iterable[review_items.ReviewItem]],
-                  mode: review_page.ListReviewReadMode) -> Mapping[review_page.ListReviewKey, review_items.ReviewItem]:
-            def capture(keys: frozenset[str]) -> Iterable[review_items.ReviewItem]:
-                rows = tuple(read(keys))
-                candidates.extend(rows)
-                return rows
-
-            return resolve(records, request, read=capture, mode=mode)
-
+        current = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
+        source = current.source
+        assert isinstance(source, review_items.ChangeSource)
+        old_check = 'Check the earlier version.'
+        earlier = replace(current, source=replace(source, row={**source.row, 'How to check': old_check}))
         _ = change_page.console_folder(status.root)
-        with (patch.object(review_items, 'change_items', return_value=[earlier, current]),
-              patch.object(review_page, 'resolve_list_reviews', side_effect=track)):
+        with patch.object(review_items, 'change_items', return_value=[earlier, current]) as read:
             body = list_page.linked_change_card(status.root, f'{MORTY.id}/{item.id}', key)
-        self.assertEqual([row.title for row in candidates], [earlier.title, current.title],
-                         'The Change card must pass both rows to the resolver.')
-        self.assertTrue(body)
+        read.assert_called_once()
+        self.assertIn(source.row['How to check'], body)
+        self.assertNotIn(old_check, body)
 
     def test_list_ids_use_the_shared_no_wrap_cell(self) -> None:
         _ = self.add("Readable item number")
