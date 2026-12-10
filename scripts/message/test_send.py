@@ -7120,6 +7120,15 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("New report before reboot.", new.text)
         self.assertEqual(timers.active_callbacks(), [])
 
+    def test_session_start_with_no_saved_group_or_journal_makes_no_timer_call(self) -> None:
+        hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
+        start = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
+        log = self.root / "producer-timers"
+        with (mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+              mock.patch("sys.stdin", io.StringIO('{"session_id":"fixture","source":"startup"}'))):
+            start()
+        self.assertNotIn("director-group-scan", log.read_text() if log.exists() else "")
+
     def test_unrelated_session_start_recovers_a_retired_directors_mailbox(self) -> None:
         _ = self.director_batch()
         self.session("supervisor", "Supervisor", listen=True)
@@ -7173,7 +7182,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertEqual(shutdown.main(retry.callback), 0)
                 self.assertEqual(shutdown.main(retry.callback), 0)
                 self.assertEqual(shutdown.main(scanner.callback), 0)
-                self.assertEqual(timers.active_callbacks(include_scan=True), [scanner])
+                # Nothing waits now, so the scan stops its own timer.
+                self.assertEqual(timers.active_callbacks(include_scan=True), [])
             self.assertTrue(journal.exists())
         delivered, = self.relayed
         self.assertEqual(delivered.key, f"retired-director:{row.id}:{original['key']}")
@@ -7853,9 +7863,10 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             _ = inbox.write_text(json.dumps(accepted))
             return codex_daemon.Queued()
 
-        def received(path: Path, thread: str, message_id: str, text: str, *, timeout: float) -> bool:
+        def received(path: Path, thread: str, message_id: str, text: str, *, timeout: float) -> codex_daemon.BatchReceipt:
             del path, timeout
-            return [thread, message_id, text] in cast(list[list[str]], json.loads(inbox.read_text()))
+            found = [thread, message_id, text] in cast(list[list[str]], json.loads(inbox.read_text()))
+            return codex_daemon.BatchReceipt.RECEIVED if found else codex_daemon.BatchReceipt.ABSENT
 
         with (mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
               mock.patch.object(codex_daemon, "queue", side_effect=queue),
@@ -7896,10 +7907,11 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             _ = inbox.write_text(json.dumps(accepted))
             return codex_daemon.Queued()
 
-        def received(path: Path, thread: str, message_id: str, text: str, *, timeout: float) -> bool:
+        def received(path: Path, thread: str, message_id: str, text: str, *, timeout: float) -> codex_daemon.BatchReceipt:
             self.assertEqual(path, daemon.socket)
             self.assertGreater(timeout, 0)
-            return [thread, message_id, text] in cast(list[list[str]], json.loads(inbox.read_text()))
+            found = [thread, message_id, text] in cast(list[list[str]], json.loads(inbox.read_text()))
+            return codex_daemon.BatchReceipt.RECEIVED if found else codex_daemon.BatchReceipt.ABSENT
 
         def deliver(body: str, *flags: str) -> send.Result:
             return send.send(local_options(["--to", "codex:recipient", "--from", "fixture", "--text", body, *flags]))
@@ -7938,7 +7950,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         assert notice is not None
         self.assertEqual(Path(notice[1]).read_text().count(report), 1)
 
-    def test_codex_batch_crash_after_the_marker_retries_with_a_warning_after_the_wait(self) -> None:
+    def test_codex_batch_crash_after_the_marker_sends_again_at_once_after_a_complete_miss(self) -> None:
         at = self.producer_batch()
         owner = self.daemon_owner()
         owner.socket.parent.mkdir(parents=True)
@@ -7946,8 +7958,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         (self.root / "sessions/recipient.json").unlink()
         key = review_hold.BatchRecipientKey("recipient")
         transport: list[str] = []
-        copies: list[str] = []
-        _ = write_config_fixture(self.root / "config/send.conf", "codex_batch_receipt_wait_seconds=60")
+        copies: list[dict[str, object]] = []
 
         def daemon(connection: socket.socket) -> None:
             reply(connection, receive_frame(connection), {})
@@ -7958,13 +7969,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 return
             transport.append(cast(str, request["method"]))
             if request["method"] == "thread/queue/add":
-                params = cast(dict[str, object], request["params"])
-                item, = cast(list[dict[str, str]], params["input"])
-                copies.append(item["text"])
-                if len(copies) == 1:
-                    send_frame(connection, {"id": request["id"], "error": {"code": -32602, "message": "fixture refusal"}})
-                else:
-                    reply(connection, request, {"result": "accepted", "queueItemId": "fixture-id"})
+                copies.append(cast(dict[str, object], request["params"]))
+                reply(connection, request, {"result": "accepted", "queueItemId": "fixture-id"})
                 return
             reply(connection, request, {"data": []})
             if request["method"] == "thread/queue/list":
@@ -7983,95 +7989,96 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 assert isinstance(batch, review_hold.ReservedMessageBatch)
                 saved = send.read_key_states()[batch.receipt].get("codex_batch_queue")
                 assert saved is not None
-                self.assertEqual(saved["thread"], "recipient")
-                self.assertIsInstance(send.release_producer_batch(key), send.CodexBatchPending)
-                self.assertEqual(review_hold.reserved_batch(key), batch)
-            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=119)):
-                self.assertEqual(send.release_producer_batch(key).outcome, "pending")
-                self.assertEqual(copies, [])
-            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=120)):
-                self.assertEqual(send.release_producer_batch(key).outcome, "failed")
-                self.assertEqual(review_hold.reserved_batch(key), batch)
-            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=121)):
                 result = send.release_producer_batch(key)
                 self.assertEqual(result.outcome, "sent", result.detail)
                 self.assertFalse(review_hold.has_producer_batch(key))
                 self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
-            receipt_check = ["thread/queue/list", "thread/turns/list"]
-            self.assertEqual(transport, receipt_check * 3 + ["thread/queue/add", *receipt_check, "thread/queue/add"])
-            refused, notice = copies
-            self.assertEqual(refused, notice)
-            self.assertIn("This notice may repeat.", notice.splitlines())
-            location = re.search(r'held messages in ([^\n]+), under "([^"\n]+)"', notice)
-            assert location is not None
-            saved = Path(location[1]).read_text()
-            self.assertEqual(saved.count("First report."), 1)
-            self.assertEqual(saved.count("Second report."), 1)
-            self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
+        self.assertEqual(transport, ["thread/queue/list", "thread/turns/list", "thread/queue/add"])
+        copy, = copies
+        self.assertEqual(copy["clientUserMessageId"], saved["message_id"])
+        notice, = cast(list[dict[str, str]], copy["input"])
+        self.assertNotIn("This notice may repeat.", notice["text"])
+        location = re.search(r'held messages in ([^\n]+), under "([^"\n]+)"', notice["text"])
+        assert location is not None
+        saved_text = Path(location[1]).read_text()
+        self.assertEqual(saved_text.count("First report."), 1)
+        self.assertEqual(saved_text.count("Second report."), 1)
+        self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
 
-    def test_codex_batch_checks_the_original_receipt_after_failed_retries(self) -> None:
+    def codex_batch_receipts(self, receipt: Callable[[], codex_daemon.BatchReceipt], *, confirm_second: bool
+                             ) -> tuple[datetime, review_hold.BatchRecipientKey, list[tuple[str, str]]]:
+        """Send one producer group whose first queue reply is lost, and answer receipt reads from the callback."""
         at = self.producer_batch()
         owner = self.daemon_owner()
-        owner.socket.parent.mkdir(parents=True)
         row = daemon_session_row(owner, "recipient", "Recipient")
         (self.root / "sessions/recipient.json").unlink()
-        key = review_hold.BatchRecipientKey("recipient")
-        _ = write_config_fixture(self.root / "config/send.conf", "codex_batch_receipt_wait_seconds=60")
-        requests: list[dict[str, object]] = []
-        receipt_visible = Event()
+        submitted: list[tuple[str, str]] = []
 
-        def daemon(connection: socket.socket) -> None:
-            reply(connection, receive_frame(connection), {})
-            self.assertEqual(receive_frame(connection)["method"], "initialized")
-            request = receive_frame(connection)
-            if request["method"] == "thread/queue/add":
-                requests.append(cast(dict[str, object], request["params"]))
-                if receipt_visible.is_set():
-                    reply(connection, request, {})
-                elif len(requests) == 2:
-                    send_frame(connection, {"id": request["id"], "error": {"code": -32602, "message": "fixture refusal"}})
-            else:
-                self.assertEqual(request["method"], "thread/queue/list")
-                reply(connection, request, {"data": requests[:1] if receipt_visible.is_set() else []})
-                if not receipt_visible.is_set():
-                    history = receive_frame(connection)
-                    self.assertEqual(history["method"], "thread/turns/list")
-                    reply(connection, history, {"data": []})
+        def queue(_daemon: codex_daemon.CodexDaemon, _thread: str, text: str, *, timeout: float,
+                  message_id: str = "", before_request: Callable[[], None] | None = None) -> codex_daemon.QueueResult:
+            self.assertGreater(timeout, 0)
+            if before_request is not None:
+                before_request()
+            submitted.append((message_id, text))
+            if message_id and (not confirm_second or len(submitted) == 1):
+                return codex_daemon.QueueUnconfirmed("fixture lost the queue reply")
+            return codex_daemon.Queued()
 
-        with mock.patch.object(roster, "roster", return_value=roster.Roster([row], [])):
-            for body in ("First report.", "Second report."):
-                result = send.send(local_options(["--to", "codex:recipient", "--text", body]))
-                self.assertEqual(result.outcome, "kept", result.detail)
-            with (FakeDaemon(owner.socket, daemon),
-                  mock.patch.object(send, "now", return_value=at + timedelta(seconds=60))):
-                self.assertEqual(send.release_producer_batch(key).outcome, "pending")
-            owner.socket.unlink()
-            batch = review_hold.reserved_batch(key)
-            self.assertIsInstance(batch, review_hold.ReservedMessageBatch)
-            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=120)):
-                self.assertEqual(send.release_producer_batch(key).outcome, "failed")
-                self.assertEqual(review_hold.reserved_batch(key), batch)
-            with FakeDaemon(owner.socket, daemon, repeat=True):
-                with mock.patch.object(send, "now", return_value=at + timedelta(seconds=121)):
-                    self.assertEqual(send.release_producer_batch(key).outcome, "failed")
-                    self.assertEqual(review_hold.reserved_batch(key), batch)
-                receipt_visible.set()
-                with mock.patch.object(send, "now", return_value=at + timedelta(seconds=122)):
-                    self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED))
-                    self.assertFalse(review_hold.has_producer_batch(key))
-        _original, refused = requests
-        notice, = cast(list[dict[str, str]], refused["input"])
-        self.assertIn("This notice may repeat.", notice["text"].splitlines())
+        def received(_path: Path, _thread: str, _message_id: str, _text: str, *, timeout: float) -> codex_daemon.BatchReceipt:
+            self.assertGreater(timeout, 0)
+            return receipt()
 
-    def test_codex_batch_checks_the_original_receipt_after_a_claude_retry_stops_before_the_write(self) -> None:
+        _ = self.enterContext(mock.patch.object(roster, "roster", return_value=roster.Roster([row], [])))
+        _ = self.enterContext(mock.patch.object(codex_daemon, "queue", side_effect=queue))
+        _ = self.enterContext(mock.patch.object(codex_daemon, "batch_received", side_effect=received))
+        result = send.send(local_options(["--to", "codex:recipient", "--text", "Report for the producer."]))
+        self.assertEqual(result.outcome, "kept", result.detail)
+        return at, review_hold.BatchRecipientKey("recipient"), submitted
+
+    def test_codex_batch_lost_reply_sends_one_copy_with_the_same_id_after_a_complete_miss(self) -> None:
+        at, key, submitted = self.codex_batch_receipts(lambda: codex_daemon.BatchReceipt.ABSENT, confirm_second=True)
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=60)):
+            result = send.release_producer_batch(key)
+        self.assertEqual(result.outcome, "sent", result.detail)
+        (first_id, first), (second_id, second) = submitted
+        self.assertEqual((second_id, second), (first_id, first))
+        self.assertNotIn("This notice may repeat.", first)
+        self.assertFalse(review_hold.has_producer_batch(key))
+
+    def test_codex_batch_failed_receipt_read_keeps_the_group_pending_with_no_copy(self) -> None:
+        receipts = [codex_daemon.BatchReceipt.UNKNOWN]
+        at, key, submitted = self.codex_batch_receipts(lambda: receipts[-1], confirm_second=False)
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=60)):
+            self.assertIsInstance(send.release_producer_batch(key), send.CodexBatchPending)
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=10)):
+            self.assertIsInstance(send.release_producer_batch(key), send.CodexBatchPending)
+        self.assertEqual(len(submitted), 1)
+        receipts.append(codex_daemon.BatchReceipt.RECEIVED)
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=11)):
+            self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertEqual(len(submitted), 1)
+        self.assertFalse(review_hold.has_producer_batch(key))
+
+    def test_urgent_send_while_a_codex_group_is_pending_goes_at_once_alone(self) -> None:
+        at, key, submitted = self.codex_batch_receipts(lambda: codex_daemon.BatchReceipt.UNKNOWN, confirm_second=False)
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=60)):
+            self.assertIsInstance(send.release_producer_batch(key), send.CodexBatchPending)
+            result = send.send(local_options(["--to", "codex:recipient", "--text", "Check the build now.", "--urgent"]))
+        self.assertEqual(result.outcome, "sent", result.detail)
+        (group_id, group), (urgent_id, urgent) = submitted
+        self.assertNotEqual(urgent_id, group_id)
+        self.assertIn("Check the build now.", urgent)
+        self.assertNotIn("Report for the producer.", urgent)
+        self.assertNotIn("Check the build now.", group)
+        self.assertIsInstance(review_hold.reserved_batch(key), review_hold.ReservedMessageBatch)
+
+    def test_codex_batch_finishes_a_claude_retry_after_a_complete_miss(self) -> None:
         at = self.producer_batch()
         owner = self.daemon_owner()
         codex = daemon_session_row(owner, "recipient", "Recipient")
         (self.root / "sessions/recipient.json").unlink()
         key = review_hold.BatchRecipientKey("recipient")
-        _ = write_config_fixture(self.root / "config/send.conf", "codex_batch_receipt_wait_seconds=60")
         submitted: list[tuple[Path, str, str, str]] = []
-        receipt_visible = False
 
         def queue(daemon: codex_daemon.CodexDaemon, thread_id: str, text: str, *,
                   timeout: float, message_id: str, before_request: Callable[[], None]) -> codex_daemon.QueueResult:
@@ -8080,9 +8087,10 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             submitted.append((daemon.socket, thread_id, message_id, text))
             return codex_daemon.QueueUnconfirmed("fixture lost the queue reply")
 
-        def received(path: Path, thread: str, message_id: str, text: str, *, timeout: float) -> bool:
+        def received(path: Path, thread: str, message_id: str, text: str, *, timeout: float) -> codex_daemon.BatchReceipt:
             self.assertGreater(timeout, 0)
-            return receipt_visible and (path, thread, message_id, text) in submitted
+            self.assertIn((path, thread, message_id, text), submitted)
+            return codex_daemon.BatchReceipt.ABSENT
 
         with (mock.patch.object(roster, "roster", return_value=roster.Roster([codex], [])) as observe,
               mock.patch.object(codex_daemon, "queue", side_effect=queue),
@@ -8104,21 +8112,22 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             claims = send.pending_deliveries(send.read_key_states()[batch.receipt])
             (claim,) = [attempt["postmaster"] for attempt in claims.values() if "postmaster" in attempt]
             self.assertEqual(claim["stage"], "direct-relay-ready")
-            receipt_visible = True
             with mock.patch.object(send, "now", return_value=at + timedelta(seconds=121)):
-                self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED))
-            self.assertEqual(len(submitted), 1)
-            self.assertEqual(self.relayed, [])
+                result = send.release_producer_batch(key)
+            self.assertEqual(result.outcome, "sent", result.detail)
+            # After a complete miss, the lost reply gives one more copy with the same ID.
+            first, second = submitted
+            self.assertEqual(first, second)
+            self.assertEqual(len(self.relayed), 1)
             self.assertFalse(review_hold.has_producer_batch(key))
 
-    def test_codex_batch_with_a_legacy_unmarked_pane_retries_after_the_wait(self) -> None:
+    def test_codex_batch_with_a_legacy_unmarked_pane_sends_again_at_once(self) -> None:
         at = self.producer_batch()
         owner = self.daemon_owner()
         row = replace(daemon_session_row(owner, "recipient", "Recipient"),
                       reach=roster.Messageable("codex:recipient"), pane=HerdrPlace("fixture", "w1:p1"))
         (self.root / "sessions/recipient.json").unlink()
         key = review_hold.BatchRecipientKey("recipient")
-        _ = write_config_fixture(self.root / "config/send.conf", "codex_batch_receipt_wait_seconds=60")
         prompts: list[str] = []
 
         def prompt(_place: HerdrPlace, text: str, *, target: str, timeout: float,
@@ -8139,19 +8148,12 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 assert isinstance(batch, review_hold.ReservedMessageBatch)
                 with send.key_states() as states:
                     del states[batch.receipt]["codex_batch_pane"]
-                    del states[batch.receipt]["codex_batch_wait_started"]
-                self.assertEqual(send.release_producer_batch(key).outcome, "pending")
-                self.assertEqual(review_hold.reserved_batch(key), batch)
-            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=119)):
-                self.assertEqual(send.release_producer_batch(key).outcome, "pending")
-                self.assertEqual(prompts, [])
-            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=120)):
                 result = send.release_producer_batch(key)
                 self.assertEqual(result.outcome, "sent", result.detail)
                 self.assertFalse(review_hold.has_producer_batch(key))
                 self.assertEqual(send.release_producer_batch(key).detail, "no message batch is due")
         text, = prompts
-        self.assertIn("This notice may repeat.", text.splitlines())
+        self.assertNotIn("This notice may repeat.", text.splitlines())
         self.assertIn(f"Batch receipt: {batch.receipt}", text.splitlines())
         self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
 

@@ -78,6 +78,7 @@ from scripts.lib import process_group, process_start, conf, berth_board, git_exc
 from scripts.lib.file_lock import exclusive
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import review_hold, sessions, session_send, send_budget, send_result
+from scripts.message.review_hold import retirement_journal_folder
 from scripts.production import (
     staff,
     staff_sources,
@@ -2106,10 +2107,6 @@ def unit_machine_is_local(machine: str) -> bool:
     return machine.split(".", 1)[0].casefold() in {local_machine().split(".", 1)[0].casefold(), alias}
 
 
-def retirement_journal_folder() -> Path:
-    return Path(os.environ.get("SHUTDOWN_STATE_DIR", str(Path.home() / ".local/state/shutdown"))) / "retire-worktrees"
-
-
 def retirement_journal(row: staff.StaffRow) -> Path:
     return retirement_journal_folder() / f"{row.id}.json"
 
@@ -3257,6 +3254,9 @@ def scan_director_group_recovery() -> int:
                 review_hold.arm_director_group_retry(identity)
             except OSError as error:
                 errors.append(str(error))
+        if not owners and not errors:
+            # Nothing waits, so the scan stops its own timer. Session start arms it again for a saved group.
+            review_hold.stop_director_group_scan()
     except RETIREMENT_IO_ERRORS as error:
         errors.append(str(error))
     for message in errors:

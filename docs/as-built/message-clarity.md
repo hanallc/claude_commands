@@ -173,19 +173,25 @@ A retry checks the current conversation and sends the saved group after a confir
 
 A transient systemd user timer runs `send.py release-producer-batch`.
 Producer batches use the staff ID. Director batches use the conversation ID and save the staff ID for delivery.
-After an uncertain Codex submission, each release checks for a receipt in the saved threads.
+The Codex daemon does not drop a second queue request with the same `clientUserMessageId`.
+So a new copy of a group goes only after a complete read finds no copy.
+After an uncertain Codex submission, the release reads the saved daemon queue and every turn page of the saved thread.
 This check also runs before the release recovers an unfinished retry through Claude.
-`codex_batch_receipt_wait_seconds` in `config/send.conf` sets the wait after submission starts.
-For an older record without a start time, the wait starts at the first receipt check.
-Older pane records without a saved thread also use this wait.
-A positive receipt settles the group.
-If the wait expires without a receipt, the release sends the group with the line "This notice may repeat."
-The warning stays with the group until delivery succeeds.
+A copy in the queue or in a turn settles the group.
+A failed read or a deadline during the read keeps the group pending for the next release.
+A complete read with no copy lets the release send the group again at once with the same ID.
+When no daemon listens on the saved socket, the release reads the thread transcript instead.
+A submission whose owner process is still alive stays pending.
+An urgent message joins a saved group only when the group can go at once.
+Otherwise the urgent message goes alone at once, and the group stays for its next release.
+The conversation lock for a staff recipient waits at most the delivery timeout. Then the send is pending.
 An early timer schedules the current release time when necessary.
 An early director callback returns after it schedules the later release.
 If a director group timer cannot start, the new message uses normal delivery.
 Typed input and session start update batches by staff ID. Director groups use separate keys.
 Session start arms a recurring timer for the director's staff ID before it tries delivery.
+Session start also arms one scan timer, but only when a file read finds a saved director group.
+The scan arms the timer of each owner. When no group or retirement journal waits, the scan stops its own timer.
 The timer checks saved conversations for that staff ID in sent order.
 The release checks current staff ownership and the live process before it sends.
 An earlier pending group delays a later group.
@@ -197,7 +203,7 @@ A timer start failure reports an error and keeps the saved groups.
 A normal send checks for a due group before it saves the new message.
 
 An active producer receives a message marked `--urgent` or prefixed with `URGENT:` at once.
-The delivery includes any saved group.
+The delivery includes any saved group that can go at once.
 A paused producer receives the messages with the pause continuation.
 The pause lock protects the transfer.
 

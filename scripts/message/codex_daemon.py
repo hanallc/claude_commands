@@ -14,7 +14,6 @@ import socket
 import struct
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import suppress
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
@@ -452,8 +451,10 @@ def _pages(client: _DaemonClient, method: str, **params: object) -> Iterator[dic
         for item in _as_list(result.get("data")):
             yield _as_dict(item)
         cursor = _as_string(result.get("nextCursor"))
-        if not cursor or cursor in seen:
+        if not cursor:
             return
+        if cursor in seen:
+            raise ValueError(f"{method}: nextCursor repeated")
         seen.add(cursor)
         params["cursor"] = cursor
 
@@ -466,26 +467,39 @@ def _matches_text(value: object, text: str) -> bool:
     return part.get("type") == "text" and part.get("text") == text
 
 
-def batch_received(socket_path: Path, thread_id: str, message_id: str, text: str, *, timeout: float) -> bool:
-    """Find positive acceptance in the daemon queue or in the original thread's turns."""
+class BatchReceipt(Enum):
+    """What one daemon read proves about a queued batch."""
+    RECEIVED = "received"
+    # The queue and every turn page were read to the end, and no copy is there.
+    ABSENT = "absent"
+    # A read failed or passed its deadline, so a copy can still be there.
+    UNKNOWN = "unknown"
+    # No daemon listens on the socket, so the daemon queue is gone.
+    STOPPED = "stopped"
+
+
+def batch_received(socket_path: Path, thread_id: str, message_id: str, text: str, *, timeout: float) -> BatchReceipt:
+    """Find the batch in the daemon queue or in the thread's turns, and tell a complete miss from a failed read."""
     if not thread_id or not message_id:
-        return False
+        return BatchReceipt.UNKNOWN
     client: _DaemonClient | None = None
     try:
-        client = _DaemonClient(socket_path, _OperationDeadline.starting_now(timeout))
+        try:
+            client = _DaemonClient(socket_path, _OperationDeadline.starting_now(timeout))
+        except (ConnectionRefusedError, FileNotFoundError):
+            return BatchReceipt.STOPPED
         _initialize_queue_client(client)
-        with suppress(OSError, ValueError):
-            for entry in _pages(client, "thread/queue/list", threadId=thread_id):
-                if entry.get("clientUserMessageId") == message_id and _matches_text(entry.get("input"), text):
-                    return True
+        for entry in _pages(client, "thread/queue/list", threadId=thread_id):
+            if entry.get("clientUserMessageId") == message_id and _matches_text(entry.get("input"), text):
+                return BatchReceipt.RECEIVED
         for turn in _pages(client, "thread/turns/list", threadId=thread_id, itemsView="full", limit=20):
             for item in map(_as_dict, _as_list(turn.get("items"))):
                 if (item.get("type") == "userMessage" and item.get("clientId") == message_id
                         and _matches_text(item.get("content"), text)):
-                    return True
+                    return BatchReceipt.RECEIVED
     except (OSError, ValueError):
-        pass
+        return BatchReceipt.UNKNOWN
     finally:
         if client is not None:
             client.close()
-    return False
+    return BatchReceipt.ABSENT

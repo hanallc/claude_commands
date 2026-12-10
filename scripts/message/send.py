@@ -534,9 +534,6 @@ class KeyState(CodexBatchReceiptTarget):
     once_delivery_interrupted: NotRequired[bool]
     director_relay_expired: NotRequired[Literal[True]]
     user_question: NotRequired[LegacyQuestionSend]
-    codex_batch_earlier_targets: NotRequired[list[CodexBatchReceiptTarget]]
-    codex_batch_wait_started: NotRequired[float]
-    codex_batch_may_repeat: NotRequired[bool]
     legacy_worker_pane: NotRequired[LegacyWorkerPaneTarget]
     batch_submission: NotRequired[BatchSubmission]
 
@@ -1070,7 +1067,6 @@ class CodexBatchPending(Result):
 
 POSTMASTER_UNCONFIRMED = "postmaster delivery is unconfirmed; the message may already have arrived; do not resend it by hand"
 BATCH_SUBMISSION_UNCONFIRMED = "the batch may already have arrived"
-CODEX_BATCH_REPEAT_NOTICE = "This notice may repeat."
 
 
 @dataclass(frozen=True)
@@ -1376,7 +1372,6 @@ class Options(NamedTuple):
     director_release: DirectorGroupRelay | Literal[False] = False
     acceptance: SendAcceptance = OrdinarySendAcceptance()
     review_ask: str = ""
-    codex_batch_may_repeat: bool = False
     owner_generation: int = 0
     delivery_id: str = ""
     broadcast_retry: bool = False
@@ -2149,15 +2144,6 @@ def record_once_locked(keys: Iterable[str], *, require_readable: bool = False) -
         if "codex_batch_pane" in state:
             del state["codex_batch_pane"]
             changed = True
-        if "codex_batch_earlier_targets" in state:
-            del state["codex_batch_earlier_targets"]
-            changed = True
-        if "codex_batch_wait_started" in state:
-            del state["codex_batch_wait_started"]
-            changed = True
-        if "codex_batch_may_repeat" in state:
-            del state["codex_batch_may_repeat"]
-            changed = True
         if "batch_submission" in state:
             del state["batch_submission"]
             changed = True
@@ -2475,24 +2461,13 @@ def mark_batch_submitting(key: str, codex: CodexBatchReceiptTarget | None = None
     with key_states(require_readable=True) as states:
         state = states.setdefault(key, {"last": {}}) if codex is not None else states[key]
         if codex is not None:
-            queue = state.pop("codex_batch_queue", None)
-            pane = state.pop("codex_batch_pane", None)
-            if state.get("codex_batch_may_repeat"):
-                earlier: CodexBatchReceiptTarget = {}
-                if queue is not None:
-                    earlier["codex_batch_queue"] = queue
-                if pane is not None:
-                    earlier["codex_batch_pane"] = pane
-                if earlier:
-                    targets = state.setdefault("codex_batch_earlier_targets", [])
-                    if earlier not in targets:
-                        targets.append(earlier)
+            _ = state.pop("codex_batch_queue", None)
+            _ = state.pop("codex_batch_pane", None)
             if "codex_batch_queue" in codex:
                 state["codex_batch_queue"] = codex["codex_batch_queue"]
             if "codex_batch_pane" in codex:
                 state["codex_batch_pane"] = codex["codex_batch_pane"]
             state["batch_submission"] = PreparedBatchSubmission(stage="prepared")
-            state["codex_batch_wait_started"] = now().timestamp()
         start_batch_submission(state, pid, owner.start)
 
 
@@ -3368,7 +3343,7 @@ def _forget_delivery(key: str, to: str, at: datetime | None, *, push: PushIdenti
                 del state["pending"]
         if not state["last"] and not any(field in state for field in (
                 "acknowledged", "once_accepted", "once_confirmed", "once_remote", "once_delivery_interrupted",
-                "codex_batch_queue", "codex_batch_pane", "codex_batch_earlier_targets",
+                "codex_batch_queue", "codex_batch_pane",
                 "legacy_worker_pane", "batch_submission", "clearing", "clearings")):
             del states[key]
 
@@ -5947,8 +5922,7 @@ def deliver_codex(
         digest = hashlib.sha256(json.dumps((key, review_recipient)).encode()).hexdigest()
         target = CodexBatchQueueTarget(thread=recipient.thread_id, message_id=f"message-review-{digest}",
                                        text=text, socket=str(recipient.daemon.socket))
-        queued = _queue_codex_message(message, recipient, target["text"], timeout, message_id=target["message_id"],
-                                      before_request=partial(mark_batch_submitting, key, {"codex_batch_queue": target}))
+        queued = _queue_codex_batch(message, recipient, key, target, timeout)
         if isinstance(queued, codex_daemon.Queued):
             record_once(key)
         elif isinstance(queued, codex_daemon.QueueUnconfirmed):
@@ -5978,6 +5952,23 @@ def deliver_codex(
     if never_submitted:
         return RecipientNotReached("failed", queued.reason)
     return Result("failed", queued.reason)
+
+
+def _queue_codex_batch(message: Message, recipient: CodexSessionRecipient, key: str, target: CodexBatchQueueTarget,
+                       timeout: float) -> codex_daemon.QueueResult:
+    """Queue the group. After a lost reply, read the daemon at once and send one more copy only after complete misses."""
+    def submit() -> codex_daemon.QueueResult:
+        return _queue_codex_message(message, recipient, target["text"], timeout, message_id=target["message_id"],
+                                    before_request=partial(mark_batch_submitting, key, {"codex_batch_queue": target}))
+
+    queued = submit()
+    if isinstance(queued, codex_daemon.QueueUnconfirmed):
+        receipt = codex_batch_queue_received(target, timeout=timeout)
+        if receipt is codex_daemon.BatchReceipt.RECEIVED:
+            return codex_daemon.Queued()
+        if receipt is codex_daemon.BatchReceipt.ABSENT:
+            queued = submit()
+    return queued
 
 
 def _queue_codex_message(message: Message, recipient: CodexSessionRecipient, text: str, timeout: float, *,
@@ -6802,7 +6793,7 @@ def parse(argv: list[str]) -> Options:
     get = {name: attr(args, name) for name in Options._fields
            if name not in {"action", "selection", "scope", "values", "commands", "shown_sender", "sender_origin",
                            "reference", "recipient_identity", "silence_policy", "producer_release", "director_release",
-                           "acceptance", "codex_batch_may_repeat", "owner_generation", "delivery_id"}}
+                           "acceptance", "owner_generation", "delivery_id"}}
     recipient_key = optional_str(attr(args, "recipient_key"))
     options = Options(selection=selection, sender=optional_str(get["sender"]), summary=optional_str(get["summary"]),
                       key=optional_str(get["key"]), repeat_minutes=optional_float(get["repeat_minutes"]),
@@ -7314,31 +7305,56 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
     return status
 
 
-def codex_batch_queue_received(target: CodexBatchQueueTarget, *, timeout: float) -> bool:
-    """Read the saved daemon or locate the original thread for a legacy record."""
+def codex_batch_queue_received(target: CodexBatchQueueTarget, *, timeout: float) -> codex_daemon.BatchReceipt:
+    """Read the saved daemon, or the thread transcript when no daemon holds the thread."""
     if "socket" in target:
         socket_path = Path(target["socket"])
     else:
         thread_id = target["thread"]
         sockets = {read.owner.socket for read in codex_daemon.read_daemons(os.environ)
                    if isinstance(read.sessions, list) and any(row.thread_id == thread_id for row in read.sessions)}
-        if len(sockets) != 1:
-            return False
+        if len(sockets) > 1:
+            return codex_daemon.BatchReceipt.UNKNOWN
+        if not sockets:
+            return codex_batch_pane_received(CodexBatchPaneTarget(thread=target["thread"], text=target["text"]), final=True)
         socket_path, = sockets
-    return codex_daemon.batch_received(socket_path, target["thread"], target["message_id"], target["text"], timeout=timeout)
+    receipt = codex_daemon.batch_received(socket_path, target["thread"], target["message_id"], target["text"],
+                                          timeout=timeout)
+    if receipt is codex_daemon.BatchReceipt.STOPPED:
+        # The daemon queue stopped with its daemon. Only a started turn remains, in the thread transcript.
+        return codex_batch_pane_received(CodexBatchPaneTarget(thread=target["thread"], text=target["text"]), final=True)
+    return receipt
 
 
-def codex_batch_pane_received(target: CodexBatchPaneTarget) -> bool:
-    """Find the complete marked input in the original Codex transcript."""
+def codex_thread_is_current(thread: str) -> bool:
+    try:
+        return staff.authority_snapshot().by_current_session(thread) is not None
+    except (OSError, ValueError, staff.StaffRefused):
+        return True
+
+
+def codex_batch_pane_received(target: CodexBatchPaneTarget, *, final: bool = False) -> codex_daemon.BatchReceipt:
+    """Find the complete marked input in the original Codex transcript.
+
+    A live Codex pane can hold typed input that is not yet in its transcript.
+    So a miss proves absence only when the transcript is final: its daemon stopped, or no staff row holds the thread.
+    """
     from scripts.lib.transcripts import codex_transcript_homes
     from scripts.production import worker_admission
 
     thread = target["thread"]
     if re.fullmatch(r"[A-Za-z0-9_-]+", thread) is None:
-        return False
+        return codex_daemon.BatchReceipt.ABSENT
+    unreadable = False
     for home in codex_transcript_homes():
-        with suppress(OSError, ValueError):
+        try:
             source = worker_admission.codex_transcript_source(thread, home)
+        except ValueError:
+            continue
+        except OSError:
+            unreadable = True
+            continue
+        try:
             records = worker_admission.transcript_records(
                 source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES)
             with closing(records):
@@ -7349,34 +7365,34 @@ def codex_batch_pane_received(target: CodexBatchPaneTarget) -> bool:
                 expected = "user:\n" + target["text"]
                 for entry in records:
                     if isinstance(entry, dict) and worker_admission.transcript_entry(entry, set()) == expected:
-                        return True
-    return False
+                        return codex_daemon.BatchReceipt.RECEIVED
+        except (OSError, ValueError):
+            unreadable = True
+    if unreadable or not final and codex_thread_is_current(thread):
+        return codex_daemon.BatchReceipt.UNKNOWN
+    return codex_daemon.BatchReceipt.ABSENT
 
 
-def codex_batch_received(state: KeyState, *, timeout: float) -> bool:
-    for target in (*state.get("codex_batch_earlier_targets", []), state):
-        pane = target.get("codex_batch_pane")
-        if pane is not None and codex_batch_pane_received(pane):
-            return True
-        queue = target.get("codex_batch_queue")
-        if queue is not None and codex_batch_queue_received(queue, timeout=timeout):
-            return True
-    return False
+def codex_batch_received(state: KeyState, *, timeout: float) -> codex_daemon.BatchReceipt:
+    """Any copy found settles the group. Any failed read keeps it pending. Only complete misses allow a new copy."""
+    receipts: list[codex_daemon.BatchReceipt] = []
+    pane = state.get("codex_batch_pane")
+    if pane is not None:
+        receipts.append(codex_batch_pane_received(pane))
+    queue = state.get("codex_batch_queue")
+    if queue is not None and codex_daemon.BatchReceipt.RECEIVED not in receipts:
+        receipts.append(codex_batch_queue_received(queue, timeout=timeout))
+    if codex_daemon.BatchReceipt.RECEIVED in receipts:
+        return codex_daemon.BatchReceipt.RECEIVED
+    if codex_daemon.BatchReceipt.UNKNOWN in receipts:
+        return codex_daemon.BatchReceipt.UNKNOWN
+    return codex_daemon.BatchReceipt.ABSENT
 
 
-def allow_codex_batch_retry(key: str) -> bool:
-    """Save the repeat warning before another delivery can start."""
-    wait = conf.read_or_repository("send", missing_keys_from_repository=True).number(
-        "codex_batch_receipt_wait_seconds")
-    at = now().timestamp()
+def prepare_codex_batch_copy(key: str) -> None:
+    """Clear the submission marker after complete misses, so the release sends the group again with the same ID."""
     with key_states(require_readable=True) as states:
-        state = states[key]
-        started = state.setdefault("codex_batch_wait_started", at)
-        if at - started < wait:
-            return False
-        state["codex_batch_may_repeat"] = True
-        state["batch_submission"] = PreparedBatchSubmission(stage="prepared")
-    return True
+        states[key]["batch_submission"] = PreparedBatchSubmission(stage="prepared")
 
 
 def send_once(options: Options, key: str) -> Result:
@@ -7400,23 +7416,21 @@ def send_once(options: Options, key: str) -> Result:
     state = states.get(key, {"last": {}})
     pane = state.get("legacy_worker_pane")
     batch = state.get("batch_submission")
-    may_repeat = state.get("codex_batch_may_repeat", False)
     has_codex_target = "codex_batch_queue" in state or "codex_batch_pane" in state
     # An old Codex pane saved only the submission marker. Claude saved a postmaster claim or worker target.
     codex_waiting = batch["stage"] == "submitting" if batch is not None else has_codex_target
-    if batch_release and (codex_waiting or may_repeat):
-        if codex_batch_received(state, timeout=options.timeout):
+    if batch_release and codex_waiting:
+        receipt = codex_batch_received(state, timeout=options.timeout)
+        if receipt is codex_daemon.BatchReceipt.RECEIVED:
             record_once(key)
             return Result("skipped", ONCE_ACCEPTED)
+        if receipt is codex_daemon.BatchReceipt.UNKNOWN:
+            return CodexBatchPending("pending", BATCH_SUBMISSION_UNCONFIRMED)
         other_submission = pane is not None or any(
             attempt.get("once_per_key") for attempt in pending_deliveries(state).values())
-        if codex_waiting and not other_submission:
-            if not allow_codex_batch_retry(key):
-                return CodexBatchPending("pending", BATCH_SUBMISSION_UNCONFIRMED)
-            may_repeat = True
-    if batch_release and may_repeat:
-        body = f"{CODEX_BATCH_REPEAT_NOTICE}\n\n{options.text or ''}"
-        options = options._replace(text=body, codex_batch_may_repeat=True)
+        if not other_submission:
+            # The Codex daemon does not drop a second copy with the same ID, so a copy goes only after complete misses.
+            prepare_codex_batch_copy(key)
     if (pane is not None and (batch is None or batch["stage"] == "submitting")
             and legacy_worker_prompt_received(key, pane)):
         record_once(key)
@@ -8798,7 +8812,17 @@ def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
             once_relay_status(batch.receipt, require_readable=True), ClaimGranted):
         return False
     state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
-    return "once_remote" not in state and not state.get("codex_batch_may_repeat", False)
+    return "once_remote" not in state
+
+
+def urgent_joins_group(key: review_hold.BatchRecipientKey) -> bool:
+    """An urgent message joins the saved group only when the group can go now. Otherwise it goes alone at once."""
+    reservation = review_hold.reserved_batch(key)
+    if (isinstance(reservation, review_hold.ReservedMessageBatch)
+            and isinstance(once_relay_status(reservation.receipt), BatchSubmissionUnconfirmed)):
+        _ = release_producer_batch(key)
+        reservation = review_hold.reserved_batch(key)
+    return not isinstance(reservation, review_hold.ReservedMessageBatch) or batch_can_merge_urgent(reservation)
 
 
 def release_saved_batch(key: review_hold.BatchRecipientKey, selection: RecipientSelection,
@@ -9220,7 +9244,10 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     if (isinstance(director, staff.StaffRow) and not options.director_release
             and (key is not None or not announcement_to_open_session)):
         try:
-            _ = delivery_access.enter_context(review_hold.pause_lock(director.id))
+            try:
+                _ = delivery_access.enter_context(review_hold.pause_lock(director.id, timeout=options.timeout))
+            except TimeoutError as error:
+                return Result("pending", f"{director.name}: {error}")
             current = staff.authority_snapshot().by_id(director.id)
             waits_for_input = (
                 wait is review_hold.BatchWait.WHILE_TYPING and batch_key is not None
@@ -9303,8 +9330,6 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                     if isinstance(evidence, RepeatPending):
                         return Result("pending", evidence.reason)
                     if isinstance(producer_release, review_hold.ReservedMessageBatch):
-                        if options.codex_batch_may_repeat:
-                            return Result("retry", f"{director.name} is paused")
                         message.acceptance.start()
                         review_hold.transfer_batch_to_pause(
                             review_hold.BatchRecipientKey(str(director.id)), producer_release, pause_hold, started.timestamp())
@@ -9354,7 +9379,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             and isinstance(director, staff.StaffRow) and batch_key is not None
             and (wait is review_hold.BatchWait.GROUP or wait is review_hold.BatchWait.WHILE_TYPING and waits_for_input)):
         urgent = options.urgent or text.startswith(review_hold.URGENT_PREFIX)
-        if not urgent or review_hold.has_producer_batch(batch_key):
+        if not urgent or review_hold.has_producer_batch(batch_key) and urgent_joins_group(batch_key):
             producer_recipient = (stable if isinstance(options.recipient_identity, LogicalRecipientIdentity)
                                   else StableRecipient(staff_queue_key(director.id)))
             result = keep_producer_send(message, director, producer_recipient, attempt_recipient, started, window,

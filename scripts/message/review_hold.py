@@ -1105,9 +1105,35 @@ def _arm_director_timer(unit: str, command: list[str]) -> bool:
                          report_failure=False) or _timer_active(unit)
 
 
+def retirement_journal_folder() -> Path:
+    return Path(os.environ.get("SHUTDOWN_STATE_DIR", str(Path.home() / ".local/state/shutdown"))) / "retire-worktrees"
+
+
+def _retirement_journal_waits() -> bool:
+    try:
+        return any(retirement_journal_folder().glob("*.json"))
+    except OSError:
+        return True
+
+
+def _director_group_scan_unit() -> str:
+    return f"director-group-scan-{sys.platform}"
+
+
 def arm_director_group_scan() -> None:
-    if not _arm_director_timer(f"director-group-scan-{sys.platform}", _director_recovery_command("_scan-director-groups")):
+    """Arm the backstop scan only while a director group or a retirement journal is saved.
+
+    File reads decide, so a session start with nothing saved makes no timer call.
+    """
+    scan = scan_director_batches()
+    if not scan.groups and not scan.unreadable and scan.directory_error is None and not _retirement_journal_waits():
+        return
+    if not _arm_director_timer(_director_group_scan_unit(), _director_recovery_command("_scan-director-groups")):
         raise OSError("cannot start the director group scan timer")
+
+
+def stop_director_group_scan() -> None:
+    _ = _stop_timer(_director_group_scan_unit())
 
 
 def arm_director_group_retry(identity: StaffId) -> None:
