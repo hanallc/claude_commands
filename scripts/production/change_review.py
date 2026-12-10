@@ -954,6 +954,8 @@ def _print_warning(message: str) -> None:
 class _ReadinessCommits:
     pending: dict[Path, tuple[str, int]] = field(default_factory=dict)
     failures: dict[Path, str] = field(default_factory=dict)
+    # Lists with a row whose Item write failed in this scan; their merges stay out of the List 2607 record.
+    unbound: set[Path] = field(default_factory=set)
 
     def add(self, path: Path, subject: str, rows: list[str]) -> None:
         previous, count = self.pending.get(path, (subject, 0))
@@ -2036,6 +2038,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         if author == list_exchange.Nate.USER.value:
             author = list_exchange.Nate.USER
         result = _bind_written_items(path, text, rows, production, record, bindings, author)
+        if readiness is not None and not result.links_saved:
+            readiness.unbound.add(path)
         if readiness is None:
             for warning in result.warnings:
                 _print_warning(warning)
@@ -6010,10 +6014,11 @@ _READINESS_SCAN = ReadinessScan()
 class _ScannedMerges:
     """List 2607: the merges whose rows a readiness scan wrote in full, so a later scan reads only the others.
 
-    A merge goes in the record only after a scan with no error commits its lists, and only when each of its rows
-    on those lists has an Item that links back to the row. A merge that waits for its image or for a step, a merge that is not on main yet
-    and a merge of another production stay out. A later scan reads a recorded merge again when one of its lists
-    lost its rows or a row has no linked Item. A lost line only makes a scan read that merge again.
+    A merge goes in the record only after a scan with no error commits its lists. Each list must hold a row of the
+    merge, and each row with a named Item must have the link back from that item. A merge with nothing to write
+    for this production goes in too. A merge that waits for its image or for a step, and a merge that is not on
+    main yet, stay out. A later scan reads a recorded merge again when one of its lists lost its rows or a named
+    Item lost its link. A lost line only makes a scan read that merge again.
     """
 
     def __init__(self, production: Path, merge_branch: str) -> None:
@@ -6021,7 +6026,7 @@ class _ScannedMerges:
         self.path: Path = change_routing.review_root() / ".change-review-scanned" / f"{key}.txt"
         self.done: dict[str, tuple[str, tuple[Path, ...]]] = {}
         self.finished: list[tuple[str, str, tuple[Path, ...]]] = []
-        self._rows: dict[Path, list[dict[str, str]]] = {}
+        self._rows: dict[Path, dict[str, list[dict[str, str]]]] = {}
         self._links: dict[str, Collection[str]] | None = None
         try:
             text = self.path.read_text(encoding="utf-8")
@@ -6031,8 +6036,8 @@ class _ScannedMerges:
             merge, short, *paths = line.split("\t")
             self.done[merge] = (short, tuple(map(Path, paths)))
 
-    def _complete(self, short: str, paths: tuple[Path, ...]) -> bool:
-        """Each list has a row of the merge, and each row of the merge has an Item that links back to the row."""
+    def _links_by_item(self) -> dict[str, Collection[str]]:
+        """Read the review links of each List item once for each scan."""
         if self._links is None:
             records: Mapping[str, _BackfillListItem]
             try:
@@ -6041,17 +6046,37 @@ class _ScannedMerges:
                 # An unreadable List item leaves each merge unproven; the scan reads it and reports the item.
                 records = {}
             self._links = {identity: row.reviews for identity, row in records.items()}
-        for path in paths:
-            if path not in self._rows:
-                try:
-                    self._rows[path] = _changes(path.read_text(encoding="utf-8"))
-                except (OSError, UnicodeError):
-                    self._rows[path] = []
-            rows = [row for row in self._rows[path] if _of_merge(row.get("Merged", ""), short)]
-            if not rows or any(f"{_owner(path)}/{row['#']}" not in self._links.get(_plain(row.get(ITEM, "")), ())
-                               for row in rows):
-                return False
-        return True
+        return self._links
+
+    def _rows_linked(self, path: Path, short: str) -> bool | None:
+        """None when the list has no row of the merge; else whether each row with a named Item has its link.
+
+        A row with no Item (a change with no List item, or a row from before item links) does not block the record.
+        """
+        rows = self._by_merge(path).get(short[:SHORT], [])
+        if not rows:
+            return None
+        links = self._links_by_item()
+        return all(not (item := _plain(row.get(ITEM, ""))) or f"{_owner(path)}/{row['#']}" in links.get(item, ())
+                   for row in rows)
+
+    def _complete(self, short: str, paths: tuple[Path, ...]) -> bool:
+        """Each list still holds the rows of the merge, each with its link."""
+        return all(self._rows_linked(path, short) for path in paths)
+
+    def _by_merge(self, path: Path) -> dict[str, list[dict[str, str]]]:
+        """Read the list once and index its rows by the short hash of their merge."""
+        if path not in self._rows:
+            index: dict[str, list[dict[str, str]]] = {}
+            try:
+                rows = _changes(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError):
+                rows = []
+            for row in rows:
+                if (found := _HASH.search(row.get("Merged", ""))) is not None:
+                    index.setdefault(found[0][:SHORT], []).append(row)
+            self._rows[path] = index
+        return self._rows[path]
 
     def skips(self, merge: str) -> bool:
         """A recorded merge whose rows are all still on its lists."""
@@ -6061,9 +6086,15 @@ class _ScannedMerges:
         """Append each finished merge whose lists committed and whose rows are complete; a short line is written whole."""
         self._rows.clear()
         self._links = None
-        lines = [f"{merge}\t{short}" + "".join(f"\t{path}" for path in paths) + "\n"
-                 for merge, short, paths in self.finished
-                 if merge not in self.done and not any(path in failed for path in paths) and self._complete(short, paths)]
+        lines: list[str] = []
+        for merge, short, paths in self.finished:
+            if merge in self.done or any(path in failed for path in paths):
+                continue
+            # A list with no row of the merge had nothing to write for it: another row covers its changes.
+            found = {path: self._rows_linked(path, short) for path in paths}
+            if all(linked is not False for linked in found.values()):
+                kept = [path for path, linked in found.items() if linked]
+                lines.append(f"{merge}\t{short}" + "".join(f"\t{path}" for path in kept) + "\n")
         if lines:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as saved:
@@ -6187,7 +6218,7 @@ def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
         commits.commit()
         commits.report()
     if scanned is not None:
-        scanned.save(commits.failures.keys())
+        scanned.save({*commits.failures, *commits.unbound})
     return rows
 
 
@@ -6296,6 +6327,8 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
         merge, subject = entry.split("\t", 1)
         if any(subject.endswith(f" into {ref.removeprefix('origin/')}") for ref in outside_refs) or merge in foreign:
             # Another production reviews this merge, so this scan has nothing to write for it.
+            if scanned is not None:
+                scanned.finished.append((merge, merge[:SHORT], ()))
             continue
         adding = isinstance(selection, AddBeforePush)
         if not adding and not facts.on_main(merge):
