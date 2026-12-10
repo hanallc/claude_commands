@@ -427,7 +427,7 @@ def _waits_for_live_service(request: wire.Request) -> bool:
         isinstance(request, status_wire.PlacementStatusRequest) and not request.include_permission)
 
 
-def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | wire.PlacementRequest
+def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | wire.MachinePinRequest | wire.PlacementRequest
            | wire.ClaimFailure | wire.ConsumePermission | wire.ExecutionReport | wire.PrerequisiteReport
            | wire.CancelPlacement | wire.SettlementRequest | wire.EndStepPlanRequest
            | status_wire.PlacementStatusRequest, *, wait_for_service: bool = True) -> wire.Reply:
@@ -1758,8 +1758,14 @@ def allow_machine(member: str, machine: str, until: float, words: str) -> wire.M
 
 
 def machine_pin() -> wire.MachinePin:
-    """Ask which machine a producer pinned this caller's next run to (List 2602)."""
-    reply = _call(wire.MachinePinRequest(uuid.uuid4().hex), lambda waiting: None, report_refusal=False)
+    """Ask once which machine a producer pinned this caller's next run to (List 2602).
+
+    A queue that does not answer at once has no permission to give; the queue pins a permitted run's steps anyway.
+    """
+    try:
+        reply = _query(wire.MachinePinRequest(uuid.uuid4().hex), wait_for_service=False)
+    except (OSError, wire.AdmissionUnavailable):
+        return wire.MachinePin("")
     return reply if isinstance(reply, wire.MachinePin) else wire.MachinePin("")
 
 
