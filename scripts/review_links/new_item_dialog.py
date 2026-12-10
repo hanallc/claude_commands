@@ -1134,12 +1134,12 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
 
 
 KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
-         (SubmissionKind.QUESTION, "Question", "circle-help"),
-         (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
-         (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
          ("enhancement", "Enhancement", "sparkles"),
-         ("task", "Task", "list-checks"),
-         (SCHEDULED_KIND, "Scheduled", "clock-alert"))
+         (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
+         (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
+         (SubmissionKind.QUESTION, "Question", "circle-help"),
+         (SCHEDULED_KIND, "Scheduled", "clock-alert"),
+         ("task", "Task", "list-checks"))
 
 
 NEW_ITEM_PATH = '/console/review/new-item'
@@ -1172,9 +1172,9 @@ def render_dialog(endpoint: str, *, studio_endpoint: str = "") -> str:
     """Render the dialog for the page owner and Builds row buttons."""
     settings = read_new_item_limits()
     chips = "".join(
-        f'<label class="new-item-chip" data-kind="{kind}"><input type="radio" name="kind" value="{kind}">'
-        + f'<span data-button-face>{page_frame.icon_svg(icon)}'
-        + f'<span data-kind-label>{label}</span></span></label>'
+        f'<label class="new-item-chip" data-kind="{kind}" title="{label}">'
+        + f'<input type="radio" name="kind" value="{kind}" aria-label="{label}">'
+        + f'<span data-button-face>{page_frame.icon_svg(icon)}</span></label>'
         for kind, label, icon in KINDS)
     limits = json.dumps({"types": list(IMAGE_FORMATS), "images": settings.images,
                          "imageBytes": settings.image_bytes, "captureBytes": settings.capture.compressed_bytes,
@@ -1308,6 +1308,7 @@ PASTE_IMAGE_PREVIEW_STYLE = '''
 STYLE = '''
 /* Keep the page at the same scroll position when a save adds a row. */
 :root[data-new-item-open] { overflow-anchor: none; }
+:is(#review-new-item,[data-new-item-draft]) { --console-dialog-width-limit: 700px; }
 :is(#review-new-item,[data-new-item-draft]) button:where(:not([data-close], .paste-image-remove)) { margin: 0; min-height: 0; font: inherit; cursor: pointer; }
 :is(#review-new-item,[data-new-item-draft]) button:disabled { opacity: .55; cursor: default; }
 :is(#review-new-item,[data-new-item-draft]) button:where(:not(.paste-image-remove)):focus-visible,
@@ -1331,6 +1332,13 @@ STYLE = '''
  display: flex; align-items: center; gap: 7px; padding: 7px 14px; border-radius: 999px;
  border: 1px solid var(--line, #34332f); color: var(--ink-2, #c3c2b7);
  font-size: 14px; overflow-wrap: anywhere; cursor: pointer;
+}
+:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind] > span { min-height: 36px; }
+:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind]:has(input:focus-visible)::after {
+ content: attr(title) / ""; position: absolute; z-index: 1; inset-block-start: calc(100% + 3px);
+ inset-inline-start: 50%; transform: translateX(-50%); pointer-events: none;
+ padding: 6px 10px; border: 1px solid #a0a0a0; white-space: nowrap;
+ background: light-dark(#fff, #000); color: light-dark(#000, #fff); font: 13px/19px system-ui, sans-serif;
 }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip input:checked + span,
 :is(#review-new-item,[data-new-item-draft]) button[type="submit"] {
