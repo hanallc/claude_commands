@@ -5,6 +5,7 @@ from contextlib import redirect_stderr
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cached_property
+import hashlib
 import io
 import json
 import os
@@ -12,6 +13,7 @@ from pathlib import Path
 import socket
 import tempfile
 import threading
+from typing import override
 import unittest
 from unittest import mock
 import uuid
@@ -25,7 +27,10 @@ from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
 from scripts.build_queue.placement_test_support import (PlacementFixture, assignment_for, authorize_mac, placement_request,
                                                         publish_candidate)
 from scripts.build_queue.queue_fixture import write_process
-from scripts.build_targets import target_config
+from scripts.build_targets import build_targets, target_config
+from scripts.build_targets.test_targets import fixture_mac_mirror
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
+from scripts.mac_test import claim_state, eligibility
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 
@@ -238,7 +243,7 @@ class ServiceCase:
                 route: target_config.StepRoute = target_config.ANY_ELIGIBLE_TARGET,
                 names: tuple[str, ...] | None = ("natedev", "mac-linux"),
                 command: tuple[str, ...] | None = None, local_from_configuration: bool = False) -> wire.PlacementRequest:
-        request = placement_request(self.fixture)
+        request = readable(placement_request(self.fixture), self.fixture.root)
         targets = None if names is None else placement.GateTargets(names, (), caller_supplied)
         constraints = request.constraints if command is None else replace(request.constraints, command=command)
         return replace(request, identity=replace(request.identity, gate_targets=targets), route=route,
@@ -247,7 +252,17 @@ class ServiceCase:
     def replies(self, request: wire.PlacementRequest) -> list[wire.Reply]:
         peer, other = socket.socketpair()
         with peer, other:
-            return self.fixture.server.handle_request(request, service.Connection(peer))
+            connection = service.Connection(peer)
+            # The service reads each request line from the socket and keeps the digest of its bytes.
+            connection.placement_request_digest = hashlib.sha256(wire.encode_request(request).encode()).digest()
+            return self.fixture.server.handle_request(request, connection)
+
+
+def readable(request: wire.PlacementRequest, root: Path) -> wire.PlacementRequest:
+    """A step whose repository folder and command kind the queue can read (bob 22:29, K3)."""
+    kind = request.constraints.command_kind
+    return replace(request, constraints=replace(request.constraints, repository=str(root),
+        command_kind="test" if isinstance(kind, placement.CommandKindNotSent) else kind))
 
 
 def named_refusals(replies: list[wire.Reply]) -> list[str]:
@@ -302,8 +317,6 @@ class NamedMachineServiceTests(unittest.TestCase):
 
     def test_candidates_or_a_local_claim_that_the_queue_configuration_does_not_make_name_machines(self) -> None:
         # The client reads the configuration with the caller's CONF_DIR; the queue reads it again (bob 15:01, point 3).
-        from scripts.build_targets import build_targets
-
         allowed, off = placement.AllowedHost(), placement.FixedExclusion("switched off")
         unit = named_machines.NotProducer("the unit verify")
         cases: dict[str, tuple[dict[str, placement.AllowedHost | placement.FixedExclusion], bool, list[str]]] = {
@@ -404,7 +417,10 @@ class StepFactProofTests(unittest.TestCase):
             write_process(self.fixture.proc.path, os.getpid(), parent=run.pid if own_run else 1, name="python3")
         case = ServiceCase(self.fixture)
         case.role_for(named_machines.NotProducer("the unit verify", mac_job=mac_job, session_id=session))
-        return named_refusals(case.replies(request))
+        # These steps keep the configuration out of the test: the queue's reading is empty.
+        # Each call is a new ask: a repeat send of the same bytes passes as the first send did (bob 22:29, K2).
+        with mock.patch.object(build_targets, "current_fixed_eligibility", return_value={}):
+            return named_refusals(case.replies(replace(readable(request, self.fixture.root), episode=uuid.uuid4().hex)))
 
     def lint_request(self, command: tuple[str, ...] = ("cargo", "clippy", "--workspace")) -> wire.PlacementRequest:
         request = placement_request(self.fixture)
@@ -514,6 +530,149 @@ class StepFactProofTests(unittest.TestCase):
                                                                  route=target_config.MAC_ONLY))), [])
 
 
+class RealReadingTests(unittest.TestCase):
+    """List 2602 (bob 22:29, K1 to K3): the rule reads the queue's own configuration files, with no mock of the reading."""
+
+    @cached_property
+    def fixture(self) -> PlacementFixture:
+        return self.enterContext(PlacementFixture())
+
+    @cached_property
+    def repository(self) -> Path:
+        return self.fixture.root / "hana"
+
+    @cached_property
+    def case(self) -> ServiceCase:
+        case = ServiceCase(self.fixture)
+        case.role_for(named_machines.NotProducer("the unit verify"))
+        return case
+
+    @override
+    def setUp(self) -> None:
+        root = self.fixture.root
+        (self.repository / "crates" / "portable").mkdir(parents=True)
+        _ = (self.repository / "Cargo.toml").write_text('[workspace]\nmembers=["crates/*"]\n')
+        _ = (self.repository / "crates" / "portable" / "Cargo.toml").write_text(
+            '[package]\nname="portable"\nversion="0.1.0"\n')
+        _ = write_config_fixture(root / "build_targets.conf",
+            "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\nenabled.mac=on\n"
+            + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
+        self.mac_on()
+        _ = self.enterContext(mock.patch.object(eligibility, "repository_identity",
+                                                return_value=eligibility.KnownRepository("hana")))
+        _ = self.enterContext(mock.patch.object(claim_state, "mac_repository_identity", return_value=fixture_mac_mirror(
+            self.repository, "hana", "https://fixture.invalid/hana")))
+        _ = self.enterContext(mock.patch.object(named_machines, "local_machine", return_value="natedev"))
+
+    def mac_on(self) -> None:
+        _ = write_config_fixture(self.fixture.root / "mac_test.conf", "offload_exclude.hana=doc\n", template="mac_test")
+
+    def mac_off(self) -> None:
+        _ = write_config_fixture(self.fixture.root / "mac_test.conf", "offload_exclude.hana=test\n", template="mac_test")
+
+    def step(self, *, local: bool = False) -> wire.PlacementRequest:
+        """A test step as place-step builds it, with the configuration read at the ask."""
+        request = placement_request(self.fixture)
+        constraints = build_targets.fixed_placement_constraints(self.repository, "", "test", ("cargo", "nextest", "run"),
+            request.constraints.session, "source-a")
+        route = target_config.LocalRequired("offload_exclude") if local else target_config.ANY_ELIGIBLE_TARGET
+        return replace(request, constraints=constraints, route=route, local_from_configuration=local)
+
+    def only(self, request: wire.PlacementRequest, target: str) -> wire.PlacementRequest:
+        candidates = tuple(item for item in request.constraints.candidates if item.destination.target == target)
+        return replace(request, constraints=replace(request.constraints, candidates=candidates))
+
+    def refusals(self, request: wire.PlacementRequest) -> list[str]:
+        return named_refusals(self.case.replies(request))
+
+    def test_the_reading_decides_candidates_and_a_local_claim(self) -> None:
+        asks_natedev = [REFUSAL_HEAD + "This run asks for natedev, and the caller is the unit verify."]
+        cases: dict[str, tuple[bool, bool, list[str]]] = {
+            "the candidates leave out an allowed Mac": (True, False, asks_natedev),
+            "the left-out Mac is excluded": (False, False, []),
+            "a local claim with an allowed Mac": (True, True, asks_natedev),
+            "a local claim with the Mac excluded": (False, True, []),
+        }
+        for label, (mac_allowed, local, expected) in cases.items():
+            with self.subTest(label):
+                if mac_allowed:
+                    self.mac_on()
+                else:
+                    self.mac_off()
+                request = self.step(local=local)
+                self.assertEqual(self.refusals(request if local else self.only(request, "natedev")), expected)
+
+    def test_a_step_the_queue_cannot_read_is_refused(self) -> None:
+        request = self.step()
+        unreadable = REFUSAL_HEAD + "The queue cannot read this step's configuration: {}, and the caller is the unit verify."
+        cases = {
+            "no command kind": (placement.CommandKindNotSent(), str(self.repository), "the request sends no command kind"),
+            "a relative repository": ("test", "hana", "its repository path is not absolute"),
+            "a missing repository": ("test", str(self.repository / "gone"), "its repository is not a folder"),
+        }
+        for label, (kind, repository, why) in cases.items():
+            with self.subTest(label):
+                changed = replace(request, constraints=replace(request.constraints, command_kind=kind, repository=repository))
+                self.assertEqual(self.refusals(changed), [unreadable.format(why)])
+
+    def test_a_selection_or_a_settings_file_of_the_caller_names_a_machine(self) -> None:
+        request = self.step()
+        mac, = (item for item in request.constraints.candidates if item.destination.target == "mac")
+        other = replace(mac, settings=placement.ExplicitProviderSettings(self.fixture.root / "other.conf"))
+        cases: dict[str, tuple[placement.PlacementConstraints, list[str]]] = {
+            "a pin selection on route any (offload.py --target)": (
+                replace(request.constraints, selection=placement.PinnedHost("mac")),
+                [REFUSAL_HEAD + "This run asks for mac, and the caller is the unit verify."]),
+            "a Mac-only selection on route any": (
+                replace(request.constraints, selection=placement.MacOnlyHost()), [MAC_FACT_REFUSAL]),
+            "a candidate with the caller's settings file": (
+                replace(request.constraints, candidates=tuple(other if item == mac else item
+                                                              for item in request.constraints.candidates)),
+                [REFUSAL_HEAD + "This run asks for mac, and the caller is the unit verify."]),
+            "the configured candidates": (request.constraints, []),
+        }
+        for label, (constraints, expected) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self.refusals(replace(request, constraints=constraints)), expected)
+
+    def test_a_repeat_send_is_not_refused_after_a_machine_switches_on(self) -> None:
+        # K2: the first send passed while the Mac was excluded; the Mac then switches on.
+        self.mac_off()
+        request = self.step(local=True)
+        self.assertEqual(self.refusals(request), [])
+        self.assertIn(request.episode, self.fixture.server.placement_requests)
+        self.mac_on()
+        # K1: the repeat send of the same bytes reads the configuration no more.
+        with mock.patch.object(build_targets, "current_fixed_eligibility", wraps=build_targets.current_fixed_eligibility) as read:
+            self.assertEqual(self.refusals(request), [])
+            self.assertEqual(read.call_count, 0)
+            # Changed bytes are a new ask: the rule reads the configuration again.
+            changed = replace(request, constraints=replace(request.constraints, command=("cargo", "nextest", "run", "-p", "portable")))
+            self.assertEqual(self.refusals(changed), [REFUSAL_HEAD + "This run asks for natedev, and the caller is the unit verify."])
+            self.assertEqual(read.call_count, 1)
+
+    def test_a_mac_copy_of_a_live_test_step_of_the_own_run_is_the_code_choice(self) -> None:
+        parent = self.step()
+        run = parent.run
+        assert isinstance(run, wire.RunIdentity)
+        write_process(self.fixture.proc.path, run.pid, start=run.start_time)
+        write_process(self.fixture.proc.path, os.getpid(), parent=run.pid, name="python3")
+        self.assertEqual(self.refusals(parent), [])
+        copy = replace(placement_request(self.fixture), run=run, purpose=placement.SpeculativeCopy(parent.episode, 0.0),
+                       constraints=replace(self.only(parent, "mac").constraints, selection=placement.PinnedHost("mac")))
+        asks_mac = [REFUSAL_HEAD + "This run asks for mac, and the caller is the unit verify."]
+        cases: dict[str, tuple[wire.PlacementRequest, list[str]]] = {
+            "the copy of the own step": (copy, []),
+            "a copy of another run": (replace(copy, run=wire.RunIdentity(run.pid + 1, run.start_time)), asks_mac),
+            "a copy that runs another command": (
+                replace(copy, constraints=replace(copy.constraints, command=("cargo", "build"))), asks_mac),
+            "a copy of no live step": (replace(copy, purpose=placement.SpeculativeCopy("gone", 0.0)), asks_mac),
+        }
+        for label, (request, expected) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self.refusals(request), expected)
+
+
 class CommandWritesTreeTests(unittest.TestCase):
     def test_the_rule_matches_step_writes_tree_in_verify_sh(self) -> None:
         cases = {
@@ -553,6 +712,8 @@ class MachinePermissionTests(unittest.TestCase):
     def case(self) -> ServiceCase:
         case = ServiceCase(self.enterContext(AdmissionFixture()))
         case.fixture.member_row = lambda reference: self.showrunner if reference == "builds" else None
+        # The steps ask for no machine: the queue's configuration reading is empty.
+        _ = self.enterContext(mock.patch.object(build_targets, "current_fixed_eligibility", return_value={}))
         return case
 
     def allow(self, member: str = "builds", machine: str = "mac", minutes: float = 60,

@@ -131,6 +131,12 @@ def command_is_lint(command: Sequence[str]) -> bool:
     return words is not None and words[:1] in (["mend"], ["clippy"]) and not command_writes_tree(command)
 
 
+def command_is_nextest(command: Sequence[str]) -> bool:
+    """cargo nextest: the only command that a Mac copy of a natedev test step runs (List 2602)."""
+    words = _cargo_words(command)
+    return words is not None and words[:1] == ["nextest"]
+
+
 # The Mac target, when the registry names no macOS target.
 MAC_TARGET = "mac"
 

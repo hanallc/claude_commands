@@ -10027,14 +10027,21 @@ done
         """
         if isinstance(connection, NoConnection) or not isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
             return request
-        # The queue's own configuration reading for the step; each pass reads the same one (bob 15:01, point 3).
-        reading = (self._current_fixed_eligibility(request)
-                   if isinstance(request, wire.PlacementRequest) and request.identity.gate_targets is None else None)
-        machines = named_machines.requested_machines(request, reading)
-        fact = target_config.step_fact(request.route) if isinstance(request, wire.PlacementRequest) else None
-        if not machines and fact is None and not self.machine_permissions:
+        peer = _peer_pid(connection)
+        placing = request if isinstance(request, wire.PlacementRequest) else None
+        # A repeat send of the bytes that passed at the first send asks for nothing new: the rule and its
+        # configuration reading run once per episode, and a later configuration change cannot refuse it (bob 22:29, K1, K2).
+        repeat = placing is not None and self._repeat_send(placing, connection)
+        stepwise = placing is not None and placing.identity.gate_targets is None and not repeat
+        # The queue's own configuration reading for the step (bob 15:01, point 3).
+        reading = self._current_fixed_eligibility(placing) if placing is not None and stepwise else None
+        pins = self._proved_pins(placing, peer) if placing is not None and stepwise else named_machines.NO_PINS
+        machines = () if repeat else named_machines.requested_machines(request, reading, pins)
+        fact = named_machines.request_fact(placing) if placing is not None and not repeat else None
+        unreadable = named_machines.unreadable_step(placing) if placing is not None and stepwise else ""
+        if not machines and fact is None and not unreadable and not self.machine_permissions:
             return request
-        role = self.caller_role(_peer_pid(connection))
+        role = self.caller_role(peer)
         if not isinstance(role, named_machines.NotProducer):
             return request
         permission = self._held_permission(role.member_id, request.run)
@@ -10042,8 +10049,10 @@ done
                      and (fact is None or named_machines.fact_machine(fact) == permission.machine))
         if machines and not permitted:
             return wire.Refused(named_machines.refusal(machines, role))
+        if unreadable and permission is None:
+            return wire.Refused(named_machines.unreadable_refusal(unreadable, role))
         if fact is not None and not permitted and isinstance(request, wire.PlacementRequest):
-            unproved = self._unproved_fact(fact, request, role, _peer_pid(connection))
+            unproved = self._unproved_fact(fact, request, role, peer)
             if unproved:
                 return wire.Refused(named_machines.fact_refusal(fact, unproved))
         if permission is None:
@@ -10058,6 +10067,36 @@ done
             # Only a request that the rule lets through takes the permission.
             self._take_permission(role.member_id, request.run, permission)
         return ruled
+
+    def _repeat_send(self, request: wire.PlacementRequest, connection: Connection | NoConnection) -> bool:
+        """True when the caller sends again the same bytes that the service kept at the episode's first send."""
+        previous = self.placement_requests.get(request.episode)
+        return (isinstance(connection, Connection) and connection.placement_request_digest is not None
+                and previous is not None and previous.owner == request.owner
+                and self.placement_request_digests.get(request.episode) == connection.placement_request_digest)
+
+    def _proved_pins(self, request: wire.PlacementRequest, peer: int) -> frozenset[str]:
+        """The selection pin that the queue proves from its own records, or none (bob 22:29, K3).
+
+        A Mac restart sends the episode again to the target of the queue's own assignment (offload.py).
+        A Mac copy (copy_watch.py) runs a nextest command beside a live nextest step of the caller's own run.
+        """
+        selection = request.constraints.selection
+        if not isinstance(selection, placement.PinnedHost):
+            return frozenset()
+        target = selection.target
+        if any(saved.assignment.episode == request.episode and saved.assignment.destination.target == target
+               for saved in self.assignments.values()):
+            return frozenset({target})
+        purpose, run = request.purpose, request.run
+        parent = (self.placement_requests.get(purpose.parent_episode)
+                  if isinstance(purpose, placement.SpeculativeCopy) else None)
+        if (parent is not None and isinstance(run, wire.RunIdentity) and parent.run == run
+                and target_config.command_is_nextest(request.constraints.command)
+                and target_config.command_is_nextest(parent.constraints.command)
+                and named_machines.run_on_chain(run, peer, proc=self.proc.path)):
+            return frozenset({target})
+        return frozenset()
 
     def _unproved_fact(self, fact: target_config.StepFact, request: wire.PlacementRequest,
                        role: named_machines.NotProducer, peer: int) -> str:

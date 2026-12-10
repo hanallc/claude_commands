@@ -91,7 +91,15 @@ The queue reads the step's fixed eligibility again from its own configuration, t
 A step on the configured order whose candidates leave out a machine that the queue allows names the machines it kept.
 A local route claimed from the configuration names natedev when the queue's reading allows another machine.
 A step whose candidates are only Hana GPU targets (`--gpu-targets`) is outside that reading and is the code's choice.
-When the queue cannot read the step's repository, the reading is empty and proves nothing either way.
+A step with no command kind, or with a repository path that is not an absolute folder, is refused with one line: the queue cannot read its configuration.
+A read error of the queue's own configuration files gives an empty reading, and the empty reading proves nothing either way.
+A pin selection names its machine on any route (`offload.py --target`, a direct `offload.py` run). A Mac-only selection claims the `macos` fact on any route.
+A candidate with the caller's own settings file names its machine. A gate's AWS candidate keeps its settings file.
+The queue proves a pin selection itself in two cases. A Mac restart sends the episode again to the target of the queue's own assignment.
+A Mac copy (`copy_watch.py`) runs a `cargo nextest` command beside a live `cargo nextest` step of the caller's own run.
+`--kind final` keeps a step on natedev for every caller: `verify final` runs tests on natedev by its design (natedev-verify phase 41h).
+The rule and its configuration reading run at the first send of an episode. A repeat send of the same bytes passes as the first send did.
+A later configuration change cannot refuse a waiting step. A send with changed bytes is a new ask.
 `mac_queue_run.py` sends each Mac command with `--needs macos`. The queue proves macOS for a Mac command kind (`shot`, `install`, `probe`, `run`) only for a Mac job of the code:
 a caller whose full cgroup path is the system unit `/system.slice/build-folder-sweep.service`, or the user unit
 `claude-nightly.service` under `app.slice` of the queue user's manager. A unit of the same name in another tree is not a Mac job.

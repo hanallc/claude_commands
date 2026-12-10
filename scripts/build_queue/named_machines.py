@@ -86,9 +86,12 @@ class _ProcessStat:
 
 
 type FixedReading = Mapping[str, placement.AllowedHost | placement.FixedExclusion]
+# No selection pin that the queue proved itself.
+NO_PINS: frozenset[str] = frozenset()
 
 
-def requested_machines(request: wire.Request, reading: FixedReading | None = None) -> tuple[str, ...]:
+def requested_machines(request: wire.Request, reading: FixedReading | None = None,
+                       proved_pins: frozenset[str] = NO_PINS) -> tuple[str, ...]:
     """The machines the caller chose, or none when the code and the configuration choose (List 2602).
 
     A pin and a local route of the caller's own choice name a machine. A step fact (macOS, Linux-only code,
@@ -98,6 +101,8 @@ def requested_machines(request: wire.Request, reading: FixedReading | None = Non
     A step on the configured order whose candidates leave out a machine that the queue allows names the machines it kept.
     A step that keeps only targets outside the reading (the Hana GPU targets of --gpu-targets) is the code's choice.
     An empty reading (the queue cannot read the step's repository) proves nothing either way.
+    A selection pin names its machine as a route pin does (offload.py --target, copy_watch.py), unless the queue proved
+    the pin itself (`proved_pins`). A candidate with the caller's own settings file names its machine (bob 22:29, K3).
     """
     if isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
         targets = request.identity.gate_targets
@@ -105,6 +110,15 @@ def requested_machines(request: wire.Request, reading: FixedReading | None = Non
             return targets.names
     if not isinstance(request, wire.PlacementRequest):
         return ()
+    selection = request.constraints.selection
+    if isinstance(selection, placement.PinnedHost) and selection.target not in proved_pins:
+        return (selection.target,)
+    # A gate's scaler candidate keeps its settings file; the queue reads the AWS switch at each pass.
+    explicit = tuple(dict.fromkeys(
+        candidate.destination.target for candidate in request.constraints.candidates
+        if isinstance(candidate.settings, placement.ExplicitProviderSettings) and candidate.destination.provider != "scaler"))
+    if explicit and request.identity.gate_targets is None:
+        return explicit
     route = request.route
     if isinstance(route, target_config.PinnedTarget):
         return (route.target,)
@@ -120,6 +134,35 @@ def requested_machines(request: wire.Request, reading: FixedReading | None = Non
                         for target, eligibility in reading.items())):
             return kept
     return ()
+
+
+def request_fact(request: wire.PlacementRequest) -> target_config.StepFact | None:
+    """The step fact that a request claims: its route, or a Mac-only selection on any route (bob 22:29, K3)."""
+    fact = target_config.step_fact(request.route)
+    if fact is None and isinstance(request.constraints.selection, placement.MacOnlyHost):
+        return target_config.StepFact.MACOS
+    return fact
+
+
+def unreadable_step(request: wire.PlacementRequest) -> str:
+    """Why the queue cannot read the step's configuration from the request, or empty when it can (bob 22:29, K3).
+
+    The queue reads the configuration from the step's repository and command kind. Without them the request keeps
+    the caller's own exclusions, so a caller could leave out a machine. A read error of the queue's own files is not here.
+    """
+    constraints = request.constraints
+    if isinstance(constraints.command_kind, placement.CommandKindNotSent):
+        return "the request sends no command kind"
+    repository = Path(constraints.repository)
+    if not repository.is_absolute():
+        return "its repository path is not absolute"
+    if not repository.is_dir():
+        return "its repository is not a folder"
+    return ""
+
+
+def unreadable_refusal(why: str, role: NotProducer) -> str:
+    return f"{wire.NAMED_MACHINES_RULE} The queue cannot read this step's configuration: {why}, and the caller is {role.reason}."
 
 
 def _local_by_code(request: wire.PlacementRequest, reading: FixedReading | None) -> bool:
