@@ -365,10 +365,7 @@ def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], impor
     from scripts.build_queue.first_step import FirstStepRefused
     from scripts.copies import copies
 
-    gate_script = "scripts/production/gate.py"
-    if imports and "FAST_TRACK_IMPORTS" not in (repo / gate_script).read_text(encoding="utf-8"):
-        raise Refused("The candidate gate cannot check imports. Merge main first.")
-    command = ["./scripts/lib/py", gate_script, "--tests-only"]
+    command = ["./scripts/lib/py", "scripts/production/gate.py", "--tests-only"]
     for module in sorted(modules):
         if not module.is_relative_to("scripts") or len(module.parts) < 3:
             raise Refused(f"test module must be in a suite folder under scripts/: {module}")

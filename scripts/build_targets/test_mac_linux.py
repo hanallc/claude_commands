@@ -679,7 +679,7 @@ if os.environ['FIXTURE_GUEST_RESULT'] in ('disconnect-before-copy', 'interrupted
 runner_root = Path(runner_path).parents[2]
 if '--run-copy' in sys.argv and os.environ['FIXTURE_GUEST_RESULT'] == 'candidate-rerun-limit':
     from scripts.production import gate as real_gate
-real_report = os.environ['FIXTURE_GUEST_RESULT'] in ('rerun-alone', 'rerun-red')
+real_report = os.environ['FIXTURE_GUEST_RESULT'] in ('rerun-alone', 'rerun-red', 'import-red')
 gate_root = Path(scripts.__path__[0]) if real_report else runner_root / 'scripts'
 scripts.__path__ = [str(runner_root / 'scripts'), *scripts.__path__]
 if '--run-copy' in sys.argv:
@@ -5369,6 +5369,31 @@ with (patch.object(conf, 'read', read_config),
         self.assertIn(result.time_limit_report, errors.getvalue().splitlines())
         for job in result.jobs:
             self.assertIn(f'--- {job.suite}/{job.module} exit=124 ---\n{job.output}', errors.getvalue())
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+    def test_guest_import_failure_fails_the_gate(self) -> None:
+        self.use_real_gate_report()
+        path = 'scripts/fixture/broken.py'
+        _ = (self.repo / path).write_text('raise RuntimeError("fixture import failure")\n')
+        _ = self.git('add', '.')
+        _ = self.git('commit', '-qm', 'Add a broken import')
+        with (patch.dict(os.environ, {'FIXTURE_GUEST_RESULT': 'import-red',
+                                     'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}),
+              redirect_stderr(io.StringIO()) as errors):
+            result = gate.run_gate_suites(self.repo, target=gate.MacLinuxAssignment(self.placed),
+                                          imports=(path,))
+        with tarfile.open(self.root / 'source.payload') as archive:
+            request = archive.extractfile('request.json')
+            assert request is not None
+            row = cast(mac_linux.GuestRequest, json.load(request))
+        self.assertEqual(row.get('imports'), [path])
+        self.assertIsInstance(result, mac_linux.MacLinuxGateRun)
+        self.assertFalse(result.passed)
+        job, = result.jobs
+        self.assertIs(job.kind, GateJobKind.IMPORT_CHECK)
+        self.assertEqual(job.returncode, 1)
+        self.assertIn(f'Python import failed: {path}', job.output)
+        self.assertIn('RuntimeError: fixture import failure', errors.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     @contextmanager

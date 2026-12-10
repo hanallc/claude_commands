@@ -517,7 +517,8 @@ enabled.mac-linux=off
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         if process_boundary_for_case(self):
             return subprocess.run(fixture_cli(*arguments), cwd=self.unit,
-                                  env=self.env, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                                  env=self.env, capture_output=True, text=True, start_new_session=True,
+                                  timeout=TEST_HANG_GUARD_SECS)
         if (self.control / "stop-git").exists():
             return self.interrupted_command(arguments)
         return self.invoke_command(arguments)
