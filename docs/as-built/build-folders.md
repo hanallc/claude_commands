@@ -689,3 +689,12 @@ The command checks those refs in the origin. It keeps the clone if any save, pus
 The clone check reads Git object alternates under `~/rust`, `~/worktrees`, and the configured build root.
 It skips absent rows before it resolves repository paths.
 The check reads the immediate children of `~/rust`. It scans the other two roots to seven levels.
+
+## Publication root record
+
+Each publication state keeps `roots.json`, the identity of each root that a hold names.
+A root that a later hold finds with another identity is refused until the original root is back.
+A tmpfs root record names its boot, and the next boot drops it.
+Each hold takes a shared lock on its root before it records the root.
+`build_folders.py prune-roots` lists the record of each missing root in this host's account state. It writes nothing.
+`build_folders.py prune-roots --apply` drops each listed root that has no held name. A missing root with a held name stays.

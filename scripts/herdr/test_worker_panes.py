@@ -9,6 +9,7 @@ import fcntl
 import math
 import os
 import pty
+import select
 import shutil
 import sys
 import time
@@ -18,13 +19,13 @@ from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Literal, cast, final, override
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, MagicMock, patch
 from weakref import finalize
 
 from scripts.lint.memory_test_support import write_config_fixture
@@ -42,7 +43,7 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.message import sessions
 from scripts.message.codex_test_support import write_codex_account
 from scripts.whoami import quota_state
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.accounts import accounts, role_map
 from scripts.whoami import agent_accounts
@@ -87,18 +88,29 @@ def idle_transcript(row: staff.StaffRow) -> None:
 def live_detached_run(run: Path, row: staff.StaffRow) -> Generator[None]:
     """Keep one scratch run live through its real supervisor evidence."""
     path = run / "detached_runs" / (row.name + ".json")
-    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", "detached_runs.py", "supervise", str(path)],
-                          stdin=subprocess.PIPE, text=True) as supervisor:
-        record: detached_runs.RunRecord = {
-            "worker": row.name, "staff_id": row.id, "run_id": row.name, "log": str(path.with_suffix(".log")),
-            "status": "running", "pid": supervisor.pid, "command": ["true"], "label": "private verification",
-            "started_at": time.time(), "session_dir": str(run), "director_dir": str(run), "done_message_file": "",
-        }
-        write_text_atomic(path, json.dumps(record))
+    guard = LauncherHangGuard("detached run fixture startup")
+    script = "import sys; print('ready', flush=True); sys.stdin.read()"
+    with subprocess.Popen([sys.executable, "-c", script, "detached_runs.py", "supervise", str(path)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as supervisor:
         try:
+            assert supervisor.stdout is not None
+            if not select.select([supervisor.stdout], [], [], guard.remaining())[0]:
+                raise TimeoutError("the fixture supervisor did not start")
+            if supervisor.stdout.readline() != "ready\n":
+                raise RuntimeError("the fixture supervisor did not report readiness")
+            record: detached_runs.RunRecord = {
+                "worker": row.name, "staff_id": row.id, "run_id": row.name, "log": str(path.with_suffix(".log")),
+                "status": "running", "pid": supervisor.pid, "command": ["true"], "label": "private verification",
+                "started_at": time.time(), "session_dir": str(run), "director_dir": str(run), "done_message_file": "",
+            }
+            write_text_atomic(path, json.dumps(record))
             yield
         finally:
-            _ = supervisor.communicate()
+            try:
+                _ = supervisor.communicate(timeout=TEST_HANG_GUARD_SECS)
+            except subprocess.TimeoutExpired:
+                supervisor.kill()
+                raise
 
 
 @final
@@ -2603,6 +2615,28 @@ class WorkerPaneTests(StaffTestCase):
                 self.assertEqual((len(self.world.launches), self.world.stops), (1, []))
             finally:
                 _ = launcher.communicate("release")
+
+    def test_detached_run_fixture_publishes_after_supervisor_readiness(self) -> None:
+        row = self.worker()
+        run = self.root / "run"
+        path = run / "detached_runs" / (row.name + ".json")
+        readiness = io.StringIO()
+        supervisor = MagicMock(spec=subprocess.Popen)
+        supervisor.pid = 123
+        supervisor.stdout = readiness
+
+        def release_readiness(readers: list[io.StringIO], _writers: list[io.StringIO], _errors: list[io.StringIO],
+                              _timeout: float) -> tuple[list[io.StringIO], list[io.StringIO], list[io.StringIO]]:
+            self.assertFalse(path.exists(), "The fixture published the record before readiness.")
+            _ = readiness.write("ready\n")
+            _ = readiness.seek(0)
+            return readers, [], []
+
+        with (patch.object(subprocess, "Popen", return_value=nullcontext(supervisor)),
+              patch.object(select, "select", side_effect=release_readiness) as read_ready,
+              live_detached_run(run, row)):
+            read_ready.assert_called_once()
+            self.assertTrue(path.is_file())
 
     def test_close_keeps_a_worker_with_a_live_detached_run(self) -> None:
         for live in (True, False):
