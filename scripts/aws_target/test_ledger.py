@@ -1818,6 +1818,32 @@ class LedgerTests(CostFixture):
         self.assertFalse((staging / self.book.path.name).exists())
         self.assertEqual(self.book.path.read_bytes(), previous)
 
+    def test_staged_period_totals_keep_the_exemption_and_month_rollover(self) -> None:
+        midnight = instant('2026-02-01T00:00:00+00:00')
+        now = midnight - 1800
+        self.inventory(now - 1)
+        self.observe(now - 1, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '.4', 'monthly_limit_usd': '.4'})
+        request = ledger.GateReservation('crossing', now, midnight + 1800, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        self.assertEqual(self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, request), 'daily_limit')
+        request = replace(request, daily_limit=OutsideDailyLimit('fixture exemption'))
+        self.assertEqual(self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, request), 'monthly_limit')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(request)
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, now)
+        path = staging / self.book.path.name
+        document = ledger.mapping(cast(object, json.loads(path.read_text())))
+        totals = ledger.mapping(document['spending_totals'])
+        monthly = ledger.mapping(totals['monthly'])
+        for month in ('2026-01', '2026-02'):
+            self.assertEqual(Decimal(ledger.text(ledger.mapping(monthly[month]), 'adjusted_usage_usd')), Decimal('.5'))
+        daily = ledger.mapping(totals['daily'])
+        for day in ('2026-01-31', '2026-02-01'):
+            self.assertEqual(Decimal(ledger.text(ledger.mapping(daily[day]), 'adjusted_usage_usd')), Decimal(0))
+
     def test_staged_close_retries_after_the_history_write_and_reprices_with_the_new_bill(self) -> None:
         midnight = self.start + 86400
         now = midnight + 120
