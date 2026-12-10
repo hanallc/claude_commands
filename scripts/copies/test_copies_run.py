@@ -117,6 +117,8 @@ class HandGatePlacementTests(unittest.TestCase):
             for name in (*CALLER_RUN_VARIABLES, copies.PREPARED_GATE_FD, RESERVED_STEP_ENV,
                          "GATE_PARENT_PID", GATE_PARENT_SOURCE_FD, "COPIES_STEP_OWNER", "BUILDLOG_JOB_ITEM"):
                 _ = environment.pop(name, None)
+            staff = Path(environment["STAFF_FILE"])
+            _ = staff.write_text('{"schema": 2, "rows": []}\n')
             observed = fixture.root / "box.json"
             environment["GATE_BOX_FIXTURE_RESULT"] = str(observed)
             repo = self.fixture_source(fixture.root, environment)
