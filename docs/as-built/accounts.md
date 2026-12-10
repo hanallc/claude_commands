@@ -1408,8 +1408,10 @@ A successful pass or a pass with no error text clears the reason.
 The queue runs and cancels each scope separately when profile requests share an ID.
 The queue sets aside invalid profile rows and repeated profile rows with the same ID and scope.
 Each machine reports a set-aside row once.
-Use `accounts.py next remove profile-moves <position>` to remove a set-aside row.
-The position counts only set-aside profile rows in the order in the queue.
+The set-aside rows appear in queue order in `accounts.py next list`.
+Use `accounts.py next remove profile-moves <key>` to remove a set-aside row.
+Each key is a hash of the row contents.
+Identical rows share a key. Each removal deletes one row.
 An account move retains its ID if a profile move uses the same ID.
 
 ## Token end dates

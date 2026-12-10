@@ -524,6 +524,8 @@ class CommandLine(argparse.Namespace):
     hold_mode: next_moves.HoldMode = next_moves.FixedHold(0)
     fallback_targets: list[str] = []
     next_expect: list[str] = []
+    next_remove_group: next_moves.NextMoveRemoveGroup = "units"
+    next_remove_key: str = ""
     next_position: next_moves.GroupPosition = next_moves.GroupPosition(1)
     next_destination: next_moves.GroupPosition = next_moves.GroupPosition(1)
     insertion: next_moves.AppendToGroup | next_moves.InsertAt = next_moves.AppendToGroup()
@@ -9920,10 +9922,11 @@ def _parser() -> argparse.ArgumentParser:
     _ = next_add.add_argument("--at", dest="insertion", type=insertion, default=next_moves.AppendToGroup())
     _ = next_verbs.add_parser("list")
     next_remove = next_verbs.add_parser("remove")
-    _ = next_remove.add_argument("group", choices=(*CLAUDE_GROUPS, "workers", "profile-moves"))
+    _ = next_remove.add_argument("next_remove_group", metavar="GROUP",
+                                 choices=(*CLAUDE_GROUPS, "workers", "profile-moves"))
     def position(text: str) -> next_moves.GroupPosition:
         return next_moves.GroupPosition(int(text))
-    _ = next_remove.add_argument("next_position", type=position)
+    _ = next_remove.add_argument("next_remove_key", metavar="POSITION_OR_KEY")
     next_move = next_verbs.add_parser("move")
     _ = next_move.add_argument("group", choices=(*CLAUDE_GROUPS, "workers"))
     _ = next_move.add_argument("next_position", type=position)
@@ -10514,8 +10517,18 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 print(next_moves.list_next_moves() if role_map.is_role_map_host()
                       else f"added {options.group} account move")
             elif options.next_action == "remove":
-                next_moves.remove_next_move(options.group, options.next_position)
-                print(f"removed {options.group} {options.next_position.value}")
+                group = options.next_remove_group
+                key = options.next_remove_key
+                if group == "profile-moves":
+                    next_moves.remove_set_aside_profile(key)
+                else:
+                    try:
+                        position = next_moves.GroupPosition(int(key))
+                    except ValueError:
+                        parser.error(f"argument next_position: invalid position value: {key!r}")
+                    next_moves.remove_next_move(group, position)
+                    key = str(position.value)
+                print(f"removed {group} {key}")
             elif options.next_action == "move":
                 next_moves.move_next_move(options.group, options.next_position, options.next_destination)
                 print(f"moved {options.group} {options.next_position.value} to {options.next_destination.value}")

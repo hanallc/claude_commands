@@ -62,18 +62,18 @@ class InsertAt:
 
 
 class GroupPositionOutOfRange(NextMoveError):
-    group: NextMoveRemoveGroup
+    group: NextMoveGroup
     requested: GroupPosition
     size: int
 
-    def __init__(self, group: NextMoveRemoveGroup, requested: GroupPosition, size: int) -> None:
+    def __init__(self, group: NextMoveGroup, requested: GroupPosition, size: int) -> None:
         self.group = group
         self.requested = requested
         self.size = size
         super().__init__(f"next: {group} has {size} entries; position {requested.value} is out of range")
 
 
-def _check_group_position(group: NextMoveRemoveGroup, position: GroupPosition, size: int,
+def _check_group_position(group: NextMoveGroup, position: GroupPosition, size: int,
                           *, insert: bool = False) -> None:
     if position.value > size + int(insert):
         raise GroupPositionOutOfRange(group, position, size)
@@ -562,11 +562,15 @@ def _warn_unknown_groups(groups: Iterable[str]) -> None:
         print(f"next: anomaly: skipped entries for unknown groups {names}", file=sys.stderr)
 
 
+def _set_aside_profile_key(row: dict[str, object]) -> str:
+    return sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+
+
 def _warn_set_aside_profiles(rows: list[dict[str, object]]) -> None:
     folder = next_moves_file().with_suffix(".profile-notices")
     seen: Counter[str] = Counter()
-    for position, row in enumerate(rows, 1):
-        key = sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+    for row in rows:
+        key = _set_aside_profile_key(row)
         seen[key] += 1
         try:
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -574,7 +578,7 @@ def _warn_set_aside_profiles(rows: list[dict[str, object]]) -> None:
                 pass
         except OSError:
             continue
-        print(f"next: set aside profile row {position}. Remove it with next remove profile-moves {position}.",
+        print(f"next: set aside profile row {key}. Remove it with next remove profile-moves {key}.",
               file=sys.stderr)
 
 
@@ -589,14 +593,22 @@ def read_next_move_log_text() -> str:
         raise NextMoveError(f"next: cannot read log: {error}") from error
 
 
-def read_next_moves() -> tuple[NextMove, ...]:
+def _read_next_move_queue() -> DecodedNextMoves:
     try:
         text = read_next_move_log_text() if role_map.is_role_map_host() else role_map.ssh_role_map(("next-read",))
     except (OSError, subprocess.TimeoutExpired) as error:
         raise NextMoveError(f"next: cannot read log: {error}") from error
-    decoded = _decode_next_moves(text)
+    return _decode_next_moves(text)
+
+
+def _report_next_move_anomalies(decoded: DecodedNextMoves) -> None:
     _warn_unknown_groups(group for group in decoded.unknown_groups if group != "profile-moves")
     _warn_set_aside_profiles(decoded.unknown_groups.get("profile-moves", []))
+
+
+def read_next_moves() -> tuple[NextMove, ...]:
+    decoded = _read_next_move_queue()
+    _report_next_move_anomalies(decoded)
     return decoded.entries
 
 
@@ -891,24 +903,38 @@ def set_first_next_move(group: NextMoveGroup, at_percent: float, to: str, *,
     return entry
 
 
-def remove_next_move(group: NextMoveRemoveGroup, position: GroupPosition) -> None:
+def _remove_on_queue_host(group: NextMoveRemoveGroup, key: str) -> None:
+    try:
+        _ = role_map.ssh_role_map(("next", "remove", group, key))
+    except role_map.RemoteCommandRefused as error:
+        raise NextMoveError(str(error)) from error
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise NextMoveError(f"next: remote remove failed: {error}") from error
+
+
+def remove_set_aside_profile(key: str) -> None:
     if not role_map.is_role_map_host():
-        try:
-            _ = role_map.ssh_role_map(("next", "remove", group, str(position.value)))
-        except role_map.RemoteCommandRefused as error:
-            raise NextMoveError(str(error)) from error
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise NextMoveError(f"next: remote remove failed: {error}") from error
+        _remove_on_queue_host("profile-moves", key)
         return
     try:
-        if group == "profile-moves":
-            with next_moves_lock():
-                queue = _decode_next_moves(read_next_move_log_text())
-                rows = queue.unknown_groups.get(group, [])
-                _check_group_position(group, position, len(rows))
-                del rows[position.value - 1]
-                _write_next_move_log(queue)
-            return
+        with next_moves_lock():
+            queue = _decode_next_moves(read_next_move_log_text())
+            rows = queue.unknown_groups.get("profile-moves", [])
+            for index, row in enumerate(rows):
+                if _set_aside_profile_key(row) == key:
+                    del rows[index]
+                    _write_next_move_log(queue)
+                    return
+            raise NextMoveError(f"next: no set-aside profile row with key {key!r}")
+    except OSError as error:
+        raise NextMoveError(f"next: cannot remove entry: {error}") from error
+
+
+def remove_next_move(group: NextMoveGroup, position: GroupPosition) -> None:
+    if not role_map.is_role_map_host():
+        _remove_on_queue_host(group, str(position.value))
+        return
+    try:
         watcher = cast(NextMoveEdit, cast(object, import_module("scripts.accounts.refusal_watch")))
         with watcher.editing_next_moves() as edit:
             entries = read_next_moves()
@@ -1029,7 +1055,11 @@ def _with_watch_state_notice(text: str, holds: dict[str, StartedHold] | WatchSta
 
 def list_next_moves() -> str:
     if role_map.is_role_map_host():
-        return render_next_moves(read_next_moves())
+        queue = _read_next_move_queue()
+        _report_next_move_anomalies(queue)
+        rows = queue.unknown_groups.get("profile-moves", [])
+        return "\n".join([render_next_moves(queue.entries),
+                          *(f"profile-moves {_set_aside_profile_key(row)}: set aside" for row in rows)])
     try:
         return role_map.ssh_role_map(("next", "list")).rstrip("\n")
     except role_map.RemoteCommandRefused as error:
