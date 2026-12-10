@@ -2,19 +2,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from configparser import Error as ConfigError, RawConfigParser
-from datetime import UTC, datetime
 import json
-import locale
 import os
-from pathlib import Path
 import re
-import select
-import shlex
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
-import time
 from typing import Protocol, cast, final
 
 from scripts.aws_target import paid_calls
@@ -43,167 +35,6 @@ def aws_service_operation(arguments: Sequence[str]) -> tuple[str, str] | None:
     while index < len(arguments) and arguments[index].startswith('--'):
         index += 2
     return (arguments[index], arguments[index + 1]) if index + 1 < len(arguments) else None
-
-
-_CLI_LOG = re.compile(
-    r'^(?P<at>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) - (?P<thread>\S+) - '
-    + r'(?P<logger>[\w.]+) - (?P<level>[A-Z]+) - (?P<message>.*)')
-_REQUEST_CREATED = re.compile(
-    r'^Event request-created\.(?P<service>[\w-]+)\.(?P<operation>\w+): '
-    + r'calling handler <bound method UserAgentString\.rebuild_and_replace_user_agent_handler\b')
-_BODY_END = re.compile(r'^(?:[0-9a-f]{64}|UNSIGNED-PAYLOAD|STREAMING-[A-Z0-9-]+)\s*$')
-
-
-@final
-class _S3Trace:
-    def __init__(self) -> None:
-        self.operations: dict[str, str] = {}
-        self.continuation_lines = 0
-        self.canonical_request = False
-        self.traceback = False
-        self.after_debug = False
-
-    def is_debug(self, line: str) -> bool:
-        log = _CLI_LOG.match(line)
-        if log is None:
-            if self.continuation_lines:
-                self.continuation_lines -= 1
-                return True
-            if self.canonical_request:
-                self.canonical_request = _BODY_END.match(line) is None
-                return True
-            if self.after_debug and line.startswith(('Traceback (most recent call last):', 'Exception Group Traceback')):
-                self.traceback = True
-                return True
-            if self.traceback:
-                if line.startswith((' ', '\t')):
-                    return True
-                self.traceback = False
-                if re.match(r'^[\w.]+(?::|\s*$)', line):
-                    return True
-            if self.after_debug and line.startswith(('During handling of the above exception,',
-                                                     'The above exception was the direct cause')):
-                return True
-            return line.startswith(('[DEBUG] [', '[TRACE] ['))
-
-        self.traceback = False
-        self.canonical_request = False
-        self.continuation_lines = 0
-        self.after_debug = log['level'] == 'DEBUG'
-        if not self.after_debug:
-            return False
-        message = log['message'].rstrip('\r')
-        thread = log['thread']
-        if log['logger'] == 'botocore.hooks' and (event := _REQUEST_CREATED.match(message)):
-            # The hook names the operation after credential calls and before the send.
-            self.operations[thread] = event['operation'] if event['service'] == 's3' else ''
-        if log['logger'] == 'botocore.endpoint' and message.startswith('Sending http request: '):
-            if operation := self.operations.pop(thread, ''):
-                at = datetime.fromisoformat(log['at']).replace(tzinfo=UTC)
-                paid_calls.count_s3_request(re.sub(r'(?<!^)(?=[A-Z])', '-', operation).lower(), at.timestamp())
-        self.canonical_request = message == 'CanonicalRequest:'
-        self.continuation_lines = {'Response body:': 1, 'Signature:': 1, 'StringToSign:': 4}.get(message, 0)
-        if message.startswith('String to sign: '):
-            self.continuation_lines = 3
-        return True
-
-
-def _run_counted_s3(argv: list[str], *, capture_output: bool, timeout: float,
-                    env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    trace = _S3Trace()
-    stdout = bytearray()
-    diagnostics: list[str] = []
-    partial = b''
-    deadline = time.monotonic() + timeout
-    encoding = locale.getpreferredencoding(False)
-    with subprocess.Popen(argv, stdout=subprocess.PIPE if capture_output else None, stderr=subprocess.PIPE, env=env) as child:
-        assert child.stderr is not None
-
-        def diagnostic(raw: bytes) -> None:
-            line = raw.decode(encoding, errors='replace')
-            if trace.is_debug(line):
-                return
-            line = line.replace('\r\n', '\n').replace('\r', '\n')
-            if capture_output:
-                diagnostics.append(line)
-            else:
-                print(line, file=sys.stderr, end='', flush=True)
-
-        streams = [child.stderr] if child.stdout is None else [child.stderr, child.stdout]
-        try:
-            while streams:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(argv, timeout)
-                readable, _, _ = select.select(streams, [], [], remaining)
-                if not readable:
-                    raise subprocess.TimeoutExpired(argv, timeout)
-                for stream in readable:
-                    data = os.read(stream.fileno(), 65536)
-                    if not data:
-                        streams.remove(stream)
-                        if stream is child.stderr and partial:
-                            diagnostic(partial)
-                    elif stream is child.stderr:
-                        *lines, partial = (partial + data).split(b'\n')
-                        for line in lines:
-                            diagnostic(line + b'\n')
-                    else:
-                        stdout.extend(data)
-            status = child.wait(timeout=max(0, deadline - time.monotonic()))
-        except BaseException as error:
-            child.kill()
-            _ = child.wait()
-            if isinstance(error, subprocess.TimeoutExpired) and capture_output:
-                error.output = bytes(stdout) or None
-                error.stderr = ''.join(diagnostics).encode(encoding, errors='replace') or None
-            raise
-    if not capture_output:
-        return subprocess.CompletedProcess[str](argv, status)
-    output = stdout.decode(encoding).replace('\r\n', '\n').replace('\r', '\n')
-    return subprocess.CompletedProcess(argv, status, output, ''.join(diagnostics))
-
-
-def _read_aws_config(name: str, env: dict[str, str]) -> RawConfigParser:
-    name = re.sub(r'\$(\w+|\{[^}]+\})', lambda match: env.get(match[1].strip('{}'), match[0]), name)
-    if name.startswith('~/') and 'HOME' in env:
-        name = os.path.join(env['HOME'], name[2:])
-    path = Path(name).expanduser()
-    config = RawConfigParser()
-    try:
-        if path.is_file():
-            _ = config.read(path)
-    except (ConfigError, UnicodeError):
-        raise AwsUnavailable('The AWS CLI config is invalid') from None
-    return config
-
-
-def _classic_s3_config(argv: list[str], env: dict[str, str]) -> RawConfigParser:
-    """Copy the CLI config and select the classic client for the active profile."""
-    config = _read_aws_config(env.get('AWS_CONFIG_FILE', '~/.aws/config'), env)
-    selected = argv[argv.index('--profile') + 1] if '--profile' in argv else env.get(
-        'AWS_PROFILE', env.get('AWS_DEFAULT_PROFILE'))
-    profile = selected or 'default'
-    sections: list[str] = []
-    for section in cast(list[str], config.sections()):
-        try:
-            if (section == 'default' and profile == 'default') or shlex.split(section) == ['profile', profile]:
-                sections.append(section)
-        except ValueError:
-            continue
-    if not sections:
-        if selected is not None:
-            credentials = _read_aws_config(env.get('AWS_SHARED_CREDENTIALS_FILE', '~/.aws/credentials'), env)
-            if not credentials.has_section(profile):
-                return config
-        section = 'default' if profile == 'default' else f'profile {shlex.quote(profile)}'
-        config.add_section(section)
-        sections.append(section)
-    for section in sections:
-        options = config[section].get('s3', '').splitlines()
-        settings = [line for line in options if line.partition('=')[0].strip() != 'preferred_transfer_client']
-        config.set(section, 's3', '\n' + '\n'.join([*settings, 'preferred_transfer_client = classic']))
-    return config
 
 
 def _run_counted_cost_explorer(argv: list[str], attempts: paid_calls.CostExplorerAttempts, *,
@@ -238,24 +69,7 @@ def execute_command(arguments: Sequence[str], *, capture_output: bool, text: boo
         if (attempts := paid_calls.cost_explorer_attempts.get()) is not None and attempts.count:
             return _run_counted_cost_explorer(argv, attempts, capture_output=capture_output, text=text,
                                               timeout=timeout, check=check, env=env)
-    if command is None or (command[0] != 's3api' and command != ('s3', 'cp')):
-        return subprocess.run(argv, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
-    # Keep the CLI's retry and pagination rules. Count each attempt using its UTC send time.
-    argv.append('--debug')
-    environment = dict(os.environ if env is None else env, TZ='UTC')
-    if command == ('s3', 'cp'):
-        config = _classic_s3_config(argv, environment)
-        # CRT transfers do not emit Botocore send events.
-        with NamedTemporaryFile(mode='w') as config_file:
-            config.write(config_file)
-            config_file.flush()
-            environment['AWS_CONFIG_FILE'] = config_file.name
-            result = _run_counted_s3(argv, capture_output=capture_output, timeout=timeout, env=environment)
-    else:
-        result = _run_counted_s3(argv, capture_output=capture_output, timeout=timeout, env=environment)
-    if check:
-        result.check_returncode()
-    return result
+    return subprocess.run(argv, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
 
 
 class AwsUnavailable(RuntimeError):

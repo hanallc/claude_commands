@@ -3799,8 +3799,7 @@ sys.exit(7)
 
         process = SimpleNamespace(**{**cast(Mapping[str, object], vars(subprocess)), 'run': run})
         command = ['deploy.py', 'retire-gate-regions', '--settings', str(self.settings), *flags]
-        with (mock.patch.object(aws_cli, 'subprocess', process), mock.patch.object(aws_cli, '_run_counted_s3', new=run),
-              mock.patch.object(sys, 'argv', command),
+        with (mock.patch.object(aws_cli, 'subprocess', process), mock.patch.object(sys, 'argv', command),
               redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
             result = deploy.main()
         return result, output.getvalue(), errors.getvalue()
