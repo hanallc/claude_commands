@@ -105,7 +105,7 @@ class PlanTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         registry = root / "models.conf"
         (root / "cli.conf").mkdir()
-        legacy = "[direct.options]\ncodex_service_tier=flex\n[role_service_tiers]\nworker=fast\n"
+        legacy = "[assignments]\ndirect=codex\n[direct.options]\ncodex_service_tier=flex\n"
         _ = registry.write_text(legacy)
         inherited = models_registry.LaunchModelConfiguration(
             registry, "[direct.options]\ncodex_service_tier=default\n", ())
