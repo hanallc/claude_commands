@@ -1284,7 +1284,7 @@ def read_review_question(path: Path, owner: str = "") -> QuestionRecord:
 
 def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owner_ids: set[staff.StaffId] | None,
                               sources: list[Path] | None = None, owner: str = "", *, strict: bool = True,
-                              allowed_owners: tuple[staff.StaffId, ...] = ()) -> list[QuestionRecord]:
+                              allowed_owners: tuple[staff.StaffId, ...] = (), shown_id: str = "") -> list[QuestionRecord]:
     """Select by status and owner before decoding the question registration."""
     def wanted(issue: Issue) -> bool:
         production = record_store.record_owner(record_store.RecordKind.QUESTION, issue, owner)
@@ -1294,11 +1294,22 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
             return False
         if owner_ids is not None:
             owner_ids.add(production)
-        return not statuses or issue.value("status") in statuses or issue.value("status") not in ("open", "closed")
+        if statuses and issue.value("status") in ("open", "closed") and issue.value("status") not in statuses:
+            return False
+        if not shown_id:
+            return True
+        try:
+            fields = cast(object, json.loads(issue.value("registration")))
+        except (ValueError, RecursionError):
+            return False
+        identity = cast(dict[str, object], fields).get("review_id", issue.path.stem) if isinstance(fields, dict) else ""
+        return isinstance(identity, str) and identity.casefold() == shown_id
 
     issues: list[Issue] = []
+    keys = frozenset(("record_type", "status", "production_id"))
+    if shown_id:
+        keys = keys | {"registration"}
     for path in paths:
-        keys = frozenset(("record_type", "status", "production_id"))
         if strict:
             fields = record_store.read_header(path, sources=sources, strict=True)
             if not wanted(Issue(path, fields)):

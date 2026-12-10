@@ -561,12 +561,14 @@ class ReviewSnapshot:
         """Find the Studio item that replaced a standalone Review card."""
         item = self.records.get(key)
         if item is None:
-            def matches(record: ReviewItem) -> bool:
-                return key == record.key or (allow_shown_id and key.casefold() == record.id.casefold())
-            found = [record for record in self.records.values() if matches(record)] if allow_shown_id else []
+            found = records_with_shown_id(self.records.values(), key) if allow_shown_id else []
             if not found and include_done:
-                found = [record for record in review_items.read(root, members=self.members, kinds=TYPES,
-                                                                show=ReviewState.DONE) if matches(record)]
+                found = review_items.records_by_key(root, key, self.members, states=(ReviewState.DONE,))
+                if allow_shown_id:
+                    shown = review_items.completed_records_by_shown_id(root, key, self.members, TYPES)
+                    found.extend(record for record in records_with_shown_id(shown, key) if record.key != key)
+                if len(found) == 1:
+                    found = review_items.apply_list_handoffs(found, self.zone, members=self.members)
             if len(found) == 1:
                 item = found[0]
         if item is not None and isinstance(handoff := item.exchange_handoff, review_items.FiledReviewExchange):
@@ -2201,17 +2203,14 @@ def records_with_shown_id(items: Iterable[ReviewItem], reference: str) -> list[R
 def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, legacy: str,
                    allow_shown_id: bool = False) -> ReviewItem | None:
     kinds = {'change': (ReviewType.CHANGE,), 'investigation': review_items.INVESTIGATION_TYPES}.get(legacy, TYPES)
-    items = review_items.read(root, members=members, kinds=kinds, show=ReviewState.DONE)
-    exact = next((item for item in items if item.key == reference), None)
-    if exact is not None:
-        return exact
-    if allow_shown_id:
-        matches = records_with_shown_id(items, reference)
-    elif legacy:
-        matches = [item for item in items if reference in (item.id, item.id.rsplit('/', 1)[-1])]
-    else:
+    matches = review_items.records_by_key(root, reference, members, kinds=kinds, states=(ReviewState.DONE,))[:1]
+    if not matches and (allow_shown_id or legacy):
+        items = review_items.completed_records_by_shown_id(root, reference, members, kinds)
+        matches = (records_with_shown_id(items, reference) if allow_shown_id else
+                   [item for item in items if reference in (item.id, item.id.rsplit('/', 1)[-1])])
+    if len(matches) != 1:
         return None
-    return matches[0] if len(matches) == 1 else None
+    return review_items.apply_list_handoffs(matches, user_zone(), members=members)[0]
 
 
 def icon(kind: ReviewType) -> str:
