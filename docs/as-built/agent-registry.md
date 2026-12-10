@@ -15,10 +15,7 @@ The registry gives each task one source for its launch settings.
 
 ### Registry schema
 
-`config/models.conf` is the shared registry.
-The approved form stores role profiles, role settings, and model catalogs.
-The installed files keep their old form until publication.
-The converter preserves the effective values from each installed form.
+`config/models.conf` stores role profiles, role settings, and model catalogs.
 
 Use `role` for a default, `role.name` for a named instance, and `worker.staff-id` for a staff worker.
 Encode each name component. Use one literal slash between a namesake unit's parent and name.
