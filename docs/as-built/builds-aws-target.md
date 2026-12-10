@@ -722,8 +722,7 @@ If the result is missing or names another attempt, the controller treats the box
 
 ### Current files for a gate run
 
-Gate deployment checks the pinned Linux tool paths in the Nix binary cache before it takes the exclusive stack lock.
-It refuses deployment if the package list or the Nix revision changes during the check.
+Gate deployment checks the pinned Linux tool paths in the Nix binary cache.
 It records the verified paths in `source_tool_paths` in `gate-deployment.json`.
 New gates use a source pack when the deployment has these paths.
 Older deployments without the paths use `clone_url` and an incremental bundle for commits beyond `origin/main`.

@@ -1176,7 +1176,6 @@ sys.exit(7)
         )
         with (account_stack_lock(self.state, shared=True) as access,
               mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value='fixture'),
-              mock.patch.object(gate_source, 'prepare_tools', return_value=()),
               mock.patch.object(deploy.Deployment, '_check_credentials') as credentials,
               mock.patch.object(deploy.Deployment, '_api') as api,
               mock.patch.object(admin_secrets, 'read_hidden') as prompt):
@@ -2254,21 +2253,14 @@ sys.exit(7)
         west: dict[str, object] = {'region': 'us-west-2', 'image': 'ami-west', 'subnets': [],
             'template': 'lt-west', 'version': '1', 'security_group': 'sg-west', 'stack': 'fixture-west'}
         network = deploy.RegionalNetwork('us-west-2', 'vpc-fixture-west', [], 'ami-west')
-
-        def prepare_tools(_revision: str, _packages: Sequence[str]) -> tuple[str, ...]:
-            with account_stack_lock(self.state, shared=True) as access:
-                self.assertIs(access, file_lock.LockResult.ACQUIRED)
-            return ('/nix/store/' + 'a' * 32 + '-fixture',)
-
         def regional(_api: aws_target.AwsCli, _settings: aws_config.DeploymentSettings, _home: dict[str, str],
                      _parameters: dict[str, str], given: deploy.RegionalNetwork,
                      _digests: deploy.RegionalStackDigests) -> dict[str, object]:
             self.assertTrue(any('execute-change-set' in command for command in commands))
             self.assertEqual(given, network)
             return west
-        with (mock.patch.object(subject, 'regional_network', return_value=network),
-              mock.patch.object(subject, 'regional_gate_stack', side_effect=regional),
-              mock.patch.object(gate_source, 'prepare_tools', side_effect=prepare_tools) as cache_check):
+        with mock.patch.object(subject, 'regional_network', return_value=network), \
+                mock.patch.object(subject, 'regional_gate_stack', side_effect=regional):
             self.assertFalse(subject.gate_up(approve_resources=True))
         change_set = next(command for command in commands if 'create-change-set' in command)
         passed = {ledger.text(row, 'ParameterKey'): row for row in
@@ -2281,24 +2273,12 @@ sys.exit(7)
         self.assertTrue(vpcs[1].endswith(':vpc/vpc-fixture-west'))
         self.assertTrue(ledger.text(passed['GateRegionImages'], 'ParameterValue').endswith(':ec2:us-west-2::image/ami-west'))
         saved = remote.read_record(self.state / 'gate-deployment.json')
-        cache_check.assert_called_once_with('fixture-revision', list(cloud_gate.settings().words('packages')))
+        cast(mock.Mock, gate_source.prepare_tools).assert_called_once_with(
+            'fixture-revision', list(cloud_gate.settings().words('packages')))
         self.assertEqual(saved['source_tool_paths'], ['/nix/store/' + 'a' * 32 + '-fixture'])
         self.assertEqual([row['region'] for row in ledger.rows(saved, 'regions')], ['us-east-2', 'us-west-2'])
         self.assertEqual(ledger.rows(saved, 'regions')[1], west)
         self.assertEqual(saved['instance_types'], ['m7a.8xlarge', 'm7a.4xlarge'])
-
-    def test_gate_up_refuses_when_packages_change_during_the_cache_check(self) -> None:
-        subject, commands = self.gate_fixture()
-
-        def prepare_tools(_revision: str, _packages: Sequence[str]) -> tuple[str, ...]:
-            text_setting(self.root / 'cloud_gate.conf', 'packages', 'git')
-            return ('/nix/store/' + 'a' * 32 + '-fixture',)
-
-        with (mock.patch.object(gate_source, 'prepare_tools', side_effect=prepare_tools),
-              self.assertRaisesRegex(deploy.DeploymentRefused, 'The gate tool inputs changed')):
-            _ = subject.gate_up(approve_resources=True)
-
-        self.assertEqual(commands, [])
 
     def test_gate_up_deploys_regions_without_digests_and_reads_live_outputs_on_skip(self) -> None:
         stacks = {region: {'StackStatus': 'UPDATE_COMPLETE'} for region in ('us-west-2', 'eu-north-1')}
