@@ -41,9 +41,11 @@ from scripts.copies.copies_test_support import fake_remote_removal, publish_mirr
 from scripts.copies.remote_test_support import local_mirror_removal_transport
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.herdr.herdr import HerdrPlace
+from scripts.herdr import test_worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld
+from scripts.lib import folder_publication
 from scripts.lib import (
-    atomic_file, build_folder_lock, build_folders, build_copies, build_copies_test_support, conf, git_files,
+    atomic_file, build_folder_lock, build_folders, build_copies, build_copies_test_support, conf, conf_fixture, git_files,
     merged_branch, models_registry, origin_deletion, process_group, process_start, scratch, unit_runs,
 )
 from scripts.lib.atomic_file import write_text_atomic
@@ -51,10 +53,10 @@ from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.git_test_support import fixture_git_environment as shared_fixture_git_environment
 from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lib.helper_tree_test_support import copy_helpers
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib.unit_runs_test_support import bind_private_run_roots
-from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, session_records, sessions, session_send
 from scripts.message.sessions import SessionRecord
 from scripts.production import (
@@ -164,9 +166,9 @@ class AgentsUsageTests(unittest.TestCase):
             resume.assert_not_called()
 
     def test_resume_dwight_retains_the_live_conversation_of_the_first_start(self) -> None:
-        with (mock.patch.object(test_stop_resume, "write_config_fixture", write_pinned_fixture_setting),
-              mock.patch.object(test_stop_resume, "write_machine_config", shutdown_fixture_configuration),
-              test_stop_resume.producer_first_fixture("claude") as world):
+        configuration = test_stop_resume.profile_switch_configuration()
+        with (mock.patch.object(test_stop_resume, "write_config_fixture", write_shutdown_fixture_setting),
+              test_stop_resume.producer_first_fixture("claude", configuration=configuration) as world):
             first = test_stop_resume.resume_dwight()
             self.assertIsInstance(first, stop_resume.ClaudeUp, first)
             code, output, errors = self.invoke(["resume", "dwight"])
@@ -210,6 +212,19 @@ class AgentsUsageTests(unittest.TestCase):
                 status = int(str(error.code))
         return status, output.getvalue(), errors.getvalue()
 
+    def test_duty_list_shows_unknown_duties_after_known_duties(self) -> None:
+        identity = StaffId("s00000000001")
+        row = staff.StaffRow(identity, "producer", "fixture", staff.StaffRoot(), current_session=identity,
+                             unknown_duties=("future-duty", "another-future-duty"))
+        with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((row,))):
+            status, output, errors = self.invoke(["duty", "list"])
+        self.assertEqual((status, errors), (0, ""))
+        self.assertEqual(output.splitlines(), [
+            *(f"{duty}: no holder" for duty in staff.Duty),
+            f"future-duty: fixture ({identity}) (unknown to this copy)",
+            f"another-future-duty: fixture ({identity}) (unknown to this copy)",
+        ])
+
     def test_no_arguments_print_the_help_usage_and_exit_zero(self) -> None:
         empty = self.invoke([])
         self.assertEqual(empty[0], 0)
@@ -222,7 +237,7 @@ class AgentsUsageTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(errors, "")
         self.assertEqual([line.split()[1] for line in output.splitlines()[1:]],
-                         ["help", "status", "pause", "exit", "pause", "resume", "resume", "resume", "clone", "retire", "rename", "move",
+                         ["help", "status", "pause", "exit", "pause", "resume", "resume", "resume", "clone", "retire", "duty", "duty", "rename", "move",
                           "reboot", "restart", "stop", "remove-stray", "transfer", "add-producer", "set-model"])
         self.assertIn("resume NAME", output)
         self.assertIn("pause NAME [--finish-step] [--keep-workers] --why TEXT", output)
@@ -232,7 +247,8 @@ class AgentsUsageTests(unittest.TestCase):
         self.assertIn("transfer NAME\n", output)
         self.assertIn("add-producer NAME [--job TEXT]", output)
         self.assertIn("set-model ROLE [MODEL [EFFORT]]", output)
-        self.assertIn("retire NAME [--to PRODUCER]", output)
+        self.assertIn("retire NAME [--to PRODUCER] [--duty-to STAFF]", output)
+        self.assertIn("duty move DUTY --to STAFF", output)
         self.assertIn("reboot [--dry-run]", output)
         self.assertIn("stop SESSION", output)
         self.assertIn("remove-stray NAME SESSION", output)
@@ -347,7 +363,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.fixture_test_support import set_up_fixture
 
-        fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests())
+        configuration = test_stop_resume.profile_switch_configuration()
+        fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests(configuration=configuration))
         machine = remote.local_machine()
         name = "i1716-gomez-13-peer-producer"
         member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
@@ -377,7 +394,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.fixture_test_support import set_up_fixture
 
-        fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests())
+        configuration = test_stop_resume.profile_switch_configuration()
+        fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests(configuration=configuration))
         machine = remote.local_machine()
         name = "i1716-gomez-8-cli-open-switch"
         member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
@@ -409,6 +427,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(member.current_session, 123)) as stop,
               mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               mock.patch.object(restart, "profile_switch_pane", return_value=pane) as reserve,
+              mock.patch.object(fixture.client, "command_terminal", return_value="terminal-w1:p6"),
               mock.patch.object(restart, "start_profile_destination", side_effect=start),
               mock.patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc)))):
             code, output, errors = self.invoke(arguments)
@@ -507,7 +526,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def check_combined_director_submission(self, kind: staff.Kind) -> None:
         from scripts.accounts import moves, role_map
-        from scripts.agents.test_set_model import SetModelTests
+        from scripts.agents.test_set_model import FakeHerdr, SetModelTests
         from scripts.lib import conf_fixture
         from scripts.lib.fixture_test_support import set_up_fixture
 
@@ -586,6 +605,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               mock.patch.object(stop_resume, "stop", side_effect=stop_source),
               mock.patch.object(restart, "profile_switch_pane", return_value="fixture:p2"),
+              mock.patch.object(FakeHerdr, "command_terminal", return_value="terminal-fixture:p2"),
               mock.patch.object(restart, "start_profile_destination", side_effect=start_destination),
               mock.patch.object(restart, "resume_profile_work", side_effect=accept_work),
               mock.patch.object(pane_launch, "staff_admitted", return_value=director),
@@ -679,6 +699,8 @@ opening_prompt_seconds=90
 stay_seconds=10
 # range: 0..300
 own_pane_shell_seconds=30
+# whole: 1..64
+worker.stop_attempts=2
 # range: 0..3600
 resume_check_seconds=180
 # range: 5e-324..300
@@ -691,6 +713,8 @@ retire_poll_seconds=0.2
 retire_term_wait_seconds=10
 # range: 5e-324..
 retire_command_timeout_seconds=900
+# whole: 1..
+worker.history_bytes=65536
 # range: 5e-324..
 rename_live_wait_seconds=180
 # range: 5e-324..
@@ -736,6 +760,8 @@ roots.workspace=~/worktrees
 roots.scratch=~/scratch
 roots.copies=~/copies
 roots.build=~/build
+# whole: 1..
+folders.unused_days=2
 # one of: report, enforce
 folders.check=report
 patterns.temporary={repository}/{owner}-{purpose}-{suffix}
@@ -761,11 +787,13 @@ prefixes.copies-index=copies-index-
 """,
     "copies": """\
 remote_registry=~/remote-mirrors
+# range: 0.001..
 wait_seconds=0.01
 # range: 5e-324..
 git_timeout_seconds=10
 # range: 5e-324..
 guard_timeout_seconds=10
+# whole: 1..
 guard_choice_limit=32
 owner.verify=verify
 """,
@@ -855,18 +883,30 @@ review_links_directory=RENAME_FIXTURE/review-links
 }
 
 
+def write_shutdown_fixture_setting(path: Path, overrides: str = "") -> int:
+    """Write private fixture settings and apply the requested values."""
+    pinned = SHUTDOWN_FIXTURE_SETTINGS.get(path.stem, "")
+    defaults = conf_fixture.config_lines(path.name, "", overrides=pinned, settings=conf.settings, decimal=conf.decimal)
+    existing = path.read_text() if path.exists() else ""
+    lines = conf_fixture.config_lines(path.name, "\n".join(defaults), existing, overrides, settings=conf.settings,
+                                     decimal=conf.decimal, explicit=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path.write_text("\n".join(lines) + "\n")
+
+
 def shutdown_fixture_configuration(root: Path) -> dict[str, str]:
     """Supply fixed settings to the shared repository fixtures."""
     root.mkdir(parents=True, exist_ok=True)
     write_session_retries_fixture(root)
-    for stem, content in SHUTDOWN_FIXTURE_SETTINGS.items():
+    for stem in SHUTDOWN_FIXTURE_SETTINGS:
         destination = root / f"{stem}.conf"
         if not destination.exists():
+            overrides = ""
             if stem == "copies":
-                content = content.replace("~/remote-mirrors", str(root / "remote-mirrors"))
+                overrides = f"remote_registry={root / 'remote-mirrors'}\n"
             elif stem == "change_review":
-                content = content.replace("RENAME_FIXTURE", str(root))
-            _ = write_config_fixture(destination, content)
+                overrides = SHUTDOWN_FIXTURE_SETTINGS[stem].replace("RENAME_FIXTURE", str(root))
+            _ = write_shutdown_fixture_setting(destination, overrides)
     return {"CONF_DIR": str(root)}
 
 
@@ -877,19 +917,17 @@ def retirement_copies_environment(root: Path) -> dict[str, str]:
     return {**environment, "HOME": str(root), "SCRATCH_COPIES_ROOT": str(root / "copies")}
 
 
-def write_pinned_fixture_setting(path: Path, overrides: str = "") -> int:
-    """Write only settings that the shutdown fixtures use."""
-    content = SHUTDOWN_FIXTURE_SETTINGS.get(path.stem, "")
-    if not content:
-        if overrides:
-            raise AssertionError(f"Unexpected fixture settings for {path}")
-        return 0
-    lines = content.splitlines()
-    for key, setting in conf.settings(overrides).items():
-        index = next(index for index, line in enumerate(lines) if line.startswith(key + "="))
-        lines[index] = f"{key}={setting.value}"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+def copy_shutdown_fixture_setting(_source: Path, destination: Path) -> Path:
+    _ = write_shutdown_fixture_setting(destination)
+    return destination
+
+
+def copy_shutdown_remote_helpers(root: Path, *paths: str) -> Path:
+    config = "config/build_folders.conf"
+    installed = copy_helpers(root, *(path for path in paths if path != config))
+    if config in paths:
+        _ = write_shutdown_fixture_setting(installed / config)
+    return installed
 
 
 def fixture_git_environment() -> dict[str, str]:
@@ -920,10 +958,14 @@ def setUpModule() -> None:
     ShutdownStaffFixture.owner_server = SharedStaffOwner(root)
     unittest.addModuleCleanup(ShutdownStaffFixture.owner_server.close)
     unittest.enterModuleContext(mock.patch.dict(os.environ, environment, clear=True))
-    _ = unittest.enterModuleContext(mock.patch.object(staff_test_support, "write_config_fixture", write_pinned_fixture_setting))
+    _ = unittest.enterModuleContext(mock.patch.object(staff_test_support, "config_environment", shutdown_fixture_configuration))
+    _ = unittest.enterModuleContext(mock.patch.object(staff_test_support, "write_config_fixture", write_shutdown_fixture_setting))
     _ = unittest.enterModuleContext(mock.patch.object(build_copies_test_support, "config_environment", shutdown_fixture_configuration))
+    _ = unittest.enterModuleContext(mock.patch.object(build_copies_test_support, "write_config_fixture", write_shutdown_fixture_setting))
     _ = unittest.enterModuleContext(mock.patch.object(rename_unit_test_support, "config_environment", shutdown_fixture_configuration))
+    _ = unittest.enterModuleContext(mock.patch.object(rename_unit_test_support, "copy_config_file_fixture", copy_shutdown_fixture_setting))
     _ = unittest.enterModuleContext(mock.patch.object(remote_test_support, "copies_environment", retirement_copies_environment))
+    _ = unittest.enterModuleContext(mock.patch.object(remote_test_support, "copy_helpers", copy_shutdown_remote_helpers))
     _ = unittest.enterModuleContext(mock.patch.object(PaneWorld, "setup", setup_pinned_panes))
 
 def git(where: Path, *arguments: str) -> str:
@@ -989,24 +1031,8 @@ class MoveTests(unittest.TestCase):
 SETUP_PANES = PaneWorld.setup
 
 
-@contextmanager
-def pinned_fixture_settings(*stems: str) -> Generator[None]:
-    """Give a shared fixture pinned text before it opens any config source."""
-    sources = {CHECKOUT / "config" / f"{stem}.conf": SHUTDOWN_FIXTURE_SETTINGS[stem] for stem in stems}
-    read_text = Path.read_text
-
-    def read(path: Path, encoding: str | None = None, errors: str | None = None,
-             newline: str | None = None) -> str:
-        if path in sources:
-            return sources[path]
-        return read_text(path, encoding=encoding, errors=errors, newline=newline)
-
-    with mock.patch.object(Path, "read_text", read):
-        yield
-
-
 def setup_pinned_panes(world: PaneWorld, test: StaffTestCase) -> None:
-    with pinned_fixture_settings("codex_daemon", "script_prompts"):
+    with mock.patch.object(test_worker_panes, "write_config_fixture", write_shutdown_fixture_setting):
         SETUP_PANES(world, test)
 
 
@@ -1069,6 +1095,55 @@ class ShutdownRepositoryFixture(unittest.TestCase):
 
 
 class RetireUnitTests(ShutdownRepositoryFixture):
+    def test_unit_retirement_hands_over_its_duty_before_cleanup_and_retries(self) -> None:
+        record = staff.snapshot()
+        unit = record.by_id(self.unit_staff_id)
+        assert unit is not None
+        parent = record.parent_of(unit)
+        assert parent is not None
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, unit.id)
+        before = self.staff.staff_file.read_bytes()
+        code, output = self.retire()
+        self.assertNotEqual(code, 0, output)
+        self.assertIn(duty.value, output)
+        self.assertIn(f"showrunner {parent.name} ({parent.id})", output)
+        self.assertIn(f"agents retire {unit.id} --duty-to {parent.id}", output)
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
+        self.assertEqual(self.stops(), [])
+        with mock.patch.object(shutdown, "retirement_retire", side_effect=OSError("fixture interrupted retirement")):
+            code, output = self.retire("--duty-to", parent.id)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("fixture interrupted retirement", output)
+        self.assertEqual(staff.by_id(unit.id), unit)
+        holder = replace(parent, duties=(duty,))
+        self.assertEqual(staff.duty_holder(staff.snapshot(), duty), holder)
+        with mock.patch.object(shutdown, "retirement_production_of", return_value=read_production(holder)):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(staff.by_id(unit.id))
+        self.assertEqual(staff.duty_holder(staff.snapshot(), duty), holder)
+
+    def test_showrunner_retirement_requires_and_moves_its_duty(self) -> None:
+        document = self.root / "old-show.md"
+        _ = document.write_text("# Old show\n", encoding="utf-8")
+        row = fixture_member("showrunner", name="old-show", doc=staff.LiveDoc("natedev", document))
+        producer = fixture_member("producer", name="cleaner")
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, row.id)
+        before = self.staff.staff_file.read_bytes()
+        code, output = self.retire(reference=row.id)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn(duty.value, output)
+        self.assertIn(f"producer {producer.name} ({producer.id})", output)
+        self.assertIn(f"agents retire {row.id} --duty-to {producer.id}", output)
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
+        self.assertEqual(self.stops(), [])
+        code, output = self.retire("--duty-to", producer.name, reference=row.id)
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertEqual(staff.duty_holder(staff.snapshot(), duty), replace(producer, duties=(duty,)))
+
     remote_protection_document: Path | None = None
     @cached_property
     def pane_world(self) -> PaneWorld:
@@ -1755,7 +1830,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
 
     def assert_slot_held(self, path: Path) -> None:
         """Read the lock after the fixture acquires its lease."""
-        with mock.patch.object(build_folders, "_probe_timing",
+        with mock.patch.object(folder_publication, "probe_timing",
                                return_value=build_folder_lock.ProbeTiming(0, 0.001)):
             self.assertEqual(build_folders.build_folder_state(path), "held")
 
@@ -4775,7 +4850,7 @@ fi
             return cast(Callable[..., subprocess.CompletedProcess[str]], run)(command, **kwargs)
 
         with remote_test_support.local_remote_transport(self.root):
-            _ = write_config_fixture(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
+            _ = write_shutdown_fixture_setting(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
             self.assertEqual(publish_mirror(mirror), 0)
             with mock.patch.object(subprocess, "run", unavailable):
                 code, output = self.retire()
@@ -4949,7 +5024,7 @@ fi
         mirror = copies.RemoteMirror(str(self.unit_staff_id), copies.SelectedRepository("hana"), "mac",
                                      str(self.root / "mirrors/alpha"), "alpha-session")
         with local_mirror_removal_transport(self.root):
-            _ = write_config_fixture(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
+            _ = write_shutdown_fixture_setting(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
             self.assertEqual(publish_mirror(mirror), 0)
             code, _, diagnostic = self.retire_with_mirror_diagnostic()
         self.assertEqual(code, 0, diagnostic)
@@ -4964,7 +5039,6 @@ class WorkerRenameTests(StaffTestCase):
         _ = self.enterContext(mock.patch.object(shutdown, "rename_send_notice"))
 
     def test_duplicate_owner_name_keeps_staff_and_stopped_worker_panes_unchanged(self) -> None:
-        from scripts.herdr.test_worker_panes import PaneWorld
 
         world = PaneWorld()
         world.setup(self)
@@ -5505,7 +5579,7 @@ print(json.dumps(profiles))
         self.assertEqual(self.registry.read_bytes(), before)
 
     def test_showrunner_rename_recovers_the_profile_and_log_after_a_staff_write_failure(self) -> None:
-        _ = write_config_fixture(self.registry.parent / "machines.conf")
+        _ = write_shutdown_fixture_setting(self.registry.parent / "machines.conf")
         checkout = self.root / "checkout"
         checkout.mkdir()
         _ = subprocess.run(["git", "init", "-q"], cwd=checkout, check=True, timeout=TEST_HANG_GUARD_SECS)
@@ -5596,7 +5670,7 @@ print(json.dumps(profiles))
         self.assertEqual(self.resolve_profiles(owner), [[f"showrunner.{new}.model", "claude:opus:high", ""]])
 
     def test_producer_rename_recovers_after_the_staff_write(self) -> None:
-        _ = write_config_fixture(self.registry.parent / "machines.conf")
+        _ = write_shutdown_fixture_setting(self.registry.parent / "machines.conf")
         _ = self.enterContext(mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])))
         _ = self.enterContext(mock.patch.object(herdr, "live_sessions", return_value=[]))
         members = [fixture_member("producer", name=self.prefix + "producer-" + selector)
@@ -7323,15 +7397,8 @@ class UnitRenameTests(UnitRenameFixture):
         self.assertEqual([resumed.id for resumed in session.starts], [])
 
 
-class ShutdownFolderRenameFixture(FolderRenameFixture):
-    @override
-    def setUp(self) -> None:
-        with pinned_fixture_settings("production"):
-            super().setUp()
-
-
 @final
-class FolderRenameTests(ShutdownFolderRenameFixture):
+class FolderRenameTests(FolderRenameFixture):
     old_name: str = "port"
     new_name: str = "x"
 
@@ -7536,7 +7603,7 @@ class FolderRenameTests(ShutdownFolderRenameFixture):
 
 
 @final
-class StartupRenameTests(ShutdownFolderRenameFixture):
+class StartupRenameTests(FolderRenameFixture):
     old_name: str = "startup"
 
     @override

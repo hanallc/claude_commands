@@ -10,8 +10,8 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Collection, Generator, Sequence
-from contextlib import ExitStack, contextmanager, suppress
+from collections.abc import Callable, Collection, Generator, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
@@ -39,6 +39,7 @@ class FollowMemberGroup:
 class MemberPinAction(Enum):
     MOVE = "move"
     ROLLBACK = "rollback"
+    PROFILE = "profile"
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,24 @@ def _member_pins(path: Path, document: dict[str, object], key: str) -> dict[str,
     return cast(dict[str, object], pins)
 
 
+_PAUSED_PROFILE_PINS = "paused_profile_pins"
+PAUSED_PROFILE_PUBLICATION_PENDING = "The paused profile move is pending. Retry the move before resuming the member."
+
+
+def paused_profile_publication_pending(row: staff.StaffRow) -> bool:
+    """Check whether the test member can resume."""
+    if role_map.is_role_map_host():
+        path = role_map.groups_file()
+        return row.id in _member_pins(path, _member_pin_document(path), _PAUSED_PROFILE_PINS)
+    try:
+        _ = member_pin(row.id, member_group(row), test_pin=True)
+    except role_map.RemoteCommandRefused as error:
+        if str(error) == f"accounts: {PAUSED_PROFILE_PUBLICATION_PENDING}":
+            return True
+        raise
+    return False
+
+
 def _pin_selection(path: Path, groups: dict[str, object], group: role_map.Role) -> MemberPinSelection:
     if group != "workers":
         active = role_map.effective_claude_group(groups, group)
@@ -142,6 +161,8 @@ def _local_member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
     live_pins = _member_pins(path, group_map, role_map.LIVE_MEMBER_PINS)
     pin = live_pins.get(staff_id)
     if test_pin:
+        if staff_id in _member_pins(path, group_map, _PAUSED_PROFILE_PINS):
+            raise ValueError(PAUSED_PROFILE_PUBLICATION_PENDING)
         test_pins = _member_pins(path, group_map, role_map.TEST_MEMBER_PINS)
         family_pins = role_map.member_family_pins(test_pins.get(staff_id, pin))
         pin = family_pins.get(_pin_family(group))
@@ -156,6 +177,17 @@ def _local_member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
 
 def _pin_family(group: role_map.Role) -> AccountFamily:
     return "codex" if group == "workers" else "claude"
+
+
+def _test_member_pin_matches(path: Path, group_map: dict[str, object], member: str,
+                             selection: MemberPinSelection, target: str) -> bool:
+    pins = _member_pins(path, group_map, role_map.TEST_MEMBER_PINS)
+    raw = role_map.member_family_pins(pins.get(member)).get(_pin_family(selection.role))
+    if not isinstance(raw, dict):
+        return False
+    pin = cast(dict[str, object], raw)
+    return (pin.get("profile") is True
+            and (pin.get("group"), pin.get("selection"), pin.get("label")) == (selection.role, selection.revision, target))
 
 
 def _pin_label(label: object, group: role_map.Role) -> NumberedAccountLabel:
@@ -192,17 +224,38 @@ def member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
     return _pin_label(result, group) if result else FollowMemberGroup()
 
 
+@dataclass(frozen=True)
+class PausedProfilePin:
+    operation: str
+    stage: bool
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[a-f0-9]{32}", self.operation):
+            raise ValueError("Invalid paused profile move.")
+
+
 def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, test_pin: bool,
-               action: MemberPinAction = MemberPinAction.MOVE, expected_revision: str = "") -> bool:
+               action: MemberPinAction = MemberPinAction.MOVE, expected_revision: str = "",
+               paused_profile: PausedProfilePin | None = None) -> bool:
     """Save a pin and report whether its expected selection was current."""
     label = _pin_label(target, group).label
+    if paused_profile is not None and (not test_pin or action is MemberPinAction.ROLLBACK):
+        raise ValueError("Only a paused test member can stage a profile move.")
+    if (test_pin and group == "workers" and action is MemberPinAction.MOVE and expected_revision
+            and _profile_switch_owns_account(staff_id, label)):
+        action = MemberPinAction.PROFILE
     if not role_map.is_role_map_host():
         arguments = ("member-pin-write", staff_id, group, label)
+        if paused_profile is not None:
+            phase = "stage" if paused_profile.stage else "publish"
+            return role_map.ssh_role_map(
+                (*arguments, "test-role", "paused-profile", action.value, phase, paused_profile.operation)
+            ).strip() != "changed"
         if test_pin:
             try:
                 response = role_map.ssh_role_map((*arguments, "test-role", action.value, expected_revision)).strip()
             except role_map.RemoteCommandRefused as error:
-                if not development_pin_command_unsupported(error):
+                if action is MemberPinAction.PROFILE or not development_pin_command_unsupported(error):
                     raise
             else:
                 return response != "changed"
@@ -215,10 +268,19 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
         if expected_revision and _pin_revision(selection) != expected_revision:
             return False
         clear = group == "workers" and action is MemberPinAction.MOVE
-        if clear and label != selection.label:
+        keep_pin = clear and label != selection.label
+        if keep_pin:
             if test_pin:
-                return False
-            raise ValueError(f"{label} is not the configured worker account {selection.label}")
+                if not _test_member_pin_matches(path, group_map, staff_id, selection, label):
+                    return False
+            else:
+                raise ValueError(f"{label} is not the configured worker account {selection.label}")
+        if test_pin and _stage_or_publish_paused_pin(path, group_map, staff_id, group, label, action, paused_profile):
+            return True
+        if keep_pin:
+            if paused_profile is not None:
+                write_text_atomic(path, json.dumps(group_map, sort_keys=True) + "\n")
+            return True
         pin = role_map.StoredMemberPin(group=selection.role, selection=selection.revision, label=label)
         if test_pin:
             test_pins = _member_pins(path, group_map, role_map.TEST_MEMBER_PINS)
@@ -228,7 +290,8 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
             if clear:
                 _ = family_pins.pop(family, None)
             else:
-                family_pins[family] = {**pin, "written_at_ns": time.time_ns()}
+                family_pins[family] = {**pin, "written_at_ns": time.time_ns(),
+                                       **({"profile": True} if action is MemberPinAction.PROFILE else {})}
             if family_pins:
                 test_pins[staff_id] = family_pins
             else:
@@ -249,6 +312,28 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
             group_map[role_map.LIVE_MEMBER_PINS] = live_pins
         write_text_atomic(path, json.dumps(group_map, sort_keys=True) + "\n")
     return True
+
+
+def _stage_or_publish_paused_pin(path: Path, document: dict[str, object], member: staff.StaffId, group: role_map.Role,
+                                 label: str, action: MemberPinAction, paused: PausedProfilePin | None) -> bool:
+    pending = _member_pins(path, document, _PAUSED_PROFILE_PINS)
+    if paused is None:
+        if member in pending:
+            raise ValueError("The paused profile move is pending.")
+        return False
+    requested = {"operation": paused.operation, "group": group, "label": label, "action": action.value}
+    saved = pending.get(member)
+    if saved is not None and saved != requested:
+        raise ValueError("The member has a different paused profile move.")
+    if paused.stage:
+        pending[member] = requested
+        document[_PAUSED_PROFILE_PINS] = pending
+        write_text_atomic(path, json.dumps(document, sort_keys=True) + "\n")
+        return True
+    if saved is None:
+        raise ValueError("The paused profile move was not staged.")
+    del pending[member]
+    return False
 
 
 def group_has_member_pins(group: role_map.ClaudeGroup) -> bool:
@@ -322,12 +407,17 @@ def expire_test_group_pins(group: role_map.ClaudeGroup, selection_id: str, membe
 
 def member_move_revision(group: role_map.Role, *, member: str = "", target: str = "") -> str:
     """Read a test selection revision from its authority."""
+    if group == "workers" and member and target and _profile_switch_owns_account(staff.StaffId(member), target):
+        target = ""
     if not role_map.is_role_map_host():
         arguments = ("member-pin-read", member, group, "test-role", "revision")
         return role_map.ssh_role_map((*arguments, target) if target else arguments).strip()
     with _member_selection_lock() as path:
-        selection = _pin_selection(path, _member_pin_document(path), group)
-        return "" if target and selection.label != target else _pin_revision(selection)
+        group_map = _member_pin_document(path)
+        selection = _pin_selection(path, group_map, group)
+        if target and selection.label != target and not _test_member_pin_matches(path, group_map, member, selection, target):
+            return ""
+        return _pin_revision(selection)
 
 
 @contextmanager
@@ -340,6 +430,12 @@ def _member_selection_lock() -> Generator[Path]:
 
 def _pin_revision(selection: MemberPinSelection) -> str:
     return json.dumps((selection.role, selection.revision), sort_keys=True)
+
+
+def _profile_switch_owns_account(member: staff.StaffId, target: str) -> bool:
+    claim = read_member_move_claims(member).admitted
+    return (isinstance(claim, MemberMoveClaim) and claim.request.driver is ProfileFamilyMove.SWITCH
+            and claim.request.account == target)
 
 
 @dataclass(frozen=True)
@@ -554,12 +650,14 @@ def admit_authority_member_move(member: staff.StaffId, admission: AccountSelecti
             return prior.generation
         if isinstance(prior, MemberMoveClaim) and prior.request.driver is ProfileFamilyMove.SWITCH:
             return 0
-        selection = _pin_selection(path, _member_pin_document(path), admission.group)
+        group_map = _member_pin_document(path)
+        selection = _pin_selection(path, group_map, admission.group)
         selected = selection.revision
         revision = _pin_revision(selection)
         selection_id = cast(dict[str, object], selected).get("move_id") if isinstance(selected, dict) else ""
         if (not request.revision or request.revision not in (revision, selection_id)
-                or (admission.group == "workers" and request.account != selection.label)):
+                or (admission.group == "workers" and request.account != selection.label
+                    and not _test_member_pin_matches(path, group_map, member, selection, request.account))):
             return 0
         claim = _admit_member_move(member, replace(claims, pending=request, admitted=NoAdmittedMemberMove.NONE),
                                    request, request.revision, source)
@@ -761,16 +859,50 @@ class ProfileMoveTarget:
     remove_override: bool = False
 
 
+PROFILE_ROLES: tuple[tuple[str, str, str, str], ...] = (
+    ("producer", "producers", "producer", "producers"),
+    ("showrunner", "showrunners", "showrunner", "showrunners"),
+    ("unit", "units", "unit director", "units"),
+    ("impl", "workers", "implementation worker", "workers · implement"),
+    ("test", "workers", "test worker", "workers · test"),
+    ("fix", "workers", "repair worker", "workers · fix"),
+    ("review", "workers", "review worker", "workers · review"),
+    ("designer", "", "", "held designer"),
+    ("reviewer", "", "", "held reviewer"),
+)
+
+
+PROFILE_PILOT_REGISTRY_ENV = "ACCOUNTS_PROFILE_PILOT_REGISTRY"
+
+
+def is_profile_pilot_registry(path: Path) -> bool:
+    """Allow default changes only in the configured pilot registry."""
+    from scripts.lib import models_registry
+
+    configured = Path(os.environ.get(PROFILE_PILOT_REGISTRY_ENV, ""))
+    if not configured.is_absolute():
+        return False
+    registry = path.resolve()
+    return (registry == configured.resolve() == models_registry.registry_path().resolve()
+            and registry != models_registry.DEFAULT_PATH.resolve())
+
+
 def profile_submission_inputs(scope: ProfileMoveScope, target: ProfileMoveTarget) -> str:
     """Encode the scope and target saved with a move submission."""
     return json.dumps((scope.role, scope.member, target.model, target.effort, target.account, target.remove_override))
 
 
 def is_test_profile_member(row: staff.StaffRow, kind: str) -> bool:
-    """Identify a continuing test role that can use the Accounts form."""
-    return (row.kind == kind and not row.awaits_legacy_removal and development_roles.is_test_role(row.name)
-            and (row.kind != "worker" or isinstance(row.role, staff.KnownWorkerRole)
-                 and row.role.value in ("impl", "test", "fix", "review")))
+    """Identify a continuing test member of a role."""
+    if row.awaits_legacy_removal or not development_roles.is_test_role(row.name):
+        return False
+    if row.kind != "worker":
+        return row.kind == kind
+    return (isinstance(row.role, staff.KnownWorkerRole)
+            and any(group == "workers" and role == row.role.value and kind in ("worker", role)
+                    for role, group, _, _ in PROFILE_ROLES)
+            and not isinstance(row.job_binding, staff.DocumentJobBinding)
+            and not isinstance(row.design_claim, staff.DesignWorkerClaim))
 
 
 def profile_preview_digest(preview_id: str) -> str:
@@ -851,15 +983,30 @@ def _profile_submission_path(request_id: str) -> Path:
     return store_file().parent / "profile-move-requests" / f"{key}.json"
 
 
-def read_profile_submission(request_id: str, inputs: str, preview_id: str, *, form: bool = False
-                            ) -> ProfileSubmission | None:
-    """Find a saved submission and check that its request binds the same inputs."""
+def queued_profile_request_id(registry: Path, entry_id: str) -> str:
+    identity = json.dumps(("queued profile move", str(registry), entry_id))
+    return sha256(identity.encode()).hexdigest()
+
+
+def profile_submission_for_request(request_id: str) -> ProfileSubmission | None:
+    """Read the controller receipt for a queued or bound request."""
     fields = _read_stop_document(_profile_submission_path(request_id))
     if not fields:
         return None
     saved = _decode_profile_submission(fields)
-    saved_id = profile_preview_digest(saved.preview_id) if form else saved.preview_id
-    if (saved.request_id, saved.inputs, saved_id) != (request_id, inputs, preview_id):
+    if saved.request_id != request_id:
+        raise ValueError("The profile move receipt belongs to a different request.")
+    return saved
+
+
+def read_profile_submission(request_id: str, inputs: str, preview_id: str, *, digest: bool = False
+                            ) -> ProfileSubmission | None:
+    """Find a saved submission and check that its request binds the same inputs."""
+    saved = profile_submission_for_request(request_id)
+    if saved is None:
+        return None
+    saved_id = profile_preview_digest(saved.preview_id) if digest else saved.preview_id
+    if (saved.inputs, saved_id) != (inputs, preview_id):
         raise ValueError("the request ID already belongs to a different submission or preview")
     return saved
 
@@ -913,8 +1060,13 @@ def save_profile_publication(submission: ProfileSubmission, commit: str) -> None
 def read_peer_profile_publication(filename: str) -> str:
     """Read a published move record from the other listener."""
     command = f'cat "$HOME/.local/state/accounts/profile-move-publications/"{shlex.quote(filename)}'
-    result = subprocess.run(["ssh", "-o", "BatchMode=yes", machines.other_machine(), command],
-                            capture_output=True, text=True, timeout=5, check=False)
+    try:
+        result = subprocess.run(["ssh", "-o", "BatchMode=yes", machines.other_machine(), command],
+                                capture_output=True, text=True,
+                                timeout=conf.read("accounts").whole("profile_publication.peer_timeout_seconds"),
+                                check=False)
+    except subprocess.TimeoutExpired:
+        return ""
     return result.stdout if result.returncode == 0 else ""
 
 
@@ -962,13 +1114,13 @@ def _write_profile_submission(saved: ProfileSubmission) -> None:
 
 @contextmanager
 def claim_profile_submission(request_id: str, inputs: str, preview_id: str, preview: str, *, operation_id: str = "",
-                             form: bool = False
+                             digest: bool = False, admission: AbstractContextManager[None] | None = None
                              ) -> Generator[ProfileSubmission]:
     """Claim one submission and release the filesystem lock before executing it."""
     path = _profile_submission_path(request_id)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with claim_lock():
-        saved = read_profile_submission(request_id, inputs, preview_id, form=form)
+    with (admission if admission is not None else nullcontext()), claim_lock():
+        saved = read_profile_submission(request_id, inputs, preview_id, digest=digest)
         if saved is None:
             saved = ProfileSubmission(request_id, inputs, preview_id, operation_id or uuid4().hex, preview)
         if not saved.result:
@@ -1908,6 +2060,51 @@ def member_move_claim(member: staff.StaffId, identity: str) -> MemberMoveClaim |
     claim = read_member_move_claims(member).admitted
     if isinstance(claim, MemberMoveClaim) and move_claim_matches_member(claim.request, member, identity):
         return claim
+    return NoAdmittedMemberMove.NONE
+
+
+@dataclass(frozen=True)
+class ObservedAdmittedMoveClaim:
+    """Bind an admitted claim to the file version that proves it."""
+
+    path: Path
+    version: os.stat_result
+
+    def still_held(self) -> bool:
+        try:
+            current = self.path.stat()
+        except OSError:
+            return False
+        return (os.path.samestat(current, self.version) and current.st_mtime_ns == self.version.st_mtime_ns
+                and current.st_ctime_ns == self.version.st_ctime_ns)
+
+
+def _observe_admitted_claim(path: Path, matches: Callable[[MemberMoveRequest], bool]
+                            ) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
+    try:
+        observed = ObservedAdmittedMoveClaim(path, path.stat())
+        claim = _read_member_move_claims(path).admitted
+        if isinstance(claim, MemberMoveClaim) and matches(claim.request) and observed.still_held():
+            return observed
+    except (OSError, ValueError):
+        pass
+    return NoAdmittedMemberMove.NONE
+
+
+def observe_member_move_claim(member: staff.StaffId, identity: str) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
+    return _observe_admitted_claim(_member_move_claim_path(member),
+                                  lambda request: move_claim_matches_member(request, member, identity))
+
+
+def observe_native_group_claim(identity: str) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
+    """Read atomically replaced claim files without the move lock."""
+    def matches(request: MemberMoveRequest) -> bool:
+        return isinstance(request.driver, NativeGroupMove) and request.driver.identity == identity
+
+    for path in member_move_claim_folder().glob("native-*"):
+        observed = _observe_admitted_claim(path, matches)
+        if isinstance(observed, ObservedAdmittedMoveClaim):
+            return observed
     return NoAdmittedMemberMove.NONE
 
 
@@ -3697,32 +3894,6 @@ def _routing_owner(value: object) -> str | UnknownFallbackOwner:
         except accounts.AccountsError:
             pass
     return UnknownFallbackOwner()
-
-
-def append_routing(entry: RoutingEntry) -> None:
-    """Append a routing outcome once, under the account journal's writer lock."""
-    if entry["owner"] == "default":
-        raise ValueError("name the account by number")
-    owner = _routing_owner(entry["owner"])
-    saved: dict[str, object] = dict(entry)
-    saved["owner"] = owner if isinstance(owner, str) else "unknown"
-    path = store_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+", encoding="utf-8", errors="replace") as output:
-        fcntl.flock(output.fileno(), fcntl.LOCK_EX)
-        _ = worker_names.migrate_locked_journal(output, path)
-        _ = output.seek(0)
-        for line in output:
-            try:
-                previous = cast(object, json.loads(line))
-            except ValueError:
-                continue
-            if _valid(previous):
-                held = cast(dict[str, object], previous)
-                if held.get("kind") == entry["kind"] and held.get("fallback_at") == entry["fallback_at"]:
-                    return
-        _ = output.seek(0, os.SEEK_END)
-        append_journal_line(output.fileno(), json.dumps(saved, sort_keys=True))
 
 
 @dataclass(frozen=True)
