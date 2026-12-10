@@ -56,16 +56,17 @@ def _item_targets(rows: tuple[for_you.ForYouRow, ...],
 
 def question_link(row: for_you.ForYouRow) -> str:
     if not row.question_href and row.key.startswith("question/"):
+        reason = f"{html.escape(row.studio_filing_error)} " if row.studio_filing_error else ""
         minutes = refused_actions.retry_minutes()
         off = "The retry is off." if minutes is refused_actions.RetryState.OFF else ""
         if row.filing_failures >= refused_actions.filing_failure_limit():
             state = " " + off if off else ""
             return ('<p role="status">This question cannot be filed in Studio. '
-                    f'Ask the showrunner to check the refusal scan, or close this item.{state}</p>')
+                    f'{reason}Ask the showrunner to check the refusal scan, or close this item.{state}</p>')
         retry = off or ("It is tried again each minute." if minutes == 1 else
                  f"It is tried again every {minutes} minutes." if isinstance(minutes, int) else
                  "Ask the showrunner to check the refusal scan.")
-        return f'<p role="status">This question is not ready to answer yet. {retry}</p>'
+        return f'<p role="status">This question is not ready to answer yet. {reason}{retry}</p>'
     address = urlsplit(row.question_href)
     if not (address.netloc or address.scheme) and address.path in ("/console/list.html", page_frame.STUDIO_PAGE_PATH):
         item = parse_qs(address.fragment).get("item", [""])[0]
@@ -252,6 +253,7 @@ main{max-width:none}
 padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
 .for-you-card h2{font-size:18px;margin:0 0 6px}
 .for-you-card p{margin:0;color:var(--ink-2)}
+.for-you-card p[role="status"]{overflow-wrap:anywhere}
 .for-you-question{display:grid;gap:8px;min-width:0}
 .for-you-question h3{font-size:inherit;margin:4px 0 0}
 .for-you-question ul{margin:0;padding-inline-start:24px;color:var(--ink-2)}

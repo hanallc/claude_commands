@@ -45,6 +45,7 @@ import math
 import os
 import re
 import selectors
+import shutil
 import signal
 import socket
 import sys
@@ -664,15 +665,30 @@ def codex_role_prompt(fields: dict[str, object]) -> None:
     print(json.dumps(result))
 
 
-def duplicate_codex_stop(session: str, turn: str, *, active: bool) -> bool:
-    import hashlib
-
+def codex_stop_receipts() -> Path:
     from scripts.hooks.hook_budget import pause_state_root
 
-    key = hashlib.sha256(json.dumps([session, turn]).encode()).hexdigest()
-    path = pause_state_root() / "codex-stops" / key
-    if active:
-        return path.is_file()
+    return pause_state_root() / "codex-stops"
+
+
+def codex_stop_key(session: str, turn: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(json.dumps([session, turn]).encode()).hexdigest()
+
+
+def codex_stop_directory(root: Path, session: str) -> Path:
+    import hashlib
+
+    return root / hashlib.sha256(session.encode()).hexdigest()
+
+
+def duplicate_codex_stop(session: str, turn: str) -> bool:
+    root = codex_stop_receipts()
+    key = codex_stop_key(session, turn)
+    if (root / key).is_file():
+        return True
+    path = codex_stop_directory(root, session) / key
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with path.open("x", encoding="utf-8") as receipt:
@@ -682,10 +698,47 @@ def duplicate_codex_stop(session: str, turn: str, *, active: bool) -> bool:
     return False
 
 
-def codex_stop(payload: str) -> DispatchResult:
+def hook_input_fields(payload: str) -> dict[str, object] | None:
     try:
-        fields = _mapping(cast(object, json.loads(payload)))
-    except ValueError:
+        fields = cast(object, json.loads(payload))
+    except ValueError as error:
+        print(f"hook dispatcher: invalid stdin JSON: {error}", file=sys.stderr)
+        return None
+    if not isinstance(fields, dict):
+        print("hook dispatcher: stdin JSON must be an object", file=sys.stderr)
+        return {}
+    return cast(dict[str, object], fields)
+
+
+def codex_session_end(fields: dict[str, object]) -> None:
+    session = fields.get("session_id")
+    if (fields.get("hook_event_name") != "SessionEnd" or "agent_id" in fields
+            or not isinstance(session, str) or not session):
+        return
+    root = codex_stop_receipts()
+    try:
+        shutil.rmtree(codex_stop_directory(root, session))
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        print(f"Codex SessionEnd: {error}", file=sys.stderr)
+    # Match the session against receipts from the old flat layout.
+    for path in root.glob("*"):
+        if not re.fullmatch("[0-9a-f]{64}", path.name) or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            turn = path.read_text(encoding="utf-8").removesuffix("\n")
+            if path.name == codex_stop_key(session, turn):
+                path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError) as error:
+            print(f"Codex SessionEnd: {error}", file=sys.stderr)
+
+
+def codex_stop(payload: str) -> DispatchResult:
+    fields = hook_input_fields(payload)
+    if fields is None:
         return DispatchResult(0, "", "")
     session = fields.get("session_id")
     if (fields.get("hook_event_name") != "Stop" or "agent_id" in fields
@@ -695,7 +748,7 @@ def codex_stop(payload: str) -> DispatchResult:
     pause_payload = payload
     active = bool(fields.get("stop_hook_active"))
     if isinstance(turn, str) and turn:
-        if duplicate_codex_stop(session, turn, active=active):
+        if duplicate_codex_stop(session, turn):
             pause_fields = {**fields, "stop_hook_active": True}
             _ = pause_fields.pop("session_crons", None)
             pause_payload = json.dumps(pause_fields)
@@ -717,9 +770,13 @@ def main() -> NoReturn:
             raise SystemExit(1) from error
         raise SystemExit(0)
     if sys.argv[1:] == ["codex_role_start"]:
-        emit_result(codex_start(_mapping(cast(object, json.load(sys.stdin)))))
+        fields = hook_input_fields(sys.stdin.read())
+        emit_result(codex_start(fields) if fields is not None else DispatchResult(1, "", ""))
     if sys.argv[1:] == ["codex_stop"]:
         emit_result(codex_stop(sys.stdin.read()))
+    if sys.argv[1:] == ["codex_session_end"]:
+        codex_session_end(hook_input_fields(sys.stdin.read()) or {})
+        raise SystemExit(0)
     if len(sys.argv) != 2 or (sys.argv[1] not in EVENTS and sys.argv[1] not in CODEX_EVENTS):
         print("usage: hook_dispatch.py <event>", file=sys.stderr)
         raise SystemExit(1)
