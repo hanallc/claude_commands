@@ -8,6 +8,7 @@ import json
 from collections.abc import Callable
 from contextlib import AbstractContextManager, redirect_stdout
 from dataclasses import replace
+from datetime import datetime
 from io import StringIO
 from pathlib import Path
 import runpy
@@ -149,7 +150,10 @@ from scripts.production import change_review, merge_checkpoint, staff
     def assert_review_recovered(self, stop: str) -> None:
         review, checkpoint = self.review_checkpoint("First change | Open first | First result", "Second change | Open second | Second result")
         snapshot = self.save_case()
-        # Use the same review timestamp after the interruption.
+        # One clock for every row time: the rows added before the push (this process) and the
+        # publisher (its own process) both read GIT_COMMITTER_DATE, so a minute boundary changes no row.
+        _ = self.enterContext(patch.object(change_review, "now",
+                                           return_value=datetime.fromisoformat(self.env["GIT_COMMITTER_DATE"])))
         _ = self.enterContext(self.review_publisher("""\
 with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.environ["GIT_COMMITTER_DATE"])):
     raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
@@ -163,7 +167,10 @@ with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.e
         showrunner = self.showrunner_state()
         with patch.object(merge_checkpoint, stop, side_effect=Killed), self.assertRaises(Killed):
             _ = self.run_checkpoint(checkpoint)
-        self.assertFalse(review.exists())
+        if stop == "tests":
+            self.assertFalse(review.exists())
+        else:
+            self.assert_entries_added(review, merge)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), merge)
         if stop == "tests":
             self.assertEqual(self.showrunner_state(), showrunner)
@@ -413,6 +420,7 @@ raise SystemExit(1)
         self.assert_staff_refusal(refused, review, baseline, origin)
 
     def test_a_production_without_a_review_list_pushes_with_an_unreadable_staff_record(self) -> None:
+        self.production_doc(with_change_review=False)
         checkpoint = self.dated_checkpoint(
             "checkpoint(alpha): change\n\nChange-Review: A change | Open it | Result | image 012345abcdef")
         with self.after_input(Path.unlink):
@@ -455,7 +463,7 @@ with patch.object(change_review, "publication_changes", side_effect=staff.StaffU
         self.assertIn("retry after the repair", result.stdout)
         self.assertEqual(self.git("rev-parse", "HEAD"), merge)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), merge)
-        self.assertFalse(review.exists())
+        self.assert_entries_added(review, merge)
 
     def test_handoff_reports_the_review_list_when_publication_fails(self) -> None:
         review, checkpoint = self.review_checkpoint("A change | Open it | Result")

@@ -38,7 +38,7 @@ from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, herdr_types, turn_end, worker_panes
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.message import send_result, session_send
-from scripts.production import broadcast, codex_hard_stop, session_staff, showrunners, staff, worker
+from scripts.production import broadcast, codex_hard_stop, duty_alert, session_staff, showrunners, staff, worker
 from scripts.production.development_roles import is_test_role
 from scripts.whoami import quota_state
 
@@ -478,11 +478,12 @@ def stop(*, repeat: bool = False) -> int:
         text = "\n".join([heading, *faults])
         for line in [heading, *faults]:
             print(line, file=sys.stderr, flush=True)
-        recipient = showrunners.load_settings()["faults_to"]
+        recipient = duty_alert.recipient(showrunners.load_settings()["faults_to"])
+        text = recipient.message(text)
         # A repeat with the same faults is no new failure: a failed unit each pass stops a NixOS rebuild.
-        known_faults = sent.already_sent(recipient, text)
+        known_faults = sent.already_sent(recipient.address, text)
         if sweep.active():
-            delivered = sent.send(recipient, text) and delivered
+            delivered = sent.send(recipient.address, text) and delivered
     sent.save()
     if not sweep.active():
         print("No-worker mode ended during the stop.", flush=True)
@@ -526,17 +527,22 @@ def _account_report(scope: ExhaustedAccountCleanup, request: str) -> tuple[int, 
         heading = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
         text = "\n".join([heading, *faults])
         print(text, file=sys.stderr, flush=True)
-        recipient = showrunners.load_settings()["faults_to"]
-        notices.append(CleanupNotice(recipient, text, f"{request}:faults:{hashlib.sha256(text.encode()).hexdigest()}"))
+        duty = showrunners.load_settings()["faults_to"]
+        notices.append(CleanupNotice(f"duty:{duty}", text,
+                                    f"{request}:faults:{hashlib.sha256(text.encode()).hexdigest()}"))
     return int(bool(faults)), AccountCleanupReport(tuple(notices))
 
 
 def _send_account_notice(notice: CleanupNotice) -> bool:
-    argv = session_send.send_argv("--to", notice.recipient, "--from", SENDER, "--key", notice.key,
-                                 "--once-per-key", "--text", notice.text, send_script=broadcast.SEND)
     try:
+        address, text = notice.recipient, notice.text
+        if address.startswith("duty:"):
+            recipient = duty_alert.recipient(duty_alert.parse("faults_to", address.removeprefix("duty:")))
+            address, text = recipient.address, recipient.message(text)
+        argv = session_send.send_argv("--to", address, "--from", SENDER, "--key", notice.key,
+                                     "--once-per-key", "--text", text, send_script=broadcast.SEND)
         sent = run_message_command(argv, capture_output=True, text=True, check=False)
-    except OSError as error:
+    except (OSError, conf.Unusable) as error:
         print(f"worker-capacity: report to {notice.recipient} failed: {error}", file=sys.stderr, flush=True)
         return False
     result = send_result.send_outcome(sent.returncode, sent.stdout)

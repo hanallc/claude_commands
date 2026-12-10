@@ -39,15 +39,6 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         super().setUp()
         _ = self.enterContext(mock.patch("socket.gethostname", return_value="worker.example"))
 
-    def test_internal_switch_failure_details_do_not_leak_into_the_phone_push(self) -> None:
-        note = self.note("codex1.md", "active", "0")
-        push = quota_alert.refusal_push(note, quota_alert.NoCodexQuotaFallback(),
-                                        "Could not read /private/account/registry " + "unavailable " * 100, False)
-        self.assertIsInstance(push, quota_alert.UserPush)
-        self.assertNotIn("/private", push.text)
-        self.assertNotIn("registry", push.text)
-        self.assertIn("the work is paused", push.text)
-
     def test_actionable_quota_pushes_fit_phone_body_and_name_where_to_act(self) -> None:
         notes: Notes = [self.note("claude2.md", "active", "0", limit_reset_count="0"),
                         self.note("codex1.md", "active", "0", credit_balance="60498")]
@@ -133,7 +124,6 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         notes = [self.note("codex1.md", "active", "0", credit_balance="0")]
         _ = self.block(notes, self.now)
         with quota_alert.state_file() as state:
-            self.assertIsInstance(state["fallback"], quota_alert.AccountCodexQuotaFallback)
             self.assertEqual(state["episodes"]["codex1"].get("refusal_push"), self.now.isoformat(timespec="seconds"))
             # Only the episode's delivery marker may suppress this retry.
             _ = state.get("refusal_notices", {})[str(self.root / ".codex")].pop("push", None)
@@ -174,17 +164,14 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             self.assertIn("codex1", state["episodes"])
             self.assertNotIn("codex 1", state["episodes"])
 
-    def test_legacy_fallback_owner_and_refusal_notice_load_canonically(self) -> None:
+    def test_legacy_refusal_notice_loads_canonically(self) -> None:
         notes: Notes = [self.note("codex1.md", "active", "0")]
         _ = self.alert(notes, self.now)
-        _ = self.refuse()
+        _ = self.block(notes, self.now)
         original = quota_alert.STATE.read_text()
         self.assertIn('"label": "codex1"', original)
         _ = quota_alert.STATE.write_text(original.replace('"label": "codex1"', '"label": "codex 1"'))
         with quota_alert.state_file() as state:
-            fallback = state["fallback"]
-            assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            self.assertEqual(fallback.owner.label, "codex1")
             notices = state.get("refusal_notices", {})
             self.assertTrue(notices)
             for notice in notices.values():

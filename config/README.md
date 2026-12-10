@@ -130,10 +130,6 @@ It refuses a branch that removes a key that the same source on main still reads.
 
 ## accounts.conf
 
-`codex_workers.move_to_claude` controls automatic fallback to Claude when the Codex worker pool is empty.
-The shipped value and the absent default are `off`. This keeps the saved family.
-Set it to `on` to restore the previous automatic fallback for live roles.
-
 `trust.folders` lists the folders to trust in Claude homes.
 `accounts.py` reads the list before a trust or setup operation.
 Separate paths with a colon. Use absolute paths or paths that start with `~`.
@@ -194,10 +190,11 @@ Example configuration for the `/blender:bake_textures` command. Copy and modify 
 
 ## models.conf
 
-Global agent registry with three layers: `[assignments]` maps each function to
-an agent family; `[<function>.<family>]` maps each subtask to an
-`agent[:effort]` row; and `[<family>.agents]` catalogs each valid agent and its
-allowed efforts. Omit `:effort` to use the agent CLI's default.
+The shared registry stores role profiles, compact windows, service tiers, and model catalogs.
+In `[roles]`, use `role=family:model:effort` for a default.
+Use `role.name` for a named instance and `worker.staff-id` for a staff worker.
+Add the other family's entry after a comma to keep it available.
+The first entry is active. An empty effort uses the native client default.
 
 Each `[section]` line comes before the comment of its first key block.
 A registry write adds the first row of a section below that comment.
@@ -225,12 +222,13 @@ five minutes, and when a source is newer than the last successful sync. The
 Claude catalog is hand-maintained; the sync warns when the Claude CLI
 advertises a model alias that `[claude.agents]` does not yet list.
 
-`[roles]` stores settings as `role[.instance].setting`.
-Use `.model` for `family:model:effort`, `.service_tier` for the Codex tier, and `.compact_window` for the Claude role window.
-For example, use `unit.east/duplicate.model`, `worker.test.service_tier`, or `unit.compact_window`.
-Encode each instance component with the registry encoder. Use one literal slash between a namesake unit's parent and name.
-An instance inherits the role setting when its row is absent.
-Installed files keep their current format until the configuration migration publishes.
+Use the same key in `[compact_windows]` for a Claude window or in `[service_tiers]` for a Codex tier.
+Use `unit.east/duplicate` for a namesake unit. Encode the parent and unit name separately.
+A named row inherits the role default when the named row is absent.
+A worker checks its staff ID, its kind, then `worker`.
+Use `worker.implement`, `worker.test`, `worker.fix`, or `worker.review` only when the kind needs a different value.
+Use `designer` and `design_reviewer` for the two design roles.
+The installed file keeps its old form until the configuration migration publishes.
 
 `[claude.context]` sets the windows for the auto-compaction trigger.
 It contains `default=<window>` and one `<family>=<first version>:<window>` row per Claude family.
@@ -243,7 +241,8 @@ The per-call message uses `context_usage.conf`.
 
 Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
 Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
-`[assignments]` in `models.conf` selects the active family.
+Use `<tool>.family=claude|codex` to select the family for a tool with model rows.
+Before publication, the CLI can inherit its family from the old assignments.
 `/default_models` puts CLI rows on the `/tune` waiting list; the next merge push or the notes timer adds them to main.
 Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
 

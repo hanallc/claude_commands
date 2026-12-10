@@ -1927,6 +1927,55 @@ class PlacementStatusTests(unittest.TestCase):
             finally:
                 release.set()
 
+    def test_a_probe_does_not_replace_a_reading_published_after_it_started(self) -> None:
+        """A slow probe answers busy after a newer reading arrived; the newer reading stays."""
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, local_candidate
+
+        class PublishedDue(dict[placement.HostEvidenceKey, float]):
+            def __init__(self, due: dict[placement.HostEvidenceKey, float], published: threading.Event) -> None:
+                super().__init__(due)
+                self.published: threading.Event = published
+
+            @override
+            def __setitem__(self, key: placement.HostEvidenceKey, value: float) -> None:
+                super().__setitem__(key, value)
+                self.published.set()
+
+        with PlacementFixture() as fixture:
+            entered, release, published, done = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+            fixture.server.background_local_evidence = True
+            calls: list[float] = []
+
+            def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+                calls.append(fixture.clock.now())
+                if len(calls) > 1:
+                    _ = done.wait(test_hang_guard.TEST_HANG_GUARD_SECS)
+                entered.set()
+                if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
+                    raise AssertionError("the test did not release the probe")
+                return placement.FreshHostEvidence(key, calls[0], "", placement.TemporaryExclusion("busy"))
+
+            fixture.server.host_probe = probe
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+            try:
+                waiting, = fixture.server.handle_request(request)
+                self.assertIsInstance(waiting, wire.PlacementWait)
+                self.assertTrue(entered.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
+                key, = fixture.server.host_readers
+                worker = fixture.server.host_readers[key].worker
+                with worker.lock:
+                    worker.due = PublishedDue(worker.due, published)
+                fixture.clock.advance(1)
+                newer = placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
+                fixture.server.publish_host_evidence(newer)
+                release.set()
+                self.assertTrue(published.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
+                self.assertEqual(worker.evidence(key), newer)
+            finally:
+                release.set()
+                done.set()
+
     def test_saved_attempt_status_is_read_only_for_current_closed_and_unknown(self) -> None:
         from scripts.build_queue import admission_wire as status_wire, placement
         from scripts.build_queue.placement_test_support import placement_request
@@ -4768,6 +4817,31 @@ class LocalHoldPlacementTests(unittest.TestCase):
                              [placement.EvidenceNeeded("provider evidence predates the retained claim report")])
             reader.assert_called_once_with(cached.key, configuration.waiting_pass_seconds)
 
+    def test_a_waiting_step_takes_the_fixed_eligibility_of_this_pass(self) -> None:
+        # List 2602: the request keeps the places; a configuration change reaches it at the next pass.
+        from scripts.build_queue.placement_test_support import placement_request
+        from scripts.build_targets import build_targets
+
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request = placement_request(fixture)
+            candidate, = request.constraints.candidates
+            request = replace(request, constraints=replace(request.constraints,
+                candidates=(replace(candidate, eligibility=placement.FixedExclusion("repo")),)))
+            key = server._placement_evidence_key(request, candidate.destination, {})  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(key, placement.HostEvidenceKey)
+            evidence = placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
+            for current, expected in (({}, placement.FixedExclusion("repo")),
+                                      ({"mac": placement.AllowedHost()}, placement.AllowedHost())):
+                with self.subTest(current=current), \
+                     mock.patch.object(build_targets, "current_fixed_eligibility", return_value=current), \
+                     mock.patch.object(server, "_request_host_evidence", return_value=evidence), \
+                     mock.patch.object(server, "_target_retry", return_value=placement.RetryAt(0)), \
+                     mock.patch.object(server, "_lane_eligibility", return_value=placement.AllowedHost()), \
+                     mock.patch.object(server, "retained_claim_eligibility", return_value=placement.AllowedHost()):
+                    candidates, _, _ = server._candidate_eligibility(request, {}, {})  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual([item.eligibility for item in candidates], [expected])
+
     def test_a_new_reading_clears_a_retained_report_wait_before_cache_expiry(self) -> None:
         from scripts.build_queue.placement_test_support import ManualEvidenceWorker
 
@@ -5682,7 +5756,8 @@ class ReplyPublicationTests(unittest.TestCase):
                 run=wire.RunIdentity(owner.pid, owner.start_time),
                 constraints=replace(request.constraints, candidates=candidates),
                 identity=replace(request.identity,
-                    gate_targets=placement.GateTargets(("natedev", "mac-linux", "claude-aws"), ())))
+                    gate_targets=placement.GateTargets(("natedev", "mac-linux", "claude-aws"), (),
+                                                       caller_supplied=True)))
             granted, = fixture.connect(request).replies()
             assert isinstance(granted, wire.LocalPlacementGranted), granted
             key = fixture.server.current_assignments[request.episode]
@@ -8296,14 +8371,113 @@ class AwsGateReportingTests(unittest.TestCase):
 
     @staticmethod
     def gate_request(fixture: PlacementFixture, candidates: tuple[placement.PlacementCandidate, ...],
-                     exclusions: tuple[tuple[str, str], ...] = ()) -> wire.PlacementRequest:
+                     exclusions: tuple[tuple[str, str], ...] = (), *, named: bool = False) -> wire.PlacementRequest:
+        """Make a Claude gate request; a named request keeps natedev while AWS is on (List 2521)."""
         from scripts.build_queue.placement_test_support import placement_request
 
         request = placement_request(fixture)
         return replace(request, profile=replace(request.profile, step="test-affected", repo="claude_commands"),
             constraints=replace(request.constraints, candidates=candidates),
             identity=replace(request.identity, step="test-affected", job=StepJob("test-affected"),
-                gate_targets=placement.GateTargets(tuple(item.destination.target for item in candidates), exclusions)))
+                gate_targets=placement.GateTargets(tuple(item.destination.target for item in candidates), exclusions,
+                    caller_supplied=named)))
+
+    def test_a_waiting_gate_moves_to_natedev_at_the_next_pass_after_aws_turns_off(self) -> None:
+        """Dec 9 09:41 HKT: gates placed while AWS was on kept an AWS-only request after AWS was switched off.
+
+        The queue now applies AWS first (List 2521) from the live switch at each pass, so the request keeps natedev.
+        """
+        from scripts.build_queue import memory_feed
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
+        from scripts.build_targets.gate_targets import AWS_FIRST_REASON
+
+        with PlacementFixture() as fixture:
+            scaler = register_scaler(fixture)
+            fixture.free(12 * GIB)
+            local = local_candidate(fixture)
+            request = self.gate_request(fixture, (scaler, local))
+            waiting, = fixture.connect(request).replies()
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertIn(placement.CandidateEligibility(local.destination, placement.TemporaryExclusion(AWS_FIRST_REASON)),
+                          fixture.server.placement_eligibility[request.episode])
+            # nate, Dec 9 15:38: the waiting row says what the gate waits for, then why natedev does not take it.
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply), view
+            row, = view.reading.view.waiting
+            self.assertEqual(memory_feed.aws_first_lines(row)[1:],
+                             (f"{local.destination.target} take Claude gates only while AWS is off.",))
+            self.assertTrue(memory_feed.aws_first_lines(row)[0].startswith("Waits for an AWS slot"))
+
+            _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.{scaler.destination.target}=off\n")
+            _ = fixture.run_pass()
+            granted, = fixture.connect(request).replies()
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+
+    def test_a_gate_asked_before_the_live_aws_first_rule_gets_natedev_from_the_current_pass(self) -> None:
+        """Dec 9: a gate asked while AWS was on kept an AWS-only request and the old AWS-first exclusion.
+
+        The queue adds its natedev candidate, so its placement and its Because text come from the current pass.
+        """
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
+        from scripts.build_targets.gate_targets import AWS_FIRST_REASON, KEPT_AWS_FIRST_REASON
+
+        with PlacementFixture() as fixture:
+            scaler = register_scaler(fixture)
+            fixture.free(12 * GIB)
+            local = local_candidate(fixture)
+            request = self.gate_request(fixture, (scaler,), (("natedev", KEPT_AWS_FIRST_REASON),))
+            waiting, = fixture.connect(request).replies()
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertIn(placement.CandidateEligibility(local.destination, placement.TemporaryExclusion(AWS_FIRST_REASON)),
+                          fixture.server.placement_eligibility[request.episode])
+            stored = fixture.server.placement_requests[request.episode].identity.gate_targets
+            assert stored is not None
+            self.assertNotIn(KEPT_AWS_FIRST_REASON, dict(stored.exclusions).values())
+
+            _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.{scaler.destination.target}=off\n")
+            _ = fixture.run_pass()
+            granted, = fixture.connect(request).replies()
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+            self.assertEqual(granted.assignment.destination, local.destination)
+
+    def test_a_gate_asked_while_aws_is_off_goes_to_aws_at_the_next_pass_after_aws_turns_on(self) -> None:
+        """bob, Dec 9 14:55 HKT: a request keeps every configured gate target, on or off; no restart is needed."""
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, aws_gate_request, local_candidate, placement_request, read_aws_gate_evidence,
+        )
+
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            request = aws_gate_request(fixture, enabled=False)
+            request = replace(request, route=placement_request(fixture).route,
+                constraints=replace(request.constraints,
+                                    candidates=(*request.constraints.candidates, local_candidate(fixture))),
+                identity=replace(request.identity, gate_targets=placement.GateTargets(("claude-aws", "natedev"), ())))
+            fixture.hold_starts()
+            waiting, = fixture.server.handle_request(request)
+            assert isinstance(waiting, wire.PlacementWait), waiting
+
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=on\n")
+            _ = read_aws_gate_evidence(fixture, request)
+            _ = fixture.run_pass()
+            granted, = fixture.server.handle_request(request)
+            assert isinstance(granted, wire.Assignment), granted
+            self.assertEqual(granted.assignment.destination.target, "claude-aws")
+
+    def test_a_gate_asked_while_aws_was_off_before_dec_9_gets_its_aws_candidate(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
+
+        with PlacementFixture() as fixture:
+            scaler = register_scaler(fixture)
+            _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.{scaler.destination.target}=off\n")
+            fixture.hold_starts()
+            request = self.gate_request(fixture, (local_candidate(fixture),), (("aws", "off"),))
+            waiting, = fixture.connect(request).replies()
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            stored = fixture.server.placement_requests[request.episode]
+            self.assertEqual(stored.constraints.candidates[0].destination, scaler.destination)
+            assert stored.identity.gate_targets is not None
+            self.assertNotIn("aws", dict(stored.identity.gate_targets.exclusions))
 
     def test_a_local_gate_reports_aws_reopening_without_changing_its_route(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
@@ -8315,7 +8489,8 @@ class AwsGateReportingTests(unittest.TestCase):
                 key = f"enabled.{scaler.destination.target}"
                 _ = write_config_fixture(path, f"{key}=off\n")
                 fixture.hold_starts()
-                request = self.gate_request(fixture, (local_candidate(fixture),), (("aws", reason),))
+                # A caller-named local gate keeps its route; a default gate gets AWS back (see the test above).
+                request = self.gate_request(fixture, (local_candidate(fixture),), (("aws", reason),), named=True)
                 initial, = fixture.connect(request).replies()
                 assert isinstance(initial, wire.PlacementWait) and isinstance(initial.wait, wire.Wait), initial
                 self.assertEqual(initial.wait.snapshot.aws_gate_refusal, records.AwsGateOff())
@@ -8357,7 +8532,7 @@ class AwsGateReportingTests(unittest.TestCase):
             _ = only_admitted(fixture.server.handle_request(cloud))
             fixture.hold_starts()
             for _index in range(3):
-                request = self.gate_request(fixture, candidates)
+                request = self.gate_request(fixture, candidates, named=True)
                 _ = publish_candidate(fixture, request, service.CLOUD_SLOTS_FULL)
                 waiting, = fixture.connect(request).replies()
                 assert isinstance(waiting, wire.PlacementWait) and isinstance(waiting.wait, wire.Wait), waiting
@@ -8423,7 +8598,8 @@ class AwsGateReportingTests(unittest.TestCase):
             fixture.hold_starts()
             local = local_candidate(fixture)
             # The request still carries the full scaler's earlier refusal.
-            request = self.gate_request(fixture, (replace(full, eligibility=service.CLOUD_SLOTS_FULL), limited, local))
+            request = self.gate_request(fixture, (replace(full, eligibility=service.CLOUD_SLOTS_FULL), limited, local),
+                                        named=True)
             spending = placement.TemporaryExclusion("The AWS daily spending limit is full")
             _ = publish_candidate(fixture, replace(request, constraints=replace(request.constraints,
                 candidates=(limited, full, local))), spending)
@@ -8445,7 +8621,7 @@ class AwsGateReportingTests(unittest.TestCase):
             cloud = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
             _ = only_admitted(fixture.server.handle_request(cloud))
             local = local_candidate(fixture)
-            request = self.gate_request(fixture, (local, first, second))
+            request = self.gate_request(fixture, (local, first, second), named=True)
             _ = publish_candidate(fixture, request, placement.TemporaryExclusion("blocked"))
             for scaler in (first, second):
                 _ = publish_candidate(fixture, replace(request, constraints=replace(request.constraints,

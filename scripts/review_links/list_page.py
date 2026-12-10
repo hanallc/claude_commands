@@ -40,6 +40,7 @@ from scripts.statusline import rebuild_row
 
 PAGE_PATH = page_frame.LIST_PAGE_PATH
 STUDIO_CARD_PATH = review_actions.STUDIO_CARD_PATH
+STUDIO_DETAIL_END = page_frame.STUDIO_DETAIL_END
 COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
@@ -1532,37 +1533,45 @@ def question_answerer(record: ListRecord, question: question_record.Question) ->
             else question.recipient_id(record.keeper))
 
 
-def panel_questions(record: ListRecord, today: datetime, unread_answers: frozenset[the_list.UnreadAnswerId],
+def question_panel_card(record: ListRecord, question: question_record.Question, today: datetime,
+                        names: staff_names.StaffNames, answer_links: AnswerLinks | None, *,
+                        pending: bool = False, unread: bool = False, show_question: bool = True) -> str:
+    identity = html.escape(question.question_id)
+    body = f'<section class="page-question" data-question="{identity}">'
+    if show_question:
+        words = question_text_html(question.words, answer_links)
+        if record.item.question_kind is the_list.QuestionItemKind.TO_NATE:
+            body += nate_question_heading(question.asked_at, today)
+            if pending:
+                body += '<p>waiting for an answer</p>'
+        else:
+            waiting = " — waiting for an answer" if pending else ""
+            body += f'<h3>Question{waiting}</h3>' + question_time_html(question.asked_at, today)
+        body += f'<p>{words}</p>'
+    if question.answer is not None:
+        marker = ' <span class="question-unread">Unread</span>' if unread else ''
+        body += (f'<h3>Answer from {source_label_html(question_answerer(record, question), names)}{marker}</h3>'
+                 + question_time_html(question.answer.answered_at, today) + answer_html(question.answer.text, answer_links))
+    return body + '</section>'
+
+
+def panel_questions(record: ListRecord, questions: Iterable[question_record.Question], today: datetime,
+                    unread_answers: frozenset[the_list.UnreadAnswerId],
                     names: staff_names.StaffNames,
                     failed: frozenset[str] = NO_FAILED_QUESTIONS, *, answer_links: AnswerLinks | None = None,
                     unread_only: bool = False, show_unread: bool = True, show_pending: bool = True) -> str:
-    item = record.item
     sections: list[str] = []
-    for question in item.questions:
+    for question in questions:
         answer = question.answer
         if answer is None and not show_pending:
             continue
-        identity = html.escape(question.question_id)
         unread = question.question_id in unread_answers
         if (unread_only and not unread) or (unread and not show_unread):
             continue
-        if answer is not None and not unread and item.question_kind is the_list.NoQuestionItem.ORDINARY:
+        if answer is not None and not unread and record.item.question_kind is the_list.NoQuestionItem.ORDINARY:
             continue
         pending = answer is None and question.question_id not in failed
-        waiting = " — waiting for an answer" if pending else ""
-        words = question_text_html(question.words, answer_links)
-        if item.question_kind is the_list.QuestionItemKind.TO_NATE:
-            heading = nate_question_heading(question.asked_at, today)
-            if pending:
-                heading += '<p>waiting for an answer</p>'
-        else:
-            heading = f'<h3>Question{waiting}</h3>' + question_time_html(question.asked_at, today)
-        body = f'<section class="page-question" data-question="{identity}">' + heading + f'<p>{words}</p>'
-        if answer is not None:
-            marker = ' <span class="question-unread">Unread</span>' if unread else ''
-            body += (f'<h3>Answer from {source_label_html(question_answerer(record, question), names)}{marker}</h3>'
-                     + question_time_html(answer.answered_at, today) + answer_html(answer.text, answer_links))
-        sections.append(body + '</section>')
+        sections.append(question_panel_card(record, question, today, names, answer_links, pending=pending, unread=unread))
     return ''.join(sections)
 
 
@@ -2606,6 +2615,8 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         return ''
     rows: list[str] = []
     closed = 0
+    # One reader for the item reads each repo's main tip once (Opus read point 6).
+    main = change_review.MainReader()
     for change, target in changes.items:
         result = linked_validation_result(item, change)
         key = html.escape(change.key, quote=True)
@@ -2618,7 +2629,8 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         actions = review_page.linked_change_actions(change) if browser is not None else ()
         source = change.source
         assert isinstance(source, review_items.ChangeSource)
-        on_main = ('<span class="link-main">on main</span>' if source.row.get('Merged', '').strip()
+        # List 2607: read from main; a change added before its push shows not yet until main has the merge.
+        on_main = ('<span class="link-main">on main</span>' if main.on_main(source.row.get('Merged', ''))
                    else NOT_ON_MAIN) + NO_ETA
         fault_receiver = change_browser.receiver_field(change_browser.receiver_names(members, target.fault_recipients))
         fault_route = f' data-send-receiver="{html.escape(fault_receiver, quote=True)}"' if fault_receiver else ''
@@ -2702,7 +2714,7 @@ def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames, ke
 
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
                  replies: UnreadItemReplies, progress: ListProgress, asks: str = "",
-                 *, schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
+                 *, latest_answer: str = "", schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
                  changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, description: str = '',
                  links: ListLinks | None = None,
                  pictures: PictureLinkAccess | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
@@ -2768,7 +2780,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
         exchanges += unread_reply_block(entry, replies, shown_cards, today, answer_links, names)
     if to_nate and isinstance(schedule, the_list.NoSchedule) and item.state is not the_list.ItemState.CLOSED:
         exchanges += pending_followup_cards(item, today, failed_questions, answer_links)
-    lead = (exchanges + status) if question_is_newest or question else (status + exchanges)
+    unread_list_answer = any(isinstance(identity, str) for identity in replies.list_ids)
+    lead = (exchanges + status) if question_is_newest or question or unread_list_answer else (status + exchanges)
     fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
     done = ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
             + ''.join(f'<p><span>{html.escape(label)}</span><span>{html.escape(text)}</span></p>'
@@ -2783,7 +2796,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     needs_me = "" if reply.state_pill is not None else needs_me_html(item)
     return ('<div class="list-panel list-panel-column"><div>' + ('' if status else created_line)
             + needs_me + done + report + asks
-            + '<div class="list-lead-cards">' + lead + '</div>'
+            + '<div class="list-lead-cards">' + latest_answer + lead + '</div>'
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
             + '</div>' + changes_html + linked_items + item_links
             + f'<div data-list-item-content{fingerprint}>' + sections + '</div>'
@@ -3051,7 +3064,8 @@ def filter_line(owners: list[record_table.Chip], owner_selected: str, tags: tupl
 def unread_reply_block(entry: ListRecord, replies: UnreadItemReplies, cards: list[QuestionCard],
                        today: datetime, answer_links: AnswerLinks, names: staff_names.StaffNames) -> str:
     """Show the replies that the Mark read form identifies."""
-    list_replies = (panel_questions(entry, today, replies.list_ids, names, answer_links=answer_links, unread_only=True)
+    list_replies = (panel_questions(entry, entry.item.questions, today, replies.list_ids, names,
+                                    answer_links=answer_links, unread_only=True)
                     + ''.join(card.markup for card in cards if card.unread))
     sections: dict[str, tuple[str, list[str]]] = {}
     for reply in replies.linked:
@@ -3081,9 +3095,19 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
-    questions = (panel_questions(entry, today, replies.list_ids, names, failed, answer_links=AnswerLinks(entry.keeper, links),
-                                 show_unread=False, show_pending=item.question_kind is not the_list.QuestionItemKind.TO_NATE)
-                 if isinstance(schedule, the_list.NoSchedule) else '')
+    questions = latest_answer = ''
+    if isinstance(schedule, the_list.NoSchedule):
+        answer_links = AnswerLinks(entry.keeper, links)
+        newest = max(((datetime.fromisoformat(question.answer.answered_at).astimezone(UTC), question)
+                      for question in reversed(item.questions) if question.answer is not None),
+                     key=lambda answer: answer[0], default=None)
+        lead_question = newest[1] if newest is not None and newest[1].question_id not in replies.list_ids else None
+        if lead_question is not None:
+            latest_answer = question_panel_card(entry, lead_question, today, names, answer_links,
+                                                show_question=item.question_kind is not the_list.NoQuestionItem.ORDINARY)
+        questions = panel_questions(entry, (question for question in item.questions if question is not lead_question),
+                                    today, replies.list_ids, names, failed, answer_links=answer_links,
+                                    show_unread=False, show_pending=item.question_kind is not the_list.QuestionItemKind.TO_NATE)
     if waiting:
         questions = '<div data-waiting-questions>' + questions + '</div>'
     waits_for_answer = (the_list.question_item(item) is the_list.QuestionItemKind.TO_NATE
@@ -3099,7 +3123,8 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
                              today=today, mark=mark, routing=routing, unread_answers=replies.list_ids, change_read=change_read)
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, replies, progress,
-        ask_boxes(entry, secret, names), schedule=schedule, linked_items=linked_items, changes_html=changes_html,
+        ask_boxes(entry, secret, names), latest_answer=latest_answer, schedule=schedule,
+        linked_items=linked_items, changes_html=changes_html,
         change_keys=change_keys, description=description_section(entry, secret, links), links=links,
         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
         failed_questions=failed)
@@ -3113,8 +3138,8 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     links = ListLinks.loaded(entry.keeper) if links is None else links
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
     if replies:
-        sections += panel_questions(entry, today, replies.list_ids, names, answer_links=AnswerLinks(entry.keeper, links),
-                                    show_unread=False)
+        sections += panel_questions(entry, item.questions, today, replies.list_ids, names,
+                                    answer_links=AnswerLinks(entry.keeper, links), show_unread=False)
         sections += waiting_feedback_form(entry, secret, "", names.members, unread=True,
                                           mark=TopPriorityMark.HIDDEN, change_read=replies.read_data())
     elif the_list.item_type(item) is the_list.ItemType.BUG:
@@ -3155,7 +3180,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                                                      frozenset(reply.change.key for reply in replies.linked), names.members)
                                  if item.state is not the_list.ItemState.CLOSED else ''),
                    change_keys=changes.keys)
-    return (f'<div data-list-card-detail>{body}</div>').encode()
+    return page_frame.complete_detail(f'<div data-list-card-detail>{body}</div>'.encode())
 
 
 # A pasted file path: in quotes, bare with plain spaces up to a file name, or bare with backslash spaces.
@@ -4907,10 +4932,11 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     pictures = PictureLinkStore(root)
     closed = [entry for entry in snapshot if entry.item.state is the_list.ItemState.CLOSED]
     changes = list_changes(root, closed, members, zone)
-    return ''.join(closed_row(entry, index, names=names, today=today, secret=secret,
+    body = ''.join(closed_row(entry, index, names=names, today=today, secret=secret,
                               pictures=pictures, owner_display=owner_display,
                               links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS))
                    for index, entry in enumerate(closed_entries(closed, changes))).encode()
+    return page_frame.complete_detail(body)
 
 
 TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
@@ -5158,7 +5184,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<thead><tr>' + linked_headers + '</tr></thead>' + linked_row + '</table></div></section>'
                + counts + '</div>' + studio_page.LIST_END + studio_page.ORG_VIEW
                + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
-    return page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
+    page = page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
+    return page_frame.complete_detail(page)
 
 
 DIALOGS = (VALUE_PICKER_TEMPLATE + OPEN_TAG_EDITOR_TEMPLATE
@@ -5378,7 +5405,7 @@ background:var(--done-bg);line-height:1.45}
 background:light-dark(#fdf3dc,rgb(237 196 109/.1));line-height:1.45}
 .list-needs-me p{margin:0}
 .list-needs-me strong{color:light-dark(#835600,#edc46d)}
-.list-done p span:first-child{color:var(--ink-3)}
+.list-done p:not(.list-done-mark) span:first-child{color:var(--ink-3)}
 .list-done .list-done-mark{display:block;margin-bottom:6px}
 .list-done-mark span{display:inline-block;padding:1px 8px;border-radius:4px;background:var(--done);color:var(--card);
 font-weight:700}
@@ -6448,8 +6475,7 @@ function firstContentfulPaint(){
 }
 async function readClosedRows(list){
  try{
-  const response=await fetch(list.dataset.closedRowsUrl,{cache:'no-store',signal:listRequestSignal()});
-  if(response.ok) return await response.text();
+  return await readStudioDetail(list.dataset.closedRowsUrl);
  }catch(_){}
  return undefined;
 }
@@ -6995,11 +7021,16 @@ function installListDetail(item,view=tableView){
 
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
-async function readLinkedChange(item,card){
+''' + page_frame.DETAIL_END_SCRIPT + r'''
+const studioDetailFailure='The item could not load. Close and open it to try again.';
+async function readStudioDetail(url,unavailable='The item is unavailable.'){
+ const response=await fetch(url,{cache:'no-store',signal:listRequestSignal()});
+ if(!response.ok) throw new Error(unavailable);
+ return await readCompleteDetail(response,unavailable);
+}
+function readLinkedChange(item,card){
  const query=new URLSearchParams({'change-card':card.dataset.studioChange,item:item.dataset.key});
- const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
- if(!response.ok) throw new Error('The change could not load.');
- return response.text();
+ return readStudioDetail(actionPath+'?'+query,'The change could not load.');
 }
 function bindLinkedChange(card,view){
  const bound=linkedChangeLoads.get(card);
@@ -7373,10 +7404,9 @@ async function loadStudioQuestion(item,card,view){
  const notice=card.querySelector('[data-send-status]');
  card.dataset.loaded='loading';
  try{
-  const response=await fetch(studioCardPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
-  if(!response.ok) throw new Error('The item is unavailable.');
+  const text=await readStudioDetail(studioCardPath+'?'+query);
   const template=document.createElement('template');
-  template.innerHTML=await response.text();
+  template.innerHTML=text;
   const form=template.content.querySelector('[data-review-form]');
   if(!form) throw new Error('The item is unavailable.');
   if(!current()) return;
@@ -7476,10 +7506,9 @@ function readListDetail(key,version){
   pending.result.catch(()=>{}).then(()=>readListDetail(key,version));
  const query=new URLSearchParams({item:key,detail:'1'});
  const result=Promise.resolve().then(async()=>{
-  const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
-  if(!response.ok) throw new Error('The item is unavailable.');
+  const text=await readStudioDetail(actionPath+'?'+query);
   const template=document.createElement('template');
-  template.innerHTML=await response.text();
+  template.innerHTML=text;
   const body=template.content.querySelector('[data-list-card-detail]');
   if(!body?.firstElementChild) throw new Error('The item is unavailable.');
   return body.innerHTML;
@@ -7505,7 +7534,8 @@ async function loadListDetail(item,view){
  }catch(_){
   if(current()){
    loading.className='record-row-status';
-   showActionFailure(loading,'The item could not load. Close and open it to try again.');
+   showActionFailure(loading,studioDetailFailure);
+   if(view===tableView) view.itemError(studioDetailFailure);
   }
  }
 }
@@ -7575,6 +7605,7 @@ const tableView=createRecordTable({content:()=>content,
  ownsFocus:listOwnsFocus,
  keepItemOnMissingLink:true,
  rememberItem:item=>{
+  if(!tableView.opened.has(item.dataset.key)) clearReviewReadFailure(item.dataset.key);
   resetTitleEditor(item.querySelector('[data-title-editor]'));
   if(!recordIsOpen(item)){
    unmountTitleControls(item);
@@ -9235,8 +9266,7 @@ function loadListCounts(){
 }
 async function readListCounts(source){
  try{
-  const response=await fetch(source.dataset.listCountsUrl,{cache:'no-store',signal:listRequestSignal()});
-  if(response.ok) return await response.text();
+  return await readStudioDetail(source.dataset.listCountsUrl);
  }catch(_){}
  return undefined;
 }
@@ -9343,8 +9373,7 @@ function finishListRefresh(){
  void loadListCounts();
  loadClosedRowsWhenShown();
  activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
- reviewRefreshError.textContent='';
- reviewRefreshError.hidden=true;
+ if(!reviewReadFailure || reviewRefreshError.textContent!==studioDetailFailure) showActionFailure(reviewRefreshError);
 }
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const signal=listRequestSignal();
@@ -9365,7 +9394,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  void linkedReviewSaveReports.flush();
  const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
  const delta=partial ? await response.json() : null;
- const markup=unchanged ? '' : delta ? delta.shell : await response.text();
+ const markup=unchanged ? '' : delta ? delta.shell : await readCompleteDetail(response,'The Studio page is not available.');
  const beforeParse=pauseForTyping();
  if(beforeParse) await beforeParse;
  if(!current()) return;
@@ -9584,6 +9613,13 @@ const linkedReviewSaveReports=createReviewSaveReports(linkedReviewDrafts,listReq
 });
 addEventListener('online',()=>void linkedReviewSaveReports.flush());
 const reviewRefreshError=document.querySelector('[data-review-refresh-error]');
+let reviewReadFailure;
+function clearReviewReadFailure(key,href){
+ if(!reviewReadFailure || resolveListKey(content,reviewReadFailure.key)!==resolveListKey(content,key) ||
+    (href && reviewReadFailure.href!==href)) return;
+ reviewReadFailure=undefined;
+ if(reviewRefreshError.textContent===studioDetailFailure) showActionFailure(reviewRefreshError);
+}
 const syncReviewOpen=trackDialogRoot(reviewDialog,'data-list-review-open');
 const syncReviewFullscreen=trackDialogRoot(reviewDialog,'data-list-review-fullscreen',
  '[open][data-fullscreen]',['open','data-fullscreen']);
@@ -9716,7 +9752,8 @@ async function refreshSavedReview(){
 }
 if(listHost) new MutationObserver(()=>{
  if(!listHost.hidden) return;
- if(!activeReview()?.frame.reviewDraft?.hasDraft()) closeReviewCard();
+ const review=activeReview();
+ if(review && !review.frame.reviewDraft?.hasDraft()) closeReviewCard();
 }).observe(listHost,{attributes:true,attributeFilter:['hidden']});
 function closeActiveDialogCard(options){
  if(activeDialogCard?.kind==='list') closeListCard(options);
@@ -9738,6 +9775,7 @@ function clearListOverlay(){
 function closeListCard({resume=true}={}){
  const card=activeListCard();
  if(!card) return;
+ clearReviewReadFailure(card.item?.dataset.key);
  clearListOverlay();
  finishDialogCard(card);
  if(resume && !activeDialogCard){
@@ -9858,7 +9896,8 @@ async function readListRow(key,signal=listRequestSignal()){
  const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal});
  if(response.status===404) return null;
  if(!response.ok) throw new Error('The List item is unavailable.');
- const page=new DOMParser().parseFromString(await response.text(),'text/html');
+ const text=await readCompleteDetail(response,'The List item is unavailable.');
+ const page=new DOMParser().parseFromString(text,'text/html');
  const list=page.querySelector('[data-list]');
  if(!list) throw new Error('The page has no list.');
  decodeListKeys(list);
@@ -10618,15 +10657,21 @@ document.addEventListener('click',event=>{
  if(!href) return;
  event.preventDefault();
  if(activeReview() || [...reviewDialog.querySelectorAll('iframe[data-saving]')].some(frame=>frame.src===href)) return;
+ tableView.itemLinkError('');
  const listCard=activeListCard();
  const returnFocus=listCard?.returnFocus ?? reviewLinkFocus(link);
  const returnEditor=dialogEditorToRestore(listCard);
+ const editorNotice=returnEditor?.editor.closest('[data-description]')?.querySelector('[data-description-error]');
+ if(editorNotice?.textContent===studioDetailFailure) showActionFailure(editorNotice);
  if(listCard) clearListOverlay();
  const frame=document.createElement('iframe');
  frame.title='Review card';
+ frame.consoleLinkHandler=window.frameElement?.consoleLinkHandler;
+ frame.style.visibility='hidden';
  frame.linkedReviewDrafts=linkedReviewDrafts;
  frame.linkedReviewSaveReports=linkedReviewSaveReports;
  frame.src=href;
+ const sourceKey=row.dataset.key;
  const card={kind:'review',frame,returnFocus,returnEditor,
   title:'Item '+row.dataset.number+' · '+row.querySelector('[data-label="Item"] strong').textContent};
  if(!listCard && !recordIsOpen(row)){
@@ -10634,14 +10679,42 @@ document.addEventListener('click',event=>{
   tableView.openCard(row.dataset.key);tableView.apply();
   scrollBy({top:row.getBoundingClientRect().top-top,behavior:'instant'});
  }
- frame.addEventListener('load',()=>{
+ let parsed;
+ const showParsedCard=()=>{
+  if(!frame.isConnected) return;
   const doc=frame.contentDocument;
-  doc?.addEventListener('keydown',event=>{
+  if(doc===parsed || doc?.URL==='about:blank') return;
+  parsed=doc;
+  if(!hasDetailEnd(doc?.body?.lastElementChild?.outerHTML ?? '')){
+   savedReviews.delete(card);
+   const queued=returnedReviews.indexOf(card);
+   if(queued!==-1) returnedReviews.splice(queued,1);
+   removeReviewFrame(card);
+   const wasActive=activeDialogCard===card;
+   if(wasActive) finishDialogCard(card);
+   const source=tableView.openItem;
+   if(editorNotice?.isConnected) showActionFailure(editorNotice,studioDetailFailure);
+   else if(source?.dataset.key===sourceKey && !source.hidden){
+    clearReviewReadFailure(sourceKey,href);
+    tableView.itemLinkError(studioDetailFailure);
+    if(wasActive) source.querySelector('[data-record-link-notice]:not([hidden])')?.scrollIntoView({block:'nearest',behavior:'instant'});
+   }
+   else{
+    reviewReadFailure={key:sourceKey,href};
+    showActionFailure(reviewRefreshError,studioDetailFailure);
+   }
+   return;
+  }
+  clearReviewReadFailure(sourceKey,href);
+  frame.style.removeProperty('visibility');
+  doc.addEventListener('keydown',event=>{
    if(event.key==='Escape' && !event.defaultPrevented && activeDialogCard===card){
     event.preventDefault();closeActiveDialogCard();
    }
   });
- });
+ };
+ frame.addEventListener('review-card-parsed',showParsedCard);
+ frame.addEventListener('load',showParsedCard);
  frame.addEventListener('review-card-sending',()=>{
   hideReviewCard(card);
   reopenReturnedReview();
