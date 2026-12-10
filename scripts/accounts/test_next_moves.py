@@ -18,17 +18,40 @@ from subprocess import CompletedProcess
 from typing import cast, override
 from unittest.mock import ANY, patch
 
-from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, moves, next_moves, refusal_watch, refusals, role_map, test_refusal_watch as watch_tests
+from scripts.accounts.home_test_support import clear_notes_directory_cache
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lib import conf, conf_fixture, machines
 from scripts.lib.conf import UseConfiguredValue
-from scripts.lib import conf, machines
 from scripts.lib.fixture_test_support import set_up_fixture
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production.showrunner_registry_test_support import scratch_showrunner_registry
 from scripts.whoami import agent_accounts, run_out, usage_store
 from scripts.whoami import quota_alert, quota_alert_test_support
 from scripts.whoami.account_test_support import create_claude_account
 
 NOW = datetime(2026, 10, 17, tzinfo=timezone.utc)
+ACCOUNT_SETTINGS = """\
+# whole: 1..
+usage_stale_minutes=10
+# whole: 1..
+role_map_timeout_seconds=20
+# whole: 1..
+hold_default_minutes=40
+# whole: 1..
+half_point_pace_minutes=30
+# whole: 1..
+rate.lookback_minutes=60
+# whole: 1..
+rate.last_rise_reach_minutes=180
+# whole: 1..
+move_status_count=10
+# whole: 1..
+transcript_chunk_bytes=65536
+# whole: 1..
+refusal_reset_wait_minutes=20
+codex_credit_accounts=none
+notes_directory=~/notes
+"""
 
 
 class NextMovesTests(unittest.TestCase):
@@ -37,11 +60,27 @@ class NextMovesTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        _ = cast(object, self.enterContext(scratch_account_home(self.home, {}, clear=True)))
+        config = self.home / "config"
+        config.mkdir()
+        _ = (config / "accounts.conf").write_text(ACCOUNT_SETTINGS, encoding="utf-8")
+        conf_fixture.write_session_retries_fixture(config)
+        _ = (config / "user_zone.conf").write_text("zone=UTC\n", encoding="utf-8")
+        clear_notes_directory_cache()
+        self.addCleanup(clear_notes_directory_cache)
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.home), "CONF_DIR": str(config), "HERDR_BIN": MISSING_HERDR_BIN,
+        }, clear=True)))
+        _ = cast(object, self.enterContext(scratch_showrunner_registry(self.home)))
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.home / "quota_alert.json"))
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = self.enterContext(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))
         _ = self.enterContext(patch.object(run_out, "READINGS_LOG", self.home / "pace.jsonl"))
+
+    def update_accounts_settings(self, overrides: str) -> None:
+        path = conf.path("accounts")
+        lines = conf_fixture.config_lines(path.name, path.read_text(), overrides=overrides,
+                                          settings=conf.settings, decimal=conf.decimal, explicit=True)
+        _ = path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     @contextmanager
     def watch_fixture(self) -> Generator[watch_tests.RefusalWatchTests]:
@@ -551,7 +590,7 @@ class NextMovesTests(unittest.TestCase):
     def test_fallback_hold_uses_the_selected_account_and_keeps_its_clock(self) -> None:
         with self.watch_fixture() as fixture:
             pace_minutes = 30
-            _ = write_config_fixture(conf.path("accounts"), f"half_point_pace_minutes={pace_minutes}\n")
+            self.update_accounts_settings(f"half_point_pace_minutes={pace_minutes}\n")
             hold_minutes = math.ceil(pace_minutes / 2)
             _ = fixture.groups()
             fixture.reading("main@example.invalid", 0)
@@ -947,11 +986,10 @@ class NextMovesTests(unittest.TestCase):
                 _ = next_moves.decode_next_moves(document)
 
     def test_half_point_duration_keeps_the_callers_settings_after_a_live_change(self) -> None:
-        path = conf.path("accounts")
         default = 48
-        _ = write_config_fixture(path, f"hold_default_minutes={default}\n")
+        self.update_accounts_settings(f"hold_default_minutes={default}\n")
         account_config = conf.read("accounts")
-        _ = write_config_fixture(path, "hold_default_minutes=99\n")
+        self.update_accounts_settings("hold_default_minutes=99\n")
         with (patch.object(next_moves, "account_pace", return_value=next_moves.NoUsablePace()),
               patch.object(conf, "read", side_effect=AssertionError("hold read the configuration again"))):
             resolved = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW,
@@ -960,7 +998,7 @@ class NextMovesTests(unittest.TestCase):
 
     def test_half_point_hold_reads_current_settings_for_the_named_request(self) -> None:
         default = 48
-        _ = write_config_fixture(conf.path("accounts"), f"hold_default_minutes={default}\n")
+        self.update_accounts_settings(f"hold_default_minutes={default}\n")
         with (patch.object(conf, "read", wraps=conf.read) as reads,
               patch.object(next_moves, "account_pace", return_value=next_moves.NoUsablePace())):
             resolved = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW,
@@ -985,7 +1023,7 @@ class NextMovesTests(unittest.TestCase):
         lookback = 45
         pace_minutes = 41
         config = conf.path("accounts")
-        _ = write_config_fixture(config, f"rate.lookback_minutes={lookback}\nhalf_point_pace_minutes={pace_minutes}\n")
+        self.update_accounts_settings(f"rate.lookback_minutes={lookback}\nhalf_point_pace_minutes={pace_minutes}\n")
         account_config = conf.read(config)
         ages = range(lookback, -1, -15)
         for recent in (1.0, 0.7):
@@ -1006,7 +1044,7 @@ class NextMovesTests(unittest.TestCase):
         """Nate: "you should use the last hour just as we do on the accounts page - it's obvious"."""
         default = 48
         lookback = 60
-        _ = write_config_fixture(conf.path("accounts"), f"hold_default_minutes={default}\nrate.lookback_minutes={lookback}\n")
+        self.update_accounts_settings(f"hold_default_minutes={default}\nrate.lookback_minutes={lookback}\n")
         status = self.save_weekly_pace_reading(60, NOW + timedelta(days=1))
         with patch.object(accounts, "account_statuses", return_value=[status]):
             self.assertEqual(next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW),
@@ -1020,7 +1058,7 @@ class NextMovesTests(unittest.TestCase):
 
     def test_half_point_hold_uses_the_page_rate_across_a_weekly_reset(self) -> None:
         lookback, pace_minutes, default = 60, 42, 48
-        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n"
+        self.update_accounts_settings(f"rate.lookback_minutes={lookback}\n"
                                  + f"half_point_pace_minutes={pace_minutes}\nhold_default_minutes={default}\n")
         settings = conf.read("accounts")
         reset = NOW + timedelta(weeks=1, minutes=-6)
@@ -1041,7 +1079,7 @@ class NextMovesTests(unittest.TestCase):
 
     def test_half_point_hold_uses_the_default_for_zero_usage_across_a_reset(self) -> None:
         lookback, default = 60, 48
-        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\nhold_default_minutes={default}\n")
+        self.update_accounts_settings(f"rate.lookback_minutes={lookback}\nhold_default_minutes={default}\n")
         settings = conf.read("accounts")
         reset = NOW + timedelta(weeks=1, minutes=-6)
         status = self.save_weekly_pace_reading(60, reset)

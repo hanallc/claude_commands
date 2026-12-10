@@ -1801,7 +1801,8 @@ class WorkerGroupPendingTests(StaffTestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"UNIT_RUN_DIR": "", "PLAN_DELEGATE_BOARD_DIR": ""})))
         home = Path(os.environ["HOME"])
         home.mkdir(parents=True, exist_ok=True)
-        _ = self.enterContext(scratch_account_home(home, {"XDG_STATE_HOME": str(home / "state")}, clear=False))
+        _ = self.enterContext(scratch_account_home(
+            home, {"XDG_STATE_HOME": str(home / "state"), "CODEX_HOME": str(home / ".codex")}, clear=False))
         Path(os.environ["NOTIFIER_SESSIONS_DIR"]).mkdir(parents=True, exist_ok=True)
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "fixture@example.invalid"}}))
@@ -2452,13 +2453,17 @@ class ProfileWorkerGroupTests(unittest.TestCase):
     def test_live_worker_profile_preview_and_submit_use_the_role_default(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.agents import set_model, shutdown
-        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+        from scripts.lib.test_models_registry import write_registry
         from scripts.message import codex_daemon
         from scripts.production import unit_lookup
 
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
         registry = fixture.root / "conf/models.conf"
-        initial = registry.read_text() + APPROVED_MODEL_PROFILES
+        _ = write_registry(registry, {"roles": {
+            "worker.implement": "codex:sol:high", "worker.test": "codex:sol:high",
+            "worker.fix": "codex:sol:high", "worker.review": "codex:sol:high",
+        }}, replace_sections=("assignments",), update=True)
+        initial = registry.read_text()
         _ = write_config_fixture(fixture.root / "conf/set_model.conf")
         scopes: tuple[tuple[str, staff.WorkerRole, str], ...] = (
             ("workers", "impl", "implement"), ("impl", "impl", "implement"), ("test", "test", "test"),
@@ -2489,7 +2494,8 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 passed_rows = cast(list[staff.StaffRow], update.call_args.args[0])
                 self.assertEqual([row.id for row in passed_rows], [worker.id])
                 saved = models_registry.parse_registry(registry.read_text())
-                self.assertEqual(saved["roles"][f"worker.{key}.model"], "codex:sol:medium")
+                saved_key = "worker" if scope == "workers" else f"worker.{key}"
+                self.assertEqual(saved["roles"][saved_key], "codex:sol:medium")
 
     def test_live_set_model_keeps_the_account_usage_errors(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
@@ -2522,13 +2528,15 @@ class ProfileWorkerGroupTests(unittest.TestCase):
 
     @staticmethod
     def profile_registry(fixture: PaneWorkerMoveTests, family: staff.NativeFamily) -> Path:
-        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.test_models_registry import write_registry
 
         registry = fixture.root / "conf/models.conf"
         model = "opus" if family == "claude" else "gpt-test"
-        return write_registry(registry, {"roles": {"worker.implement.model": f"{family}:{model}:high"}},
-                              base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
+        return write_registry(registry, {"roles": {
+            "producer": "claude:fable:high", "showrunner": "claude:opus:high", "unit": "claude:opus:xhigh",
+            "worker": "codex:sol:high", "worker.implement": f"{family}:{model}:high",
+            "designer": "codex:astra:xhigh", "design_reviewer": "codex:astra:xhigh",
+        }}, replace_sections=("assignments",), update=True)
 
     def test_a_paused_worker_saves_the_profile_for_its_next_authorized_start(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests

@@ -19286,13 +19286,12 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
     def test_accounts_http_saves_and_cancels_a_queued_profile(self) -> None:
         from scripts.accounts import accounts, next_moves, role_map
-        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.test_models_registry import write_registry
         from scripts.review_links.test_accounts_page import status_row
 
         registry = self.root / "pilot.conf"
-        _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:high"}},
-                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        _ = write_registry(registry, {"roles": {"unit": "claude:opus:high"}},
+                           base_text=MODEL_CONFIG_FIXTURE)
         now = datetime.now(timezone.utc)
         reset = now + timedelta(days=1)
         prefix = f"i1716-{uuid4().hex[:12]}-5"
@@ -19372,13 +19371,12 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_accounts_http_preserves_pilot_data_when_the_queue_host_lacks_profile_read(self) -> None:
         from scripts.accounts import accounts, role_map
         from scripts.lib import machines
-        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.test_models_registry import write_registry
         from scripts.review_links.test_accounts_page import status_row
 
         registry = self.root / "pilot.conf"
-        _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:high"}},
-                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        _ = write_registry(registry, {"roles": {"unit": "claude:opus:high"}},
+                           base_text=MODEL_CONFIG_FIXTURE)
         reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, datetime.now(timezone.utc))
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts, "read_status", return_value=reading),
@@ -19867,14 +19865,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
     def test_accounts_role_defaults_require_the_configured_pilot_registry(self) -> None:
         from scripts.accounts import accounts, role_map
-        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.test_models_registry import write_registry
 
         config = Path(os.environ["CONF_DIR"])
         self.accounts_form_config(config)
         registry = self.root / "models.conf"
-        _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:high"}},
-                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        _ = write_registry(registry, {"roles": {"unit": "claude:opus:high"}},
+                           base_text=MODEL_CONFIG_FIXTURE)
         reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
         env = {"HOME": str(self.root), "MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": "",
@@ -19911,14 +19908,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
     def test_accounts_capacity_preselects_the_picker_fallback(self) -> None:
         from scripts.accounts import accounts
-        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.test_models_registry import write_registry
 
         config = Path(os.environ["CONF_DIR"])
         self.accounts_form_config(config)
         registry = self.root / "models.conf"
-        _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:high"}},
-                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        _ = write_registry(registry, {"roles": {"unit": "claude:opus:high"}},
+                           base_text=MODEL_CONFIG_FIXTURE)
         at = datetime.now(timezone.utc)
         reading = accounts.StatusReading((), (), (), timezone.utc, at)
         reasons = tuple(accounts.PickReason(label, accounts.NoWindow(), accounts.NoWindow(), "no fresh reading")
@@ -19955,7 +19951,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_accounts_retries_a_published_switch_before_fencing(self) -> None:
         from scripts.accounts import accounts, role_map
         from scripts.agents import restart, stop_resume
-        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.test_models_registry import write_registry
 
         config = Path(os.environ["CONF_DIR"])
@@ -19964,9 +19959,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         parent = fixture_member("showrunner", name="i1716-fixture-5-retry-parent")
         director = fixture_member("unit", name="i1716-fixture-5-retry-unit", parent=parent.id)
         _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude1"))
-        key = f"unit.{director.name}.model"
+        key = f"unit.{director.name}"
         _ = write_registry(registry, {"roles": {key: "claude:opus:high"}},
-                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+                           base_text=MODEL_CONFIG_FIXTURE)
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
         choice = accounts.PickReason("codex3", accounts.NoWindow(), accounts.NoWindow(), "picked", has_room=True)
         attempts: list[tuple[str, str]] = []
@@ -19993,7 +19988,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                                                  {"profile": "codex:sol:medium", "account": "codex3"})
             status, pending = self.accounts_move_post(request)
             self.assertEqual((status, pending["state"]), (200, "pending"), pending)
-            self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key], "codex:sol:medium")
+            profiles = models_registry.parse_registry(registry.read_text())["roles"][key]
+            self.assertEqual(profiles, "codex:sol:medium, claude:opus:high")
             status, saved = self.accounts_move_post(request)
             self.assertEqual((status, saved["state"], saved["operation_id"]),
                              (200, "saved", pending["operation_id"]), saved)
