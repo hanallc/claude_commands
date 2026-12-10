@@ -1973,7 +1973,7 @@ class PassedTreeLedger:
                 records.append(record)
         return records
 
-    def reuse(self, *, check_evidence: Callable[[], bool] | None = None, report: bool = True) -> bool:
+    def reuse(self, *, report: bool = True) -> bool:
         if isinstance(self.tree, UnrecordableTestTree) or not matches_routed_gate_tree(self.repo, self.tree.tree):
             return False
         try:
@@ -1986,8 +1986,6 @@ class PassedTreeLedger:
                             and record["suites"] == self.suites):
                         at = datetime.fromisoformat(cast(str, record["at"]))
                         if gate_record.module_failed_after(self.tree.tree, at):
-                            return False
-                        if check_evidence is not None and not check_evidence():
                             return False
                         if report:
                             with suppress(OSError, ValueError):
@@ -2494,14 +2492,13 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     ledger: PassedTreeLedger | None = None
     required: FullSuite | NoFullRunRequired = NO_FULL_RUN_REQUIRED
     reused = False
-    check_evidence = cache(gate_reuse_allowed) if source == "checkpoint" and mode is SuiteMode.GATE else None
     selection: AffectedSelection | FullSuite | SelectedModules | NamedModules = (
         selected if isinstance(selected, (SelectedModules, NamedModules)) else FullSuite("whole machine"))
     if shared and not (named or evidence):
         ledger = PassedTreeLedger(repo, source, tested_tree, suites)
         if isinstance(selected, AllModules):
             required = full_required() if mode is SuiteMode.GATE else NO_FULL_RUN_REQUIRED
-            reused = not full and isinstance(required, NoFullRunRequired) and ledger.reuse(check_evidence=check_evidence)
+            reused = not full and isinstance(required, NoFullRunRequired) and ledger.reuse()
             selection = FullSuite("passed tree reused")
             if not reused:
                 if isinstance(required, FullSuite):
@@ -2526,7 +2523,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     reused_modules: tuple[gate_record.ReusedModule, ...] = ()
     evidence_matches: tuple[gate_record.ReusedModule, ...] = ()
     full_local = shared and isinstance(selection, FullSuite) and not (reused or evidence)
-    reuse_local = full_local and isinstance(required, NoFullRunRequired) and check_evidence is not None
+    reuse_local = (full_local and not full and isinstance(required, NoFullRunRequired)
+                   and source == "checkpoint" and mode is SuiteMode.GATE)
     full_box = record_box and isinstance(selected, SelectedModules) and mode is SuiteMode.GATE
     record_reads = evidence or os.environ.get(module_run.RECORD_USED_READS) == "1"
     record_inputs = False
@@ -2729,11 +2727,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         proof: tuple[gate_record.ModulePass, ...] = ()
         module_paths = {path.relative_to(repo).as_posix() for _, path in modules}
         if record_attempts and isinstance(tested_tree, CleanTestTree):
-            if reuse_local and check_evidence is not None:
+            if reuse_local:
                 proof = recorded_module_passes(sorted(module_paths), store.host_name(), refresh=True)
-                if proof and not check_evidence():
+                if proof and not gate_reuse_allowed():
                     proof = ()
-            elif full_box or evidence:
+            elif (full_box and not full) or evidence:
                 proof = module_passes
             if record_reads or proof:
                 tool_profile = gate_module_tool_profile(repo, suite_location)

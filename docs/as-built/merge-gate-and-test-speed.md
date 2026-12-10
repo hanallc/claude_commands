@@ -834,10 +834,14 @@ Types, admission, isolated reruns, and later checks on the merge keep their exis
 
 ### Evidence run
 
-A full checkpoint gate checks for a finished evidence run when a saved pass is available.
+A full checkpoint gate checks for a finished evidence run when a saved module pass is available.
+The same-tree pass uses the passed-tree rules above.
+`--full` runs every module without using saved passes from earlier gates.
 The evidence run must start at or after midnight of the previous day in the user zone.
 A finished red evidence run counts. An aborted run or a run that reaches its time limit does not count.
 Without a recent evidence run, the gate prints `reuse: off (no evidence run since <date>)` once and runs the full selection.
+An unstable attempt blocks older saved passes for its module across trees.
+Reuse for an input key requires a clean first attempt with that key in a later run.
 
 The daily used-reads run is the only regular gate that records used reads and module inputs.
 An evidence run or a run that requests recording also records them.
@@ -868,6 +872,9 @@ The next passing evidence run clears the alert.
 A confirmed red with a changed key uses the main red notice path.
 
 ### Daily type check
+
+The 03:00 job uses `copies.py basedpyright`.
+`gate.py --nightly --merge-branch B --unit UNIT` remains available for explicit full branch checks.
 
 `copies.py basedpyright --repo DIR --production <showrunner> [--branch B]` type checks `origin/B` through the queue. The default branch is `main`.
 It fetches `origin/B` with no credential prompt.

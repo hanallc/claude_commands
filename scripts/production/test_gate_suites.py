@@ -36,6 +36,7 @@ from scripts.lib import build_folders, conf, conf_fixture, git_index, limit_stop
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.test_times import gate_record, module_run
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
+from scripts.production.gate_routes import ModuleOutcome
 from scripts.lib.checkout_test_support import copy_runtime
 from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, install_test_runner, seal_runtime, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
@@ -1470,7 +1471,7 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
         self.assertIn("hooks: RED", next_gate.stdout)
 
     @gate_suites("hooks")
-    def test_checkpoint_checks_evidence_only_when_it_has_a_pass(self) -> None:
+    def test_checkpoint_reuses_the_whole_tree_without_checking_evidence(self) -> None:
         limit = gate_record.NoGateTimeLimit("fixture")
         with (mock.patch.dict(os.environ, {**self.environment, "USER_ZONE": "UTC"}),
               mock.patch.object(gate, "gate_reuse_allowed", wraps=gate.gate_reuse_allowed) as check,
@@ -1481,23 +1482,32 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
 
             without_evidence = gate.run_suites(self.checkout, source="checkpoint", time_limit=limit)
             self.assertTrue(without_evidence.passed, output.getvalue())
-            self.assertFalse(without_evidence.tests_reused)
-            self.assertEqual(output.getvalue().count("reuse: off (no evidence run since "), 1)
+            self.assertTrue(without_evidence.tests_reused)
 
-            self.record_recent_evidence()
             with mock.patch.object(gate, "user_zone", side_effect=conf.Unusable("No fixture zone")):
                 without_zone = gate.run_suites(self.checkout, source="checkpoint", time_limit=limit)
             self.assertTrue(without_zone.passed, output.getvalue())
-            self.assertFalse(without_zone.tests_reused)
-            self.assertEqual(output.getvalue().count("reuse: off (user zone unavailable)"), 1)
+            self.assertTrue(without_zone.tests_reused)
+            self.assertNotIn("reuse: off", output.getvalue())
+            check.assert_not_called()
 
-            with_evidence = gate.run_suites(self.checkout, source="checkpoint", time_limit=limit)
-            self.assertTrue(with_evidence.tests_reused, output.getvalue())
-            self.assertEqual(check.call_count, 3)
+    @gate_suites("hooks", "notify")
+    def test_forced_full_checkpoint_runs_every_module(self) -> None:
+        self.record_recent_evidence()
+        self.write(self.state / "fail-first-hooks", "once")
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(gate, "recorded_module_passes", return_value=()) as saved,
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            run = gate.run_suites(self.checkout, source="checkpoint", full=True,
+                                  time_limit=gate_record.NoGateTimeLimit("fixture"))
+        saved.assert_not_called()
+        self.assertEqual(run.reused_modules, ())
+        self.assertEqual(run.module_outcomes(), {"hooks/test_first.py": ModuleOutcome.FLAKE,
+                                                "notify/test_first.py": ModuleOutcome.PASSED}, output.getvalue())
+        self.assertEqual([job.returncode for job in run.executions if job.suite == "hooks"], [1, 0])
 
     @gate_suites("hooks", "notify")
     def test_full_gate_runs_the_changed_module_and_reuses_the_other_pass(self) -> None:
-        self.record_recent_evidence()
         for runner in affected_modules.MODULE_RUNNER_FILES:
             path = self.checkout / runner
             if not path.exists():
@@ -1531,13 +1541,25 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
                   mock.patch.object(gate, "recorded_module_passes", return_value=proof) as recorded_passes,
                   contextlib.redirect_stdout(io.StringIO()) as output):
                 limit = gate_record.NoGateTimeLimit("fixture")
-                all_reused = gate.run_suites(self.checkout, type_dirs=("scripts",), source="checkpoint", full=True,
+                with mock.patch.dict(os.environ, {"GATE_PASSED_DIR": str(self.root / "passes-no-evidence"),
+                                                 "USER_ZONE": "UTC"}):
+                    no_evidence = gate.run_suites(self.checkout, source="checkpoint", time_limit=limit)
+                    self.assertEqual(no_evidence.reused_modules, ())
+                    self.assertEqual(output.getvalue().count("reuse: off (no evidence run since "), 1)
+                with (mock.patch.dict(os.environ, {"GATE_PASSED_DIR": str(self.root / "passes-no-zone")}),
+                      mock.patch.object(gate, "user_zone", side_effect=conf.Unusable("No fixture zone"))):
+                    no_zone = gate.run_suites(self.checkout, source="checkpoint", time_limit=limit)
+                    self.assertEqual(no_zone.reused_modules, ())
+                    self.assertEqual(output.getvalue().count("reuse: off (user zone unavailable)"), 1)
+                self.record_recent_evidence()
+                previous_events = self.module_events()
+                all_reused = gate.run_suites(self.checkout, type_dirs=("scripts",), source="checkpoint",
                                              time_limit=limit)
                 self.assertTrue(all_reused.passed, output.getvalue())
                 self.assertCountEqual(all_reused.test_module_paths(), paths)
                 self.assertEqual(all_reused.reused_modules, tuple(entry.module for entry in proof))
                 self.assertEqual([job.kind for job in all_reused.executions], [gate.GateJobKind.TYPE_CHECK])
-                self.assertEqual(self.module_events(), [])
+                self.assertEqual(self.module_events(), previous_events)
                 self.assertEqual(self.gate_run_records()[-1].get("reused_modules"), [entry.module.row() for entry in proof])
                 self.assertEqual(pass_file.read_text() if pass_file.exists() else "", "")
 
@@ -1545,7 +1567,7 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
                 self.write(changed, changed.read_text() + "\n# Change the module input.\n")
                 _ = self.commit(self.checkout, "Change one test module")
                 with mock.patch.object(gate, "test_module_environment", wraps=gate.test_module_environment) as job:
-                    mixed = gate.run_suites(self.checkout, source="checkpoint", full=True, time_limit=limit)
+                    mixed = gate.run_suites(self.checkout, source="checkpoint", time_limit=limit)
                 job.assert_called_once()
                 job_environment = cast(dict[str, str], job.call_args.args[1])
                 self.assertNotIn(module_run.RECORD_USED_READS, job_environment)
@@ -1580,7 +1602,7 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
                   conf_fixture.host_account_home(self.root / "home"),
                   mock.patch.object(gate, "gate_module_tool_profile", return_value=aws_profile),
                   contextlib.redirect_stdout(io.StringIO())):
-                guest = gate.run_suites(self.checkout, full=True, time_limit=limit, machine=gate.WholeMachine(),
+                guest = gate.run_suites(self.checkout, time_limit=limit, machine=gate.WholeMachine(),
                                         suite_location=gate.GateBoxParent(box_root),
                                         selected=gate.SelectedModules(tuple(paths)), module_passes=aws_proof)
             self.assertTrue(guest.passed)

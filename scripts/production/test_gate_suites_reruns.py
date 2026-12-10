@@ -265,6 +265,13 @@ class MergeGateRerunsTests(GateSuitesFixture):
         self.assertEqual(starts, ["hooks/test_first.py", "lib/test_first.py", "hooks/test_first.py"], log)
         self.assertIn("1 modules failed; this is a real breakage", log)
         self.assertIn("Rerun alone: hooks/test_first.py passed", log)
+        memory_stop, ordinary_failure, retry = run.executions
+        self.assertEqual(memory_stop.name, "hooks/test_first.py")
+        self.assertTrue(memory_stop.memory_stopped)
+        self.assertIn(memory_stop.killed_for, memory_stop.output)
+        self.assertEqual((ordinary_failure.name, ordinary_failure.returncode), ("lib/test_first.py", 1))
+        self.assertIn("fixture failure in lib/test_first.py", ordinary_failure.output)
+        self.assertEqual((retry.name, retry.returncode), ("hooks/test_first.py", 0))
         self.assertEqual(run.module_outcomes(), {"hooks/test_first.py": ModuleOutcome.PASSED,
                                                 "lib/test_first.py": ModuleOutcome.RED,
                                                 "lib/test_second.py": ModuleOutcome.DID_NOT_RUN})
@@ -470,6 +477,10 @@ class MergeGateRerunsTests(GateSuitesFixture):
                                                 "lib/test_second.py": ModuleOutcome.DID_NOT_RUN})
         for name in ("hooks/test_first.py", "lib/test_first.py"):
             self.assertIn(f"Red module: {name}", log)
+        self.assertCountEqual([(job.name, job.returncode) for job in run.executions],
+                              [("hooks/test_first.py", 1), ("lib/test_first.py", 1)])
+        for job in run.executions:
+            self.assertIn(f"fixture failure in {job.name}", job.output)
 
     def test_an_unusable_rerun_limit_stops_the_gate_before_any_module(self) -> None:
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf",

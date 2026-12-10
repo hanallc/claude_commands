@@ -8247,6 +8247,36 @@ print('200', end='')
         self.assertNotIn('record_used_reads', targeted)
         self.assertNotIn('record_used_reads', done)
 
+    def test_forced_full_aws_request_omits_saved_module_passes(self) -> None:
+        proof = gate_record.ModulePass(
+            gate_record.ReusedModule("fixture", "test_one.py", "source", "6:" + "a" * 64),
+            {"config_reads": [], "used_reads": []})
+        cloud_gate.save(self.state / "gate-deployment.json", {"image": "fixture-image", "template": "fixture-template"})
+        paths: list[Path] = []
+
+        def read_worker_request(command: Sequence[str]) -> int:
+            folder = Path(command[command.index("--worker") + 1])
+            paths.append(folder / "request.json")
+            return 1
+
+        with (mock.patch.object(gate, "used_reads_due", return_value=False),
+              mock.patch.object(gate, "gate_state_dir", return_value=self.root),
+              mock.patch.object(gate, "recorded_module_passes", return_value=(proof,)) as saved,
+              mock.patch.object(gate, "gate_reuse_allowed", return_value=True) as check):
+            _ = cloud_gate.run(self.repo, mode=gate.SuiteMode.GATE, full=True, module_time_limit_s=1800,
+                               service=read_worker_request)
+        path, = paths
+        request = cloud_gate.read(path)
+        self.assertIs(request["full"], True)
+        self.assertNotIn("module_passes", request)
+        self.assertEqual(request["modules"], ["scripts/fixture/test_one.py", "scripts/fixture/test_two.py"])
+        saved.assert_not_called()
+        check.assert_not_called()
+        cloud_gate.save(path, {**request, "full": True, "module_passes": [proof.row()]})
+        with self.assertRaisesRegex(cloud_gate.IncompatibleSavedGateRequest, "forced full run"):
+            _ = cloud_gate.read_saved_request(self.repo, path, str(request["head"]),
+                                              str(request["tree"]), gate.ALL_MODULES, completed=True)
+
     def test_only_a_clean_full_request_carries_aws_module_passes(self) -> None:
         path = self.modules[0][1].relative_to(self.repo).as_posix()
         _, suite, filename = path.split("/", 2)

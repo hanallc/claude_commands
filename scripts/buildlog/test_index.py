@@ -561,26 +561,30 @@ class IndexTests(unittest.TestCase):
                           ("rerun", "test_example.py", 1, '["initial.py"]'),
                           ("rerun", "test_example.py", 2, '["retry.py"]')])
 
-    def test_later_red_removes_the_older_clean_pass(self) -> None:
+    def test_later_red_blocks_reuse_until_a_new_clean_pass_for_each_input_key(self) -> None:
         input_key = "4:" + "b" * 64
+        other_key = "4:" + "c" * 64
         clean: Record = {**gate_run()["modules"][0], "status": 0, "restart": "", "failures": 0, "tests": [],
                          "config_reads": [], "used_reads": ["scripts/demo/read.py"],
                          "input_key": input_key, "reuse_evidence": "clean"}
         run: Record = {**gate_run(), "kind": "gate_run", "v": 1, "id": "first", "host": "test-host",
                        "modules": [clean]}
         second: Record = {**run, "id": "second", "started_at": "2026-11-04T12:00:00.000Z"}
-        self.write(self.host_file, run, second)
-        self.assertEqual(index.update(), 2)
+        other = {**second, "id": "other", "modules": [{**clean, "input_key": other_key}]}
+        self.write(self.host_file, run, second, other)
+        self.assertEqual(index.update(), 3)
         passes = "SELECT run_id, input_key FROM gate_clean_passes"
-        self.assertEqual(self.rows(passes), [("second", input_key)])
+        self.assertCountEqual(self.rows(passes), [("second", input_key), ("other", other_key)])
 
         red = {**clean, "status": 1, "reuse_evidence": "unstable"}
         store.append_line(self.host_file, {**run, "id": "red", "started_at": "2026-11-05T12:00:00.000Z",
                                           "modules": [red]})
+        self.assertEqual(index.update(), 1)
+        self.assertEqual(self.rows(passes), [])
         store.append_line(self.host_file, {**run, "id": "retry", "started_at": "2026-11-06T12:00:00.000Z",
                                           "modules": [clean]})
-        self.assertEqual(index.update(), 2)
-        self.assertEqual(self.rows(passes), [])
+        self.assertEqual(index.update(), 1)
+        self.assertEqual(self.rows(passes), [("retry", input_key)])
         self.assertEqual(self.rows("SELECT input_key FROM gate_modules WHERE reuse_evidence = 'unstable'"), [(input_key,)])
 
     def test_latest_module_pass_uses_the_last_clean_attempt_at_the_requested_place(self) -> None:
@@ -609,7 +613,7 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.rows("SELECT source_run FROM gate_reused_modules WHERE run_id = 'reused'"), [("latest",)])
         self.assertEqual(self.rows("SELECT run_id FROM gate_modules WHERE run_id = 'reused'"), [])
 
-        store.append_line(self.host_file, {**run, "id": "red", "modules": [
+        store.append_line(self.host_file, {**run, "id": "red", "started_at": "2026-11-06T12:00:00Z", "modules": [
             {**clean, "input_key": earlier, "status": 1, "reuse_evidence": "unstable"}]})
         self.assertEqual(index.update(), 1)
         with closing(index.read_only()) as connection:

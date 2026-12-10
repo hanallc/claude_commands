@@ -35,7 +35,7 @@ from scripts.lib import conf
 if TYPE_CHECKING:
     from scripts.test_times.gate_record import ModulePass, ReadSetField
 
-SCHEMA_VERSION = 48
+SCHEMA_VERSION = 49
 
 
 # These indexes support repeated queries over the current schema.
@@ -589,7 +589,7 @@ GATE_TIMING_TABLES = tuple(table for table in GATE_TABLES if table != "gate_reus
 
 VIEWS: dict[str, tuple[str, str]] = {
     "gate_clean_passes": (
-        "latest clean pass per input key for modules with no unstable attempt",
+        "latest clean pass per input key with no unstable attempt from the same or a later run",
         """SELECT m.run_id, m.suite, m.module, m.input_key, m.started_at, m.config_reads, m.used_reads_set
 FROM gate_modules AS m
 WHERE m.reuse_evidence = 'clean'
@@ -598,7 +598,8 @@ AND NOT EXISTS (
     WHERE bad.suite = m.suite AND bad.module = m.module)
 AND NOT EXISTS (
     SELECT 1 FROM gate_modules AS bad
-    WHERE bad.suite = m.suite AND bad.module = m.module AND bad.reuse_evidence = 'unstable')
+    WHERE bad.suite = m.suite AND bad.module = m.module AND bad.reuse_evidence = 'unstable'
+    AND bad.started_at >= m.started_at)
 AND NOT EXISTS (
     SELECT 1 FROM gate_modules AS newer
     WHERE newer.suite = m.suite AND newer.module = m.module AND newer.input_key = m.input_key

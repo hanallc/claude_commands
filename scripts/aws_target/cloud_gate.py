@@ -3081,6 +3081,7 @@ def publish_first_counter(sidecar: Path, request: dict[str, object]) -> None:
 
 
 def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
+                    full: bool = False,
                     selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
                     type_dirs: Sequence[str] = (),
                     check_reuse: Callable[[], bool] | None = gate.gate_reuse_allowed,
@@ -3119,7 +3120,7 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
                  if evidence_passes is None else evidence_passes)
         if proof:
             request['evidence_passes'] = [entry.row() for entry in proof]
-    if (check_reuse is not None and mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules)
+    if (not full and check_reuse is not None and mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules)
             and not dirty and isinstance(gate.full_required(), gate.NoFullRunRequired)):
         proof = gate.recorded_module_passes(modules, store.CLOUD_GATE_PLACE, refresh=True)
         if proof and check_reuse():
@@ -3146,6 +3147,8 @@ def read_saved_request(repo: Path, path: Path, head: str, tree: str,
         raise IncompatibleSavedGateRequest('The evidence run cannot keep passes from a lost box')
     if not set(kept) <= set(modules) or request.get('modules') != [module for module in modules if module not in kept]:
         raise IncompatibleSavedGateRequest('The saved request has a different module list')
+    if request.get('module_passes') and request.get('full') is True:
+        raise IncompatibleSavedGateRequest('A forced full run cannot reuse saved module passes')
     if request.get('module_passes') and not isinstance(gate.full_required(), gate.NoFullRunRequired):
         raise IncompatibleSavedGateRequest('The nightly marker requires a full run')
     if request.get('module_passes') and (check_reuse is None or (not completed and not check_reuse())):
@@ -3330,13 +3333,14 @@ def settle_incompatible_attempt(folder: Path, book: ledger.CostLedger,
 
 
 def prepare(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
+            full: bool = False,
             selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
             gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
             source: gate_source.CurrentFilesSource | gate_source.PublicCloneSource = gate_source.PUBLIC_CLONE_SOURCE,
             type_dirs: Sequence[str] = (),
             check_reuse: Callable[[], bool] | None = gate.gate_reuse_allowed,
             evidence_passes: tuple[gate_record.ModulePass, ...] | None = None) -> dict[str, object]:
-    request = prepare_request(repo, folder, mode, limit, selected=selected, type_dirs=type_dirs,
+    request = prepare_request(repo, folder, mode, limit, full=full, selected=selected, type_dirs=type_dirs,
                               check_reuse=check_reuse, evidence_passes=evidence_passes)
     commit, base = (ledger.text(request, key) for key in ('commit', 'origin_main'))
     if isinstance(source, gate_source.CurrentFilesSource):
@@ -3567,7 +3571,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
             if not claim_aws_gate_request(dispatch, identity, service):
                 return CloudDeclined('The previous AWS dispatch for this gate remains current')
             current = root / f'{dispatch.binding.claim.claim_id}.json'
-        check_reuse = cache(gate.gate_reuse_allowed) if attempt.reuse_saved_passes else None
+        check_reuse = cache(gate.gate_reuse_allowed) if attempt.reuse_saved_passes and not full else None
         submit = partial(run_cloud_request, repo, root, mode=mode, full=full, check_reuse=check_reuse,
                          module_time_limit_s=module_time_limit_s, service=service, attempt=attempt)
         outcome = submit(current, identity, selected=selected, type_dirs=type_dirs)
@@ -3763,7 +3767,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                                                dispatch=dispatch, stop_timeout=stop_timeout)
                 saved_deployment = folder / 'deployment.json'
                 attempt_deployment = read(saved_deployment) if saved_request and saved_deployment.is_file() else deployment
-                request = saved_request or prepare(repo, folder, mode, module_time_limit_s,
+                request = saved_request or prepare(repo, folder, mode, module_time_limit_s, full=full,
                     selected=selected, gate_job=attempt.gate_job, source=gate_source.deployment_source(attempt_deployment),
                     type_dirs=type_dirs, check_reuse=check_reuse, evidence_passes=evidence_passes)
                 if not saved_request:
