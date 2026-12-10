@@ -4848,11 +4848,11 @@ class ProgressKeepAsideTests(unittest.TestCase):
                 assert isinstance(room, admission_records.MemoryRoom)
                 self.assertEqual(room.kept, kept)
 
-    def test_matched_test_progress_replaces_baseline_but_the_growing_peak_keeps_its_frozen_margin(self) -> None:
+    def test_matched_test_progress_charges_the_window_peak_with_the_frozen_margin_and_not_the_peak_so_far(self) -> None:
         row = self.reservation("nextest", need=20 * GIB)
         baseline = admission_records.TestPhaseNeed(8 * GIB, 5, 8, 8, "same_width", margin=1.25)
         profile = self.profile("test:1", 3 * GIB)
-        for peak, expected in ((2 * GIB, 15 * GIB // 4), (10 * GIB, 25 * GIB // 2)):
+        for peak, expected in ((2 * GIB, 15 * GIB // 4), (10 * GIB, 15 * GIB // 4)):
             with self.subTest(peak=peak):
                 reading = admission_records.MeasuredMemory(20 * GIB, anonymous=admission_records.AnonymousRunUse(GIB),
                     peak_history=admission_records.TestPhaseStarted(90, peak, baseline))

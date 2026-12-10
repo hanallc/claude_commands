@@ -35,6 +35,7 @@ from scripts.production.development_roles import is_test_role
 from scripts.production import new_item_answer, record_store, staff, the_list, unrouted_alert
 from scripts.review_links import pasted_image, picture_links, staff_names
 from scripts.review_links import question_record
+from scripts.review_links.image_store import images_root as images_root, records as records
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
 from scripts.review_links import review_link, send_hold
 
@@ -92,10 +93,6 @@ class _AnswerDraft:
         return change_page.review_delivery_key(folder / image_store.RECORD, folder.name, json.dumps(parts))
 
 
-def images_root(root: Path) -> Path:
-    return root / image_store.IMAGES_FOLDER
-
-
 def page_url() -> str:
     """Return the fixed Mockups page path; the console's browser token signs its deletes."""
     _ = change_page.console_folder(review_link.review_root().resolve())
@@ -130,35 +127,6 @@ def list_link_picture(root: Path, identity: str) -> image_store.ImageRecord | im
         if any(entry.name == image_store.REMOVED for entry in entries):
             return image_store.PictureUnavailable.DELETED
     return image_store.read_record(folder)
-
-
-def records(root: Path, *, include_removed: bool = False,
-            unavailable: set[str] | None = None) -> list[image_store.ImageRecord]:
-    """Read registered images in order. Report unreadable records and skip them."""
-    folder = images_root(root)
-    found: list[image_store.ImageRecord] = []
-    try:
-        with os.scandir(folder) as listing:
-            entries = sorted(listing, key=lambda entry: entry.name)
-    except FileNotFoundError:
-        return found
-    except OSError:
-        if unavailable is None:
-            raise
-        unavailable.add('image records')
-        return found
-    for entry in entries:
-        try:
-            if image_store.IDENTITY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
-                picture = Path(entry.path)
-                if include_removed or not image_store.is_removed(picture):
-                    found.append(image_store.read_record(picture))
-        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
-            print(f"review-links images: {error}", file=sys.stderr)
-            if unavailable is not None:
-                unavailable.add(f'image {entry.name}')
-    # A new image goes to the end, so the cards above it keep their places.
-    return sorted(found, key=lambda record: record["registered_at"])
 
 
 def question_delivery(status: change_page.DeliveryStatus, saved: change_page.SavedQuestionDelivery
@@ -836,7 +804,8 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                + _answer_form("", "", "", rows, question=False) + '</article></template>'
                + '<noscript>Enable JavaScript to answer on an image.</noscript>'
                + f'<script>{SCRIPT}</script>')
-    return page_frame.rendered(change_page.document(content, "Mockups"), started, read_at, sequence=sequence)
+    return page_frame.complete_detail(page_frame.rendered(
+        change_page.document(content, "Mockups"), started, read_at, sequence=sequence))
 
 
 def image_form(body: str, token: str) -> tuple[str, str, dict[str, list[str]]]:
@@ -1315,8 +1284,8 @@ background:none;cursor:pointer;opacity:.6}
 [data-images] .sequence-strip img{border:0;border-radius:3px}
 </style>"""
 
-SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT
-          + page_frame.ACTION_STATUS_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT) + r"""(() => {
+SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT
+          + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT) + r"""(() => {
 const empty = document.querySelector('[data-empty]');
 const actionFailure = document.getElementById('image-action-failure');
 const draftNotices = document.querySelector('[data-image-draft-notices]');
@@ -1796,7 +1765,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
     const url = location.pathname + (query.size ? '?' + query : '');
     const response = await fetch(url, {cache: 'no-store', signal: pageRequestSignal()});
     if (!response.ok) throw new Error('HTTP ' + response.status);
-    const markup = await response.text();
+    const markup = await readCompleteDetail(response, 'The page has no image list.');
     const pause = pauseForTyping();
     if (pause) await pause;
     if (!isCurrent()) return;
