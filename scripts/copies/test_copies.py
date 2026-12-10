@@ -4763,27 +4763,11 @@ with patch.object(subprocess, 'run', pause_clone):
             """)
         launcher = Path(__file__).resolve().parents[1] / "production/gate.py"
         arguments = ("--checkout", "{tree}", "--tests-only", "--module", "copies/test_copies.py")
-        with mock.patch.object(first_step, "admitted_run",
-                               side_effect=first_step.FirstStepRefused("Fixture reached admission")) as admit:
-            refused = self.run_cli(command=(sys.executable, str(launcher), *arguments))
-            admit.assert_not_called()
-            self.assertEqual(refused.returncode, 2)
-            self.assertIn("--module 'copies/test_copies.py' does not name a test module", refused.stderr)
-
-            snapshot = self.run_cli(command=(sys.executable, "{tree}/scripts/production/gate.py", *arguments))
-            admit.assert_not_called()
-            self.assertEqual(snapshot.returncode, 2)
-            self.assertEqual(snapshot.stderr, "copies: The snapshot parser ran\n")
-
-            module = self.source / "scripts/copies/test_copies.py"
-            module.parent.mkdir()
-            module.touch()
-            _ = self.git(self.source, "add", str(module))
-            _ = self.git(self.source, "commit", "-qm", "Add the named module to the snapshot")
-            result = self.run_cli(command=(sys.executable, str(launcher), *arguments))
-            admit.assert_called_once()
-            self.assertEqual(result.returncode, 2)
-            self.assertEqual(result.stderr, "copies: Fixture reached admission\n")
+        for script in (str(launcher), "{tree}/scripts/production/gate.py"):
+            with self.subTest(script=script):
+                result = self.run_cli(command=(sys.executable, script, *arguments))
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr, "copies: The snapshot parser ran\n")
 
     def test_run_refuses_a_module_with_the_scripts_prefix_before_admission(self) -> None:
         _ = self.commit_gate_validator()

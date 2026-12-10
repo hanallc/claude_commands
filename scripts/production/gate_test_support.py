@@ -10,11 +10,13 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.build_queue import admission_records
 
 from scripts.agents import remote
+from scripts.copies import copies
 from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES, copies_environment, copy_fixture_snapshot
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from textwrap import dedent
+import argparse
 import json
 import contextlib
 import os
@@ -77,6 +79,25 @@ def install_test_runner(checkout: Path) -> Path:
     """Install the runner, its bootstrap, and its descendant helper in the copy."""
     copy_test_runner(checkout)
     return checkout / "scripts/test_times/module_run.py"
+
+
+def prepared_gate_main(arguments: Sequence[str]) -> int:
+    """Run a fixture gate with the pipe token that copies.py passes to a prepared gate."""
+    if not {"--tests-only", "--affected", "--types-only"}.intersection(arguments):
+        return gate.main(arguments)
+    parsed = gate.parse_gate_arguments(arguments, argparse.ArgumentParser(), repo_default=str(Path.cwd()))
+    reader, writer = os.pipe()
+    try:
+        _ = os.write(writer, f"{os.getpid()}\n".encode("ascii"))
+    finally:
+        os.close(writer)
+    with mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(Path(parsed.repo).resolve()),
+                                      copies.PREPARED_GATE_FD: str(reader)}):
+        try:
+            return gate.main(arguments)
+        finally:
+            if os.environ.pop(copies.PREPARED_GATE_FD, ""):
+                os.close(reader)
 
 
 def write_nightly_child_fixture(checkout: Path) -> None:
@@ -945,8 +966,7 @@ class MergeGateFixture(unittest.TestCase):
                     promote(args)
 
                 _ = scope.enter_context(mock.patch.object(gate, "promote", side_effect=promote_after_collection))
-            entry = gate
-            return invoke_cli(entry, lambda: entry.main(arguments), arguments,
+            return invoke_cli(gate, lambda: prepared_gate_main(arguments), arguments,
                               self.environment, self.root)
 
     def gate_command(self, *, ignored_signals: bool = False, preamble: str = "") -> list[str]:
@@ -957,9 +977,9 @@ class MergeGateFixture(unittest.TestCase):
         source += ("from scripts.production import gate; \n"
                    + "from pathlib import Path\nimport os\nfrom scripts.message import session_send\n"
                    + "session_send.SEND_SCRIPT = Path(os.environ['GATE_TEST_STATE']).parent / 'bin/send.py'\n"
-                   + "entry = gate\n"
+                   + "from scripts.production.gate_test_support import prepared_gate_main\n"
                    + preamble + "\n"
-                   + "raise SystemExit(entry.main(sys.argv[1:]))")
+                   + "raise SystemExit(prepared_gate_main(sys.argv[1:]))")
         return [str(SCRIPT.parents[1] / "lib/py"), "-c", source]
 
     def run_gate_fork(self, *arguments: str, ignored_signals: bool = False,
@@ -973,7 +993,6 @@ class MergeGateFixture(unittest.TestCase):
         def forget_parent_descriptors() -> None:
             # forked_main closes the parent's descriptors, as a new interpreter has none of them.
             _ = COMMAND_LOCKS.set(())
-            gate._gate_program_source.cache_clear()  # pyright: ignore[reportPrivateUsage]
 
         def main() -> int:
             exec(compile(source, "<gate child>", "exec"), {"__name__": "__main__"})

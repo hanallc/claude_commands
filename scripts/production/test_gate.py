@@ -66,6 +66,7 @@ from scripts.production.staff_test_support import (
 from scripts.production.gate_handoff_test_support import GATE_EVENTS, record_gate_event
 from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.gate_test_support import (
+    prepared_gate_main,
     FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites, write_nightly_child_program,
 )
 from scripts.production.test_gate_default_placement import placed
@@ -1242,7 +1243,7 @@ class DirectGatePlacementTests(unittest.TestCase):
         admit.assert_not_called()
         run.assert_not_called()
 
-    def test_direct_gate_accepts_a_symlinked_module_that_discovery_accepts(self) -> None:
+    def test_prepared_gate_accepts_a_symlinked_module_that_discovery_accepts(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             source = base / "checkout"
@@ -1257,27 +1258,23 @@ class DirectGatePlacementTests(unittest.TestCase):
             with (mock.patch.dict(os.environ, {}, clear=True),
                   mock.patch.object(gate, "checked_gate_target", return_value="natedev"),
                   mock.patch.object(gate, "run_tests_only", return_value=0) as run):
-                self.assertEqual(gate.main(["--tests-only", "--repo", str(source), "--module", module]), 0)
+                self.assertEqual(prepared_gate_main(["--tests-only", "--repo", str(source), "--module", module]), 0)
             args, mode, target = cast(tuple[gate.GateArguments, gate.SuiteMode, gate.GateTarget], run.call_args.args)
             self.assertEqual((args.modules, mode, target), ([module], gate.SuiteMode.GATE, "natedev"))
 
-    def test_direct_gate_refuses_an_assignment_for_a_different_source(self) -> None:
+    def test_prepared_gate_refuses_an_assignment_for_a_different_source(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             source = self.checkout(folder)
             arguments = ("--tests-only", "--repo", str(source / ".." / source.name))
             admitted = self.admission(source, ("gate.py", *arguments))
             _ = (source / "edit.txt").write_text("Changed since placement.\n")
             with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
-                  mock.patch.object(first_step, "gate_targets",
-                      return_value=caller_gate_targets(("mac-linux",))),
-                  mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)) as open_admission,
                   mock.patch.object(admission_client, "placement_status", return_value=self.placement_status(admitted)),
                   mock.patch.object(treekey, "tree_key", wraps=treekey.tree_key) as key,
                   mock.patch.object(gate, "run_tests_only", return_value=0) as run,
                   redirect_stderr(io.StringIO()) as errors):
-                self.assertEqual(gate.main(arguments), 1)
-            open_admission.assert_called_once_with(("gate.py", *arguments), source,
-                                                   targets=caller_gate_targets(("mac-linux",)))
+                admitted.handoff(source)
+                self.assertEqual(prepared_gate_main(arguments), 1)
             key.assert_called_once_with(str(source))
             self.assertIn("source does not match", errors.getvalue())
             run.assert_not_called()

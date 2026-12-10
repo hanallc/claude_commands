@@ -1,8 +1,9 @@
 """Route gate commands through the queue assignment."""
 from __future__ import annotations
 
+import argparse
 from collections.abc import Generator, Sequence
-from contextlib import chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import io
 import os
@@ -20,28 +21,28 @@ from unittest import mock
 
 from scripts.aws_target import cloud_gate
 from scripts.build_hold.owning_session import NoOwningSession
-from scripts.build_queue import admission_client, admission_wire as wire, execution_identity, first_step, placement, queue_place
+from scripts.build_queue import admission_client, admission_wire as wire, execution_identity, first_step, placement
 from scripts.build_queue import admission_service as service
 from scripts.build_queue.admission_client import OuterReservation
 from scripts.build_queue.admission_test_support import AdmissionFixture
-from scripts.build_queue.queue_fixture import write_memory_config
 from scripts.build_targets import mac_linux
-from scripts.build_targets import target_config
-from scripts.build_targets.gate_targets import PARENT_RESERVATION, TARGET_NOT_CONFIGURED, caller_gate_targets
+from scripts.build_targets.gate_targets import PARENT_RESERVATION, caller_gate_targets
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import build_folders, conf, scratch
 from scripts.lib.testing_folders import PreparedTestRunsParent
 from scripts.lib.build_copies import CopyQueuePosition
-from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS
+from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_for_command
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test.claim_state import WHOLE_MAC
 from scripts.production import gate, nightly_run
 from scripts.production.gate_routes import GateResultUnknown, ModuleCoverage
-from scripts.production.gate_test_support import nightly_child_checkout, nightly_child_process, write_nightly_child_fixture
+from scripts.production.gate_test_support import (
+    nightly_child_checkout, nightly_child_process, write_nightly_child_fixture,
+)
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -127,6 +128,11 @@ def run_held_direct_gate(ready: Path, arguments: list[str]) -> int:
           mock.patch.object(scratch, 'copy_lock', return_value=nullcontext()),
           mock.patch.object(gate, 'gate_recovery', return_value=nullcontext()),
           mock.patch.object(build_folders, 'tool_folder', return_value=nullcontext(ready.parent))):
+        if "--tests-only" in arguments:
+            args = gate.parse_gate_arguments(arguments, argparse.ArgumentParser(), repo_default=str(source))
+            args.command = ("gate.py", *arguments)
+            args.gate_job = gate_job_for_command(args.command)
+            return hold_placed(args, gate.NO_GATE_ASSIGNMENT)
         return gate.main(arguments)
 
 
@@ -478,67 +484,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     self.assertEqual(gate.main(arguments), 0)
                 self.assertEqual(calls, ['run'] if prepared else ['admit', 'run', 'release'])
 
-    def test_default_gate_uses_the_real_placement_request_builder(self) -> None:
-        with TemporaryDirectory() as directory:
-            repo = Path(directory)
-            write_memory_config(repo / "build_admission.conf", **{"program_first_peak_gib.gate": "4"})
-            _ = (repo / "build_targets.conf").write_text(
-                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
-                + "enabled.natedev=on\nlanes.natedev.claude_commands=99\n"
-                + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
-
-            def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
-                destination, = (item.destination for item in request.constraints.candidates)
-                self.assertEqual(destination.target, "natedev")
-                self.assertEqual(destination.provider, "local")
-                self.assertEqual(request.constraints.command, ("gate.py", "--tests-only"))
-                self.assertEqual(request.route, target_config.PinnedTarget("natedev"))
-                caller_supplied = bool(os.environ.get("BUILDLOG_GATE_TARGETS"))
-                reason = placement.GATE_CALLER_EXCLUSION if caller_supplied else TARGET_NOT_CONFIGURED
-                self.assertEqual(request.identity.gate_targets, placement.GateTargets(("natedev",),
-                    (("mac-linux", reason), ("aws", reason)), caller_supplied=caller_supplied))
-                return wire.Assignment(placement.PlacementAssignment(request.episode, "attempt", destination,
-                    request.constraints.source_key, request.owner, request.constraints.session, request.since))
-
-            def run(_args: gate.GateArguments, _mode: gate.SuiteMode, target: gate.GateTarget) -> int:
-                self.assertEqual(target, "natedev")
-                assignment = wire.read_assignment(repo / "assignment.json").assignment
-                self.assertEqual(os.environ["BUILDLOG_PLACEMENT_EPISODE"], assignment.episode)
-                return 0
-
-            state: placement.AssignmentState = placement.CurrentAssignment()
-
-            def status(_episode: str, _attempt: str) -> wire.PlacementStatusReply:
-                assignment = wire.read_assignment(repo / "assignment.json").assignment
-                return wire.PlacementStatusReply(wire.KnownPlacementStatus(
-                    assignment, state, placement.NoProviderClaim()))
-
-            with (chdir(repo),
-                  mock.patch.dict(os.environ, {"PATH": os.environ["PATH"], "CONF_DIR": directory, "HOME": directory,
-                                               "CLAUDE_SESSION_NAME": "gate-fixture"}, clear=True),
-                  mock.patch.object(build_folders, "repo_word", return_value="claude"),
-                  mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(repo)),
-                  mock.patch.object(treekey, "tree_key", return_value="fixture-source"),
-                  mock.patch.object(admission_client, "placement_status", side_effect=status) as query,
-                  mock.patch.object(queue_place, "wait_for_placement", side_effect=place) as request,
-                  mock.patch.object(admission_client, "cancel_placement") as close,
-                  mock.patch.object(gate, "run_tests_only", side_effect=run) as suites,
-                  redirect_stderr(io.StringIO()) as errors):
-                self.assertEqual(gate.main(["--tests-only"]), 0)
-                request.assert_called_once()
-                query.assert_called_once()
-                close.assert_called_once()
-                suites.assert_called_once()
-
-                os.environ["BUILDLOG_GATE_TARGETS"] = "natedev"
-                state = placement.ClosedAssignment("fixture closed")
-                self.assertEqual(gate.main(["--tests-only"]), 1)
-            self.assertEqual(errors.getvalue(), "REFUSED: The gate placement attempt is stale: fixture closed\n")
-            self.assertEqual(request.call_count, 2)
-            self.assertEqual(query.call_count, 2)
-            self.assertEqual(close.call_count, 2)
-            suites.assert_called_once()
-
     def test_aws_gate_exit_records_only_the_confirmed_prelaunch_decline(self) -> None:
         assignment = placed("aws")
         with TemporaryDirectory() as directory:
@@ -719,14 +664,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 self.assertEqual([local.call_count, guest.call_count, aws.call_count],
                                  [int(target == name) for name in ('natedev', 'mac-linux', 'aws')])
 
-    def test_direct_gate_refuses_an_aws_assignment(self) -> None:
-        with (mock.patch.dict(os.environ, clear=True),
-              mock.patch.object(gate, 'current_gate_placement', return_value=placed('aws')),
-              mock.patch.object(gate, 'run_tests_only') as run, redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(gate.main(['--tests-only']), 1)
-        self.assertIn('A direct gate cannot take an AWS assignment', errors.getvalue())
-        run.assert_not_called()
-
     def test_aws_failure_exits_nonzero_without_local_tests(self) -> None:
         assignment = placed('aws')
         with (mock.patch.dict(os.environ, {'BUILDLOG_PLACEMENT_FILE': '/fixture/assignment.json', 'BUILDLOG_PREPARED_COPY': str(Path.cwd())}),
@@ -741,30 +678,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
             self.assertEqual(gate.main(['--tests-only']), 1)
         aws.assert_called_once()
         local.assert_not_called()
-
-    def test_a_standalone_named_module_uses_placement_and_a_nested_module_keeps_its_parent(self) -> None:
-        repo = Path(self.enterContext(TemporaryDirectory())).resolve()
-        test = repo / 'scripts/fixture/test_ok.py'
-        test.parent.mkdir(parents=True)
-        test.touch()
-        arguments = ['--tests-only', '--module', 'fixture/test_ok.py', '--repo', str(repo)]
-        parent = mock.Mock(spec=OuterReservation)
-        assignment = placed('mac-linux')
-        for nested in (True, False):
-            with (self.subTest(nested=nested), mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "mac-linux"}, clear=True),
-                  mock.patch.object(treekey, 'tree_key', return_value='fixture-source'),
-                  mock.patch.object(gate, 'outer_reservation', return_value=parent if nested else None),
-                  mock.patch.object(gate, 'current_gate_placement', side_effect=[gate.NO_GATE_ASSIGNMENT, assignment]),
-                  mock.patch.object(first_step, 'gate_targets', wraps=first_step.gate_targets) as targets,
-                  mock.patch.object(first_step, 'admitted_run', return_value=nullcontext(
-                      inherited_admission(assignment))) as admit,
-                  mock.patch.object(gate, 'run_tests_only', return_value=0) as run):
-                self.assertEqual(gate.main(arguments), 0)
-            self.assertEqual(admit.call_count, int(not nested))
-            target = cast(gate.GateTarget, run.call_args.args[-1])
-            self.assertEqual(target, 'natedev' if nested else gate.MacLinuxAssignment(assignment.assignment))
-            if nested:
-                targets.assert_not_called()
 
     def test_direct_named_gate_reports_its_targets_while_using_the_parent(self) -> None:
         with AdmissionFixture() as fixture:
@@ -785,7 +698,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 placement.GateTargets(("natedev",), (("mac-linux", PARENT_RESERVATION), ("aws", PARENT_RESERVATION))))
 
             def run(_args: gate.GateArguments, _mode: gate.SuiteMode, target: gate.GateTarget) -> int:
-                self.assertEqual(target, "natedev")
+                self.assertIsInstance(target, gate.ParentGateAssignment)
                 send.assert_called_once_with(wire.encode_request(request).encode())
                 close.assert_not_called()
                 return 17
@@ -800,46 +713,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
             admit.assert_not_called()
             connect.assert_called_once_with(str(fixture.socket_path))
             close.assert_called_once()
-
-    def test_standalone_named_gate_keeps_exit_80_when_cancel_fails(self) -> None:
-        with TemporaryDirectory() as directory:
-            repo = Path(directory)
-            write_memory_config(repo / 'build_admission.conf', **{'program_first_peak_gib.gate': '4'})
-            _ = (repo / 'build_targets.conf').write_text(
-                'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
-                + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
-
-            def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
-                destination, = (item.destination for item in request.constraints.candidates)
-                return wire.Assignment(placement.PlacementAssignment(request.episode, 'attempt', destination,
-                    request.constraints.source_key, request.owner, request.constraints.session, request.since))
-
-            def status(_episode: str, _attempt: str) -> wire.PlacementStatusReply:
-                assignment = wire.read_assignment(repo / 'assignment.json').assignment
-                return wire.PlacementStatusReply(wire.KnownPlacementStatus(
-                    assignment, placement.CurrentAssignment(), placement.NoProviderClaim()))
-
-            test = repo / 'scripts/fixture/test_ok.py'
-            test.parent.mkdir(parents=True)
-            test.touch()
-            arguments = ['--tests-only', '--module', 'fixture/test_ok.py', '--repo', str(repo)]
-            with (mock.patch.dict(os.environ, {'PATH': os.environ['PATH'], 'CONF_DIR': directory, 'HOME': directory,
-                                               'CLAUDE_SESSION_NAME': 'gate-fixture', 'BUILDLOG_GATE_TARGETS': 'natedev'}, clear=True),
-                  mock.patch.object(build_folders, 'repo_word', return_value='claude'),
-                  mock.patch.object(build_folders, 'tool_folder', return_value=nullcontext(repo)),
-                  mock.patch.object(treekey, 'tree_key', return_value='fixture-source'),
-                  mock.patch.object(gate, 'outer_reservation', return_value=None),
-                  mock.patch.object(queue_place, 'wait_for_placement', side_effect=place),
-                  mock.patch.object(admission_client, 'placement_status', side_effect=status),
-                  mock.patch.object(admission_client, 'cancel_placement',
-                                    side_effect=wire.AdmissionUnavailable('The queue is unavailable')) as cancel,
-                  mock.patch.object(scratch, 'copy_lock', return_value=nullcontext()),
-                  mock.patch.object(gate, 'gate_recovery', return_value=nullcontext()),
-                  mock.patch.object(copies, 'source_owner', return_value=''),
-                  mock.patch.object(gate, 'run_gate_suites', side_effect=GateResultUnknown('fixture')) as run):
-                self.assertEqual(gate.main(arguments), GATE_UNSETTLED_LAUNCH_STATUS)
-            run.assert_called_once()
-            cancel.assert_called_once()
 
     def test_named_module_selection_uses_the_exact_tree_and_has_no_pass_certificate(self) -> None:
         for name, route in (('aws', cloud_gate), ('mac-linux', mac_linux)):

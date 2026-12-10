@@ -2089,6 +2089,8 @@ def rebase_gate_launcher(command: Sequence[str]) -> Sequence[str]:
     if isinstance(program, OtherCommand):
         return command
     script, arguments = program
+    if not {"--tests-only", "--affected", "--types-only"}.intersection(arguments):
+        return command
     path = Path(script)
     if not path.is_absolute() or path.parts[-3:] != Path(GATE_SCRIPT).parts or path.resolve() != path:
         return command
