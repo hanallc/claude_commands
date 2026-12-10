@@ -2131,6 +2131,8 @@ class WorkerPaneTests(StaffTestCase):
                 _ = scope.enter_context(patch.object(self.world, "run", side_effect=transport))
                 _ = scope.enter_context(patch.object(herdr, "launch_prepared_agent", side_effect=started))
                 _ = scope.enter_context(patch.object(herdr, "native_process", side_effect=process))
+                start = herdr._ForegroundStart(1, 0)  # pyright: ignore[reportPrivateUsage]
+                _ = scope.enter_context(patch.object(herdr, "_foreground_start", return_value=start))
                 _ = scope.enter_context(patch.object(time, "monotonic", return_value=100.0))
                 _ = scope.enter_context(patch.object(time, "sleep", side_effect=AssertionError("worker start must not sleep")))
                 _ = scope.enter_context(patch.object(Event, "wait", side_effect=AssertionError("worker start must not wait")))
@@ -4642,6 +4644,58 @@ class WorkerPaneTests(StaffTestCase):
         self.world.unknown["w1:p9"] = "unreadable pane in the parent's tab"
         found = {item.row.id: item for item in worker_panes.observe(self.parent.id, staff.snapshot())}
         self.assertIsInstance(found[absent.id], worker_panes.UncertainWorker)
+
+    def test_starting_pane_keeps_worker_absence_unproved_without_a_warning(self) -> None:
+        row = self.worker(family="codex")
+        pane = "w1:p9"
+        self.world.add(row, pane, live=False, family="codex", label="starting")
+        self.world.activate(row.current_session, pane, "codex")
+        pid = self.world.foreground[pane][0]
+        process = self.world.processes[pid]
+        self.world.processes[pid] = replace(process, identity=herdr.LaunchArgument(row.current_session))
+        start = herdr._ForegroundStart(1, 90)  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(herdr, "_foreground_start", return_value=start),
+              patch.object(herdr, "_pane_agent_start_limit", return_value=90),
+              redirect_stderr(io.StringIO()) as errors):
+            state = self.observation(row)
+            self.assertEqual(state, worker_panes.UncertainWorker(
+                row, f"{pane}: Codex has no current session identity; absence is unproved"))
+            self.assertEqual(errors.getvalue(), "")
+
+            self.world.add(self.parent, "w1:p8", live=False, label="unreadable")
+            self.world.unknown["w1:p8"] = "process permission denied"
+            self.assertIsInstance(self.observation(row), worker_panes.UncertainWorker)
+            self.assertIn("pane evidence is unknown: process permission denied", errors.getvalue())
+            self.assertIn("pane evidence is incomplete; absence is unproved", errors.getvalue())
+
+        self.world.remove_pane("w1:p8")
+        self.world.processes[pid] = process
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertIsInstance(self.observation(row), worker_panes.OpenWorker)
+        self.assertEqual(errors.getvalue(), "")
+
+    def test_changing_foreground_keeps_worker_absence_unproved_without_a_warning(self) -> None:
+        absent = self.worker("absent")
+        pane = "w1:p9"
+        self.world.add(self.parent, pane, live=False, label="changing")
+        self.world.activate(self.parent.current_session, pane, "claude")
+        pid = self.world.foreground[pane][0]
+        self.world.foreground[pane] = (pid, "claude", [])
+        read = self.world.result
+
+        def result(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
+            reply = read(*arguments, deadline=deadline)
+            if arguments == ("pane", "process-info", "--pane", pane):
+                _ = self.world.foreground.pop(pane, None)
+            return reply
+
+        with (patch.object(self.world, "result", side_effect=result), redirect_stderr(io.StringIO()) as errors):
+            observed = self.observation(absent)
+        self.assertIsInstance(observed, worker_panes.UncertainWorker)
+        assert isinstance(observed, worker_panes.UncertainWorker)
+        self.assertIn("absence is unproved", observed.reason)
+        self.assertEqual(self.world.process_reads.count(pane), 2)
+        self.assertEqual(errors.getvalue(), "")
 
     def test_unreadable_parent_pane_leaves_an_absent_worker_uncertain(self) -> None:
         absent = self.worker("absent")
