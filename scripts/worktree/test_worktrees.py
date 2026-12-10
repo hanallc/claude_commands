@@ -5212,7 +5212,7 @@ for path in paths:
         _ = self.git(self.root, "clone", str(foreign_origin), str(self.root / "elsewhere/foreign"))
         for repo, unit, short, reason in (
                 ("foreign", "fixture-unit", "probe", "repo name is not approved: foreign"),
-                ("origin", "unknown", "probe", "make: unit 'unknown' differs from the caller's current name 'fixture-unit'"),
+                ("origin", "unknown", "probe", "unit name is not approved: unknown"),
                 ("origin", "fixture-unit", "+probe", "path does not match a configured form")):
             with self.subTest(repo=repo, unit=unit, short=short):
                 refused = self.command(self.repository, ["bash", str(MAKE_WORKTREE), repo, unit, short])

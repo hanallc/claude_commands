@@ -199,15 +199,17 @@ class MakeWorktreeTests(unittest.TestCase):
                         self.check_refusal(source, unit, environment, expected)
                         self.assertEqual(git(source, "worktree", "list", "--porcelain"), registration)
                         self.assertEqual(git(source, "for-each-ref"), refs)
+                        # The caller session's row decides the unit.
+                        as_caller = {**environment, "CODEX_THREAD_ID": caller_id}
                         for entry in ("cli", "shell"):
                             with self.subTest(entry=entry):
                                 if entry == "cli":
                                     result = subprocess.run(
                                         [sys.executable, str(WORKTREES), "make", "claude", unit, "new"],
-                                        cwd=caller, env=environment, text=True, capture_output=True,
+                                        cwd=caller, env=as_caller, text=True, capture_output=True,
                                         check=False, timeout=15)
                                 else:
-                                    result = self.shell_make(caller, unit, environment)
+                                    result = self.shell_make(caller, unit, as_caller)
                                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                                 self.assertEqual(result.stdout, "")
                                 self.assertEqual(result.stderr.splitlines(), [
