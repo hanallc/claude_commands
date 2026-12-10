@@ -113,7 +113,7 @@ from scripts.production.affected_modules import (  # noqa: E402
 from scripts.lib.release_waiter import local_release_waiter  # noqa: E402
 from scripts.buildlog import store  # noqa: E402
 from scripts.buildlog.store import host_name  # noqa: E402
-from scripts.lib.python_startup.sitecustomize import GATE_PARENT_SOURCE_FD
+from scripts.lib.python_startup.runtime_test_proof import BwrapLaunchProof, GATE_BWRAP_PROOF_FD, GATE_PARENT_SOURCE_FD
 from scripts.lib.testing_folders import PreparedTestRunsParent, private_roots, test_run_folder
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.process_failure import failure_detail  # noqa: E402
@@ -1512,7 +1512,7 @@ def gate_child_environment(environment: Mapping[str, str], descriptors: tuple[in
     passed_leases = {str(descriptor) for descriptor in descriptors}
     job_environment: dict[str, str] = {}
     for name, value in environment.items():
-        if name in ("LISTEN_FDS", GATE_PARENT_SOURCE_FD, *_GATE_PLACEMENT_VARIABLES):
+        if name in ("LISTEN_FDS", GATE_PARENT_SOURCE_FD, GATE_BWRAP_PROOF_FD, *_GATE_PLACEMENT_VARIABLES):
             continue
         if name.endswith("_FDS"):
             value = ",".join(number for number in value.split(",") if number in passed_leases)
@@ -1533,32 +1533,40 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
                    environment: dict[str, str], log: Path, *,
                    kind: GateJobKind = GateJobKind.TEST_MODULE, container: bool = False) -> RunningGateJob:
     module = test_module_name(repo, suite, path)
-    if container and kind is GateJobKind.TEST_MODULE:
+    with ExitStack() as launch:
+        proof = None
+        if container and kind is GateJobKind.TEST_MODULE:
+            proof = BwrapLaunchProof(launch)
+            try:
+                argv = test_container.wrap(argv, log.parent, checkout=repo, ready_fd=proof.ready_fd)
+            except ValueError as error:
+                raise GateRefused(str(error)) from error
+        output = log.open("w+")
+        started = time.monotonic()
+        started_at = time.time()
         try:
-            argv = test_container.wrap(argv, log.parent, checkout=repo)
-        except ValueError as error:
-            raise GateRefused(str(error)) from error
-    output = log.open("w+")
-    started = time.monotonic()
-    started_at = time.time()
-    try:
-        with cancellation.defer_cleanup_signals():
-            job_environment, descriptors = gate_child_environment(environment, copies.COMMAND_LOCKS.get(), kind=kind)
-            process = subprocess.Popen([str(python_shim(repo)), "-c", SUITE_BOOTSTRAP, *argv],
-                                       cwd=repo, env=job_environment,
-                                       stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, text=True,
-                                       start_new_session=True, pass_fds=descriptors)
-            job = RunningGateJob(suite, path, process, started, started_at, output, log, module, kind=kind)
-            recovery = ACTIVE_GATE_RECOVERY.get()
-            if isinstance(recovery, GateRecovery):
+            with cancellation.defer_cleanup_signals():
+                job_environment, descriptors = gate_child_environment(environment, copies.COMMAND_LOCKS.get(), kind=kind)
+                if proof is not None:
+                    job_environment[GATE_BWRAP_PROOF_FD] = str(proof.module_fd)
+                    descriptors = (*descriptors, proof.module_fd, proof.ready_fd)
+                process = subprocess.Popen([str(python_shim(repo)), "-c", SUITE_BOOTSTRAP, *argv],
+                                           cwd=repo, env=job_environment,
+                                           stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, text=True,
+                                           start_new_session=True, pass_fds=descriptors)
+                job = RunningGateJob(suite, path, process, started, started_at, output, log, module, kind=kind)
                 try:
-                    recovery.add_group(process.pid)
+                    recovery = ACTIVE_GATE_RECOVERY.get()
+                    if isinstance(recovery, GateRecovery):
+                        recovery.add_group(process.pid)
+                    if proof is not None:
+                        proof.confirm(process.pid, argv[0], _gate_program_source().fileno())
                 except BaseException:
                     kill_job_group(job)
                     raise
-    except BaseException:
-        output.close()
-        raise
+        except BaseException:
+            output.close()
+            raise
     return job
 
 

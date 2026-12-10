@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from pwd import getpwuid
 import os
@@ -44,7 +45,7 @@ def _git_mounts(checkout: Path, installed: Path, run_folder: Path) -> list[str]:
             "--ro-bind", str(snapshot), str(snapshot)]
 
 
-def wrap(argv: Sequence[str], run_folder: Path, *, checkout: Path) -> list[str]:
+def wrap(argv: Sequence[str], run_folder: Path, *, checkout: Path, ready_fd: int | None = None) -> list[str]:
     """Mount the run checkout and private state at the account's home paths."""
     executable = runtime_test_proof.resolve_bwrap()
     if executable is None:
@@ -56,10 +57,11 @@ def wrap(argv: Sequence[str], run_folder: Path, *, checkout: Path) -> list[str]:
         raise ValueError("A test container requires a copy of the installed checkout")
     state = run_folder / "state"
     state.mkdir(mode=0o700)
+    ready = ["--info-fd", str(ready_fd)] if ready_fd is not None else []
     return [
         executable, "--die-with-parent", "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc",
         "--bind", str(state), str(live_state), "--ro-bind", str(checkout), str(installed),
-        *_git_mounts(checkout, installed, run_folder), "--", *argv,
+        *_git_mounts(checkout, installed, run_folder), *ready, "--", *argv,
     ]
 
 
@@ -85,26 +87,29 @@ class StateFolderCanary(unittest.TestCase):
             self.skipTest("requires bwrap on natedev")
         checkout = Path(__file__).resolve().parents[2]
         probe = """
+import os
 import sys
 sys.path.insert(0, sys.argv[1])
 from scripts.lib.python_startup.runtime_test_proof import UnverifiedGateParent, gate_parent
-parent = gate_parent(consume=True)
-print("refused" if isinstance(parent, UnverifiedGateParent) else parent.pid)
+for expected in (os.environ["GATE_PARENT_PID"], sys.argv[2]):
+    os.environ["GATE_PARENT_PID"] = expected
+    parent = gate_parent()
+    print("refused" if isinstance(parent, UnverifiedGateParent) else parent.pid)
 """
-        launcher = """
-import subprocess, sys
-raise SystemExit(subprocess.run(sys.argv[2:], pass_fds=(int(sys.argv[1]),), start_new_session=True).returncode)
-"""
-        with (checkout / "scripts/production/gate.py").open("rb") as source:
+        with ExitStack() as cleanup:
+            source = cleanup.enter_context((checkout / "scripts/production/gate.py").open("rb"))
+            proof = runtime_test_proof.BwrapLaunchProof(cleanup)
             descriptor = source.fileno()
             gate = str(os.getpid())
-            environment = {**os.environ, "GATE_PARENT_PID": gate, runtime_test_proof.GATE_PARENT_SOURCE_FD: str(descriptor)}
-            command = [executable, "--bind", "/", "/", "--", sys.executable, "-I", "-S", "-c", probe, str(checkout)]
-            for has_gate_parent in (True, False):
-                with self.subTest(has_gate_parent=has_gate_parent):
-                    argv = command if has_gate_parent else [
-                        sys.executable, "-I", "-S", "-c", launcher, str(descriptor), *command,
-                    ]
-                    result = subprocess.run(argv, env=environment, pass_fds=(descriptor,), start_new_session=True,
-                                            capture_output=True, text=True, check=True, timeout=20)
-                    self.assertEqual(result.stdout.strip(), gate if has_gate_parent else "refused")
+            environment = {**os.environ, "GATE_PARENT_PID": gate,
+                           runtime_test_proof.GATE_PARENT_SOURCE_FD: str(descriptor),
+                           runtime_test_proof.GATE_BWRAP_PROOF_FD: str(proof.module_fd)}
+            command = [executable, "--bind", "/", "/", "--info-fd", str(proof.ready_fd), "--",
+                       sys.executable, "-I", "-S", "-c", probe, str(checkout), str(os.getppid())]
+            with subprocess.Popen(command, env=environment, pass_fds=(descriptor, proof.module_fd, proof.ready_fd),
+                                  start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True) as process:
+                proof.confirm(process.pid, executable, descriptor)
+                output, errors = process.communicate(timeout=20)
+            self.assertEqual(process.returncode, 0, errors)
+            self.assertEqual(output.splitlines(), [gate, "refused"])
