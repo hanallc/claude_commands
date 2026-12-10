@@ -252,6 +252,28 @@ class SetModelTests(unittest.TestCase):
         _ = (fixture.root / "conf/set_model.conf").write_bytes((self.registry.parent / "set_model.conf").read_bytes())
         return fixture
 
+    def test_rename_moves_all_approved_rows_with_the_unit(self) -> None:
+        fixture = self.pane_move_fixture()
+        _ = self.registry.write_text("""\
+[roles]
+unit=claude:opus:medium
+unit.director=claude:opus:high, codex:sol:high
+
+[compact_windows]
+unit.director=300000
+
+[service_tiers]
+unit.director=flex
+""")
+        renamed = staff.rename(fixture.owner_id, "approved-rename")
+        self.assertEqual(renamed.name, "approved-rename")
+        self.assertEqual(registry_rows.values(self.registry.read_text()), {
+            ("roles", "unit"): "claude:opus:medium",
+            ("roles", "unit.approved-rename"): "claude:opus:high, codex:sol:high",
+            ("compact_windows", "unit.approved-rename"): "300000",
+            ("service_tiers", "unit.approved-rename"): "flex",
+        })
+
     def native_pane_process(self, pane: str, kind: str, timeout: float, *,
                             pane_row: object = None) -> herdr.NativeAgentProcess:
         del timeout, pane_row
@@ -644,23 +666,36 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual(models_registry.launch_settings("production", "director", "codex"),
                          models_registry.LaunchSettings("codex", "gpt-6.2-sol", "high", ""))
 
-    def test_migrated_set_model_refuses_codex_director_defaults(self) -> None:
-        _, migrated = self.migration_registry_fixture()
+    def dec8_registry_fixture(self) -> str:
+        fixture = Path(__file__).resolve().parents[1] / "lib/fixtures/role_migration/dec8/models.conf.fixture"
+        return fixture.read_text(encoding="utf-8")
+
+    def test_set_model_refuses_the_dec8_registry(self) -> None:
+        migrated = self.dec8_registry_fixture()
         for role in ("units", "showrunners"):
             with self.subTest(role=role):
                 _ = self.registry.write_text(migrated)
                 code, out, err = self.invoke(role, "sol", "high")
                 self.assertEqual((code, out), (2, ""))
-                self.assertIn("units and showrunners start only on Claude until the pilot ends", err)
+                self.assertIn("the Dec 8 role settings require migration", err)
                 self.assertEqual(self.registry.read_text(), migrated)
 
-    def test_migrated_launch_ignores_old_codex_director_defaults(self) -> None:
-        _, migrated = self.migration_registry_fixture()
+    def test_approved_set_model_adds_the_first_codex_showrunner_profile(self) -> None:
+        _, approved = self.migration_registry_fixture()
+        _ = self.registry.write_text(approved)
+        previous = registry_rows.parse_registry(approved)["roles"]["showrunner"]
+        self.assert_panes(self.invoke("showrunners", "sol", "high"), 0, "100 percent\n")
+        roles = registry_rows.parse_registry(self.registry.read_text())["roles"]
+        self.assertEqual(roles["showrunner"], f"codex:sol:high, {previous}")
+
+    def test_approved_launch_ignores_old_codex_director_defaults(self) -> None:
+        migrated = models_registry._role_migration_candidate(  # pyright: ignore[reportPrivateUsage]
+            models_registry.ConfigurationPair(self.dec8_registry_fixture(), "")).models
         _ = self.registry.write_text(migrated + "\n[production.codex]\ndirector=sol:high\nshowrunner=sol:high\n")
         for role in ("director", "showrunner"):
             with self.subTest(role=role):
                 self.assertEqual(models_registry.launch_settings("production", role).kind, "claude")
-                with self.assertRaisesRegex(ValueError, "units and showrunners start only on Claude until the pilot ends"):
+                with self.assertRaisesRegex(ValueError, "no configured codex model"):
                     _ = models_registry.launch_settings("production", role, "codex")
 
     def test_migrated_set_model_workers_updates_held_design_defaults(self) -> None:
@@ -1289,6 +1324,74 @@ class SetModelTests(unittest.TestCase):
 
     def test_stopped_main_worker_group_retries_both_directors_with_one_operation(self) -> None:
         self.check_worker_group_switch_claims(roll_back=False, legacy_progress=True)
+
+    def test_approved_named_worker_move_starts_with_the_first_codex_profile(self) -> None:
+        fixture = self.pane_move_fixture()
+        with (fixture.root / "conf/shutdown.conf").open("a") as config:
+            _ = config.write("# range: 1..300\nstart_seconds=2\n")
+        at = datetime.now(timezone.utc)
+        worker = fixture.worker("i1716-wednesday-candidate-worker", live=False)
+        fixture.dispatch(worker, status="completed")
+        worker = staff.set_home(worker.id, staff.SessionHome(fixture.account_home("claude1")))
+        worker = staff.publish_owner(worker, worker.current_session, "claude", remote.local_machine(), started_at=at)
+        registry = fixture.root / "conf/models.conf"
+        _ = write_registry(registry, {"roles": {"worker": "claude:opus:high", f"worker.{worker.id}": "claude:opus:high"},
+            "claude.agents": {"opus": "high"}, "codex.agents": {"gpt-test": "high"}}, base_text="[test_fixture]\n")
+        self.write_cache("gpt-test")
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at.isoformat()))
+        scope = set_model.ProfileMoveScope("workers", worker.id)
+        target = set_model.ProfileMoveTarget("gpt-test", "high", "codex2")
+        request = worker.name + "-request"
+        home = fixture.account_home("codex2")
+        pane = "w1:p1"
+        self.assertIn(pane, fixture.world.locations)
+
+        def conversation(identity: str, kind: str = "", **_options: object
+                         ) -> herdr.LiveConversation | herdr.StoppedConversation:
+            return fixture.conversation(identity, kind)
+
+        def launch_fixture(name: str, destination: herdr.ProfileSwitchPaneLaunch,
+                           prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
+                           opening: herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str, client: herdr.Herdr,
+                           configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+            self.assertIs(client, fixture.world)
+            prepared = replace(prepared, env={**prepared.env, "HERDR_PANE_ID": destination.pane,
+                                               "HERDR_SESSION": client.session})
+            started = fixture.world.launch(name, destination, prepared, kind, arguments, opening, timeout_ms,
+                                           agent=agent, configured=configured)
+            pid, _, _ = fixture.world.foreground[started.pane]
+            process = fixture.world.processes[pid]
+            fixture.world.locations[started.pane]["agent_session"] = {"value": process.identity.id}
+            fixture.world.processes[pid] = replace(process, identity=herdr.PaneSessionReport(process.identity.id))
+            return started
+
+        def receive_prompt(pane_id: str, prompt: str, *, target: str) -> None:
+            self.assertEqual(pane_id, pane)
+            with (home / "sessions" / f"{target}.jsonl").open("a") as transcript:
+                _ = transcript.write(json.dumps({"type": "event_msg",
+                    "payload": {"type": "user_message", "message": prompt}}) + "\n")
+
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(herdr, "open_tab", return_value=pane),
+              patch.object(herdr, "read_conversation", side_effect=conversation),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch_fixture),
+              patch.object(fixture.world, "command_footer", return_value=("gpt-test high",)),
+              patch.object(fixture.world, "prompt", side_effect=receive_prompt) as prompt,
+              patch.object(state_backup_peer, "preflight_for_switch"),
+              patch.object(state_backup_peer, "export_for_switch"),
+              patch.object(state_backup_peer, "restore_for_switch")):
+            preview = accounts.preview_move(scope, target, request)
+            self.assertTrue(preview["eligible"], preview)
+            result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+        self.assertEqual((result.exit_code, result.report.get("status")), (0, "confirmed"), result.report)
+        prompt.assert_called_once()
+        current = staff.authority_snapshot().by_id(worker.id)
+        assert current is not None
+        self.assertNotEqual(current.current_session, worker.current_session)
+        self.assertEqual(current.home, staff.SessionHome(home))
+        self.assertIsInstance(fixture.conversation(worker.current_session, "claude"), herdr.StoppedConversation)
+        self.assertIsInstance(fixture.conversation(current.current_session, "codex"), herdr.LiveConversation)
+        self.assertIn(f"worker.{worker.id}=codex:gpt-test:high, claude:opus:high", registry.read_text())
 
     def test_worker_switch_retries_after_a_pause_between_stop_and_export(self) -> None:
         fixture = self.pane_move_fixture()
