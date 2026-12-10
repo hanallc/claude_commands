@@ -3010,7 +3010,7 @@ class TurnEndTests(unittest.TestCase):
         self.assertNotIn("payload", worker_lifecycle.read_json_object(pending))
         code, listing, _ = self.case.command("list", "--json")
         self.assertEqual(code, 0)
-        self.assertIn("transcript verification", listing)
+        self.assertIn("worker DONE", listing)
 
         if stop_text is not None:
             self.assertEqual(detached_runs.worker_results(run / detached_runs.DETACHED_RUNS_DIR,
@@ -3848,7 +3848,7 @@ class TurnEndTests(unittest.TestCase):
         marker = pending.read_bytes()
         code, listing, _ = self.case.command("list", "--json")
         self.assertEqual(code, 0)
-        self.assertIn("transcript verification", listing)
+        self.assertIn("worker DONE", listing)
 
         self.case.agent.complete(pane)
         self.case.agent.notice_failures = 1
@@ -3863,7 +3863,7 @@ class TurnEndTests(unittest.TestCase):
         code, listing, _ = self.case.command("list", "--json")
         self.assertEqual(code, 0)
         self.assertIn(str(row.id), listing)
-        self.assertNotIn("transcript verification", listing)
+        self.assertNotIn("worker DONE", listing)
 
     def test_assignment_retries_the_unsettled_done_notice(self) -> None:
         self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
