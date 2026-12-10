@@ -23,7 +23,6 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_start import Started, Unreadable, process_start
 from scripts.production import staff
 
-
 # The results file keeps only this many newest rows.
 KEPT_RESULTS = 300
 DEFAULT_STATE_DIR = "~/.local/state/gate"
@@ -37,6 +36,7 @@ class LandRecord(TypedDict):
     start: str
     commits: list[str]
     owners: NotRequired[list[str]]
+    group_id: NotRequired[str]
 
 
 class LandResult(TypedDict):
@@ -49,6 +49,7 @@ class LandResult(TypedDict):
     state: str
     detail: str
     time: str
+    group_id: NotRequired[str]
 
 
 def default_state_dir() -> Path:
@@ -71,7 +72,7 @@ def results_path() -> Path:
 
 
 @contextmanager
-def landing(commits: Sequence[str], owners: Sequence[str] = ()) -> Generator[None]:
+def landing(commits: Sequence[str], owners: Sequence[str] = (), *, group_id: str = "") -> Generator[None]:
     """Record the commits of this land, and the "unit phase" that owns each, while the caller runs it."""
     identity = process_start(os.getpid())
     if not isinstance(identity, Started):
@@ -80,6 +81,8 @@ def landing(commits: Sequence[str], owners: Sequence[str] = ()) -> Generator[Non
     path = lands_dir() / f"{os.getpid()}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     record: LandRecord = {"pid": os.getpid(), "start": identity.start, "commits": list(commits), "owners": list(owners)}
+    if group_id:
+        record["group_id"] = group_id
     write_text_atomic(path, json.dumps(record) + "\n")
     try:
         yield
@@ -87,39 +90,24 @@ def landing(commits: Sequence[str], owners: Sequence[str] = ()) -> Generator[Non
         path.unlink(missing_ok=True)
 
 
-@dataclass(frozen=True)
-class NoLandRecord:
-    """The path has no valid land record."""
-
-
-def _read_land(path: Path) -> LandRecord | NoLandRecord:
+def _read_land(path: Path) -> LandRecord | None:
     try:
         parsed = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError, RecursionError):
-        return NoLandRecord()
+        return None
     if not isinstance(parsed, dict):
-        return NoLandRecord()
+        return None
     row = cast(dict[str, object], parsed)
     pid, start = row.get("pid"), row.get("start")
     commits, owners = row.get("commits"), row.get("owners", [])
     if (type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start
+            or not isinstance(row.get("group_id", ""), str)
             or not isinstance(commits, list) or not isinstance(owners, list)):
-        return NoLandRecord()
+        return None
     if (all(isinstance(commit, str) for commit in cast(list[object], commits))
             and all(isinstance(owner, str) for owner in cast(list[object], owners))):
         return cast(LandRecord, cast(object, row))
-    return NoLandRecord()
-
-
-def _land_records() -> Iterator[tuple[Path, LandRecord]]:
-    try:
-        paths = sorted(lands_dir().glob("*.json"))
-    except (OSError, RuntimeError, ValueError):
-        return
-    for path in paths:
-        record = _read_land(path)
-        if not isinstance(record, NoLandRecord):
-            yield path, record
+    return None
 
 
 @dataclass(frozen=True)
@@ -145,7 +133,7 @@ def natemerge_land(proc: Path, lineage: frozenset[process_lineage.ProcessIdentit
     folder = lands_dir()
     for ancestor in sorted(lineage, key=lambda item: (int(item.start_time), item.pid), reverse=True):
         record = _read_land(folder / f"{ancestor.pid}.json")
-        if isinstance(record, NoLandRecord) or (record["pid"], record["start"]) != (ancestor.pid, ancestor.start_time):
+        if record is None or (record["pid"], record["start"]) != (ancestor.pid, ancestor.start_time):
             continue
         values = environment_values(proc / str(ancestor.pid) / "environ", ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"))
         session = values.get("CLAUDE_CODE_SESSION_ID") or values.get("CODEX_THREAD_ID", "")
@@ -171,22 +159,37 @@ def current_natemerge_land() -> process_lineage.ProcessIdentity | NoNatemergeLan
     return NoNatemergeLand()
 
 
-def running_lands() -> dict[str, str]:
-    """Return the commits and owners of live lands. Remove the records of lands that ended."""
-    commits: dict[str, str] = {}
-    for path, record in _land_records():
+def running_land_records(*, clean: bool = False) -> tuple[LandRecord, ...]:
+    """Read records of the land processes that still run."""
+    records: list[LandRecord] = []
+    try:
+        paths = sorted(lands_dir().glob("*.json"))
+    except (OSError, RuntimeError, ValueError):
+        return ()
+    for path in paths:
+        record = _read_land(path)
+        if record is None:
+            continue
         owner = process_start(record["pid"])
         if owner == Started(record["start"]):
-            owners = record.get("owners", [])
-            commits.update((commit, owners[index] if index < len(owners) else "")
-                           for index, commit in enumerate(record["commits"]))
-        elif not isinstance(owner, Unreadable):
+            records.append(record)
+        elif clean and not isinstance(owner, Unreadable):
             path.unlink(missing_ok=True)
+    return tuple(records)
+
+
+def running_lands() -> dict[str, str]:
+    """Read the commits and owners of live lands. Remove the records of lands that ended."""
+    commits: dict[str, str] = {}
+    for record in running_land_records(clean=True):
+        owners = record.get("owners", [])
+        commits.update((commit, owners[index] if index < len(owners) else "")
+                       for index, commit in enumerate(record["commits"]))
     return commits
 
 
-def update_landing(commits: Sequence[str], owners: Sequence[str]) -> None:
-    """Replace the rows in the caller's active land record."""
+def update_landing(commits: Sequence[str], owners: Sequence[str], *, group_id: str = "") -> None:
+    """Save the resolved rows and group ID in the caller's active land record."""
     path = lands_dir() / f"{os.getpid()}.json"
     try:
         record = cast(LandRecord, json.loads(path.read_text(encoding="utf-8")))
@@ -194,6 +197,8 @@ def update_landing(commits: Sequence[str], owners: Sequence[str]) -> None:
         return
     record["commits"] = list(commits)
     record["owners"] = list(owners)
+    if group_id:
+        record["group_id"] = group_id
     write_text_atomic(path, json.dumps(record) + "\n")
 
 
@@ -203,11 +208,13 @@ def holds(running: Collection[str], commit: str) -> bool:
 
 
 def record_result(*, commit: str, production: str, unit: str, phase: str,
-                  landed: bool, step: str = "", state: str = "", detail: str = "") -> None:
+                  landed: bool, step: str = "", state: str = "", detail: str = "", group_id: str = "") -> None:
     """Add the result of one checkpoint land, and keep only the newest rows."""
     row: LandResult = {"commit": commit, "production": production, "unit": unit, "phase": phase, "landed": landed,
                        "step": step, "state": state, "detail": detail,
                        "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    if group_id:
+        row["group_id"] = group_id
     path = results_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path.with_name(path.name + ".lock")):
@@ -220,7 +227,7 @@ def record_result(*, commit: str, production: str, unit: str, phase: str,
 
 
 def last_results() -> dict[str, LandResult]:
-    """The newest result of each commit; a bad row is not a result."""
+    """Read the newest timed result for each commit. Use an untimed result as a fallback."""
     results: dict[str, LandResult] = {}
     try:
         lines = results_path().read_text(encoding="utf-8").splitlines()
@@ -229,11 +236,20 @@ def last_results() -> dict[str, LandResult]:
     for line in lines:
         try:
             row = cast(LandResult, json.loads(line))
-            commit = cast(object, row["commit"])
+            commit, time = cast(object, row["commit"]), cast(object, row["time"])
         except (ValueError, KeyError, TypeError):
             continue
-        if isinstance(commit, str) and commit:
-            results[commit] = row
+        if not isinstance(commit, str) or not commit:
+            continue
+        try:
+            _ = datetime.fromisoformat(time if isinstance(time, str) else "")
+        except ValueError:
+            if commit in results:
+                continue
+            row["time"] = ""
+        if not isinstance(cast(object, row.get("group_id", "")), str):
+            _ = row.pop("group_id")
+        results[commit] = row
     return results
 
 

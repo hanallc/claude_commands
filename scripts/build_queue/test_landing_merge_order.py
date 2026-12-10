@@ -140,6 +140,7 @@ class LandingMergeOrderTests(unittest.TestCase):
         def place_continuations(inputs: records.QueueInputs, _ordered: list[tuple[Path, records.RankedWaiter]],
                                 _configuration: gate.UsableAdmissionConfiguration,
                                 _keys: service.PlacementEvidenceKeys,
+                                _mac_busy_refusals: Mapping[str, float],
                                 _cloud_grants: Mapping[str, list[service.WaitingAdmission]], slots_used: int
                                 ) -> tuple[records.QueueInputs, set[str], int]:
             return replace(inputs, cargo_folders=folders), set(), slots_used

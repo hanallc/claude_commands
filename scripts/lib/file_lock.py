@@ -7,6 +7,7 @@ import stat
 import time
 from collections.abc import Collection, Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -18,6 +19,27 @@ PROC_LOCKS = "/proc/locks"
 PROC_LOCKS_READS = 3
 # The pause between tries of a lock with a time limit; flock has no timed wait.
 LOCK_RETRY_SECONDS = 0.05
+
+
+# The monotonic time at which a waiting exclusive() gives up; None waits with no limit.
+_wait_deadline: ContextVar[float | None] = ContextVar("file_lock_wait_deadline", default=None)
+
+
+class LockWaitExpired(TimeoutError):
+    """A lock holder kept the lock past the wait limit of this context."""
+
+
+@contextmanager
+def wait_limit(seconds: float) -> Generator[None]:
+    """Each waiting exclusive() in this context gives up after seconds from now and raises LockWaitExpired.
+
+    The limit applies only at the lock waits, so it never stops a write halfway. A new thread starts with no limit.
+    """
+    token = _wait_deadline.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _wait_deadline.reset(token)
 
 
 class LockResult(Enum):
@@ -82,9 +104,13 @@ def take_exclusive(path: Path) -> ExclusiveLock | Literal[LockResult.BUSY]:
 @contextmanager
 def exclusive(path: Path, *, wait: bool = True) -> Generator[LockResult]:
     """Release an acquired lock when the operation ends."""
+    deadline = _wait_deadline.get() if wait else None
     with path.open("a", encoding="utf-8") as stream:
         try:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            if deadline is None:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            else:
+                _wait_until(stream.fileno(), path, deadline)
         except BlockingIOError:
             if wait:
                 raise
@@ -94,6 +120,18 @@ def exclusive(path: Path, *, wait: bool = True) -> Generator[LockResult]:
             yield LockResult.ACQUIRED
         finally:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def _wait_until(descriptor: int, path: Path, deadline: float) -> None:
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LockWaitExpired(f"{path}: another holder kept the lock past the time limit") from None
+            time.sleep(min(LOCK_RETRY_SECONDS, remaining))
 
 
 @contextmanager

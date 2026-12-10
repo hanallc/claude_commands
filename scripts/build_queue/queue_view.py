@@ -271,13 +271,13 @@ def read_mac_builds() -> MacBuildReading:
 
 
 def mac_reading_status(reading: MacBuildReading, now: float) -> str:
-    """Replace old native rows with one short status and the reading age."""
+    """Return the status for a missing or old Mac reading."""
+    if reading.read_at == 0:
+        return "Mac not read yet"
     elapsed = max(0, now - reading.read_at)
     if not reading.error and elapsed <= 2 * mac_activity_refresh_seconds():
         return ""
-    # bob, 11-30 (List 913): the Mac reading row keeps this text; no approved image shows another one.
-    age_text = duration_text(elapsed) if reading.read_at else "unavailable"
-    return f"Mac reading is old · age {age_text}"
+    return f"Mac reading is old · age {duration_text(elapsed)}"
 
 
 def rustc_cpu_source() -> str:
