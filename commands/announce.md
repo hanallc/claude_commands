@@ -18,10 +18,12 @@ The second pass sends to workers that start during the first pass.
 It retries a worker only if the first send failed before submission.
 The report groups local sessions by role and gives one sent count for the other machine.
 It marks a worker reached on the second pass as `sent (started during the send)`.
-It counts workers that do not run on one gray line.
+One gray line counts sessions with no delivery route and workers the roster proves closed.
 The `Sessions not reached` line gives the reasons for missed sessions and unreachable machines.
+If staff cannot be read, delivery continues to sessions with verified routes.
+The report names the staff read failure and the command exits 1.
 The last line gives the total number of sessions reached.
-The command exits 0 when all selected running sessions receive the announcement.
+The command exits 0 when it reaches all selected running sessions and reports no staff read failures.
 The message footer names the recipient groups and asks them to keep the message within those groups.
 
 Put a role flag after `--all` to give a group its own version. Omit only the part that does not concern that group.

@@ -4458,7 +4458,7 @@ def _roster_worker_recipient(entry: roster.RosterEntry) -> SessionRecipient | Re
 
     status, _, pane_id = entry.status.partition("; pane ")
     if (entry.role != "worker" or roster.is_closed_worker(entry)
-            or status not in ("running", "working", "idle", "done")):
+            or status not in ("running", "working", "idle", "done", "unknown")):
         return RecipientLookupFailed(f"{entry.name}: the roster does not verify a running worker")
     if address := roster.native_session_address(entry):
         return ClaudeRecipient(address)
@@ -7862,6 +7862,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         review_text: str = "", skip_closed: bool = False,
                         batch_prompt: LegacyWorkerBatchPrompt | OrdinaryWorkerPrompt = OrdinaryWorkerPrompt.SEND,
                         acceptance: SendAcceptance = ORDINARY_SEND_ACCEPTANCE,
+                        announcement: bool = False,
                         ) -> Result | WorkerResultHolderRelay | WorkerResultSubmitted:
     """Deliver to a proved pane or retain the message through its holder."""
     from scripts.herdr import worker_panes
@@ -7892,6 +7893,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
             transcript: WorkerResultTranscript | UnverifiedWorkerResultTranscript = (
                 UnverifiedWorkerResultTranscript.UNAVAILABLE)
             ordinary_states = (herdr.AgentStatus.WORKING, herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
+            # The prompt still checks the worker's native identity when the status is unknown.
+            open_with_unknown_status = announcement and state.status is herdr.AgentStatus.UNKNOWN
 
             def check_readiness() -> None:
                 try:
@@ -7920,9 +7923,10 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                 attempting_input = True
 
             def check_message_status() -> None:
-                status = prompt_client.readiness(state.pane)["agent_status"]
-                if status not in ordinary_states:
-                    raise herdr_types.HerdrFailure(f"worker is {status.value}")
+                if not open_with_unknown_status:
+                    status = prompt_client.readiness(state.pane)["agent_status"]
+                    if status not in ordinary_states:
+                        raise herdr_types.HerdrFailure(f"worker is {status.value}")
                 if isinstance(acceptance, StaffTransportAcceptance):
                     acceptance.start()
 
@@ -7935,7 +7939,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                 on_submission = result_submission
             else:
                 wait_for_idle = False
-                can_prompt = state.status in ordinary_states
+                can_prompt = state.status in ordinary_states or open_with_unknown_status
                 on_submission = submission
 
             if can_prompt:
@@ -9644,7 +9648,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             result = deliver_worker_text(route.row, membership, agent_text(message),
                                          sender=message.sender, timeout=options.timeout, selection=options.selection,
                                          skip_closed=options.skip_closed, batch_prompt=batch_prompt,
-                                         acceptance=message.acceptance)
+                                         acceptance=message.acceptance, announcement=announcement)
             assert isinstance(result, Result)
         else:
             claude_started = time.monotonic()

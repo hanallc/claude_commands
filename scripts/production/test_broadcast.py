@@ -1427,11 +1427,18 @@ class BroadcastTests(unittest.TestCase):
             self.assertEqual(self.sends() + self.peer_sends(), [])
 
     def test_of_refuses_before_delivery_when_the_peer_cannot_prove_director_uniqueness(self) -> None:
-        result, output, errors = self.run_main("--of", "trunk", "--workers", "finish", here=False, SSH_FAIL="1")
-        self.assertEqual(result, 1, output + errors)
-        self.assertEqual(self.sends() + self.peer_sends(), [])
-        self.assertEqual(len([line for line in output.splitlines() if "NOT sent" in line]), 1)
-        self.assertTrue(all("roster.py" in call[-1] for call in self.ssh_calls()))
+        runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "hana", staff.StaffRoot(),
+                                current_session=staff.StaffId("id-hana"))
+        unit = staff.StaffRow(staff.StaffId("local-unit"), "unit", "trunk", staff.ReportsTo(runner.id),
+                              current_session=staff.StaffId("id-trunk"))
+        for scope, target, group in (("--of", "trunk", "--workers"), ("--production", "hana", "--units")):
+            with (self.subTest(scope=scope), patch.object(staff, "initial_snapshot",
+                                                         return_value=staff.StaffSnapshot((runner, unit)))):
+                result, output, errors = self.run_main(scope, target, group, "finish", here=False, SSH_FAIL="1")
+                self.assertEqual(result, 1, output + errors)
+                self.assertEqual(self.sends() + self.peer_sends(), [])
+                self.assertEqual(len([line for line in output.splitlines() if "NOT sent" in line]), 1)
+                self.assertTrue(all("roster.py" in call[-1] for call in self.ssh_calls()))
 
         for scope, target, here, local_problems, peer_problems in (
             ("--production", "hana", False, ["Claude session records: cannot list /local/sessions"], []),
@@ -1483,7 +1490,7 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual([command[1] for command in self.peer_sends()], ["session:peer-fps"])
         self.assertEqual(sum("roster.py" in call[-1] for call in self.ssh_calls()), 2)
 
-    def test_production_keeps_local_delivery_when_the_peer_is_not_reached(self) -> None:
+    def test_production_announcement_keeps_local_delivery_when_the_peer_is_not_reached(self) -> None:
         runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "hana", staff.StaffRoot(),
                                 current_session=staff.StaffId("id-hana"))
         local = staff.StaffRow(staff.StaffId("local-unit"), "unit", "trunk", staff.ReportsTo(runner.id),
@@ -1493,16 +1500,16 @@ class BroadcastTests(unittest.TestCase):
                               ownership=staff.RecordedOwnership(1, "claude", "mac"))
         reason = "ssh: connection refused"
         for units, failure in (
-            ((local, peer), f"mac: fps [session:peer-fps] - NOT sent: {reason}"),
-            ((local,), f"mac: NOT sent: {reason}"),
+            ((local, peer), f"mac: fps [session:peer-fps] ({reason})"),
+            ((local,), f"mac ({reason})"),
         ):
             with self.subTest(failure=failure), patch.object(
                     staff, "initial_snapshot", return_value=staff.StaffSnapshot((runner, *units))):
-                result, output, errors = self.run_main("--production", "hana", "--units", "rule",
+                result, output, errors = self.run_main("--announcement", "--production", "hana", "--units", "rule",
                                                        here=False, SSH_FAIL="1")
                 self.assertEqual(result, 1, output + errors)
-                self.assertIn("show · trunk · unit director [session:id-trunk] - sent", output.splitlines())
-                self.assertEqual([line for line in output.splitlines() if "NOT sent" in line], [failure])
+                self.assertIn("  trunk - sent", output.splitlines())
+                self.assertIn(broadcast.NOT_REACHED_SUMMARY + failure, output.splitlines())
                 self.assertIn(f"broadcast: roster: mac: not reached: {reason}", errors.splitlines())
         self.assertEqual([command[1] for command in self.sends()], ["session:id-trunk"] * 2)
         self.assertEqual(self.peer_sends(), [])
@@ -1522,13 +1529,12 @@ class BroadcastTests(unittest.TestCase):
         self.rows[1] = replace(self.rows[1], showrunner=roster.ProductionWithoutRunningShowrunner("hana"))
         reason = "ssh: connection refused"
         with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((runner, local, peer))):
-            result, output, errors = self.run_main("--production", "session:id-hana", "--units", "rule",
+            result, output, errors = self.run_main("--announcement", "--production", "session:id-hana", "--units", "rule",
                                                    here=False, SSH_FAIL="1")
         self.assertEqual(result, 1, output + errors)
         self.assertEqual([command[1] for command in self.sends()], ["session:id-trunk"], output + errors)
         self.assertEqual(self.peer_sends(), [])
-        self.assertEqual([line for line in output.splitlines() if "NOT sent" in line],
-                         [f"mac: fps [session:peer-fps] - NOT sent: {reason}"])
+        self.assertIn(f"{broadcast.NOT_REACHED_SUMMARY}mac: fps [session:peer-fps] ({reason})", output.splitlines())
         self.assertEqual(errors, f"broadcast: roster: mac: not reached: {reason}\n")
 
     def test_production_keeps_local_delivery_when_only_the_peer_cannot_read_staff(self) -> None:
@@ -1737,6 +1743,17 @@ class BroadcastTests(unittest.TestCase):
         for row in (stopped, blind, *uncertain, waiting, held, reviewer):
             self.assertNotIn(row.name, output)
 
+    def test_announcement_attempts_an_open_worker_when_agent_status_is_unknown(self) -> None:
+        open_worker = replace(entry("open", "worker:run/open", role="worker"), status="unknown; pane w1:p1")
+        closed = replace(entry("closed", "worker:run/closed", role="worker"),
+                         status="closed", worker_closure=roster.WorkerClosure.CONFIRMED)
+        self.rows = [open_worker, closed]
+        code, output, errors = self.run_main("--announcement", "--workers", "Update")
+        self.assertEqual((code, errors), (0, ""), output)
+        self.assertEqual(list(self.sent_texts()), ["worker:run/open"])
+        self.assertEqual(output.splitlines(), ["Workers", "  open - sent", "1 session not sent (no error)",
+                                              "Sent to 1 sessions."])
+
     def test_announcement_reports_running_sessions_without_a_route(self) -> None:
         panes = [replace(entry("", "", kind="codex"), pane=HerdrPlace("fixture", pane),
                          reach=roster.CannotReceiveMessages("interactive Codex in a herdr pane"))
@@ -1757,8 +1774,9 @@ class BroadcastTests(unittest.TestCase):
         code, output, errors = self.run_main("--announcement", "--all", "Update",
                                              STAFF_FILE=self.producer_staff_file({"producer": producer_session}))
         self.assertEqual((code, errors), (1, ""), output)
-        self.assertEqual(self.sends(), [])
-        self.assertIn("4 sessions not sent (no error)", output.splitlines())
+        self.assertEqual(list(self.sent_texts()), ["codex:unnamed"])
+        self.assertIn("  codex:unnamed - sent", output.splitlines())
+        self.assertIn("3 sessions not sent (no error)", output.splitlines())
         for pane in ("w1:p3", "w1:p4"):
             self.assertNotIn(pane, output)
         for row in (*owners, *named_roles):
@@ -1797,31 +1815,32 @@ class BroadcastTests(unittest.TestCase):
                   patch.object(staff, "local_snapshot", return_value=retained),
                   patch.object(self, "fixture_roster", wraps=self.fixture_roster) as roster_read):
                 code, output, errors = self.run_main("--announcement", flag, "Update", here=False)
-                self.assertEqual(code, 0, output + errors)
+                self.assertEqual(code, 1, output + errors)
                 read.assert_called_once_with()
                 self.assertIs(cast(object, roster_read.call_args.kwargs["membership"]), retained)
                 self.assertEqual(errors, "broadcast: roster: staff membership: unreadable staff\n")
-                self.assertNotIn("Sessions not reached", output)
+                self.assertIn("Sessions not reached - fixture (staff membership: unreadable staff)", output.splitlines())
                 self.assertEqual(output.splitlines()[-1], "Sent to 2 sessions.")
         self.assertEqual(set(self.sent_texts()), {"session:id-hana", "session:id-trunk"})
         self.assertCountEqual([command[1] for command in self.peer_sends()],
                               ["session:peer-runner", "session:peer-director"])
 
     def test_announcement_all_reports_local_roster_failure_and_keeps_peer_deliveries(self) -> None:
-        self.rows = [entry("local", "session:local"), self.rows[1]]
+        self.rows = [entry("local", "session:local"), entry("", "codex:local-thread", kind="codex"), self.rows[1]]
         self.refreshed_rows = [entry("late", "worker:run/late", role="worker")]
         self.peer_rows = [replace(entry(name, f"session:{name}"), machine="mac") for name in ("peer-a", "peer-b")]
         with (patch.object(staff, "initial_snapshot", side_effect=staff.StaffUnreadable("unreadable staff")),
               patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("unreadable local staff"))):
-            for here, sent, extra in ((True, 2, ()), (False, 4, ("--producers", "Producer update"))):
+            for here, sent, extra in ((True, 3, ()), (False, 5, ("--producers", "Producer update"))):
                 with self.subTest(here=here):
                     code, output, errors = self.run_main("--announcement", "--all", "Update", *extra, here=here)
-                    self.assertEqual(code, int(bool(extra)), output + errors)
-                    self.assertNotIn("Sessions not reached", output)
+                    self.assertEqual(code, 1, output + errors)
+                    self.assertIn("Sessions not reached - fixture (staff membership: unreadable staff)", output.splitlines())
                     self.assertEqual(output.splitlines()[-1], f"Sent to {sent} sessions.")
                     self.assertEqual("producers - NOT sent: staff membership: unreadable staff" in output, bool(extra))
                     self.assertIn("broadcast: roster: staff membership: unreadable staff", errors.splitlines())
-        self.assertCountEqual([command[1] for command in self.sends()], ["session:local", "worker:run/late"] * 2)
+        self.assertCountEqual([command[1] for command in self.sends()],
+                              ["session:local", "codex:local-thread", "worker:run/late"] * 2)
         self.assertCountEqual([command[1] for command in self.peer_sends()], ["session:peer-a", "session:peer-b"])
 
     def test_announcement_uses_roster_roles_when_both_staff_reads_fail(self) -> None:
@@ -1834,14 +1853,14 @@ class BroadcastTests(unittest.TestCase):
                 with self.subTest(flag=flag):
                     self.rows = [unknown, known]
                     code, output, errors = self.run_main("--announcement", flag, "Update")
-                    self.assertEqual(code, 0, output + errors)
+                    self.assertEqual(code, 1, output + errors)
                     self.assertIn("Sent to 1 sessions.", output.splitlines())
 
                     self.rows = [unknown]
                     code, output, errors = self.run_main("--announcement", flag, "Update")
                     self.assertEqual(code, 1, output + errors)
                     reason = "the roster cannot identify recipients while staff membership is unreadable"
-                    self.assertIn(f"Sessions not reached - {group} ({reason})", output.splitlines())
+                    self.assertIn(f"{group} ({reason})", output)
                     self.assertIn("Sent to 0 sessions.", output.splitlines())
         self.assertEqual(set(self.sent_texts()), {"session:id-hana", "session:id-trunk"})
 
@@ -1864,9 +1883,9 @@ class BroadcastTests(unittest.TestCase):
         with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(())):
             code, output, errors = self.run_main("--announcement", "--all", "Update", here=False,
                                                  STAFF_FILE=str(staff_file))
-        self.assertEqual(code, 0, output + errors)
+        self.assertEqual(code, 1, output + errors)
         self.assertIn("mac: broadcast: roster: staff membership: ", errors)
-        self.assertNotIn("Sessions not reached", output)
+        self.assertIn("Sessions not reached - mac (staff membership: ", output)
         self.assertEqual(output.splitlines()[-1], "Sent to 2 sessions.")
         self.assertEqual([command[1] for command in self.sends()], ["session:local"])
         self.assertEqual([command[1] for command in self.peer_sends()], ["session:peer"])
@@ -1905,6 +1924,21 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual((code, errors), (0, ""), output)
         self.assertEqual([command[1] for command in self.sends()], ["worker:run/resumed", "worker:run/resumed"])
         self.assertEqual(output.splitlines(), ["Workers", "  resumed - sent (started during the send)", "Sent to 1 sessions."])
+
+    def test_announcement_counts_a_worker_proved_closed_after_a_failed_send(self) -> None:
+        address = "worker:run/closed"
+        worker = entry("closed", address, role="worker")
+        self.rows = [worker]
+        self.refreshed_rows = [replace(worker, status="closed", worker_closure=roster.WorkerClosure.CONFIRMED,
+                                       reach=roster.CannotReceiveMessages("closed"))]
+        code, output, errors = self.run_main("--announcement", "--workers", "Update", FAIL_FIRST_FOR=address)
+        self.assertEqual((code, errors), (0, ""), output)
+        self.assertEqual([command[1] for command in self.sends()], [address])
+        self.assertEqual(output.splitlines(), ["1 session not sent (no error)", "Sent to 0 sessions."])
+        code, output, errors = self.run_main("--announcement", "--workers", "Update", UNCONFIRMED_WORKER=address)
+        self.assertEqual((code, errors), (1, ""), output)
+        self.assertIn("Sessions not reached - closed (failed: worker message delivery unconfirmed:", output)
+        self.assertEqual([command[1] for command in self.sends()], [address, address])
 
     def test_announcement_refresh_sends_to_same_named_workers_in_other_units(self) -> None:
         first = entry("impl", "worker:first/impl", role="worker", director=roster.UnderDirector("first", "", ""))
@@ -1946,6 +1980,17 @@ class BroadcastTests(unittest.TestCase):
         self.assertCountEqual([command[1] for command in self.peer_sends()],
                               ["session:remote", "worker:run/late-remote"])
 
+    def test_announcement_reports_a_staff_failure_on_the_second_read(self) -> None:
+        self.rows = [entry("local", "session:local")]
+        self.refreshed_rows = [entry("late", "worker:run/late", role="worker")]
+        membership = staff.StaffSnapshot(())
+        with (patch.object(staff, "initial_snapshot", side_effect=[membership, staff.StaffUnreadable("refresh failed")]),
+              patch.object(staff, "local_snapshot", return_value=membership)):
+            code, output, errors = self.run_main("--announcement", "--all", "Update")
+        self.assertEqual(code, 1, output + errors)
+        self.assertIn("Sessions not reached - fixture (staff membership: refresh failed)", output.splitlines())
+        self.assertEqual(set(self.sent_texts()), {"session:local", "worker:run/late"})
+
     def test_announcement_reports_only_the_running_worker_whose_send_fails(self) -> None:
         worker = entry("running", "worker:run/running", role="worker")
         stopped = replace(entry("stopped", "worker:run/stopped", role="worker"), status="stopped",
@@ -1972,13 +2017,15 @@ class BroadcastTests(unittest.TestCase):
                 result, output, errors = self.run_main(*flags, "--all", "all")
                 self.assertEqual((result, errors), (expected_exit, ""), output)
                 if flags:
-                    self.assertIn("2 sessions not sent (no error)", output)
-                    self.assertNotIn("owned", output)
-                    self.assertIn("Claude - not reached: no messaging socket", output)
-                    self.assertIn("Claude (no messaging socket)", output)
+                    self.assertEqual(output.splitlines(), [
+                        "Sessions", "  Claude - not reached: no messaging socket", "2 sessions not sent (no error)",
+                        "Sessions not reached - Claude (no messaging socket)", "Sent to 0 sessions.",
+                    ])
                 else:
-                    self.assertEqual(len(output.splitlines()[:-2]), 1)
-                    self.assertIn("Claude cannot take messages (no messaging socket); wait for it to open its messaging socket, then read the roster again and send again\n", output)
+                    self.assertEqual(output.splitlines()[:-2], [
+                        "session:socketless - no live session: send.py: Claude cannot take messages (no messaging socket);"
+                        + " wait for it to open its messaging socket, then read the roster again and send again",
+                    ])
                 self.assertEqual(self.sends(), [])
 
     def test_a_recipient_disappearing_after_roster_read_is_never_looked_up_on_peer(self) -> None:

@@ -319,6 +319,9 @@ It disables MCP, slash commands, and settings sources and removes inherited `CLA
 For a unit, showrunner, producer, or worker, the relay reads the sender's staff role and the current role map.
 The relay uses the workers account while its Claude route is active.
 The relay uses the existing caller account selection when the role has no account or the sender has no staff role.
+An announcement relay uses the staff snapshot from the send.
+If staff cannot be read, a Claude announcement relay uses the caller account selection.
+A verified Codex worker can receive the announcement through its native thread.
 If a staff sender falls back to the default home, the relay checks credit for the numbered account that matches its login.
 An account refusal returns `REFUSED` before the relay starts and creates no queue entry.
 The queue saves the sender's fixed staff ID when it identifies a staff role.
@@ -585,8 +588,9 @@ broadcast.py [--here] [--announcement] --from NAME (--all TEXT | --producers TEX
 The group type stays separate from the roster's `Role` because flags overlap.
 An ordinary broadcast omits workers whose reach is `CannotReceiveMessages`.
 An announcement selects running sessions.
-It omits workers whose roster shows that they do not run.
-It reports a running session without a delivery route as `not reached`.
+It attempts a verified route even if the worker status or Codex session name is unknown.
+It counts sessions with no route and workers the roster proves closed on the gray line.
+It reports unavailable producers, showrunners and unit directors as `not reached`.
 The same filter applies to delivery and empty-group checks.
 The roster keeps these rows for direct sends and other readers.
 
@@ -612,7 +616,9 @@ The roster keeps these rows for direct sends and other readers.
 - For an announcement to a group that includes workers, each machine reads its roster again after its first send pass.
   It sends to selected workers that start during the first pass.
   It retries a worker only when the first send failed before submission.
+  If the second read proves the worker closed after a failure before submission, the gray count includes the worker.
   Each read prints roster problems as diagnostics and uses the rows it can read.
+  A failed staff read appears in the announcement report and causes exit 1.
   A message that `send.py` forwards to a worker's director counts as delivered.
   A Mac worker can miss the announcement if it starts after the Mac refresh while the first local pass is still sending.
   Recorded test recipients keep their staff identity for delivery and retry.
@@ -626,6 +632,8 @@ The roster keeps these rows for direct sends and other readers.
   A staff read failure stops delivery on the affected machine.
   The report names each missed unit that the roster or staff record identifies.
   The other machine delivers when it can identify the production and match unit directors to their staff parent.
+  An ordinary production broadcast sends nothing if the peer roster is unreachable.
+  A production announcement can deliver locally if it can verify the production and its local unit directors.
   Other roster problems stop the command before delivery. The command reports the first problem and exits 1.
   Roster warnings permit delivery.
   A scope without a later `--units` exits 2 with the usage line.
@@ -644,10 +652,10 @@ The roster keeps these rows for direct sends and other readers.
   An announcement reports each failed delivery to a running session as `not reached`.
   The `Sessions not reached - ` line lists those sessions and unreachable machines.
   The report also lists the other machine's `kept`, `held` and `skipped` results.
-  The line `Not running, not sent: N workers (no error)` counts only workers that do not run on both machines.
+  The line `N sessions not sent (no error)` includes the gray count from both machines.
   The terminal displays the count in gray when it supports color.
   An empty group prints `<group> - none on this machine` on each machine.
-  A failed staff read reports `producers - NOT sent` only when the command selects `--producers`.
+  If the command selects `--producers`, a failed staff read also reports `producers - NOT sent`.
   An ordinary report ends with `<N> sent in <S> s` and the message footer.
   An announcement report ends with `Sent to N sessions.`.
   The command exits 1 on `NOT sent` or `not reached`. It exits 2 on a usage error and 0 on success.

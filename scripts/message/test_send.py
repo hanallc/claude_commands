@@ -15926,6 +15926,23 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertEqual(prompt[2], pane)
         self.assertIn("Read the report.", prompt[3])
 
+    def test_announcement_reaches_an_open_worker_with_unknown_agent_status(self) -> None:
+        worker, pane, observed = self.live_codex_worker()
+        self.fixture.world.locations[pane]["agent_status"] = "unknown"
+        unknown = replace(observed.entries[0], status=f"unknown; pane {pane}")
+        address = f"worker:{self.fixture.parent.name}/{worker.name}"
+        for staff_unreadable in (False, True):
+            with self.subTest(staff_unreadable=staff_unreadable), ExitStack() as fixture:
+                _ = fixture.enter_context(mock.patch.object(roster, "roster", return_value=roster.Roster([unknown], [])))
+                if staff_unreadable:
+                    for reader in ("snapshot", "local_snapshot"):
+                        _ = fixture.enter_context(mock.patch.object(staff, reader, side_effect=staff.StaffUnreadable("unreadable staff")))
+                    _ = fixture.enter_context(redirect_stderr(io.StringIO()))
+                result = self.deliver(address, "Read the report.", "--announcement")
+                self.assertEqual(result.outcome, "sent", result.detail)
+        prompts = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
+        self.assertEqual([command[2] for command in prompts], [pane, pane])
+
     def test_skip_closed_at_pane_recheck_keeps_default_holder_forward(self) -> None:
         from scripts.herdr import worker_panes
 
