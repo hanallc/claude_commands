@@ -4296,7 +4296,7 @@ def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = W
                 if pane != "-":
                     item["pane"] = pane
             if _waiting_on_done(row, detached, record):
-                item["waiting_on"] = "transcript verification"
+                item["waiting_on"] = "worker DONE"
             elif parked or not as_json:
                 item["waiting_on"] = _waiting_on(row, detached)
             listing.append(item)
@@ -4368,7 +4368,7 @@ def list_workers(parent: StaffId, record: staff.StaffSnapshot, *, as_json: bool 
                 fields["list_activity"] = (dispatch.role if isinstance(dispatch, progress_history.RecordedDispatch)
                                            and dispatch.status in ("active", "refused") else fields["role"])
             if _waiting_on_done(state.row, detached, record):
-                fields["waiting_on"] = "transcript verification"
+                fields["waiting_on"] = "worker DONE"
             elif parked or not as_json:
                 fields["waiting_on"] = _waiting_on(state.row, detached)
             listing.append(fields)
