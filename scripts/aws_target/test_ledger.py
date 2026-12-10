@@ -1761,6 +1761,27 @@ class LedgerTests(CostFixture):
                 local_request = ledger.GateReservation('local-next', local_now, local_now + 60, Decimal('.1'), Decimal(0))
                 self.assertEqual(local_book.reserve_gate(self.settings, local_request), ledger.GateCapReached(reason))
 
+    def test_late_bill_refuses_an_open_booking_at_the_monthly_cap(self) -> None:
+        midnight = self.start + 86400
+        now = midnight + 120
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.costs({'daily_limit_usd': '30', 'monthly_limit_usd': '5'})
+        self.text_setting('accounting_zone', 'UTC')
+        booking = ledger.GateReservation('open', midnight - 60, now + 3600, Decimal('.25'), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        ended = replace(booking, attempt='ended', at=self.start, expires=midnight,
+                        state=ledger.GateTerminated(midnight, 'i-fixture'), usd_per_hour=Decimal('.01'))
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((booking, ended))
+
+        self.assertEqual(self.book.recheck_gate_booking(self.settings, booking.attempt, now), '')
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', now, self.start, midnight,
+            Decimal(10), Decimal(0), Decimal(0), (
+                ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', Decimal(10), Decimal(24)),)))
+
+        self.assertEqual(self.book.recheck_gate_booking(self.settings, booking.attempt, now), 'monthly_limit')
+
     def test_price_refresh_uses_the_configured_interval_across_restart(self) -> None:
         calls: list[int] = []
 
