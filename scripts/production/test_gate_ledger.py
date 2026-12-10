@@ -676,7 +676,7 @@ class MergeGateLedgerTests(MergeGateFixture):
             state = self.state / case / "nightly-red"
             environment = {**self.environment, "GATE_STATE_DIR": str(state.parent)}
             args = gate.GateArguments(merge_branch="trial-branch" if case == "other branch" else "main",
-                                      types_only=True, prepared_copy=True)
+                                      types_only=True, prepared_copy=True, nightly_report=True)
             with (self.subTest(case=case), mock.patch.dict(os.environ, environment),
                   isolated_staff_file(state.parent / "staff.json", {}),
                   mock.patch.object(named_machines, "in_service", return_value=case != "trial"),
@@ -695,7 +695,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                 if case == "legacy":
                     state.mkdir(parents=True)
                     gate.save_nightly_red(state, gate.NightlyRedResult("legacy", "main", "trial-tree",
-                        (now - timedelta(days=1)).isoformat(), ("types/basedpyright",), "failed", "not part of this check",
+                        (now - timedelta(days=1)).isoformat(), ("types/basedpyright",), "failed", "passed",
                         delivery=gate.LegacyNightlyPushIneligible()))
                 else:
                     run = gate.GateRun((passed if case == "success" else failed,), 0, 0)
