@@ -298,6 +298,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/build_hold/build_hold.py` | read | snapshot, initial_snapshot, by_id, by_member_reference; holder keys are fixed staff ids, and the current name, session and message address come from the row |
 | `scripts/build_hold/owning_session.py` | read | local_snapshot, OpenRun; `run_resolution` matches the run folder to a row's open run and takes its current session |
 | `scripts/buildlog/mac_idle_test_support.py` | read | snapshot |
+| `scripts/buildlog/memory_stop.py` | read | Duty; an agent pane stop with no session goes to the unrouted-alerts holder through duty_alert.recipient |
 | `scripts/buildlog/vault_pull.py` | read | snapshot, showrunner_rows, StaffRoot, LiveDoc; a vault stop goes to the root showrunner whose production document is in this repository |
 | `scripts/copies/copies.py` | read | local_snapshot, caller_identity; current owner names by row id |
 | `scripts/build_queue/build_queue.py` | read | caller_identity |
