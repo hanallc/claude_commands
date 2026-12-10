@@ -518,7 +518,7 @@ class CopyOrderTests(unittest.TestCase):
         environment = self.verify_run_environment(tools)
         _ = (Path(environment["CONF_DIR"]) / "build_targets.conf").write_text(
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev=on\n"
-            + f"lanes.natedev.{tools.root.name.lower()}=unlimited\n"
+            + f"lanes.natedev.{tools.root.name.lower()}=99\n"
             + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         tip = copies.commit_at(self.source, "HEAD")
         manifest = self.source / "Cargo.toml"
@@ -964,7 +964,8 @@ placement_once
             "CONF_DIR", "SESSION_TEMP_ROOT", "SESSION_FORMER_ROOT",
             "SCRATCH_ROOT", "SCRATCH_COPIES_ROOT", "SCRATCH_HOLDS", "STAFF_FILE")},
             "ADMISSION_SOCKET": str(self.queue.socket_path), "UNIT_RUN_DIR": "", "UNIT_SESSION_DIR": "",
-            "LINT_SKIP_SWEEP": "1", "BUILD_TARGETS_POLL_S": "5"}
+            "LINT_SKIP_SWEEP": "1", "BUILD_TARGETS_POLL_S": "5",
+            "BUILDLOG_ITEM": "L2467", "BUILDLOG_ITEM_SOURCE": "STANDING"}
         _ = shutil.copy2(tools.root / "build_targets.conf", Path(environment["CONF_DIR"]) / "build_targets.conf")
         _ = shutil.copy2(tools.root / "mac settings.conf", Path(environment["CONF_DIR"]) / "mac settings.conf")
         def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:

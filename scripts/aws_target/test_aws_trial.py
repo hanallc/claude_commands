@@ -4,10 +4,12 @@ from __future__ import annotations
 from scripts.lib.checkout_test_support import copy_startup, copy_test_runner
 
 from collections.abc import Callable, Generator, Sequence
+import base64
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from decimal import Decimal
 from io import StringIO
+import gzip
 import json
 import multiprocessing
 from multiprocessing.connection import Connection
@@ -25,7 +27,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
-from typing import Literal, cast, final, override
+from typing import BinaryIO, Literal, cast, final, override
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -69,8 +71,17 @@ def write_guest_config(root: Path, *, slow_test_s: float = 1.0) -> None:
 
 def boot_session(script: str) -> str:
     """Return the root session that the boot script runs in the tool shell."""
+    _, script = unpack_boot_script(script)
     words = shlex.split(script[script.index("nix --extra-experimental-features 'nix-command flakes' shell"):])
     return words[words.index('-ec') + 1]
+
+
+def unpack_boot_script(script: str) -> tuple[str, str]:
+    marker = "<<'GATE_BOOT'\n"
+    if marker not in script:
+        return '', script
+    packed = script.split(marker, 1)[1].splitlines()[0]
+    return packed, gzip.decompress(base64.b64decode(packed)).decode()
 
 
 @final
@@ -269,8 +280,9 @@ class GuestTests(unittest.TestCase):
             real_run = subprocess.run
             def transport(arguments: Sequence[str], **options: object
                           ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
-                if arguments[0] == 'awk':
-                    return real_run(arguments, input=cast(bytes, options['input']), stdout=subprocess.PIPE, check=True)
+                if arguments[0] == 'perl':
+                    return real_run(arguments, input=cast(bytes, options['input']),
+                                    stdout=cast(int | BinaryIO, options['stdout']), check=True)
                 if arguments[0] == 'curl':
                     self.assertIn(arguments[arguments.index('--max-time') + 1], ('30', '60'))
                     configuration = Path(arguments[arguments.index('--config') + 1])
@@ -279,7 +291,8 @@ class GuestTests(unittest.TestCase):
                         content = json.dumps(timings).encode() if url == links['module_seconds'] else b'fixture bundle'
                         _ = Path(arguments[arguments.index('-o') + 1]).write_bytes(content)
                     else:
-                        uploads[url] = cast(bytes, options['input'])
+                        source = cast(BinaryIO | None, options.get('stdin'))
+                        uploads[url] = source.read() if source is not None else cast(bytes, options['input'])
                     return subprocess.CompletedProcess(arguments, 0, b'200')
                 return subprocess.CompletedProcess(arguments, 0, 'version', '')
             code = trial.GUEST.replace("'/proc/meminfo'", repr(str(root / 'meminfo'))).replace("'/var/lib/gate-trial'", repr(str(root)))
@@ -427,6 +440,7 @@ class PairedTrialTests(CostFixture):
                          'scripts/lib/copy_record.py',
                          'scripts/lib/proc_text.py', 'scripts/lib/process_group.py',
                          'scripts/production/gate_modules.py', 'scripts/production/gate_routes.py',
+                         'scripts/production/hold_words.py',
                          'scripts/test_times/gate_record.py'):
             path = self.repo / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -1139,7 +1153,10 @@ import json, pathlib, sys
 config = pathlib.Path(sys.argv[sys.argv.index('--config') + 1])
 name = json.loads(config.read_text().partition('= ')[2])
 root = pathlib.Path({str(box)!r})
-if '--data-binary' in sys.argv:
+if '--upload-file' in sys.argv:
+    source = pathlib.Path(sys.argv[sys.argv.index('--upload-file') + 1])
+    (root / ('uploaded-' + name)).write_bytes(source.read_bytes())
+elif '--data-binary' in sys.argv:
     (root / ('uploaded-' + name)).write_bytes(sys.stdin.buffer.read())
 else:
     source = root / name

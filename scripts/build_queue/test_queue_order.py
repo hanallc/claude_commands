@@ -11,6 +11,7 @@ from typing import cast, override
 import unittest
 from unittest.mock import patch
 
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records, execution_identity, head_stall, placement, queue_snapshot
 from scripts.build_queue.admission_service import QueueHeadAnchor, QueuePin, QueueRowAnchor
@@ -1860,13 +1861,14 @@ class QueueMoveTests(unittest.TestCase):
             directory = build_hold.holder_directory()
             self.assertEqual(directory, fixture.root / "holders")
             holder = build_hold.HolderIdentity("landing", "landing")
-            reason = records.HomeHeld("landing", "the landing queue")
+            words = fixture_hold_words()
+            reason = records.HomeHeld("landing", "the landing queue", words=words)
             first, second = [replace(fixture.service_request(), argv=("cargo", "nextest", "run"))
                              for _ in range(2)]
             with land_runs.landing([commit]):
                 self.assertIn(commit, land_runs.running_lands())
                 _ = build_hold.write_hold(directory, holder, reason.purpose, build_hold.NoReleaseEta(),
-                                          datetime.fromtimestamp(fixture.clock.now(), UTC))
+                                          datetime.fromtimestamp(fixture.clock.now(), UTC), words=words)
                 for request in (first, second):
                     reply, = fixture.server.handle_request(request)
                     assert isinstance(reply, wire.Wait)

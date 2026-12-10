@@ -409,7 +409,7 @@ class FooterCountsTests(unittest.TestCase):
         source = configuration / "change_review.conf"
         _ = source.write_text(f"lists_directory={self.root}\nreview_links_directory={self.root / 'links'}\n")
         root_configuration = configuration / "review_links.conf"
-        _ = root_configuration.write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = root_configuration.write_text("unrouted_alert_recipient=unrouted-alerts\npage_typing_quiet_seconds=2\n")
         with mock.patch.dict(os.environ, {"CONF_DIR": str(configuration)}):
             paths = footer_counts.routing_sources(staff.snapshot())
         self.assertIn(source, paths)
@@ -426,7 +426,7 @@ class FooterCountsTests(unittest.TestCase):
         config.mkdir()
         source = Path(__file__).resolve().parents[2] / "config/change_review.conf"
         _ = copy_config_file_fixture(source, config / "change_review.conf")
-        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=unrouted-alerts\npage_typing_quiet_seconds=2\n")
         _ = write_config_fixture(config / "user_zone.conf")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         listing = self.root / "change-review - top.md"
@@ -481,12 +481,13 @@ class FooterCountsTests(unittest.TestCase):
         doc = self.root / "top-production.md"
         own_list = self.root / "change-review - top.md"
         _ = doc.write_text(f"# Top\n- **Change review:** `{own_list}`\n")
-        _ = fixture_member("showrunner", name="top", doc=staff.LiveDoc(remote.local_machine(), doc))
+        top = fixture_member("showrunner", name="top", doc=staff.LiveDoc(remote.local_machine(), doc))
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, top.id)
         self.tree = {"top": doc}
         config = self.root / "config"
         config.mkdir()
         _ = (config / "review_links.conf").write_text(
-            "unrouted_alert_recipient=top\nchanges_first_root=top\npage_typing_quiet_seconds=2\n")
+            "unrouted_alert_recipient=unrouted-alerts\nchanges_first_root=top\npage_typing_quiet_seconds=2\n")
         _ = (config / "change_review.conf").write_text(
             f"lists_directory={self.root}\nreview_links_directory={self.root / 'links'}\n")
         _ = write_config_fixture(config / "user_zone.conf")

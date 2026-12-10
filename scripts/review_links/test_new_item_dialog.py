@@ -1730,7 +1730,9 @@ const saved = linked ? {id:'Q1',key:'question/owner/Q1'} : {id:'I1',key:'bug/own
 const report = outcome.startsWith('report-');
 const builds = report || outcome === 'skipped-list';
 if (report) saved.list_number = 17;
-if (outcome === 'report-receipt') Object.assign(saved, {list_owner:'builds', list_producer:'sdlc'});
+if (outcome === 'report-receipt') Object.assign(saved, {
+ list_owner:'builds', list_producer:'sdlc', list_url:'/console/studio.html#item=keeper%2FL17'
+});
 const filing = Promise.withResolvers(), confirmFiling = Promise.withResolvers();
 let realSends = 0;
 window.fetch = async (path, options = {}) => {
@@ -1867,6 +1869,12 @@ const type = text => {
    const receipt = outcome === 'report-receipt' ? 'List item 17. Owner builds. Producer sdlc.' : 'List item 17.';
    check(toastVisible() && !undoToast.querySelector('button') && undoToast.querySelector('span').textContent === receipt,
          'The same toast shows the List receipt at full opacity.');
+   const link = undoToast.querySelector('a');
+   const destination = link && new URL(link.href);
+   check(saved.list_url ? destination?.pathname === '/console/' &&
+          destination.searchParams.get('page') === 'studio' &&
+          destination.searchParams.get('at.studio') === saved.list_url && link.target === '_top' &&
+          link.textContent === 'List item 17.' : !link, 'The verified receipt links to its Studio item.');
    const [fade] = undoToast.getAnimations();
    check(fade.effect.getTiming().duration === 3000, 'The List receipt starts a new three-second fade.');
    fade.finish();

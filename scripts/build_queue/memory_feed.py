@@ -89,14 +89,14 @@ from scripts.herdr.herdr import is_claude_process, is_codex_process
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
-from scripts.production import staff
-from scripts.lib import agent_program, code_version, conf, process_start, waits
+from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, staff, the_list
+from scripts.lib import agent_program, code_version, conf, process_start, showrunner_state, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
-from scripts.review_links import console_theme, page_frame, review_link, setting_controls
+from scripts.review_links import console, console_theme, item_links, page_frame, review_link, setting_controls
 from scripts.review_links import staff_names
 
 if TYPE_CHECKING:
@@ -109,8 +109,7 @@ FUNCTION_IMPORT_MODULES = (
     "scripts.production.change_routing", "scripts.mac_test.offload",
     "scripts.build_hold.build_hold", "scripts.mac_test.mac_test",
 )
-BUILD_LIMIT_ICONS = {"run": "loader-circle", "wait": "hourglass", "merge": "git-merge",
-                     "unlimited": "infinity", "gpu": "microchip"}
+BUILD_LIMIT_ICONS = {"run": "loader-circle", "wait": "hourglass", "merge": "git-merge", "gpu": "microchip"}
 
 
 def feed_code_paths() -> tuple[str, ...]:
@@ -360,7 +359,8 @@ def page_document(interval_seconds: float) -> str:
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
     held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
-    return page.replace('</head>', staff_names.script({}) + held_send + setting_controls.REQUEST_ASSET + '</head>', 1)
+    return page.replace('</head>', staff_names.script({}) + held_send + setting_controls.REQUEST_ASSET
+                        + getattr(page_frame, "STUDIO_CARD_HOST", "") + '</head>', 1)
 
 
 page_html = page_document
@@ -727,6 +727,7 @@ class RowQueueNotes(CallNotes):
     detail_parts: NotRequired[list[staff_names.NamePart]]
     because_parts: NotRequired[list[staff_names.NamePart]]
     key: NotRequired[str]
+    merge_group: NotRequired[MergeGroup]
     about: NotRequired[str]
     changes: NotRequired[str]
     # True on the step the queue admits next; only that step shows its room.
@@ -1333,6 +1334,7 @@ def target_notes(route: target_config.StepRoute, routes: target_availability.Mac
                 " — " + state.reason if state.reason else ""))
             if parts and parts[-1]["kind"] == "text":
                 parts[-1]["text"] = parts[-1]["text"].rstrip(".")
+            parts.extend(staff_names.text_parts(" | " + hold_words.words_line(state.words)))
             notes["because_parts"] = parts
     return notes
 
@@ -1641,7 +1643,159 @@ class MachineRun(TypedDict):
     aws_ended: bool
 
 
+class MergeGroupMember(TypedDict):
+    row_id: str
+    item: str
+    title: str
+    commit: str
+    outcome: merge_bisect.Outcome
+    active: bool
+    item_key: NotRequired[str]
+    item_url: NotRequired[str]
+
+
+class MergeGroupRound(TypedDict):
+    round: int
+    purpose: merge_bisect.Purpose
+    result: Literal["passed", "failed", "no verdict"]
+
+
+class MergeGroup(TypedDict):
+    id: str
+    subset: str
+    changes: int
+    active: int
+    merged: int
+    sent_back: int
+    pending: int
+    waiting: bool
+    round: int
+    rounds: list[MergeGroupRound]
+    active_items: list[str]
+    members: list[MergeGroupMember]
+
+
+class _MergeGroupFields(TypedDict):
+    merge_group: NotRequired[MergeGroup]
+
+
+def _earlier_rounds(group: merge_group_record.GroupRecord) -> list[MergeGroupRound]:
+    cutoff = group.run_count if group.subset_id else group.run_count + 1
+    results: dict[int, MergeGroupRound] = {}
+    attempts: dict[str, dict[merge_bisect.CommandId, merge_bisect.LedgerEntry]] = {}
+    for entry in group.ledger:
+        commands = attempts.setdefault(entry.run_id, {})
+        previous = commands.get(entry.command)
+        if previous is None or entry.attempt >= previous.attempt:
+            commands[entry.command] = entry
+    for run_id, commands in attempts.items():
+        number = int(run_id.rsplit("/s", 1)[1])
+        failed = any(isinstance(entry.result, merge_bisect.Failed) for entry in commands.values())
+        results[number] = {"round": number, "purpose": next(iter(commands.values())).purpose,
+                           "result": "failed" if failed else "no verdict"}
+    gates = [(group.evidence_id(saved.run_id), saved.run.purpose, saved.gate)
+             for saved in group.plan.gates] if group.plan is not None else []
+    gates.extend((saved.subset_id, saved.purpose, saved.result) for saved in group.evidence)
+    for run_id, purpose, result in gates:
+        number = int(run_id.rsplit("/s", 1)[1])
+        results[number] = {"round": number, "purpose": purpose,
+                           "result": "passed" if result.green else "failed" if result.complete else "no verdict"}
+    return [results[number] for number in sorted(results) if number < cutoff]
+
+
+_LIST_ITEM_KEY = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)/(L[1-9][0-9]*)")
+_LIST_ITEM_NUMBER = re.compile(r"L[1-9][0-9]*")
+
+
+def _merge_member_id(member: merge_group_record.Member) -> str:
+    return json.dumps(member.row, separators=(",", ":"))
+
+
+def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str, the_list.ScannedListRow], *,
+                      waiting: bool) -> MergeGroup:
+    """Show the current subset and the outcome of each member."""
+    counts = group.counts
+    active = set(group.active)
+    if isinstance(group.progress, merge_group_record.Gating):
+        active = {member.row for member in group.members_for_run_rows(group.progress.run.rows)}
+    members: list[MergeGroupMember] = []
+    for member in group.members:
+        linked = items.get(member.item)
+        title = linked.item.title if linked is not None else member.title
+        row: MergeGroupMember = {"row_id": _merge_member_id(member), "item": member.item, "title": title,
+                                 "commit": member.row.commit, "outcome": member.outcome, "active": member.row in active}
+        target = None
+        if linked is not None:
+            target = item_links.ItemLinkTarget(linked.keeper, linked.item.number, title,
+                                               closed=linked.item.state is the_list.ItemState.CLOSED)
+        elif match := _LIST_ITEM_KEY.fullmatch(member.item):
+            target = item_links.ItemLinkTarget(match[1], int(match[2][1:]), title, closed=False)
+        if target is not None:
+            row["item_key"] = f"{target.keeper}/L{target.number}"
+            row["item_url"] = console.place_url("studio", target.studio_url())
+        members.append(row)
+    return {"id": group.group_id, "subset": group.subset_id, "changes": counts.changes, "active": len(active),
+            "merged": counts.merged, "sent_back": counts.sent_back, "pending": counts.pending,
+            "waiting": waiting, "round": group.run_count, "rounds": _earlier_rounds(group),
+            "active_items": list(dict.fromkeys(member["item"] for member in members if member["active"] and member["item"])),
+            "members": members}
+
+
+def _read_merge_groups() -> dict[str, merge_group_record.GroupRecord]:
+    groups: dict[str, merge_group_record.GroupRecord] = {}
+    for path in sorted((land_runs.state_dir() / "groups").glob("g-*.json")):
+        try:
+            group = merge_group_record._read(path)  # pyright: ignore[reportPrivateUsage]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if group.group_id == path.stem and group.step is not merge_group_record.Step.DONE:
+            groups[group.group_id] = group
+    return groups
+
+
+type _MergeOutcomes = dict[str, merge_bisect.Outcome]
+type _ArchiveVersion = tuple[int, int, int]
+
+
+class MergeArchive:
+    """Track archive changes between Builds refreshes."""
+
+    def __init__(self) -> None:
+        self._versions: dict[str, _ArchiveVersion] | None = None
+        self._outcomes: dict[str, _MergeOutcomes] = {}
+
+    def refresh(self) -> tuple[set[str], dict[str, _MergeOutcomes]]:
+        folder = land_runs.state_dir() / "groups" / "done"
+        versions: dict[str, _ArchiveVersion] = {}
+        for path in folder.glob("g-*.json"):
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            versions[path.stem] = (info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+        previous = self._versions
+        # The first refresh records file versions only.
+        # Keep outcomes in the static feed until the archive removes their files.
+        outcomes: dict[str, _MergeOutcomes] = {}
+        if previous is not None:
+            for key, version in versions.items():
+                if previous.get(key) == version:
+                    if key in self._outcomes:
+                        outcomes[key] = self._outcomes[key]
+                    continue
+                try:
+                    group = merge_group_record._read(folder / f"{key}.json")  # pyright: ignore[reportPrivateUsage]
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+                outcomes[key] = {_merge_member_id(member): member.outcome for member in group.members}
+        self._versions = versions
+        self._outcomes = outcomes
+        return set(versions), outcomes
+
+
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields):
+    item: admission_records.ItemRecord
     assignment_target: NotRequired[str]
     preparation_target: NotRequired[str]
     run_key: NotRequired[str]
@@ -1890,6 +2044,7 @@ class WaitingMachineFields(TypedDict):
 
 
 class WaitRow(RowQueueNotes, NamedQueueRow, WaitingMachineFields):
+    item: admission_records.ItemRecord
     showrunner: str
     unit: str
     pid: int
@@ -1902,12 +2057,155 @@ class WaitRow(RowQueueNotes, NamedQueueRow, WaitingMachineFields):
     free: NotRequired[float]
 
 
+class _WaitingMergeGroup(WaitRow):
+    place: Literal[0]
+
+
+def _land_wait_row(label: str, key: str, detail: str, reason: str) -> WaitRow:
+    return {**process_row_labels(ProcessName(label)), "key": key, "item": admission_records.MISSING_ITEM,
+            "showrunner": "", "unit": "", "pid": 0, "detail": detail, "need": 0.0, "since": 0.0,
+            "reason": reason, "fits": False, "why": reason, "machine_waits": []}
+
+
+def _list_items_for(references: set[str]) -> dict[str, the_list.ScannedListRow]:
+    """Read each requested file once, including when two keys name the same file."""
+    loaded: dict[tuple[Path, str], the_list.ListItem | None] = {}
+
+    @lru_cache(maxsize=None)
+    def folder(keeper: staff.StaffId) -> Path:
+        return the_list.list_folder_identity(keeper)
+
+    def read(keeper: staff.StaffId, number: str) -> the_list.ScannedListRow | None:
+        try:
+            identity = (folder(keeper), number)
+            if identity not in loaded:
+                loaded[identity] = None
+                if (identity[0] / f"{number}.md").is_file():
+                    loaded[identity] = the_list.load(keeper, number)
+        except (OSError, the_list.ListError):
+            return None
+        item = loaded[identity]
+        return the_list.ScannedListRow(keeper, item) if item is not None else None
+
+    found: dict[str, the_list.ScannedListRow] = {}
+    for reference in references:
+        destination = land_queue._item_destination(reference)  # pyright: ignore[reportPrivateUsage]
+        if destination is not None and (item := read(destination.keeper, f"L{destination.number}")) is not None:
+            found[reference] = item
+    numbers = {reference for reference in references if _LIST_ITEM_NUMBER.fullmatch(reference)}
+    if not numbers:
+        return found
+    try:
+        owners = sorted(showrunner_state.state_root().iterdir())
+    except OSError:
+        return found
+    keepers: dict[Path, staff.StaffId] = {}
+    for owner in owners:
+        try:
+            if owner.is_dir() and not owner.is_symlink():
+                keeper = staff.StaffId(owner.name)
+                _ = keepers.setdefault(folder(keeper), keeper)
+        except (OSError, the_list.ListError):
+            continue
+    for number in numbers:
+        matches = (item for keeper in keepers.values() if (item := read(keeper, number)) is not None)
+        first = next(matches, None)
+        if first is not None and next(matches, None) is None:
+            found[number] = first
+    return found
+
+
+class _LandMatch(Enum):
+    NO_RECORD = auto()
+    STANDALONE = auto()
+    GROUP_UNAVAILABLE = auto()
+
+
+type _LandGroups = dict[tuple[int, str], MergeGroup | _LandMatch]
+
+
+def _process_land_group(processes: Mapping[int, gate.ProcessIdentity], lands: _LandGroups,
+                        pid: int, start: str) -> MergeGroup | _LandMatch:
+    process = processes.get(pid)
+    if process is None or (start and process.start != start):
+        return _LandMatch.NO_RECORD
+    seen: set[int] = set()
+    while process is not None and pid not in seen:
+        match = lands.get((pid, process.start), _LandMatch.NO_RECORD)
+        if match is not _LandMatch.NO_RECORD:
+            return match
+        seen.add(pid)
+        pid = process.parent
+        process = processes.get(pid)
+    return _LandMatch.NO_RECORD
+
+
+def _land_queue_views(members: staff.StaffSnapshot,
+                      merge_archive: MergeArchive) -> tuple[_LandGroups, list[WaitRow], dict[str, _MergeOutcomes]]:
+    """Read the land line and give each active group one view."""
+    lands = {(land["pid"], land["start"]): land.get("group_id", "") for land in land_runs.running_land_records()}
+    running = {group_id for group_id in lands.values() if group_id}
+    try:
+        line = land_queue.read_items()
+    except (OSError, ValueError) as error:
+        print(f"builds: cannot read the land line: {error}", file=sys.stderr)
+        line = land_queue.NoLine()
+    items = [] if isinstance(line, land_queue.NoLine) else line
+    groups = _read_merge_groups() if running or items else {}
+    if items:
+        try:
+            land_queue.preview_groups(items, groups)
+        except (OSError, ValueError, land_queue.Refusal) as error:
+            print(f"builds: cannot read the land line: {error}", file=sys.stderr)
+            items = []
+    claimed = {item.get("claimed_by", "") for item in items}
+    visible_ids = running | claimed
+    archived, finished = merge_archive.refresh()
+    visible = {key: group for key, group in groups.items()
+               if key in visible_ids and key not in archived and group.step is not merge_group_record.Step.DONE}
+    references = {member.item for group in visible.values() for member in group.members}
+    approvals = [item for item in items if not item.get("claimed_by")
+                 and re.fullmatch(r"\S+ \S+", item["label"]) and not item["batch"]
+                 and len(item["commits"]) == 1 and re.fullmatch(r"[0-9a-f]{9}", item["commits"][0][:9])
+                 and land_queue._claim_request(item) is not None  # pyright: ignore[reportPrivateUsage]
+                 and not land_queue._approved(item)]  # pyright: ignore[reportPrivateUsage]
+    references.update(item.get("item", "") for item in approvals)
+    references.update(blocker for item in approvals for blocker in item.get("held_on", []) if "/" in blocker)
+    linked_items = _list_items_for(references)
+    views = {key: _merge_group_view(group, linked_items, waiting=key not in running) for key, group in visible.items()}
+    rows: list[WaitRow] = []
+    for key in visible:
+        if key not in claimed:
+            continue
+        group = views[key]
+        reason = "waits to run" if group["waiting"] else "starts"
+        row: _WaitingMergeGroup = {**_land_wait_row("Merge group", f"land-group:{key}", "", reason),
+                                   "merge_group": group, "place": 0,
+                                   "since": datetime.strptime(key[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()}
+        rows.append(row)
+    closed_items = {reference for reference, row in linked_items.items()
+                    if "/" in reference and row.item.state is the_list.ItemState.CLOSED}
+    for item in approvals:
+        if not closed_items.issuperset(item.get("held_on", [])):
+            continue
+        linked = linked_items.get(item.get("item", ""))
+        producer = members.page_name(linked.item.producer, unavailable="") if linked and linked.item.producer else ""
+        reason = f"waits for approve by {producer}" if producer else "waits for approve"
+        label = item["label"]
+        rows.append(_land_wait_row(label, f"land-approval:{label}", item["commits"][0][:9], reason))
+    land_groups: _LandGroups = {identity: views.get(group_id, _LandMatch.GROUP_UNAVAILABLE)
+                                if group_id else _LandMatch.STANDALONE for identity, group_id in lands.items()}
+    return land_groups, rows, finished
+
+
 class MemoryWaitRow(WaitRow):
     """A step waits for local admission. Place zero means it waits outside the line."""
 
     place: int
     order_since: float
     candidate_reasons: NotRequired[str]
+    # A Claude gate that waits for AWS shows these lines in place of its reasons.
+    wait_lines: NotRequired[list[str]]
     move: NotRequired[admission_records.QueueMoveMember]
     order_note: NotRequired[str]
     show_reason: NotRequired[bool]
@@ -1967,6 +2265,7 @@ class TooltipOwnerOverride(TypedDict):
 
 class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields):
     kind: Literal["mac-build"]
+    item: admission_records.ItemRecord
     kill_ref: NotRequired[str]
     row_owner: QueueRowName
     cpu: NotRequired[CpuUse]
@@ -2001,6 +2300,7 @@ class MacReadingUnavailableRow(RowQueueNotes, NamedQueueRow, RunningMachineField
 
 
 class CloudWorkRow(RowQueueNotes, NamedQueueRow):
+    item: admission_records.ItemRecord
     activity: str
     stage: str
     location: str
@@ -2164,6 +2464,7 @@ class MemoryPage(TypedDict):
     build_reserve: BuildReserveBasis
     walk: list[RunRow | CloudRunRow | MacBuildRow | MacReadingUnavailableRow]
     waiters: list[WaitRow | CloudWaitRow]
+    finished_merge_groups: NotRequired[dict[str, _MergeOutcomes]]
     # Held places show among the waiters in arrival order; the page places them by since.
     held_places: list[HeldPlaceRow]
     move_revision: NotRequired[str]
@@ -2178,7 +2479,7 @@ class MemoryPage(TypedDict):
     mac_idle_alert: str
     targets: list[target_availability.TargetRow]
     cloud_slots_used: int
-    cloud_slots: int | None
+    cloud_slots: int
     tokens: TokenPool | TokenPoolUnavailable
     # Empty when the Tokens column holds counts; otherwise why the counts are unknown.
     token_counts: str
@@ -2486,6 +2787,7 @@ def between_steps_run_row(step: admission_records.RunningStep, memory: admission
     """Show a live queue run between its steps with its owner, in the form of a hold between steps."""
     assert isinstance(activity := memory.activity, ScopeProcesses) and isinstance(run := activity.run, LiveBuildRun)
     return {**process_row_labels(ProcessName(leftover_program(step.pid, activity.program))),
+            "item": step.item or admission_records.MISSING_ITEM,
             **owner.fields(), "between_steps": True, "state": "", "pid": run.pid,
             "detail": SWAP_NAMES["between"], "used": gib(memory.bytes), "run_folder": RunFolderNotReported(),
             "counted": 0.0, "reserved": 0.0, "started_at": step.started_at, "progress": row_progress_reading,
@@ -2614,6 +2916,7 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
         except ValueError:
             pass
     row: MacBuildRow = {"kind": "mac-build", "row_owner": QueueRowName.owner_only(who), "row_step": row_step,
+            "item": (placed_step.item if placed_step is not None else None) or admission_records.MISSING_ITEM,
             **queue_row_labels(title_step, display_name, unit=unit, ci_label=label, caller=caller),
             **call_notes(verify, placed_step.step if placed_step is not None else verb, words),
             **job_notes(NotGateStep(), names, step=verb, verify=verify, ci=ci),
@@ -2757,6 +3060,8 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
     """Use the reason for each target in the waiting step's route."""
     admission_reason = ("" if isinstance(waiter.reason, admission_records.MachineChoiceWait)
                         else wait_why(waiter.reason))
+    if isinstance(waiter.reason, admission_records.HomeHeld):
+        admission_reason = home_hold_reason(waiter.reason)
     names = notes["targets"]
     result: dict[str, str] = {}
     for machine in names:
@@ -2781,6 +3086,30 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
     return result
 
 
+def home_hold_reason(wait: admission_records.HomeHeld) -> str:
+    return admission_records.held_text(wait) + " | " + hold_words.words_line(wait.words)
+
+
+AWS_SLOT_WAIT = "Waits for an AWS slot."
+AWS_SLOTS_FULL_WAIT = "Waits for an AWS slot: all slots are in use."
+
+
+def aws_first_lines(step: admission_records.WaitingStep) -> tuple[str, ...]:
+    """Say that a Claude gate waits for AWS, and which machines wait for AWS to be off (nate, Dec 9 15:38)."""
+    from scripts.build_targets.gate_targets import AWS_FIRST_REASON
+
+    held = tuple(dict.fromkeys(candidate.destination.target for candidate in step.placement_candidates
+        if isinstance(candidate.eligibility, placement.TemporaryExclusion)
+        and candidate.eligibility.reason == AWS_FIRST_REASON))
+    if not held:
+        return ()
+    full = isinstance(step.aws_gate_refusal, admission_records.AwsGateLimitReached) or any(
+        candidate.destination.provider == "scaler" and candidate.eligibility == admission_service.CLOUD_SLOTS_FULL
+        for candidate in step.placement_candidates)
+    machines = held[0] if len(held) == 1 else ", ".join(held[:-1]) + " and " + held[-1]
+    return (AWS_SLOTS_FULL_WAIT if full else AWS_SLOT_WAIT, f"{machines} take Claude gates only while AWS is off.")
+
+
 def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
     """Pair each candidate with the reason from the completed queue pass."""
     reasons: dict[str, str] = {}
@@ -2792,8 +3121,9 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
         destination = candidate.destination
         if isinstance(state, placement.FixedExclusion) or (aws and destination.provider == "scaler"):
             continue
-        if destination.provider == "local" and isinstance(local_cause, (admission_records.HomeHeld,
-                                                                       admission_records.BuildSpaceHold)):
+        if destination.provider == "local" and isinstance(local_cause, admission_records.HomeHeld):
+            reason = home_hold_reason(local_cause)
+        elif destination.provider == "local" and isinstance(local_cause, admission_records.BuildSpaceHold):
             reason = reason_phrase(local_cause, ())
         elif isinstance(state, placement.AllowedHost):
             reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
@@ -4671,6 +5001,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             outside_cpu: OutsideCpuReadings | None = None,
             outside_sampled_at: float | None = None,
             step_cpu: StepCpuReadings | None = None,
+            merge_archive: MergeArchive | None = None,
             limit_source: Callable[[admission_records.QueueRead], limits_view.Background] | None = None,
             mac_source: Callable[[target_availability.Snapshots], limits_view.MacReading | None] | None = None) -> MemoryPage:
     started = time.perf_counter()
@@ -4725,6 +5056,28 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         return step_job(step.step, step.pid, PROC, start_time=start)
 
     processes: dict[int, gate.ProcessIdentity] | None = None
+    land_groups, land_waits, finished_merge_groups = _land_queue_views(staff_display.members, merge_archive or MergeArchive())
+    has_running_group = any(not isinstance(group, _LandMatch) for group in land_groups.values())
+
+    @lru_cache(maxsize=None)
+    def merge_fields(pid: int | admission_records.PidNotRecorded, start: str = "") -> _MergeGroupFields:
+        nonlocal processes
+        if not isinstance(pid, int) or not has_running_group:
+            return {}
+        if processes is None:
+            try:
+                processes = gate.process_table(PROC)
+            except OSError:
+                processes = {}
+        view = _process_land_group(processes, land_groups, pid, start)
+        return {} if isinstance(view, _LandMatch) else {"merge_group": view}
+
+    def step_merge_fields(step: admission_records.RunningStep | admission_records.WaitingStep) -> _MergeGroupFields:
+        if isinstance(step, admission_records.RunningStep) and isinstance(step.owner_run, LiveBuildRun):
+            return merge_fields(step.owner_run.pid, step.owner_run.start_time)
+        if isinstance(step.run, LiveBuildRun):
+            return merge_fields(step.run.pid, step.run.start_time)
+        return merge_fields(step.pid, process_starts.get(step.pid, "") if isinstance(step.pid, int) else "")
 
     def running_kill_reference(run: kill_action.KillCandidate, step: admission_records.RunningStep) -> str:
         nonlocal processes
@@ -4846,6 +5199,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if slot is None or isinstance(slot.identity, admission_records.HoldPredatesStepFacts):
                 # Older holds contribute to the RAM totals without a separate row.
                 continue
+            item = slot.identity.item or admission_records.MISSING_ITEM
             if isinstance(lifetime := slot.lifetime, admission_records.PlannedHold):
                 plan = lifetime.plan
             if isinstance(slot.identity.job, StepJob):
@@ -4863,6 +5217,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                      if isinstance(owner.unit, StaffUnitName) and owner.unit == display_name else [])
         else:
             step, reservation = running
+            item = step.item or reservation.get("item") or admission_records.MISSING_ITEM
             ci_label = recorded_ci_label(step, ci_runners)
             job = NotGateStep() if ci_label else local_job(step)
             reservation_caller = reservation.get("queue_waiter", {}).get("session_name", reservation.get("session_name", ""))
@@ -4883,7 +5238,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         step_host = admission_records.execution_host(step, machine) if step is not None else machine
         step_home = run_homes.get(step_host, "")
         run_key = hashlib.sha256(hold.memory.owner.encode()).hexdigest()[:24]
+        merge_notes: _MergeGroupFields = (step_merge_fields(step) if step is not None else
+                                         merge_fields(run.pid, run.start_time) if isinstance(run, LiveBuildRun) else {})
         walk.append({**row_labels,
+                     "item": item,
+                     **merge_notes,
                      "run_key": run_key,
                      "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                      **owner.fields(ci_label=ci_label), "between_steps": step is None,
@@ -5008,6 +5367,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 row_labels["title"]["step"] = named.title
             call = call_notes(step.verify, step.step)
             remote_row: RunRow = {**row_labels,
+                "item": step.item or admission_records.MISSING_ITEM,
+                **step_merge_fields(step),
                 "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                 **owner.fields(),
                 "state": ("running" if guest_gate or scaler is not None
@@ -5092,6 +5453,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 walk.append(between_steps_run_row(step, memory, owner, names,
                                                   row_progress((step,), progress.TOKEN_WAIT_REASON,
                                                                memory_paused=memory_paused)))
+                merge_notes = merge_fields(memory.activity.run.pid, memory.activity.run.start_time)
+                if "merge_group" in merge_notes:
+                    walk[-1]["merge_group"] = merge_notes["merge_group"]
                 continue
             description = "Memory these processes hold. The queue did not start them."
             if isinstance(memory.activity, ScopeProcesses):
@@ -5108,6 +5472,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             row_labels = process_row_labels(ProcessName(name))
             kind = "unowned-processes"
         row: RunRow = {**row_labels, **job_notes(NotGateStep(), names, kind=kind),
+                       "item": admission_records.MISSING_ITEM,
                        "showrunner": "", "unit": "", "state": state, "pid": (step.run.pid if isinstance(step.run, LiveBuildRun) else step.pid), "detail": detail, "used": gib(memory.bytes),
                        "counted": 0.0, "reserved": 0.0, "started_at": step.started_at,
                        "age": queue_view.duration_text(explanation.now - step.started_at) if step.started_at else "not recorded",
@@ -5129,6 +5494,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         amount = sum(row["used"] for row in group_members if isinstance(row["used"], float))
         group_name = ProcessName(f"{name} ({len(group_members)})")
         walk.append({**process_row_labels(group_name), "showrunner": "", "unit": "", "state": "", "pid": admission_records.PidNotRecorded(), "detail": "each under 0.5 GiB",
+                     "item": admission_records.MISSING_ITEM,
                      **job_notes(NotGateStep(), names, kind="codex-servers" if name == "Codex servers" else "unowned-processes"),
                      "used": amount, "counted": 0.0, "reserved": 0.0, "started_at": 0,
                      "queued": False, "keep_text": "Memory these processes hold. The queue did not start them.",
@@ -5185,7 +5551,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         if floor_wait and isinstance(cause, admission_records.NeedsMemory):
             reason = admission_client.memory_safety_floor_text(cause.reserve)
         elif isinstance(cause, admission_records.HomeHeld):
-            reason = reason_phrase(waiter.reason, numbered_waiters)
+            reason = home_hold_reason(cause)
         elif targets:
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):
@@ -5230,6 +5596,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         wait_reasons[place] = machine_wait_reasons(waiter, notes, mac_routes_by_target, note_routes)
         call = local_call_notes(waiter)
         waiters[place] = {**queue_row_labels(named.title, named.name, unit=owner.unit, ci_label=ci_label, caller=owner.caller),
+                        "item": waiter.item or admission_records.MISSING_ITEM,
+                        **step_merge_fields(waiter),
                         "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                         **owner.fields(ci_label=ci_label),
                         "pid": (waiter.run.pid if isinstance(waiter.run, LiveBuildRun) else waiter.pid), "detail": "" if ci_label else identity.unit,
@@ -5250,7 +5618,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         **job_notes(job, names, step=waiter.step, verify=waiter.verify, ci=bool(ci_label))}
         if "hana-gpu" in notes["targets"] and (kind := aws_prices.waiting_hana_kind(waiter, row_id)) != "unavailable":
             waiters[place]["target_machine_kinds"] = {"hana-gpu": kind}
-        if candidate_reasons := waiting_candidate_reasons(waiter):
+        if wait_lines := aws_first_lines(waiter):
+            waiters[place]["wait_lines"] = list(wait_lines)
+        elif candidate_reasons := waiting_candidate_reasons(waiter):
             waiters[place]["candidate_reasons"] = candidate_reasons
         if waiter.speculative_copy:
             waiters[place]["order_note"] = "Newest eligible copy starts first"
@@ -5305,6 +5675,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 mac_row["kill_ref"] = reference
             work_rows.append(mac_row)
             if placed is not None:
+                merge_notes = step_merge_fields(placed)
+                if "merge_group" in merge_notes:
+                    mac_row["merge_group"] = merge_notes["merge_group"]
                 replace_hold_with_remote_row(placed.owner_run, mac_row)
     # The held slot still contributes to memory totals (List 718).
     work_rows = [row for row in work_rows
@@ -5361,6 +5734,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             activity = reported_stage or ("testing" if isinstance(cloud.counter, progress.ProgressCounter) else information.state)
             owner_arguments = live_process_arguments(PROC / str(cloud.owner.pid), cloud.owner.start_time)
             values: CloudWorkRow = {"kind": "cloud", **queue_row_labels(title_step, display_name, unit=unit, caller=caller),
+                "item": recorded.item or admission_records.MISSING_ITEM,
+                **merge_fields(cloud.owner.pid, cloud.owner.start_time),
                 "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                 **page_owner_labels(identity, unit=unit, caller=caller), "pid": cloud.owner.pid,
                 **call_notes(cloud.identity.verify, cloud.identity.step,
@@ -5478,6 +5853,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     running_row["machine_name"] = "—"
             elif "machine_name" not in running_row:
                 running_row["machine_name"] = host_label
+    memory_waiting = len(waiting_rows)
+    # Keep the claim row until a build row can show the merge icon.
+    shown_groups = {group["id"] for row in work_rows if row.get("state") != "done" and (group := row.get("merge_group"))}
+    shown_groups.update(group["id"] for row in waiting_rows if (group := row.get("merge_group")))
+    waiting_rows.extend(row for row in land_waits
+                        if (group := row.get("merge_group")) is None or group["id"] not in shown_groups)
     pressure = explanation.decided_from.pressure
     policy = explanation.policy.pressure
     # Without the recorded builds and CI swap, the page reads host swap now instead of failing.
@@ -5505,7 +5886,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         "taken": gib(ram["cap_bytes"] - captured.room), "room": gib(captured.room), "room_source": "free",
         "limit": "room and head protection", "ram": ram,
         "memory_status": memory_status(explanation, captured, len(by_owner)),
-        "waiting": len(waiting_rows), "smallest_need": min((step.need / GIB for step in parsed.view.waiting
+        "waiting": memory_waiting, "smallest_need": min((step.need / GIB for step in parsed.view.waiting
             if not step.placement_targets), default=0.0),
         "pressure": pressure_label,
         "swap": {"used_bytes": swap.used, "capacity_bytes": swap.total, "builds_ci_bytes": swap.builds_ci,
@@ -5552,6 +5933,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             and move_line.kept_runs == tuple(place.failed_run for place in held_places)):
         page["move_revision"] = move_line.revision
         page["move_line"] = move_line
+    if finished_merge_groups:
+        page["finished_merge_groups"] = finished_merge_groups
     page["render_seconds"] = time.perf_counter() - started
     return page
 
@@ -5610,6 +5993,7 @@ def main(argv: Sequence[str]) -> int:
     ci_history = CIRunnerHistory()
     outside_cpu = OutsideCpuReadings()
     step_cpu = StepCpuReadings()
+    merge_archive = MergeArchive()
     publish_page(configuration)
     target = configuration.output_folder / DATA_NAME
     last_good: MemoryPage | NoGoodReading = NoGoodReading()
@@ -5669,7 +6053,7 @@ def main(argv: Sequence[str]) -> int:
                 next_tokens_at = time.monotonic() + configuration.token_dump_seconds
             payload: MemoryPage | RetainedReading | PageUnavailable = reading(configuration, report_version, holders,
                 program_memory=program_memory, ci_history=ci_history, outside_cpu=outside_cpu, outside_sampled_at=now,
-                step_cpu=step_cpu,
+                step_cpu=step_cpu, merge_archive=merge_archive,
                 limit_source=limit_source, mac_source=mac_source)
             last_good = payload
         except (OSError, ValueError, KeyError, RuntimeError) as error:
