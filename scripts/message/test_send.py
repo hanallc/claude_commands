@@ -1483,6 +1483,43 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.continuation_file().read_bytes(), path.read_bytes())
         self.assertIn("URGENT: Read the new review finding.", path.read_text(encoding="utf-8"))
 
+    def test_review_send_reports_a_pause_handoff(self) -> None:
+        row = self.pause_recipient()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = send.main(["--here", "--to", "session:recipient", "--from", "images",
+                              "--text", "Use a darker border.", "--key", "review:picture",
+                              "--review-delivery", "--urgent"])
+        outcome = send_result.send_outcome(code, output.getvalue())
+        assert isinstance(outcome, send_result.ConfirmedSendOutcome)
+        self.assertIs(send_result.handoff_wait(outcome.header), send_result.HandoffWait.RESUME)
+        self.assertEqual(self.relayed, [])
+        self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
+        self.assertEqual(self.continuation_file().read_text(encoding="utf-8").count("Use a darker border."), 1)
+
+    def test_review_send_retry_reports_the_saved_pause_handoff(self) -> None:
+        row = self.pause_recipient()
+        args = ["--here", "--to", "session:recipient", "--from", "images",
+                "--text", "Use a darker border.", "--key", "review:picture",
+                "--recipient-key", row.id, "--repeat-minutes", "52560000", "--review-delivery", "--urgent"]
+
+        def submit(expected: send_result.Outcome) -> None:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = send.main(args)
+            outcome = send_result.send_outcome(code, output.getvalue())
+            assert isinstance(outcome, send_result.ConfirmedSendOutcome)
+            self.assertEqual(outcome.header.outcome, expected)
+            self.assertIs(send_result.handoff_wait(outcome.header), send_result.HandoffWait.RESUME)
+
+        submit("kept")
+        submit("skipped")
+        self.assertEqual(self.relayed, [])
+        self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
+        submit("skipped")
+        self.assertEqual(len(self.relayed), 1)
+        self.assertEqual(self.continuation_file().read_text(encoding="utf-8").count("Use a darker border."), 1)
+
     def test_normal_messages_wait_in_both_pause_modes(self) -> None:
         for keep_workers in (False, True):
             with self.subTest(keep_workers=keep_workers):
@@ -2926,12 +2963,14 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         at = self.producer_batch()
         key = "producer-update"
         args = ["--to", "session:recipient", "--from", "fixture", "--text", "First update.",
-                "--key", key, "--repeat-minutes", "30"]
+                "--key", key, "--repeat-minutes", "30", "--review-delivery"]
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(send.main(["--here", *args]), 0)
         self.assertTrue(output.getvalue().startswith("KEPT:"), output.getvalue())
-        self.assertIsInstance(send_result.send_outcome(0, output.getvalue()), send_result.ConfirmedSendOutcome)
+        outcome = send_result.send_outcome(0, output.getvalue())
+        assert isinstance(outcome, send_result.ConfirmedSendOutcome)
+        self.assertIs(send_result.handoff_wait(outcome.header), send_result.HandoffWait.BATCH)
         self.assertEqual(self.log()[-1]["outcome"], "kept")
         with mock.patch.object(send, "now", return_value=at + timedelta(seconds=30)):
             self.assertEqual(self.send_producer("Second update.").outcome, "kept")

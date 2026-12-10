@@ -7142,12 +7142,12 @@ def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait:
             return False
 
 
-def sweep_temporary_build_folders(parent: Path, *, wait: bool = True) -> None:
+def sweep_temporary_build_folders(parent: Path, *, wait: bool = True,
+                                  root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> None:
     """Remove free allocations in a parent reserved for temporary maker folders.
     With wait False, a held folder costs one lock try, not the probe wait."""
     try:
-        root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT
-        if parent.name == TEST_RUNS_NAME:
+        if root is UseConfiguredValue.CURRENT and parent.name == TEST_RUNS_NAME:
             inherited = inherited_temporary_parent().resolve()
             test_root = _test_run_temporary_root(inherited)
             if test_root != inherited and parent.absolute() == test_root / TEST_RUNS_NAME:

@@ -1,4 +1,4 @@
-"""The ordered, one-shot Claude group and Codex workers moves kept on the role-map host."""
+"""Keep the next-move queue on the role-map host."""
 from __future__ import annotations
 
 import fcntl
@@ -19,8 +19,8 @@ from pathlib import Path
 from typing import Literal, Protocol, cast
 from uuid import uuid4
 
-from scripts.accounts import role_map
-from scripts.lib import conf, user_zone
+from scripts.accounts import moves, role_map
+from scripts.lib import conf, file_lock, machines, user_zone
 from scripts.lib.conf import UseConfiguredValue
 from scripts.whoami import run_out
 
@@ -319,6 +319,101 @@ NextMove = ClaudeGroupMove | WorkersMove
 NextMoveGroup = role_map.Role
 
 
+@dataclass(frozen=True)
+class ProfilePercent:
+    source: str
+    percent: float
+    measure: QuotaMeasure
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"(claude|codex)[1-9][0-9]*", self.source):
+            raise NextMoveError("Select a numbered source account.")
+        check_next_move_percent(self.percent)
+        if self.measure is QuotaMeasure.FABLE and not self.source.startswith("claude"):
+            raise NextMoveError("Fable timing requires a Claude source account.")
+
+
+@dataclass(frozen=True)
+class ProfileNextMove:
+    id: str
+    registry: Path
+    scope: moves.ProfileMoveScope
+    target: moves.ProfileMoveTarget
+    family: Literal["claude", "codex"]
+    trigger: ProfilePercent | TargetReset
+    added_at: datetime
+    started: bool = False
+    outcome: Literal["", "completed", "cancelled", "refused"] = ""
+    reason: str = ""
+    registry_host: str = role_map.ROLE_MAP_HOST
+
+    def __post_init__(self) -> None:
+        _check_move_input(0, self.added_at)
+        if (not re.fullmatch(r"[A-Za-z0-9-]{1,64}", self.id) or not self.registry.is_absolute()
+                or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", self.registry_host)
+                or self.scope.role not in {role for role, group, _, _ in moves.PROFILE_ROLES if group} | {"worker"}
+                or not re.fullmatch(self.family + r"[1-9][0-9]*", self.target.account)
+                or not self.target.model or not self.target.effort or self.target.remove_override):
+            raise NextMoveError("Invalid queued profile move.")
+
+    @property
+    def controller_request(self) -> str:
+        return moves.queued_profile_request_id(self.registry, self.id)
+
+
+def encode_profile_next_move(entry: ProfileNextMove) -> dict[str, object]:
+    trigger = entry.trigger
+    when = ({"reset": trigger.at.isoformat()} if isinstance(trigger, TargetReset) else
+            {"source": trigger.source, "percent": trigger.percent, "measure": trigger.measure.value})
+    return dict(group="profile-moves", kind="profile", id=entry.id, registry=str(entry.registry),
+                registry_host=entry.registry_host, role=entry.scope.role,
+                member=entry.scope.member, to=entry.target.account, family=entry.family,
+                model=entry.target.model, effort=entry.target.effort, when=when,
+                added_at=entry.added_at.isoformat(), started=entry.started, outcome=entry.outcome, reason=entry.reason)
+
+
+def _decode_profile_next_move(fields: dict[str, object]) -> ProfileNextMove:
+    def word(key: str, default: str = "") -> str:
+        value = fields.get(key, default)
+        if not isinstance(value, str):
+            raise NextMoveError("Invalid queued profile move.")
+        return value
+
+    family = word("family")
+    if family not in ("claude", "codex"):
+        raise NextMoveError("Invalid queued profile family.")
+    started = fields.get("started", False)
+    outcome = word("outcome")
+    if not isinstance(started, bool) or outcome not in ("", "completed", "cancelled", "refused"):
+        raise NextMoveError("Invalid queued profile state.")
+    return ProfileNextMove(word("id"), Path(word("registry")), moves.ProfileMoveScope(word("role"), word("member")),
+                           moves.ProfileMoveTarget(word("model"), word("effort"), word("to")), family,
+                           parse_profile_trigger(fields.get("when")), datetime.fromisoformat(word("added_at")),
+                           started, outcome, word("reason"), word("registry_host", role_map.ROLE_MAP_HOST))
+
+
+def decode_profile_next_move(text: str) -> ProfileNextMove:
+    decoded = _decode_next_moves(text)
+    if len(decoded.profiles) != 1 or decoded.entries or decoded.unknown_groups:
+        raise NextMoveError("Send one queued profile move.")
+    entry, = decoded.profiles
+    if entry.started or entry.outcome or entry.reason:
+        raise NextMoveError("Send a new queued profile move.")
+    return entry
+
+
+def parse_profile_trigger(value: object) -> ProfilePercent | TargetReset:
+    if isinstance(value, dict):
+        fields = cast(dict[str, object], value)
+        if fields.keys() == {"reset"} and isinstance(reset := fields["reset"], str):
+            return TargetReset(datetime.fromisoformat(reset))
+        if fields.keys() == {"source", "percent", "measure"}:
+            source, percent = fields["source"], fields["percent"]
+            if isinstance(source, str) and isinstance(percent, (int, float)) and not isinstance(percent, bool):
+                return ProfilePercent(source, float(percent), parse_quota_measure(fields["measure"]))
+    raise NextMoveError("Select a reset or a percent for the profile move.")
+
+
 def has_same_family_move(entries: tuple[NextMove, ...], group: NextMoveGroup,
                          family: Literal["claude", "codex"]) -> bool:
     """Check the first scheduled move without treating a family change as recovery."""
@@ -358,6 +453,7 @@ def encode_hold_mode(mode: HoldMode) -> dict[str, object]:
 class DecodedNextMoves:
     entries: tuple[NextMove, ...]
     unknown_groups: dict[str, list[dict[str, object]]]
+    profiles: tuple[ProfileNextMove, ...]
 
 
 def _decode_next_moves(text: str) -> DecodedNextMoves:
@@ -366,12 +462,20 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
         if not isinstance(raw, list):
             raise NextMoveError("next: expected an entry list")
         entries: list[NextMove] = []
+        profiles: list[ProfileNextMove] = []
         unknown_groups: dict[str, list[dict[str, object]]] = {}
         ids: set[str] = set()
         for item in cast(list[object], raw):
             if not isinstance(item, dict):
                 raise NextMoveError("next: expected an entry object")
             fields = cast(dict[str, object], item)
+            if fields.get("kind") == "profile":
+                profile = _decode_profile_next_move(fields)
+                if profile.id in ids:
+                    raise NextMoveError("next: duplicate entry id")
+                ids.add(profile.id)
+                profiles.append(profile)
+                continue
             name, group, target, added = (fields.get(key) for key in ("id", "group", "to", "added_at"))
             if not isinstance(group, str) or not group:
                 raise NextMoveError("next: invalid entry fields")
@@ -417,7 +521,7 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
                 raise NextMoveError("next: duplicate entry id")
             ids.add(entry.id)
             entries.append(entry)
-        return DecodedNextMoves(tuple(entries), unknown_groups)
+        return DecodedNextMoves(tuple(entries), unknown_groups, tuple(profiles))
     except (ValueError, TypeError, OverflowError) as error:
         raise NextMoveError(f"next: invalid log: {error}") from error
 
@@ -466,20 +570,44 @@ def next_moves_lock() -> Generator[None]:
         yield
 
 
-def write_next_moves(entries: tuple[NextMove, ...]) -> None:
+@contextmanager
+def profile_moves_run_lock() -> Generator[file_lock.LockResult]:
+    """Serialize profile runs without holding the account queue lock."""
+    path = next_moves_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(path.with_suffix(".profile-run.lock"), wait=False) as locked:
+        yield locked
+
+
+def read_profile_next_moves(*, include_finished: bool = False) -> tuple[ProfileNextMove, ...]:
+    """Read profile entries from the same queue as account entries."""
+    try:
+        raw = read_next_move_log_text() if role_map.is_role_map_host() else role_map.ssh_role_map(("next-read",))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise OSError(f"next: cannot read profile moves: {error}") from error
+    return tuple(entry for entry in _decode_next_moves(raw).profiles if include_finished or not entry.outcome)
+
+
+def profile_next_move_status() -> tuple[ProfileNextMove, ...]:
+    """Display admission from the queue host without changing the log."""
+    if not role_map.is_role_map_host():
+        return _decode_next_moves(role_map.ssh_role_map(("next-profile-read",))).profiles
+    entries = read_profile_next_moves(include_finished=True)
+    return tuple(replace(entry, started=profile_move_admitted(entry)) if not entry.outcome else entry
+                 for entry in entries)
+
+
+def write_next_moves(entries: tuple[NextMove, ...], *, profiles: tuple[ProfileNextMove, ...] | None = None) -> None:
     """Replace the local log; the caller holds next_moves_lock."""
     _check_log_host()
     path = next_moves_file()
     encoded = encode_next_moves(entries)
-    try:
-        previous = path.read_text()
-    except FileNotFoundError:
-        pass
-    else:
-        unknown = _decode_next_moves(previous).unknown_groups
-        if unknown:
-            known_fields = cast(list[dict[str, object]], json.loads(encoded))
-            encoded = json.dumps([*known_fields, *(item for group in unknown.values() for item in group)])
+    previous = _decode_next_moves(read_next_move_log_text())
+    profile_entries = previous.profiles if profiles is None else profiles
+    if previous.unknown_groups or profile_entries:
+        known_fields = cast(list[dict[str, object]], json.loads(encoded))
+        encoded = json.dumps([*known_fields, *(encode_profile_next_move(profile) for profile in profile_entries),
+                              *(item for group in previous.unknown_groups.values() for item in group)])
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".next-")
     try:
         with os.fdopen(descriptor, "w") as output:
@@ -487,6 +615,118 @@ def write_next_moves(entries: tuple[NextMove, ...]) -> None:
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def matches_profile_next_move(saved: ProfileNextMove, entry: ProfileNextMove) -> bool:
+    if saved.id != entry.id:
+        return False
+    if replace(saved, added_at=entry.added_at, started=False, outcome="", reason="") != entry:
+        raise NextMoveError("This request ID belongs to another move.")
+    if saved.outcome in ("refused", "cancelled"):
+        raise NextMoveError(saved.reason or "The queued move was cancelled.")
+    return True
+
+
+def _send_profile_queue_edit(*arguments: str) -> None:
+    try:
+        _ = role_map.ssh_role_map(arguments)
+    except role_map.RemoteCommandRefused as error:
+        raise NextMoveError(str(error)) from error
+
+
+def profile_registry_host() -> str:
+    """Get the alias of the listener that owns the registry."""
+    return role_map.ROLE_MAP_HOST if role_map.is_role_map_host() else machines.this_machine()
+
+
+def _check_queued_profile_registry(registry: Path) -> None:
+    """Check the pilot registry on its own host."""
+    from scripts.lib import models_registry
+
+    if registry.resolve() == registry and registry != models_registry.DEFAULT_PATH.resolve() and registry.is_file():
+        try:
+            with registry.open("rb"):
+                return
+        except OSError:
+            pass
+    raise NextMoveError("The registry host cannot open this pilot registry.")
+
+
+def add_profile_next_move(entry: ProfileNextMove) -> None:
+    """Save the whole profile move in one queue entry."""
+    if not role_map.is_role_map_host():
+        _check_queued_profile_registry(entry.registry)
+        _send_profile_queue_edit("next-profile-write", json.dumps([encode_profile_next_move(entry)]))
+        return
+    with next_moves_lock():
+        current = _decode_next_moves(read_next_move_log_text())
+        for saved in current.profiles:
+            if matches_profile_next_move(saved, entry):
+                return
+        if entry.registry_host == role_map.ROLE_MAP_HOST:
+            _check_queued_profile_registry(entry.registry)
+        for saved in current.profiles:
+            if not saved.outcome and (saved.registry_host, saved.registry, saved.scope) == (
+                    entry.registry_host, entry.registry, entry.scope):
+                raise NextMoveError("Cancel the queued move before you schedule another one.")
+        if any(saved.id == entry.id for saved in current.entries):
+            raise NextMoveError("This request ID belongs to another move.")
+        write_next_moves(current.entries, profiles=(*current.profiles, entry))
+
+
+def cancel_profile_next_move(registry: Path, request_id: str, *, registry_host: str = role_map.ROLE_MAP_HOST) -> None:
+    """Cancel one profile move before the controller starts it."""
+    if not registry.is_absolute() or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", request_id):
+        raise NextMoveError("Select one queued profile move.")
+    if not role_map.is_role_map_host():
+        _send_profile_queue_edit("next-profile-cancel", str(registry), request_id, registry_host)
+        return
+    with next_moves_lock():
+        for saved in read_profile_next_moves():
+            if (saved.registry_host, saved.registry, saved.id) == (registry_host, registry, request_id):
+                if profile_move_admitted(saved):
+                    raise NextMoveError("The queued move has started.")
+                update_profile_next_move(saved, replace(saved, outcome="cancelled"))
+                return
+
+
+@contextmanager
+def profile_queue_admission(entry: ProfileNextMove) -> Generator[None]:
+    """Keep cancellation and the controller's first receipt in order."""
+    if entry.registry_host != role_map.ROLE_MAP_HOST:
+        _send_profile_queue_edit("next-profile-admit", entry.id, entry.registry_host)
+        yield
+        return
+    with next_moves_lock():
+        if entry not in read_profile_next_moves():
+            raise NextMoveError("The queued move was cancelled or changed.")
+        yield
+
+
+def admit_remote_profile_next_move(request_id: str, registry_host: str) -> None:
+    """Record admission on the queue host before the remote controller runs."""
+    with next_moves_lock():
+        for saved in read_profile_next_moves():
+            if saved.id == request_id and saved.registry_host == registry_host != role_map.ROLE_MAP_HOST:
+                if not saved.started:
+                    update_profile_next_move(saved, replace(saved, started=True))
+                return
+    raise NextMoveError("The queued move was cancelled or changed.")
+
+
+def profile_move_admitted(entry: ProfileNextMove) -> bool:
+    """Read admission on the queue host."""
+    return entry.started or (entry.registry_host == role_map.ROLE_MAP_HOST
+                             and moves.profile_submission_for_request(entry.controller_request) is not None)
+
+
+def update_profile_next_move(entry: ProfileNextMove, replacement: ProfileNextMove | None) -> None:
+    """Update the profile entry while the caller holds the queue lock."""
+    current = _decode_next_moves(read_next_move_log_text())
+    if entry not in current.profiles:
+        raise NextMoveError("The queued profile move changed.")
+    kept = tuple((replacement if saved == entry else saved) for saved in current.profiles)
+    write_next_moves(current.entries, profiles=tuple(saved for saved in kept if saved is not None))
 
 
 def insert_next_move(entry: NextMove, insertion: AppendToGroup | InsertAt = APPEND_TO_GROUP) -> None:
