@@ -47,6 +47,14 @@ class LinuxAlias:
     after: str = ""
 
 
+@dataclass(frozen=True)
+class DutyRoute:
+    """The existing setting that names the duty for this alert."""
+
+    file: str
+    key: str
+
+
 class Switch(enum.Enum):
     ON = "On"
     LOCKED = "Locked"
@@ -75,7 +83,7 @@ class Alert:
     name: str
     starts: str | LinuxAlias
     threshold: tuple[Part, ...]
-    goes_to: str | LinuxAlias
+    goes_to: str | LinuxAlias | DutyRoute
     repeats: tuple[Part, ...]
     clears: str
     program: str
@@ -321,7 +329,7 @@ SECTIONS: tuple[Section, ...] = (
         Alert(21, "Spending limit", "Spend reaches a limit, and new work drains",
               (Setting("aws_target", "daily_limit_usd", Unit.USD, after="/day"),
                Setting("aws_target", "monthly_limit_usd", Unit.USD, after="/month")),
-              "builds", _fixed("Once per day"), "Next day", LEDGER),
+              DutyRoute("aws_target", "notification_recipient"), _fixed("Once per day"), "Next day", LEDGER),
         Alert(22, "AWS Budget", "Monthly spend passes a step",
               (Setting("aws_target", "budget_notice_low_percent", Unit.PERCENT),
                Setting("aws_target", "budget_notice_high_percent", Unit.PERCENT),
@@ -332,10 +340,12 @@ SECTIONS: tuple[Section, ...] = (
               (Setting("aws_target", "billed_hours_gap_max_ratio", Unit.RATIO),), "bob", _fixed("Once per day"), "—",
               "scripts/aws_target/aws_target.py"),
         Alert(25, "Cost read limit", "Paid Cost Explorer reads reach the cap",
-              (Setting("aws_target", "paid_calls.cost_explorer.daily_limit", Unit.COUNT, after="/day"),), "bob",
+              (Setting("aws_target", "paid_calls.cost_explorer.daily_limit", Unit.COUNT, after="/day"),),
+              DutyRoute("aws_target", "cost_explorer_change_recipient"),
               _fixed("Once per day"), "Next UTC day", LEDGER),
         Alert(26, "Settled cost changed", "A settled day amount changes",
-              (Setting("aws_target", "cost_explorer_unchanged_reads", Unit.COUNT, after=" reads"),), "bob",
+              (Setting("aws_target", "cost_explorer_unchanged_reads", Unit.COUNT, after=" reads"),),
+              DutyRoute("aws_target", "cost_explorer_change_recipient"),
               _fixed("Per change"), "—", LEDGER),
         Alert(27, "Snapshot failed", "AWS refuses the hourly snapshot",
               (_seconds("aws_target", "snapshot_notification_timeout_s"),), "Phone", _fixed("Once per streak"),
@@ -385,12 +395,16 @@ SECTIONS: tuple[Section, ...] = (
               "scripts/agents/stop_resume.py"),
         Alert(41, "Refused or needs go", "A session is refused or waits for a go", NONE, "Phone",
               _fixed("Once per subject"), "Answered", SEND),
-        Alert(42, "Unrouted review row", "A review row has no route", NONE, LINUX_ALIAS, _fixed("Once per row"),
+        Alert(42, "Unrouted review row", "A review row has no route", NONE,
+              DutyRoute("review_links", "unrouted_alert_recipient"), _fixed("Once per row"),
               "Routed", "scripts/production/unrouted_alert.py"),
-        Alert(43, "Production backup", "The production backup fails", NONE, "linus", _fixed("Every 24 h"),
+        Alert(43, "Production backup", "The production backup fails", NONE,
+              DutyRoute("production_backup", "failure_alert_recipient"), _fixed("Every 24 h"),
               "Next backup", "scripts/production/log_backup.py"),
-        Alert(44, "Prompt ledger", "A prompt ledger fault", NONE, "sdlc", NONE, "—", "scripts/lib/prompt_ledger.py"),
-        Alert(45, "Local settings key", "A local-only settings key changes", NONE, "Session", _fixed("Per change"),
+        Alert(44, "Prompt ledger", "A prompt ledger fault", NONE, DutyRoute("prompt_ledger", "alert_to"),
+              NONE, "—", "scripts/lib/prompt_ledger.py"),
+        Alert(45, "Local settings key", "A local-only settings key changes", NONE,
+              DutyRoute("settings", "local_key_notice_to"), _fixed("Per change"),
               "—", "scripts/settings/local_key_notices.py"),
         Alert(46, "Repeat guard", "One message is sent too often",
               (Setting("send_repeat_guard", "repeat_count", Unit.COUNT, after=" copies"),
