@@ -24,9 +24,11 @@ class VerifyLintScopeTests(support.VerifyLintScopeFixture):
         before = untracked.read_bytes(), untracked.stat().st_mtime_ns
         result = self.invoke_workspace_taplo("--check")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn(tracked.name, result.stdout + result.stderr)
         self.assertIn("not properly formatted", result.stdout + result.stderr)
         self.assertEqual((untracked.read_bytes(), untracked.stat().st_mtime_ns), before)
+        _ = tracked.write_text("value = 1\n", encoding="utf-8")
+        result = self.invoke_workspace_taplo("--check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_silent_taplo_check_failure_has_a_diagnostic(self) -> None:
         self.write_shell(self.root / "bin/taplo", "exit 1\n")
@@ -165,14 +167,18 @@ run_lint_sequence
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(tracked.read_text(encoding="utf-8"), formatted)
                 else:
-                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertIn("release.toml", result.stdout + result.stderr)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("not properly formatted", result.stdout + result.stderr)
                     self.assertEqual(tracked.read_text(encoding="utf-8"), original)
                 if copy is not None:
                     self.assertEqual(copied_toml.read_text(encoding="utf-8"), formatted)
 
     def test_check_reads_the_worktree_when_a_formatted_copy_is_open(self) -> None:
         self.use_real_toml_tools()
+        # Taplo can fail without printing the file name. Keep its real exit status.
+        taplo = self.root / "bin/taplo"
+        _ = taplo.rename(taplo.with_suffix(".real"))
+        self.write_shell(taplo, 'exec "$0.real" "$@" >/dev/null 2>&1\n')
         tracked = self.root / ".claude/config/release.toml"
         tracked.parent.mkdir(parents=True)
         _ = tracked.write_text("value=1\n", encoding="utf-8")
@@ -184,8 +190,8 @@ run_lint_sequence
         _ = (copied / ".claude/config/release.toml").write_text("value = 1\n", encoding="utf-8")
         self.environment["LINT_COPY_TREE"] = str(copied)
         result = self.invoke_taplo_at(self.root / "src", "--check")
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(str(tracked), result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("not properly formatted", result.stdout + result.stderr)
         self.assertEqual(tracked.read_text(encoding="utf-8"), "value=1\n")
 
     def test_taplo_uses_workspace_config_when_lint_starts_in_a_member_directory(self) -> None:
