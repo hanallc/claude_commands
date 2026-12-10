@@ -845,8 +845,9 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
             if instance:
                 boxes.append(GateTermination(reservation.attempt, ledger.GateCleanupTargets(region, (instance,)),
                                              reservation.owner))
-            elif 'arguments' in launch:
-                token = ledger.text(ledger.mapping(launch['arguments']), 'ClientToken')
+            elif 'arguments' in launch or reservation.client_token:
+                token = (ledger.text(ledger.mapping(launch['arguments']), 'ClientToken') if 'arguments' in launch
+                         else reservation.client_token)
                 uncertain.append(UncertainGateLaunch(reservation, (region,), 'Name=client-token,Values=' + token))
             elif item.launch_record_checked:
                 worker.book.resolve_gate(reservation.attempt, ledger.GateAbsent(int(worker.clock())),
@@ -1789,9 +1790,10 @@ class GateWorker:
                     {'Key': 'Workload', 'Value': 'cloud-claude-gate'}, {'Key': 'Name', 'Value': 'cloud-claude-gate'}, {'Key': 'GateAttempt', 'Value': ledger.text(request, 'attempt')},
                     {'Key': 'ExpiresAt', 'Value': str(request['expires'])},
                     {'Key': policy.cost_explorer_tag_key, 'Value': policy.cost_explorer_tag_value}]
+            client_token = ledger.text(request, 'attempt') + '-' + str(offset)
             arguments: dict[str, object] = {
                 'LaunchTemplate': {'LaunchTemplateId': regional['template'], 'Version': regional['version']},
-                'MinCount': 1, 'MaxCount': 1, 'ClientToken': ledger.text(request, 'attempt') + '-' + str(offset),
+                'MinCount': 1, 'MaxCount': 1, 'ClientToken': client_token,
                 'InstanceType': size,
                 'InstanceMarketOptions': {'MarketType': 'spot', 'SpotOptions': {
                     'MaxPrice': str(offer_policy.cap), 'SpotInstanceType': 'one-time',
@@ -1820,7 +1822,8 @@ class GateWorker:
                             if retry == 0:
                                 _ = hold.enter_context(self._cli_timing.step('prepare_gate_launch'))
                                 launch_booking = hold.enter_context(
-                                    self.book.gate_launch_transaction(attempt, self.box_region, self.settings_path))
+                                    self.book.gate_launch_transaction(attempt, self.box_region, self.settings_path,
+                                                                      client_token=client_token))
                                 self.size_vcpus = vcpus
                                 if not fresh_assignment and self.clock() >= expires:
                                     launch_booking.close_gate(attempt, int(self.clock()))
@@ -2040,7 +2043,7 @@ class GateWorker:
                 return {'status': 'fallback', 'reason': 'The CPU gate trial has no cost reservation'}
             with ExitStack() as hold:
                 _ = hold.enter_context(self._cli_timing.cost_ledger_step('prepare_gate_booking'))
-                booking = hold.enter_context(self.book.gate_booking_transaction(self.settings_path))
+                booking = hold.enter_context(self.book.gate_booking_transaction(self.settings_path, clock=self.clock))
                 if new_launch and previous is None:
                     if not paired:
                         with step('charges'):

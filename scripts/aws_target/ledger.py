@@ -50,6 +50,7 @@ ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation", "transfe
 
 LEDGER_VERSION = 2
 _GATE_START_VERSION = 3
+_GATE_START_TARGET_BYTES = 32 * 1024
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
 
 
@@ -346,6 +347,7 @@ class GateReservation:
     termination_reason_code: str = ''
     instance_last_seen_at: int | None = None
     guest_boot_at: int | None = None
+    client_token: str = ''
 
     def with_runtime_observation(self, observation: GateRuntimeObservation | GateGuestRuntime) -> GateReservation:
         if isinstance(observation, GateGuestRuntime):
@@ -1640,7 +1642,8 @@ def _decode_gate_reservation(item: dict[str, object], attempt: str) -> GateReser
         termination_observed_at=instant(item, 'termination_observed_at') if 'termination_observed_at' in item else None,
         termination_reason_code=text(item, 'termination_reason_code') if 'termination_reason_code' in item else '',
         instance_last_seen_at=instant(item, 'instance_last_seen_at') if 'instance_last_seen_at' in item else None,
-        guest_boot_at=instant(item, 'guest_boot_at') if 'guest_boot_at' in item else None)
+        guest_boot_at=instant(item, 'guest_boot_at') if 'guest_boot_at' in item else None,
+        client_token=text(item, 'client_token') if 'client_token' in item else '')
 
 
 def _hana_exposure_state(record: dict[str, object]) -> HanaExposureOpen | HanaExposureClosed:
@@ -1742,6 +1745,7 @@ def _encode_gate_reservation(r: GateReservation) -> dict[str, object]:
         **({'gpu_bundle_transfer': {'size_bytes': r.gpu_bundle_transfer.size_bytes, 'usd': str(r.gpu_bundle_transfer.usd)}}
            if isinstance(r.gpu_bundle_transfer, GpuBundleTransfer) else {}),
         **({'placement_claim': r.placement_claim} if r.placement_claim else {}),
+        **({'client_token': r.client_token} if r.client_token else {}),
         **({OUTSIDE_DAILY_LIMIT: r.daily_limit.words} if isinstance(r.daily_limit, OutsideDailyLimit) else {}),
         **({'cleanup': {
             'region': r.cleanup.targets.region,
@@ -3162,6 +3166,7 @@ class _GateStartRecord:
     trials: Mapping[str, tuple[Decimal, Decimal]]
     quota_refusals: tuple[GateQuotaRefusal, ...] = ()
     closed: _ClosedGateSpending | None = None
+    shared: dict[str, object] | None = None
 
     def open_evidence(self) -> LedgerEvidence:
         return LedgerEvidence(gate_reservations=[row.reservation for row in self.bookings],
@@ -3174,6 +3179,19 @@ class _GateStartRecord:
         bookings = tuple(replace(row, reservation=changed[row.reservation.attempt]) for row in self.bookings)
         return replace(self, revision=self.revision + 1, bookings=bookings,
                        quota_refusals=tuple(state.gate_quota_refusals))
+
+    def with_shared_evidence(self, state: LedgerEvidence) -> _GateStartRecord:
+        shared = _encode(replace(state, gate_reservations=[], gate_quota_refusals=[], events=[], decision={},
+                                 cost_explorer_reads=[]))
+        candidate = replace(self, shared=shared)
+        length = len(json.dumps(candidate.encode(), separators=(',', ':')).encode()) + 1
+        return candidate if length <= _GATE_START_TARGET_BYTES else replace(self, shared=None)
+
+    def closed_for(self, spending_revision: str, now: int, zone: ZoneInfo) -> _ClosedGateSpending | None:
+        if (spending_revision != self.spending_inputs or now < self.as_of or now // 86400 != self.as_of // 86400
+                or datetime.fromtimestamp(now, zone).date() != datetime.fromtimestamp(self.as_of, zone).date()):
+            return None
+        return self.closed
 
     def encode(self) -> dict[str, object]:
         def periods(totals: Mapping[str, _LimitAmount]) -> dict[str, object]:
@@ -3188,6 +3206,7 @@ class _GateStartRecord:
                                       for row in self.bookings],
                 'gate_quota_refusals': _encode_gate_quota_refusals(self.quota_refusals),
                 'closed_spending': self.closed.encode() if self.closed is not None else None,
+                'shared_resources': self.shared,
                 'spending_totals': {'daily': periods(self.daily), 'monthly': periods(self.monthly),
                     'trials': _encode_gate_trials(self.trials)}}
 
@@ -3218,7 +3237,8 @@ class _GateStartRecord:
                    periods('daily'), periods('monthly'), _decode_gate_trials(totals['trials']),
                    _decode_gate_quota_refusals(document),
                    _ClosedGateSpending.decode(mapping(document['closed_spending']))
-                   if document.get('closed_spending') is not None else None)
+                   if document.get('closed_spending') is not None else None,
+                   mapping(document['shared_resources']) if document.get('shared_resources') is not None else None)
 
 
 @dataclass(frozen=True)
@@ -3878,7 +3898,7 @@ class CostLedger:
         updated = replace(record, revision=record.revision + 1, spending_inputs=inputs.spending_revision, as_of=now,
                           bookings=tuple(row for row in record.bookings if row.number != booking.number),
                           quota_refusals=tuple(state.gate_quota_refusals))
-        updated = self._price_gate_start(updated, state, settings_path)
+        updated = self._price_gate_start(updated, state, settings_path).with_shared_evidence(state)
         document = updated.encode()
         with (self.directory / 'cost-ledger.lock').open('a') as lock:
             if isinstance(lock_wait, LedgerLockDeadline):
@@ -3903,6 +3923,7 @@ class CostLedger:
         if self.gate_start_inputs(settings_path) != inputs:
             raise SpendingInputsChanged('Cost files changed during the spending check')
         record = replace(record, bookings=tuple(open_bookings), quota_refusals=tuple(state.gate_quota_refusals))
+        record = record.with_shared_evidence(state)
         return _PreparedGateStart(inputs, record, tuple(ended),
                                   _encode(replace(state, gate_reservations=[])))
 
@@ -3937,6 +3958,20 @@ class CostLedger:
             if self.gate_start_inputs(settings_path) != inputs:
                 raise SpendingInputsChanged('Cost files changed during the spending check')
             write_text_atomic(self.path, encoded)
+
+    def refresh_gate_start(self, settings_path: Path, now: int) -> None:
+        """Replace expired totals after reading bills and history outside the lock."""
+        inputs = self.gate_start_inputs(settings_path)
+        if not isinstance(inputs.ledger, _SpendingFileVersion):
+            raise LedgerUnavailable('the gate start record is unavailable')
+        record = _GateStartRecord.decode(mapping(cast(object, json.loads(_read_spending_bytes(self.path, inputs.ledger)))))
+        policy = read_settings(settings_path)
+        if record.closed_for(inputs.spending_revision, now, policy.accounting_zone) is not None:
+            return
+        state = self._reconciled_snapshot(now)
+        updated = replace(record, revision=record.revision + 1, spending_inputs=inputs.spending_revision, as_of=now)
+        updated = self._price_gate_start(updated, state, settings_path).with_shared_evidence(state)
+        self.publish_gate_start(updated, inputs, settings_path)
 
     def gate_claim_reservations(self, claim_id: str) -> tuple[GateReservation, ...]:
         """Read the reservations for a placement claim without the account lock."""
@@ -4477,14 +4512,18 @@ class CostLedger:
                                                      daily_limit=booking.daily_limit, publish_index=True))
 
     @contextmanager
-    def gate_booking_transaction(self, settings_path: Path | None = None) -> Generator[GateBookingTransaction]:
+    def gate_booking_transaction(self, settings_path: Path | None = None, *, clock: Callable[[], float] = time.time
+                                 ) -> Generator[GateBookingTransaction]:
         """Reserve and check the booking before a gate launch."""
         if self._has_gate_start():
             def owner(attempt: str, saved: GateWorkerOwner, now: float) -> None:
                 self.gate_owner(attempt, saved, now=now)
 
+            def refresh(path: Path) -> None:
+                self.refresh_gate_start(path, int(clock()))
+
             launch = self._gate_start_launch_steps(settings_path)
-            yield GateBookingTransaction(lambda _path: None, self.reserve_gate, owner, launch.check_launch_booking)
+            yield GateBookingTransaction(refresh, self.reserve_gate, owner, launch.check_launch_booking)
             return
         with self._locked() as state:
             def saved_charges(settings_path: Path) -> None:
@@ -4499,11 +4538,14 @@ class CostLedger:
                 partial(self._set_gate_owner, state), launch.check_launch_booking)
 
     @contextmanager
-    def gate_launch_transaction(self, attempt: str, region: str, settings_path: Path | None = None
+    def gate_launch_transaction(self, attempt: str, region: str, settings_path: Path | None = None, *,
+                                client_token: str = '',
                                 ) -> Generator[GateLaunchTransaction]:
         """Save the launch region before the last cap check."""
         if self._has_gate_start():
-            self.gate_region(attempt, region)
+            with self._locked(gate_only=True) as state:
+                self._set_gate_region(state, attempt, region, client_token=client_token)
+                self._save(state)
             yield self._gate_start_launch_steps(settings_path)
             return
         with self.transaction() as state:
@@ -4639,9 +4681,10 @@ class CostLedger:
             self._set_gate_region(state, attempt, region)
             self._save(state)
 
-    def _set_gate_region(self, state: LedgerEvidence, attempt: str, region: str) -> None:
+    def _set_gate_region(self, state: LedgerEvidence, attempt: str, region: str, *, client_token: str = '') -> None:
         booking = self._launchable_gate(state, attempt)
-        state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, region=region)
+        state.gate_reservations[state.gate_reservations.index(booking)] = replace(
+            booking, region=region, client_token=client_token or booking.client_token)
 
     def gate_owner(self, attempt: str, owner: GateWorkerOwner, *, now: float = 0) -> None:
         """Save the worker identity before an attempt can launch a box."""
@@ -5788,19 +5831,16 @@ class GateSpendingReader:
     def _project_booking(self, snapshot: GateSpendingSnapshot, settings_path: Path, request: GateReservation, *,
                          save: bool, checked_at: int | None = None) -> _GateBookingProjection:
         state = snapshot.evidence
-        settings = read_settings(settings_path)
         now = request.at if checked_at is None else checked_at
         record = snapshot.start_record
         inputs = self._book.gate_start_inputs(settings_path) if record is not None else None
+        settings = read_settings(settings_path)
         closed: _ClosedGateSpending | None = None
         if record is not None and inputs is not None:
+            closed = record.closed_for(inputs.spending_revision, now, settings.accounting_zone)
             history = _GateBookingHistory(self._book.directory)
-            state = history.account(record.epoch)
-            if (inputs.spending_revision == record.spending_inputs and record.as_of <= now
-                    and now // 86400 == record.as_of // 86400
-                    and datetime.fromtimestamp(now, settings.accounting_zone).date()
-                        == datetime.fromtimestamp(record.as_of, settings.accounting_zone).date()):
-                closed = record.closed
+            state = (_decode(record.shared) if closed is not None and record.shared is not None
+                     else history.account(record.epoch))
             if closed is None:
                 pending = {row.attempt: row for row in snapshot.evidence.gate_reservations}
                 saved = sorted((*record.bookings, *history.read(record)), key=lambda row: row.number)
@@ -5859,7 +5899,7 @@ class GateSpendingReader:
                           last_booking_number=maximum, bookings=(*record.bookings, _GateStartBooking(maximum, proposed)),
                           daily=daily, monthly=monthly, trials=trials,
                           closed=closed or _ClosedGateSpending.prepare(state, settings, now))
-        return _GateBookingProjection('', updated, inputs)
+        return _GateBookingProjection('', updated.with_shared_evidence(state), inputs)
 
     def _require_current_inputs(self, snapshot: GateSpendingSnapshot) -> None:
         launches = snapshot.launches

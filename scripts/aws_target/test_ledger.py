@@ -1814,8 +1814,16 @@ class LedgerTests(CostFixture):
                     if allows:
                         db.execute('DELETE FROM bookings').close()
                 reader = ledger.GateSpendingReader(folder)
-                self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, proposal),
-                                 '' if allows else 'monthly_limit')
+                if allows:
+                    with mock.patch.object(sqlite3, 'connect', side_effect=AssertionError('the current check used history')):
+                        self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, proposal), '')
+                else:
+                    self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, proposal),
+                                     'monthly_limit')
+                    ledger.CostLedger(folder).refresh_gate_start(self.settings, now)
+                    with mock.patch.object(sqlite3, 'connect', side_effect=AssertionError('the refreshed check used history')):
+                        self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, proposal),
+                                         'monthly_limit')
 
     def test_gate_start_staging_refuses_a_changed_spending_revision(self) -> None:
         self.inventory(self.start)
@@ -1941,12 +1949,37 @@ class LedgerTests(CostFixture):
         self.assertEqual(document['last_booking_number'], 2)
         self.assertEqual([row['attempt'] for row in ledger.rows(document, 'gate_reservations')], [request.attempt])
 
-        with book.gate_launch_transaction(request.attempt, request.region, self.settings) as launch:
+        with book.gate_launch_transaction(request.attempt, request.region, self.settings, client_token='next-0') as launch:
             self.assertEqual(launch.check_launch_booking(self.settings, request.attempt, now), '')
+        self.assertEqual(book.read_open_gate_evidence().gate_reservations[0].client_token, 'next-0')
         book.resolve_gate(request.attempt, ledger.GateRunning('i-next'))
         book.resolve_gate(request.attempt, ledger.GateTerminated(now + 600, 'i-next'), settings_path=self.settings)
         self.assertEqual(book.read_open_gate_evidence().gate_reservations, [])
         self.assertEqual([row.attempt for row in book.read_snapshot().gate_reservations], [ended.attempt, request.attempt])
+
+    def test_compact_start_keeps_shared_costs_and_fits_ten_open_bookings(self) -> None:
+        self.inventory(self.start, '744')
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '24.5', 'monthly_limit_usd': '1000'})
+        now = self.start + 7200
+        request = ledger.GateReservation('next', now, now + 3600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.extend(replace(request, attempt=f'pending-{index}', usd_per_hour=Decimal(0))
+                                           for index in range(10))
+            state.gate_reservations.extend(replace(request, attempt=f'ended-{index}', at=self.start, expires=now,
+                state=ledger.GateTerminated(now, f'i-{index}'), usd_per_hour=Decimal(0)) for index in range(200))
+        expected = self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, request)
+        self.assertEqual(expected, 'daily_limit')
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, now)
+        self.assertLessEqual((staging / self.book.path.name).stat().st_size, 32 * 1024)
+        reader = ledger.GateSpendingReader(staging)
+        with mock.patch.object(sqlite3, 'connect', side_effect=AssertionError('the current check used history')):
+            snapshot = reader.read_snapshot()
+            self.assertEqual(len(snapshot.evidence.gate_reservations), 10)
+            self.assertEqual(reader.gate_booking_refusal(snapshot, self.settings, request), expected)
 
     def test_price_refresh_uses_the_configured_interval_across_restart(self) -> None:
         calls: list[int] = []
