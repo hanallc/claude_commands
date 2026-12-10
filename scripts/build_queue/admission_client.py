@@ -7,7 +7,7 @@ from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime
 from enum import Enum, auto
 from importlib import import_module
 import errno
@@ -1783,13 +1783,16 @@ def machine_pin() -> wire.MachinePin:
 
 
 def permission_end(clock_time: str, now: datetime) -> datetime | None:
-    """The next HH:MM in the user's zone after now, or None when the text is not a time."""
+    """HH:MM today or YYYY-MM-DD HH:MM in the user's zone, or None when the text is not such a time."""
+    day, _, time_of_day = clock_time.strip().rpartition(" ")
     try:
-        hour, minute = (int(part) for part in clock_time.split(":"))
+        hour, minute = (int(part) for part in time_of_day.split(":"))
         end = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if day:
+            end = datetime.combine(date.fromisoformat(day.strip()), end.timetz())
     except ValueError:
         return None
-    return end if end > now else end + timedelta(days=1)
+    return end
 
 
 def _print_machine_permission(member: str, machine: str, until: str, words: str) -> int:
@@ -1798,13 +1801,16 @@ def _print_machine_permission(member: str, machine: str, until: str, words: str)
 
     end = permission_end(until, datetime.now(user_zone.user_zone()))
     if end is None:
-        print(f"Refused: --until needs a time as HH:MM in the user's zone, not {until}.", file=sys.stderr)
+        print(f"Refused: --until needs HH:MM or YYYY-MM-DD HH:MM in the user's zone, not {until}.", file=sys.stderr)
+        return 2
+    if end <= datetime.now(user_zone.user_zone()):
+        print(f"Refused: --until {until} is in the past; give a later time, or a date and a time.", file=sys.stderr)
         return 2
     answer = allow_machine(member, machine, end.timestamp(), words)
     if isinstance(answer, wire.Refused):
         print(f"Refused: {answer.reason}.", file=sys.stderr)
         return 2
-    ends = datetime.fromtimestamp(answer.until, UTC).astimezone(user_zone.user_zone()).strftime("%H:%M %Z")
+    ends = datetime.fromtimestamp(answer.until, UTC).astimezone(user_zone.user_zone()).strftime("%Y-%m-%d %H:%M %Z")
     print(f"Allowed: the next run of {answer.member} goes to {answer.machine}. "
           + f"The permission ends at {ends} if no run uses it.")
     return 0
@@ -2823,7 +2829,7 @@ def main(argv: list[str] | None = None) -> int:
         "allow-machine", help="a producer pins the next run of one staff member to one machine (List 2602)")
     _ = allow_parser.add_argument("member", help="the staff member whose next run goes to the machine")
     _ = allow_parser.add_argument("machine", help="the machine name")
-    _ = allow_parser.add_argument("--until", required=True, help="HH:MM in the user's zone; an unused permission ends then")
+    _ = allow_parser.add_argument("--until", required=True, help="HH:MM today or YYYY-MM-DD HH:MM in the user's zone; an unused permission ends then")
     _ = allow_parser.add_argument("words", help="the reason in words")
     _ = subcommands.add_parser(
         "machine-pin", help="print the machine a producer pinned this caller's next run to, then the producer and reason")

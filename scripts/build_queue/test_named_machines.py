@@ -491,7 +491,7 @@ class MachinePermissionTests(unittest.TestCase):
                 wire.MachinePermissionRequest("r", "builds", "mac", self.case.fixture.clock.now() + 60, "proof"),
                 service.Connection(peer)),
                 [wire.Refused("only a producer can give a machine permission; the caller is the showrunner builds")])
-        self.assertEqual(self.allow(member="nobody"), [wire.Refused("no staff member is named nobody")])
+        self.assertEqual(self.allow(member="nobody"), [wire.Refused("no one staff member is named nobody")])
         self.assertEqual(self.allow(words=" "), [wire.Refused(
             "a machine permission needs a staff member, a machine and the reason in words")])
         self.assertEqual(self.allow(minutes=0), [wire.Refused("a machine permission needs an end time in the future")])
@@ -499,6 +499,37 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertIsInstance(refusal, wire.Refused)
         self.assertTrue(isinstance(refusal, wire.Refused) and refusal.reason.startswith("no machine is named mars"))
         self.assertEqual(self.case.fixture.server.machine_permissions, {})
+
+    def test_a_refused_request_does_not_take_the_permission(self) -> None:
+        _ = self.allow()
+        self.as_showrunner()
+        with redirect_stderr(io.StringIO()):
+            refusals = named_refusals(self.case.replies(self.case.request(caller_supplied=True, names=("natedev",))))
+        self.assertEqual(len(refusals), 1)
+        permission = self.case.fixture.server.machine_permissions[str(self.showrunner.id)]
+        self.assertIsInstance(permission.run, wire.NoRun, "the refused request leaves the permission unused")
+
+    def test_a_permitted_run_keeps_only_the_permitted_machine(self) -> None:
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step()
+        saved = self.case.fixture.server.placement_requests[first.episode].constraints
+        self.assertEqual(saved.selection, placement.PinnedHost("mac"))
+        self.assertTrue(saved.candidates)
+        self.assertEqual({candidate.destination.target for candidate in saved.candidates}, {"mac"})
+
+    def test_a_second_permission_is_refused_while_a_live_run_holds_one(self) -> None:
+        _ = self.allow()
+        self.as_showrunner()
+        _ = self.step()
+        self.assertEqual(self.allow(machine="natedev"), [wire.Refused(
+            "a live run of builds holds a permission for mac until the run ends")])
+
+    def test_a_worker_holds_the_permission_of_its_unit(self) -> None:
+        unit = staff.StaffId("unit-id")
+        worker = replace(self.showrunner, id=staff.StaffId("worker-id"), kind="worker", parent=staff.ReportsTo(unit))
+        self.assertEqual(named_machines.permission_holder(worker), "unit-id")
+        self.assertEqual(named_machines.permission_holder(self.showrunner), str(self.showrunner.id))
 
     def test_the_permission_survives_a_service_restart(self) -> None:
         _ = self.allow()
@@ -509,10 +540,12 @@ class MachinePermissionTests(unittest.TestCase):
 
 
 class PermissionEndTests(unittest.TestCase):
-    def test_the_end_is_the_next_clock_time(self) -> None:
+    def test_the_end_is_today_or_the_given_date(self) -> None:
         now = datetime(2026, 12, 9, 23, 30, tzinfo=UTC)
         self.assertEqual(client.permission_end("23:45", now), datetime(2026, 12, 9, 23, 45, tzinfo=UTC))
-        self.assertEqual(client.permission_end("01:00", now), datetime(2026, 12, 10, 1, 0, tzinfo=UTC))
+        # A time earlier today stays today; the command refuses it as past.
+        self.assertEqual(client.permission_end("01:00", now), datetime(2026, 12, 9, 1, 0, tzinfo=UTC))
+        self.assertEqual(client.permission_end("2026-12-10 01:00", now), datetime(2026, 12, 10, 1, 0, tzinfo=UTC))
         self.assertIsNone(client.permission_end("25:00", now))
         self.assertIsNone(client.permission_end("soon", now))
 

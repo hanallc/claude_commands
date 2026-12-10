@@ -3176,6 +3176,12 @@ def row_line_name(row: records.Waiter) -> str:
 
 
 @cache
+def _staff_member(reference: str) -> staff.StaffRow | None:
+    """The staff row that a staff id, a current session id or one exact name gives (List 2602)."""
+    row = staff.local_snapshot().resolve_member_reference(reference)
+    return row if isinstance(row, staff.StaffRow) else None
+
+
 def loaded_git_revision(source_root: Path) -> str:
     """Read the source revision once per process."""
     try:
@@ -3250,7 +3256,7 @@ class AdmissionServer:
             else lambda pid: named_machines.local_caller_role(pid, proc.path))
         # List 2602: the staff row that a producer names to hold a machine permission.
         self.member_row: Callable[[str], staff.StaffRow | None] = (member_row if member_row is not None
-            else lambda reference: staff.local_snapshot().by_member_reference(reference))
+            else _staff_member)
         # List 2602: the queue's own natedev-coverage check, which proves a Linux-only step after a Mac step.
         self.linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] = (
             linux_only_after_mac if linux_only_after_mac is not None else named_machines.linux_only_after_mac)
@@ -10014,7 +10020,7 @@ done
         role = self.caller_role(_peer_pid(connection))
         if not isinstance(role, named_machines.NotProducer):
             return request
-        permission = self._run_permission(role.member_id, request.run)
+        permission = self._held_permission(role.member_id, request.run)
         permitted = (permission is not None and set(machines) <= {permission.machine}
                      and (fact is None or named_machines.fact_machine(fact) == permission.machine))
         if machines and not permitted:
@@ -10023,9 +10029,15 @@ done
             unproved = self._unproved_fact(fact, request)
             if unproved:
                 return wire.Refused(named_machines.fact_refusal(fact, unproved))
-        if permission is None or machines or fact is not None or not isinstance(request, wire.PlacementRequest):
+        if permission is None:
             return request
-        return replace(request, route=named_machines.permission_route(permission))
+        ruled: wire.Request | wire.Refused = request
+        if not machines and fact is None and isinstance(request, wire.PlacementRequest):
+            ruled = named_machines.pinned_request(request, permission)
+        if not isinstance(ruled, wire.Refused):
+            # Only a request that the rule lets through takes the permission.
+            self._take_permission(role.member_id, request.run, permission)
+        return ruled
 
     def _unproved_fact(self, fact: target_config.StepFact, request: wire.PlacementRequest) -> str:
         """Why the queue cannot prove the step fact from the earlier steps of this run, or empty when it can (List 2602).
@@ -10061,8 +10073,8 @@ done
         saved = self.run_steps.get(key, wire.RunSteps(request.run))
         self.run_steps[key] = replace(saved, steps=(*saved.steps, step))
 
-    def _run_permission(self, member_id: str, run: wire.RunIdentity | wire.NoRun) -> wire.MachinePermission | None:
-        """The permission of this run; the member's next run takes an unused permission before its end time."""
+    def _held_permission(self, member_id: str, run: wire.RunIdentity | wire.NoRun) -> wire.MachinePermission | None:
+        """The permission this run holds, or the unused one it can take before its end time; nothing is taken here."""
         permission = self.machine_permissions.get(member_id) if member_id else None
         if permission is None:
             return None
@@ -10073,17 +10085,24 @@ done
                 del self.machine_permissions[member_id]
                 self.persist()
             return None
-        del self.machine_permissions[member_id]
         if self.clock.now() >= permission.until:
+            del self.machine_permissions[member_id]
             self.persist()
             return None
+        return permission
+
+    def _take_permission(self, member_id: str, run: wire.RunIdentity | wire.NoRun,
+                         permission: wire.MachinePermission) -> None:
+        """The run takes an unused permission; later steps of the same run keep it until the run ends."""
+        if isinstance(permission.run, wire.RunIdentity):
+            return
+        del self.machine_permissions[member_id]
         if isinstance(run, wire.RunIdentity):
             # Later steps of the same run keep the pin; a step outside a run uses the permission one time.
             self.machine_permissions[member_id] = replace(permission, run=run)
         print(f"memory admission: producer {permission.producer} pinned this run of {permission.member} "
               + f"to {permission.machine}: {permission.words}", file=sys.stderr, flush=True)
         self.persist()
-        return permission
 
     def _machine_pin(self, connection: Connection | NoConnection) -> wire.MachinePin:
         """The machine of the caller's waiting permission; the question takes nothing."""
@@ -10121,11 +10140,15 @@ done
         except staff.StaffUnreadable as error:
             return wire.Refused(f"the staff record cannot be read, so no permission was given: {error}")
         if row is None:
-            return wire.Refused(f"no staff member is named {request.member}")
+            return wire.Refused(f"no one staff member is named {request.member}")
         if row.kind == "producer":
             return wire.Refused(f"{row.name} is a producer and needs no permission")
-        self.machine_permissions[str(row.id)] = wire.MachinePermission(
-            str(row.id), row.name, role.name, machine, words, request.until)
+        holder = named_machines.permission_holder(row)
+        held = self.machine_permissions.get(holder)
+        if held is not None and isinstance(held.run, wire.RunIdentity) and self._run_alive(held.run):
+            return wire.Refused(f"a live run of {held.member} holds a permission for {held.machine} until the run ends")
+        self.machine_permissions[holder] = wire.MachinePermission(
+            holder, row.name, role.name, machine, words, request.until)
         print(f"memory admission: producer {role.name} pins the next run of {row.name} to {machine}: {words}",
               file=sys.stderr, flush=True)
         self.persist()

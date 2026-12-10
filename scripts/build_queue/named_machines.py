@@ -12,7 +12,7 @@ only when its supervisor process is on the caller's chain.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from scripts.agents import detached_run_record, worker_lifecycle
@@ -48,6 +48,13 @@ class NotProducer:
 
     reason: str
     member_id: str = ""
+
+
+def permission_holder(row: staff.StaffRow) -> str:
+    """The staff id that holds a machine permission for this row: a unit or showrunner itself, a worker its unit (List 2602)."""
+    if row.kind in ("unit", "showrunner") or not isinstance(row.parent, staff.ReportsTo):
+        return str(row.id)
+    return str(row.parent.id)
 
 
 type CallerRole = ProducerCaller | NotProducer
@@ -98,6 +105,19 @@ def local_machine() -> str:
     from scripts.build_targets import build_targets
 
     return build_targets.local_target().name
+
+
+def pinned_request(request: wire.PlacementRequest, permission: wire.MachinePermission
+                   ) -> wire.PlacementRequest | wire.Refused:
+    """The request of a permitted run that asks for nothing: only the permitted machine is a candidate (List 2602)."""
+    constraints = request.constraints
+    candidates = tuple(candidate for candidate in constraints.candidates
+                       if candidate.destination.target == permission.machine)
+    if not candidates:
+        return wire.Refused(f"producer {permission.producer} pinned this run to {permission.machine}, "
+                            + "and this step cannot run there")
+    return replace(request, route=permission_route(permission), constraints=replace(
+        constraints, candidates=candidates, selection=placement.PinnedHost(permission.machine)))
 
 
 def permission_route(permission: wire.MachinePermission) -> target_config.StepRoute:
@@ -165,7 +185,7 @@ def _role(row: staff.StaffRow | None, missing: str) -> CallerRole:
     if row is None:
         return NotProducer(missing)
     if row.kind != "producer":
-        return NotProducer(f"the {row.kind} {row.name}", str(row.id))
+        return NotProducer(f"the {row.kind} {row.name}", permission_holder(row))
     return ProducerCaller(row.name)
 
 
