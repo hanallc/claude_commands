@@ -5010,6 +5010,7 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(report["scheduled_runs"], {"error": "Scheduled runs are unavailable."})
 
     def test_scheduled_runs_lists_the_director_group_scan_without_the_recovery_timers(self) -> None:
+        _ = write_config_fixture(self.root / "machines.conf")
         scan = "director-group-scan-linux"
         recovery = (
             "director-group-recovery-linux-bf892bd02fbddc3b19ec1c94",
