@@ -6906,6 +6906,7 @@ print('200', end='')
         return fixture
 
     def run_gate_with_slow_history(self, seconds: float, *, red_part: int = 0, missing_history: bool = False,
+                                  initial_test_budget_s: float | None = None,
                                   interrupted_boxes: Sequence[int] = (), guest_error: str = '',
                                   guest_error_part: int = 1,
                                   repeat_after_error: Literal['current', 'legacy'] | None = None,
@@ -6970,8 +6971,12 @@ print('200', end='')
                     self.assertNotIn('instance', launch)
                 return fake(arguments, **options)
 
-            worker = cloud_gate.GateWorker(AwsCli('fixture-scaler', region, 1, execute=transport), book,
-                self.settings, sidecar, clock=lambda: now, pause=lambda _: None)
+            api = AwsCli('fixture-scaler', region, 1, execute=transport)
+            worker_now = now
+            if initial_test_budget_s is not None and not request.get('deadline_part'):
+                reserve_s = api.timeout_s + cloud_gate.settings().number('result_margin_s')
+                worker_now = ledger.instant(request, 'expires') - reserve_s - initial_test_budget_s
+            worker = cloud_gate.GateWorker(api, book, self.settings, sidecar, clock=lambda: worker_now, pause=lambda _: None)
             with mock.patch.object(book, '_recover_saved_bills'):
                 outcome = worker.execute(folder, request, deployment, outcome_path=folder / 'outcome.json')
             if request.get('deadline_part') is True:
@@ -7051,7 +7056,20 @@ print('200', end='')
         return outcome, boxes, output.getvalue()
 
     def test_slow_box_estimate_that_fits_uses_one_box(self) -> None:
-        outcome, boxes, _ = self.run_gate_with_slow_history(700)
+        outcome, boxes, _ = self.run_gate_with_slow_history(600)
+        assert isinstance(outcome, cloud_gate.CloudCompleted)
+        self.assertTrue(outcome.run.passed)
+        self.assertEqual([len(box) for box in boxes], [24])
+
+    def test_l890_splits_with_estimate_headroom(self) -> None:
+        outcome, boxes, _ = self.run_gate_with_slow_history(898.10 * 16 / 24, initial_test_budget_s=980.21)
+        assert isinstance(outcome, cloud_gate.CloudCompleted)
+        self.assertTrue(outcome.run.passed)
+        self.assertEqual([len(box) for box in boxes], [12, 12])
+
+    def test_l890_uses_one_box_with_zero_estimate_headroom(self) -> None:
+        self.configure_gate(f'# range: 0..100\n{cloud_gate.ESTIMATE_HEADROOM_PERCENT_KEY}=0')
+        outcome, boxes, _ = self.run_gate_with_slow_history(898.10 * 16 / 24, initial_test_budget_s=980.21)
         assert isinstance(outcome, cloud_gate.CloudCompleted)
         self.assertTrue(outcome.run.passed)
         self.assertEqual([len(box) for box in boxes], [24])
@@ -7098,7 +7116,7 @@ print('200', end='')
         self.assertIn('test_two.py', boxes[0] + boxes[1])
 
     def test_split_falls_back_to_the_previous_admission_check_when_a_part_cannot_fit(self) -> None:
-        outcome, boxes, output = self.run_gate_with_slow_history(1200)
+        outcome, boxes, output = self.run_gate_with_slow_history(930)
         assert isinstance(outcome, cloud_gate.CloudCompleted)
         self.assertTrue(outcome.run.passed)
         self.assertEqual([len(box) for box in boxes], [24])

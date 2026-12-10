@@ -1256,6 +1256,9 @@ Startup timing skips damaged rows. Spending checks still require valid rows.
 Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
 For each module, admission uses its slowest recent pass at the candidate vCPU count.
 The estimate uses the larger of the longest module time and the sum of module times divided by the vCPU count.
+The worker increases this estimate by `estimate_headroom_percent` for one box and for each split part.
+The default is 25%.
+Set the value to 0 to keep the previous estimate.
 Admission keeps each known module time when other modules have no measured pass.
 It estimates each missing time from its share of the previous admission estimate, when available.
 The previous estimate uses the history stop limit divided by `gate_time_limit_factor`.

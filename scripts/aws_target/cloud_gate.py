@@ -245,6 +245,7 @@ def settings() -> conf.ConfigRead:
 
 
 LIFETIME_LIMIT = limit_stops.ConfigLimit('cloud_gate', 'lifetime_minutes')
+ESTIMATE_HEADROOM_PERCENT_KEY: Final = 'estimate_headroom_percent'
 
 
 def record_lifetime_stop(request: dict[str, object], stop: str) -> None:
@@ -1032,8 +1033,9 @@ def slow_module_seconds(modules: Sequence[str], vcpus: int) -> dict[str, float]:
     return {module: wall for module, (wall,) in zip(modules, rows, strict=True) if wall is not None}
 
 
-def module_run_estimate(seconds: Sequence[float], vcpus: int) -> float:
-    return max(max(seconds), sum(seconds) / vcpus) if seconds else 0.0
+def module_run_estimate(seconds: Sequence[float], vcpus: int, headroom_percent: float = 0.0) -> float:
+    estimate_s = max(max(seconds), sum(seconds) / vcpus) if seconds else 0.0
+    return estimate_s * (1 + headroom_percent / 100)
 
 
 def balance_module_times(times: dict[str, float]) -> GateParts:
@@ -1783,6 +1785,11 @@ class GateWorker:
         fallback_variants: list[tuple[int, bool]] = []
         split: CloudSplitRequired | None = None
 
+        @cache
+        def headroom_percent() -> float:
+            return conf.read_or_repository('cloud_gate', missing_keys_from_repository=True).number(
+                ESTIMATE_HEADROOM_PERCENT_KEY)
+
         def defer_launch(offset: int, vcpus: int, times: dict[str, float], reserve_s: float,
                          split: CloudSplitRequired | None, *, use_history_only: bool,
                          has_slow_estimate: bool) -> CloudSplitRequired | None:
@@ -1791,7 +1798,9 @@ class GateWorker:
             if can_split and times and split is None:
                 parts = balance_module_times(times)
                 part_budget = values.whole('lifetime_minutes') * 60 - reserve_s
-                if all(module_run_estimate([times[module] for module in part], vcpus) <= part_budget for part in parts):
+                headroom = headroom_percent()
+                if all(module_run_estimate([times[module] for module in part], vcpus, headroom) <= part_budget
+                       for part in parts):
                     split = CloudSplitRequired(parts=parts)
             if has_slow_estimate:
                 fallback_variants.append((offset, True))
@@ -1849,7 +1858,8 @@ class GateWorker:
             history_run_s = seconds / factor if factor else 0.0
             missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
             times = {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
-            expected_run_s = module_run_estimate(list(times.values()), vcpus) if slow else history_run_s
+            expected_run_s = (module_run_estimate(list(times.values()), vcpus, headroom_percent())
+                              if slow else history_run_s)
             reserve_s = 0.0
             if expected_run_s:
                 reserve_s = self.api.timeout_s + values.number('result_margin_s')
