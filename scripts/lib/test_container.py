@@ -25,6 +25,7 @@ from unittest.mock import patch
 
 from scripts.lib import build_folders, conf, git_files, process_stop, process_supervisor
 from scripts.lib.python_startup import runtime_test_proof
+from scripts.lib.socket_test_support import descriptor_socket_path
 
 
 def _alternate_mounts(objects: Path, installed: Path, live_state: Path) -> list[str]:
@@ -105,6 +106,10 @@ def _account_home() -> Path:
     return Path(getpwuid(os.getuid()).pw_dir)
 
 
+def _account_runtime() -> Path:
+    return Path(f"/run/user/{os.getuid()}")
+
+
 def _container_argv(executable: str, argv: Sequence[str], checkout: Path, run_folder: Path,
                     ready_fd: int) -> list[str]:
     home = _account_home().resolve()
@@ -117,7 +122,8 @@ def _container_argv(executable: str, argv: Sequence[str], checkout: Path, run_fo
     git_mounts = _git_mounts(checkout, installed, live_state, run_folder)
     state = run_folder / "state"
     state.mkdir(mode=0o700)
-    runtime = f"/run/user/{os.getuid()}"
+    runtime = _account_runtime()
+    manager_sockets = (runtime / "systemd/private", runtime / "bus")
     hidden_paths = tuple(path for path in ("/build", "/session", "/run/fcp-server", "/run/nvidia-xdriver")
                          if os.path.isdir(path))
     # Make the private mounts first. Restore the checkout and attempt at their original paths.
@@ -126,8 +132,11 @@ def _container_argv(executable: str, argv: Sequence[str], checkout: Path, run_fo
         *(word for path in _PRIVATE_TEMP_PATHS for word in ("--tmpfs", path, "--chmod", "1777", path)),
         "--mqueue", "/dev/mqueue",
         *(word for path in hidden_paths for word in ("--tmpfs", path)),
-        "--tmpfs", "/run/user", "--dir", runtime, "--chmod", "0700", runtime,
+        "--tmpfs", "/run/user",
         "--tmpfs", str(home), "--chmod", "0700", str(home),
+        "--dir", str(runtime), "--chmod", "0700", str(runtime),
+        *(word for path in manager_sockets if not path.is_symlink() and path.is_socket()
+          for word in ("--ro-bind-try", str(path), str(path))),
         *(word for name in (".cache", ".config", ".local/share", ".local/bin", ".cargo", ".rustup")
           for word in ("--dir", str(home / name))),
         *(word for name in (".cargo/bin", ".rustup/toolchains", ".nix-profile")
@@ -138,7 +147,7 @@ def _container_argv(executable: str, argv: Sequence[str], checkout: Path, run_fo
         *(("--remount-ro", "/build") if "/build" in hidden_paths else ()),
         "--setenv", "HOME", str(home), "--setenv", "XDG_CACHE_HOME", str(home / ".cache"),
         "--setenv", "XDG_CONFIG_HOME", str(home / ".config"), "--setenv", "XDG_DATA_HOME", str(home / ".local/share"),
-        "--setenv", "XDG_STATE_HOME", str(state), "--setenv", "XDG_RUNTIME_DIR", runtime,
+        "--setenv", "XDG_STATE_HOME", str(state), "--setenv", "XDG_RUNTIME_DIR", str(runtime),
         "--setenv", "CARGO_HOME", str(home / ".cargo"), "--setenv", "RUSTUP_HOME", str(home / ".rustup"),
         "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "SSH_AUTH_SOCK",
         "--chdir", str(checkout), "--info-fd", str(ready_fd), "--", *argv,
@@ -372,7 +381,7 @@ class StateFolderCanary(unittest.TestCase):
         bwrap = shutil.which("bwrap")
         if bwrap is None:
             self.skipTest("requires Bubblewrap")
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as resources:
             root = Path(directory)
             home = root / "home"
             checkout = home / "worktrees/run"
@@ -384,9 +393,22 @@ class StateFolderCanary(unittest.TestCase):
                 folder = home / name
                 folder.mkdir(parents=True)
                 _ = (folder / "outside").write_text("fixture\n", encoding="utf-8")
+            runtime = home / "runtime"
+            (runtime / "systemd").mkdir(parents=True)
+            for folder in (runtime, runtime / "systemd"):
+                (folder / "outside").touch()
+            manager_sockets = (runtime / "systemd/private", runtime / "bus")
+            for path in manager_sockets:
+                listener = resources.enter_context(socket.socket(socket.AF_UNIX))
+                descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    listener.bind(descriptor_socket_path(descriptor, path.name))
+                finally:
+                    os.close(descriptor)
             ipc = str(Path("/proc/self/ns/ipc").stat().st_ino)
             prepare_ns: list[int] = []
-            with patch.object(sys.modules[__name__], "_account_home", return_value=home):
+            with (patch.object(sys.modules[__name__], "_account_home", return_value=home),
+                  patch.object(sys.modules[__name__], "_account_runtime", return_value=runtime)):
                 for index in range(7):
                     folder = root / f"prepare-{index}"
                     folder.mkdir()
@@ -398,7 +420,8 @@ class StateFolderCanary(unittest.TestCase):
             attempt.mkdir()
             probe = [sys.executable, "-I", "-S", "-c", _PRIVATE_MOUNTS_PROBE, str(checkout), str(attempt), ipc,
                      *_PRIVATE_TEMP_PATHS]
-            with patch.object(sys.modules[__name__], "_account_home", return_value=home):
+            with (patch.object(sys.modules[__name__], "_account_home", return_value=home),
+                  patch.object(sys.modules[__name__], "_account_runtime", return_value=runtime)):
                 command = _container_argv(bwrap, probe, checkout, attempt, 2)
             result = process_supervisor.run(command, cwd=checkout, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -466,6 +489,10 @@ for name in sys.argv[4:]:
 assert Path("/proc/self/ns/ipc").stat().st_ino != int(sys.argv[3])
 assert Path("/dev/mqueue").is_mount()
 assert "DBUS_SESSION_BUS_ADDRESS" not in os.environ
+runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+assert (runtime / "systemd/private").is_socket()
+assert (runtime / "bus").is_socket()
+assert not (runtime / "systemd/outside").exists()
 assert (home / ".local/state").samefile(attempt / "state")
 if Path("/build").exists():
     assert os.statvfs("/build").f_flag & os.ST_RDONLY

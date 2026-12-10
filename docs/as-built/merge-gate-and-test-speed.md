@@ -1035,6 +1035,8 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   It hides `/session`, `/run/fcp-server` and `/run/nvidia-xdriver` when present.
   It provides private `/tmp`, `/var/tmp`, `/dev/shm`, `/dev/mqueue` and an IPC namespace.
   It creates a private `/run/user/<uid>` and clears the inherited user bus address.
+  It mounts the live `systemd/private` and `bus` sockets read-only when present.
+  It hides all other entries in the live runtime folder.
   The gate starts and stops the module scope outside Bubblewrap.
   The gate removes these folders with the existing test run cleanup.
   The parent holds the gate lease and uses a `g-*` name for a gate or a `t-*` name for affected tests.
