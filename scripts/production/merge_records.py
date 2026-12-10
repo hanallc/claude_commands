@@ -27,7 +27,9 @@ from scripts.production.delivery_store import MergeRecordRefused as MergeRecordR
 from scripts.production.delivery_store import NoVisibleChange as NoVisibleChange
 from scripts.production.delivery_store import load, record_path, records_for_merge, save
 from scripts.production.delivery_store import records as records
-_PHASE_ITEM = re.compile(r"^(?!l10n)l([1-9][0-9]*)(?![0-9])", re.IGNORECASE)  # l10n is localization, not List 10
+from scripts.production.item_refs import phase_item as phase_item
+from scripts.production.item_refs import resolve_items as resolve_items
+
 PUBLISHED = "origin/main"
 CONFIG_FOLDER = "config/"
 _UNIT_MERGE = re.compile(r"^Merge \S+ (?:phase )?\S+(?: shrink| as-built)? \([0-9a-f]{7,40}\) into \S+$")
@@ -94,19 +96,6 @@ def _commits(repo: Path, source: str, base: str, merge: str = "") -> list[tuple[
         sha, subject, message = entry.split("\x1f", 2)
         rows.append((sha, subject, message))
     return rows
-
-
-def phase_item(phase: str) -> str:
-    """The List item a phase id names, such as l2607 or L2607p2; empty when it names none."""
-    match = _PHASE_ITEM.match(phase.strip())
-    return f"L{match[1]}" if match else ""
-
-
-def resolve_items(phase: str, messages: Sequence[str], subjects: Sequence[str]) -> tuple[str, ...]:
-    """The phase record first, then item trailers, then List N in the subjects."""
-    if named := phase_item(phase):
-        return (named,)
-    return tuple(sorted(change_review.named_work_items(messages, subjects)))
 
 
 def refusal(kind: DeliveryKind, source: str) -> str:

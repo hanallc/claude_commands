@@ -65,17 +65,6 @@ class MergeRecordTests(unittest.TestCase):
         _ = self.git("merge", "-q", "--no-ff", "-m", f"Merge alpha phase {phase} ({source[:7]}) into main", source)
         return source, self.git("rev-parse", "HEAD")
 
-    def test_the_phase_record_names_the_item_first(self) -> None:
-        self.assertEqual(merge_records.resolve_items("l2607", ["Change-Review-Item: L5"], ["List 9"]), ("L2607",))
-
-    def test_a_localization_phase_names_no_item(self) -> None:
-        self.assertEqual(merge_records.phase_item("l10n-dates"), "")
-        self.assertEqual(merge_records.resolve_items("l10n", ["Change-Review-Item: L5"], []), ("L5",))
-
-    def test_an_item_trailer_comes_before_list_words_in_the_subjects(self) -> None:
-        self.assertEqual(merge_records.resolve_items("2", ["work\n\nChange-Review-Item: L5\n"], ["List 9"]), ("L5",))
-        self.assertEqual(merge_records.resolve_items("2", ["work"], ["fix the gate (List 9)"]), ("L9",))
-
     def test_a_merge_that_names_no_item_is_refused_with_its_fix(self) -> None:
         _ = self.git("checkout", "-q", "-b", "unit")
         source = self.commit("a.txt", "plain work")
