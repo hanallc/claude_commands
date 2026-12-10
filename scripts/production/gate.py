@@ -114,6 +114,7 @@ from scripts.production.affected_modules import (  # noqa: E402
 from scripts.lib.release_waiter import local_release_waiter  # noqa: E402
 from scripts.buildlog import store  # noqa: E402
 from scripts.buildlog.store import host_name  # noqa: E402
+from scripts.lib.python_startup import runtime_test_proof
 from scripts.lib.python_startup.sitecustomize import GATE_PARENT_SOURCE_FD
 from scripts.lib.testing_folders import PreparedTestRunsParent, private_roots, test_run_folder
 from scripts.lib.user_zone import user_zone  # noqa: E402
@@ -1495,8 +1496,8 @@ def module_order(modules: Sequence[tuple[str, Path]], timings: dict[str, float],
 
 
 @cache
-def _gate_program_source() -> BinaryIO:
-    """Keep the gate source open while this process launches test modules."""
+def _gate_program_source(_pid: int) -> BinaryIO:
+    """Keep a source descriptor for this process, including after a fork."""
     return Path(__file__).resolve().open("rb")
 
 
@@ -1525,7 +1526,7 @@ def gate_child_environment(environment: Mapping[str, str], descriptors: tuple[in
         job_environment[name] = value
     job_environment["GATE_PARENT_PID"] = str(os.getpid())
     if sys.platform == "linux" and kind is GateJobKind.TEST_MODULE:
-        source = _gate_program_source().fileno()
+        source = _gate_program_source(os.getpid()).fileno()
         job_environment[GATE_PARENT_SOURCE_FD] = str(source)
         descriptors = (*descriptors, source)
     return job_environment, descriptors
@@ -2312,7 +2313,7 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
                max_running_jobs: int = DEFAULT_MAX_RUNNING_JOBS, *,
                source: Literal["tests-only", "checkpoint"] = "tests-only", full: bool = False,
                mode: SuiteMode = SuiteMode.GATE,
-               machine: SharedMachine | HoldExemptNamedModuleMachine | WholeMachine = SHARED_MACHINE,
+               machine: SharedMachine | HoldExemptNamedModuleMachine | ParentGateAssignment | WholeMachine = SHARED_MACHINE,
                suite_location: GateSuiteLocation = CHECKOUT_TEST_RUNS,
                local_grant: LocalGateAssignment | NoLocalGateGrant = NO_LOCAL_GATE_GRANT,
                selected: AllModules | SelectedModules | NamedModules = ALL_MODULES,
@@ -2326,7 +2327,7 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
 
 def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float, max_running_jobs: int, *,
                 source: Literal["tests-only", "checkpoint"], full: bool, mode: SuiteMode,
-                machine: SharedMachine | HoldExemptNamedModuleMachine | WholeMachine,
+                machine: SharedMachine | HoldExemptNamedModuleMachine | ParentGateAssignment | WholeMachine,
                 suite_location: GateSuiteLocation,
                 local_grant: LocalGateAssignment | NoLocalGateGrant, selected: AllModules | SelectedModules | NamedModules,
                 imports: tuple[str, ...],
@@ -2335,7 +2336,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     rerun_failed_modules = shared or isinstance(selected, (SelectedModules, NamedModules)) or machine.rerun_failed_modules
     named = isinstance(selected, NamedModules)
     placed = isinstance(local_grant, LocalGateAssignment)
-    under_parent = shared and named and not placed and isinstance(outer_reservation(match_cpu_pool=True), OuterReservation)
+    under_parent = (isinstance(machine, ParentGateAssignment)
+                    or (shared and named and not placed
+                        and isinstance(outer_reservation(match_cpu_pool=True), OuterReservation)))
     needs_shared_slots = shared and not under_parent
     if under_parent:
         max_running_jobs = 1
@@ -4673,7 +4676,12 @@ class AwsGateAssignment:
     assignment: placement.PlacementAssignment
 
 
-GateTarget = str | LocalGateAssignment | MacLinuxAssignment | AwsGateAssignment | NoGateAssignment
+class ParentGateAssignment:
+    """Use the placement and resources of an active parent gate."""
+
+
+GateTarget = (str | LocalGateAssignment | MacLinuxAssignment | AwsGateAssignment
+              | ParentGateAssignment | NoGateAssignment)
 
 
 class GateAssignmentRefused(GateRefused):
@@ -4730,8 +4738,6 @@ def checked_gate_target(args: GateArguments) -> GateTarget:
     source = Path(args.repo).expanduser().resolve() if args.affected or args.tests_only else None
     placed = current_gate_placement(SuiteMode.TARGETED if args.affected else SuiteMode.GATE, args.gate_job, source=source)
     target = placement_target(placed)
-    if isinstance(target, AwsGateAssignment) and not args.prepared_copy:
-        raise GateAssignmentRefused("A direct gate cannot take an AWS assignment")
     flag = gate_natedev_only_flag(args.command)
     if flag is not None and not isinstance(placed, NoGateAssignment) and placed.assignment.destination.target != "natedev":
         raise GateAssignmentRefused(
@@ -5077,6 +5083,14 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                 return run
             finally:
                 release_local_gate(local_assignment, status)
+        case ParentGateAssignment() as parent:
+            if named:
+                return run_suites(repo, mode=mode, machine=parent,
+                                  selected=NamedModules(tuple(f"scripts/{name}" for name in named)),
+                                  time_limit=gate_record.NoGateTimeLimit("named modules"))
+            return run_routed(lambda _routed, _dirty: run_suites(
+                repo, type_dirs, module_time_limit_s, source=source, full=full, mode=mode,
+                machine=parent, selected=NO_TEST_MODULES if types_only else ALL_MODULES))
         case "natedev" | NoGateAssignment():
             if imports:
                 return run_named_modules(repo, named, mode, imports=imports)
@@ -5386,6 +5400,19 @@ def submit_committed_gate(repo: Path, arguments: Sequence[str]) -> int:
             return error.exit_code
 
 
+def has_gate_parent() -> bool:
+    """Check the gate module proof before reusing a parent's placement."""
+    if sys.platform != "linux" or os.environ.get("BUILDLOG_CALLER") not in (SuiteMode.GATE.value, SuiteMode.TARGETED.value):
+        return False
+    if not isinstance(runtime_test_proof.gate_parent(), runtime_test_proof.UnverifiedGateParent):
+        return True
+    try:
+        scope = runtime_test_proof.process_cgroup(os.getpid())
+    except OSError:
+        return False
+    return not runtime_test_proof.direct_test_unit(scope) and runtime_test_proof.within_test_limit()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from scripts.build_queue import first_step
     prepared = os.environ.get("BUILDLOG_PREPARED_COPY")
@@ -5417,28 +5444,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         test_mode = args.affected or args.tests_only or args.types_only
         if test_mode and handed_off and not args.prepared_copy:
             raise GateRefused("Use the prepared checkout as the gate repository.")
-        target = NO_GATE_ASSIGNMENT if args.nightly or args.types_only else checked_gate_target(args)
         with ExitStack() as scope:
-            if isinstance(target, NoGateAssignment):
-                if args.promote_only:
-                    target = "natedev"
-                elif args.modules and isinstance(parent := outer_reservation(match_cpu_pool=True), OuterReservation):
+            target: GateTarget = NO_GATE_ASSIGNMENT
+            if test_mode and not args.prepared_copy and "BUILDLOG_PLACEMENT_FILE" not in os.environ:
+                parent = outer_reservation(match_cpu_pool=True)
+                if isinstance(parent, OuterReservation):
                     scope.enter_context(first_step.report_parent_gate_targets(parent))
-                    target = "natedev"
-                elif test_mode and not args.prepared_copy and "BUILDLOG_PLACEMENT_FILE" not in os.environ:
-                    try:
-                        repo = git_files.locate(source).toplevel
-                    except git_files.NotACheckout:
-                        if args.affected:
-                            raise
-                        repo = source
-                    # A checkout without a gate script needs the installed runner.
-                    if (args.affected or (repo / copies.GATE_SCRIPT).is_file()
-                            or git(repo, "cat-file", "-e", f"HEAD:{copies.GATE_SCRIPT}").returncode == 0):
-                        return submit_committed_gate(repo, arguments)
+                    target = ParentGateAssignment()
+                elif has_gate_parent():
+                    target = ParentGateAssignment()
+                else:
+                    check_named_modules(source, args.modules)
+                    return submit_committed_gate(git_files.locate(source).toplevel, arguments)
+            elif not args.nightly and not args.types_only:
+                target = checked_gate_target(args)
             if args.types_only:
+                check_target: Callable[[], GateTarget] = (
+                    partial(checked_gate_target, args) if isinstance(target, NoGateAssignment) else lambda: target)
                 with unwind_gate_on_sigterm():
-                    return type_check(args, source, partial(checked_gate_target, args))
+                    return type_check(args, source, check_target)
+            if args.promote_only and isinstance(target, NoGateAssignment):
+                target = "natedev"
             checkpoint = not (args.affected or args.tests_only or args.nightly or args.promote_only)
             with unwind_gate_on_sigterm(settle_sigint=args.nightly) if not checkpoint else nullcontext():
                 return run_gate_command(args, target)

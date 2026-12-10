@@ -31,7 +31,9 @@ from scripts.production.staff_test_support import isolated_staff_file, fixture_m
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GateResultUnknown
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.gate_test_support import gate_suites, nightly_child_checkout, nightly_child_process, wait_for_file
+from scripts.production.gate_test_support import (
+    gate_suites, nightly_child_checkout, nightly_child_process, prepared_gate_main, wait_for_file,
+)
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -414,7 +416,7 @@ class MergeGateTypesTests(GateSuitesFixture):
             arguments.extend(["--production", production])
         owner = nullcontext() if production else mock.patch.object(gate, "nightly_owner", return_value="fixture-showrunner")
         with owner:
-            return invoke_cli(gate, lambda: gate.main(arguments), arguments,
+            return invoke_cli(gate, lambda: prepared_gate_main(arguments), arguments,
                               self.environment, self.root, environment_lock=self.admission.loop_access)
 
     def test_types_only_checks_the_checkout_and_starts_no_test_module(self) -> None:

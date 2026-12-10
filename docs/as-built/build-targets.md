@@ -55,7 +55,9 @@ Named module tests on `mac-linux` use `run.time_limit_seconds` for each module a
 The controller writes a gate record for a full or `--affected` guest run in the `mac-linux` folder of Buildlog.
 The record selection is `full` or `affected`, as on natedev. A named run writes no record.
 The record includes module times and Mac load at the start and end.
-A nested named gate reuses its live parent reservation on natedev.
+A nested gate reuses its parent's placement and runs one job at a time.
+On natedev, the gate checks the live parent reservation.
+In a guest, it checks the parent gate process proof.
 Copy wrappers apply this rule before target overrides.
 Promotion without tests uses natedev.
 Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.

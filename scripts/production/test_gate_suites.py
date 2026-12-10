@@ -37,6 +37,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.test_times import gate_record
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
 from scripts.lib.checkout_test_support import copy_runtime
+from scripts.production.gate_test_support import prepared_gate_main
 from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, install_test_runner, seal_runtime, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.test_gate_default_placement import placed
@@ -1086,7 +1087,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
                 self.admission.allow_next_start()
                 os.environ["BUILDLOG_UNIT"] = "fixture-unit"
-                code = gate.main(["--tests-only", "--repo", str(checkout),
+                code = prepared_gate_main(["--tests-only", "--repo", str(checkout),
                                   "--module", "hooks/test_first.py", "--module", "lib/test_second.py"])
             finally:
                 for grant in occupied:
@@ -1117,7 +1118,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                                                  side_effect=AssertionError("unexpected cloud route")))
             for name in ("PassedTreeLedger", "record_gate_run"):
                 _ = blocked.enter_context(mock.patch.object(gate, name, side_effect=AssertionError(name)))
-            code = gate.main(["--tests-only", "--repo", str(self.checkout),
+            code = prepared_gate_main(["--tests-only", "--repo", str(self.checkout),
                               "--module-time-limit-s", "0.000001",
                               "--module", "hooks/test_first.py", "--module", "lib/test_second.py"])
         self.assertEqual(code, 1, output.getvalue())
