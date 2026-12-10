@@ -351,7 +351,8 @@ The push and retirement wait only for submission. A sweep failure stays separate
 Only one unused-folder sweep runs at a time. Each run except `--dry-run` holds `unused-folders.lock` in the lint sweep state folder. A second sweep prints one line and stops before its first check.
 The nightly sweep uses both hosts and all managed repositories. When the Mac is off by its switch (`enabled.mac=off`), the sweep prints one line and skips it. That is not a failure, so no alert goes out.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
-The sweep sends bob one keyed notice per folder that needs a person. It sends notices in report mode too.
+The sweep sends the `build-folder-sweep-alerts` duty holder one keyed notice per folder that needs manual work.
+The sweep sends notices in report mode too. The duty holder also receives nightly sweep failures.
 A finished worktree with changes needs a person.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.

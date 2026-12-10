@@ -20,6 +20,11 @@ from scripts.buildlog import ci, cli, machine_facts, machine_watch, memory, samp
 from scripts.buildlog.test_index import use_test_log
 from scripts.lint.memory_test_support import config_environment
 from scripts.message.session_send_test_support import forbid_real_sender
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
+
+HOLDER = duty_holder_fixture(staff.Duty.MACHINE_OUTAGE_ALERTS)
+ADDRESS = f"staff:{HOLDER.id}"
 
 
 def setUpModule() -> None:
@@ -54,6 +59,7 @@ class MemoryStopTests(unittest.TestCase):
         self.cursor = self.root / "memory-stop.cursor"
         self.enterContext(mock.patch.dict(os.environ, {**config_environment(self.root / "config"), "USER_ZONE": "UTC",
                                                        "BUILDLOG_BUILDS_CGROUP": f"/sys/fs/cgroup{QUEUE_CGROUP}"}))
+        _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((HOLDER,))))
         _ = self.enterContext(mock.patch.object(store, "root", return_value=self.root))
         _ = self.enterContext(mock.patch.object(store, "host_name", return_value="natedev"))
         _ = self.enterContext(mock.patch.object(sample, "sample", side_effect=self.take_sample))
@@ -111,7 +117,7 @@ class MemoryStopTests(unittest.TestCase):
         self.at = START + 60
 
     def assert_notice(self, detail: str, *, cursor: str = "stop") -> None:
-        self.assertEqual(sorted(recipient for recipient, _, _ in self.sent), ["bob", "builds"])
+        self.assertEqual(sorted(recipient for recipient, _, _ in self.sent), [ADDRESS])
         for _, key, message in self.sent:
             self.assertIn(f"natedev:{BOOT}:{cursor}", key)
             self.assertIn(detail, message)
@@ -397,30 +403,30 @@ class MemoryStopTests(unittest.TestCase):
     def test_a_failed_send_retries_the_same_key_on_the_next_pass(self) -> None:
         self.start()
         self.add_journal("stop", START + 10, GLOBAL, kernel=True)
-        self.refuse.add("builds")
+        self.refuse.add(ADDRESS)
         self.check_sample()
         self.assertEqual(self.cursor.read_text().strip(), "old")
-        self.assertEqual([recipient for recipient, _, _ in self.sent], ["bob"])
+        self.assertEqual(self.sent, [])
         attempts = set(self.attempts)
         self.refuse.clear()
         self.at += 60
         self.check_sample()
         self.assert_notice("Kernel global OOM killed cargo")
         self.assertEqual(set(self.attempts), attempts)
-        self.assertEqual(sum(recipient == "builds" for recipient, _ in self.attempts), 2)
+        self.assertEqual(sum(recipient == ADDRESS for recipient, _ in self.attempts), 2)
         self.assertEqual(self.cursor.read_text().strip(), "stop")
 
     def test_a_retry_names_the_steps_that_ran_at_the_stop(self) -> None:
         self.start()
         self.add_journal("stop", START + 10, GLOBAL, kernel=True)
         self.queue_admit(START + 9)
-        self.refuse.add("builds")
+        self.refuse.add(ADDRESS)
         self.check_sample()
-        self.assertEqual([recipient for recipient, _, _ in self.sent], ["bob"])
+        self.assertEqual(self.sent, [])
 
         self.queue_end(START + 30, outcome="failed", reservation="reservation-55", peak=4 * memory.GIB)
         self.refuse.clear()
         self.at += 60
         self.check_sample()
         self.assert_notice("- check in fixture-check (pid 55)")
-        self.assertIn("peak 4.0 GiB", self.sent[1][2])
+        self.assertIn("peak 4.0 GiB", self.sent[0][2])

@@ -1156,7 +1156,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   `memory_stop_reruns` in `config/gate.conf` sets the reruns alone after a memory stop; the default is one.
   The gate reads this count at use. Memory stops do not count toward the eight ordinary failures that prevent reruns.
   Another memory stop after the last allowed rerun fails the gate and retains the reason.
-  Each stop sends sdlc a peer message with the gate, module, peak, limit, and next action.
+  Each stop sends the `gate-alerts` duty holder a message with the gate, module, peak, limit, and next action.
   A failed send prints one line and does not change the gate result.
   The gate record retains the key `cap_mib` for the governor value in MiB.
 - **Running job limit.** A module starts only when memory admits it and fewer than `max(1, (os.cpu_count() or 2) // 2)` jobs run: half the cores, with a minimum of one. The basedpyright job counts as one. `run_suites` accepts `max_running_jobs` for tests; there is no environment variable or command-line flag. The `Gate tests:` line names the limit once. On 2026-10-28, starting nearly all modules at once raised one-minute load from 71.6 to 339.7 and made every module 3–5 times slower.

@@ -30,7 +30,7 @@ from statistics import median
 import subprocess
 import sys
 from time import monotonic
-from typing import TypedDict, cast, final
+from typing import TYPE_CHECKING, TypedDict, cast, final
 from uuid import uuid4
 
 from scripts.alerts import active, switch
@@ -49,6 +49,9 @@ from scripts.notify import push_texts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.code_version import changed_since, loaded_source_paths, source_version
 
+if TYPE_CHECKING:
+    from scripts.production import staff
+
 
 SNAPSHOT_ERROR_PATTERNS = (
     r'^An error occurred \(',
@@ -66,7 +69,6 @@ SNAPSHOT_DUMP_LINE = re.compile(
 HOURS_GAP_ALERT = 24
 SNAPSHOT_FAILED_ALERT = 27
 CPU_GATE_IMAGE_ALERT = 68
-BOB_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
 CPU_GATE_IMAGE_ALERT_STATE = 'cpu-gate-image-alert.json'
 CPU_GATE_IMAGE_ACTION = 'Run the CPU gate image step.'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
@@ -369,21 +371,25 @@ def hours_gap_message(day: str, size: str, region: str, check: run_cost.HoursChe
 
 
 def send_hours_gap(message: str, delivery_timeout: float) -> bool:
-    """Check whether send.py delivers the message, keeps it for bob's next batch, or accepts it for bob's queue.
-    A switched-off alert counts as sent."""
+    """Send the hours gap to the AWS cost duty. A switched-off alert counts as sent."""
+    from scripts.production import staff
+
     if not switch.allowed(HOURS_GAP_ALERT):
         return True
-    return send_bob('AWS hours check', message, delivery_timeout)
+    return send_duty_notice(staff.Duty.AWS_COST_CHANGES, 'AWS hours check', message, delivery_timeout)
 
 
-def send_bob(sender: str, message: str, delivery_timeout: float, *, urgent: bool = False) -> bool:
+def send_duty_notice(duty: staff.Duty, sender: str, message: str, delivery_timeout: float, *, urgent: bool = False) -> bool:
+    from scripts.production import duty_alert
+
     flags = ('--urgent',) if urgent else ()
-    command = send_argv('--to', BOB_RECIPIENT, '--from', sender,
-                        '--timeout', f'{delivery_timeout:g}', *flags, '--text', message)
     try:
+        recipient = duty_alert.recipient(duty)
+        command = send_argv('--to', recipient.address, '--from', sender,
+                            '--timeout', f'{delivery_timeout:g}', *flags, '--text', recipient.message(message))
         result = subprocess.run(command, capture_output=True, text=True, check=False,
                                 timeout=send_budget.seconds(delivery_timeout))
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     return (isinstance(outcome, send_result.ConfirmedSendOutcome)
@@ -548,21 +554,24 @@ def cpu_gate_image_alert_tick(settings_path: Path, directory: Path, *, execute: 
                 active.record(CPU_GATE_IMAGE_ALERT, active.ActiveAlert(
                     happened='\n'.join(f'{region}: {reason}' for region, reason in failures.items()),
                     since=since, action=CPU_GATE_IMAGE_ACTION, notice=message,
-                    sent_to='bob' if 'last_send' in state else '—', clears='All gate regions have current images.'))
+                    sent_to='aws-gate-faults duty' if 'last_send' in state else '—',
+                    clears='All gate regions have current images.'))
         except OSError as error:
             print(f'aws_target: could not update the Alerts page state ({type(error).__name__})', file=sys.stderr)
 
 
 def send_cpu_gate_image_notice(configuration: conf.ConfigRead, message: str, *, urgent: bool) -> bool:
-    if send_bob('AWS CPU gate image check', message, configuration.number('snapshot_notification_timeout_s'),
-                urgent=urgent):
+    from scripts.production import staff
+
+    if send_duty_notice(staff.Duty.AWS_GATE_FAULTS, 'AWS CPU gate image check', message,
+                        configuration.number('snapshot_notification_timeout_s'), urgent=urgent):
         return True
     print('aws_target: CPU gate image notice remains pending', file=sys.stderr)
     return False
 
 
 def hours_gap_notices(settings_path: Path, directory: Path, *, clock: Callable[[], float] = time.time) -> int:
-    """Send bob one message per type, region, and UTC day above the gap limit."""
+    """Send one alert per type, region, and UTC day above the gap limit."""
     configuration = conf.read(settings_path)
     limit = conf.decimal(configuration.text('billed_hours_gap_max_ratio'))
     end = datetime.fromtimestamp(clock(), UTC)

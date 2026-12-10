@@ -6,6 +6,8 @@ from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 from scripts.lib import cancellation, test_phase
 
 from scripts.build_queue.queue_fixture import write_memory_config
+from scripts.production import duty_alert, staff
+from scripts.production.staff_test_support import duty_holder_fixture
 
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping
@@ -453,6 +455,17 @@ def refuse_real_sender(command: list[str], *, message: str, timeout: float) -> s
     return subprocess.CompletedProcess(command, 1, "", "the admission test fixture starts no real sender")
 
 
+BUILD_QUEUE_HOLDER = duty_holder_fixture(staff.Duty.BUILD_QUEUE_ALERTS, "fixture-build-queue")
+BUILD_QUEUE_ADDRESS = f"staff:{BUILD_QUEUE_HOLDER.id}"
+_resolve_alert_duty = duty_alert.recipient
+
+
+def _fixture_alert_recipient(duty: staff.Duty, record: staff.StaffSnapshot | None = None) -> duty_alert.Recipient:
+    if record is None and duty is staff.Duty.BUILD_QUEUE_ALERTS:
+        record = staff.StaffSnapshot((BUILD_QUEUE_HOLDER,))
+    return _resolve_alert_duty(duty, record)
+
+
 class AdmissionFixture(ExitStack):
     """Every server test uses this temporary state, socket, clock and owner set."""
     def __init__(self, *, root: Path | None = None, log_dir: Path | None = None,
@@ -464,6 +477,7 @@ class AdmissionFixture(ExitStack):
         self.root: Path = root if root is not None else Path(self.enter_context(tempfile.TemporaryDirectory()))
         try:
             self.enter_context(mock.patch.dict(os.environ, gate_isolation_environment(self.root)))
+            _ = self.enter_context(mock.patch.object(duty_alert, "recipient", side_effect=_fixture_alert_recipient))
             # The server sends alerts from a background thread, so an alert can come after a test's own sender
             # patch ends. This patch lasts until the server closes; a test that checks an alert patches over it.
             _ = self.enter_context(mock.patch.object(service, "run_admission_sender", side_effect=refuse_real_sender))

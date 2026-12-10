@@ -229,13 +229,14 @@ The process uses the scaler profile to read self-owned images in each `cloud_gat
 Before each regional read, the worker checks for a refused key.
 A refused key stops queued reads and keeps the last complete result.
 Each region needs one available image with the description for the configured packages and the host's locked nixpkgs revision.
-An absent image or a failed AWS read sends one urgent `RED ALERT` to bob.
-The alert names the failed regions and tells bob to run the CPU gate image step.
+An absent image or a failed AWS read sends one urgent `RED ALERT` to the `aws-gate-faults` duty holder.
+The alert names the failed regions and asks the holder to run the CPU gate image step.
 
 `cpu_gate_image_check_interval_s` sets the check interval to 300 seconds.
 `cpu_gate_image_alert_repeat_s` sets the repeat interval to 900 seconds while any region fails.
 The worker repeats the latest known failures on the first tick at or after the repeat deadline.
-When every region passes again, the worker resets the repeat deadline and sends bob one recovery message if the switch is on.
+When every region passes again, the worker resets the repeat deadline.
+If the switch is on, it sends one recovery message to the `aws-gate-faults` duty holder.
 `cpu-gate-image-alert.json` records the check and alert times, the first failure time, and the failed regions.
 The AWS section of the Alerts page shows alert 68, `CPU gate images unavailable`.
 The row shows the configured intervals and turns red while a region fails.
@@ -564,7 +565,8 @@ The final fallback row includes the interruption count when retries or capacity 
 An assigned gate exits 79 when the journal confirms no launch.
 It exits 75 when a known machine fault prevents a verdict and the AWS assignment cannot retry.
 A checkpoint without replacement placement stays blocked.
-It exits 80 when the route cannot classify the launch or the missing verdict. The route sends bob one alert per claim.
+It exits 80 when the route cannot classify the launch or the missing verdict.
+The route sends the `aws-gate-faults` duty holder one alert per claim.
 A complete gate failure keeps its failed result and gets no retry.
 An uncertain launch or termination keeps its cost reservation until reconciliation confirms the end.
 The route reports pending settlement to the queue while the launch remains uncertain.
@@ -572,7 +574,7 @@ A SIGTERM or SIGINT during permission or execution triggers settlement for the e
 The route keeps a validated verdict for that claim before it imports the record or prints the log.
 The worker saves the verdict before it requests termination.
 After a termination timeout, the worker checks the instance state and repeats the stop within the cleanup deadline.
-If termination remains unconfirmed, the worker keeps the verdict and sends bob one alert for that attempt.
+If termination remains unconfirmed, the worker keeps the verdict and sends the `aws-gate-faults` duty holder one alert for that attempt.
 If import or log output fails, the route prints the error and keeps the verdict.
 The route omits the fallback launch row when it has a validated verdict.
 The gate defers stop signals from the start of settlement through the report.
@@ -1168,9 +1170,9 @@ Without a bill read, the recorded hours count every day in the window.
 `aws_target.hourly` checks the last `run_cost_days` days after its price read.
 `buildlog hourly` and `aws_target.py snapshot` both call it.
 The notices and the table use the same list of gate types.
-For each type, region, and UTC day above the limit, the check sends a message to bob's fixed staff ID.
+For each type, region, and UTC day above the limit, the check sends a message to the `aws-cost-changes` duty holder.
 The message gives the billed hours, ledger hours, gap, and limit.
-It asks bob to file an investigation and add it to the list.
+It asks the holder to file an investigation and add it to the list.
 The check saves the key `aws-hours-gap:<type>:<region>:<day>` in `hours-gap-notices.json` after `SENT`, `SKIPPED`, or `QUEUED`.
 After a failure or timeout, the next hourly run tries again.
 The check uses the sender's full time budget for the subprocess.

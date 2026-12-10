@@ -20,13 +20,16 @@ import unittest
 from unittest import mock
 
 from scripts.alerts import active, switch
-from scripts.aws_target import aws_target, aws_trial, deploy, key_refusal, ledger, plan_identity, price_days, run_cost, spot_table
+from scripts.aws_target import aws_target, aws_trial, cloud_gate, deploy, key_refusal, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
 from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.fixture_conf_keys import python_key_reads
 
@@ -324,9 +327,13 @@ class HoursGapPolicyTests(CostFixture):
                                        ('HELD: waits for review', 4, False)):
             with self.subTest(header=header):
                 answer = subprocess.CompletedProcess(['send.py'], code, header + '\n', '')
-                with (mock.patch.object(switch, 'allowed', return_value=True),
-                      mock.patch.object(subprocess, 'run', return_value=answer)):
+                holder = duty_holder_fixture(staff.Duty.AWS_COST_CHANGES)
+                with (mock.patch.object(staff, 'snapshot', return_value=staff.StaffSnapshot((holder,))),
+                      mock.patch.object(switch, 'allowed', return_value=True),
+                      mock.patch.object(subprocess, 'run', return_value=answer) as send):
                     self.assertEqual(aws_target.send_hours_gap('fixture notice', 5), accepted)
+                command = cast(list[str], send.call_args.args[0])
+                self.assertEqual(command[command.index('--to') + 1], f'staff:{holder.id}')
 
     def test_unreadable_settlement_policy_sends_no_gap_notice(self) -> None:
         self.remove('cost_explorer_unchanged_reads')
@@ -336,6 +343,38 @@ class HoursGapPolicyTests(CostFixture):
         notice.assert_not_called()
         self.assertIn('AWS bill settlement unavailable', errors.getvalue())
         self.assertIn('cost_explorer_unchanged_reads', errors.getvalue())
+
+    def test_aws_notices_name_the_missing_duty_for_the_console_owner(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.AWS_GATE_FAULTS)
+        owner = replace(holder, duties=())
+        _ = write_config_fixture(conf.path('console'), f'owner.default={owner.id}\n')
+        answer = subprocess.CompletedProcess([], 0, 'SENT: fixture', '')
+        with (mock.patch.object(staff, 'snapshot', return_value=staff.StaffSnapshot((owner,))),
+              mock.patch.object(switch, 'allowed', return_value=True),
+              mock.patch.object(subprocess, 'run', return_value=answer) as send):
+            self.assertTrue(aws_target.send_hours_gap('fixture cost', 5))
+            self.assertTrue(aws_target.send_cpu_gate_image_notice(conf.read(self.settings), 'fixture image', urgent=True))
+        for call, duty in zip(send.call_args_list, (staff.Duty.AWS_COST_CHANGES, staff.Duty.AWS_GATE_FAULTS), strict=True):
+            command = cast(list[str], call.args[0])
+            self.assertEqual(command[command.index('--to') + 1], f'staff:{owner.id}')
+            self.assertIn(f'No staff row holds {duty}', command[command.index('--text') + 1])
+
+    def test_gate_fault_and_image_notice_use_the_aws_gate_faults_holder(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.AWS_GATE_FAULTS)
+        answer = subprocess.CompletedProcess([], 0, 'SENT: fixture', '')
+        with (mock.patch.object(staff, 'snapshot', return_value=staff.StaffSnapshot((holder,))),
+              mock.patch.object(subprocess, 'run', return_value=answer) as send):
+            self.assertTrue(aws_target.send_cpu_gate_image_notice(conf.read(self.settings), 'fixture image', urgent=True))
+            cloud_gate.alert_gate_fault('fixture-key', 'fixture gate fault')
+        image, fault = send.call_args_list
+        command = cast(list[str], image.args[0])
+        self.assertEqual(command[command.index('--to') + 1], f'staff:{holder.id}')
+        self.assertEqual(command[command.index('--text') + 1], 'fixture image')
+        self.assertIn('--urgent', command)
+        command = cast(list[str], fault.args[0])
+        self.assertEqual(command[command.index('--to') + 1], f'staff:{holder.id}')
+        self.assertEqual(command[command.index('--key') + 1], 'fixture-key')
+        self.assertEqual(fault.kwargs['input'], 'fixture gate fault')
 
 
 class CpuGateImageAlertTests(AwsSettingsFixture):
@@ -358,9 +397,10 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         revision = 'fixture-revision'
         _ = self.enterContext(mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value=revision))
         self.description = deploy.cpu_gate_image_description({'revision': revision, 'packages': ['git', 'jq']})
-        _ = self.enterContext(mock.patch.object(aws_target, 'send_bob', side_effect=self.keep_notice))
+        _ = self.enterContext(mock.patch.object(aws_target, 'send_duty_notice', side_effect=self.keep_notice))
 
-    def keep_notice(self, sender: str, message: str, timeout: float, *, urgent: bool = False) -> bool:
+    def keep_notice(self, duty: staff.Duty, sender: str, message: str, timeout: float, *, urgent: bool = False) -> bool:
+        self.assertIs(duty, staff.Duty.AWS_GATE_FAULTS)
         self.notices.append((sender, message, timeout, urgent))
         return True
 
@@ -399,7 +439,7 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         number = aws_target.CPU_GATE_IMAGE_ALERT
         self.assertEqual(active.active()[number], active.ActiveAlert(
             happened='eu-west-1: no available image for the live package list', since=self.now,
-            action='Run the CPU gate image step.', notice=message, sent_to='bob',
+            action='Run the CPU gate image step.', notice=message, sent_to='aws-gate-faults duty',
             clears='All gate regions have current images.'))
         self.tick(9)
         self.assertEqual(len(self.reads), 2)

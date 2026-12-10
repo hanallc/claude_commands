@@ -1,8 +1,8 @@
 """One watch for every build machine: one notice when a machine runs no work for too long.
 
-A machine whose switch enabled.<machine> is on sends one notice when, for longer than its notice time, it is
-unusable or steps wait for it and it runs none. Nate gets a phone push only when a natedev, Mac or mac-linux machine does not
-answer: only he can repair that. Every other notice is a session message to bob and the builds showrunner.
+A machine with enabled.<machine> on sends a notice when it runs no work past the notice time.
+Nate gets a phone push when a machine fails in a way that requires his action.
+Other outage notices go to the machine-outage-alerts duty holder.
 `buildlog sample` runs `watch_once` each minute on natedev.
 """
 
@@ -40,8 +40,6 @@ if TYPE_CHECKING:
 SCRIPTS = Path(__file__).resolve().parents[1]
 SENDER = "Machine watch"
 UNREACHABLE_TEXT = "machine_watch.unreachable"
-SESSION_RECEIVERS = ("bob", "builds")
-"""Bob and the builds showrunner repair a machine that takes no work. The receivers are code, not configuration."""
 
 
 @dataclass(frozen=True)
@@ -508,6 +506,8 @@ AWS_TARGET = "claude-aws"
 
 def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | UnreachableMacAlert,
                 since: float, now: float) -> bool:
+    from scripts.production import duty_alert, staff
+
     if not switch.allowed(MACHINE_DOWN_ALERT) or machine == AWS_TARGET and not switch.allowed(AWS_ALERT):
         return True
     if isinstance(cause, UnreachableMacAlert):
@@ -516,9 +516,12 @@ def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | Un
         return push_to_nate(machine, since, now)
     text = (f"Machine watch: {machine} has run no work for {int((now - since) // 60)} min. {cause_text(cause)}\n"
             + f"Check {machine}. This message goes once for this outage.")
-    # Send to each receiver, then confirm all. A retry sends again, and the key stops a second delivery.
-    sent = [send_session(to, text, f"machine-watch-{machine}-{int(since)}") for to in SESSION_RECEIVERS]
-    return all(sent)
+    try:
+        recipient = duty_alert.recipient(staff.Duty.MACHINE_OUTAGE_ALERTS)
+    except (OSError, ValueError) as error:
+        print(f"Machine watch: cannot route the outage alert: {error}", file=sys.stderr)
+        return False
+    return send_session(recipient.address, recipient.message(text), f"machine-watch-{machine}-{int(since)}")
 
 
 def nate_ordered(block: PendingMacBlock | ActiveMacBlock, machine: str) -> bool:
@@ -543,11 +546,13 @@ def holder_showrunner(block: PendingMacBlock | ActiveMacBlock) -> Showrunner:
 
 
 def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float) -> None:
-    """A unit block that holds the Mac with no Mac work past the notice time sends one message to each receiver.
+    """Report an idle Mac block after the notice time.
 
-    The receivers are bob and the holder's showrunner. A block that nate ordered sends none.
+    Send to the build queue duty holder and the block holder's showrunner.
+    A block that Nate ordered sends no alert.
     """
     from scripts.mac_test import mac_test
+    from scripts.production import duty_alert, staff
 
     if not switch.allowed(HELD_IDLE_ALERT):
         return
@@ -571,16 +576,23 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
     if not isinstance(previous, NoSavedNotice) and int(previous["since"]) == int(since):
         notice_row["sent"] = previous["sent"]
     showrunner = holder_showrunner(block)
-    recipients = ("bob", showrunner.name) if isinstance(showrunner, mac_test.NamedShowrunner) else ("bob",)
     holder = display_field(block.holder)
     text = (f"Machine watch: {holder} has blocked the Mac for {int((now - since) // 60)} min, and the Mac ran no "
             + f"work in that time. Block reason: {display_field(block.reason)}.\n"
             + f"Ask {holder} to use the Mac or to remove the block with /build:mac unblock.")
-    for recipient in recipients:
-        if recipient in notice_row["sent"]:
-            continue
-        if send_session(recipient, text, f"machine-watch-{machine}-block-{int(since)}"):
-            notice_row["sent"].append(recipient)
+    key = f"machine-watch-{machine}-block-{int(since)}"
+    duty = staff.Duty.BUILD_QUEUE_ALERTS
+    if duty not in notice_row["sent"]:
+        try:
+            recipient = duty_alert.recipient(duty)
+            if send_session(recipient.address, recipient.message(text), key):
+                notice_row["sent"].append(duty.value)
+                mac_idle.write_record(path, notice_row)
+        except (OSError, ValueError) as error:
+            print(f"Machine watch: cannot send the idle block alert to {duty}: {error}", file=sys.stderr)
+    if isinstance(showrunner, mac_test.NamedShowrunner) and showrunner.name not in notice_row["sent"]:
+        if send_session(showrunner.name, text, key):
+            notice_row["sent"].append(showrunner.name)
             mac_idle.write_record(path, notice_row)
 
 

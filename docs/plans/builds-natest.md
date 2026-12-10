@@ -1887,7 +1887,7 @@ The sample includes resident and swapped memory for the module and its descendan
 The `rerun.max_failed_modules` setting controls ordinary failures only.
 A further memory overrun fails the gate. A stopped run records no peak in `module_peak_mib.json`.
 
-Each stop sends sdlc one message through `session_send.send_argv`, after the result is known. It names the gate mode, branch and checkpoint, the module, its peak, the limit, and "runs again alone" or "the gate fails". A failed send prints one line and does not change the gate result.
+After the result is known, each stop sends one message to the `gate-alerts` duty holder through `session_send.send_argv`. The message gives the gate mode, branch, checkpoint, module, peak, and limit. It says whether the module runs again alone or the gate fails. A failed send prints one line and preserves the gate result.
 
 **Files:**
 - `scripts/production/merge_gate.py` — the stop in the sampling loop, `tell_memory_stop`, `can_retry_memory_stop`, the memory rerun pass

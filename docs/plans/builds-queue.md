@@ -125,7 +125,7 @@ Phase 18c makes the staff row id the copy owner, under its `RoleOwner` boundary 
 - There is no set budget. Room = free memory now − `safety_gib` (3) − the keep-aside of every running run. A hana CI job takes no fixed margin (resources Phase 88, 9fb57973c): a registered job is charged through its reservation, and an unregistered job counts once in the cap. A run starts when its need fits the room, pressure is calm and it is its turn. 10t's budget controller (`budget.py`, `budget_replay.py`) and 10y's backfill and strict windows are deleted; neither landed alone.
 - An admitted step keeps its accepted need for its whole life. Its keep-aside is max(0, need − anonymous use). A nextest step in an observed test phase uses its frozen need, max(test peak, history N × `test_phase_margin`). Need is never cut to a limit.
 - Order: bumped first, then the time the run first joined, then pid. A younger run starts only when its need fits room minus the first run's need. When no run of ours is admitted, no slot is held and pressure is calm, the first run starts even if it does not fit. Idle CI rows and unowned scopes are not runs of ours.
-- Pressure (full avg10 > 5, or swap > 85% with some avg10 > 25) holds starts while it lasts. An unreadable reading also holds starts. The head line then says "pressure unreadable: <path>", and after `reading_alert_seconds` one message goes to the natedev session. The alert clears when readings return.
+- Pressure holds starts while full avg10 exceeds 5 or swap exceeds 85% with some avg10 above 25. An unreadable reading also holds starts. The head line shows `pressure unreadable: <path>`. After `reading_alert_seconds`, the `build-queue-alerts` duty holder gets one message. The alert clears when readings return.
 - When a step of a running run (BUILDLOG_RUN identity) ends, its charge stays as the run's slot for `next_step_gap_seconds`. The next step takes the slot at once, with no spacing and no order. A larger next step gets its extra before any waiting run when the extra fits the room with no pressure. A restart drops held slots; state.json holds no slot fields.
 - At most one new start each `recovery_start_seconds`, at all times; slot reuse is not a start. Estimate refresh uses `estimate_refresh_seconds`.
 - The queue view, card, build-why and memory page show used, kept aside, room, safety and other, and the **cap** (anonymous use + CI use + free − safety), with the numbers of the last admission pass. The word "budget" is gone.
@@ -385,12 +385,12 @@ Phase 18c makes the staff row id the copy owner, under its `RoleOwner` boundary 
 
 **Ruled out:** a speed claim from the hana runs.
 
-### Phase 20a — An outage message reaches the builds session, and a gate near its end keeps its profile's value  · status: done
+### Phase 20a — The outage message reaches its recipient, and a gate rerun keeps its profile value · status: done
 
 #### As-built
 
 - `scripts/message/roster.py:1286` also catches `herdr.HerdrFailure`, so `send.py` keeps the session entries and delivers from a service with no herdr on its PATH.
-- `down_alert`'s phone push reads "The builds session did not take the message. Builds wait until the service answers."
+- `down_alert` sends a phone push if it cannot deliver the message to the `build-queue-alerts` duty holder. The push says builds wait until the service answers.
 - A merge gate rerun sets `progress_total = 0`, so `publish_progress` publishes nothing, and `progress_profile.clear_counter` removes the counter file. The rerun keeps the full need. `progress_phase` is gone, and the first pass counter is `suites:1`.
 
 **Files:**
@@ -604,11 +604,11 @@ Phase 18c makes the staff row id the copy owner, under its `RoleOwner` boundary 
 
 **Acceptance gate:** copies suites pass; basedpyright 0/0/0. Change-Review: `copies.py list` output.
 
-### Phase 20 — One build queue outage sends one message to the builds session and no repeated phone pushes  · status: done
+### Phase 20 — The build queue reports each outage once · status: done
 
 #### As-built
 
-- A long outage of the build queue service sends one message. `down_alert` in `scripts/build_queue/admission_client.py` sends it to session `builds` with `session_send_argv`, sender `build-admission`. The text names the journal command and the restart command.
+- `down_alert` in `scripts/build_queue/admission_client.py` sends one message to the `build-queue-alerts` duty holder for a long outage. The sender is `build-admission`. The text names the journal command and the restart command.
 - A send result other than `sent` adds one blocked phone push through `alert.blocked`, with the action "On natedev, run: systemctl reset-failed build-admission.socket build-admission.service && systemctl start build-admission.socket build-admission.service". `--clears-when` runs `admission_client.py view`, which exits nonzero while the service is down.
 - The claim stays when a send sent or kept a message. It releases only when both sends return `failed`, `refused` or `retry`.
 - `_check_outage_alert()` in `scripts/build_queue/admission_service.py` runs from `run_once`. It clears the `build-admission` claim once, after `silence_seconds` of listener uptime, with the last usable config. A failed clear prints one line and retries. Listener setup clears nothing.

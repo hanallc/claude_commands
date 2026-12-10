@@ -36,6 +36,7 @@ from scripts.lib.socket_test_support import OUTAGE_DAEMON_SOCKET_LEAF, short_soc
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.production import staff
+from scripts.build_queue.admission_test_support import BUILD_QUEUE_ADDRESS
 from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
 from typing import cast, override
 from scripts.lib import conf, limit_stops
@@ -780,7 +781,8 @@ print("placement image", flush=True)
                 parent = fixture_member("unit", name="pane-parent", parent=runner.id,
                     worktree=staff.PresentWorktree(roster.remote.local_machine(), root))
                 _ = fixture_worker("reader", parent.id)
-                command = session_send_argv(client.BUILDS_SESSION, sender="build-admission",
+                _ = staff.move_duty(staff.Duty.BUILD_QUEUE_ALERTS, runner.id)
+                command = session_send_argv(f"staff:{runner.id}", sender="build-admission",
                     lint_settings=conf.read("lint"))
                 child_environment = dict(os.environ)
                 _ = child_environment.pop("TEST_SENDER_GUARD", None)
@@ -2463,7 +2465,7 @@ print("placement image", flush=True)
                 self.assertEqual(client.down_alert(), 0)
                 self.assertEqual(sender.call_count, 2)
             command, message = commands[0]
-            self.assertEqual(command[command.index("--to") + 1], "builds")
+            self.assertEqual(command[command.index("--to") + 1], BUILD_QUEUE_ADDRESS)
             self.assertEqual(command[command.index("--from") + 1], "build-admission")
             self.assertEqual(message,
                 "The build queue service has not answered for 10 seconds. Builds wait.\n"
@@ -2496,7 +2498,7 @@ print("placement image", flush=True)
                     values = [command[index + 1] for index, part in enumerate(command) if part == "--value"]
                     self.assertEqual(values, [
                         "action=On natedev, run: systemctl reset-failed build-admission.socket build-admission.service && systemctl start build-admission.socket build-admission.service",
-                        "body=The builds session did not take the message. Builds wait until the service answers.",
+                        "body=The duty holder did not take the message. Builds wait until the service answers.",
                         "sender=build-admission", "title=Build queue service is down"])
                     scripts = Path(client.__file__).resolve().parents[1]
                     self.assertEqual(shlex.split(command[command.index("--clears-when") + 1]),

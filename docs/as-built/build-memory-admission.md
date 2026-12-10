@@ -370,7 +370,7 @@ The Builds page shows both attempts in Running with the recorded job, unit, and 
 The page shows the guest attempt name and `cleanup unconfirmed` above Running when the terminal report needs cleanup or both local owners end.
 This also applies when the start report is missing.
 The page also shows `cleanup unconfirmed` when a guest slot needs end proof for `unreachable_wait_seconds`.
-Before it sends a Placement recovery alert to builds, the queue reads the end proof journal for that attempt.
+The queue reads the end proof journal for the attempt before it sends a Placement recovery alert to the `build-queue-alerts` duty holder.
 A `proven` or `not started` row gives `EndProofSaved` and prevents the alert, including after a service restart.
 A live launch holder can still prevent settlement.
 The alert names a missing Mac hardware UUID when the journal does not identify the Mac.
@@ -1573,7 +1573,7 @@ A later read can replace this fallback with a usable name.
 The service refuses new admissions and placements that resolve to this fallback.
 A terminal, CI runner, named timer, or named session can still submit work.
 A showrunner needs no unit.
-The service sends bob one alert per cause through the outage alert ledger.
+The service sends the `build-queue-alerts` duty holder one source refusal alert per cause through the outage alert ledger.
 The first hash uses only the resolved absolute working folder.
 The second hash uses the given ID or name and the command program.
 The key has no process ID or time.
@@ -1714,7 +1714,7 @@ The hash includes sources that load only after startup.
 A failed start of the new code exits, and `Restart=always` starts the service again.
 A service started without `LISTEN_FDS` stops on a source change and does not run `execv`.
 `down-alert` waits `silence_seconds` and claims `build-admission`.
-It sends the outage message to the `builds` session first.
+It sends the outage message to the `build-queue-alerts` duty holder first.
 The message names the journal command and the restart command.
 If the result is not `sent`, it sends an `alert.blocked` phone push.
 The phone action is `systemctl reset-failed build-admission.socket build-admission.service && systemctl start build-admission.socket build-admission.service` on natedev.
@@ -1745,17 +1745,17 @@ The last admission or step start with a memory need above zero must also be at l
 Gate jobs start with a memory need of zero.
 The watch skips snapshots older than `silence_seconds`. `down-alert` covers a silent service.
 
-The watch sends one alert per stall to each of the `builds` and `bob` sessions.
+The watch sends one alert per stall to the `build-queue-alerts` duty holder.
 The alert names the head and lists each holder's time since admission, memory promise, and memory use.
 It adds a note when an incomplete sccache scan can make the use values too low.
 The stall key is the most recent admission or step start with a memory need above zero.
 A head change keeps the same key. A new admission or step start ends the stall.
-The sender uses the stall key to keep one queued copy per recipient.
+The sender uses the stall key to keep one queued copy.
 The watch accepts `SENT`, `SKIPPED`, `QUEUED`, and `KEPT` as delivery outcomes.
-After each accepted send, the watch records the recipient and stall key in `~/.local/state/buildlog/head_stall.json`.
-An old shared key counts for `builds` only.
-If a state write fails, the watch continues to the next recipient and reports one write error after the sends.
-If the stall continues, the watch retries each unaccepted send the next minute.
+After an accepted send, the watch records the duty and stall key in `~/.local/state/buildlog/head_stall.json`.
+If a state write fails, the watch reports the write error.
+If the stall continues, the watch retries an unaccepted send the next minute.
+The `build-queue-alerts` duty holder also gets a notice when `/build` space falls below the floor and when it recovers.
 
 The 2026-11-17 stall held the head from 00:36 to 03:46 EST. No alert reached anyone.
 
@@ -2586,7 +2586,7 @@ A folder without a proven maker prints `maker unknown` and receives no message.
 
 Each machine keeps its crossing state in `${LINT_SWEEP_STATE_DIR:-~/.local/state/lint-sweep}/floor.json`.
 After a non-dry pass, natedev and the Mac use the same phone-floor crossing path.
-A reading below `sweep_phone_floor_gib` opens an episode and sends a message to the natedev session.
+A reading below `sweep_phone_floor_gib` opens an episode and sends a message to the `disk-floor-alerts` duty holder.
 The message names the Mac when its disk is low.
 A current `sweep.disk_floor` text approval also permits one phone push per episode.
 The push names the machine and recommends one measured folder, or asks for measurements when folder sizes are unavailable.
@@ -2603,13 +2603,28 @@ The Mac uses SSH to retire the key on natedev.
 A reported dropped count confirms retirement even when the command exits with an error.
 If the command gives no dropped count, the crossing stays in retirement and retries on a subsequent pass above the rearm line.
 A later fall starts a new episode if retirement is still pending.
-While text approval is stale, the natedev message still sends and the phone receipt stays pending.
+While text approval is stale, the duty notice still goes out and the phone receipt stays pending.
 The phone channel can send that pending episode after the showrunner records the new approval.
 
 Natedev also records cache sizes, growth and removal accounting. These reports stay outside the Mac path:
 
-- **Floor out of reach.** The sweep reports this state when it selects every removable unit and free space remains below the floor. It uses the `push_history` interval. It never asks the user to free space by hand (2026-10-21). `floor_holders` identifies each busy target, its size, its holding process and its session. `process_uses` finds the process, or `lock_holder` reads `/proc/locks` up to `sweep_proc_locks_reads` times for a held Cargo lock. `holder_sessions` finds the nearest ancestor with a live session record through `process_table.nearest_named`. Each session holding busy targets gets `holder_message_text` through `send_holder_message`. natedev gets `floor_out_of_reach_text`, which lists busy targets and the sessions that received a message. This report sends no phone page.
-- **Growth** (free space fell more than `sweep_unexplained_fall_bytes` 10 GiB beyond build-cache growth since a floor sweep at most `sweep_growth_window_seconds` 30 min earlier; this sweep's free is read after the scan that measures its caches (`scanned_free`), and the record's free before its caches walk, so a target another process deletes during either walk cannot read as a fall. On 2026-10-25 a free read from before the scan reported a 122.6 GiB fall while 123 GiB was freed. A target held by a build hold counts 0 bytes, so the growth check runs only when the previous record's `held_roots` equals this pass's held set; an older record without it skips the check. The sweeper records its own last delete per target in `target-deletes.json` beside `floor.json`, and a directory mtime no later than that time plus 2 s does not make a target held. On 2026-10-29 its own deletes made a 34.7 GiB target look written during a hold, and a false 36.4 GiB fall was reported) and **large removal** (more than `sweep_large_removal_bytes` 32 GiB): natedev alone (`send.py --to natedev --from disk_floor`), at most one per `sweep_alert_interval_seconds` (1 h) counted from the last delivered alert.
+- **Floor out of reach.** The sweep reports this state when it selects every removable unit and free space remains below the floor.
+  It uses the `push_history` interval. It never asks the user to free space by hand.
+  `floor_holders` identifies each busy target, its size, the process that holds it, and the session.
+  `process_uses` finds the process. For a held Cargo lock, `lock_holder` reads `/proc/locks` up to `sweep_proc_locks_reads` times.
+  `holder_sessions` uses `process_table.nearest_named` to find the nearest ancestor with a live session record.
+  Each session that holds busy targets gets `holder_message_text` through `send_holder_message`.
+  The `disk-floor-alerts` duty holder receives `floor_out_of_reach_text`. It lists busy targets and the sessions that received a message.
+  This report sends no phone push.
+- **Growth and large removal.** The growth alert reports a fall that exceeds build-cache growth by more than `sweep_unexplained_fall_bytes` (10 GiB).
+  It compares floor sweeps within `sweep_growth_window_seconds` (30 min).
+  The baseline uses free space before its cache scan. The current pass uses free space after its cache scan (`scanned_free`).
+  These readings prevent a concurrent target deletion during either scan from appearing as a fall.
+  A target held by a build hold counts as zero bytes. The growth check runs only when the saved `held_roots` matches the current set.
+  A record without `held_roots` skips the check. The sweep records its last deletion per target in `target-deletes.json` beside `floor.json`.
+  A directory mtime at or before that deletion time plus two seconds does not make a target held.
+  The large removal alert reports removals above `sweep_large_removal_bytes` (32 GiB).
+  The `disk-floor-alerts` duty holder gets these alerts. The sender waits at least `sweep_alert_interval_seconds` (1 h) after the last delivered alert.
 
 `send_floor_alert()` delivers the session message; exit 0 or 1 counts as accepted.
 `send_phone_push()` delivers the separate phone push; only exit 0 counts as accepted.
@@ -2806,7 +2821,7 @@ The targeted gate cleanup reaps module leaders and has no confirmation for all d
 - `steps.mem_wait_s` is the memory wait. `steps.wait_s` is the call's lookup and token wait. The file name hashes the schema SQL. Bump `SCHEMA_VERSION` only when the way rows are derived changes.
 - Only `ran` CI jobs carry duration and queue time. CI days key on the run attempt's `started_at` everywhere.
 - The window report is host-scoped; the daily report aggregates hosts. A run's own peak comes from `ci_anon_bytes` / `builds_anon_bytes` samples, never from `memory.peak`.
-- Only a phone-floor crossing reaches the phone, with current text approval; diagnostics go to natedev.
+- Only a phone-floor crossing with current text approval reaches the phone. Diagnostics go to the `disk-floor-alerts` duty holder.
 - Tests never read the real cgroup tree, `/proc/meminfo`, `/proc/pressure/memory`, journal or transcripts, and never write `~/.local/state/buildlog`, `build-hold`, `build-hold-release`, `notify` or the agent notes: they take `BUILDLOG_MEMINFO` and `BUILDLOG_MEMORY_PRESSURE` from `scripts/lint/memory_test_support.py`, set `BUILDLOG_*_CGROUP`, `BUILDLOG_TRANSCRIPTS`, `BUILD_HOLD_DIR`, `BUILD_HOLD_RELEASE_DIR`, `HOME`, and stub `journalctl`, `zramctl`, cargo and git on `PATH`. Tests set the hold variables for a checkout's scripts; installed scripts refuse to run with them set.
 - When `BUILDLOG_LIVE_MEMORY_TRIPWIRE` names a record file, the shell gate and Python checker refuse a path that resolves to `/proc/meminfo` or `/proc/pressure/memory` before reading it, append a JSON record, and name the fake readings the test must set. The gate sets this variable for every test module and fails any module with a recorded live reading. The default-path test removes the tripwire but supplies fake pressure text. A failed record write still refuses the reading but leaves no record, so the gate detects only recorded readings.
 - A verify.sh routing test follows `scripts/direct/test_verify_untested_examples.py`: cargo passes `metadata` to real cargo and logs every other call, git is stubbed, and the environment drops `UNIT_RUN_DIR`/`UNIT_TEAM_ROLE` and sets `BUILDLOG_OFF=1`, `BUILDLOG_SCOPE=0`, `BUILDLOG_MEMINFO`, `BUILD_HOLD_DIR` and `CARGO_TARGET_DIR`. Tests set `BUILD_HOLD_DIR` for a checkout's scripts; installed scripts refuse to run with it set.
@@ -2995,7 +3010,7 @@ It trims only the shortfall below `sweep_floor_gib`, without an offload request.
 
 nixos 03c7c81 also removed the Mac folder-audit job and the launchd PATH of the removed jobs.
 The Mac floor finalizer uses the shared crossing path above and saves its receipts on the Mac.
-Its session message goes to natedev; its phone title and body name `Mac`.
+Its session message goes to the `disk-floor-alerts` duty holder. The phone title and body name `Mac`.
 When a crossing delivery is pending, the Mac measures each root's direct folder children and each cargo target the floor pass found.
 The target list contains only targets the Mac floor policy allows.
 The Mac crossing alert waits for a pass that searched for targets.
@@ -3047,8 +3062,9 @@ Pressure or unreadable pressure holds new starts and extra memory only while it 
 An unreadable pressure file shows `pressure unreadable: <path>` with a short error or `incomplete` when available.
 The client and the queue explanation retain the pressure failure reason.
 An unreadable host memory reading retains its recorded reason too.
-If an unreadable reading holds queued starts for `reading_alert_seconds`, currently 300 seconds, the service sends one message to `natedev`.
-The message names the path and the hold time. `natedev` owns machine recovery and any later phone alert.
+An unreadable reading can hold queued starts for `reading_alert_seconds`, currently 300 seconds.
+At that limit the service sends one message to the `build-queue-alerts` duty holder.
+The message names the path and the hold time.
 The service measures the hold with its clock. A daemon thread sends the message without delaying admission.
 The sender reuses `scripts.message.session_send.session_send_argv` with sender `build-admission` and sends the text through stdin.
 The `build-admission-reading` claim prevents repeated delivery during the same unreadable stretch.
@@ -3328,7 +3344,7 @@ This rule covers terminal apps and editors such as Zed.
 If the chain reaches launchd with no app ancestor, the row shows `script · <program>`.
 The name comes from the program that launchd started.
 A shell in another multiplexer shows as a script when launchd starts its server.
-The feed sends bob one alert for that script source.
+The feed sends the `build-queue-alerts` duty holder one alert for that script source.
 It uses the same ledger with an empty ID and the program that launchd started.
 The Step column uses the shared layout.
 The Mac reader identifies hana CI by a `Runner.Worker` or `Runner.Listener` process ancestor.

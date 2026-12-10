@@ -89,18 +89,21 @@ class AwsGateUnavailable(GatePlacementIncomplete):
 
 
 def alert_gate_fault(key: str, message: str) -> None:
-    """Send bob one alert for this AWS gate fault."""
+    """Send one alert for this AWS gate fault."""
+    from scripts.production import duty_alert, staff
+
     try:
         values = conf.read_or_repository('lint')
-        command = session_send.session_send_argv('bob', sender='AWS gate', lint_settings=values, once_key=key)
-        result = subprocess.run(command, input=message, capture_output=True, text=True, check=False,
+        recipient = duty_alert.recipient(staff.Duty.AWS_GATE_FAULTS)
+        command = session_send.session_send_argv(recipient.address, sender='AWS gate', lint_settings=values, once_key=key)
+        result = subprocess.run(command, input=recipient.message(message), capture_output=True, text=True, check=False,
                                 timeout=send_budget.seconds(values.number('sweep_sender_timeout_seconds')))
         outcome = send_result.send_outcome(result.returncode, result.stdout)
         if not isinstance(outcome, send_result.ConfirmedSendOutcome) or outcome.header.outcome not in (
                 'sent', 'kept', 'queued', 'skipped'):
-            print(f'AWS gate alert did not reach bob (exit {result.returncode})', file=sys.stderr, flush=True)
+            print(f'AWS gate alert did not reach {recipient.address} (exit {result.returncode})', file=sys.stderr, flush=True)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f'AWS gate alert did not reach bob ({type(error).__name__})', file=sys.stderr, flush=True)
+        print(f'AWS gate alert failed ({type(error).__name__})', file=sys.stderr, flush=True)
 
 
 class GateRequestRefused(GateRefused):

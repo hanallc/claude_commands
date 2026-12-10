@@ -5593,7 +5593,7 @@ def page_json(payload: MemoryPage | RetainedReading | PageUnavailable) -> str:
 
 
 def notify_unplaced_mac_runs(reading: queue_view.MacBuildReading, notified: set[tuple[int, float]]) -> None:
-    """Send builds one message with all new unplaced processes."""
+    """Send the build queue duty holder one message with all new unplaced processes."""
     from scripts.buildlog import mac_idle
 
     if reading.error:
@@ -5606,7 +5606,7 @@ def notify_unplaced_mac_runs(reading: queue_view.MacBuildReading, notified: set[
     text += "\nUse mac_queue_run.py for agent and SSH commands."
     keys = [f"mac-unplaced-{run.pid}-{run.started_at!r}" for run in new_runs]
     key = ";".join(keys)
-    if mac_idle.notify_showrunner(text, identity=mac_idle.OutageMessage(int(new_runs[0].started_at), reading.read_at, key)):
+    if mac_idle.notify_build_queue(text, identity=mac_idle.OutageMessage(int(new_runs[0].started_at), reading.read_at, key)):
         notified.update((run.pid, run.started_at) for run in new_runs)
 
 

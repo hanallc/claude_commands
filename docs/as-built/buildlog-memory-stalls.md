@@ -125,15 +125,16 @@ The journal read uses `size.fast.seconds` in `waits.conf`. The current limit is 
 If the read reaches the limit or the setting is unusable, the sample reports the reason and keeps the cursor.
 The next sample reads again. Reports and `loan_starts.py` use their existing result for an unavailable journal.
 
-Each stop sends a session message to bob and builds. The message gives the stop time, the process name, and its PID.
-The key contains the host, boot ID, journal cursor, and recipient. The sender accepts each key once.
-The cursor advances after both recipients accept all notices from that read. A failed send retries with the same key on the next sample.
+Each stop sends a session message to the `machine-outage-alerts` duty holder. The message gives the stop time, process name, and PID.
+The key contains the host, boot ID, journal cursor, and duty. The sender accepts each key once.
+The cursor advances after the sender confirms acceptance of all notices from that read.
+A failed send uses the same key on the next sample.
 
 On a stop, the watch names each queue step that ran at the stop time: admitted before the stop and not ended at it.
 `loan_starts.queue_starts` reads these steps from the queue lifecycle log, `admission/queue_times.jsonl`, over `DEFAULT_LOOKBACK_HOURS`.
 The sample comes up to a minute after the stop, so a step that ended in that time is still named (List 889).
 Each line gives the step, folder, PID, need and peak. The peak comes from the memory trace, else from the end record.
-Both recipients get the same message in each send attempt. A retry names the same steps.
+A retry names the same steps.
 The message still goes when no step ran at the stop or the log is not readable.
 
 An ended queue step with outcome `killed` adds context to the closest journal stop in the same sample window.

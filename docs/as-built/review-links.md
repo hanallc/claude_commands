@@ -3103,7 +3103,9 @@ An accepted click does these steps in this order:
 3. The page applies the saved marks. The row can leave Needs me.
    A Go box changes to a green line: “Go sent to <agent>. This log shows when <agent> starts and when it is done.”
    An Approved box goes away.
-4. The server sends the target and morty one message through the List Tell sender.
+4. The server sends the Go to the ask target through the List Tell sender.
+   The `go-copies` duty holder gets a copy when the holder differs from the target.
+   If the duty has no holder, the console owner receives the copy.
    The message names What and includes the go id and the check command.
    The message includes any text from the box under `Nate's words:`.
    When the Go set Working, the producer gets one message.

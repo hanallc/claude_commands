@@ -28,6 +28,8 @@ from scripts.buildlog import ci, cli, mac_idle, mac_idle_alert, machine_facts, m
 from scripts.buildlog.mac_idle_test_support import NotificationGuardedTestCase
 from scripts.buildlog.test_index import use_test_log
 from scripts.direct import step_record
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
 from scripts.lib import conf
 from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
@@ -44,6 +46,12 @@ HOUR = 3600.0
 def write_block(path: Path, block: mac_test.ActiveMacBlock) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     mac_test.write_block(path, block)
+
+
+OUTAGE_HOLDER = duty_holder_fixture(staff.Duty.MACHINE_OUTAGE_ALERTS, "fixture-outage")
+QUEUE_HOLDER = duty_holder_fixture(staff.Duty.BUILD_QUEUE_ALERTS, "fixture-queue")
+OUTAGE_ADDRESS = f"staff:{OUTAGE_HOLDER.id}"
+QUEUE_ADDRESS = f"staff:{QUEUE_HOLDER.id}"
 
 
 @final
@@ -77,6 +85,8 @@ class MachineWatchTests(NotificationGuardedTestCase):
         for stem in ("build_targets", "mac_test", "mac_linux", "cloud_gate", "lint", "user_zone"):
             _ = write_config_fixture(config / f"{stem}.conf")
         (self.root / "mac-state").mkdir()
+        _ = self.enterContext(mock.patch.object(staff, "snapshot",
+            return_value=staff.StaffSnapshot((OUTAGE_HOLDER, QUEUE_HOLDER))))
         self.paths = machine_watch.watch_paths()
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.fake_run))
@@ -168,8 +178,17 @@ class MachineWatchTests(NotificationGuardedTestCase):
             with self.subTest(machine=name):
                 self.assertEqual(machine_watch.notice_seconds(name, settings), shared)
 
+    def test_missing_outage_duty_names_the_duty_for_the_console_owner(self) -> None:
+        owner = replace(OUTAGE_HOLDER, duties=())
+        _ = write_config_fixture(conf.path("console"), f"owner.default={owner.id}\n")
+        with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))):
+            self.assertTrue(machine_watch.send_notice("hana-gpu", machine_watch.NoticeKind.MESSAGE,
+                machine_watch.StepsWait(1), START, START + 60))
+        self.assertEqual(self.receivers(), [f"staff:{owner.id}"])
+        self.assertTrue(self.texts[0].startswith("No staff row holds machine-outage-alerts;"))
+
     def test_an_unusable_machine_sends_one_notice_to_its_receivers_after_its_notice_time(self) -> None:
-        sessions = ["bob", "builds"]
+        sessions = [OUTAGE_ADDRESS]
         for name, receivers in (("mac", ["nate"]), ("mac-linux", ["nate"]), ("hana-gpu", sessions)):
             with self.subTest(machine=name):
                 notice = self.notice(name)
@@ -206,7 +225,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(machine_watch.read_notice(self.paths.state / "mac-linux.json"),
                          {"since": START, "sent": True, "kind": machine_watch.NoticeKind.PUSH})
 
-    def test_steps_that_wait_on_an_idle_machine_message_bob_and_builds_once(self) -> None:
+    def test_steps_that_wait_on_an_idle_machine_message_the_outage_holder_once(self) -> None:
         """A machine that takes no work is ours to repair, so no machine sends a phone push for it."""
         for name in ("natedev", "mac", "mac-linux", "hana-gpu"):
             with self.subTest(machine=name):
@@ -222,11 +241,10 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     self.waiting_pass(name, now)
                 self.assertEqual(self.commands, [])
                 self.waiting_pass(name, START + notice)
-                self.assertEqual(self.receivers(), ["bob", "builds"])
+                self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
                 self.waiting_pass(name, START + notice + 60)
-                self.assertEqual(self.receivers(), ["bob", "builds"])
-                self.assertEqual({self.option("--key", index) for index in (0, 1)},
-                                 {f"machine-watch-{name}-{int(START)}"})
+                self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+                self.assertEqual(self.option("--key"), f"machine-watch-{name}-{int(START)}")
                 steps = "3 steps wait" if name == "mac" else "1 step waits"
                 self.assertIn(f"{steps} for it, and nobody turned it off.", self.texts[-1])
                 if name != "mac":
@@ -237,7 +255,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     self.assertFalse((self.paths.state / f"{name}.json").exists())
                     for record in (self.root / "steps").glob("*.json"):
                         record.unlink()
-                    self.assertEqual(len(self.commands), 2)
+                    self.assertEqual(len(self.commands), 1)
 
     def test_a_machine_that_is_off_on_purpose_sends_nothing(self) -> None:
         config = self.root / "config"
@@ -282,7 +300,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         published = SimpleNamespace(fresh_until=fresh_until, reading=SimpleNamespace(view=view))
         _ = self.enterContext(mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=published))
 
-    def test_a_run_that_waits_for_aws_with_no_start_messages_bob_and_builds_once(self) -> None:
+    def test_a_run_that_waits_for_aws_with_no_start_messages_the_outage_holder_once(self) -> None:
         """List 948: AWS started nothing while a run waited, and no notice went."""
         notice = self.notice("claude-aws")
         self.publish_view((START, START + 60))
@@ -291,7 +309,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(self.commands, [])
         self.watch("claude-aws", START + notice)
         self.watch("claude-aws", START + notice + 60)
-        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
         self.assertEqual(self.option("--key"), f"machine-watch-claude-aws-{int(START)}")
         self.assertIn("2 steps wait for it, and nobody turned it off.", self.texts[-1])
 
@@ -376,10 +394,10 @@ class MachineWatchTests(NotificationGuardedTestCase):
         notice = self.notice("hana-gpu")
         self.write_launches({"time": START - notice, "result": "refused", "error_code": "AuthFailure"})
         self.watch("hana-gpu", START)
-        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
         self.write_launches({"time": START + 60, "result": "refused", "error_code": "AuthFailure"})
         self.watch("hana-gpu", START + 120)
-        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
         self.assertEqual(self.option("--key"), f"machine-watch-hana-gpu-{int(START - notice)}")
         self.assertIn("AWS could not authenticate the launch credentials.", self.texts[-1])
 
@@ -400,14 +418,14 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertTrue(machine_watch.cleared("mac-linux", START))
         for now in (answered + notice - 1, answered + notice, answered + notice + 60):
             self.watch("mac-linux", now)
-        self.assertEqual(self.receivers(), ["nate", "bob", "builds"])
+        self.assertEqual(self.receivers(), ["nate", OUTAGE_ADDRESS])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-linux-{int(answered)}")
         self.make_unusable("mac-linux")
         lost = answered + 2 * notice
         offload.write_backoff(lost + notice + 60, "mac-linux", strict=True)
         for now in (lost, lost + notice, lost + notice + 60):
             self.watch("mac-linux", now)
-        self.assertEqual(self.receivers(), ["nate", "bob", "builds", "nate"])
+        self.assertEqual(self.receivers(), ["nate", OUTAGE_ADDRESS, "nate"])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-linux-{int(lost)}")
         self.assertFalse(machine_watch.cleared("mac-linux", lost))
 
@@ -418,10 +436,10 @@ class MachineWatchTests(NotificationGuardedTestCase):
         free = START + notice + 60
         for now in (free, free + notice - 1, free + notice, free + notice + 60):
             self.mac_pass(now, "idle", "free", 3)
-        self.assertEqual(self.receivers(), ["nate", "bob", "builds"])
+        self.assertEqual(self.receivers(), ["nate", OUTAGE_ADDRESS])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-{int(free)}")
         self.mac_pass(free + notice + 120)
-        self.assertEqual(self.receivers(), ["nate", "bob", "builds", "nate"])
+        self.assertEqual(self.receivers(), ["nate", OUTAGE_ADDRESS, "nate"])
 
     def test_a_disk_exclusion_with_waiting_steps_is_one_outage(self) -> None:
         """A free, disk and free Mac with waiting steps is one outage and sends one message."""
@@ -429,7 +447,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         for now, cause in ((START, "free"), (START + 60, "disk"), (START + 120, "free"),
                            (START + notice, "disk"), (START + notice + 60, "free")):
             self.mac_pass(now, "idle", cause, 3)
-        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-{int(START)}")
 
     def test_each_wait_state_counts_only_for_the_machine_it_waits_for(self) -> None:
@@ -600,7 +618,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
             "research", reason, since, since + timedelta(hours=4), mac_test.RecordedSession("research", "research"),
             showrunner, "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED))
 
-    def test_an_idle_unit_block_messages_bob_and_the_holder_showrunner_once(self) -> None:
+    def test_an_idle_unit_block_messages_the_duty_holder_and_the_block_holder_showrunner_once(self) -> None:
         notice = self.notice("mac")
         self.idle_block("P15 F11 L0 run", mac_test.NamedShowrunner("builds"))
         for now in (START + 60, START + notice - 1):
@@ -608,7 +626,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(self.commands, [])
         for now in (START + notice, START + notice + 60):
             self.mac_pass(now, "idle", "blocked", 0)
-        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertEqual(self.receivers(), [QUEUE_ADDRESS, "builds"])
         self.assertEqual({self.option("--key", index) for index in (0, 1)},
                          {f"machine-watch-mac-block-{int(START)}"})
         self.assertIn(f"research has blocked the Mac for {int(notice // 60)} min", self.texts[0])
@@ -620,7 +638,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.mac_pass(START + notice, "idle", "blocked", 0)
         self.assertEqual(self.commands, [])
         self.mac_pass(placed + notice, "idle", "blocked", 0)
-        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertEqual(self.receivers(), [QUEUE_ADDRESS, "builds"])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-block-{int(placed)}")
 
     def test_a_new_idle_block_sends_again(self) -> None:
@@ -631,7 +649,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.idle_block("P16 F2 L0 run", mac_test.NamedShowrunner("builds"), renewed)
         for now in (renewed + notice - 1, renewed + notice, renewed + notice + 60):
             self.mac_pass(now, "idle", "blocked", 0)
-        self.assertEqual(self.receivers(), ["bob", "builds", "bob", "builds"])
+        self.assertEqual(self.receivers(), [QUEUE_ADDRESS, "builds", QUEUE_ADDRESS, "builds"])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-block-{int(renewed)}")
 
     def test_a_partial_block_send_retries_only_the_failed_receiver(self) -> None:
@@ -643,7 +661,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.refused = set()
         for now in (START + notice + 60, START + notice + 120):
             self.mac_pass(now, "idle", "blocked", 0)
-        self.assertEqual(self.receivers(), ["bob", "builds", "builds"])
+        self.assertEqual(self.receivers(), [QUEUE_ADDRESS, "builds", "builds"])
 
     def test_a_failed_block_check_does_not_stop_the_mac_push(self) -> None:
         notice = self.notice("mac")
@@ -661,7 +679,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         with mock.patch.object(mac_idle, "unit_labels_for",
                                return_value={"research": UnitLabels("research", showrunner="sdlc")}):
             self.mac_pass(START + notice, "idle", "blocked", 0)
-        self.assertEqual(self.receivers(), ["bob", "sdlc"])
+        self.assertEqual(self.receivers(), [QUEUE_ADDRESS, "sdlc"])
 
     def test_a_block_that_nate_ordered_sends_no_message(self) -> None:
         notice = self.notice("mac")

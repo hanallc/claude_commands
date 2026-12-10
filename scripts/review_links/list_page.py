@@ -26,7 +26,7 @@ from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, list_exchange, new_item_answer, record_store
-from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, staff, the_list
+from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list
 from scripts.production.the_list import list_time
 from scripts.review_links import list_question_delivery
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
@@ -4477,10 +4477,12 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
             target = members.by_id(ask.target) if ask is not None else None
             if ask is None or target is None:
                 raise question_record.AnswerRefused("This ask is no longer open.")
-            recipients = tuple(dict.fromkeys((target.id, the_list.producer_id(members, "morty"))))
+            copy = duty_alert.recipient(staff.Duty.GO_COPIES, members)
+            recipients = tuple(dict.fromkeys((target.id, copy.staff_id)))
             entry = go_ledger.record(ledger, ask=ask, item=f"{keeper}/{identity}", recipients=recipients, client=client,
                                      page=page, moment=the_list.now(), feedback=words,
-                                     target_name=target.name if words else "")
+                                     target_name=target.name if words else "",
+                                     copy_fallback=copy.staff_id if copy.missing_duty else None)
             try:
                 item = the_list.give_go(keeper, identity, ask_id, entry["go_id"], source="nate").item
             except the_list.SavedReadFailed as error:
@@ -4556,6 +4558,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     with_next_step = producer if notice is not None and (notice.state == "pending" or producer in retrying_words) else None
     pending_words: set[staff.StaffId] = set()
     unconfirmed: set[staff.StaffId] = set()
+    copy_fallback = entry.get("copy_fallback")
 
     def send_go(targets: tuple[staff.StaffId, ...], text: str) -> list[change_page.DeliveryFailure]:
         failures = change_page.send_with_retries(change_page.SENDER, targets, text, tries, pause, key=key,
@@ -4566,12 +4569,18 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
         return [failure for failure in failures if failure.recipient not in unconfirmed]
 
     plain = tuple(recipient for recipient in recipients if recipient != with_next_step)
-    failures = send_go(plain, message)
+    failures = send_go(tuple(recipient for recipient in plain if recipient != copy_fallback), message)
+    if copy_fallback is not None and copy_fallback in plain:
+        fallback = duty_alert.Recipient(staff.StaffId(copy_fallback), staff.Duty.GO_COPIES)
+        failures.extend(send_go((fallback.staff_id,), fallback.message(message)))
     failed = {failure.recipient for failure in failures}
     sent = [recipient for recipient in plain if recipient not in failed and recipient not in unconfirmed]
     if with_next_step is not None and with_next_step in recipients:
         def send(_: the_list.ListItem, saved: the_list.PageFeedback) -> the_list.PageFeedback:
-            missed = send_go((with_next_step,), message + "\n" + saved.words)
+            text = message + "\n" + saved.words
+            if with_next_step == copy_fallback:
+                text = duty_alert.Recipient(with_next_step, staff.Duty.GO_COPIES).message(text)
+            missed = send_go((with_next_step,), text)
             failures.extend(missed)
             if missed or with_next_step in unconfirmed:
                 return saved

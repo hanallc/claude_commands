@@ -68,7 +68,7 @@ from scripts.build_queue.system_clock import SystemClock as SystemClock
 from scripts.lint import memory_admit as gate
 from scripts.message.owner_role import OWNER_NOT_RECORDED
 from scripts.build_hold import override_guard
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 
 from scripts.buildlog import repository, store
 from scripts.lib import test_phase
@@ -491,6 +491,14 @@ class AdmissionAlertSend:
         finally:
             _ALERT_SEND.reset(token)
 
+    def send_build_queue_alert(self, message: str, once_key: str = "") -> bool:
+        try:
+            recipient = duty_alert.recipient(staff.Duty.BUILD_QUEUE_ALERTS)
+        except (OSError, ValueError) as error:
+            print(f"memory admission: cannot route the build queue alert: {error}", file=sys.stderr)
+            return False
+        return self.send(recipient.address, recipient.message(message), once_key=once_key)
+
     def finish(self) -> None:
         """Wait for a sender that has started."""
         with self.active:
@@ -562,7 +570,7 @@ def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.Ale
                "Restore the reading on natedev. Admission holds starts until the reading works.")
     delivered = False
     try:
-        if sender.send("natedev", message):
+        if sender.send_build_queue_alert(message):
             outage_alerts.delivered(claimed)
             delivered = True
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
@@ -581,7 +589,8 @@ def deliver_source_refusal(alert: SourceAlert, *, send: Callable[[str, str], boo
         claimed = outage_alerts.claim(alert.key)
         if isinstance(claimed, outage_alerts.AlertClaim):
             try:
-                if not send("bob", source_refusal_delivery_message(alert.message)):
+                recipient = duty_alert.recipient(staff.Duty.BUILD_QUEUE_ALERTS)
+                if not send(recipient.address, recipient.message(source_refusal_delivery_message(alert.message))):
                     return False
                 outage_alerts.delivered(claimed, sent_at=now())
                 return True
@@ -3527,7 +3536,7 @@ class AdmissionServer:
         if not switch.allowed(PLACEMENT_ALERT):
             return
         try:
-            thread = threading.Thread(target=self.settlement_alert_send.send, args=("builds", message),
+            thread = threading.Thread(target=self.settlement_alert_send.send_build_queue_alert, args=(message,),
                                       name="admission-settlement-alert", daemon=True)
             thread.start()
         except RuntimeError as error:
@@ -5877,8 +5886,8 @@ class AdmissionServer:
             return False
         if isinstance(notice, EndProofSaved):
             return True
-        return self.settlement_alert_send.send(
-            "builds", f"{message}{notice.detail} Hand step: {link}", once_key=f"guest-cleanup-{key}")
+        return self.settlement_alert_send.send_build_queue_alert(
+            f"{message}{notice.detail} Hand step: {link}", once_key=f"guest-cleanup-{key}")
 
     def _retry_guest_cleanup_actions(self) -> None:
         """Complete actions only after the pass saves each slot closure."""

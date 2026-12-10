@@ -79,6 +79,13 @@ class Duty(StrEnum):
     GATE_ALERTS = "gate-alerts"
     TEMPLATE_FIX_NOTICES = "template-fix-notices"
     QUOTA_NOTICES = "quota-notices"
+    AWS_GATE_FAULTS = "aws-gate-faults"
+    BUILD_QUEUE_ALERTS = "build-queue-alerts"
+    MACHINE_OUTAGE_ALERTS = "machine-outage-alerts"
+    DISK_FLOOR_ALERTS = "disk-floor-alerts"
+    NO_WORKER_MODE_NOTICES = "no-worker-mode-notices"
+    GO_COPIES = "go-copies"
+    CHANGE_RECORD_ALERTS = "change-record-alerts"
 
 
 @dataclass(frozen=True)

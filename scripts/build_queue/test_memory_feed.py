@@ -1303,7 +1303,7 @@ class MemoryFeedTests(unittest.TestCase):
                 unplaced = (queue_view.UnplacedMacRun(build.pid, build.started_at, build.command),) if label == "unplaced" else ()
                 reading = queue_view.MacBuildReading(baseline.explanation.now, (build,), unplaced_runs=unplaced)
                 notified: set[tuple[int, float]] = set()
-                with (mock.patch.object(mac_idle, "notify_showrunner", return_value=True) as send,
+                with (mock.patch.object(mac_idle, "notify_build_queue", return_value=True) as send,
                       mock.patch.object(queue_view, "read_mac_builds", return_value=reading),
                       mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(baseline)),
                       mock.patch.object(memory_feed, "mac_build_units", return_value={})):

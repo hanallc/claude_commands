@@ -76,6 +76,7 @@ from scripts.build_queue import admission_records as records, progress_profile a
 from zoneinfo import ZoneInfo
 from scripts.build_queue.queue_fixture import write_memory_config, write_process, write_scope
 from scripts.build_queue.admission_test_support import (
+    BUILD_QUEUE_ADDRESS,
     AdmissionFixture, FixedSystemReader, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted,
     real_run_admission_sender,
 )
@@ -2286,7 +2287,7 @@ class GuestPlacementProbeTests(unittest.TestCase):
                 self.assertEqual(record.command, "~/.claude/scripts/lib/py ~/.claude/scripts/build_targets/mac_linux.py"
                                  + f" end-guest {row_id}")
                 self.assertEqual(record.completion, "automatic")
-                expected = mock.call("builds",
+                expected = mock.call(BUILD_QUEUE_ADDRESS,
                     f"Mac Linux cleanup unconfirmed for devtools: test named (attempt {row_id}). "
                     + f"The guest slot is still held after {limit} seconds. The Mac hardware UUID is unknown for this route."
                     + f" Hand step: {action.card_url()}",
@@ -7787,13 +7788,13 @@ class ReadingAlertTests(unittest.TestCase):
             fixture.configure(reading_alert_seconds=1)
             pressure = fixture.root / "pressure"
             pressure.unlink()
-            bob_started, bob_release, health_sent = threading.Event(), threading.Event(), threading.Event()
+            source_started, source_release, health_sent = threading.Event(), threading.Event(), threading.Event()
 
-            def send(recipient: str, _: str) -> bool:
-                if recipient == "bob":
-                    bob_started.set()
-                    return bob_release.wait(3)
-                self.assertEqual(recipient, "natedev")
+            def send(recipient: str, message: str) -> bool:
+                self.assertEqual(recipient, BUILD_QUEUE_ADDRESS)
+                if "is unreadable." not in message:
+                    source_started.set()
+                    return source_release.wait(3)
                 health_sent.set()
                 return True
 
@@ -7802,7 +7803,7 @@ class ReadingAlertTests(unittest.TestCase):
                     request = fixture.request(need=GIB)
                     refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
                     self.assertIsInstance(fixture.connect(refusal).replies()[0], wire.Refused)
-                    self.assertTrue(bob_started.wait(3))
+                    self.assertTrue(source_started.wait(3))
                     self.assertIsInstance(fixture.server.handle_request(fixture.request())[0], wire.Wait)
                     fixture.clock.advance(1)
                     _ = fixture.run_pass()
@@ -7810,7 +7811,7 @@ class ReadingAlertTests(unittest.TestCase):
                 finally:
                     write_pressure_reading(pressure)
                     _ = fixture.run_pass()
-                    bob_release.set()
+                    source_release.set()
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                     self.finish_delivery(fixture)
 
@@ -7840,7 +7841,7 @@ class ReadingAlertTests(unittest.TestCase):
                 self.finish_delivery(fixture)
                 self.assertEqual(len(messages), 1)
                 command, message = messages[0]
-                self.assertEqual(command[command.index("--to") + 1], "natedev")
+                self.assertEqual(command[command.index("--to") + 1], BUILD_QUEUE_ADDRESS)
                 self.assertEqual(command[command.index("--from") + 1], "build-admission")
                 self.assertIn(str(path), message)
                 self.assertIn("10 seconds", message)
@@ -11523,7 +11524,7 @@ class ServiceTests(unittest.TestCase):
             deliver_claim = outage_alerts.delivered
 
             def send(recipient: str, message: str) -> bool:
-                self.assertEqual(recipient, "bob")
+                self.assertEqual(recipient, BUILD_QUEUE_ADDRESS)
                 sent.put(message)
                 return True
 
@@ -11746,7 +11747,7 @@ class ServiceTests(unittest.TestCase):
             sent: list[str] = []
 
             def send(recipient: str, message: str) -> bool:
-                self.assertEqual(recipient, "bob")
+                self.assertEqual(recipient, BUILD_QUEUE_ADDRESS)
                 sent.append(message)
                 return f"Folder: {other}.\n" in message
 
@@ -11872,7 +11873,7 @@ class ServiceTests(unittest.TestCase):
                 refuse_causes()
                 self.assertEqual(len(messages), 3)
                 for (given, program), (recipient, message) in zip(causes, messages, strict=True):
-                    self.assertEqual(recipient, "bob")
+                    self.assertEqual(recipient, BUILD_QUEUE_ADDRESS)
                     self.assertIn("\nGiven: not resolved.\n", message)
                     self.assertNotIn(given, message)
                     self.assertIn(f"Command: {program}.", message)

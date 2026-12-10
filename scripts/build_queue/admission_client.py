@@ -76,7 +76,6 @@ from scripts.build_queue.system_clock import SystemClock
 from scripts.lib import conf, process_stat
 from scripts.lib.atomic_file import atomic_sample, write_text_atomic
 
-BUILDS_SESSION = "builds"
 LAUNCH_WAIT_LIMIT_REASON = "launch wait limit reached without admission"
 LOADED_ADMISSION_CODE_VERSION = os.environ.get("BUILDLOG_ADMISSION_CODE_VERSION") or admission_code.admission_code_version()
 
@@ -2285,12 +2284,13 @@ DOWN_ALERT = 15
 
 
 def down_alert() -> int:
-    """Tell builds, then the phone, that the queue service does not answer. A switched-off alert sends nothing."""
+    """Report a queue service outage to the duty holder, with a phone fallback."""
     from scripts.accounts import outage_alerts
     from scripts.alerts import switch
     from scripts.build_queue import admission_records as records
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
+    from scripts.production import duty_alert, staff
     configuration = records.read_memory_config()
     started = CLOCK.monotonic()
     while True:
@@ -2329,7 +2329,13 @@ def down_alert() -> int:
         message = (f"The build queue service has not answered for {configuration.silence_seconds:g} seconds. Builds wait.\n"
                    "The service restarts by itself. Read journalctl -u build-admission.service.\n"
                    f"If the user must act, push the phone with this command: {restart}")
-        session_outcome = send(session_send_argv(BUILDS_SESSION, sender="build-admission", lint_settings=settings), message)
+        try:
+            recipient = duty_alert.recipient(staff.Duty.BUILD_QUEUE_ALERTS)
+            session_outcome = send(session_send_argv(recipient.address, sender="build-admission", lint_settings=settings),
+                                   recipient.message(message))
+        except (OSError, ValueError) as error:
+            print(f"build admission: outage alert failed: {error}", file=sys.stderr)
+            session_outcome = "failed"
         release_outcomes = ("failed", "refused", "retry")
         retained = session_outcome not in release_outcomes
         if session_outcome not in ("sent", "kept"):
@@ -2337,7 +2343,7 @@ def down_alert() -> int:
             command = push_texts.user_send_argv(push_texts.render("alert.blocked",
                 sender="build-admission", title="Build queue service is down",
                 action=f"On natedev, run: {restart}",
-                body="The builds session did not take the message. Builds wait until the service answers."))
+                body="The duty holder did not take the message. Builds wait until the service answers."))
             scripts = Path(__file__).resolve().parents[1]
             command.extend(["--clears-when", shlex.join([str(scripts / "lib/py"), str(Path(__file__).resolve()), "view"])])
             phone_outcome = send(command)

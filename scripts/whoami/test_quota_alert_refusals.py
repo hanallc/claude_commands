@@ -16,7 +16,7 @@ import sys
 import unittest
 from contextlib import ExitStack, redirect_stdout
 from datetime import timedelta
-from typing import cast
+from typing import cast, override
 from unittest import mock
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert
@@ -26,6 +26,12 @@ from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.message import review_hold, send, send_result
 from scripts.notify.push_texts import catalog, render_entry
 from scripts.notify.user_action import ActionRequired
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
+from scripts.lint.memory_test_support import write_config_fixture
+
+FYI_HOLDER = duty_holder_fixture(staff.Duty.NO_WORKER_MODE_NOTICES)
+FYI_ADDRESS = f"staff:{FYI_HOLDER.id}"
 from scripts.whoami.quota_alert_test_support import Notes, REFUSAL_ACTION, REGISTRY as REGISTRY
 
 setUpModule = support.setUpModule
@@ -135,6 +141,26 @@ class ManualRefusalNoticeTests(unittest.TestCase):
 
 
 class QuotaAlertTests(support.SeededQuotaReminderFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((FYI_HOLDER,))))
+
+    def test_missing_no_worker_duty_names_the_duty_for_the_console_owner(self) -> None:
+        owner = staff.StaffRow(FYI_HOLDER.id, "producer", "fixture-owner", staff.StaffRoot(),
+                               current_session=FYI_HOLDER.current_session)
+        _ = write_config_fixture(conf.path("console"), f"owner.default={owner.id}\n")
+        self.credits.discard("codex1")
+        notes: Notes = [self.note("codex1.md", "active", "0")]
+        with (mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))),
+              mock.patch("scripts.whoami.quota_alert.subprocess.run",
+                         return_value=subprocess.CompletedProcess([], 0, "", "")) as start):
+            _ = self.block(notes, self.now)
+        _, copy, _ = start.call_args_list
+        command = cast(list[str], copy.args[0])
+        self.assertEqual(command[command.index("--to") + 1], f"staff:{owner.id}")
+        self.assertTrue(command[command.index("--text") + 1].startswith("No staff row holds no-worker-mode-notices;"))
+
     def test_no_capacity_announces_once_after_a_zero_episode_without_holding_the_state_lock(self) -> None:
         for hostname, enabled in ((role_map.ROLE_MAP_HOST + ".local", True), ("other-host.local", False)):
             with self.subTest(hostname=hostname):
@@ -173,8 +199,8 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                     self.assertEqual(calls[0][2::2], ["--showrunners", "--units"])
                     self.assertIn("Send no assign.", calls[0][3])
                     self.assertEqual(calls[0][3], calls[0][5])
-                    self.assertEqual(copies, [["--to", producer, "--from", "quota-alert", "--text", f"FYI, no action: {calls[0][3]}"]
-                                              for producer in ("morty", "dwight")])
+                    self.assertEqual(copies, [["--to", FYI_ADDRESS, "--from", "quota-alert",
+                                               "--text", f"FYI, no action: {calls[0][3]}"]])
                     with quota_alert.state_file() as state:
                         self.assertTrue(state.get("no_worker_mode", False))
                     self.assertEqual(len(calls), 1)
@@ -205,10 +231,9 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                     log = self.block(notes, self.now)
                     _ = self.block(notes, self.now + timedelta(minutes=1))
                 self.assertEqual(output.getvalue().splitlines(), [f"quota-alert: no-worker mode broadcast failed: {detail}",
-                                                                  f"quota-alert: no-worker mode FYI to morty failed: {detail}",
-                                                                  f"quota-alert: no-worker mode FYI to dwight failed: {detail}",
+                                                                  f"quota-alert: no-worker mode FYI to {FYI_ADDRESS} failed: {detail}",
                                                                   f"quota-alert: Codex worker stop failed: {detail}"])
-                self.assertEqual(start.call_count, 4)
+                self.assertEqual(start.call_count, 3)
                 self.assertIn("codex1 refused work for quota. Codex workers are paused.", log)
                 self.assertEqual(self.assignments()["direct"], "codex")
                 with quota_alert.state_file() as state:

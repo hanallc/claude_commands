@@ -718,8 +718,10 @@ def _worker_mode_text(active: bool) -> str:
 def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> bool:
     """Announce the mode after the state lock closes.
 
-    Each producer in `no_worker_mode_fyi` gets one copy marked as information only.
+    The duty in `no_worker_mode_fyi` gets one copy for information only.
     """
+    from scripts.production import staff
+
     def notice() -> list[str]:
         text = _worker_mode_text(active)
         return [*(("--here",) if test_role else ()), "--from", NO_WORKER_MODE_SENDER, "--showrunners", text, "--units", text]
@@ -732,14 +734,16 @@ def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> bool:
     else:
         started = _start_detached("no-worker mode broadcast", "production/broadcast.py", notice)
     try:
-        producers = conf.read("accounts").text("no_worker_mode_fyi").split()
-    except conf.Unusable as error:
+        value = conf.read("accounts").text("no_worker_mode_fyi")
+        if value:
+            duty = duty_alert.parse("no_worker_mode_fyi", value)
+            members = staff.snapshot()
+            recipient = duty_alert.recipient(duty, members)
+            member = members.by_id(recipient.staff_id)
+            if not test_role or member is not None and development_roles.is_test_role(member.name):
+                _ = _start_detached(f"no-worker mode FYI to {recipient.address}", "message/send.py", _fyi(recipient, active))
+    except (OSError, ValueError) as error:
         print(f"quota-alert: no-worker mode FYI failed: {' '.join(str(error).split())}")
-        producers = []
-    for producer in producers:
-        if test_role and not development_roles.is_test_role(producer):
-            continue
-        _ = _start_detached(f"no-worker mode FYI to {producer}", "message/send.py", _fyi(producer, active))
     if active and stop_on_entry:
         _start_worker_stop(["stop"])
     return started
@@ -775,10 +779,10 @@ def _worker_stop_due(state: State, *, mode_before: bool) -> bool:
     return False
 
 
-def _fyi(producer: str, active: bool) -> Callable[[], list[str]]:
+def _fyi(recipient: duty_alert.Recipient, active: bool) -> Callable[[], list[str]]:
     def arguments() -> list[str]:
-        return [*(("--here",) if quota_test_role() else ()), "--to", producer, "--from", NO_WORKER_MODE_SENDER,
-                "--text", f"{NO_WORKER_MODE_FYI} {_worker_mode_text(active)}"]
+        return [*(("--here",) if quota_test_role() else ()), "--to", recipient.address, "--from", NO_WORKER_MODE_SENDER,
+                "--text", recipient.message(f"{NO_WORKER_MODE_FYI} {_worker_mode_text(active)}")]
     return arguments
 
 

@@ -97,6 +97,8 @@ fixture_target_dirs = sweep.target_dirs
 fixture_send_floor_alert = sweep.send_floor_alert
 fixture_send_phone_push = sweep.send_phone_push
 fixture_send_holder_message = sweep.send_holder_message
+FLOOR_HOLDER = duty_holder_fixture(staff.Duty.DISK_FLOOR_ALERTS)
+FLOOR_ADDRESS = f"staff:{FLOOR_HOLDER.id}"
 DELIVERED_NATEDEV_ALERT = sweep.FloorChannelOutcome.DELIVERED
 FAILED_NATEDEV_ALERT = sweep.FloorChannelOutcome.FAILED
 
@@ -295,6 +297,8 @@ class SweepCase(unittest.TestCase):
         })))
         # A run inside a build slot carries that slot's Cargo cache; a test gate must lease its own.
         _ = os.environ.pop("CARGO_BUILD_BUILD_DIR", None)
+        _ = self.enterContext(mock.patch.object(staff, "snapshot",
+            return_value=staff.StaffSnapshot((FLOOR_HOLDER,))))
         skip_host_ci_targets(state)
         self.declare_output_root(self.output_root)
 
@@ -2236,6 +2240,16 @@ class FloorTests(SweepCase):
         super().setUp()
         _ = write_config_fixture(conf.path("lint"),
             FLOOR_TEST_SETTINGS + "sweep_floor_roots=~/rust ~/.local/state ~/.cache /tmp\n")
+
+    def test_missing_disk_floor_duty_names_the_duty_for_the_console_owner(self) -> None:
+        owner = replace(FLOOR_HOLDER, duties=())
+        _ = write_config_fixture(conf.path("console"), f"owner.default={owner.id}\n")
+        with (mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))),
+              mock.patch.object(sweep, "send_holder_message", return_value=DELIVERED_NATEDEV_ALERT) as send):
+            self.assertEqual(sweep.send_floor_alert("Disk notice."), DELIVERED_NATEDEV_ALERT)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], f"staff:{owner.id}")
+        self.assertTrue(cast(str, send.call_args.args[1]).startswith("No staff row holds disk-floor-alerts;"))
 
     def root_row(self, workspace: str | Path, target: str | Path, build: str | Path, *,
                  cwd: str | Path = "", step: str = "build", call_id: str = "attempt", host: str = "",
@@ -5046,7 +5060,7 @@ class FloorTests(SweepCase):
                 remote = command[host_position + 1:]
                 command = shlex.split(remote[0]) if len(remote) == 1 else remote
             recipient = command[command.index("--to") + 1]
-            self.assertIn(recipient, ("natedev", "user", *replies))
+            self.assertIn(recipient, (FLOOR_ADDRESS, "user", *replies))
             delivery.commands.append(list(command))
             if "retire" in command:
                 delivery.retire_hosts.append(retire_host)
@@ -5117,8 +5131,8 @@ class FloorTests(SweepCase):
                     self.finalize_crossing(free)
                     self.assertEqual(len(delivery.attempts), expected)
             self.assertEqual([attempt.recipient for attempt in delivery.attempts],
-                             ["natedev", "user", "natedev", "user"])
-            for recipient in ("natedev", "user"):
+                             [FLOOR_ADDRESS, "user", FLOOR_ADDRESS, "user"])
+            for recipient in (FLOOR_ADDRESS, "user"):
                 keys = [attempt.key for attempt in delivery.attempts if attempt.recipient == recipient]
                 self.assertNotEqual(keys[0], keys[1])
 
@@ -5232,26 +5246,26 @@ class FloorTests(SweepCase):
                 self.assertEqual(delivery.attempts, [])
                 self.assertEqual(delivery.retire_hosts, [] if retired else ["local"])
                 self.finalize_crossing(140)
-                self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+                self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
                 self.assertIn("sweep.disk_floor", delivery.attempts[1].command)
                 self.assertNotEqual(delivery.attempts[1].key, "phone:old-crossing")
 
     def test_crossing_retries_only_the_channel_without_a_receipt(self) -> None:
-        for failed in ("user", "natedev"):
+        for failed in ("user", FLOOR_ADDRESS):
             for margin_readings, retry_free in (((), 130), ((151, 150, 155), 140)):
                 with (self.subTest(failed=failed, margin_readings=margin_readings),
                       self.crossing_delivery({failed: [3, 0]}) as delivery):
                     _ = write_config_fixture(conf.path("lint"), "sweep_phone_rearm_gib=5\n")
                     self.finalize_crossing(140)
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
                     receipts = self.saved_receipts()
                     for free in margin_readings:
                         with self.subTest(free=free):
                             self.finalize_crossing(free)
-                            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+                            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
                             self.assertEqual(self.saved_receipts(), receipts)
                     self.finalize_crossing(retry_free)
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user", failed])
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user", failed])
                     self.assertIn(f"{retry_free:.1f} GiB", delivery.attempts[-1].text)
                     self.finalize_crossing(120)
                     self.assertEqual(len(delivery.attempts), 3)
@@ -5272,7 +5286,7 @@ class FloorTests(SweepCase):
                     with mock.patch.object(sweep, "free_bytes", return_value=140 * GIB):
                         sweep.notify_floor_problem(sweep.FloorOutcome(tmp_sweep.CompletedSweepAssessment(1)),
                             lint_settings=conf.read("lint"), policy=policy, detail="private search failure")
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev"])
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS])
                     self.assertIn("private search failure", delivery.attempts[0].text)
                     self.assertNotIn("Free disk space fell", delivery.attempts[0].text)
                 pending = self.saved_record().phone_crossing
@@ -5282,7 +5296,7 @@ class FloorTests(SweepCase):
                 with (mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown([])),
                       mock.patch.object(floor_claims, "read_claims", return_value=policy.claims)):
                     self.assertEqual(self.hold(base, 300 * GIB, [140 * GIB], recorded=True, policy=policy)[0], 0)
-                self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+                self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
                 self.assertIn(str(tree.parent), delivery.attempts[0].text)
                 completed = self.saved_record().phone_crossing
                 assert isinstance(completed, sweep.OpenPhoneCrossing)
@@ -5294,7 +5308,7 @@ class FloorTests(SweepCase):
         run = subprocess.run
         with self.crossing_delivery({}) as attempts:
             self.finalize_crossing(140)
-            self.assertEqual([attempt.recipient for attempt in attempts], ["natedev", "user"])
+            self.assertEqual([attempt.recipient for attempt in attempts], [FLOOR_ADDRESS, "user"])
             script = """from unittest import mock
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import conf
@@ -5327,8 +5341,8 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                 self.assertTrue(interrupted)
                 self.finalize_crossing(130)
                 self.finalize_crossing(120)
-                self.assertEqual([attempt.recipient for attempt in delivery.attempts if attempt.accepted], ["natedev", "user"])
-                for recipient in ("natedev", "user"):
+                self.assertEqual([attempt.recipient for attempt in delivery.attempts if attempt.accepted], [FLOOR_ADDRESS, "user"])
+                for recipient in (FLOOR_ADDRESS, "user"):
                     selected = [attempt for attempt in delivery.attempts if attempt.recipient == recipient]
                     self.assertTrue(selected)
                     keys = [attempt.key for attempt in selected]
@@ -5349,7 +5363,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
         with self.crossing_delivery({}) as delivery:
             with mock.patch.object(sweep, "write_floor_record", side_effect=OSError(errno.ENOSPC, "fixture full")):
                 self.finalize_crossing(140)
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev"])
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS])
 
     def test_old_open_crossing_sends_its_first_phone_push_without_another_natedev_alert(self) -> None:
         with self.crossing_delivery({}) as delivery:
@@ -5372,7 +5386,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                 for scope in scopes:
                     sweep.notify_floor_problem(tmp_sweep.CompletedSweepAssessment(1),
                                                detail="private failure", scope=scope, lint_settings=conf.read("lint"))
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev"] * 3)
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS] * 3)
             self.assertTrue(all("private failure" in attempt.text for attempt in delivery.attempts))
 
     def test_failed_low_space_assessment_defers_phone_until_a_successful_assessment(self) -> None:
@@ -5381,12 +5395,12 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                 for status in (1, 1):
                     sweep.notify_floor_problem(tmp_sweep.CompletedSweepAssessment(status),
                                                detail="private failed pass", lint_settings=conf.read("lint"))
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev"])
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS])
             self.assertIn("private failed pass", delivery.attempts[0].text)
             self.assertEqual(self.saved_receipts(), (sweep.CrossingReceipt.ACCEPTED, sweep.CrossingReceipt.PENDING))
             self.finalize_crossing(140)
             self.finalize_crossing(130)
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
             self.assertNotIn("private failed pass", delivery.attempts[1].text)
 
     def test_disk_floor_push_body_has_one_recommendation_without_folder_lines(self) -> None:
@@ -5408,7 +5422,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
             ("insufficient", sweep.InsufficientFolderChoices((
                 sweep.FolderChoice("/private/largest", 6 * GIB, kind.OTHER),
                 sweep.FolderChoice("/private/second", 2 * GIB, kind.OTHER),
-            )), "The largest folder is /private/largest at 6.0 GiB. Deleting it frees only part of the 10.0 GiB shortfall; the natedev session lists every folder."),
+            )), "The largest folder is /private/largest at 6.0 GiB. Deleting it frees only part of the 10.0 GiB shortfall; the disk-floor-alerts duty notice lists every folder."),
             ("unavailable", sweep.UNAVAILABLE_FOLDER_CHOICES,
              "Folder sizes are unknown. Measure (recommended): natedev lists folder sizes, then you choose. Delete nothing: free space stays low."),
         ):
@@ -5637,7 +5651,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                     self.assertNotIn(str(large.parent / "cargo-liner"), delivery.attempts[0].text)
                 if links in ("external", "held-insufficient"):
                     self.assertNotIn("which covers", text)
-                    self.assertIn(recommendation[:-1] + "; the natedev session lists every folder.", text)
+                    self.assertIn(recommendation[:-1] + "; the disk-floor-alerts duty notice lists every folder.", text)
                 else:
                     self.assertIn(recommendation, text)
                 if links.startswith("held-"):
@@ -5684,7 +5698,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                   mock.patch.object(sweep, "read_disk_measurement", return_value=measurement)):
                 self.finalize_crossing(0)
             recommendation = ("The largest folder is /tmp/claude/largest at 60.0 GiB. "
-                              "Deleting it frees only part of the 150.0 GiB shortfall; the natedev session lists every folder.")
+                              "Deleting it frees only part of the 150.0 GiB shortfall; the disk-floor-alerts duty notice lists every folder.")
             text = phone_text(delivery.attempts)
             self.assertIn(recommendation, text)
             self.assertIn("In the natedev Claude session, say which natedev folders to delete.", text)
@@ -5779,7 +5793,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                   mock.patch.object(sweep, "read_disk_measurement", return_value=measurement)):
                 self.finalize_crossing(0)
             recommendation = ("The largest folder is /tmp/claude/only/target at 60.0 GiB. "
-                              "Deleting it frees only part of the 150.0 GiB shortfall; the natedev session lists every folder.")
+                              "Deleting it frees only part of the 150.0 GiB shortfall; the disk-floor-alerts duty notice lists every folder.")
             self.assertIn(recommendation, phone_text(delivery.attempts))
             message = delivery.attempts[0].text
             self.assertIn("/tmp/claude/only/target: holds 60.0 GiB", message)
@@ -5840,7 +5854,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
 
     def test_failure_after_an_interrupted_crossing_receipt_uses_no_crossing_key(self) -> None:
         for crossing_start, failure_free in (("interrupted receipt", 140), ("failed delivery", 151)):
-            replies: dict[str, list[int]] = {} if crossing_start == "interrupted receipt" else {"natedev": [3]}
+            replies: dict[str, list[int]] = {} if crossing_start == "interrupted receipt" else {FLOOR_ADDRESS: [3]}
             with self.subTest(crossing_start=crossing_start), self.crossing_delivery(replies) as delivery:
                 _ = write_config_fixture(conf.path("lint"), "sweep_phone_rearm_gib=5\n")
                 if crossing_start == "interrupted receipt":
@@ -5854,13 +5868,13 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                     with mock.patch.object(sweep, "write_floor_record", side_effect=stop_after_send):
                         with self.assertRaisesRegex(RuntimeError, "before receipt save"):
                             self.finalize_crossing(140)
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev"])
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS])
                     self.assertTrue(delivery.attempts[0].accepted)
                 else:
                     self.finalize_crossing(140)
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
                     self.assertEqual(self.saved_receipts(), (sweep.CrossingReceipt.PENDING, sweep.CrossingReceipt.ACCEPTED))
-                replies["natedev"] = [3, 0]
+                replies[FLOOR_ADDRESS] = [3, 0]
                 with mock.patch.object(sweep, "free_bytes", return_value=failure_free * GIB):
                     for expected in (sweep.FailurePending, sweep.FailureReported):
                         sweep.notify_floor_problem(tmp_sweep.CompletedSweepAssessment(1),
@@ -5874,16 +5888,16 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                             self.assertEqual(self.saved_receipts(),
                                              (sweep.CrossingReceipt.PENDING, sweep.CrossingReceipt.ACCEPTED))
                 if crossing_start == "interrupted receipt":
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev"] * 3)
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS] * 3)
                     self.assertEqual([attempt.accepted for attempt in delivery.attempts], [True, False, True])
                 else:
                     self.assertEqual([attempt.recipient for attempt in delivery.attempts],
-                                     ["natedev", "user", "natedev", "natedev"])
+                                     [FLOOR_ADDRESS, "user", FLOOR_ADDRESS, FLOOR_ADDRESS])
                     self.assertEqual([attempt.accepted for attempt in delivery.attempts], [False, True, False, True])
                     before_retry = len(delivery.attempts)
                     self.finalize_crossing(140)
                     self.finalize_crossing(130)
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts[before_retry:]], ["natedev"])
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts[before_retry:]], [FLOOR_ADDRESS])
                     retry = delivery.attempts[before_retry]
                     self.assertTrue(retry.accepted)
                     self.assertIn("Free disk space fell", retry.text)
@@ -5895,7 +5909,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
             with mock.patch.object(sweep, "write_floor_record", side_effect=OSError(errno.ENOSPC, "fixture full")):
                 self.finalize_crossing(140)
                 self.finalize_crossing(130)
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "natedev"])
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, FLOOR_ADDRESS])
             self.assertEqual([attempt.key for attempt in delivery.attempts], ["natedev:unsaved-crossing"] * 2)
             self.assertEqual(sum(attempt.accepted for attempt in delivery.attempts), 1)
             interval = conf.read("lint").number("sweep_alert_interval_seconds") / 60
@@ -5971,7 +5985,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                         self.assertIn("This is the Mac disk.", phone_calls(send)[-1])
 
     def test_phone_floor_crossing_retries_a_failed_delivery(self) -> None:
-        with self.crossing_delivery({"natedev": [3, 0], "user": [3, 0]}) as delivery:
+        with self.crossing_delivery({FLOOR_ADDRESS: [3, 0], "user": [3, 0]}) as delivery:
             base = delivery.base
             send = cast(mock.Mock, sweep.send_floor_alert)
             self.prior(200 * GIB, 0, push_at=time.time())
@@ -5980,7 +5994,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
             self.assertEqual(self.saved_receipts(), (sweep.CrossingReceipt.PENDING, sweep.CrossingReceipt.PENDING))
             self.assertEqual(self.hold(base, 300 * GIB, [130 * GIB, 130 * GIB], recorded=True)[0], 0)
             self.assertEqual(send.call_count, 2)
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"] * 2)
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"] * 2)
 
     def test_workspace_failure_episodes_survive_contention_and_recover_independently(self) -> None:
         base = self.base()
@@ -6164,7 +6178,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                                                lint_settings=conf.read("lint"))
             send = cast(mock.Mock, sweep.send_floor_alert)
             self.assertEqual(send.call_count, 1)
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
         self.assertEqual(self.saved_receipts(), (sweep.CrossingReceipt.ACCEPTED, sweep.CrossingReceipt.ACCEPTED))
 
     def test_above_cleanup_floor_rearms_the_phone_crossing(self) -> None:
@@ -6512,12 +6526,12 @@ raise SystemExit(int(os.environ[variable]))
                              sweep.FloorChannelOutcome.DELIVERED)
         self.assertEqual(run.call_count, 2)
         commands = [cast(list[str], call.args[0]) for call in run.call_args_list]
-        self.assertEqual([command[command.index("--to") + 1] for command in commands], ["natedev", "user"])
+        self.assertEqual([command[command.index("--to") + 1] for command in commands], [FLOOR_ADDRESS, "user"])
         self.assertEqual(commands[1][commands[1].index("--text-id") + 1], "nixos.disk_low")
         self.assertIn("shortfall=1", commands[1])
         self.assertEqual(run.call_args_list[0].kwargs["input"], "disk notice")
         self.assertIsNone(cast(object, run.call_args_list[1].kwargs["input"]))
-        self.assertIn("message to natedev queued", output.getvalue())
+        self.assertIn(f"message to {FLOOR_ADDRESS} queued", output.getvalue())
         self.assertIn("phone alert delivered", output.getvalue())
 
         with (mock.patch.object(session_send, "SEND_SCRIPT", sender),
