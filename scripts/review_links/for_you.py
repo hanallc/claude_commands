@@ -445,6 +445,10 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         key = update_registration.staff_question_source_key(question)
         episode = update_registration.staff_question_exchange_id(question.item)
         href = ""
+        reason = update_registration.StudioFilingReason.NONE
+        if stored := question.item.get("studio_filing_error", ""):
+            reason = (update_registration.StudioFilingReason(stored) if stored in update_registration.StudioFilingReason
+                      else update_registration.StudioFilingReason.SAVE_ITEM)
         try:
             saved = the_list.refusal_studio_item(question, sources=sources, require_receipt=False)
             if saved is not None:
@@ -459,13 +463,15 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                 if the_list.confirmed_exchanges(key, destination, exchanges, sources=sources) == exchanges:
                     href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
                         destination.keeper, destination.number, only_item=True)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
+            reason = update_registration.studio_filing_reason(error, reading=True)
             unavailable.append(UnavailableSource("Studio", "The question link could not be read."))
         rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
                               names.get(question.asker, question.asker), question.item.get("question", ""),
                               "", question.item["since"], "open", "automatic", "",
                               requester_reference=question.asker, question_href=href, refusal_episode=episode,
-                              filing_failures=0 if href else refused_actions.filing_failures(question, sources=sources)))
+                              filing_failures=0 if href else refused_actions.filing_failures(question, sources=sources),
+                              studio_filing_error=reason))
     return rows
 
 

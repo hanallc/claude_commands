@@ -46,7 +46,9 @@ class CopyGateRetryTests(unittest.TestCase):
         self.tree = self.root / "copy"
         self.tree.mkdir()
         self.runs = self.root / "runs"
-        self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "BUILDLOG_GATE_TARGETS": "", "BUILDLOG_ITEM": "L2467", "BUILDLOG_ITEM_SOURCE": "SUBMITTED",
+        }))
         _ = self.enterContext(mock.patch.object(copies, "caller_owner", return_value="fixture"))
         _ = self.enterContext(mock.patch.object(copies, "requested_source", return_value=nullcontext(self.root)))
         _ = self.enterContext(mock.patch.object(copies, "commit_at", return_value="fixture-commit"))
