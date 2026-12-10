@@ -64,7 +64,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
-from scripts.accounts import accounts, role_map
+from scripts.accounts import accounts, moves, role_map
 from scripts.build_hold import override_guard
 from scripts.buildlog import repository as build_repository
 from scripts.herdr import herdr_types
@@ -729,6 +729,18 @@ def _lifecycle(options: CommandLine) -> int:
                           file=sys.stderr)
                     code = 2
                     continue
+                if ((isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending))
+                        and moves.is_test_profile_member(row, row.kind)):
+                    try:
+                        waiting = moves.paused_profile_publication_pending(row)
+                    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                        print(f"{row.name}: {error}", file=sys.stderr)
+                        code = max(code, 1)
+                        continue
+                    if waiting:
+                        print(f"{row.name}: {moves.PAUSED_PROFILE_PUBLICATION_PENDING}", file=sys.stderr)
+                        code = max(code, 1)
+                        continue
                 started: stop_resume.ClaudeUp | None = None
                 if isinstance(row.resume_pending, staff.ResumePending) and isinstance(row.paused, staff.Active):
                     if isinstance(row.exited, staff.Exited):
@@ -1165,6 +1177,9 @@ def main(argv: list[str] | None = None) -> int:
                     holder = staff.duty_holder(record, duty)
                     name = f"{holder.name} ({holder.id})" if isinstance(holder, staff.StaffRow) else "no holder"
                     print(f"{duty}: {name}")
+                for holder in record.all_rows:
+                    for unknown_duty in holder.unknown_duties:
+                        print(f"{unknown_duty}: {holder.name} ({holder.id}) (unknown to this copy)")
                 return 0
             duty = staff.Duty(options.duty)
             previous, destination = staff.move_duty(duty, options.target)

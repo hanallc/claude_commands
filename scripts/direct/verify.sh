@@ -35,6 +35,7 @@
 #   --no-cache           test, lint: ignore saved results
 #   --attached           build: stay in the foreground; never detach
 #   --target <name>      pin movable steps to one configured target
+#   --item LNNNN        name the List item for all steps
 #   --mac "<reason>"     pin movable steps to the Mac
 #   --local "<reason>"   pin steps to natedev
 #   --session-dir <dir>  use a worker session; put this before the command
@@ -580,6 +581,26 @@ print(" ".join(targets))
         exit 2
     fi
 }
+
+verify_item_args=()
+while (( $# )); do
+    if [[ "$1" == --item ]]; then
+        if [[ ! "${2:-}" =~ ^L[1-9][0-9]*$ ]]; then
+            echo 'verify.sh: Use --item L<number> to name the List item.' >&2
+            exit 2
+        fi
+        export BUILDLOG_ITEM="$2" BUILDLOG_ITEM_SOURCE=SUBMITTED
+        shift 2
+    elif [[ "$1" == --session-dir ]] || verify_option_takes_value "$1"; then
+        verify_item_args+=("${@:1:2}")
+        shift "$(( $# > 1 ? 2 : 1 ))"
+    else
+        verify_item_args+=("$1")
+        shift
+    fi
+done
+set -- "${verify_item_args[@]}"
+unset verify_item_args
 
 VERIFY_QUERY_ARGS=("$@")
 if [[ "${1:-}" == --session-dir ]]; then
@@ -2356,11 +2377,21 @@ if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSI
     VERIFY_SELF="$VERIFY_START_DIR/${BASH_SOURCE[0]##*/}"
     if [[ -n "${VERIFY_SCRIPT_REPO:-}" ]]; then VERIFY_SELF="$VERIFY_SCRIPT_REPO/scripts/direct/verify.sh"; fi
     DETACH_STATUS=0
-    verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" -- \
+    detach_item_args=()
+    if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then detach_item_args+=(--item "$BUILDLOG_ITEM"); fi
+    verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" "${detach_item_args[@]}" -- \
         bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
     finish_verify_detach "$DETACH_STATUS"
 fi
 
+resolve_verify_item() {
+    if [[ -n "${BUILDLOG_ITEM:-}" && "$BUILDLOG_ITEM" != MISSING ]]; then return 0; fi
+    local item args=()
+    if [[ -n "${UNIT_SESSION_DIR:-}" ]]; then args+=(--session-dir "$UNIT_SESSION_DIR"); fi
+    item=$(verify_helper "$STEP_COPIES_SCRIPT" resolve-item "${args[@]}") || return $?
+    read -r BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE <<< "$item"
+    export BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE
+}
 # Set the run identity after detachment so the run owns its queue place.
 # shellcheck source=/dev/null
 source "$VERIFY_START_DIR/../lib/buildlog_run.sh"
@@ -2368,6 +2399,7 @@ buildlog_initialize_run verify_helper "$STEP_RECORD_SCRIPT"
 
 shift
 if (( ${#VERIFY_VERBS[@]} || ${#VERIFY_STEP_LENGTHS[@]} )); then
+    resolve_verify_item || exit $?
     run_verify_verbs
     exit 0
 fi
@@ -2396,6 +2428,7 @@ VERIFY_STEP_COUNT=$(verify_step_count "$CMD")
 
 parse_routing_arguments "$@"
 parse_command_arguments "${ARGS[@]}"
+resolve_verify_item || exit $?
 set -- ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}
 if [[ "$CMD" == final && -z "$VERIFY_PACKAGE" && -z "$PINNED_TARGET" && "$MAC_ONLY" == 0 && "$LOCAL_ONLY" == 0 ]]; then
     if [[ -n "$GPU_TEST_MODE" ]]; then
@@ -2941,7 +2974,7 @@ cancel_tree_run() {
     if [[ -n "${TOKEN_WAITER_FILE:-}" ]]; then
         rm -f "$TOKEN_WAITER_FILE" "${TOKEN_WAITER_FILE}.again"
     fi
-    exec 9>&-
+    if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
     [[ -z "${MAC_LOG_FILE:-}" ]] || rm -f "$MAC_LOG_FILE"
     [[ -z "${MAC_RESULT_FILE:-}" ]] || rm -f "$MAC_RESULT_FILE"
     local changed_path=""
@@ -3171,7 +3204,7 @@ forward_mac_runner_signal() {
         fi
     fi
     if [[ -n "$MAC_LOG_FILE" ]]; then
-        exec 9>&-
+        if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
         rm -f "$MAC_LOG_FILE"
     fi
     note_event interrupted "$SECONDS" 0 "" 0 "$exit_status"
@@ -3269,7 +3302,9 @@ try_mac_test() {
     fi
     MAC_LOG_FILE="$(mktemp "$HOLD_WAIT_DIR/mac-output.XXXXXX")"
     # Both tee processes inherit this descriptor before a signal removes the file.
-    exec 9>>"$MAC_LOG_FILE"
+    # A free descriptor keeps an inherited lease descriptor open; a fixed number can close it.
+    MAC_LOG_FD=$(first_free_fd 74)
+    eval "exec $MAC_LOG_FD>>"'"$MAC_LOG_FILE"'
     if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then step_state on_natedev
     elif [[ "$selected_is_mac" == 1 ]]; then step_state on_mac
     else step_state on_ssh "$selected_target"; fi
@@ -3303,14 +3338,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     runner_stdout_fd=$(first_free_fd 74)
     eval "exec $runner_stdout_fd> "'>(
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a /dev/fd/9
+        exec tee -a "/dev/fd/$MAC_LOG_FD"
     )'
     runner_stdout_pid=${!:-}
     runner_stderr_fd=$(first_free_fd 74)
     eval "exec $runner_stderr_fd> "'>(
         eval "exec $runner_stdout_fd>&-"
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a /dev/fd/9 >&2
+        exec tee -a "/dev/fd/$MAC_LOG_FD" >&2
     )'
     runner_stderr_pid=${!:-}
     MAC_RUNNER_PRIOR_JOB=${!:-}
@@ -3397,7 +3432,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         BUILDLOG_MAC_REASON=runner
         BUILDLOG_MAC_S=""
         BUILDLOG_MAC_HOLDER=""
-        exec 9>&-
+        if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
         rm -f "$MAC_LOG_FILE"
         MAC_LOG_FILE=""
         export BUILDLOG_TARGET=""
@@ -3433,7 +3468,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             if [[ "$result_word" == declined && -n "$result_seconds" ]]; then
                 printf '%s\n' "$result_seconds" >> "$BUILDLOG_HOLD_WAIT_FILE"
             fi
-            exec 9>&-
+            if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
             rm -f "$MAC_LOG_FILE"
             MAC_LOG_FILE=""
             export BUILDLOG_TARGET=""
@@ -3446,7 +3481,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             return
             ;;
         failed|prelaunch_failed)
-            exec 9>&-
+            if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
             rm -f "$MAC_LOG_FILE"
             MAC_LOG_FILE=""
             if [[ "${linux_coverage:-0}" == 1 ||
@@ -3462,7 +3497,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             if [[ "$MAC_FETCH_GIVEN" == 1 && "$result_fetch" != fetched ]]; then
                 if [[ "$FILTER_RUN" == 1 ]]; then BUILDLOG_MAC=passed_filter; else BUILDLOG_MAC=passed_full; fi
                 printf 'verify.sh: FAIL: the tests passed on the Mac, but --fetch %s brought nothing back (%s).\n' "$MAC_FETCH" "$result_fetch" >&2
-                exec 9>&-
+                if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
                 note_event failed "$SECONDS" 0 "" 0 2
@@ -3470,7 +3505,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             fi
             MAC_PASSED=1
             if [[ "$MAC_FINISH_CALL" == 0 ]]; then
-                exec 9>&-
+                if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
                 if [[ "$selected_target" == hana-gpu && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
@@ -4015,6 +4050,7 @@ placement_once() {
         --kind "$CMD" --source-key "$PLACEMENT_SOURCE_KEY" --session-id "$PLACEMENT_SESSION"
         --sidecar "${BUILDLOG_PEAK:+$BUILDLOG_PEAK.cgroup}" --token "$token"
         --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" --shell-state "$PLACEMENT_GRANT_FILE")
+    if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then placement_args+=(--item "$BUILDLOG_ITEM"); fi
     if [[ "${GPU_TEST_MODE:-}" == only && ( "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'cargo nextest'
             || "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'env HANA_GPU_TEST_MODE=only' ) ]]; then
         placement_args+=(--gpu-test-targets "$GPU_TEST_TARGETS")
@@ -4697,7 +4733,7 @@ cache_record() {
 # seconds, what a reuse saves.
 record_mac_pass() {
     local log=$1 mac_seconds=${2%%.*}
-    exec 9>&-
+    if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
     if [[ -z "${CACHE_DIR}" ]] || ! mkdir -p "${CACHE_DIR}"; then
         rm -f "$log" "${RUN_LOG}"
         RUN_LOG=""

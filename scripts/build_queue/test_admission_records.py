@@ -1,15 +1,26 @@
 """Test process identity reads for admission clients."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 from dataclasses import replace
+from io import BytesIO, StringIO
+import json
 import os
 from pathlib import Path
+import tarfile
 import tempfile
-from typing import NamedTuple
+from typing import NamedTuple, cast
 import unittest
 from unittest.mock import patch
 
-from scripts.build_queue import admission_records as records
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records
+from scripts.build_queue import admission_service, memory_feed, queue_snapshot, queue_view, target_availability
+from scripts.build_queue import snapshot_codec as codec
+from scripts.build_queue.admission_jobs import HAND_MADE
+from scripts.build_queue.admission_test_support import AdmissionFixture
+from scripts.copies import copies
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 
 
@@ -42,6 +53,186 @@ class QueueCallerTests(unittest.TestCase):
     def test_a_caller_with_no_name_is_not_a_terminal(self) -> None:
         caller = records.queue_caller("", "", "", "")
         self.assertEqual(caller.name, "unregistered session")
+
+
+class AdmissionItemTests(unittest.TestCase):
+    def test_direct_build_without_an_item_is_refused_when_all_standing_keys_are_set(self) -> None:
+        with AdmissionFixture(skip_idle_spacing=True) as fixture:
+            _ = write_config_fixture(fixture.root / "build_admission.conf",
+                "item.standing.nightly=L2470\nitem.standing.main_repair=L2471\nitem.standing.maintenance=L2472\n")
+            request = fixture.request(step="build")
+            request = replace(request, sidecar=str(fixture.scope(request.owner)))
+            self.assertIsNone(request.identity.item)
+
+            reply, = fixture.server.handle_request(request)
+
+            assert isinstance(reply, wire.Refused), reply
+            self.assertIn("--item", reply.reason)
+            saved = admission_service.parse_service_state((fixture.state_dir / "state.json").read_text())
+            self.assertNotIn(request.episode, saved.reservations)
+            self.assertNotIn(request.episode, saved.places)
+
+    def test_hand_made_admission_saves_missing_while_a_standing_key_is_unset(self) -> None:
+        with AdmissionFixture(skip_idle_spacing=True) as fixture:
+            _ = write_config_fixture(fixture.root / "build_admission.conf",
+                "item.standing.nightly=L2470\nitem.standing.main_repair=L2471\n")
+            request = fixture.request(step=HAND_MADE.step)
+            item = copies.unresolved_job_item(warn=False)
+            self.assertEqual(item, records.MISSING_ITEM)
+            request = replace(request, sidecar=str(fixture.scope(request.owner)),
+                              identity=replace(request.identity, job=HAND_MADE, item=item))
+
+            reply, = fixture.server.handle_request(request)
+
+            self.assertIsInstance(reply, wire.Admitted)
+            saved = admission_service.parse_service_state((fixture.state_dir / "state.json").read_text())
+            self.assertEqual(saved.reservations[request.episode].queue_waiter.get("item"), records.MISSING_ITEM)
+            _ = fixture.run_pass()
+            running = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.running
+            row, = [step for step in running if step.pid == request.owner.pid]
+            self.assertEqual(row.item, records.MISSING_ITEM)
+
+    def test_hand_made_admission_saves_missing_when_standing_config_is_unusable(self) -> None:
+        with AdmissionFixture(skip_idle_spacing=True) as fixture:
+            request = fixture.request(step=HAND_MADE.step)
+            request = replace(request, sidecar=str(fixture.scope(request.owner)),
+                              identity=replace(request.identity, job=HAND_MADE))
+            unreadable = fixture.root / "standing-keys.conf"
+            _ = unreadable.write_bytes(b"\xff")
+            read_or_repository = conf.read_or_repository
+
+            def read_settings(stem: str, *, missing_keys_from_repository: bool = False) -> conf.ConfigRead:
+                if stem == "build_admission" and missing_keys_from_repository:
+                    return conf.read(unreadable)
+                return read_or_repository(stem, missing_keys_from_repository=missing_keys_from_repository)
+
+            errors = StringIO()
+            with patch.object(conf, "read_or_repository", side_effect=read_settings), redirect_stderr(errors):
+                reply, = fixture.server.handle_request(request)
+            self.assertIsInstance(reply, wire.Admitted)
+            lines = errors.getvalue().splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            self.assertTrue(lines[0].startswith(f"warning: {unreadable}: keys:"), lines)
+            saved = admission_service.parse_service_state((fixture.state_dir / "state.json").read_text())
+            self.assertEqual(saved.reservations[request.episode].queue_waiter.get("item"), records.MISSING_ITEM)
+
+    def test_direct_client_saves_the_item_and_publishes_it_in_the_feed(self) -> None:
+        item = records.ItemRecord("L2467", "SUBMITTED")
+        with AdmissionFixture(skip_idle_spacing=True) as fixture:
+            initial = fixture.request()
+            sidecar = str(fixture.scope(initial.owner))
+            with patch.object(admission_client, "CLOCK", fixture.clock), fixture.serving():
+                request = admission_client.step_request(list(initial.argv), initial.cwd, initial.owner,
+                    initial.since, sidecar, initial.episode, initial.profile, item=item.item)
+                grant = admission_client.admit(request, lambda _: None, lambda: request)
+            self.assertIsInstance(grant, wire.Admitted)
+            state = admission_service.parse_service_state((fixture.state_dir / "state.json").read_text())
+            self.assertEqual(state.reservations[request.episode].queue_waiter.get("item"), item)
+            _ = fixture.run_pass()
+
+            with (patch.dict(os.environ, {"BUILDLOG_USER_CGROUP": str(fixture.root / "user")}),
+                  patch.object(memory_feed, "PROC", fixture.proc.path),
+                  patch.object(memory_feed, "CGROUP", fixture.root / "cgroup"),
+                  patch.object(memory_feed, "SYS_BLOCK", fixture.root / "sys/block"),
+                  patch.object(memory_feed, "stevie_output", return_value="12288\n4\n31\n"),
+                  patch.object(target_availability, "read_snapshots", return_value=()),
+                  patch.object(queue_view, "read_mac_builds",
+                               return_value=queue_view.MacBuildReading(fixture.clock.now(), ()))):
+                page = memory_feed.reading()
+
+            row, = [entry for entry in page["walk"] if entry["pid"] == request.owner.pid]
+            recorded = cast(dict[str, object], codec.snapshot_value(row.get("item")))
+            self.assertEqual((recorded["item"], recorded["source"]), (item.item, item.source))
+
+    def test_direct_admission_records_an_explicit_missing_item(self) -> None:
+        for inherited, expected in (("", records.MISSING_ITEM), ("MISSING", records.ItemRecord("", "STANDING"))):
+            with (self.subTest(inherited=inherited), AdmissionFixture(skip_idle_spacing=True) as fixture,
+                  patch.dict(os.environ, {admission_client.ITEM_ENV: inherited, admission_client.ITEM_SOURCE_ENV: "STANDING"})):
+                request = fixture.request()
+                request = replace(request, sidecar=str(fixture.scope(request.owner)))
+                with fixture.serving():
+                    grant = admission_client.admit(request, lambda _: None, lambda: request)
+                self.assertIsInstance(grant, wire.Admitted)
+                saved = admission_service.parse_service_state((fixture.state_dir / "state.json").read_text())
+                self.assertEqual(saved.reservations[request.episode].queue_waiter.get("item"), expected)
+                _ = fixture.run_pass()
+                view = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view
+                row, = [step for step in view.running if step.pid == request.owner.pid]
+                self.assertEqual(row.item, expected)
+
+    def test_published_view_recovers_only_the_item_that_is_malformed(self) -> None:
+        with AdmissionFixture(skip_idle_spacing=True) as fixture:
+            first, second = records.ItemRecord("L2467", "SUBMITTED"), records.ItemRecord("L2468", "PHASE")
+            request = fixture.request()
+            request = replace(request, sidecar=str(fixture.scope(request.owner)),
+                              identity=replace(request.identity, item=first))
+            with fixture.serving():
+                self.assertIsInstance(admission_client.admit(request, lambda _: None, lambda: request), wire.Admitted)
+            _ = fixture.run_pass()
+            reading = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            row, = [step for step in reading.view.running if step.pid == request.owner.pid]
+            view = replace(reading.view, running=(row, replace(row, pid=request.owner.pid + 1, item=second)))
+            encoded = wire.encode_reply(wire.ViewReply(replace(reading, view=view)))
+            malformed = encoded.replace('"item":"L2467"', '"item":"unreadable"')
+            queue_snapshot.write_view_snapshot(fixture.state_dir, reading.view.now, reading.view.now, malformed.encode())
+            rebuilt = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view
+            self.assertEqual(tuple(step.item for step in rebuilt.running), (records.MISSING_ITEM, second))
+
+    def test_guest_payloads_keep_the_item_from_launch_authorization(self) -> None:
+        from scripts.aws_target import cloud_gate, gate_dispatch
+        from scripts.build_hold.owning_session import NoOwningSession
+        from scripts.build_queue import execution_identity, placement
+        from scripts.build_targets import mac_linux
+        from scripts.mac_test.claim_state import RepositoryScope
+        from scripts.production.gate_routes import ModuleCoverage, SuiteMode
+
+        item = records.ItemRecord("L2467", "PHASE")
+        destination = placement.PlacementDestination("scaler", "aws", "fixture", RepositoryScope("claude"))
+        owner = placement.SubmittingOwner("fixture", 1, "1")
+        assignment = placement.PlacementAssignment("episode", "attempt", destination,
+            execution_identity.SourceKeyKnown("source"), owner, NoOwningSession(), 1.0)
+        claim = placement.assigned_claim_reference(assignment)
+        folder = Path("/fixture")
+        binding = gate_dispatch.GateDispatchBinding(claim, folder, folder, folder, folder)
+        cloud = cloud_gate.AssignedCloudGate(binding, placement.ClaimHolderIdentity("fixture", 1, "1"))
+        with patch.object(admission_client, "consume_permission", return_value=wire.FirstAuthorization(
+                assignment, claim, item=item)):
+            cloud_gate.authorize_assigned_gate(assignment, cloud)
+        cloud_request: dict[str, object] = {}
+        cloud.bind_request(cloud_request)
+        self.assertEqual(cloud_request["item"], {"item": "L2467", "source": "PHASE"})
+
+        assignment = replace(assignment, destination=replace(destination, provider="ssh", target="mac-linux"))
+        claim = placement.assigned_claim_reference(assignment)
+        guest = mac_linux.GuestGateDispatch(assignment, claim)
+        launch = mac_linux.GuestLaunchRecovery("attempt", claim.claim_id, ("mac", "guest"), "fixture",
+            mac_linux.GuestCheckoutIdentity("guest", str(folder)), (mac_linux.GuestLaunchHolder(1, "1"),))
+        with patch.object(admission_client, "consume_permission", return_value=wire.FirstAuthorization(
+                assignment, claim, item=item)):
+            mac_linux.consume_launch_permission(launch, guest)
+        guest_request = mac_linux.GuestRequest(attempt="attempt", commit="commit", tree="tree",
+            origin_main="main", runner_commit="runner", unit="fixture", mode=SuiteMode.GATE.value, full=True,
+            selection="all", type_dirs=[], type_checker="", module_time_limit_s=1, run_time_limit_seconds=1, jobs=1)
+        settings = mac_linux.GuestSettings(("mac", "guest"), "fixture", 1, 1, 1, 1)
+        source = mac_linux.CandidateSource("commit", "commit", "tree", "main", "origin", "runner",
+                                          frozenset(), ModuleCoverage.COMPLETE)
+        captured: list[bytes] = []
+        bootstrap = mac_linux.runner_bootstrap
+
+        def capture(request: mac_linux.GuestRequest | mac_linux.GuestCommandRequest) -> bytes:
+            captured.append(bootstrap(request))
+            return captured[-1]
+
+        with (patch.object(mac_linux, "runner_bootstrap", side_effect=capture),
+              patch.object(mac_linux, "bundle_send", side_effect=ValueError("The fixture stops before transport.")),
+              self.assertRaisesRegex(ValueError, "fixture stops before transport")):
+            _ = mac_linux.run_remote(folder, settings, source, guest_request, "fixture",
+                                    mac_linux.FullBundle(mac_linux.BundleReason.FIRST_RUN), guest)
+        with tarfile.open(fileobj=BytesIO(captured[0])) as archive:
+            manifest = archive.extractfile("request.json")
+            assert manifest is not None
+            payload = cast(dict[str, object], json.load(manifest))
+        self.assertEqual(payload["item"], {"item": "L2467", "source": "PHASE"})
 
 
 SESSION = "4dbdb78e-a83b-4248-b8f9-ff278dcbc60c"
