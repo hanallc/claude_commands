@@ -7,6 +7,7 @@ them: on 2026-10-25 the two held 122 GiB and 86 GiB. The nightly job runs
 `sweep.py --unused-folders --all-machines` on natedev once a day. It calls run_if_due,
 which runs this sweep when its last run started RUN_INTERVAL_SECONDS (one hour) or more ago.
 `sweep.py --floor-only` calls run_if_due too. No timer runs the sweep on the Mac.
+It also lists idle hand folders that agents leave in /dev/shm (MEMORY_ROOT).
 A list with rows from the nightly call goes to the staff row that holds the
 scratch-folder-cleaner duty, at most once in NOTICE_INTERVAL_SECONDS (20 hours). That unit removes the folders of ended sessions by
 docs/as-built/removal-by-hand.md. Folders of a running session stay.
@@ -140,6 +141,10 @@ CLEANER_SENDER = "scratch sweep"
 LOG_KEEP_SECONDS = 7 * 24 * HOUR_SECONDS
 TMP_ROOT = "/tmp/claude"
 SYSTEM_TEMP_ROOT = "/tmp"
+# Folders in memory (List 2673). Agents make hand folders here with mktemp, and no other cleanup lists them.
+MEMORY_ROOT = "/dev/shm"
+# Names that system libraries keep in memory: LTTng wait files and POSIX semaphores.
+MEMORY_SYSTEM_PREFIXES = ("lttng-ust-wait-", "sem.")
 # The hook can use the former session root. A run uses its RUN_TEMP_NAME folder.
 class SessionTemporaryRoot(Protocol):
     ROOT: str
@@ -285,10 +290,13 @@ class Roots:
     copies: tuple[str, ...] = ()
     # Dataclass code cache roots; prune_dataclass_code judges each entry of each cache tag folder.
     dataclass_code: tuple[str, ...] = ()
+    # Memory roots; only an entry this user owns, with no MEMORY_SYSTEM_PREFIXES name, is judged.
+    memory: tuple[str, ...] = ()
     verify_temp_name: re.Pattern[str] = field(default_factory=verify_temp_name, kw_only=True)
 
     def all(self) -> tuple[str, ...]:
-        return self.plain + self.runs + self.projects + self.temp + self.scratch + self.sessions + self.copies
+        return (self.plain + self.runs + self.projects + self.temp + self.scratch + self.sessions + self.copies
+                + self.memory)
 
     def entries(self, root: str, *,
         unreadable_copies: Callable[[Path, OSError], None] = report_unreadable_copy_folder,
@@ -310,6 +318,8 @@ class Roots:
         in_build_root = Path(root).resolve().is_relative_to(copy_record.build_root())
         for entry in listing(root):
             if in_build_root and scratch.protected_build_path(Path(entry.path)):
+                continue
+            if root in self.memory and not judged_memory(entry):
                 continue
             if root not in self.temp or self.judged_temp(root, entry):
                 yield entry
@@ -402,11 +412,11 @@ class Sweep:
 def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = None,
                   session_roots: Sequence[str] | None = None, temp_roots: Sequence[str] | None = None,
                   scratch_roots: Sequence[str] | None = None, wide_roots: Sequence[str] | None = None,
-                  session_temp_roots: Sequence[str] | None = None) -> Roots:
+                  session_temp_roots: Sequence[str] | None = None, memory_roots: Sequence[str] | None = None) -> Roots:
     """Each root by its real path; only the scratch and copies roots differ by host. Only the live /tmp root
     adds the dataclass code cache root. The Mac's /tmp is a link to
     /private/tmp, and lsof prints real paths. The wide root is /tmp alone: $TMPDIR and the Mac's
-    temp folder hold app state, and macOS clears its own."""
+    temp folder hold app state, and macOS clears its own. Only the live /tmp root adds MEMORY_ROOT."""
     runs = tuple(str(root) for root in unit_runs.run_roots()) if run_roots is None else run_roots
     sessions_at = session_scratch_roots() if session_roots is None else session_roots
     projects = tuple(entry.path for root in sessions_at for entry in listing(os.path.realpath(root))
@@ -421,12 +431,24 @@ def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = No
         session_parent = str(_session_temp.temp_parent()) if SESSION_TEMP_ROOT == _session_temp.ROOT else SESSION_TEMP_ROOT
         session_temp_roots = (session_parent,)
     copies = (copy_record.copies_root(), copy_record.FORMER_COPIES_ROOT) if live else (Path(tmp_root) / "copies",)
+    memory = ((MEMORY_ROOT,) if live else ()) if memory_roots is None else memory_roots
     return Roots((os.path.realpath(tmp_root),), tuple(os.path.realpath(root) for root in runs), projects,
                  temp_real, tuple(dict.fromkeys(os.path.realpath(root) for root in task_roots if os.path.isdir(root))),
                  tuple(real for root in wide if (real := os.path.realpath(root)) in temp_real),
                  tuple(os.path.realpath(root) for root in session_temp_roots if os.path.isdir(root)),
                  tuple(dict.fromkeys(os.path.realpath(root) for root in copies)),
-                 (dataclass_code_root(),) if live else ())
+                 (dataclass_code_root(),) if live else (),
+                 tuple(dict.fromkeys(real for root in memory if os.path.isdir(real := os.path.realpath(root)))))
+
+
+def judged_memory(entry: os.DirEntry[str]) -> bool:
+    """An entry of a memory root that this user owns, that is no link and that no system library owns."""
+    if entry.name.startswith(MEMORY_SYSTEM_PREFIXES):
+        return False
+    try:
+        return not entry.is_symlink() and entry.stat(follow_symlinks=False).st_uid == os.getuid()
+    except OSError:
+        return False
 
 
 def session_scratch_roots() -> tuple[str, ...]:

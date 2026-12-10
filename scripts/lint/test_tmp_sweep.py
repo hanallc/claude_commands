@@ -1734,6 +1734,44 @@ class TempFolderTests(TmpSweepCase):
         for path in [full, nix_full, deep_file, other_file, used, *kept]:
             self.assertTrue(path.exists(), path)
 
+    def test_a_memory_root_lists_idle_hand_folders_this_user_owns(self) -> None:
+        memory = self.tmp.parent / "shm"
+        idle = write(memory / "l2608d-pass10.d0cBVL" / "proof.json").parent
+        idle_file = write(memory / "notes.json")
+        recent = write(memory / "i334-solo.e6MbOV" / "out.log").parent
+        used = write(memory / "l1120-proof.Q0LoWJ" / "a").parent
+        fake_process(self.proc, 12, cwd=str(used))
+        system = [write(memory / "lttng-ust-wait-8-1000"), write(memory / "sem.queue")]
+        link = memory / "linked"
+        link.symlink_to(idle)
+        for path in (idle, idle_file, used, *system):
+            os.utime(path, (1000, 1000))
+        for path in (idle / "proof.json", used / "a"):
+            os.utime(path, (1000, 1000))
+        self.recent(recent / "out.log")
+        roots = tmp_sweep.default_roots(str(self.tmp.parent / "plain"), (), (), (), (), (), (),
+                                        memory_roots=(str(memory),))
+        self.assertEqual(roots.memory, (str(memory),))
+        result = tmp_sweep.sweep(False, roots, self.now, str(self.proc))
+        listed = sorted(entry["path"] for entry in result.deleted if Path(entry["path"]).parent == memory)
+        self.assertEqual(listed, sorted([str(idle), str(idle_file)]))
+        self.assertEqual(result.kept[tmp_sweep.IN_USE], [f"{used}: pid 12 works in it"])
+        self.assertIn(str(recent), result.kept[tmp_sweep.RECENT])
+        for path in (idle, idle_file, recent, used, link, *system):
+            self.assertTrue(os.path.lexists(path), path)
+
+    def test_only_the_live_tmp_root_adds_the_memory_root(self) -> None:
+        self.assertEqual(tmp_sweep.default_roots(str(self.tmp), (), (), (), (), (), ()).memory, ())
+        memory = self.tmp.parent / "shm"
+        memory.mkdir()
+        with mock.patch.object(tmp_sweep, "MEMORY_ROOT", str(memory)):
+            live = tmp_sweep.default_roots(tmp_sweep.TMP_ROOT, (), (), (), (), (), ())
+            absent = tmp_sweep.default_roots(tmp_sweep.TMP_ROOT, (), (), (), (), (), (),
+                                             memory_roots=(str(self.tmp.parent / "none"),))
+        self.assertEqual(live.memory, (str(memory),))
+        self.assertIn(str(memory), live.all())
+        self.assertEqual(absent.memory, ())
+
     def test_a_verify_folder_stays_only_while_the_run_that_made_it_runs(self) -> None:
         wide = self.tmp.parent / "wide"
         made = time.time() - 100
