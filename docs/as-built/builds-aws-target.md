@@ -722,7 +722,8 @@ If the result is missing or names another attempt, the controller treats the box
 
 ### Current files for a gate run
 
-Gate deployment checks the pinned Linux tool paths in the Nix binary cache.
+Gate deployment checks the pinned Linux tool paths in the Nix binary cache before it takes the exclusive stack lock.
+It refuses deployment if the package list or the Nix revision changes during the check.
 It records the verified paths in `source_tool_paths` in `gate-deployment.json`.
 New gates use a source pack when the deployment has these paths.
 Older deployments without the paths use `clone_url` and an incremental bundle for commits beyond `origin/main`.
@@ -736,6 +737,7 @@ The host-wide lock in the build-targets state folder allows one source pack uplo
 The other inputs upload in parallel with their usual timeout.
 The scaler excludes variants that saved history rules out before it calculates the deadline for the pack upload.
 If history excludes all variants, the scaler declines the launch without recording a lifetime limit stop.
+The upload deadline uses the same run estimate as placement for the modules in the request.
 The earlier of the latest eligible launch deadline and the request expiry limits the wait for the host lock.
 The scaler takes the shared account stack lock after the host lock.
 After it takes both locks, the scaler reads the current result margin and recalculates the deadline.

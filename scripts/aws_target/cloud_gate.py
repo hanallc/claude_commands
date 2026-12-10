@@ -1851,9 +1851,12 @@ class GateWorker:
         def read_slow_history(vcpus: int) -> dict[str, float]:
             return {} if paired or request.get('named_modules') is True else slow_module_seconds(modules, vcpus)
 
-        def estimated_module_times(vcpus: int, history_run_s: float, slow: dict[str, float]) -> dict[str, float]:
+        def estimate_run(vcpus: int, history_run_s: float, slow: dict[str, float],
+                         factor: float) -> tuple[float, dict[str, float]]:
             missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
-            return {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
+            times = {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
+            run_s = module_run_estimate(list(times.values()), vcpus, factor) if slow else history_run_s
+            return run_s, times
 
         def estimate_split(vcpus: int, times: dict[str, float], factor: float) -> tuple[GateParts, float]:
             parts = balance_module_times(times)
@@ -1875,13 +1878,13 @@ class GateWorker:
                 if self.clock() >= expires:
                     break
                 seconds, factor = history_budget(vcpus)
-                run_s = seconds / factor if factor else 0.0
-                shortest_run_s = min(shortest_run_s, run_s)
-                if can_split:
-                    times = estimated_module_times(vcpus, run_s, read_slow_history(vcpus))
-                    if times:
-                        _, split_s = estimate_split(vcpus, times, 1.0)
-                        shortest_split_s = min(shortest_split_s, split_s)
+                history_run_s = seconds / factor if factor else 0.0
+                run_s, times = estimate_run(vcpus, history_run_s, read_slow_history(vcpus), 1.0)
+                # Placement can use the estimate without headroom or use the historical run estimate.
+                shortest_run_s = min(shortest_run_s, run_s, history_run_s)
+                if can_split and times:
+                    _, split_s = estimate_split(vcpus, times, 1.0)
+                    shortest_split_s = min(shortest_split_s, split_s)
             startup_before_upload_s = read_startup_seconds() if 0 < shortest_run_s < float('inf') else 0.0
 
             def source_deadline() -> GateLaunchDeadline:
@@ -2001,8 +2004,7 @@ class GateWorker:
                     skipped_for_time = True
                     break
                 history_run_s = seconds / factor if factor else 0.0
-                times = estimated_module_times(vcpus, history_run_s, slow)
-                expected_run_s = module_run_estimate(list(times.values()), vcpus, estimate_factor) if slow else history_run_s
+                expected_run_s, times = estimate_run(vcpus, history_run_s, slow, estimate_factor)
                 reserve_s = launch_reserve_seconds(startup_seconds()) if expected_run_s else 0.0
                 latest_launch = expires - reserve_s - expected_run_s if expected_run_s else float('inf')
                 deadline = GateLaunchDeadline(expires, latest_launch)

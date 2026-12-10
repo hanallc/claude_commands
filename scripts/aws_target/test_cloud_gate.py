@@ -7669,7 +7669,8 @@ print('200', end='')
                        crash_on_retry_save: bool = False,
                        lower_limit_on_resume: bool = False, lost_log: str = '',
                        mismatches: tuple[str, ...] = (), first_fault: str = '',
-                       corrupt_pass: str = '', guest_error: str = '') -> tuple[cloud_gate.CloudDeclined | cloud_gate.CloudCompleted,
+                       corrupt_pass: str = '', guest_error: str = '',
+                       current_files: bool = False) -> tuple[cloud_gate.CloudDeclined | cloud_gate.CloudCompleted,
                                                                list[Path], list[FakeGateAws]]:
         values = cloud_gate.settings()
         size = machines.listed('cpu', values)[0]
@@ -7680,6 +7681,8 @@ print('200', end='')
                 'security_group': 'fixture-group', 'subnets': [{'id': region + suffix, 'zone': region + suffix}
                     for suffix in (('a',) if one_choice else ('a', 'b'))]}
                 for region in (regions[:1] if one_choice else regions)]}
+        if current_files:
+            deployment['source_tool_paths'] = ['/nix/store/' + 'a' * 32 + '-fixture']
         cloud_gate.save(self.state / 'gate-deployment.json', deployment)
         book = ledger.CostLedger(self.state)
         now = time.time()
@@ -7971,6 +7974,33 @@ print('200', end='')
                 record = cast(dict[str, list[dict[str, str]]],
                               json.loads((fixture.root / 'remote-record.jsonl').read_text().splitlines()[-1]))
                 self.assertEqual(sorted(module['module'] for module in record['modules']), ['test_one.py', 'test_two.py'])
+
+    def test_spot_retry_uploads_the_pack_when_the_remaining_module_fits(self) -> None:
+        remaining = 'scripts/fixture/test_two.py'
+        lifetime_s = cloud_gate.settings().whole('lifetime_minutes') * 60
+
+        def history(_vcpus: int, modules: Sequence[str], *_arguments: object) -> gate_record.GateTimeLimit:
+            return gate_record.GateTimeLimit(2.0 * lifetime_s if list(modules) == [remaining] else 100.0, 2.0)
+
+        def slow_times(modules: Sequence[str], _vcpus: int) -> dict[str, float]:
+            return {module: 30.0 for module in modules}
+
+        with (mock.patch.object(gate, 'read_time_limit', side_effect=history),
+              mock.patch.object(cloud_gate, 'slow_module_seconds', side_effect=slow_times),
+              mock.patch.object(target_config, 'build_targets_state_root', return_value=self.root / 'build-targets'),
+              mock.patch.object(cloud_gate, 'record_lifetime_stop') as stop):
+            outcome, folders, fakes = self.run_spot_route(
+                1, current_files=True, lost_log='fixture/test_one.py exit=0 seconds=3.50\n')
+
+        assert isinstance(outcome, cloud_gate.CloudCompleted), outcome
+        self.assertTrue(outcome.run.passed)
+        _, retry = folders
+        request = cloud_gate.read(retry / 'request.json')
+        self.assertEqual(request['modules'], [remaining])
+        self.assertTrue(any('put-object' in call and gate_source.object_key(request) in call
+                            for call in fakes[1].commands))
+        self.assertEqual(len(fakes[1].launches), 1)
+        stop.assert_not_called()
 
     def test_a_saved_request_accepts_only_the_modules_with_verified_lost_passes(self) -> None:
         module = self.repo / 'scripts/fixture/test_two.py'

@@ -2041,13 +2041,16 @@ class Deployment:
         from scripts.aws_target import aws_trial, cloud_gate
 
         self._require_resource_approval(approve_resources)
+        revision = aws_trial.host_nixpkgs_revision()
+        packages = list(cloud_gate.settings().words('packages'))
+        tools = gate_source.prepare_tools(revision, packages)
         with self._require_account_stack('up --workload gates'):
             self._check_credentials()
             values = cloud_gate.settings()
+            if packages != list(values.words('packages')) or revision != aws_trial.host_nixpkgs_revision():
+                raise DeploymentRefused('The gate tool inputs changed during the Nix cache check. Run deploy.py up again.')
             settings = read_deployment_settings(self.settings_path)
             regions = gate_regions(settings.region)
-            revision = aws_trial.host_nixpkgs_revision()
-            packages = list(values.words('packages'))
             registration = self.directory / CPU_GATE_IMAGE_STATE
             registered = remote.read_record(registration) if registration.exists() else {}
             registration_reason = ''
@@ -2057,17 +2060,16 @@ class Deployment:
                 registration_reason = CPU_GATE_PACKAGES_DIFFER
             image_status: dict[str, str] = {}
             try:
-                return self._deploy_gates(values, settings, regions, revision, packages, registered,
+                return self._deploy_gates(values, settings, regions, revision, packages, tools, registered,
                                           registration_reason, image_status)
             finally:
                 print_cpu_gate_images(regions, image_status, absent_reason=registration_reason)
 
     def _deploy_gates(self, values: conf.ConfigRead, settings: DeploymentSettings, regions: tuple[str, ...],
-                      revision: str, packages: list[str], registered: dict[str, object],
+                      revision: str, packages: list[str], tools: tuple[str, ...], registered: dict[str, object],
                       registration_reason: str, image_status: dict[str, str]) -> bool:
         from scripts.aws_target import cloud_gate, hana_placement_adapter
 
-        tools = gate_source.prepare_tools(revision, packages)
         api = self._api(settings)
         manifest_path = self.directory / 'gate-deployment.json'
         previous = remote.read_record(manifest_path) if manifest_path.exists() else {}
