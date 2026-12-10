@@ -139,7 +139,7 @@ subprocess.run = check_transfer
         self.assertEqual(log.count('box_end cpu_ticks='), 1)
         self.assertEqual(log.count('box_end swap_total_kib='), 1)
 
-    def test_paired_bootstrap_logs_end_counters_for_an_old_supervisor(self) -> None:
+    def test_paired_bootstrap_records_missing_end_counters_without_an_extra_put(self) -> None:
         fixture = trial_tests.PairedTrialTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -148,7 +148,8 @@ subprocess.run = check_transfer
         with mock.patch.object(gate_box, 'GUEST', guest):
             reply, _ = fixture.guest()
         self.assertEqual(reply['verdict'], 'pass', reply)
-        log = (fixture.root / 'box/uploaded-log').read_text()
+        self.assertNotIn('box_end cpu_ticks=', (fixture.root / 'box/uploaded-log').read_text())
+        log = (fixture.root / 'box/boot.log').read_text()
         self.assertRegex(log, r'box_end cpu_ticks=user=.* steal=[0-9]+ supervisor=unavailable')
         self.assertEqual(log.count('box_end cpu_ticks='), 1)
 
@@ -380,7 +381,7 @@ curl() {
         (root / 'boot.log').unlink()
         _ = (proc / 'stat').write_text('cpu 11 12 13 14 15 16 17 18\n')
         _ = (proc / 'meminfo').write_text('SwapTotal: 0 kB\n')
-        self.assertTrue(gate_box.log_box_end(root, proc))
+        gate_box.log_box_end(root, proc)
         self.assertEqual((root / 'boot.log').read_text().splitlines(), [
             'box_end cpu_ticks=user=11 nice=12 system=13 idle=14 iowait=15 irq=16 softirq=17 steal=18',
             'box_end swap_total_kib=0',
@@ -397,7 +398,7 @@ curl() {
         self.assertEqual(len(readings.splitlines()), 18)
         self.assertTrue(all(line.endswith('=unavailable') for line in readings.splitlines()), readings)
         (root / 'boot.log').unlink()
-        self.assertTrue(gate_box.log_box_end(root, root))
+        gate_box.log_box_end(root, root)
         self.assertEqual((root / 'boot.log').read_text(),
                          'box_end cpu_ticks=unavailable\nbox_end swap_total_kib=unavailable\n')
 
@@ -423,44 +424,39 @@ curl() {
         self.assertRegex((root / 'boot.log').read_text(),
                          r'^box_start cpu_work_one_s=[0-9]+\.[0-9]{3}\nbox_start cpu_work_all_s=[0-9]+\.[0-9]{3}\n$')
 
-    def test_final_log_waits_for_metadata_and_the_periodic_upload(self) -> None:
+    def test_end_sample_precedes_metadata_wait_and_final_put_skips_the_periodic_lock(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         log = root / 'boot.log'
+        _ = (root / 'stat').write_text('cpu 1 2 3 4 5 6 7 8\n')
+        _ = (root / 'meminfo').write_text('SwapTotal: 0 kB\n')
         metadata_checked = threading.Event()
-        periodic_checked = threading.Event()
         uploads: list[str] = []
         flock = fcntl.flock
 
         def observe_lock(file: TextIO, operation: int) -> None:
             if operation == fcntl.LOCK_SH:
                 metadata_checked.set()
-            elif operation == fcntl.LOCK_EX:
-                periodic_checked.set()
             flock(file, operation)
 
         def final_upload() -> None:
-            with gate_box.final_log_access(root):
-                with log.open('a') as output:
-                    _ = output.write('box_end cpu_ticks=user=1\n')
-                uploads.append(log.read_text())
+            gate_box.log_box_end(root, root)
+            gate_box.wait_for_metadata(root)
+            uploads.append(log.read_text())
 
         with (mock.patch.object(fcntl, 'flock', side_effect=observe_lock), ThreadPoolExecutor(max_workers=1) as pool,
               log.open('a') as metadata, (root / 'upload.lock').open('a') as periodic):
             flock(metadata, fcntl.LOCK_EX)
             flock(periodic, fcntl.LOCK_EX)
-            old_log = log.read_text()
             final = pool.submit(final_upload)
             self.assertTrue(metadata_checked.wait(TEST_HANG_GUARD_SECS))
-            self.assertFalse(periodic_checked.is_set())
+            self.assertIn('box_end cpu_ticks=user=1 nice=2', log.read_text())
+            self.assertEqual(uploads, [])
             _ = metadata.write('box_start ami_hash=fixture\n')
             metadata.flush()
             flock(metadata, fcntl.LOCK_UN)
-            self.assertTrue(periodic_checked.wait(TEST_HANG_GUARD_SECS))
-            self.assertEqual(uploads, [])
-            uploads.append(old_log)
-            flock(periodic, fcntl.LOCK_UN)
             final.result(timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(uploads, ['', 'box_start ami_hash=fixture\nbox_end cpu_ticks=user=1\n'])
+        self.assertEqual(uploads, ['box_end cpu_ticks=user=1 nice=2 system=3 idle=4 iowait=5 irq=6 softirq=7 steal=8\n'
+                                   + 'box_end swap_total_kib=0\nbox_start ami_hash=fixture\n'])
 
     def test_production_boot_has_absolute_expiry_and_no_type_package(self) -> None:
         links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size',
@@ -594,7 +590,10 @@ curl() {
         self.assertNotIn('"modules"', script)
         self.assertNotIn(base64.b64encode(gate_box.GUEST.encode()).decode(), script)
         session = trial_tests.boot_session(script)
-        downloads = session[:session.index('chown -R')].replace('4_500_000', '1')
+        downloads = session[:session.index('chown -R')]
+        start = downloads.index('push_logs &')
+        end = downloads.index("gate_curl 'GET guest'")
+        downloads = (downloads[:start] + downloads[end:]).replace('4_500_000', '1')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _ = (root / 'source.py').write_text(gate_box.GUEST)
@@ -1153,7 +1152,9 @@ esac
                 if image_tools:
                     self.assertNotIn('#awscli2', boot)
                 else:
-                    self.assertLess(boot.index('push_logs &'), boot.rindex('nix --extra-experimental-features'))
+                    session = trial_tests.boot_session(boot)
+                    self.assertLess(session.index('log_box_cpu_work(Path'), session.index('push_logs &'))
+                    self.assertLess(session.index('push_logs &'), session.index("gate_curl 'GET guest'"))
                     self.assertIn('github:NixOS/nixpkgs/' + 'f' * 40 + '#awscli2', boot)
                 self.assertNotIn('instance-id', boot)
                 script = script.replace(packed, base64.b64encode(gzip.compress(boot.encode(), mtime=0)).decode()) if packed else boot
