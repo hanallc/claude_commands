@@ -138,6 +138,8 @@ subprocess.run = check_transfer
         self.assertEqual(len(runs), 6)
         self.assertTrue(all(set(row) == gate_box.RUN_FIELDS for row in runs))
         self.assertEqual(sum(line.startswith('{"module":') for line in log.splitlines()), 6)
+        self.assertEqual(log.count('box_end cpu_ticks='), 1)
+        self.assertEqual(log.count('box_end swap_total_kib='), 1)
 
     def test_paired_guest_refuses_a_link_or_a_different_git_root_before_reset(self) -> None:
         for commands, detail in (
@@ -288,6 +290,72 @@ subprocess.run = fail_log_put
                         self.assertEqual(timestamps['instance_running_at'], 1768438800)
                     else:
                         self.assertNotIn('instance_running_at', timestamps)
+
+    def test_box_start_and_end_log_the_fixture_facts(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        proc = root / 'proc'
+        proc.mkdir()
+        _ = (proc / 'cpuinfo').write_text('processor : 0\nmodel name : Fixture CPU: fast\n'
+                                         + 'microcode : 0xa1\ncpu MHz : 2600.250\n\n'
+                                         + 'processor : 1\ncpu MHz : 2800.500\n')
+        _ = (proc / 'stat').write_text('cpu  1 2 3 4 5 6 7 8 9 10\ncpu0 11 12 13 14 15 16 17 18\n')
+        _ = (proc / 'meminfo').write_text('MemTotal: 100000 kB\nSwapTotal: 42 kB\n')
+        _ = (proc / 'cmdline').write_text('console=ttyS0 quiet\n')
+        stubs = r'''
+uname() {
+    [ "$1" = -r ] && printf '6.12.1-fixture\n'
+}
+curl() {
+    for url do :; done
+    case "$url" in
+        */api/token) printf fixture-token; return ;;
+    esac
+    case "$*" in *'X-aws-ec2-metadata-token: fixture-token'*) ;; *) return 1;; esac
+    case "$url" in
+        */instance-life-cycle) printf spot ;;
+        */instance-type) printf c7a.4xlarge ;;
+        */placement/availability-zone-id) printf use2-az1 ;;
+        */ami-id) printf ami-0123456789abcdef0 ;;
+        *) return 1 ;;
+    esac
+}
+'''
+        script = stubs + gate_box.box_start_log().replace('/proc', shlex.quote(str(proc)))
+        readings = subprocess.check_output(['sh', '-eu', '-c', script], text=True, timeout=3)
+        self.assertEqual(readings.splitlines(), [
+            'box_start cpu_model=Fixture CPU: fast',
+            'box_start microcode=0xa1',
+            'box_start cpu_mhz=2600.250',
+            'box_start kernel_release=6.12.1-fixture',
+            'box_start kernel_cmdline=console=ttyS0 quiet',
+            'box_start cpu_ticks=user=1 nice=2 system=3 idle=4 iowait=5 irq=6 softirq=7 steal=8',
+            'box_start swap_total_kib=42',
+            'box_start instance_life_cycle=spot',
+            'box_start instance_type=c7a.4xlarge',
+            'box_start availability_zone_id=use2-az1',
+            'box_start ami_hash=' + sha256(b'ami-0123456789abcdef0').hexdigest()[:12],
+        ])
+        self.assertNotIn('ami-0123456789abcdef0', readings)
+        self.assertNotIn('fixture-token', readings)
+        _ = (proc / 'stat').write_text('cpu 11 12 13 14 15 16 17 18\n')
+        _ = (proc / 'meminfo').write_text('SwapTotal: 0 kB\n')
+        gate_box.log_box_end(root, proc)
+        self.assertEqual((root / 'boot.log').read_text().splitlines(), [
+            'box_end cpu_ticks=user=11 nice=12 system=13 idle=14 iowait=15 irq=16 softirq=17 steal=18',
+            'box_end swap_total_kib=0',
+        ])
+
+    def test_box_log_reads_mark_failed_sources_unavailable(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (root / 'stat').write_text('cpu 1 2 3 4 5 6 7 bad\n')
+        script = gate_box.box_start_log().replace('/proc', shlex.quote(str(root)))
+        stubs = 'uname() { return 1; }\ncurl() { return 22; }\n'
+        readings = subprocess.check_output(['sh', '-eu', '-c', stubs + script], text=True, timeout=3)
+        self.assertEqual(len(readings.splitlines()), 11)
+        self.assertTrue(all(line.endswith('=unavailable') for line in readings.splitlines()), readings)
+        gate_box.log_box_end(root, root)
+        self.assertEqual((root / 'boot.log').read_text(),
+                         'box_end cpu_ticks=unavailable\nbox_end swap_total_kib=unavailable\n')
 
     def test_production_boot_has_absolute_expiry_and_no_type_package(self) -> None:
         links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size',
@@ -730,6 +798,8 @@ def fail(stage, url=''):
             print('curl: request failed for ' + parsed.path + '?' + parsed.query, file=sys.stderr)
             print('403', end='')
         sys.exit(7)
+if name == 'curl' and any(argument.startswith('http://169.254.169.254/') for argument in args):
+    sys.exit(22)
 event(name)
 if name == 'curl':
     import json, shutil, signal
@@ -1008,6 +1078,13 @@ esac
                 results = [ledger.mapping(cast(object, json.loads(ledger.text(row, 'body'))))
                            for row in uploads if ledger.text(row, 'destination').endswith(('/result.json', '/boot-error.json'))]
                 trace = (root / 'trace').read_text().splitlines()
+                if failure == '' and not candidate_change:
+                    self.assertIn('box_start cpu_ticks=', ledger.text(uploads[0], 'body'))
+                    self.assertIn('box_start ami_hash=unavailable', ledger.text(uploads[0], 'body'))
+                    final_log = next(ledger.text(row, 'body') for row in reversed(uploads)
+                                     if ledger.text(row, 'destination') == links['log'])
+                    self.assertIn('box_end cpu_ticks=', final_log)
+                    self.assertIn('box_end swap_total_kib=', final_log)
                 if image_tools:
                     self.assertNotIn('nix', trace)
                     self.assertNotIn('tools shell', trace)
