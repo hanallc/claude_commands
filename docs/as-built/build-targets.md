@@ -49,8 +49,8 @@ A held target admits only work that its hold rules permit.
 A gate from the claude repository reads the targets in registry order.
 It omits targets with `enabled.<target>=off` and applies the fixed placement rules to the rest.
 Standalone named module tests use the same default targets as full gates.
-Direct gates can use natedev or `mac-linux`.
-The prepared gate wrappers can also use AWS when the queue grants an AWS assignment.
+Hand gate runs use the prepared copy handoff.
+The queue can place the prepared gate on natedev, `mac-linux` or AWS.
 Named module tests on `mac-linux` use `run.time_limit_seconds` for each module and the full run.
 The controller writes a gate record for a full or `--affected` guest run in the `mac-linux` folder of Buildlog.
 The record selection is `full` or `affected`, as on natedev. A named run writes no record.
@@ -741,8 +741,8 @@ If the root has no `Cargo.toml`, Verify prints `verify.sh: <root> has no Cargo.t
 If the root has `scripts/copies/copies.py`, Verify also prints the `copies.py run` command on stderr.
 This refusal precedes environment setup and Cargo calls.
 
-A direct `gate.py --affected` call prints the `copies.py run` command with the Git worktree root and its current `HEAD`.
-The gate exits with status 1 before it requests placement.
+`gate.py --affected` submits the worktree's current `HEAD` through `copies.run_copy`.
+Commit changes before you start the gate.
 
 In a Claude session, use a detached run for the `claude_commands` affected gate.
 Set `RUN_FOLDER` as shown in [Targeted tests](merge-gate-and-test-speed.md#targeted-tests).
@@ -751,8 +751,7 @@ Run this command from the worktree root.
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
   --session-dir "${RUN_FOLDER}" --kind python-tests --label "Affected gate" -- \
-  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
-  --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected
+  ./scripts/lib/py scripts/production/gate.py --affected
 ```
 
 Add `--module <module>` after `--affected` to select a module.

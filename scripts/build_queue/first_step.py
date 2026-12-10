@@ -373,11 +373,6 @@ def canonical_gate_command(command: Sequence[str], source: Path) -> bool:
     return path == canonical and path.resolve() == canonical
 
 
-def direct_gate_targets(targets: tuple[str, ...]) -> tuple[str, ...]:
-    """Keep the targets that a gate without the prepared handoff can take: natedev and Mac Linux."""
-    return tuple(name for name in targets if name in ("natedev", "mac-linux"))
-
-
 def gate_module_mode_error(*, has_modules: bool, tests_only: bool, affected: bool) -> str:
     """Return the error for named modules in an incompatible gate mode."""
     if has_modules and not (tests_only or affected):

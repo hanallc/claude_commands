@@ -4624,30 +4624,6 @@ class GateAssignmentRefused(GateRefused):
     """The gate could not verify the placement supplied by the caller."""
 
 
-DIRECT_GATE_TARGETS_ONLY = "direct gates require natedev or mac-linux"
-
-
-def gate_placement_targets(args: GateArguments, source: Path) -> placement.GateTargets:
-    """Limit direct gates to natedev and Mac Linux."""
-    from scripts.build_queue import first_step
-    from scripts.build_targets.gate_targets import home_only_reason
-
-    # A direct gate cannot take AWS, so it keeps natedev and Mac Linux while AWS is on.
-    requested = first_step.gate_targets(args.command, source)
-    if not requested.names:
-        return requested
-    flag = gate_natedev_only_flag(args.command)
-    if flag is not None:
-        reason = home_only_reason(flag)
-        if "natedev" not in requested.names:
-            raise GateAssignmentRefused(reason)
-        return requested.restrict(("natedev",), reason)
-    targets = first_step.direct_gate_targets(requested.names)
-    if not targets:
-        raise GateAssignmentRefused(DIRECT_GATE_TARGETS_ONLY.capitalize())
-    return requested.restrict(targets, DIRECT_GATE_TARGETS_ONLY)
-
-
 @contextmanager
 def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> Generator[GateTarget]:
     """Keep the placement for the test checkout until the suites end."""
@@ -4658,7 +4634,7 @@ def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> 
     if args.prepared_copy:
         yield "natedev"
         return
-    targets = gate_placement_targets(args, source)
+    targets = first_step.gate_targets(args.command, source)
     if not targets.names:
         yield "natedev"
         return
@@ -5313,6 +5289,37 @@ def check_prepared_gate_source(arguments: Sequence[str], parser: argparse.Argume
         parser.error(str(error))
 
 
+def submit_committed_gate(repo: Path, arguments: Sequence[str]) -> int:
+    """Submit the current commit through the same handoff as copies run."""
+    from scripts.build_queue import first_step
+
+    if checked_git(repo, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"):
+        raise GateRefused("Commit your changes first. The build queue runs a commit.")
+    commit = checked_git(repo, "rev-parse", "--verify", "HEAD")
+    command = ["./scripts/lib/py", copies.GATE_SCRIPT]
+    remaining = iter(arguments)
+    for word in remaining:
+        if word in ("--repo", "--checkout"):
+            _ = next(remaining)
+        elif not word.startswith(("--repo=", "--checkout=")):
+            command.append(word)
+    command.extend(("--repo", "{tree}"))
+    try:
+        owner = copies.caller_owner()
+    except copies.CopyError:
+        owner = copies.source_owner(repo)
+    with admission_records.default_owner(owner):
+        try:
+            return copies.run_copy(copies.CopyArguments(repo=str(repo), owner=owner), command,
+                                   copies.CommittedSource(commit), copies.NO_MERGE)
+        except copies.RunTerminated:
+            print("REFUSED: TERM stopped the queued gate.", file=sys.stderr, flush=True)
+            return copies.TERMINATED_EXIT
+        except (copies.CopyError, first_step.FirstStepRefused) as error:
+            print(f"REFUSED: {error}", file=sys.stderr, flush=True)
+            return error.exit_code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from scripts.build_queue import first_step
     prepared = os.environ.get("BUILDLOG_PREPARED_COPY")
@@ -5330,35 +5337,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_gate_arguments(arguments, parser, repo_default=str(Path.cwd()))
     args.command = ("gate.py", *arguments)
     args.gate_job = gate_job_for_command(args.command)
-    args.prepared_copy = bool(handed_off and prepared and Path(prepared) == Path(args.repo).expanduser().resolve())
+    source = Path(args.repo).expanduser().resolve()
+    args.prepared_copy = bool(handed_off and prepared and Path(prepared) == source)
     try:
-        if args.affected and not args.prepared_copy:
-            try:
-                checkout = Path(args.repo).expanduser().resolve()
-                repo = Path(checked_git(checkout, "rev-parse", "--show-toplevel"))
-                commit = checked_git(repo, "rev-parse", "--verify", "HEAD")
-            except (GateRefused, OSError, RuntimeError) as error:
-                raise GateRefused(" ".join(str(error).splitlines())) from error
-            command = ["run", "--repo", str(repo), "--commit", commit, "--",
-                       "./scripts/lib/py", "scripts/production/gate.py"]
-            remaining = iter(arguments)
-            with cancellation.deferred_stops():
-                for word in remaining:
-                    cancellation.check()
-                    if word in ("--repo", "--checkout"):
-                        _ = next(remaining)
-                    elif not word.startswith(("--repo=", "--checkout=")):
-                        command.append(word)
-            # copies.py replaces {tree} with the prepared checkout path.
-            command.extend(("--repo", "{tree}"))
-            # Keep newlines in quoted arguments on one shell command line.
-            words = shlex.join(command).replace("\n", "'$'\\n''")
-            print(f"~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py {words}", file=sys.stderr, flush=True)
-            return 1
-        if args.types_only:
-            with unwind_gate_on_sigterm():
-                return type_check(args, Path(args.repo).expanduser().resolve(), partial(checked_gate_target, args))
-        target = NO_GATE_ASSIGNMENT if args.nightly else checked_gate_target(args)
+        test_mode = args.affected or args.tests_only or args.types_only
+        if test_mode and handed_off and not args.prepared_copy:
+            raise GateRefused("Use the prepared checkout as the gate repository.")
+        target = NO_GATE_ASSIGNMENT if args.nightly or args.types_only else checked_gate_target(args)
         with ExitStack() as scope:
             if isinstance(target, NoGateAssignment):
                 if args.promote_only:
@@ -5366,13 +5351,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 elif args.modules and isinstance(parent := outer_reservation(match_cpu_pool=True), OuterReservation):
                     scope.enter_context(first_step.report_parent_gate_targets(parent))
                     target = "natedev"
+                elif test_mode and not args.prepared_copy and "BUILDLOG_PLACEMENT_FILE" not in os.environ:
+                    try:
+                        repo = git_files.locate(source).toplevel
+                    except git_files.NotACheckout:
+                        if args.affected:
+                            raise
+                        repo = source
+                    # A checkout without a gate script needs the installed runner.
+                    if (args.affected or (repo / copies.GATE_SCRIPT).is_file()
+                            or git(repo, "cat-file", "-e", f"HEAD:{copies.GATE_SCRIPT}").returncode == 0):
+                        return submit_committed_gate(repo, arguments)
+            if args.types_only:
+                with unwind_gate_on_sigterm():
+                    return type_check(args, source, partial(checked_gate_target, args))
             checkpoint = not (args.affected or args.tests_only or args.nightly or args.promote_only)
             with unwind_gate_on_sigterm(settle_sigint=args.nightly) if not checkpoint else nullcontext():
                 return run_gate_command(args, target)
     except GatePlacementIncomplete as error:
         print(error, file=sys.stderr, flush=True)
         return error.status
-    except (GateRefused, first_step.FirstStepRefused) as error:
+    except (GateRefused, git_files.GitFilesError, first_step.FirstStepRefused, copies.CopyError,
+            OSError, conf.Unusable, subprocess.SubprocessError) as error:
         print(f"REFUSED: {error}", file=sys.stderr, flush=True)
         return 1
 

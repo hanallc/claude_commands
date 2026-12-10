@@ -85,10 +85,9 @@ The assignment must match the gate's placement episode and submitting process.
 The queue must confirm that the saved attempt is current.
 The gate checks a supplied assignment at startup.
 For `--tests-only` and `--affected`, the assignment source key must match the resolved `--repo` checkout.
-Without a supplied assignment, a direct gate asks `first_step.admitted_run` to place the test checkout.
-The queue offers natedev and the Mac Linux guest for eligible direct gates.
-A direct integrate job asks after it creates the merge tree.
-The nightly gate asks after it prepares the fetched checkout.
+Hand runs of `--tests-only`, `--module`, `--types-only` and `--affected` use `copies.run_copy` for placement.
+A checkpoint gate requests placement after it creates the merge tree.
+The nightly gate requests placement after it prepares the fetched checkout.
 The gate keeps merge writes, validation, push, promotion and nightly publication on natedev.
 The local runner keeps the queue grant until the suites end.
 The suites publish progress to the sidecar from the granted request.
@@ -441,11 +440,11 @@ The launcher fixture replaces non-Git commands; the formatter still runs real ta
 It tests all modules before it pushes the merge.
 It discovers every `scripts/**/test_*.py` module outside `__pycache__`.
 In a Claude session, start a unit's affected gate as a [detached run](#targeted-tests).
-A direct `--affected` call prints the `copies.py run` command on standard error and exits with status 1.
-The command uses the Git worktree root and its current `HEAD` commit.
-The inner gate command always has one `--repo '{tree}'` option for the prepared checkout.
-This option replaces any `--repo` or `--checkout` options from the direct call.
-The gate requires a handoff from `copies.py run` or `copies.py gate-step` before it starts placement or tests.
+Start `--tests-only`, `--module`, `--types-only` or `--affected` from a clean worktree.
+The gate submits the worktree's `HEAD` through `copies.run_copy` and returns the run's exit status.
+The gate asks you to commit first if the worktree has uncommitted changes.
+The submitted command uses `--repo '{tree}'` for the prepared checkout.
+`copies.py run` uses the prepared checkout's gate when the command names an installed gate script.
 `./scripts/lib/py -m scripts.production.gate` accepts the same options.
 `build_steps.command_job` reads these command forms for the memory feed and copy lease names.
 It names integration, promotion, nightly tests, all tests, affected tests, or selected modules from the arguments.
@@ -563,14 +562,13 @@ The gate result stays in buildlog `gate_runs`: the commit, tree, status, selecti
 A Claude session uses this form: a unit director, a showrunner or a worker.
 Set `RUN_FOLDER` to the unit director's `SESSION_DIR` or the showrunner's `STATE_DIR`.
 A worker's run always uses its own run folder, so `--session-dir` has no effect for it.
-A terminal caller runs the inner `copies.py run` command directly.
+A terminal caller can run `./scripts/lib/py scripts/production/gate.py --affected` directly.
 Run this command from the `claude_commands` worktree root.
 
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
   --session-dir "${RUN_FOLDER}" --kind python-tests --label "Affected gate" -- \
-  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
-  --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected
+  ./scripts/lib/py scripts/production/gate.py --affected
 ```
 
 `SuiteMode.TARGETED` enables selection and takes the `test-affected` admission step.
