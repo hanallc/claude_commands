@@ -1077,11 +1077,11 @@ class AwsCombinedTableTests(PageCostFixture):
     const summary = () => document.querySelector("#region-summary").textContent;
     const count = () => document.querySelector("#region-count").textContent;
     const open = () => !popup.hidden && toggle.getAttribute("aria-expanded") === "true";
-    check(popup.hidden && summary() === "All 4 regions", "The region button summarizes the default choice");
+    check(popup.hidden && summary() === "All 3 regions", "The region button summarizes the default choice");
     toggle.click();
-    check(open() && count() === "4 of 4 chosen", "The button opens the region popup with the count");
+    check(open() && count() === "3 of 3 chosen", "The button opens the region popup with the count");
     click("#region-actions button:last-child");
-    check(open() && summary() === "0 of 4 regions" && count() === "0 of 4 chosen",
+    check(open() && summary() === "0 of 3 regions" && count() === "0 of 3 chosen",
           "None updates the count and keeps the popup open");
     const table = () => document.querySelector("#price-table table");
     const empty = () => table().querySelector("[data-empty-result]");
@@ -1112,12 +1112,12 @@ class AwsCombinedTableTests(PageCostFixture):
     const region = popup.querySelector("[data-region='us-east-1']");
     region.focus();
     region.click();
-    check(summary() === "3 of 4 regions" && count() === "3 of 4 chosen", "A region chip updates the count");
+    check(summary() === "2 of 3 regions" && count() === "2 of 3 chosen", "A region chip updates the count");
     region.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
     check(popup.hidden && document.activeElement === toggle, "Escape closes the popup and focuses the region button");
     toggle.click();
     click("#region-actions button:first-child");
-    check(summary() === "All 4 regions" && table().tBodies[0].rows.length === 3,
+    check(summary() === "All 3 regions" && table().tBodies[0].rows.length === 3,
           "All in the popup restores the regions");
     region.focus();
     const none = document.querySelector("#region-actions button:last-child");
@@ -1935,9 +1935,15 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
             self.configure_gate('spot_candidate_regions=us-east-2 test-new-region')
             second = aws_page.publish(self.state, now + 1, self.root / 'next-page',
                                       settings_path=self.settings).read_text()
-        payload = json.dumps(second).replace('<', r'\u003c')
-        check_aws_page_in_browser(first, '', """
-    const second = """ + payload + """;
+        browser = Chrome(self.root)
+        self.addCleanup(browser.close)
+        session = browser.session
+        _ = browser.command('Network.enable', {}, session)
+        _ = browser.command('Network.setBlockedURLs', {'urls': ['http://*', 'https://*']}, session)
+        browser.navigate(first.as_uri())
+        expression = """
+(async second => {
+    function check(condition, message) { if (!condition) throw new Error(message); }
     const submitted = [];
     window.fetch = async (path, options) => {
       if (path === location.pathname) return {ok: true, text: async () => second};
@@ -1972,7 +1978,12 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
     await saveAmounts();
     check(JSON.stringify(submitted) === JSON.stringify([{standard: {"us-east-2": 32}, gpu: {}}]),
           "Save sends the remaining region's amount");
-""", (760, 1000))
+    return true;
+})(""" + json.dumps(second) + ')'
+        result = browser.command('Runtime.evaluate', {'expression': expression, 'awaitPromise': True,
+                                                       'returnByValue': True}, session)
+        self.assertNotIn('exceptionDetails', result, result)
+        self.assertIs(cast(dict[str, object], result['result']).get('value'), True)
 
 
 class AwsWaitingQuotaTests(ledger_test_support.CostFixture):
