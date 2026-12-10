@@ -1015,7 +1015,7 @@ class ProducerWriterTests(ProducerFixture):
         parked.parent.mkdir(parents=True)
         _ = parked.write_text((self.root / "external/.unit.toml").read_text()
             + f'\n[retired]\ndate = "2026-11-05"\nsession = "{retired.current_session}"\nbranch = "external-branch"\n')
-        _ = staff.set_worktree(retired.id, staff.RemovedWorktree("natedev", self.root / "external"),
+        _ = staff.set_worktree(retired.id, staff.RemovedWorktree(remote.local_machine(), self.root / "external"),
                               expected=retired.worktree)
         _ = self.merge("external-branch")
         production = Production(self.doc, "top", "main", self.repo, self.root / "log", ZoneInfo("UTC"),
@@ -1121,6 +1121,9 @@ class ProducerWriterTests(ProducerFixture):
                 self.assertEqual(row["Producer"], self.unit.id)
                 self.assertNotIn(self.unit.name, row["Producer"])
                 self.assertEqual(row["Production"], production.owner.id)
+                item = the_list.load(KEEPER_ID, row[change_review.ITEM])
+                self.assertEqual(item.requested_by, self.unit.id)
+                self.assertEqual(next(the_list.log_field_changes(item))["requested_by"], self.unit.id)
 
     def test_append_rows_uses_the_production_showrunner_for_a_removed_producer(self) -> None:
         record = staff.snapshot()
@@ -2583,11 +2586,12 @@ class ReadyListTests(ProducerFixture):
     def test_list_ready_saves_both_rows_when_the_second_item_fails(self) -> None:
         create = the_list.add_change_item
 
-        def add(title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str:
+        def add(title: str, *, owner: staff.StaffId, review_key: str, source: str,
+                requester: staff.StaffId) -> str:
             self.assertEqual([row["Item"] for row in change_review.pending(self.listing)], ["", ""])
             if review_key == "top/C2":
                 raise OSError("The List write failed.")
-            return create(title, owner=owner, review_key=review_key, source=source)
+            return create(title, owner=owner, review_key=review_key, source=source, requester=requester)
 
         _ = self.merge_change("Change-Review: First | Read | First result\nChange-Review: Second | Read | Second result")
         self.promote()
@@ -4192,6 +4196,33 @@ class ActionTest(unittest.TestCase):
         self.path = root / "change-review.md"
         _ = self.path.write_text(LIST, encoding="utf-8")
         self.fresh = root / "change-review" / "change-review - natedev.md"
+
+    def test_add_retry_keeps_the_original_staff_requester(self) -> None:
+        caller = fixture_member("producer", name="change-caller")
+        retry_caller = fixture_member("producer", name="change-retry-caller")
+        arguments = ("add", "--production", DOC, "--list", str(self.path), "--change", "New change",
+                     "--check", "Read", "--see", "Result", "--request-id", "b" * 32, "--image", fixture_image())
+        with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}),
+              mock.patch.object(the_list, "add_change_item", side_effect=OSError("The List write failed."))):
+            status, _, warning = run(*arguments)
+        self.assertEqual(status, 0)
+        self.assertIn("The List write failed.", warning)
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": retry_caller.current_session}):
+            self.assertEqual(run(*arguments), (0, "C81\n", ""))
+        row = change_review.pending(self.path)[-1]
+        item = the_list.load(KEEPER_ID, row[change_review.ITEM])
+        self.assertEqual(item.requested_by, caller.id)
+        self.assertEqual(next(the_list.log_field_changes(item))["requested_by"], caller.id)
+
+    def test_add_refuses_an_unresolved_staff_session_before_publication(self) -> None:
+        before = self.path.read_bytes()
+        arguments = ("add", "--production", DOC, "--list", str(self.path), "--change", "New change",
+                     "--check", "Read", "--see", "Result", "--image", fixture_image())
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": str(UUID(int=1))}):
+            result = run(*arguments)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(the_list.records(KEEPER_ID), [])
+        self.assertEqual(result, (1, "", "The Change-Review session has no staff row.\n"))
 
     def test_add_and_edit_hold_a_draft_and_store_the_revision(self) -> None:
         for action in ("add", "edit"):

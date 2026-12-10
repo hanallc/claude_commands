@@ -1154,7 +1154,10 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                         if fields.get('state') == [investigation.InvestigationState.READ]:
                             continue
                     record = investigation.read_review_record(path)
-                    if record.owner != identity or investigation_type(record) not in kinds:
+                    if (record.owner != identity or investigation_type(record) not in kinds
+                            or record.review_presence is investigation.InvestigationReviewPresence.REMOVED
+                            and not (isinstance(selection, ExactReviewRecord)
+                                     and isinstance(record.list_destination, investigation.ListDestination))):
                         continue
                     if owner_options is not None:
                         for owner in (record.source_owner, owner_for(identity, members)):
