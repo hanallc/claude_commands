@@ -55,6 +55,7 @@ _GATE_START_VERSION = 3
 _GATE_START_TARGET_BYTES = 32 * 1024
 GATE_BOOKING_HISTORY_NAME = 'cost-ledger-history.sqlite'
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
+_UNNUMBERED_BOOKINGS: Mapping[str, int] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -2679,7 +2680,7 @@ class _TrialBookingCost:
 
 def _gpu_trial_budget(state: LedgerEvidence, trial: GateTrialBudget, minimum_seconds: int, *,
                       closed: Sequence[_TrialBookingCost] = (),
-                      numbers: Mapping[str, int] = MappingProxyType({})) -> tuple[Decimal, Decimal]:
+                      numbers: Mapping[str, int] = _UNNUMBERED_BOOKINGS) -> tuple[Decimal, Decimal]:
     gates = [*closed, *_trial_booking_costs(state.gate_reservations, trial.trial_id, minimum_seconds, numbers)]
     copies = [row for row in state.gpu_closure_copies if row.trial.trial_id == trial.trial_id]
     limit = min([trial.limit_usd, *(row.limit for row in gates), *(row.trial.limit_usd for row in copies)])
@@ -2831,7 +2832,7 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                      reserve: bool, memory: _GatePricing | None = None,
                      estimate_days: frozenset[str] = NO_ESTIMATE_DAYS,
                      closed: _ClosedGateSpending | None = None,
-                     numbers: Mapping[str, int] = MappingProxyType({})) -> tuple[DailySpend, ...]:
+                     numbers: Mapping[str, int] = _UNNUMBERED_BOOKINGS) -> tuple[DailySpend, ...]:
     zone = ZoneInfo('UTC')
     today = datetime.fromtimestamp(now, zone).date()
     local = datetime.fromtimestamp(now, settings.accounting_zone)
@@ -3102,7 +3103,7 @@ def _reservation_period_totals(state: LedgerEvidence, settings: SpendingSettings
                                complete_days: Sequence[CompleteDayAmount], memory: _GatePricing | None = None, *,
                                daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
                                closed: _ClosedGateSpending | None = None,
-                               numbers: Mapping[str, int] = MappingProxyType({}),
+                               numbers: Mapping[str, int] = _UNNUMBERED_BOOKINGS,
                                ) -> Iterator[tuple[Literal['daily', 'monthly'], str, _LimitAmount]]:
     """Calculate the spend and reserves for each period a gate can affect."""
     days = _gate_spend_days(state, settings, readings, now, reserve=True, memory=memory, closed=closed, numbers=numbers)
@@ -3544,7 +3545,7 @@ class _GateBookingHistory:
 def _gate_start_totals(state: LedgerEvidence, settings: SpendingSettings, now: int,
                        fixed: tuple[Decimal, Decimal], readings: Sequence[ChargeRead],
                        complete_days: Sequence[CompleteDayAmount], *, closed: _ClosedGateSpending | None = None,
-                       numbers: Mapping[str, int] = MappingProxyType({}),
+                       numbers: Mapping[str, int] = _UNNUMBERED_BOOKINGS,
                        ) -> tuple[dict[str, _LimitAmount], dict[str, _LimitAmount]]:
     daily: dict[str, _LimitAmount] = {}
     monthly: dict[str, _LimitAmount] = {}
@@ -4906,7 +4907,7 @@ class CostLedger:
                                complete_days: Sequence[CompleteDayAmount], memory: _GatePricing | None = None, *,
                                daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
                                closed: _ClosedGateSpending | None = None,
-                               numbers: Mapping[str, int] = MappingProxyType({})) -> str:
+                               numbers: Mapping[str, int] = _UNNUMBERED_BOOKINGS) -> str:
         return breach_reason(CostLedger.priced_reservation_breach(state, settings, now, fixed, readings, complete_days, memory,
                                                                   daily_limit=daily_limit, closed=closed, numbers=numbers))
 
@@ -4916,7 +4917,7 @@ class CostLedger:
                                   complete_days: Sequence[CompleteDayAmount], memory: _GatePricing | None = None, *,
                                   daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
                                   closed: _ClosedGateSpending | None = None,
-                                  numbers: Mapping[str, int] = MappingProxyType({})) -> LimitBreach | WithinLimits:
+                                  numbers: Mapping[str, int] = _UNNUMBERED_BOOKINGS) -> LimitBreach | WithinLimits:
         """Apply the account bill cap to the priced resource reservations.
 
         daily_limit is the scope of the booking under check: a booking outside the daily limit meets only the
@@ -6125,7 +6126,7 @@ class GateSpendingReader:
                      else history.account(record.epoch))
             numbers = {row.reservation.attempt: row.number for row in record.bookings}
             for number, row in enumerate(pending, start=record.last_booking_number + 1):
-                numbers.setdefault(row.attempt, number)
+                _ = numbers.setdefault(row.attempt, number)
             if closed is None:
                 active = set(_gate_trials(pending))
                 if isinstance(request.trial, GateTrialBudget):
