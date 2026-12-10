@@ -157,6 +157,11 @@ def macos_target(registry: conf.ConfigRead) -> str:
                  if target.platform == "macos"), MAC_TARGET)
 
 
+def gpu_test_targets(registry: conf.ConfigRead) -> tuple[str, ...]:
+    """The configured targets of a GPU-only test step; the configuration names them, never the caller (List 2602)."""
+    return registry.words("gpu_test_targets")
+
+
 # Where a step can run, as the caller asked. The placement request carries it to the queue's waiter record.
 StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget
 MAC_ONLY = MacOnly()

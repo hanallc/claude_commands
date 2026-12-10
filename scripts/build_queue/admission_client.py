@@ -2472,7 +2472,7 @@ class ClientArguments(argparse.Namespace):
     kind: str = ""
     source_key: str = ""
     target: str = ""
-    gpu_test_targets: str = ""
+    gpu_targets: bool = False
     region: str = ""
     run: str = ""
     item: str | None = None
@@ -2602,7 +2602,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         needs = frozenset(args.needs)
         mac_only = args.mac_only or target_config.StepFact.MACOS in needs
         local_reason = args.local_reason or target_config.step_fact_local_reason(needs)
-        gpu_test_targets = tuple(args.gpu_test_targets.split())
+        # A GPU-only test step keeps the configured GPU targets; the caller cannot name machines (List 2602).
+        gpu_test_targets = target_config.gpu_test_targets(conf.read("build_targets")) if args.gpu_targets else ()
         registry = conf.read("build_targets") if mac_only else None
         # A Mac-only step is pinned to the configured macOS target, so the routing rule lets a build leave natedev.
         selection = (step_selection.Pinned(args.target) if args.target else
@@ -2773,7 +2774,7 @@ def main(argv: list[str] | None = None) -> int:
         _ = placement_parser.add_argument("--" + name, default="")
     _ = placement_parser.add_argument("--region", default="")
     _ = placement_parser.add_argument("--item", metavar="LNNNN")
-    _ = placement_parser.add_argument("--gpu-test-targets", default="")
+    _ = placement_parser.add_argument("--gpu-targets", action="store_true")
     _ = placement_parser.add_argument("--cargo-folder", type=Path)
     _ = placement_parser.add_argument("--pid", type=int, default=os.getppid())
     _ = placement_parser.add_argument("--since", type=float, required=True)

@@ -67,18 +67,27 @@ A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECOR
 A Codex process on the chain, a unit or showrunner session, no session, or an unreadable staff record or session registry gets one refusal line.
 A failed read refuses only that request; the service keeps serving.
 The refusal starts with "This run may not name a machine; the queue chooses the machine." and then says that only a producer can authorize a named machine.
-A producer can pin the next run of one staff member to one machine: `admission_client.py allow-machine <member> <machine> --until <HH:MM> "<reason>"` (List 2602).
-`--until` is a time in the user's zone.
-The service keeps the permission in its state, held by the staff id of that member.
-The next run of that member takes the permission. Later steps of the same run keep it until the run ends.
+A producer can pin the next run of one staff member to one machine: `admission_client.py allow-machine <member> <machine> --until <time> "<reason>"` (List 2602).
+`<member>` is a staff name, staff id or session id.
+`--until` is `HH:MM` today or `YYYY-MM-DD HH:MM`, in the user's zone. A past time is refused. The reply prints the date.
+The service keeps the permission in its state. A unit or showrunner holds its own permission; a worker uses the permission of its unit.
+A second permission for the same holder is refused while a live run holds the first.
+The next request of that holder that the rule lets through takes the permission. A refused request does not take it.
+Later steps of the same run keep the permission until the run ends.
+A permitted request that asks for nothing keeps only the candidates on the permitted machine, pinned to that machine.
 An unused permission ends at its `--until` time.
 The service log names the producer each time a run takes a permission.
+A direct Codex call gets no permission. A detached Codex run uses the staff row in its run record.
 `verify.sh` asks the queue for the caller's waiting permission. Tests set `VERIFY_MACHINE_PIN` in its place.
 A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason `producer <name>: <reason>`.
 A pin to another machine pins the movable steps to that machine.
 `verify.sh` refuses `--mac`, `--local` and `--target` with one line: "You may not ask for a machine; only a producer can authorize a named machine."
 The configured default needs no proof.
-`mac_queue_run.py` sends each Mac command with `--needs macos`, also from a timer. The queue places it on the configured macOS target, so the command names no machine and List 845 does not apply.Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
+`mac_queue_run.py` sends each Mac command with `--needs macos`. The queue proves macOS for a Mac command kind (`shot`, `install`, `probe`, `run`) only for a Mac job of the code:
+the nightly service, the installed `mac_queue_run.py` with the installed `mac_run.sh` (the Mac smoke), or the Mac folder sweep command.
+The command kind alone is the caller's claim and proves nothing. A hand Mac command needs a producer or a producer's permission for the Mac.
+`--gpu-targets` keeps the configured `gpu_test_targets`; a caller cannot name the GPU targets.
+Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.
 The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.
 `GateTargets` records candidate names in registry order and reasons for excluded machines.
@@ -110,7 +119,7 @@ Every command checks holds through `target_state`. The sole holder may run its o
 | Command | Role |
 | --- | --- |
 | `status [--probe]` | Shows one line per target in the user's zone. See the status details below. `/build:status` runs it. |
-| `eligible --repo-root <p> --package <n> [--local <why>] [--kind <kind>] [--target <name>]` | Each target row has five tab-separated fields: name, eligibility, reason, settings path and platform. Eligibility is `eligible` or `excluded`. An eligible target has reason `-`. An SSH target has its settings path and platform (`macos` or `linux`). A local target has `-` for settings and platform. Errors print `build targets: <error>` and exit 2. |
+| `eligible --repo-root <p> --package <n> [--local <why>] [--kind <kind>] [--target <name>] [--gpu-targets]` | Each target row has five tab-separated fields: name, eligibility, reason, settings path and platform. Eligibility is `eligible` or `excluded`. An eligible target has reason `-`. An SSH target has its settings path and platform (`macos` or `linux`). A local target has `-` for settings and platform. Errors print `build targets: <error>` and exit 2. |
 | `register-local --call-id <id> --pid <pid>` | A nonblocking hold check for routing. Stores no call record. |
 | `wait-local --call-id <id> [--pid <pid>] [--leave-hook <command>] [--caller <name>]` | Waits while a hold is in force. Release events wake it at once; polling checks every 15 s as a fallback. Prints the holder once and the 2 h notice once. An unmatched run adds `<speaker>: build has no run pointer (<run>); waits on <holder> hold for <purpose>.` Without a session, it adds `<speaker>: build has no session; waits on <holder> hold for <purpose>.` It prints this line once and sends the same line to the holder once. `hold_sender_timeout_seconds` limits the send to 30 seconds by default. A failed send prints `<speaker>: could not tell <holder>: <reason>` and the wait continues. A timeout reason names the limit in seconds. Invalid sender bytes use replacement characters. SIGINT and SIGTERM exit 130 and 143. From the second poll, a successful leave hook exits 75 for the free Mac. Records wait seconds and its PID for interruption, with no hold-cycle call record. |
 | `check-local [--caller <name>]` | A nonblocking hold check. Without a caller, records a refused launch session for its release notice. |

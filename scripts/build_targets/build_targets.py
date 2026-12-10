@@ -75,7 +75,7 @@ class CliArguments(argparse.Namespace):
         self.caller: str = ""
         self.reservation_file: str = ""
         self.target: str = ""
-        self.gpu_test_targets: str = ""
+        self.gpu_targets: bool = False
         self.new_step: bool = False
         self.recovery_fd: int = -1
         self.probe_marks_file: str = ""
@@ -176,7 +176,7 @@ def parser() -> argparse.ArgumentParser:
     _ = eligible.add_argument("--kind", choices=("check", "lint", "doc", "test", "build", "example", "final"), default="")
     _ = eligible.add_argument("--local", dest="local_reason", default="")
     _ = eligible.add_argument("--target", default="")
-    _ = eligible.add_argument("--gpu-test-targets", default="")
+    _ = eligible.add_argument("--gpu-targets", action="store_true")
     _ = eligible.add_argument("--mac", dest="mac_only", action="store_true")
     _ = eligible.add_argument("--remote-kinds-file", default="")
     _ = eligible.add_argument("--natedev-followup-file", default="")
@@ -754,7 +754,7 @@ def command_constraints(args: CliArguments) -> int:
         inspect_followup = (args.natedev_followup_file and kind in ("check", "lint")
                             and selection == ROUTED and routing == ANY_ELIGIBLE_TARGET)
         constraints = fixed_placement_constraints(repo_root, args.package, kind, (), session, source, routing, selection,
-            gpu_test_targets=tuple(args.gpu_test_targets.split()))
+            gpu_test_targets=target_config.gpu_test_targets(registry) if args.gpu_targets else ())
         for candidate in constraints.candidates:
             name = candidate.destination.target
             target = targets.get(name)

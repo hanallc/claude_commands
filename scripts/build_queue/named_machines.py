@@ -30,6 +30,12 @@ CODEX_PROCESS_PREFIX = "codex"
 DETACHED_RECORD_ENVIRONMENT = "UNIT_DETACHED_RECORD"
 # The nightly timer's service. A session process is never in its cgroup.
 NIGHTLY_SERVICE = f"{NIGHTLY_UNIT}.service"
+# The installed scripts of the Mac jobs that the code starts; each needs macOS by its job (List 2602).
+INSTALL_ROOT = Path(__file__).resolve().parents[2]
+MAC_QUEUE_RUN = INSTALL_ROOT / "scripts/mac_test/mac_queue_run.py"
+MAC_SMOKE = INSTALL_ROOT / "scripts/production/mac_run.sh"
+# The Mac command of the folder sweep; sweep.py sends it through mac_queue_run.py.
+MAC_FOLDER_SWEEP = ("/bin/zsh", "-c", '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders')
 
 
 @dataclass(frozen=True)
@@ -44,10 +50,12 @@ class NotProducer:
     """No producer session is proved for the request.
 
     member_id names the caller's staff row when the chain proves one; a producer permission can be held by it (List 2602).
+    mac_job is true when the chain runs a Mac job of the code: the nightly service, the Mac smoke or the Mac folder sweep.
     """
 
     reason: str
     member_id: str = ""
+    mac_job: bool = False
 
 
 def permission_holder(row: staff.StaffRow) -> str:
@@ -189,6 +197,28 @@ def _role(row: staff.StaffRow | None, missing: str) -> CallerRole:
     return ProducerCaller(row.name)
 
 
+def _installed(word: str, script: Path) -> bool:
+    return word.startswith("/") and Path(word).resolve() == script
+
+
+def _mac_job(proc: Path, pid: int) -> bool:
+    """True when the process is the installed mac_queue_run.py for the Mac smoke or the Mac folder sweep (List 2602)."""
+    try:
+        words = [word.decode() for word in (proc / str(pid) / "cmdline").read_bytes().split(b"\0")[:-1]]
+    except (OSError, UnicodeDecodeError):
+        return False
+    script = next((index for index, word in enumerate(words) if _installed(word, MAC_QUEUE_RUN)), None)
+    if script is None:
+        return False
+    rest = words[script + 1:]
+    end = rest.index("--") if "--" in rest else len(rest)
+    if tuple(rest[end + 1:]) == MAC_FOLDER_SWEEP:
+        return True
+    options = rest[:end]
+    return any(word == "--lifecycle-script" and _installed(value, MAC_SMOKE)
+               for word, value in zip(options, options[1:]))
+
+
 def _environment_value(proc: Path, pid: int, name: str) -> str:
     try:
         entries = (proc / str(pid) / "environ").read_bytes().split(b"\0")
@@ -227,26 +257,35 @@ def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader, o
     """Walk up from the peer process to the first Claude session or detached run and read its staff kind.
 
     `member` reads a row by its current session; `owner` reads a row by its staff id.
+    A caller that is not a producer also gets the Mac job fact of the processes walked (List 2602).
     """
+    role, chain = _walk(pid, proc=proc, sessions=sessions, member=member, owner=owner)
+    if isinstance(role, NotProducer) and (in_service(pid, proc=proc) or any(_mac_job(proc, item) for item in chain)):
+        return replace(role, mac_job=True)
+    return role
+
+
+def _walk(pid: int, *, proc: Path, sessions: Path, member: MemberReader, owner: MemberReader
+          ) -> tuple[CallerRole, dict[int, str]]:
     current = pid
     chain: dict[int, str] = {}
     # The walk ends at init; the chain stops a parent loop in an unreadable or changing tree.
     while current > 1 and current not in chain:
         process = _process_stat(proc, current)
         if process is None:
-            return NotProducer("a process that is gone or unreadable")
+            return NotProducer("a process that is gone or unreadable"), chain
         chain[current] = process.start
         if process.name.startswith(CODEX_PROCESS_PREFIX):
-            return NotProducer("a Codex worker")
+            return NotProducer("a Codex worker"), chain
         try:
             session = _session_id(sessions, current, process.start)
         except (OSError, ValueError) as error:
             # A failed read refuses this caller only; the service keeps serving.
-            return NotProducer(f"unproved: the session registry is unreadable ({error})")
+            return NotProducer(f"unproved: the session registry is unreadable ({error})"), chain
         if session:
-            return _role(member(session), "a session with no staff row")
+            return _role(member(session), "a session with no staff row"), chain
         current = process.parent
-    return _detached_role(proc, chain, owner)
+    return _detached_role(proc, chain, owner), chain
 
 
 def local_caller_role(pid: int, proc: Path) -> CallerRole:

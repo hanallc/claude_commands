@@ -5798,7 +5798,7 @@ def switch_removal_list() -> int:
 
 
 def _sweep_mac_unused_folders() -> None:
-    from scripts.build_queue import admission_records
+    from scripts.build_queue import admission_records, named_machines
     from scripts.lib import waits
 
     timeout = waits.read(waits.WaitSize.MAXIMUM).seconds
@@ -5808,10 +5808,10 @@ def _sweep_mac_unused_folders() -> None:
     # The queue checks the installed script path.
     mac_queue_run = worktree_records.main_checkout_path("claude") / "scripts/mac_test/mac_queue_run.py"
     caller, lifetime = os.pipe()
+    # The queue proves macOS for this exact command from the installed mac_queue_run.py (List 2602).
     argv = [sys.executable, str(scripts / "lib/nix_env.py"), "exec", sys.executable, str(mac_queue_run),
             "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
-            "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
-            '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders']
+            "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", *named_machines.MAC_FOLDER_SWEEP]
     with (os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb") as caller_lifetime,
           admission_records.default_owner("nightly")):
         process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,

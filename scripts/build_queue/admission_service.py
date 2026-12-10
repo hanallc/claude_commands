@@ -10026,7 +10026,7 @@ done
         if machines and not permitted:
             return wire.Refused(named_machines.refusal(machines, role))
         if fact is not None and not permitted and isinstance(request, wire.PlacementRequest):
-            unproved = self._unproved_fact(fact, request)
+            unproved = self._unproved_fact(fact, request, role)
             if unproved:
                 return wire.Refused(named_machines.fact_refusal(fact, unproved))
         if permission is None:
@@ -10039,20 +10039,24 @@ done
             self._take_permission(role.member_id, request.run, permission)
         return ruled
 
-    def _unproved_fact(self, fact: target_config.StepFact, request: wire.PlacementRequest) -> str:
-        """Why the queue cannot prove the step fact from the earlier steps of this run, or empty when it can (List 2602).
+    def _unproved_fact(self, fact: target_config.StepFact, request: wire.PlacementRequest,
+                       role: named_machines.NotProducer) -> str:
+        """Why the queue cannot prove the step fact from the caller or the earlier steps of this run, or empty when it can (List 2602).
 
-        macos: a Mac command (shot, install, probe, run), or an earlier lint step of the run failed on the Mac. linux-only: an earlier lint step of the run failed
-        on natedev, or an earlier step ran on a macOS target that skips Linux-only code of this package.
+        macos: a Mac command of a Mac job of the code (the nightly service, the Mac smoke, the Mac folder sweep), or an earlier
+        lint step of the run failed on the Mac. The command kind alone is the caller's claim and proves nothing.
+        linux-only: an earlier lint step of the run failed on natedev, or an earlier step ran on a macOS target that skips
+        Linux-only code of this package.
         """
         run = request.run
         steps = (self.run_steps.get(records.run_owner(run.pid, run.start_time), wire.RunSteps(run)).steps
                  if isinstance(run, wire.RunIdentity) else ())
         if fact == target_config.StepFact.MACOS:
-            if (request.constraints.command_kind in placement.MAC_RUN_KINDS
+            if ((request.constraints.command_kind in placement.MAC_RUN_KINDS and role.mac_job)
                     or any(step.step == "lint" and step.macos and step.status != 0 for step in steps)):
                 return ""
-            return "it is not a Mac command, and no earlier lint step of this run failed on the Mac"
+            return ("it is not a Mac job of the code (the nightly run, the Mac smoke or the Mac folder sweep), "
+                    + "and no earlier lint step of this run failed on the Mac")
         if any(step.step == "lint" and step.target == named_machines.local_machine() and step.status != 0 for step in steps):
             return ""
         if any(step.macos and self.linux_only_after_mac(step.target, request.constraints) for step in steps):

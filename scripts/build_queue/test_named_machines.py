@@ -159,6 +159,35 @@ class CallerRoleTests(unittest.TestCase):
             write_process(chain.proc, TOOL_PID, parent=1, name="python3")
             self.assertFalse(named_machines.in_service(TOOL_PID, proc=chain.proc))
 
+    def test_only_an_installed_mac_job_of_the_code_is_a_mac_job(self) -> None:
+        queue_run = str(named_machines.MAC_QUEUE_RUN)
+        smoke = ("--kind", "run", "--lifecycle-script", str(named_machines.MAC_SMOKE), "--", "/repo", "abc", "60")
+        sweep = ("--kind", "run", "--", *named_machines.MAC_FOLDER_SWEEP)
+        copy = "/home/fixture/worktrees/claude/x/scripts/mac_test/mac_queue_run.py"
+        cases: dict[str, tuple[tuple[str, ...], bool]] = {
+            "the Mac smoke": ((queue_run, *smoke), True),
+            "the Mac folder sweep": ((queue_run, *sweep), True),
+            "a hand Mac command": ((queue_run, "--kind", "run", "--", "cargo", "test"), False),
+            "a hand command after the sweep words": ((queue_run, *sweep, "extra"), False),
+            "the smoke of a worktree copy": ((copy, *smoke), False),
+            "another lifecycle script": ((queue_run, "--lifecycle-script", "/tmp/mac_run.sh", "--", "x"), False),
+        }
+        for label, (words, job) in cases.items():
+            with self.subTest(label):
+                chain = self.chain()
+                chain.claude(UNIT_SESSION)
+                chain.python(SHELL_PID, CLAUDE_PID, *words)
+                write_process(chain.proc, TOOL_PID, parent=SHELL_PID, name="python3")
+                self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(
+                    "the unit verify", str(ROWS[UNIT_SESSION].id), mac_job=job))
+        with self.subTest("the nightly service"):
+            chain = self.chain()
+            write_process(chain.proc, TOOL_PID, parent=1, name="python3")
+            _ = (chain.proc / str(TOOL_PID) / "cgroup").write_text(f"0::/app.slice/{named_machines.NIGHTLY_SERVICE}\n")
+            role = chain.role(TOOL_PID)
+            self.assertIsInstance(role, named_machines.NotProducer)
+            self.assertTrue(isinstance(role, named_machines.NotProducer) and role.mac_job)
+
     def test_no_proof_is_refused(self) -> None:
         cases = {
             "no staff row": (UNKNOWN_SESSION, "500", "cli", "a session with no staff row"),
@@ -303,8 +332,9 @@ class NamedMachineServiceTests(unittest.TestCase):
         self.assertEqual(case.peers, [])
 
 
-MAC_FACT_REFUSAL = (REFUSAL_HEAD + "This run asks for macos, and the queue cannot prove it: it is not a Mac command, "
-                    + "and no earlier lint step of this run failed on the Mac.")
+MAC_FACT_REFUSAL = (REFUSAL_HEAD + "This run asks for macos, and the queue cannot prove it: it is not a Mac job of the "
+                    + "code (the nightly run, the Mac smoke or the Mac folder sweep), and no earlier lint step of this "
+                    + "run failed on the Mac.")
 LINUX_FACT_REFUSAL = (REFUSAL_HEAD + "This run asks for linux-only, and the queue cannot prove it: no earlier lint step "
                       + "of this run failed on natedev, and no earlier Mac step of this run skipped Linux-only code of "
                       + "this package.")
@@ -319,10 +349,10 @@ class StepFactProofTests(unittest.TestCase):
     def fixture(self) -> PlacementFixture:
         return self.enterContext(PlacementFixture())
 
-    def unit_step(self, request: wire.PlacementRequest) -> list[str]:
+    def unit_step(self, request: wire.PlacementRequest, *, mac_job: bool = False) -> list[str]:
         """Send the step from a unit; return the List 2602 refusals."""
         case = ServiceCase(self.fixture)
-        case.role_for(named_machines.NotProducer("the unit verify"))
+        case.role_for(named_machines.NotProducer("the unit verify", mac_job=mac_job))
         return named_refusals(case.replies(request))
 
     def lint_request(self) -> wire.PlacementRequest:
@@ -344,11 +374,12 @@ class StepFactProofTests(unittest.TestCase):
         self.assertEqual(self.unit_step(replace(placement_request(self.fixture), route=target_config.MAC_ONLY)),
                          [MAC_FACT_REFUSAL])
 
-    def test_a_mac_command_proves_macos(self) -> None:
+    def test_a_mac_command_proves_macos_only_in_a_mac_job_of_the_code(self) -> None:
         request = placement_request(self.fixture)
         request = replace(request, route=target_config.MAC_ONLY,
-                          constraints=replace(request.constraints, command_kind="shot"))
-        self.assertEqual(self.unit_step(request), [])
+                          constraints=replace(request.constraints, command_kind="run"))
+        self.assertEqual(self.unit_step(request, mac_job=True), [])
+        self.assertEqual(self.unit_step(request), [MAC_FACT_REFUSAL], "the kind alone is the caller's claim")
 
     def test_a_lint_step_that_failed_on_the_mac_proves_macos_for_the_run(self) -> None:
         first = self.lint_request()

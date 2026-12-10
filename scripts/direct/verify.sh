@@ -3555,7 +3555,7 @@ initialize_step_record() {
     if [[ "$LOCAL_ONLY" == 1 ]]; then arguments+=(--local "$LOCAL_REASON"); fi
     if [[ -n "$PINNED_TARGET" ]]; then arguments+=(--target "$PINNED_TARGET"); fi
     if [[ "$CMD" == test && "${GPU_TEST_MODE:-}" == only ]]; then
-        arguments+=(--gpu-test-targets "$GPU_TEST_TARGETS")
+        arguments+=(--gpu-targets)
     fi
     answer=$(verify_helper "$BUILD_TARGETS_SCRIPT" "${arguments[@]}") || status=$?
     if (( status != 0 )); then
@@ -4039,7 +4039,7 @@ placement_once() {
     if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then placement_args+=(--item "$BUILDLOG_ITEM"); fi
     if [[ "${GPU_TEST_MODE:-}" == only && ( "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'cargo nextest'
             || "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'env HANA_GPU_TEST_MODE=only' ) ]]; then
-        placement_args+=(--gpu-test-targets "$GPU_TEST_TARGETS")
+        placement_args+=(--gpu-targets)
     fi
     # An adopted copy replays the parent's request with its original owner.
     if [[ -n "$parent_run" && ( -z "${VERIFY_COPY_SOURCE:-}" || "${PLACEMENT_ADOPTED_ASSIGNMENT:-0}" == 0 ) ]]; then
