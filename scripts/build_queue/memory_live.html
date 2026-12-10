@@ -15,6 +15,7 @@ html { overflow-anchor: none; }
   --remote-memory: var(--remote-memory-light); --machine-natedev: var(--machine-natedev-light);
   --machine-mac: var(--machine-mac-light); --machine-aws: var(--machine-aws-light);
   --machine-icon-width: 28px; --machine-badge-outset: 7px;
+  --merge-amber: #7f5100; --merge-ring: #a97217; --merge-chip: #fff2d7;
   --other: #a3a19b; --free: #e7e5df; --floor: #eda100;
   --agents: #7f6fc4; --desktop: #78756e;
   --tools: #7a9cc4; --programs: #8796ab; --kernel: #3e4a5c; --cache: #d6d4ce; --unattributed: #b9b7b1;
@@ -25,6 +26,10 @@ html { overflow-anchor: none; }
     --building: #4d9bff; --testing: #f2913a; --done-dim: #6b6b6b; --dur-shift: 0%;
     --remote-memory: var(--remote-memory-dark); --machine-natedev: var(--machine-natedev-dark);
     --machine-mac: var(--machine-mac-dark); --machine-aws: var(--machine-aws-dark);
+    --merge-amber: #ffd27a; --merge-ring: #ffd27a; --merge-chip: #3a2c10;
+    --merge-dialog-bg: #1d1d1d; --merge-dialog-ink: #e6e6e6; --merge-dialog-border: #3a3a3a;
+    --merge-dialog-line: #2a2a2a; --merge-dialog-muted: #9a9a9a; --merge-context: #b8b8b8;
+    --merge-item-link: #8ab4f8; --merge-pending: #777;
     --other: #5c5b57; --free: #2a2a28; --floor: #c98500;
     --agents: #9585e0; --desktop: #8a877f;
     --tools: #4a6f99; --programs: #5a6a80; --kernel: #2b3442; --cache: #3c3c39; --unattributed: #6c6b66;
@@ -35,6 +40,10 @@ html { overflow-anchor: none; }
   --building: #4d9bff; --testing: #f2913a; --done-dim: #6b6b6b; --dur-shift: 0%;
   --remote-memory: var(--remote-memory-dark); --machine-natedev: var(--machine-natedev-dark);
   --machine-mac: var(--machine-mac-dark); --machine-aws: var(--machine-aws-dark);
+  --merge-amber: #ffd27a; --merge-ring: #ffd27a; --merge-chip: #3a2c10;
+  --merge-dialog-bg: #1d1d1d; --merge-dialog-ink: #e6e6e6; --merge-dialog-border: #3a3a3a;
+  --merge-dialog-line: #2a2a2a; --merge-dialog-muted: #9a9a9a; --merge-context: #b8b8b8;
+  --merge-item-link: #8ab4f8; --merge-pending: #777;
   --other: #5c5b57; --free: #2a2a28; --floor: #c98500;
   --agents: #9585e0; --desktop: #8a877f;
   --tools: #4a6f99; --programs: #5a6a80; --kernel: #2b3442; --cache: #3c3c39; --unattributed: #6c6b66;
@@ -242,9 +251,6 @@ __PAGE_FRAME_STYLE__
 .tip dt, .tip dd { white-space: normal; }
 .tip dt { max-width: min(13rem, 51vw); }
 .tip dd { min-width: 0; }
-/* The user, 11-30 (List 875): a tooltip with machine run times keeps each line on one line. */
-#tip > .tip:has(dd.machine-run) { max-width: min(40rem, var(--tip-width, 40rem)); }
-.tip:has(dd.machine-run) :is(dt, dd) { max-width: none; white-space: nowrap; overflow-wrap: normal; }
 #tip[data-running] > .tip:not(.call-tip) {
   grid-template-columns: max-content minmax(min-content, 1fr) max-content; max-width: min(36rem, var(--tip-width, 36rem));
 }
@@ -255,6 +261,11 @@ __PAGE_FRAME_STYLE__
 }
 #tip[data-running] > .tip:not(.call-tip) > dd.title { grid-column: 3; white-space: nowrap; }
 #tip[data-running] > .tip:not(.call-tip) > :is(.caption, .long, .program-memory) { grid-column: 1 / -1; }
+/* nate, 12-06 (List 2472): the run tooltip is narrow and stays inside the window.
+   A long value (Work, Bump, Folder, Testing, Machine 1) wraps onto more lines, and a word never breaks.
+   This replaces List 875 (each machine run on one line) and, here only, the List 1086 width of the longest line. */
+#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) { max-width: min(24rem, var(--tip-width, 24rem)); }
+#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) > dd:not(.title) { white-space: normal; overflow-wrap: break-word; }
 /* Targets show the Machine column icons, with a gap that leaves room for each badge. */
 .tip dt.target-icons { align-self: center; }
 .tip dd.target-icons { display: flex; justify-content: flex-end; align-items: center; gap: 12px; }
@@ -302,10 +313,10 @@ __PAGE_FRAME_STYLE__
 /* The user, 11-30 (List 893): memory bars of runs not on natedev are dim and see-through, so text under them stays clear. */
 .seg-remote { background: color-mix(in srgb, var(--remote-memory) 35%, transparent); }
 /* The machine color map ignores case, so "AWS" matches "aws".
-   mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws, hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
+   mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws and hana-gpu are AWS boxes, so they take the aws color. */
 .machine[data-machine="natedev" i] { color: var(--machine-natedev); }
 .machine:is([data-machine="mac" i], [data-machine="mac-linux" i]) { color: var(--machine-mac); }
-.machine:is([data-machine="aws" i], [data-machine="claude-aws" i], [data-machine="hana-aws" i], [data-machine="aws-hana" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
+.machine:is([data-machine="aws" i], [data-machine="claude-aws" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
 #tip .machine:not(.machine-icon) { color: inherit; }
 /* The icon fits the 20 px text line. */
 .machine-icon { position: relative; display: inline-flex; align-items: center; justify-content: center; width: var(--machine-icon-width); height: 24px;
@@ -410,7 +421,10 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 .error { color: var(--cap); font-weight: 600; }
 #mac-idle-alert { white-space: pre-line; }
 .bump-notices { margin-bottom: 8px; line-height: 1.3; overflow-wrap: anywhere; }
-.walk-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+.walk-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.walk-title-row { display: flex; align-items: center; gap: inherit; min-width: 0; min-height: 30px; }
+.walk-head.tokens-below { display: grid; gap: 4px 12px; }
+.walk-head.tokens-below .walk-tokens { margin-left: auto; }
 .walk-tokens { margin-left: auto; display: flex; align-items: baseline; gap: 6px; color: var(--ink-2); font-size: 0.86rem; }
 .walk-tokens dl { display: grid; grid-template-columns: repeat(2, max-content); gap: 0 6px; margin: 0; }
 .walk-tokens dt { text-align: left; }
@@ -578,6 +592,41 @@ body:not(:has(#review-new-item)) .walk-table .row-action { display: none; }
 .walk-table tr.wait .step .cell-text { width: 0; min-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .walk-table tr.wait .step .word { display: inline-block; max-width: 100%; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; vertical-align: top; }
+.merge-step { display: flex; justify-content: space-between; align-items: start; gap: 8px; }
+.walk-table tr.wait .step .merge-step .cell-text { min-width: 0; width: auto; }
+.merge-group-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 3px; min-width: 45px;
+  height: 27px; margin-block: -3px; padding: 0 6px; border: 3px solid var(--merge-ring); border-radius: 10px;
+  color: var(--merge-amber); background: var(--merge-chip); font: 700 12px/1 system-ui, sans-serif; cursor: pointer; }
+.merge-group-icon svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+.merge-group-icon:is(:hover, :focus-visible) { outline: 1px solid var(--merge-ring); outline-offset: 2px; }
+#merge-group-dialog { position: fixed; inset: auto; margin: 0; width: min(700px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px); overflow: auto; padding: 14px 18px 16px;
+  border: 1px solid var(--merge-dialog-border, var(--line)); border-radius: 11px;
+  background: var(--merge-dialog-bg, var(--card)); color: var(--merge-dialog-ink, var(--ink));
+  box-shadow: 0 14px 32px #0006; font-size: 14px; line-height: 1.45; }
+#merge-group-dialog::backdrop { background: #0008;
+  mask: linear-gradient(#000 0 0), linear-gradient(#000 0 0) var(--merge-icon-offset, 0 0) /
+    var(--merge-icon-size, 0 0) no-repeat; mask-composite: exclude; }
+#merge-group-dialog h2 { margin: 0; padding-right: 45px; font-size: 18px; line-height: 1.4; }
+#merge-group-close { position: absolute; top: 12px; right: 14px; padding: 1px 6px;
+  border: 1px solid var(--merge-dialog-border, var(--line)); border-radius: 7px; background: transparent;
+  color: var(--merge-dialog-muted, var(--ink-2));
+  font: 12px/16px system-ui, sans-serif; cursor: pointer; }
+#merge-group-round { margin: 2px 0 0; color: var(--merge-amber); font-weight: 700; }
+#merge-group-context { margin: 11px 0 9px; color: var(--merge-context, var(--ink-2)); font-size: 13px; }
+#merge-group-dialog table { width: 100%; margin: 0; border-collapse: collapse; }
+#merge-group-dialog :is(th, td) { padding: 7px 8px 7px 0; border-bottom: 1px solid var(--merge-dialog-line, var(--line)); text-align: left; }
+#merge-group-dialog th { color: var(--merge-dialog-muted, var(--ink-2)); font-size: 13px; padding-block: 6px; }
+#merge-group-dialog th:first-child { width: 57px; }
+#merge-group-dialog th:last-child { width: 28%; }
+#merge-group-dialog tbody tr:has(a) { cursor: pointer; }
+#merge-group-dialog tbody tr:has(a):is(:hover, :focus-within) { background: color-mix(in srgb, var(--ink) 5%, transparent); }
+#merge-group-dialog a { color: var(--merge-item-link, var(--accent)); text-decoration: none; }
+#merge-group-dialog a:is(:hover, :focus-visible) { text-decoration: underline; }
+#merge-group-dialog td[data-state="active"] { color: var(--merge-amber); }
+#merge-group-dialog td[data-state="pending"] { color: var(--merge-pending, var(--ink-3)); }
+#merge-group-hint { margin: 9px 0 0; color: var(--merge-dialog-muted, var(--ink-2)); font-size: 12.5px; }
 .walk.beside .walk-table { position: absolute; top: 0; left: var(--table-left); }
 .walk.beside .walk-chart .queue-head .queue-title { max-width: calc(var(--table-left) - var(--queue-heading-gap)); }
 .walk.beside .walk-table :is(tr.wait-first, tr.queue-head) > * { border-top: 0; border-bottom: 0; }
@@ -643,6 +692,7 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 @media (max-width: 560px) {
   .card { --card-side-padding: 12px; padding: 14px var(--card-side-padding) var(--card-bottom-padding, 12px); }
   .walk-head { flex-wrap: wrap; gap: 4px; }
+  .walk-title-row { flex-wrap: wrap; }
   .walk-tokens { margin-left: 0; }
   .gauge { grid-template-columns: minmax(0, 1fr); row-gap: 6px; font-size: 0.75rem; }
   .gauge .gt { grid-column: 1 / -1; grid-row: 2; }
@@ -716,11 +766,27 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .aws-key-item { display: inline-flex; flex-wrap: wrap; gap: 2px 8px; }
 .aws-history { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line); }
 .aws-history h3 { margin: 0; font-size: 1rem; font-weight: 600; }
-#aws-costs .filter { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-#aws-costs .filter button { font: inherit; font-size: 0.86rem; color: var(--role-label-color, var(--ink-2)); background: transparent; border: 0; padding: 5px 12px; cursor: pointer; }
-#aws-costs .filter button + button { border-left: 1px solid var(--line); }
-#aws-costs .filter button[aria-pressed="true"] { background: var(--accent); color: #fff; }
-#aws-costs .filter button:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+:is(#aws-costs .filter, .machine-filter) { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+:is(#aws-costs .filter, .machine-filter) button { font: inherit; font-size: 0.86rem; color: var(--role-label-color, var(--ink-2)); background: transparent; border: 0; padding: 5px 12px; cursor: pointer; }
+:is(#aws-costs .filter, .machine-filter) button + button { border-left: 1px solid var(--line); }
+:is(#aws-costs .filter, .machine-filter) button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+:is(#aws-costs .filter, .machine-filter) button:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+@property --machine-motion-offset {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+.machine-filter {
+  flex: none; position: relative;
+  left: clamp(0px, calc(var(--machine-filter-left, 0px) - var(--machine-scroll-left, 0px)
+    + var(--machine-motion-offset, 0px)), var(--machine-filter-room, 0px));
+}
+.machine-filter button { display: grid; place-items: center; }
+.machine-filter svg { width: 18px; height: 18px; fill: none; stroke: currentColor;
+  stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+@media (max-width: 900px) {
+  .machine-filter button { padding-inline: 8px; }
+}
 .aws-scroll { overflow: auto; }
 .aws-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; margin-top: 6px; }
 .aws-table th, .aws-table td { padding: 6px 0; text-align: left; border-bottom: 1px solid var(--line); }
@@ -909,7 +975,23 @@ small .aws-point { cursor: help; }
 
   <section class="card running-card">
     <div id="kill-results" role="status" aria-live="polite"></div>
-    <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
+    <div class="walk-head">
+      <div class="walk-title-row">
+        <span class="section-head" id="walk-title" data-tip="walkhead" tabindex="-1">Running, in start order</span>
+        <div class="filter machine-filter" id="machine-filter" role="group" aria-label="Filter running and waiting by machine">
+          <button type="button" data-machine-filter="natedev" aria-pressed="false" aria-label="natedev" title="natedev">
+            <svg aria-hidden="true"><use href="#machine-linux"></use></svg>
+          </button>
+          <button type="button" data-machine-filter="mac" aria-pressed="false" aria-label="Mac" title="Mac and Mac Linux">
+            <svg aria-hidden="true"><use href="#machine-apple"></use></svg>
+          </button>
+          <button type="button" data-machine-filter="cloud" aria-pressed="false" aria-label="Cloud" title="Cloud">
+            <svg aria-hidden="true"><use href="#machine-cloud"></use></svg>
+          </button>
+        </div>
+      </div>
+      <div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div>
+    </div>
     <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
     <div class="walk-scroll" data-page-top-offset><div class="walk" id="walk"></div></div>
     <div class="queue-feedback" id="queue-feedback" hidden>
@@ -938,6 +1020,17 @@ small .aws-point { cursor: help; }
 </main>
 __BUILDS_PAGE_DIALOGS__
 <div id="tip" role="tooltip"></div>
+<dialog id="merge-group-dialog" aria-labelledby="merge-group-title">
+  <button id="merge-group-close" type="button" aria-label="Close change list" autofocus>Esc</button>
+  <h2 id="merge-group-title"></h2>
+  <p id="merge-group-round" hidden></p>
+  <p id="merge-group-context"></p>
+  <table>
+    <thead><tr><th scope="col">Item</th><th scope="col">Description</th><th scope="col">State</th></tr></thead>
+    <tbody id="merge-group-members"></tbody>
+  </table>
+  <p id="merge-group-hint"></p>
+</dialog>
 <dialog id="kill-dialog" aria-labelledby="kill-heading">
   <form id="kill-form">
     <h2 id="kill-heading">Kill this run?</h2>
@@ -996,11 +1089,10 @@ const HANA_MACHINE_BADGES = new Map([["cpu", "🌸"], ["gpu", "⚡"]]);
 const MACHINE_ICONS = new Map([["natedev", {symbol: "linux"}], ["mac", {symbol: "apple"}],
   ["mac-linux", {symbol: "apple", badgeSymbol: "linux"}], ["aws", {symbol: "cloud"}],
   ["claude-aws", {symbol: "cloud", badgeSymbol: "linux"}],
-  ["hana-aws", {symbol: "cloud", defaultHanaKind: "cpu"}],
   ["hana-gpu", {symbol: "cloud", defaultHanaKind: "gpu"}]]);
 function machineIconStyle(name, kind) {
   const target = name?.toLowerCase();
-  const icon = MACHINE_ICONS.get(target === "aws-hana" ? "hana-aws" : target);
+  const icon = MACHINE_ICONS.get(target);
   if (!icon?.defaultHanaKind || kind === "unresolved") return icon;
   return {...icon, badge:HANA_MACHINE_BADGES.get(kind) ?? HANA_MACHINE_BADGES.get(icon.defaultHanaKind)};
 }
@@ -1966,7 +2058,7 @@ const TIPS = {
   progress: () => [field('Build progress', '', 'title'), field('Blue', 'building'), field('Pink', 'testing')],
   walkhead: () => [field('Running, in start order', '', 'title'), field('Blue', 'in use now'), field('Hatching', 'reserved'),
     field('Dashed outline', 'waiting step'), field('Red line', 'queue cap')],
-  queuehead: d => [field('Queued', d.waiters.length, 'title'),
+  queuehead: d => [field('Queued', visibleQueueRows(d).length, 'title'),
     ...(d.queued_priority_units?.length ? [staffField('Priority', d.queued_priority_units)] : []),
     field('Order', 'submission order')],
   taken: d => legendTip('Taken', hasCap(d) ? d.memory.taken.bytes : null, 'Memory used or held by builds', [
@@ -2250,7 +2342,7 @@ function hasGateReasons(row) {
 }
 function routeFields(row) {
   return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
-    ...(row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row) ? [] : routeReasonFields(row))];
+    ...(row.wait_lines?.length || (row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row)) ? [] : routeReasonFields(row))];
 }
 function runFolderFields(folder) {
   if (!folder) return [];
@@ -2276,11 +2368,22 @@ function progressRows(row, data) {
   return groupRows([field(sentence(stage), `${progress.done} of ${progress.total} ${progress.unit} · ${done}`),
     ...(progress.unit === 'modules' ? [field('Order', 'slowest first')] : [])]);
 }
+function bisectingGroup(group) {
+  return Boolean(group.subset && (group.round > 1 || group.active < group.changes));
+}
+function mergeGroupTip(group) {
+  return bisectingGroup(group)
+    ? `Bisecting ${group.active} of ${group.changes} changes: ${group.merged} merged, ${group.sent_back} sent back`
+    : `Merge group of ${group.changes} changes`;
+}
 function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const row = stepRow(key, data);
   if (!row) return [];
   const waiting = key.startsWith('wait:');
-  const candidateReasons = detailRows('Waits for', row.candidate_reasons);
+  // nate, Dec 9 15:38: a Claude gate that waits for AWS says so in two sentences.
+  const candidateReasons = row.wait_lines?.length
+    ? [...detailRows('Waits for', row.wait_lines[0].replace(/^Waits for /, '')), ...detailRows('Because', row.wait_lines[1])]
+    : detailRows('Waits for', row.candidate_reasons);
   const duration = tipDuration(key, row, data);
   const state = waiting ? 'waiting' : row.between_steps ? 'between steps' : 'running';
   const verify = row.verify;
@@ -2313,6 +2416,7 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const title = group ? field(row.name, group.text, 'title')
     : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
+  if (row.merge_group) rows.push(field('', mergeGroupTip(row.merge_group), 'caption'));
   // Each gate job carries a changes value. It is empty when the job only tests, and then the Changes line stays hidden.
   const gateJob = typeof row.changes === 'string';
   if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
@@ -2554,7 +2658,9 @@ function callTooltipHtml(key, data) {
       `<dd class="items">${itemLinesHtml(values)}</dd>`;
   });
   return `<dl class="tip call-tip"><dt class="title">${esc(verify?.step || queueRowLabels(row).step || row.name)}</dt>` +
-    `<dd class="title">${state}</dd><dt class="section">Command</dt>` +
+    `<dd class="title">${state}</dd>` +
+    (row.merge_group ? `<dd class="caption">${esc(mergeGroupTip(row.merge_group))}</dd>` : "") +
+    '<dt class="section">Command</dt>' +
     fields.map(([label, value]) => cells(label, value)).join("") + lists.join("") + "</dl>";
 }
 // Use the same owner and step layout for all Running rows.
@@ -2591,7 +2697,7 @@ function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = "
   return `<span class="row-label"><span class="row-heading"><span class="name">${unit ? unitName(unit) : staffName(name)}${esc(nameSuffix)}</span></span>` +
     `<span class="owner">${owner ? staffName(owner) : esc(failureNote)}</span>` +
     (waitReason ? `<span class="wait-note" data-inline-wait-reason="">${esc(waitReason)}</span>` : "") +
-    (candidateReasons ? `<span class="wait-note" data-candidate-reasons="">${esc(candidateReasons)}</span>` : "") +
+    candidateReasons.split("\n").filter(Boolean).map(line => `<span class="wait-note" data-candidate-reasons="">${esc(line)}</span>`).join("") +
     (note ? `<span class="wait-note">${esc(note)}</span>` : "") + '</span>';
 }
 function rowMemory(tip, note = "") {
@@ -2854,7 +2960,7 @@ function pageTooltipHtml(key, data) {
     return callTooltipHtml(rowKey, rowKey.startsWith("wait:") && displayedQueue ? displayedQueue : data);
   }
   if (!key.startsWith("limit:")) {
-    const queueTip = key.startsWith("held:") || key.startsWith("wait:");
+    const queueTip = key === "queuehead" || key.startsWith("held:") || key.startsWith("wait:");
     return tooltipHtml(key, queueTip && displayedQueue ? displayedQueue : data);
   }
   return buildLimitTooltipHtml(key, data.build_limits);
@@ -3153,7 +3259,7 @@ function laneControl(value, setting, label) {
     ${pending ? 'aria-disabled="true"' : ""}>${text}</button>`;
   return `<span class="build-limit-control"${setting ? ` data-lane-key="${esc(setting.key)}" data-value="${value}"` : ""}>
     ${step(-1, "−", "Decrease", setting?.minimum != null && BigInt(value) <= BigInt(setting.minimum))}
-    <span class="build-limit-value" aria-label="${esc(label + " " + (value === "∞" ? "unlimited" : value))}">${value}</span>
+    <span class="build-limit-value" aria-label="${esc(label + " " + value)}">${value}</span>
     ${step(1, "+", "Increase", setting?.maximum != null && BigInt(value) >= BigInt(setting.maximum))}
   </span>`;
 }
@@ -3166,7 +3272,7 @@ function configuredLaneValue(cell, setting, saved) {
   return cell.parent_lane_closed ? 0 : saved?.value ?? setting?.value ?? cell.limit;
 }
 function laneValue(cell, setting, saved) {
-  return configuredLaneValue(cell, setting, saved) ?? (cell.policy === "no_limit" ? "∞" : "—");
+  return configuredLaneValue(cell, setting, saved) ?? "—";
 }
 function limitCell(cell, words, machine, label = words[machine] ?? machine, setting = null, saved = null, route = "") {
   const {used, other_used = 0, kept = 0, merge_above = [], waits = {}, note, show_marks = true} = cell;
@@ -3208,7 +3314,9 @@ function laneReading(limits, machine, identity) {
 }
 function gpuLimitCell(limits, machine) {
   if (machine === "aws") return limits.aws_hana_gpu ?? {};
-  if (machine === "natedev") return limits.repositories.find(row => row.name === "hana")?.natedev.gpu ?? {};
+  if (machine === "natedev") {
+    return limits.natedev_hana_gpu ?? limits.repositories.find(row => row.name === "hana")?.natedev.gpu ?? {};
+  }
   return {limit:0};
 }
 function limitTooltipRows(key, limits) {
@@ -3248,7 +3356,7 @@ function limitTooltipRows(key, limits) {
   const limit = configuredLaneValue(cell, setting, saved);
   const shared = sharesAwsGate(limits, machine, identity);
   const policyText = limit != null ? (used == null || shared ? limit : limitWords(words, "count", {used, limit}))
-    : cell.policy === "no_limit" ? words.no_limit : cell.policy === "configured" && !shared ? words.limit_set : "";
+    : cell.policy === "configured" && !shared ? words.limit_set : "";
   const count = machine === "mac" ? field("Places", limit == null || kept ? macClaimText(words, used ?? 0, kept) : "")
     : field("Run count", limit == null ? used || "" : "");
   const limitLabel = shared ? "Shared AWS gate limit" : machine === "aws" && identity === "hana" ? "CPU limit" : "Limit";
@@ -3307,8 +3415,13 @@ function renderBuildLimits(limits) {
         return `<td data-tip="${esc(`limit:${kind}:${key}:${row.name}`)}" data-lane-id="${esc(id)}">
           ${limitCell(cell, words, key, label, setting, saved, route)}</td>`;
       }).join("")}</tr>`;
+  const hanaGpu = {name:"hana GPU tests"};
+  const hasHana = limits.repositories.some(row => row.name === "hana");
+  const showGpu = hasHana || limits.natedev_hana_gpu || limits.aws_hana_gpu
+    || laneReading(limits, "natedev", hanaGpu.name).setting || laneReading(limits, "aws", hanaGpu.name).setting;
   const rows = limits.repositories.map(row => limitRow(row)
-    + (row.name === "hana" ? limitRow({name:"hana GPU tests"}, "gpu") : "")).join("");
+    + (row.name === "hana" ? limitRow(hanaGpu, "gpu") : "")).join("")
+    + (!hasHana && showGpu ? limitRow(hanaGpu, "gpu") : "");
   const legend = [["run", "legend_run"], ["kept", "legend_kept"], ["merge", "merge_above"]]
     .filter(([kind]) => rows.includes(`data-lane-mark="${kind}"`) || headings.includes(`lucide-${kind === "run" ? "loader-circle" : kind}"`)
       || kind === "kept" && headings.includes("build-limit-mark kept"));
@@ -3317,7 +3430,7 @@ function renderBuildLimits(limits) {
   const html = `<div class="build-limits-scroll"><table class="build-limits-table" aria-label="${esc(words.table)}">
     <thead><tr><th scope="col">${esc(words.repository)}</th>${headings}</tr></thead><tbody>${rows}</tbody></table></div>
     ${limitWaitBadge(limits.unplaced, "limit:unplaced")}
-    ${limits.history_unavailable ? `<p class="build-limit-note">${esc(words.not_available)}</p>` : ""}
+    ${limits.repositories_unavailable ? `<p class="build-limit-note">${esc(words.not_available)}</p>` : ""}
     <div class="build-limit-legend"><span>Lanes at one time · 0 is off</span>
       ${legend.map(([kind, word]) => `<span>${limitMarks(kind)}${esc(words[word])}</span>`).join("")}</div>`;
   if (lastBuildLimitsHtml === html) return;
@@ -3713,6 +3826,12 @@ new ResizeObserver(placeLimitLabels).observe($("gauges"));
 function rowAdd(name) {
   return `<button type="button" class="row-add" aria-label="New item for ${esc(name)}"><svg class="lucide lucide-plus" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg></button>`;
 }
+function mergeGroupButton(group) {
+  return `<button type="button" class="merge-group-icon" data-merge-group="${esc(group.id)}"
+    aria-haspopup="dialog" aria-controls="merge-group-dialog" aria-label="${esc(mergeGroupTip(group))}">
+    <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
+    <circle cx="18" cy="18" r="3"/><path d="M6 9v6m0-6c0 6 7 9 9 9"/></svg>${esc(group.changes)}</button>`;
+}
 function buildStepEvidence(key, data, row, cells, tooltip, limits) {
   const gib = bytes => recorded(bytes) ? bytes / GIB : null;
   const clip = (text, limit) => text.length <= limit ? text : [...text].slice(0, limit).join('');
@@ -3790,6 +3909,32 @@ function queueMessage(text, action = null, conflict = false) {
   if (cancelled) queueMessageTimer = setTimeout(() => queueMessage(""), queueAccess.highlight_seconds * 1000);
 }
 
+function queueWithOrder(reading, line) {
+  // A kept place can move (List 835): the line names the kept places in their new order.
+  const byRun = new Map((reading.held_places ?? []).map(row => [row.key, row]));
+  const keptMembers = line.kept ?? [];
+  const kept = (line.kept_runs ?? []).map((run, index) =>
+    byRun.has(run) ? {...byRun.get(run), ...(keptMembers[index] ? {move:keptMembers[index]} : {})} : null);
+  if (kept.length !== byRun.size || kept.includes(null)) return {...reading, queueReady:false};
+  const rows = new Map(reading.waiters.filter(row => row.move).map(row => [row.move.row_id, row]));
+  const ordered = [], held = [];
+  let position = 0;
+  const numberKept = count => {
+    while (held.length < count) held.push({...kept[held.length], position:++position});
+  };
+  for (const member of line.members) {
+    numberKept(member.kept_before ?? 0);
+    position++;
+    const row = rows.get(member.row_id);
+    if (row) ordered.push({...row, move:member, place:position});
+  }
+  if (ordered.length !== rows.size) return {...reading, queueReady:false};
+  numberKept(kept.length);
+  let index = 0;
+  return {...reading, move_revision:line.revision, move_line:line, held_places:held,
+    waiters:reading.waiters.map(row => row.move ? ordered[index++] : row)};
+}
+
 // The reading with each move the person made that the reading does not hold yet.
 function queueReading(d) {
   if (!d.move_line || !queueMoves.length) return d;
@@ -3830,6 +3975,8 @@ function showWalk(d) {
   const before = beginCapUpdate();
   displayedQueue = d;
   const focusedMove = document.activeElement?.dataset.moveId;
+  const focusedMerge = document.activeElement?.closest?.(".merge-group-icon");
+  const focusedMergeRow = document.activeElement === mergeGroupReturnRow?.element ? mergeGroupReturnRow : null;
   renderWalk({...d, queueControls:{
     canMove:Boolean(d.move_revision && d.queueReady !== false && queueAccess?.token),
     lifted:queueDrag?.row.move.row_id,
@@ -3838,6 +3985,120 @@ function showWalk(d) {
   showKillResults();
   fitLabels(before);
   if (focusedMove) $("walk").querySelector(`.queue-grip[data-move-id="${CSS.escape(focusedMove)}"]`)?.focus({preventScroll:true});
+  if (focusedMerge) focusMergeGroupQueue(focusedMerge.dataset.mergeGroup, focusedMerge.closest("tr").dataset.tip);
+  else if (focusedMergeRow) focusMergeGroupQueue(focusedMergeRow.id, focusedMergeRow.key);
+  if (openMergeGroup) refreshMergeGroup();
+}
+
+let openMergeGroup = null;
+let mergeGroupReturnRow = null;
+
+function mergeGroupIconFor(id, key) {
+  const buttons = [...$("walk").querySelectorAll(`[data-merge-group="${CSS.escape(id)}"]`)];
+  return buttons.find(button => button.closest("tr").dataset.tip === key) ?? buttons[0];
+}
+
+function focusMergeGroupQueue(id, key) {
+  const icon = mergeGroupIconFor(id, key);
+  const row = stepRow(key, displayedQueue);
+  const sameRow = row && (!row.merge_group || row.merge_group.id === id);
+  const element = sameRow ? $("walk").querySelector(`tr[data-tip="${CSS.escape(key)}"]`) : null;
+  mergeGroupReturnRow = !icon && element ? {element, id, key} : null;
+  (icon ?? element ?? $("walk-title")).focus({preventScroll:true});
+}
+
+function focusMergeMember(id) {
+  const link = $("merge-group-members").querySelector(`[data-merge-member="${CSS.escape(id)}"]`);
+  (link ?? $("merge-group-close")).focus({preventScroll:true});
+}
+
+function mergeMemberState(group, member, outcomes) {
+  const saved = {merged:"Merged", "sent-back":"Sent back", "needs-rebase":"Needs rebase",
+    "held-with-ancestor":"Held with an ancestor"};
+  const outcome = outcomes?.[member.row_id] ?? member.outcome;
+  if (outcome !== "pending") return ["", saved[outcome] ?? outcome];
+  if (outcomes) return ["pending", "Pending"];
+  if (member.active) return ["active", "In this test"];
+  if (bisectingGroup(group)) return ["pending", "Waits for the next round"];
+  return ["pending", "Pending"];
+}
+
+function renderMergeGroup(row, key, firstRunning, outcomes) {
+  const group = row.merge_group, labels = queueRowLabels(row);
+  const bisect = !outcomes && bisectingGroup(group);
+  const round = `Bisect round ${group.round}`;
+  $("merge-group-title").textContent = `Merge group: ${group.changes} ${group.changes === 1 ? "change" : "changes"}`;
+  $("merge-group-round").hidden = !bisect;
+  $("merge-group-round").textContent = bisect ? `${round}: this test has ${group.active} of ${group.changes} changes.` : "";
+  const name = labels.unit || labels.name;
+  const source = [name, labels.step].filter(Boolean).join(" · ");
+  const place = firstRunning ? ", the first running row" : "";
+  const context = [outcomes ? "The merge group finished." : group.waiting ? "The merge group waits to run."
+    : key.startsWith("wait:land-group:") ? "The merge group starts." : source + place + "."];
+  const rounds = group.rounds ?? [];
+  const firstFailed = rounds[0]?.round === 1 && rounds[0].purpose === "bisect" && rounds[0].result === "failed";
+  if (firstFailed) context.push(`Round 1 tested all ${group.changes} changes and failed.`);
+  const earlier = firstFailed ? rounds.slice(1) : rounds;
+  if (earlier.length) {
+    const results = earlier.map(run => `round ${run.round} ${run.result === "no verdict" ? "had no verdict" : run.result}`);
+    context.push(`Earlier tests: ${results.join(", ")}.`);
+  }
+  $("merge-group-context").textContent = context.join(" ");
+  const hint = "Click a change to open it. Esc goes back to the Builds page.";
+  $("merge-group-hint").textContent = outcomes ? hint : `Opened by the merge icon on the ${name} row (ringed). ${hint}`;
+  const body = $("merge-group-members");
+  const rows = group.members.map(member => {
+    const [state, label] = mergeMemberState(group, member, outcomes);
+    const number = member.item.split("/").at(-1);
+    const item = member.item_url
+      ? `<a href="${esc(member.item_url)}" target="_top" data-merge-item="${esc(member.item_key)}" data-merge-member="${esc(member.row_id ?? member.item_key)}">${esc(number)}</a>`
+      : esc(number || "—");
+    return `<tr><td>${item}</td><td>${esc(member.title)}</td><td data-state="${state}">${esc(label)}</td></tr>`;
+  }).join("");
+  if (rows !== openMergeGroup.rows) {
+    const focusedMember = document.activeElement?.dataset.mergeMember;
+    body.innerHTML = rows;
+    openMergeGroup.rows = rows;
+    if (focusedMember) focusMergeMember(focusedMember);
+  }
+}
+
+function placeMergeGroup(anchor) {
+  const bounds = anchor.getBoundingClientRect();
+  const maxLeft = innerWidth - mergeGroupDialog.offsetWidth - 12;
+  const maxTop = innerHeight - mergeGroupDialog.offsetHeight - 12;
+  mergeGroupDialog.style.left = `${Math.max(12, Math.min(maxLeft, bounds.right - mergeGroupDialog.offsetWidth - 4))}px`;
+  mergeGroupDialog.style.top = `${Math.max(12, Math.min(maxTop, bounds.bottom + 11))}px`;
+  mergeGroupDialog.style.setProperty("--merge-icon-offset", `${bounds.x}px ${bounds.y}px`);
+  mergeGroupDialog.style.setProperty("--merge-icon-size", `${bounds.width}px ${bounds.height}px`);
+}
+
+function refreshMergeGroup() {
+  const group = openMergeGroup;
+  if (!group) return;
+  const button = mergeGroupIconFor(group.id, group.key);
+  if (button) {
+    const tableRow = button.closest("tr"), key = tableRow.dataset.tip;
+    const row = stepRow(key, displayedQueue);
+    if (row?.merge_group) {
+      group.row = row;
+      group.key = key;
+      group.firstRunning = tableRow === tableRow.parentElement.firstElementChild && key.startsWith("row:");
+    }
+  }
+  group.outcomes = displayedQueue.finished_merge_groups?.[group.id] ?? group.outcomes;
+  if (group.row) renderMergeGroup(group.row, group.key, group.firstRunning, group.outcomes);
+  if (button) placeMergeGroup(button);
+  else mergeGroupDialog.style.removeProperty("--merge-icon-size");
+}
+
+function closeMergeGroup() {
+  if (!openMergeGroup) return;
+  const {id, key} = openMergeGroup;
+  openMergeGroup = null;
+  mergeGroupDialog.close();
+  window.studioCard?.release();
+  focusMergeGroupQueue(id, key);
 }
 
 function beginQueueDrag(id, pointer) {
@@ -3902,10 +4163,19 @@ function previewQueueMove(neighbor) {
   const from = items.indexOf(drag.row), to = items.indexOf(neighbor);
   items.splice(from, 1);
   items.splice(to, 0, drag.row);
-  drag.items = items;
-  drag.destination = to === 0 ? {kind:"QueueHeadDrop"}
-    : {kind:"QueueDrop", neighbor:neighbor.move.row_id, side:to < from ? "before" : "after"};
-  const preview = queueWithOrder(drag.reading, lineWithMove(drag.reading.move_line, drag.row.move.row_id, drag.destination));
+  const filteredKeyboardMove = drag.pointer === null && machineFilter !== "all";
+  const originalItems = filteredKeyboardMove ? queueItems(drag.reading) : null;
+  let preview = drag.reading;
+  if (originalItems &&
+      items.filter(queueRowMatches).indexOf(drag.row) === originalItems.filter(queueRowMatches).indexOf(drag.row)) {
+    drag.items = originalItems;
+    drag.destination = null;
+  } else {
+    drag.items = items;
+    drag.destination = to === 0 && !filteredKeyboardMove ? {kind:"QueueHeadDrop"}
+      : {kind:"QueueDrop", neighbor:neighbor.move.row_id, side:to < from ? "before" : "after"};
+    preview = queueWithOrder(drag.reading, lineWithMove(drag.reading.move_line, drag.row.move.row_id, drag.destination));
+  }
   const place = queuePlace(preview, drag.row.move.row_id);
   queueMessage(drag.pointer === null ? `Place ${place}` : "");
   showWalk(preview);
@@ -4012,6 +4282,43 @@ async function sendQueueMove(move, row, revision, request, drop) {
 }
 
 $("queue-action").addEventListener("click", () => queueAction?.run());
+
+const mergeGroupDialog = $("merge-group-dialog");
+$("walk").addEventListener("click", event => {
+  const button = event.target.closest(".merge-group-icon");
+  if (!button || openMergeGroup) return;
+  event.stopPropagation();
+  hideTip();
+  openMergeGroup = {id:button.dataset.mergeGroup, key:button.closest("tr").dataset.tip};
+  window.studioCard?.prepare();
+  // Set the title before the browser moves focus to the dialog.
+  refreshMergeGroup();
+  mergeGroupDialog.showModal();
+  placeMergeGroup(button);
+});
+$("merge-group-close").addEventListener("click", () => closeMergeGroup());
+mergeGroupDialog.addEventListener("cancel", event => {
+  event.preventDefault();
+  closeMergeGroup();
+});
+$("merge-group-members").addEventListener("click", event => {
+  const link = event.target.closest("tr")?.querySelector("[data-merge-item]");
+  if (!link || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  const host = window.studioCard;
+  if (!host) {
+    if (link.contains(event.target)) closeMergeGroup();
+    else link.click();
+    return;
+  }
+  event.preventDefault();
+  const group = openMergeGroup;
+  // Track the queue row while the item card is open.
+  mergeGroupDialog.close();
+  focusMergeGroupQueue(group.id, group.key);
+  host.open(link.dataset.mergeItem, {focus:closeMergeGroup});
+});
+window.addEventListener("resize", () => { if (openMergeGroup) requestAnimationFrame(refreshMergeGroup); });
+window.addEventListener("scroll", () => { if (openMergeGroup) refreshMergeGroup(); }, {passive:true});
 $("walk").addEventListener("pointerdown", event => {
   const button = event.target.closest(".queue-grip");
   if (event.button !== 0 || !button || queueDrag || !beginQueueDrag(button.dataset.moveId, event.pointerId)) return;
@@ -4076,7 +4383,7 @@ $("walk").addEventListener("keydown", event => {
   else if (queueDrag.pointer !== null) return;
   else if (event.key === " " || event.key === "Enter") finishQueueDrag(true);
   else {
-    const items = queueDrag.items;
+    const items = queueDrag.items.filter(queueRowMatches);
     previewQueueMove(items[items.indexOf(queueDrag.row) + (event.key === "ArrowUp" ? -1 : 1)]);
   }
 });
@@ -4486,11 +4793,10 @@ function showRunningDisplays() {
 }
 
 function renderWalk(d) {
-  const ordered = d.walk.filter(shownInRunningTable);
+  const ordered = d.walk.filter(row => (shownInRunningTable(row) || (row.merge_group && row.state !== "done")) && machineMatches(row.machine));
   const scale = d.total;
   const pct = (v) => `${v / scale * 100}%`;
   const tableRows = [];
-  const held = d.held_places || [];
   const {canMove, lifted, highlighted} = d.queueControls ?? {};
   const grip = row => {
     if (!canMove || !row.move || row.move.movable === false) return "";
@@ -4515,13 +4821,15 @@ function renderWalk(d) {
     ? step.split(" ").map(word => word.includes("-") ? `<span class="word">${esc(word)}</span>` : esc(word)).join(" ")
     : esc(step);
   const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", actionName = "", killRef = "",
-                 cpu = "—", look = {}) => {
+                 cpu = "—", look = {}, mergeGroup) => {
     const kept = className.startsWith("held"), waiting = kept || className.startsWith("wait");
     const hint = tip ? ` data-tip="${esc(tip)}" tabindex="0"` : "";
     const kill = (killRef ? ` data-kill-ref="${esc(killRef)}"` : "") +
       (!waiting && typeof pid === "number" ? ' title="Kill is not available for this run yet"' : "");
+    const step = `<span class="cell-text">${stepText(labels.step, waiting)}</span>`;
     tableRows.push(`<tr class="${className}"${hint}><td class="place"${look.stage ?? ""}>${esc(place)}</td><td class="done"${look.done ?? ""}>${esc(done)}</td>` +
-      `<td class="duration"${look.duration ?? ""}>${esc(duration || "—")}</td><th scope="row" class="step"${labels.command && tip ? ` data-tip="call:${esc(tip)}"` : ""}><span class="cell-text">${stepText(labels.step, waiting)}</span></th>` +
+      `<td class="duration"${look.duration ?? ""}>${esc(duration || "—")}</td><th scope="row" class="step"${labels.command && tip ? ` data-tip="call:${esc(tip)}"` : ""}>` +
+      (mergeGroup ? `<div class="merge-step">${step}${mergeGroupButton(mergeGroup)}</div>` : step) + "</th>" +
       target + (waiting ? "" : `<td class="vcpus">${typeof vcpus === "number" ? vcpus : "—"}</td>` +
         `<td class="cpu">${cpu}</td>`) +
       `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td>` +
@@ -4538,7 +4846,7 @@ function renderWalk(d) {
       ? `step ${r.next_step} of ${r.step_count}` : stageText(r);
     cells(stage, labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
       r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
-      cpuShareText(r.cpu_share), runningRowLook(r, d.read_at));
+      cpuShareText(r.cpu_share), runningRowLook(r, d.read_at), r.merge_group);
     const memoryNote = !recorded(r.used) ? unsampledState(r) : "";
     const trialWait = r.trial_wait?.text || "";
     const rowClass = r.kind === "cloud" ? " cloud-work" : trialWait ? " trial-wait" : "";
@@ -4551,21 +4859,19 @@ function renderWalk(d) {
   notices.innerHTML = bumpLines.map(({unit, detail}) =>
     `<div>${unit ? `Bump for ${unitName(unit)}` : "Bumps"} ${esc(detail)}</div>`).join("");
   notices.hidden = !bumpLines.length;
-  const waitingCount = d.waiters.length, heldCount = held.length;
-  if (waitingCount || heldCount) tableRows.push(`<tr class="queue-head">${columns("#", STEP_TABLE_HEADERS.waiting)}</tr>`);
-  const units = waitingCount || heldCount ? d.queued_priority_units || [] : [];
+  const queue = visibleQueueRows(d);
+  if (queue.length) tableRows.push(`<tr class="queue-head">${columns("#", STEP_TABLE_HEADERS.waiting)}</tr>`);
+  const units = queue.length ? d.queued_priority_units || [] : [];
   const title = d.move_revision ? "Waiting, in queue order"
     : !units.length ? "Queued, in order of submission"
     : units.length === 1 ? `Queued, ${units[0]} first, then in submission order`
     : `Queued, ${units.join(" followed by ")} and then in submission order`;
   const titleHtml = d.move_revision || !units.length ? esc(title) : units.length === 1 ? `Queued, ${roleName(units[0])} first, then in submission order`
     : `Queued, ${units.map(unit=>roleName(unit)).join(' followed by ')} and then in submission order`;
-  rows.push(`<div class="walk-chart-head queue-head"><span class="queue-title section-head" title="${esc(title)}" data-tip="queuehead"><span>${titleHtml}</span><span> (${waitingCount + heldCount})</span></span>${rowMemory("room")}</div>`);
+  rows.push(`<div class="walk-chart-head queue-head"><span class="queue-title section-head" title="${esc(title)}" data-tip="queuehead"><span>${titleHtml}</span><span> (${queue.length})</span></span>${rowMemory("room")}</div>`);
   const firstNumberedWaiter = d.waiters.find(isNumberedWaiter);
-  let localPosition = 0;
-  queueRows(d.waiters, held).forEach((w, i) => {
+  queue.forEach(({row:w, place}, i) => {
     if (w.kind === "held") {
-      localPosition = w.position;
       const unit = ownerText(w.unit);
       const state = w.move && (w.move.row_id === lifted ? " queue-lift"
         : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
@@ -4578,8 +4884,6 @@ function renderWalk(d) {
       rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:`${w.unit} kept place`})}${rowLabel(labels)}</div>`);
       return;
     }
-    if (isNumberedWaiter(w)) localPosition = w.place ?? localPosition + 1;
-    const place = w.kind === "cloud" ? "cloud" : w.place === 0 ? "—" : String(localPosition);
     const tip = `wait:${w.key}`;
     const state = w.move && (w.move.row_id === lifted ? " queue-lift"
       : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
@@ -4587,12 +4891,12 @@ function renderWalk(d) {
     const target = waitingTargetCell(w.targets?.length ? w.targets : w.machine ? [w.machine] : [],
       w.machine_waits?.length ? `machine:${tip}` : "", w.target_machine_kinds);
     const labels = queueRowLabels(w);
-    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
+    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name, "", "—", {}, w.merge_group);
     const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
-    const candidateReasons = w.candidate_reasons || "";
-    const reason = showReason && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
+    const candidateReasons = w.wait_lines?.join("\n") || w.candidate_reasons || "";
+    const reason = showReason && !w.wait_lines && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason, candidateReasons)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
@@ -4616,6 +4920,34 @@ function renderWalk(d) {
   renderTaken(shown);
   $("walk-tokens").innerHTML = tokenPoolRows(d.tokens).map(row => `<dt>${esc(row.label)}</dt><dd>${esc(row.value)}</dd>`).join('');
 }
+
+const machineFilterTargets = {
+  natedev: new Set(["natedev"]),
+  mac: new Set(["mac", "mac-linux"]),
+};
+let machineFilter = "all";
+function machineMatches(machine) {
+  if (machineFilter === "all") return true;
+  if (machineFilter === "cloud") return machineIconStyle(machine)?.symbol === "cloud";
+  return machineFilterTargets[machineFilter].has(machine);
+}
+
+function queueRowMatches(row) {
+  if (machineFilter === "natedev" && /(^| · )natedev: /.test(row.because ?? "")) return false;
+  const targets = row.targets?.length ? row.targets : [row.machine];
+  return targets.some(machineMatches);
+}
+
+function visibleQueueRows(reading) {
+  let position = 0;
+  return queueRows(reading.waiters, reading.held_places ?? []).flatMap(row => {
+    // Assign positions before the filter hides rows.
+    if (row.kind === "held") position = row.position;
+    else if (isNumberedWaiter(row)) position = row.place ?? position + 1;
+    const place = row.kind === "cloud" ? "cloud" : row.place === 0 ? "—" : String(position);
+    return queueRowMatches(row) ? [{row, place}] : [];
+  });
+}
 // The taken bar under the memory bar: the part inside the cap, then the part over it, past the dashed cap line.
 function renderTaken(shown) {
   const total = recorded(shown.ram.total_bytes) ? shown.ram.total_bytes : 0;
@@ -4631,32 +4963,6 @@ function renderTaken(shown) {
   $("tv-over").textContent = over ? overCap.text.split(" ")[0] : "";
   $("cap-line").hidden = !total || !capBytes;
   $("cap-line").style.left = `${pctOf(capBytes, total)}%`;
-}
-
-function queueWithOrder(reading, line) {
-  // A kept place can move (List 835): the line names the kept places in their new order.
-  const byRun = new Map((reading.held_places ?? []).map(row => [row.key, row]));
-  const keptMembers = line.kept ?? [];
-  const kept = (line.kept_runs ?? []).map((run, index) =>
-    byRun.has(run) ? {...byRun.get(run), ...(keptMembers[index] ? {move:keptMembers[index]} : {})} : null);
-  if (kept.length !== byRun.size || kept.includes(null)) return {...reading, queueReady:false};
-  const rows = new Map(reading.waiters.filter(row => row.move).map(row => [row.move.row_id, row]));
-  const ordered = [], held = [];
-  let position = 0;
-  const numberKept = count => {
-    while (held.length < count) held.push({...kept[held.length], position:++position});
-  };
-  for (const member of line.members) {
-    numberKept(member.kept_before ?? 0);
-    position++;
-    const row = rows.get(member.row_id);
-    if (row) ordered.push({...row, move:member, place:position});
-  }
-  if (ordered.length !== rows.size) return {...reading, queueReady:false};
-  numberKept(kept.length);
-  let index = 0;
-  return {...reading, move_revision:line.revision, move_line:line, held_places:held,
-    waiters:reading.waiters.map(row => row.move ? ordered[index++] : row)};
 }
 
 // Cloud waits and floor waits have no numbered place.
@@ -4708,6 +5014,18 @@ document.addEventListener('click', event => {
   dialog?.addEventListener('close', () => {
     if (!button.isConnected) document.querySelector(`tr[data-tip="${CSS.escape(key)}"] .row-add`)?.focus({preventScroll: true});
   }, {once: true});
+});
+
+$("machine-filter").addEventListener("click", event => {
+  const button = event.target.closest("[data-machine-filter]");
+  if (!button || (queueDrag && queueDrag.pointer !== null)) return;
+  if (queueDrag?.pointer === null) finishQueueDrag(false);
+  const selected = button.dataset.machineFilter;
+  machineFilter = machineFilter === selected ? "all" : selected;
+  for (const option of $("machine-filter").querySelectorAll("button")) {
+    option.setAttribute("aria-pressed", String(option.dataset.machineFilter === machineFilter));
+  }
+  if (displayedQueue) showWalk(displayedQueue);
 });
 
 
@@ -4788,7 +5106,16 @@ function fitWalkDetails(reading) {
   function textWidths(name) {
     const rows = name === "step" ? "tr:not(.wait)" : "tr";
     const widths = [...table.querySelectorAll(`${rows} > .${name}`)]
-      .map(cell => textWidthWithPadding(cell, cell.textContent));
+      .map(cell => {
+        const step = cell.querySelector(".merge-step");
+        return step ? textWidthWithPadding(cell, step.firstElementChild.textContent)
+          + step.lastElementChild.offsetWidth + parseFloat(getComputedStyle(step).columnGap)
+          : textWidthWithPadding(cell, cell.textContent);
+      });
+    if (name === "step") {
+      widths.push(...[...table.querySelectorAll("tr.wait .merge-step .merge-group-icon")]
+        .map(button => textWidthWithPadding(button.closest(".step"), "") + button.offsetWidth + 8));
+    }
     if (name === "duration") {
       widths.push(textWidthWithPadding(table.querySelector("th.duration"), STEP_TABLE_HEADERS.waiting));
     }
@@ -5144,6 +5471,12 @@ function moveCap(before) {
       cutCapLine(element, bounds, offset);
     }
     motion.animations.push(element.animate(frames, timing));
+    if (key === "table") {
+      const filter = $("machine-filter");
+      motion.animations.push(filter.animate([
+        {"--machine-motion-offset":`${offset}px`}, {"--machine-motion-offset":"0px"},
+      ], timing));
+    }
   }
   if (!motion.animations.length) return;
   capMotion = motion;
@@ -5213,9 +5546,43 @@ function fitWaitNotes() {
   notes.forEach((note, index) => note.style.setProperty("--note-room", rooms[index]));
 }
 
+function placeMachineFilter(before) {
+  const scroll = $("walk").parentElement;
+  const table = $("walk").querySelector(".walk-table");
+  if (!table) return;
+  const filter = $("machine-filter");
+  const head = filter.closest(".walk-head");
+  const bounds = scroll.getBoundingClientRect();
+  const right = bounds.left + scroll.clientWidth;
+  const gap = parseFloat(getComputedStyle(head).columnGap);
+  const width = filter.getBoundingClientRect().width;
+  const tokensWidth = head.querySelector(".walk-tokens").getBoundingClientRect().width;
+  const title = $("walk-title");
+  const column = table.querySelector("thead .machine").getBoundingClientRect();
+  const center = column.left + column.width / 2 + scroll.scrollLeft;
+  const tableLeft = table.getBoundingClientRect().left;
+  const motionOffset = (before?.get("table")?.bounds.left ?? tableLeft) - tableLeft;
+  const titleWidth = title.getBoundingClientRect().width;
+  const filterRight = Math.max(bounds.left + titleWidth + gap + width, center + width / 2 + Math.max(0, motionOffset));
+  head.classList.toggle("tokens-below", filterRight + gap > right - tokensWidth);
+
+  const start = title.getBoundingClientRect().right + gap;
+  filter.style.setProperty("--machine-filter-left", `${center - width / 2 - start}px`);
+  filter.style.setProperty("--machine-filter-room", `${Math.max(0, right - start - width)}px`);
+  filter.style.setProperty("--machine-scroll-left", `${scroll.scrollLeft}px`);
+}
+
+$("walk").parentElement.addEventListener("scroll", event => {
+  $("machine-filter").style.setProperty("--machine-scroll-left", `${event.currentTarget.scrollLeft}px`);
+}, {passive:true});
+
 function fitLabels(before = beginCapUpdate()) {
   const reading = (queueDrag && displayedQueue) || latest;
+  const scroll = $("walk").parentElement;
+  const scrollLeft = scroll.scrollLeft;
   fitWalkDetails(reading);
+  if (scroll.scrollLeft !== scrollLeft) scroll.scrollLeft = scrollLeft;
+  placeMachineFilter(before);
   if (reading) placeMemoryBars(reading);
   fitQueueEmphasis();
   fitWaitNotes();

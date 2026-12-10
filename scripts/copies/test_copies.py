@@ -1,16 +1,18 @@
 """Real-Git acceptance tests for the standing gate checkout contract."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -19,31 +21,37 @@ import time
 import unittest
 from typing import ClassVar, TextIO, cast, final, override
 from unittest import mock
+from zoneinfo import ZoneInfo
 
+from scripts.agents import detached_runs
 from scripts.buildlog import record, store
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
-from scripts.build_queue import admission_client, first_step, placement, queue_wait
+from scripts.build_hold.owning_session import NoOwningSession
+from scripts.build_queue import admission_client, admission_records as records, execution_identity, first_step, placement, queue_wait
+from scripts.build_queue import admission_wire as wire
 from scripts.build_queue.admission_wire import RunIdentity
-from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
+from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS, shell_function
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.test_remote_copies import expected_remote_lease_columns
 from scripts.accounts import accounts
-from scripts.lib import build_folders, conf, copy_record, nix_env, process_start, scratch, session_call, session_folder
-from scripts.lib.build_copies_test_support import private_copy_config
+from scripts.direct import recorder_state
+from scripts.lib import build_folders, conf, copy_record, git_files, nix_env, process_start, scratch, session_call, session_folder, folder_publication
+from scripts.lib.build_copies_test_support import fixture_live_build_root, private_copy_config
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint import folder_audit, tmp_sweep
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, write_config_fixture
 from textwrap import dedent
 from scripts.mac_test import floor_claims, offload
+from scripts.mac_test.claim_state import WHOLE_MAC
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.message import sessions
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.lib import finished_output, process_supervisor, removal_guard
-from scripts.production import nightly_run, staff
+from scripts.production import checkpoint_gate, delivery_store, merge_bisect, merge_checkpoint, nightly_run, production_doc, staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_worker
 from scripts.worktree import worktrees
 
@@ -78,6 +86,20 @@ class ImportTests(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class GateCommandEnvironmentTests(unittest.TestCase):
+    def test_command_assignments_keep_the_supervisor_socket_and_run(self) -> None:
+        prefix = ["env", "ADMISSION_SOCKET=/tmp/other.sock", "BUILDLOG_RUN=other", "BUILDLOG_PLACEMENT_FILE=other",
+                  "BUILDLOG_GATE_TARGETS=natedev", "FIXTURE=value"]
+        self.assertEqual(copies.gate_assignments(prefix), {"BUILDLOG_GATE_TARGETS": "natedev", "FIXTURE": "value"})
+
+    def test_command_home_selects_its_default_configuration(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            home = checkout / "home"
+            with copies.gate_target_environment({"HOME": str(home)}, checkout):
+                self.assertEqual(os.environ["CONF_DIR"], str(home / ".claude/config"))
 
 
 class DetachRunTests(unittest.TestCase):
@@ -123,10 +145,11 @@ class DetachRunTests(unittest.TestCase):
                 self.assertEqual("running attached" in errors, warned)
 
     def test_main_returns_the_detached_status_without_a_copy(self) -> None:
+        arguments = ["run", "--repo", ".", "--commit", "abc", "--item", "L2467", "--", "true"]
         with (mock.patch.object(copies, "detach_run", return_value=0) as detached,
               mock.patch.object(copies, "run_copy") as run_copy):
-            self.assertEqual(copies.main(["run", "--repo", ".", "--commit", "abc", "--", "true"]), 0)
-        detached.assert_called_once_with(["run", "--repo", ".", "--commit", "abc", "--", "true"])
+            self.assertEqual(copies.main(arguments), 0)
+        detached.assert_called_once_with(arguments)
         run_copy.assert_not_called()
 
 
@@ -770,7 +793,7 @@ class GoneUnitLockTests(unittest.TestCase):
         def mount_id(descriptor: int) -> str:
             return "bound repository" if os.path.samestat(identity, os.fstat(descriptor)) else read_mount(descriptor)
 
-        with (mock.patch.object(build_folders, "_linux_mount_points", return_value={Path("/"), bound}),
+        with (mock.patch.object(folder_publication, "linux_mount_points", return_value={Path("/"), bound}),
               mock.patch.object(removal_guard, "mount_id", side_effect=mount_id)):
             status, _, errors = self.remove(self.showrunner_session)
         self.assertNotEqual(status, 0)
@@ -970,7 +993,8 @@ class RunCopyTests(unittest.TestCase):
                 with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
                       mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("mac-linux",), ())),
                       mock.patch.object(copies, "_command_copy", return_value=command_copy())):
-                    result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--", *command])
+                    result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--item", "L2467",
+                                          "--", *command])
                 self.assertEqual(result, status)
                 run_gate.assert_called_once()
                 self.assertEqual(errors.getvalue(), "Gate cleanup failed. cannot release gate placement\n")
@@ -997,10 +1021,12 @@ class RunCopyTests(unittest.TestCase):
                     targets.append(gate_targets.names)
                     yield copies.AdmittedCommandCopy(tree, admitted)
 
+                override = "BUILDLOG_GATE_TARGETS=" + ",".join(requested)
                 with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
-                      mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(requested, ())),
+                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "aws"}),
                       mock.patch.object(copies, "_command_copy", side_effect=command_copy)):
-                    result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--", *command])
+                    result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--item", "L2467",
+                                          "env", override, "--", *command])
                 if placed is None:
                     self.assertEqual(targets, [])
                     self.assertIn("A gate outside the copy requires natedev or mac-linux", errors.getvalue())
@@ -1030,7 +1056,8 @@ class RunCopyTests(unittest.TestCase):
                  mock.patch.object(copies, "caller_owner", return_value="fixture"), \
                  mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("mac-linux",), ())), \
                  mock.patch.object(copies, "_command_copy", side_effect=command_copy):
-                result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", *options, "--", *run_command])
+                result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--item", "L2467",
+                                      *options, "--", *run_command])
             if refusal:
                 self.assertNotEqual(result, 0)
                 self.assertIn(refusal, errors.getvalue())
@@ -1080,6 +1107,22 @@ class TypeCheckVerbTests(unittest.TestCase):
         self.assertIs(merge, copies.NO_MERGE)
         self.assertEqual(args.owner, copies.fallback_owner("nightly"))
         self.notice().assert_not_called()
+
+    def test_the_queue_steps_name_the_nightly_owner(self) -> None:
+        # A timer job sets no owner variable; the queue refuses a step that does not say who started it.
+        named: list[records.QueueCaller | records.OwnerNotGiven] = []
+
+        def run_copy(*_: object) -> int:
+            named.append(records.request_owner(str(self.source)))
+            return 0
+
+        with (mock.patch.object(copies, "run_copy", side_effect=run_copy),
+              mock.patch.dict(os.environ, dict.fromkeys(records.OWNER_VARIABLES, "")),
+              mock.patch.object(records, "family_owner",
+                                return_value=records.OwnerNotGiven("systemd · claude-nightly.service"))):
+            self.assertEqual(self.type_check(), 0)
+            self.assertEqual(os.environ["CLAUDE_SESSION_NAME"], "")
+        self.assertEqual(named, [records.QueueCaller("", copies.fallback_owner("nightly"), "")])
 
     def test_a_red_result_sends_no_second_notice(self) -> None:
         with mock.patch.object(copies, "run_copy", return_value=1):
@@ -1146,8 +1189,103 @@ class LeaseMaker:
 
 
 class RemoteMirrorLeaseTests(unittest.TestCase):
+    def test_fixed_receiver_passes_a_hold_that_survives_its_parent(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        scratch_root = root / "scratch"
+        mirror = scratch_root / "repo"
+        mirror.mkdir(parents=True)
+        args = copies.CopyArguments(owner="alpha", repository="repo", session="new")
+        name = build_folders.PublicationName(scratch_root, mirror)
+        inherited: list[int] = []
+        receiver = cast(Callable[..., int], getattr(copies, "_receive_mirror"))
+
+        def transfer(command: list[str], descriptors: tuple[int, ...], environment: dict[str, str]) -> int:
+            self.assertEqual(command[0], sys.executable)
+            self.assertTrue(environment[floor_claims.MIRROR_LEASE_FDS])
+            checkout = int(command[4])
+            for descriptor in descriptors:
+                if descriptor != checkout:
+                    inherited.append(os.dup(descriptor))
+            return 0
+
+        with mock.patch.dict(os.environ, {"TMPDIR": str(root), copy_record.ROOT_ENV: str(scratch_root)}):
+            try:
+                with (mock.patch.object(build_folders, "is_fixed_build_folder", return_value=True),
+                      mock.patch.object(copies, "run_mirror_receiver", side_effect=transfer)):
+                    self.assertEqual(receiver(mirror, args, ["rsync", "--server", ".", str(mirror)]), 0)
+                with (self.assertRaises(build_folders.PublicationNameHeld),
+                      build_folders.hold_publication_names((name,), borrow=False)):
+                    self.fail("the transfer retained no prefix descriptor")
+            finally:
+                for descriptor in inherited:
+                    os.close(descriptor)
+            with build_folders.hold_publication_names((name,)):
+                self.assertTrue(mirror.is_dir())
+
+    def test_receiver_releases_lower_locks_before_retrying_the_recovery_group(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        scratch_root = root / "scratch"
+        mirror = scratch_root / "repo"
+        mirror.mkdir(parents=True)
+        authority = floor_claims.removal_authority_path(mirror)
+        args = copies.CopyArguments(owner="alpha", repository="repo", session="new")
+        name = build_folders.PublicationName(scratch_root, mirror)
+        receiver = cast(Callable[..., int], getattr(copies, "_receive_mirror"))
+        events: list[str] = []
+
+        @contextmanager
+        def group(_path: Path, mode: build_folders.MacMirrorHold, **_: object) -> Generator[int]:
+            events.append(mode.name)
+            if mode is build_folders.MacMirrorHold.UPGRADE:
+                with build_folders.hold_publication_names((name,), borrow=False):
+                    self.assertEqual(events[-2:], ["SHARED", "UPGRADE"])
+            yield 0
+
+        @contextmanager
+        def legacy(*_args: object, **_kwargs: object) -> Generator[None]:
+            events.append("legacy")
+            _ = authority.write_text("{}\n")
+            try:
+                yield
+            finally:
+                events.append("release")
+
+        with (mock.patch.dict(os.environ, {"TMPDIR": str(root), copy_record.ROOT_ENV: str(scratch_root)}),
+              mock.patch.object(build_folders, "mac_mirror_hold", group),
+              mock.patch.object(copies, "local_mirror_lease", legacy),
+              mock.patch.object(build_folders, "is_fixed_build_folder", return_value=True),
+              mock.patch.object(copies, "run_mirror_receiver", return_value=0)):
+            self.assertEqual(receiver(mirror, args, ["true"]), 0)
+        self.assertEqual(events, ["SHARED", "legacy", "release", "SHARED", "UPGRADE", "legacy", "release"])
+
+    def test_mirror_removal_reserves_the_stage_before_the_legacy_lock(self) -> None:
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = temp / "scratch"
+        mirror = root / "repo"
+        mirror.mkdir(parents=True)
+        stage = root / ".removing-1-0123456789abcdef"
+        with (mock.patch.dict(os.environ, {"TMPDIR": str(temp), copy_record.ROOT_ENV: str(root)}),
+              mock.patch.object(build_folders, "removal_stage_path", return_value=stage),
+              mock.patch.object(copies, "_open_checked_mirror_lock") as legacy):
+            names = copies.mirror_publication_names(mirror, stage)
+            self.assertEqual(len(names), 1)
+            hold = build_folders.hold_publication_names
+
+            @contextmanager
+            def independent_hold(changes: Collection[build_folders.PublicationName], *,
+                                 extend: bool = False) -> Generator[build_folders.PublicationHold]:
+                with hold(changes, extend=extend, borrow=False) as acquired:
+                    yield acquired
+
+            with (hold(names), mock.patch.object(build_folders, "hold_publication_names", independent_hold),
+                  self.assertRaises(build_folders.PublicationNameHeld)):
+                _ = copies.remove_leased_mirror(mirror, copies.CopyArguments(owner="alpha", repository="repo"))
+        legacy.assert_not_called()
+        self.assertTrue(mirror.is_dir())
+
     def test_receive_recreates_the_mirror_and_clears_intent_in_the_checked_parent(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _ = fixture_live_build_root(self, root)
         parent = root / "mirror-parent"
         mirror = parent / "repo"
         mirror.mkdir(parents=True)
@@ -1179,6 +1317,7 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
 
     def test_task_mirror_removal_uses_the_parent_held_during_the_owner_read(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _ = fixture_live_build_root(self, root)
         parent = root / "scratch"
         mirror = parent / "repo"
         mirror.mkdir(parents=True)
@@ -1368,6 +1507,149 @@ class StandingTests(unittest.TestCase):
     published: str = ""
     owner_id: str = ""
 
+    def test_copy_step_passes_its_checkout_hold_from_before_the_maker_lease(self) -> None:
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+
+        maker = build_folders.build_folder_creation
+        launcher = build_folders.run_build_command
+        held: dict[Path, tuple[int, ...]] = {}
+        launched: list[Path] = []
+
+        def check_maker(path: Path, **options: object) -> AbstractContextManager[tuple[int, ...]]:
+            require_prefix_before_legacy(path)
+            held[path] = build_folders.held_publication_descriptors()
+            return maker(path, publish_lease=options.get("publish_lease", False) is True)
+
+        def check_launch(command: Sequence[str], *, path: Path, environment: Mapping[str, str],
+                         pass_fds: Sequence[int], publication: build_folders.PublicationHold) -> int:
+            require_prefix_before_legacy(path)
+            self.assertTrue(publication.descriptors)
+            self.assertTrue(set(publication.descriptors).issubset(held[path]))
+            launched.append(path)
+            return launcher(command, path=path, environment=environment, pass_fds=pass_fds,
+                            publication=publication)
+
+        args = copies.CopyArguments()
+        args.tree = self.git(self.source, "rev-parse", "HEAD^{tree}")
+        args.command = ["sh", "-c", "exit 0"]
+        with (mock.patch.object(build_folders, "build_folder_creation", check_maker),
+              mock.patch.object(build_folders, "run_build_command", check_launch)):
+            self.assertEqual(copies.run_copy_step(self.source, args), 0)
+        self.assertEqual(len(launched), 1)
+
+    def test_run_reserves_the_command_names_before_the_maker_lease(self) -> None:
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+
+        snapshot_root = self.base / "scratch"
+        snapshot_root.mkdir(exist_ok=True)
+        explicit_target = self.base / "build/other/main"
+        maker = build_folders.build_folder_creation
+        held: dict[Path, tuple[int, ...]] = {}
+        launched: list[Path] = []
+        published: list[Path] = []
+
+        def check_maker(path: Path, **options: object) -> AbstractContextManager[tuple[int, ...]]:
+            if path.parent in (snapshot_root, self.gates, build_folders.build_root()):
+                require_prefix_before_legacy(path)
+                held[path] = build_folders.held_publication_descriptors()
+            return maker(path, publish_lease=options.get("publish_lease", False) is True)
+
+        def inspect_child(arguments: Sequence[str], *, cwd: Path, pass_fds: tuple[int, ...],
+                          env: dict[str, str], text: bool) -> object:
+            self.assertTrue(text)
+            paths = copies.command_write_paths(cwd, env)
+            if cwd.parent == self.gates:
+                self.assertEqual(arguments[-1], str(explicit_target))
+                with build_folders.independent_publications():
+                    with build_folders.hold_path_changes((explicit_target,)):
+                        pass
+            names = build_folders.path_change_names(paths)
+            with build_folders.independent_publications(), self.assertRaises(build_folders.PublicationNameHeld):
+                with build_folders.hold_publication_names((), shared=names):
+                    pass
+            allocated = cwd.parent if "COPIES_STEP_OUTPUT" in env else cwd
+            self.assertTrue(set(held[allocated]).intersection(pass_fds))
+            self.assertTrue(set(build_folders.command_publication_hold(paths).descriptors).issubset(pass_fds))
+            launched.append(allocated)
+            return object()
+
+        def wait(start: Callable[[], subprocess.Popen[str]]) -> int:
+            with mock.patch.object(subprocess, "Popen", side_effect=inspect_child):
+                _ = start()
+            return 0
+
+        def check_publish(tree: Path, *_values: object, **_options: object) -> None:
+            require_prefix_before_legacy(tree)
+            published.append(tree)
+
+        with (mock.patch.object(build_folders, "inherited_temporary_parent", return_value=snapshot_root),
+              mock.patch.object(build_folders, "build_folder_creation", check_maker),
+              mock.patch.object(copies, "wait_command_child", wait), mock.patch.object(copies, "publish_files", check_publish)):
+            args = copies.CopyArguments(repo=str(self.source), item="L2467")
+            policy = copies.CommittedSource(self.head)
+            self.assertEqual(copies.run_copy(args, ("true", "--target-dir", str(explicit_target)), policy, copies.NO_MERGE), 0)
+            args.publish = ["target/result"]
+            self.assertEqual(copies.run_copy(args, ("bash", "verify.sh", "check"), policy, copies.NO_MERGE), 0)
+        self.assertEqual(len(launched), 2)
+        self.assertEqual(published, [launched[0], launched[1] / "source"])
+
+    def test_requested_source_puts_the_snapshot_in_the_build_root(self) -> None:
+        with copies.requested_source(self.source, copies.CommittedSource(self.head), copies.NO_MERGE) as snapshot:
+            self.assertEqual(snapshot.parent.parent, build_folders.build_root())
+            self.assertFalse(snapshot.is_relative_to(build_folders.inherited_temporary_parent()))
+
+    def test_scratch_recorder_clones_a_snapshot_with_an_inherited_hold(self) -> None:
+        scratch_root = self.base / "scratch"
+        scratch_root.mkdir(exist_ok=True)
+        with mock.patch.object(build_folders, "inherited_temporary_parent", return_value=scratch_root):
+            with copies.requested_source(self.source, copies.CommittedSource(self.head), copies.NO_MERGE,
+                                         command_use=build_folders.AllocateCommandFolder()) as snapshot:
+                command = [sys.executable, str(Path(copies.__file__).resolve()), "hold", "--scratch", "--repo",
+                           str(snapshot), "--tree", self.git(snapshot, "rev-parse", "HEAD^{tree}"), "--", "true"]
+                environment = {**os.environ, "COPIES_STEP_SOURCE": str(snapshot), "COPIES_STEP_POOL": str(self.source)}
+                result = copies.launch_command(command, cwd=snapshot, pass_fds=(), env=environment, text=True)
+                self.assertEqual(result.returncode, 0)
+
+    def test_copy_retries_its_own_busy_name_on_a_case_insensitive_volume(self) -> None:
+        _ = staff.rename(staff.StaffId(self.owner_id), "MixedCase")
+        first = self.gates.parent / "MixedCase" / "1"
+        with (mock.patch.object(folder_publication, "publication_case_sensitive", return_value=False),
+              build_folders.independent_publications(), build_folders.hold_path_changes((first,)),
+              build_folders.independent_publications()):
+            with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+                self.assertEqual(tree, first.with_name("2"))
+
+    def test_run_reports_a_command_publication_refusal_without_a_traceback(self) -> None:
+        output = self.base / "output-link"
+        output.symlink_to(self.source, target_is_directory=True)
+        result = self.run_cli(command=("true", "--target-dir", str(output)))
+        self.assertEqual(result.returncode, copies.COPY_ERROR_STATUS, result.stderr)
+        self.assertEqual(result.stderr, f"copies: {output}: the Cargo output path uses a symbolic link\n")
+
+    def test_clone_holds_its_destination_before_the_build_use_lock(self) -> None:
+        root = copy_record.root()
+        root.mkdir(parents=True, exist_ok=True)
+        destination = root / "planned"
+        probe = build_folders.path_change_names((destination,))
+        self.assertEqual(len(probe), 1)
+        real_use = cast(Callable[..., AbstractContextManager[None]], getattr(copies, "_build_folder_use"))
+        observed: list[Path] = []
+
+        @contextmanager
+        def checked_use(*paths: Path) -> Generator[None]:
+            self.assertEqual(paths[-1], destination)
+            with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                    probe, borrow=False):
+                self.fail("the destination was available")
+            observed.append(destination)
+            with real_use(*paths):
+                yield
+
+        with (mock.patch.object(scratch, "target", return_value=destination),
+              mock.patch.object(copies, "_build_folder_use", checked_use)):
+            self.assertEqual(copies.clone(self.source, "gate:publication"), destination)
+        self.assertEqual(observed, [destination])
+
     @classmethod
     @override
     def setUpClass(cls) -> None:
@@ -1489,11 +1771,12 @@ source_check_seconds=1
         # The test's gates lease their own Cargo cache.
         environment = {key: value for key, value in os.environ.items()
                        if not key.startswith(("GIT_", "COPIES_STEP_")) and key not in (
-                           "UNIT_RUN_DIR", "CARGO_BUILD_BUILD_DIR", "CARGO_TARGET_DIR", "COPIES_RUN_PID",
+                           "UNIT_RUN_DIR", "UNIT_DETACHED_RECORD", "CARGO_BUILD_BUILD_DIR", "CARGO_TARGET_DIR", "COPIES_RUN_PID",
                            "BASH_ENV", admission_client.RESERVED_STEP_ENV)}
         environment.update({
             **self.copy_environment,
             "HOME": str(home),
+            "HISTORY_DIR": str(self.base / "history"),
             "USER_ZONE": "UTC",
             "GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "Gate Tests",
             "GIT_AUTHOR_EMAIL": "gate-tests@example.invalid", "GIT_COMMITTER_NAME": "Gate Tests",
@@ -1531,13 +1814,510 @@ source_check_seconds=1
         return subprocess.run(["git", "-C", str(path), *arguments], capture_output=True,
                               text=True, check=True, timeout=10).stdout.strip()
 
+    def test_live_capture_keeps_shared_git_state_for_independent_trials(self) -> None:
+        linked = self.base / "linked"
+        _ = self.git(self.source, "worktree", "add", "-qb", "linked", str(linked))
+        checkout = git_files.at(linked)
+        tracked = linked / "tracked.txt"
+        _ = tracked.write_text("staged change\n")
+        _ = self.git(linked, "add", "tracked.txt")
+        staged_blob = self.git(linked, "rev-parse", ":tracked.txt")
+        _ = tracked.write_text("unstaged change\n")
+        _ = (linked / "new.txt").write_text("untracked file\n")
+        _ = (linked / "ignored.txt").write_text("ignored file\n")
+        _ = (linked / "plan.md").write_text("plan file\n")
+        record = linked / "staff.json"
+        _ = record.write_text("live staff record\n")
+        with copies.live_worktree_capture() as capture:
+            checkouts = capture.save_checkouts({self.source, linked}, {linked / "plan.md"}, record)
+            mounts = {mount.live: mount.stored for mount in checkouts.mounts}
+            self.assertEqual(set(mounts), {self.source, linked, checkout.common_dir})
+            self.assertEqual(len(checkouts.objects), 1)
+            with copies.live_worktree_capture() as other:
+                self.assertNotEqual(capture.root, other.root)
+                self.assertGreaterEqual(build_folders.build_folder_lock_fd(capture.root), 0)
+            original = tracked.read_bytes()
+            _ = tracked.write_text("new live change\n")
+            blob = checkout.common_dir / "objects" / staged_blob[:2] / staged_blob[2:]
+            blob.unlink()
+            _ = self.git(self.source, "branch", "added-after-capture")
+            for name in ("python", "rust"):
+                with self.subTest(trial=name):
+                    trial = capture.root / name
+                    capture.copy_trial_mounts(trial, checkouts)
+                    tree = trial / mounts[linked]
+                    common = trial / mounts[checkout.common_dir]
+                    registration = common / checkout.git_dir.relative_to(checkout.common_dir)
+                    self.assertEqual((tree / ".git").read_bytes(), (linked / ".git").read_bytes())
+                    self.assertEqual((tree / "tracked.txt").read_bytes(), original)
+                    self.assertEqual((tree / "new.txt").read_text(), "untracked file\n")
+                    self.assertEqual((tree / "plan.md").read_text(), "plan file\n")
+                    self.assertFalse((tree / "ignored.txt").exists())
+                    self.assertFalse((tree / record.name).exists())
+                    self.assertEqual(self.git(tree, "--git-dir", str(registration), "--work-tree", str(tree),
+                                              "show", ":tracked.txt"), "staged change")
+                    self.assertEqual(self.git(tree, "--git-dir", str(registration), "branch", "--list",
+                                              "added-after-capture"), "")
+                    _ = (tree / "tracked.txt").write_text(f"{name} result\n")
+        self.assertFalse(capture.root.exists())
+        self.assertEqual(tracked.read_text(), "new live change\n")
+
+    def test_live_capture_skips_a_registration_that_vanishes_during_copy(self) -> None:
+        for stage in ("after enumeration", "before metadata read"):
+            with self.subTest(stage=stage):
+                self._check_vanished_registration(stage)
+
+    def _check_vanished_registration(self, stage: str) -> None:
+        linked = self.base / stage.replace(" ", "-")
+        _ = self.git(self.source, "worktree", "add", "-q", "--detach", str(linked))
+        checkout = git_files.at(linked)
+        registration = checkout.git_dir
+        scan = os.scandir
+        copy_stat = shutil.copystat
+
+        @contextmanager
+        def scan_during_copy(path: str | os.PathLike[str] | int | None = None) -> Generator[Iterator[os.DirEntry[str]]]:
+            directory = Path(path) if isinstance(path, (str, os.PathLike)) else None
+            with scan(path) as entries:
+                if directory == registration and stage == "after enumeration":
+                    listed = list(entries)
+                    shutil.rmtree(registration)
+                    yield iter(listed)
+                else:
+                    yield entries
+
+        def copy_stat_after_removal(source: str | os.PathLike[str], target: str | os.PathLike[str], *,
+                                    follow_symlinks: bool = True) -> None:
+            if Path(source) == registration and stage == "before metadata read":
+                self.assertTrue((Path(target) / "HEAD").is_file())
+                shutil.rmtree(registration)
+            copy_stat(source, target, follow_symlinks=follow_symlinks)
+
+        with (copies.live_worktree_capture() as capture,
+              mock.patch.object(os, "scandir", new=scan_during_copy),
+              mock.patch.object(shutil, "copystat", new=copy_stat_after_removal)):
+            checkouts = capture.save_checkouts({self.source}, set(), self.base / "staff.json")
+            mounts = {mount.live: mount.stored for mount in checkouts.mounts}
+            saved = capture.root / "before" / mounts[checkout.common_dir]
+            self.assertFalse(registration.exists())
+            self.assertFalse((saved / registration.relative_to(checkout.common_dir)).exists())
+
+    def test_live_capture_accepts_a_vanished_worktrees_directory(self) -> None:
+        for stage in ("before common enumeration", "at enumeration", "before metadata read"):
+            with self.subTest(stage=stage):
+                self._check_vanished_worktrees_directory(stage)
+
+    def _check_vanished_worktrees_directory(self, stage: str) -> None:
+        linked = self.base / "linked"
+        _ = self.git(self.source, "worktree", "add", "-q", "--detach", str(linked))
+        common = git_files.at(linked).common_dir
+        registrations = common / "worktrees"
+        scan = os.scandir
+        copy_stat = shutil.copystat
+
+        def scan_during_capture(
+            path: str | os.PathLike[str] | int | None = None,
+        ) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+            directory = Path(path) if isinstance(path, (str, os.PathLike)) else None
+            if ((stage == "before common enumeration" and directory == common)
+                    or (stage == "at enumeration" and directory == registrations)):
+                _ = self.git(self.source, "worktree", "remove", str(linked))
+            return scan(path)
+
+        def copy_stat_after_removal(source: str | os.PathLike[str], target: str | os.PathLike[str], *,
+                                    follow_symlinks: bool = True) -> None:
+            if Path(source) == registrations and stage == "before metadata read":
+                self.assertTrue((Path(target) / linked.name / "HEAD").is_file())
+                _ = self.git(self.source, "worktree", "remove", str(linked))
+            copy_stat(source, target, follow_symlinks=follow_symlinks)
+
+        with (copies.live_worktree_capture() as capture,
+              mock.patch.object(os, "scandir", new=scan_during_capture),
+              mock.patch.object(shutil, "copystat", new=copy_stat_after_removal)):
+            checkouts = capture.save_checkouts({self.source}, set(), self.base / "staff.json")
+            mounts = {mount.live: mount.stored for mount in checkouts.mounts}
+            saved = capture.root / "before" / mounts[common]
+            self.assertFalse(registrations.exists())
+            self.assertFalse((saved / registrations.name).exists())
+            self.assertEqual((saved / "HEAD").read_bytes(), (common / "HEAD").read_bytes())
+
+    def test_live_capture_propagates_a_registration_copy_error(self) -> None:
+        linked = self.base / "linked"
+        _ = self.git(self.source, "worktree", "add", "-q", "--detach", str(linked))
+        registration = git_files.at(linked).git_dir
+        scan = os.scandir
+
+        def scan_with_error(
+            path: str | os.PathLike[str] | int | None = None,
+        ) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+            if isinstance(path, (str, os.PathLike)) and Path(path) == registration:
+                raise PermissionError(f"{registration}: cannot read")
+            return scan(path)
+
+        with (copies.live_worktree_capture() as capture,
+              mock.patch.object(os, "scandir", new=scan_with_error),
+              self.assertRaisesRegex(shutil.Error, re.escape(f"{registration}: cannot read"))):
+            _ = capture.save_checkouts({linked}, set(), self.base / "staff.json")
+
+    def test_live_capture_skips_the_first_registration_if_it_vanishes(self) -> None:
+        common = git_files.at(self.source).common_dir
+        registrations = common / "worktrees"
+        linked = self.base / "linked"
+        registration = registrations / linked.name
+        scan = os.scandir
+        self.assertFalse(registrations.exists())
+
+        @contextmanager
+        def scan_during_capture(path: str | os.PathLike[str] | int | None = None) -> Generator[Iterator[os.DirEntry[str]]]:
+            directory = Path(path) if isinstance(path, (str, os.PathLike)) else None
+            if directory == common:
+                _ = self.git(self.source, "worktree", "add", "-q", "--detach", str(linked))
+            with scan(path) as entries:
+                if directory == registration:
+                    listed = list(entries)
+                    _ = self.git(self.source, "worktree", "remove", str(linked))
+                    yield iter(listed)
+                else:
+                    yield entries
+
+        with (copies.live_worktree_capture() as capture,
+              mock.patch.object(os, "scandir", new=scan_during_capture)):
+            checkouts = capture.save_checkouts({self.source}, set(), self.base / "staff.json")
+            mounts = {mount.live: mount.stored for mount in checkouts.mounts}
+            saved = capture.root / "before" / mounts[common]
+            self.assertFalse(registrations.exists())
+            self.assertFalse((saved / registrations.name).exists())
+            self.assertEqual((saved / "HEAD").read_bytes(), (common / "HEAD").read_bytes())
+
+    def test_live_capture_skips_a_ref_when_its_parent_becomes_a_file(self) -> None:
+        _ = self.git(self.source, "branch", "topic/old")
+        common = git_files.at(self.source).common_dir
+        topic = common / "refs" / "heads" / "topic"
+        scan = os.scandir
+
+        @contextmanager
+        def scan_during_capture(path: str | os.PathLike[str] | int | None = None) -> Generator[Iterator[os.DirEntry[str]]]:
+            directory = Path(path) if isinstance(path, (str, os.PathLike)) else None
+            with scan(path) as entries:
+                if directory == topic:
+                    listed = list(entries)
+                    _ = self.git(self.source, "branch", "-D", "topic/old")
+                    _ = self.git(self.source, "branch", "topic")
+                    yield iter(listed)
+                else:
+                    yield entries
+
+        with (copies.live_worktree_capture() as capture,
+              mock.patch.object(os, "scandir", new=scan_during_capture)):
+            checkouts = capture.save_checkouts({self.source}, set(), self.base / "staff.json")
+            mounts = {mount.live: mount.stored for mount in checkouts.mounts}
+            saved = capture.root / "before" / mounts[common]
+            self.assertTrue(topic.is_file())
+            self.assertFalse((saved / topic.relative_to(common) / "old").exists())
+            self.assertEqual((saved / "HEAD").read_bytes(), (common / "HEAD").read_bytes())
+
+    def test_live_capture_releases_its_lease_on_term(self) -> None:
+        with self.assertRaises(copies.RunTerminated), copies.term_ends_run(), copies.live_worktree_capture() as capture:
+            self.assertTrue(capture.root.is_dir())
+            signal.raise_signal(signal.SIGTERM)
+        self.assertFalse(capture.root.exists())
+        with copies.live_worktree_capture() as next_capture:
+            self.assertEqual(next_capture.root, capture.root)
+
     def cli(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return invoke_cli(copies, lambda: copies.main(list(arguments)), list(arguments),
                           dict(os.environ), self.base)
 
     def run_cli(self, *options: str, command: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
         return self.cli("run", "--repo", str(self.source),
-                        "--commit", "HEAD", *options, "--", *(command or ("true",)))
+                        "--commit", "HEAD", "--item", "L2467", *options, "--", *(command or ("true",)))
+
+    def _open_item_phase(self) -> Path:
+        run = self.base / "unit-run"
+        run.mkdir()
+        _ = (run / recorder_state.STATE_FILENAME).write_text(json.dumps({
+            recorder_state.OPEN_PHASES_KEY: [{"id": "l2469p7", "status": "active"}],
+        }))
+        _ = staff.set_run(staff.StaffId(self.owner_id), staff.OpenRun(run))
+        return run
+
+    def _submit_item_fixture(self, *options: str, inherited: records.ItemRecord | None = None
+                             ) -> tuple[subprocess.CompletedProcess[str], str]:
+        saved = self.base / "submitted-item"
+        environment = (copies.item_environment(inherited) if inherited is not None else
+                       {admission_client.ITEM_ENV: "", admission_client.ITEM_SOURCE_ENV: ""})
+        with mock.patch.dict(os.environ, environment):
+            result = self.cli("run", "--repo", str(self.source), "--commit", self.head, *options,
+                              "--", "sh", "-c", 'printf "%s %s" "$BUILDLOG_ITEM" "$BUILDLOG_ITEM_SOURCE" > "$1"',
+                              "save-item", str(saved))
+        return result, saved.read_text() if saved.exists() else ""
+
+    def test_run_uses_the_submitted_item_before_the_delivery_and_phase_items(self) -> None:
+        _ = self._open_item_phase()
+        self._save_delivery_item()
+        result, item = self._submit_item_fixture("--merge", self.published, "--item", "L2467")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(item, "L2467 SUBMITTED")
+
+    def test_run_uses_the_delivery_item_before_the_phase_item(self) -> None:
+        _ = self._open_item_phase()
+        self._save_delivery_item()
+        result, item = self._submit_item_fixture("--merge", self.published)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(item, "L2468 DELIVERY_RECORD")
+
+    def _save_delivery_item(self, source: str = "", merged: str = "") -> None:
+        delivery_store.save(delivery_store.DeliveryRecord(source or self.head, "L2468",
+            delivery_store.DeliveryKind.MERGE, merged or self.published, "main", (), (), None, "2026-12-09T00:00:00Z"))
+
+    def _set_standing_items(self, **items: str) -> None:
+        path = Path(self.copy_environment["CONF_DIR"]) / "build_admission.conf"
+        with path.open("a") as config:
+            for job, item in items.items():
+                _ = config.write(f"\nitem.standing.{job}={item}\n")
+
+    def test_run_uses_the_open_phase_item(self) -> None:
+        _ = self._open_item_phase()
+        result, item = self._submit_item_fixture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(item, "L2469 PHASE")
+
+    def test_run_uses_the_standing_item_without_a_delivery_or_phase_item(self) -> None:
+        self._set_standing_items(maintenance="L2470")
+        result, item = self._submit_item_fixture("--owner", "maintenance")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(item, "L2470 STANDING")
+
+    def test_run_refuses_an_invalid_standing_item_before_creating_a_copy(self) -> None:
+        self._set_standing_items(nightly="L2470", main_repair="L2471", maintenance="invalid")
+        with mock.patch.object(first_step, "admitted_run") as admit:
+            result, item = self._submit_item_fixture("--owner", "maintenance")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--item", result.stderr)
+        self.assertEqual(item, "")
+        self.assertFalse(self.gates.exists())
+        admit.assert_not_called()
+
+    def test_missing_item_switch_needs_all_three_standing_keys(self) -> None:
+        self._set_standing_items(nightly="L2470", maintenance="L2471")
+        result, item = self._submit_item_fixture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(item, "MISSING MISSING")
+        self.assertEqual(result.stderr.splitlines(),
+                         ["List item key item.standing.main_repair is unset. The job will run with MISSING."])
+
+        self._set_standing_items(main_repair="L2472")
+        with mock.patch.object(copies, "_command_copy") as admit:
+            result, _ = self._submit_item_fixture()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--item", result.stderr)
+        self.assertNotIn("will run", result.stderr)
+        admit.assert_not_called()
+
+    def test_nightly_type_check_uses_its_standing_item_when_main_matches_a_delivery(self) -> None:
+        self.write_config({**self.settings, "owner.nightly": "nightly"})
+        self._save_delivery_item()
+        observed: list[records.ItemRecord | None] = []
+
+        @contextmanager
+        def admit(*_args: object, **_options: object) -> Generator[copies.DirectCommandCopy]:
+            observed.append(records.ItemRecord.from_source(os.environ[admission_client.ITEM_ENV],
+                                                           os.environ[admission_client.ITEM_SOURCE_ENV]))
+            yield copies.DirectCommandCopy(self.source)
+
+        missing = dict.fromkeys((admission_client.ITEM_ENV, admission_client.ITEM_SOURCE_ENV), "")
+        with (mock.patch.dict(os.environ, missing),
+              mock.patch.object(copies, "_command_copy", side_effect=admit),
+              mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets((), ())),
+              mock.patch.object(first_step, "canonical_gate_command", return_value=False),
+              mock.patch.object(copies, "launch_command", return_value=subprocess.CompletedProcess([], 0)),
+              mock.patch.object(nightly_run, "tell_not_run") as tell):
+            command = ("basedpyright", "--repo", str(self.source), "--production", "fixture")
+            missing_result = self.cli(*command)
+            self._set_standing_items(nightly="L2470")
+            configured_result = self.cli(*command)
+        self.assertEqual(missing_result.returncode, 0, missing_result.stderr)
+        self.assertEqual(missing_result.stderr.splitlines(),
+                         ["List item key item.standing.nightly is unset. The job will run with MISSING."])
+        self.assertEqual(configured_result.returncode, 0, configured_result.stderr)
+        self.assertEqual(configured_result.stderr, "")
+        self.assertEqual(observed, [records.ItemRecord("", "STANDING"), records.ItemRecord("L2470", "STANDING")])
+        tell.assert_not_called()
+
+    def test_maintenance_and_main_repair_use_their_standing_items_on_a_delivered_commit(self) -> None:
+        self._save_delivery_item()
+        self._set_standing_items(maintenance="L2470", main_repair="L2471")
+        for owner, number in (("maintenance", "L2470"), ("main-repair", "L2471")):
+            with self.subTest(owner=owner):
+                result, item = self._submit_item_fixture("--owner", owner)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(item, f"{number} STANDING")
+
+    def test_promotion_smoke_uses_the_commits_delivery_item_without_merge(self) -> None:
+        self._save_delivery_item()
+        smoke = self.base / "smoke_launch.sh"
+        _ = smoke.write_text('printf "%s %s" "$BUILDLOG_ITEM" "$BUILDLOG_ITEM_SOURCE" > "$3"\n')
+        saved = self.base / "smoke.log"
+        with mock.patch.dict(os.environ, copies.item_environment(records.ItemRecord("L2469", "PHASE"))):
+            result = self.cli("run", "--repo", str(self.source), "--commit", self.published, "--",
+                              "bash", str(smoke), ".", self.published, str(saved))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(saved.read_text(), "L2468 DELIVERY_RECORD")
+
+    def test_nested_merge_uses_its_delivery_item_before_the_inherited_phase_item(self) -> None:
+        tree = self.git(self.source, "rev-parse", f"{self.head}^{{tree}}")
+        feature = self.git(self.source, "commit-tree", tree, "-p", self.head, "-m", "Feature")
+        _ = self.git(self.source, "branch", "feature", feature)
+        self._save_delivery_item(feature, feature)
+        result, item = self._submit_item_fixture("--merge", "feature", inherited=records.ItemRecord("L2469", "PHASE"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(item, "L2468 DELIVERY_RECORD")
+        path = self._detached_item_run(self._open_item_phase(), "copies.py", "run", "--repo", str(self.source),
+                                       "--commit", self.head, "--merge", "feature", "--", "true")
+        saved = cast(dict[str, object], json.loads(path.read_text()))
+        self.assertEqual(saved["item"], records.ItemRecord("L2468", "DELIVERY_RECORD").payload())
+
+    def test_unit_merge_uses_the_change_item_of_an_unnumbered_checkpoint(self) -> None:
+        tree = self.git(self.source, "rev-parse", f"{self.head}^{{tree}}")
+        commit = self.git(self.source, "commit-tree", tree, "-p", self.head, "-m", "Feature",
+                          "-m", "Change-Review-Item: L2468")
+        owner = staff.local_snapshot().by_id(staff.StaffId(self.owner_id))
+        assert owner is not None
+        production = production_doc.Production(self.base / "production.md", "fixture", "main", self.source,
+                                               self.base / "production.log", ZoneInfo("UTC"), owner)
+        unit = merge_checkpoint.Unit("fixture", self.base / "plan.md", self.source, "main", owner.id)
+        request = merge_checkpoint.MergeRequest(
+            production, unit, "fixture", commit, merge_checkpoint.CodeCheckpoint(), merge_checkpoint.GitPush(),
+            production_doc.NoPromotion(), (), frozenset(), frozenset(), (unit,), self.base, (),
+            merge_checkpoint.NoReviewTrial(), "Update the package.", False, "", "after", 0, 0, "")
+        with (mock.patch.dict(os.environ, copies.item_environment(records.ItemRecord("L2469", "PHASE"))),
+              mock.patch.object(merge_checkpoint, "checkpoint_tests", return_value="green") as gate):
+            self.assertEqual(merge_checkpoint.tests(request, (), commit), "green")
+        self.assertEqual(gate.call_args.kwargs["item"], records.ItemRecord("L2468", "SUBMITTED"))
+
+    def test_verify_session_dir_uses_its_open_phase_without_a_caller_identity(self) -> None:
+        run = self._open_item_phase()
+        scripts = Path(__file__).resolve().parents[1]
+        verify = scripts / "direct/verify.sh"
+        setup = verify.read_text().split('VERIFY_SESSION_TEMP_REQUESTED=0\n', 1)[1].split('\nCMD=', 1)[0]
+        script = ('set -eu\n' + setup + '\n' + shell_function(verify.read_text(), "resolve_verify_item")
+                  + '\nverify_helper() { "$VERIFY_PY" "$@"; }\nresolve_verify_item\n'
+                  + 'printf "%s %s" "$BUILDLOG_ITEM" "$BUILDLOG_ITEM_SOURCE"\n')
+        environment = {**os.environ, **dict.fromkeys(("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID",
+                                                       "BUILDLOG_OWNER_STAFF_ID", admission_client.ITEM_ENV), ""),
+                       "STEP_COPIES_SCRIPT": str(scripts / "copies/copies.py"), "VERIFY_PY": sys.executable}
+        result = subprocess.run(["bash", "-c", script, "verify.sh", "--session-dir", str(run), "check"],
+                                env=environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "L2469 PHASE")
+
+    def _detached_item_run(self, run: Path, *command: str) -> Path:
+        path = Path(self.copy_environment["CONF_DIR"]) / "detached_runs.conf"
+        _ = write_config_fixture(path, "live_run_limit=4\n")
+        with (mock.patch.dict(os.environ, {admission_client.ITEM_ENV: ""}),
+              mock.patch.object(detached_runs, "caller_from_environment",
+                                return_value=detached_runs.DirectorCaller("fixture", staff.StaffId(self.owner_id))),
+              mock.patch.object(detached_runs, "_retry_failed_slice_stops"),
+              mock.patch.object(detached_runs, "_launch_supervisor", return_value=mock.Mock(pid=1)) as launch,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.main(["start", "--session-dir", str(run), "--", *command]), 0,
+                             errors.getvalue())
+        return cast(Path, launch.call_args.args[0])
+
+    def test_detached_verify_uses_its_explicit_item_before_the_open_phase(self) -> None:
+        path = self._detached_item_run(self._open_item_phase(), "bash", "verify.sh", "test", "--item", "L2467")
+        saved = cast(dict[str, object], json.loads(path.read_text()))
+        self.assertEqual(saved["item"], records.ItemRecord("L2467", "SUBMITTED").payload())
+
+    def test_detached_record_saves_one_item_and_refuses_one_without_its_source(self) -> None:
+        path = self._detached_item_run(self._open_item_phase(), "bash", "verify.sh", "test")
+        saved = cast(dict[str, object], json.loads(path.read_text()))
+        self.assertEqual(saved["item"], records.ItemRecord("L2469", "PHASE").payload())
+        self.assertNotIn("item_source", saved)
+        saved["item"] = {"item": "L2469"}
+        _ = path.write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ValueError, "must contain its item and source"):
+            _ = detached_runs.main(["supervise", str(path)])
+
+    def test_batch_test_selected_only_by_the_second_row_uses_its_item(self) -> None:
+        owner = staff.local_snapshot().by_id(staff.StaffId(self.owner_id))
+        assert owner is not None
+        production = production_doc.Production(self.base / "production.md", "fixture", "main", self.source,
+                                               self.base / "production.log", ZoneInfo("UTC"), owner)
+        unit = merge_checkpoint.Unit("fixture", self.base / "plan.md", self.source, "main", owner.id)
+        first = merge_checkpoint.MergeRequest(
+            production, unit, "l2467p1", self.published, merge_checkpoint.CodeCheckpoint(), merge_checkpoint.GitPush(),
+            production_doc.NoPromotion(), (), frozenset(), frozenset(), (unit,), self.base, (),
+            merge_checkpoint.NoReviewTrial(), "Update the first package.", False, "", "after", 0, 0, "", list_item="L2467")
+        second = first._replace(phase="l2468p1", commit=self.head, list_item="L2468")
+        requests = (first, second)
+        record = merge_checkpoint.BatchResumeRecord(self.base / "batch.json", requests, requests)
+        rollback = merge_checkpoint.BatchGateRun(production, self.published, self.head, self.published, record)
+        steps = {name: checkpoint_gate.CheckpointTestStep(f"package {name}", ["verify.sh", "test", name], self.source)
+                 for name in ("first", "second")}
+        paths = {first.commit: ("first",), second.commit: ("second",)}
+        observed: list[tuple[str, str]] = []
+
+        def select_steps(_production: production_doc.ProductionDocument, names: tuple[str, ...],
+                         _commands: tuple[tuple[str, ...], ...]) -> list[checkpoint_gate.CheckpointTestStep]:
+            return [steps[name] for name in names]
+
+        def run(_production: production_doc.ProductionDocument, group: Sequence[checkpoint_gate.CheckpointTestStep],
+                *_args: object, run_to_end: bool = False, **_kwargs: object) -> str | tuple[checkpoint_gate.CommandRun, ...]:
+            observed.extend((step.label, os.environ[admission_client.ITEM_ENV]) for step in group)
+            if run_to_end:
+                return tuple(checkpoint_gate.CommandRun(step, merge_bisect.Passed()) for step in group)
+            return ", ".join(step.label for step in group)
+
+        with (mock.patch.object(checkpoint_gate, "test_steps", side_effect=select_steps),
+              mock.patch.object(checkpoint_gate, "run_test_steps", side_effect=run)):
+            log = self.base / "batch.log"
+            _ = merge_checkpoint.run_batch_tests(first, tuple(steps), requests, lambda row: paths[row.commit], log, rollback)
+            result = merge_checkpoint.run_batch_tests(first, tuple(steps), requests, lambda row: paths[row.commit],
+                                                       log, rollback, run_to_end=True)
+        self.assertEqual(result.no_verdict, None)
+        self.assertEqual(observed, [("package first", "L2467"), ("package second", "L2468")] * 2)
+
+    def test_run_saves_the_item_in_the_remote_assignment(self) -> None:
+        revision = self.commit_gate_script("""\
+            import os
+            from pathlib import Path
+            import sys
+
+            payload = Path(os.environ["BUILDLOG_PLACEMENT_FILE"]).read_bytes()
+            Path(sys.argv[2]).write_bytes(payload)
+        """)
+        target = placement.PlacementDestination("ssh", "mac-linux", "fixture-guest", WHOLE_MAC, 1)
+        owner = placement.SubmittingOwner("fixture", os.getpid(), "123")
+        source = execution_identity.SourceKeyKnown("fixture-source")
+        session = NoOwningSession()
+        assignment = placement.PlacementAssignment("fixture-episode", "fixture-attempt", target, source,
+                                                    owner, session, 1.0)
+        profile = records.ProgramProfile("gate", str(self.base), str(self.source),
+                                         records.HistoryPeakSizing(1, records.FirstProgramPeak(1), 0.0))
+        payload = self.base / "remote-assignment.json"
+        command = (sys.executable, "scripts/production/gate.py", "--tests-only", str(payload))
+        constraints = placement.PlacementConstraints(source, command, str(self.source), "", session,
+                                                     (placement.PlacementCandidate(target),))
+        request = wire.PlacementRequest(assignment.episode, owner, assignment.since, profile, constraints)
+        item = records.ItemRecord("L2467", "SUBMITTED")
+
+        def assign(candidate: wire.PlacementRequest, *_: object) -> wire.Assignment:
+            transferred = wire.parse_request(wire.encode_request(candidate))
+            assert isinstance(transferred, wire.PlacementRequest)
+            self.assertEqual(transferred.identity.item, item)
+            return wire.Assignment(assignment)
+
+        with (mock.patch.object(first_step, "_gate_request", return_value=request),
+              mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("mac-linux",), ())),
+              mock.patch.object(admission_client, "_control_reply", side_effect=assign) as placed,
+              mock.patch.object(admission_client, "cancel_placement", return_value=wire.Ok())):
+            result = self.run_cli("--commit", revision, command=command)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        placed.assert_called_once()
+        transferred = wire.read_assignment(payload)
+        self.assertEqual(transferred.assignment, assignment)
+        self.assertEqual(transferred.item, item)
 
     def test_run_keeps_a_numbered_copy_with_the_childs_reason(self) -> None:
         reason = "checkout exit is unconfirmed"
@@ -1658,7 +2438,7 @@ source_check_seconds=1
         errors = self.base / "verify-errors"
         environment = {**os.environ, "PYTHONPATH": str(checkout), "UNIT_DETACHED_RUN": "1",
                        "UNIT_DETACHED_RECORD": str(record_path), "BUILDLOG_OWNER_STAFF_ID": self.owner_id}
-        command = [sys.executable, str(driver), "run", "--repo", str(old), "--commit", "HEAD", "--",
+        command = [sys.executable, str(driver), "run", "--repo", str(old), "--commit", "HEAD", "--item", "L2467", "--",
                    sys.executable, str(verifier), str(output), str(checkout)]
         with errors.open("w+") as logs, process_supervisor.launch(command, cwd=old, env=environment, text=True,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logs) as child:
@@ -1757,7 +2537,8 @@ source_check_seconds=1
 
     def test_missing_staff_row_refuses_run_and_remove_in_one_line(self) -> None:
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "absent", "CODEX_THREAD_ID": ""}):
-            for arguments in (("run", "--repo", str(self.source), "--commit", "HEAD", "--", "true"), ("remove",)):
+            for arguments in (("run", "--repo", str(self.source), "--commit", "HEAD", "--item", "L2467", "--", "true"),
+                              ("remove",)):
                 with self.subTest(arguments=arguments):
                     result = self.cli(*arguments)
                     self.assertEqual(result.returncode, 2, result.stderr)
@@ -2116,12 +2897,14 @@ source_check_seconds=1
 
         with self.subTest(holder="implicit Mac clone has a natedev owner"):
             from scripts.agents import remote
+            from scripts.production.staff_test_support import private_publication_peer
 
             row = staff.by_id(staff.StaffId(self.owner_id))
             assert row is not None
             staff_file = Path(os.environ["STAFF_FILE"])
             saved = staff_file.read_bytes()
-            _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", self.source), expected=row.worktree)
+            with private_publication_peer(self.base):
+                _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", self.source), expected=row.worktree)
             try:
                 with mock.patch.object(remote, "local_machine", return_value="mac"):
                     result = self.cli(*arguments, "--name", "peer-owner")
@@ -3155,6 +3938,8 @@ with patch.object(subprocess, 'run', pause_clone):
         alias = self.base / "scratch-alias"
         alias.symlink_to(physical, target_is_directory=True)
         os.environ["SCRATCH_ROOT"] = str(alias)
+        info = self.base.stat()
+        self.enterContext(build_folders.verified_guest_removal_root(self.base, (info.st_dev, info.st_ino)))
         return alias
 
     def test_clone_through_symlink_scratch_root(self) -> None:
@@ -5290,7 +6075,7 @@ with patch.object(subprocess, 'run', pause_clone):
         _ = self.git(self.source, "update-ref", "refs/remotes/origin/main", self.published)
 
         result = self.forked_copies(
-            "run", "--repo", str(self.source), "--commit", "HEAD",
+            "run", "--repo", str(self.source), "--commit", "HEAD", "--item", "L2467",
             "--merge", "origin/main", "--", "sh", "-c", "git rev-parse HEAD^2; cat incoming.txt")
 
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import cast
 from unittest import mock
 
-from scripts.aws_target.gate_pin import UNPINNED, Pinned
+from scripts.aws_target.gate_pin import UNPINNED
 from scripts.build_queue import execution_identity
 from scripts.direct.verify_dev_features_test_support import add_dev_features
 from scripts.direct import verify_ssh_targets_test_support as support
@@ -353,59 +353,6 @@ raise SystemExit(15)
                 self.assertEqual(result.stdout.count("The build did not run on mac."), 1)
                 self.assertEqual(self.local_runs(), [])
 
-    def test_pinned_hana_command_admission_refusal_prints_one_cause(self) -> None:
-        self.configure("natedev,linux")
-        settings = self.root / "hana_aws.conf"
-        registry = self.root / "build_targets.conf"
-        _ = registry.write_text(registry.read_text().replace("settings.linux=linux_target.conf", "settings.linux=hana_aws.conf"))
-        _ = write_config_fixture(registry, "enabled.linux=on\nlanes.linux.hana=1\n")
-        _ = write_config_fixture(settings,
-            "execution_transport=hana-control\nhost=fake-hana\n"
-            + "repository_identity=https://example.com/team/hana\nkinds=check,lint\n", template="hana_aws")
-        helper = self.root / "hana-targets.py"
-        self.write_executable(helper, r'''
-import os
-from pathlib import Path
-import sys
-
-source = Path(os.environ["TEST_SOURCE_REPO"])
-arguments = sys.argv[1:]
-''' + support.BUILD_TARGETS_STATUS + r'''
-from unittest import mock
-from scripts.aws_target import hana_placement
-
-transport = hana_placement.HanaControlTransport(Path(os.environ["TEST_HANA_SETTINGS"]), "fake-hana")
-with mock.patch.object(hana_placement, "validate_assignment", return_value=transport):
-    raise SystemExit(build_targets_status())
-''')
-        self.write_executable(self.runner, r'''
-import os
-from pathlib import Path
-import sys
-
-cause = os.environ["TEST_GUEST_REFUSAL"]
-with (Path(os.environ["TEST_RUNNER_STATE"]) / "command-attempts").open("a") as attempts:
-    attempts.write("attempt\n")
-Path(sys.argv[sys.argv.index("--result") + 1]).write_text(
-    f"outcome=hana_command_admission_refused\ntarget=linux\nreason={cause}\nseconds=0\n")
-raise SystemExit(75)
-''')
-        attempts = self.runner_state / "command-attempts"
-        for cause in ("The data mount and a fresh permit are required",
-                      "Hana command admission is disabled on the guest"):
-            with self.subTest(cause=cause):
-                attempts.unlink(missing_ok=True)
-                result = self.verify("check", "sample", "--target", "linux", extra={
-                    "TEST_GUEST_REFUSAL": cause, "BUILD_TARGETS_SCRIPT": str(helper),
-                    "TEST_HANA_SETTINGS": str(settings)})
-                output = result.stdout + result.stderr
-                self.assertEqual(result.returncode, 2, output)
-                self.assertEqual([line for line in output.splitlines() if "target linux refused:" in line],
-                                 [f"verify.sh: target linux refused: {cause}"], output)
-                self.assertEqual(output.count(cause), 1)
-                self.assertEqual(attempts.read_text().splitlines(), ["attempt"])
-                self.assertEqual(self.local_runs(), [])
-
     def configure_hana_gpu(self) -> None:
         _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
@@ -441,8 +388,7 @@ raise SystemExit(75)
             return previous(request, connection)
 
         with mock.patch.object(self.admission.server, "handle_request", side_effect=close_placement):
-            result = self.verify("test", "sample", "--test", "shader_variants", "--target", "hana-gpu",
-                                 "--box-type", "g6.2xlarge", "--region", "us-east-1")
+            result = self.verify("test", "sample", "--test", "shader_variants", "--target", "hana-gpu")
             check = self.verify("check", "sample", "--target", "hana-gpu")
             lint = self.verify("lint", "--check", "--target", "hana-gpu")
         output = result.stdout + result.stderr
@@ -458,7 +404,7 @@ raise SystemExit(75)
         self.assertEqual(commands, [(placement.PinnedHost("hana-gpu"), command)
                                    for command in (nextest, workspace_check, mend)], lint.stdout + lint.stderr)
         request, check_request = requests[:2]
-        self.assertEqual(request.constraints.hana_gpu_region, Pinned("us-east-1"))
+        self.assertEqual(request.constraints.hana_gpu_region, UNPINNED)
         self.assertEqual(check_request.constraints.hana_gpu_region, UNPINNED)
         candidate, = request.constraints.candidates
         self.assertEqual(candidate.destination.target, "hana-gpu")
@@ -672,8 +618,9 @@ raise SystemExit(build_targets_status())
         _ = Path(self.environment["LINT_CONFIG_READER"]).write_text(
             "lint_config_enabled() { return 0; }\n_lint_config_raw() { echo 1; }\n")
         proof = self.runner_state / "gpu-lint"
-        cargo = self.bin_directory / "cargo"
-        self.write_executable(cargo, cargo.with_name("cargo-python").read_text().replace("arguments = sys.argv[1:]", r'''
+        self.environment["TEST_CARGO_LINT_PROOF"] = "1"
+        cargo = self.bin_directory / "cargo-python"
+        _ = cargo.write_text(cargo.read_text().replace("arguments = sys.argv[1:]", r'''
 arguments = sys.argv[1:]
 if arguments[:1] in (["mend"], ["clippy"]) and "--version" not in arguments:
     assert os.environ.get("BUILDLOG_RESERVED_STEP"), "Cargo needs a reservation"

@@ -34,7 +34,8 @@ from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
-from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport, SshCommandTransport
+from scripts.mac_test.eligibility import local_command_eligibility
+from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
 from scripts.lib import cancellation, conf
 from scripts.lib.display_text import display_field
 from scripts.build_queue.placement import (
@@ -128,8 +129,9 @@ def parser() -> argparse.ArgumentParser:
     _ = gpu.add_argument("--package", required=True)
     _ = gpu.add_argument("--result-file", required=True)
     _ = gpu.add_argument("--kind", default="test")
-    _ = gpu.add_argument(BOX_TYPE_FLAG, dest="box_type", default="")
-    _ = gpu.add_argument(REGION_FLAG, dest="region", default="")
+    # The Builds page uses this parser to read older runner commands.
+    _ = gpu.add_argument(BOX_TYPE_FLAG, dest="box_type", default="", help=argparse.SUPPRESS)
+    _ = gpu.add_argument(REGION_FLAG, dest="region", default="", help=argparse.SUPPRESS)
     _ = gpu.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="")
     _ = gpu.add_argument("argv", nargs=argparse.REMAINDER)
     stop_gpu = commands.add_parser("stop-hana-gpu")
@@ -209,6 +211,7 @@ from scripts.build_targets.target_config import (
     RegistryRead,
     SshTarget,
     WRITES_TREE,
+    StepRoute,
     read_targets,
 )
 from scripts.direct.step_selection import Pinned, ROUTED, TargetSelection
@@ -233,22 +236,6 @@ def target_state(target: LocalTarget | SshTarget) -> TargetState:
             setup = hana_placement.gpu_setup(transport)
             if isinstance(setup, hana_placement.HanaStepRefused):
                 return Unreachable(setup.reason)
-        if isinstance(transport, hana_placement.HanaControlTransport):
-            from scripts.build_targets.targets import Free, StateUnreadable, Unreachable
-            from scripts.aws_target import hana_box
-            controller = hana_placement.controller_for(transport, read_only=True)
-            snapshot = controller.inspect()
-            if isinstance(snapshot, hana_placement.HanaLifecycleUnavailable):
-                return StateUnreadable(snapshot.reason)
-            if isinstance(snapshot, hana_placement.HanaUnprovisioned):
-                return Unreachable('Hana is unprovisioned')
-            if isinstance(snapshot, hana_placement.HanaResourcesHeld):
-                return Unreachable('Hana is busy or recovering')
-            if not controller.image_is_current(snapshot.deployment):
-                return Unreachable(hana_box.HANA_IMAGE_STALE)
-            if snapshot.claims or snapshot.state not in (hana_box.Lifecycle.READY, hana_box.Lifecycle.IDLE_STOPPED):
-                return Unreachable('Hana is busy or recovering')
-            return Free()
     return read_target_state(target)
 
 
@@ -516,6 +503,43 @@ def fixed_placement_constraints(
         command_kind=kind)
 
 
+def current_fixed_eligibility(constraints: placement.PlacementConstraints, route: StepRoute,
+                              *, local_from_configuration: bool = False
+                              ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
+    """Read the fixed eligibility of each target again from the live configuration (List 2602).
+
+    A waiting request keeps only the set of places it can use. The queue calls this at each pass, so a
+    configuration change reaches a waiting step at the next pass. An empty answer keeps the saved reading.
+    """
+    from scripts.build_queue import placement
+    from scripts.build_targets import target_config
+
+    repo_root = Path(constraints.repository)
+    kind = constraints.command_kind
+    if not repo_root.is_absolute() or not repo_root.is_dir() or isinstance(kind, placement.CommandKindNotSent):
+        return {}
+    selection = constraints.selection
+    # The client turns the route local when every remote candidate was excluded at the ask; that route is a reading too.
+    # A route that the caller chose (--local, a step fact, a tree write) stays.
+    routing = ANY_ELIGIBLE_TARGET if local_from_configuration or not isinstance(route, LocalRequired) else route
+    try:
+        pinned = (selection.target if isinstance(selection, placement.PinnedHost) else
+                  target_config.macos_target(target_config.read_registry())
+                  if isinstance(selection, placement.MacOnlyHost) else "")
+        fresh = fixed_placement_constraints(repo_root, constraints.package, kind,
+            constraints.command, constraints.session, constraints.source_key, routing,
+            Pinned(pinned) if pinned else ROUTED, writes_tree=route == WRITES_TREE)
+        # A Hana GPU candidate comes from the caller's command, repository and region at the ask; it keeps that reading.
+        from scripts.aws_target import hana_placement
+        hana_gpu = {target.name for target in read_targets(selected=pinned, purpose=RegistryRead.PLACEMENT)
+                    if not isinstance(target, LocalTarget)
+                    and isinstance(hana_placement.read_execution_transport(target), HanaGpuNextestTransport)}
+    except (OSError, conf.Unusable, ConfigError, ValueError):
+        return {}
+    return {candidate.destination.target: candidate.eligibility for candidate in fresh.candidates
+            if candidate.destination.target not in hana_gpu}
+
+
 def fixed_remote_candidates(
     target: SshTarget, settings: ProviderSettings, repository: eligibility.RepositoryIdentity,
     repo_root: Path, package: str, kind: CommandKind, command: tuple[str, ...], rule: AnyTarget | NatedevOnly,
@@ -547,23 +571,6 @@ def fixed_remote_candidates(
                 policy = hana_placement_adapter.fixed_gpu_step(transport,
                     repository.key if isinstance(repository, eligibility.KnownRepository) else '',
                     package, kind, command, configuration=configuration)
-            destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)
-            return (placement.PlacementCandidate(destination, policy, settings),)
-        if isinstance(transport, HanaControlTransport):
-            # Only a Hana control target reads the Hana route.
-            from scripts.aws_target import hana_placement, hana_placement_adapter
-
-            scope = (claim_state.RepositoryScope(repository.name, repository.key)
-                     if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)
-            if isinstance(rule, NatedevOnly):
-                policy = placement.FixedExclusion(rule.reason)
-            elif refusal := hana_placement_adapter.fixed_step_refusal(configuration,
-                    repository.key if isinstance(repository, eligibility.KnownRepository) else '', kind):
-                policy = placement.FixedExclusion(refusal)
-            elif command:
-                judgment = hana_placement.classify_command('check' if kind == 'check' else 'clippy', kind, command)
-                if isinstance(judgment, hana_placement.HanaStepRefused):
-                    policy = placement.FixedExclusion('command')
             destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)
             return (placement.PlacementCandidate(destination, policy, settings),)
 
@@ -937,7 +944,7 @@ def command_probe_backoff(name: str, *, probe: bool) -> int:
     # A target without an offload probe keeps its backoff until its own route clears it.
     if isinstance(config, ExcludedTarget):
         return 1
-    probe_started_ns = time.time_ns()
+    probe_started_ns = offload.probe_start_ns(name)
     if isinstance(offload.probe_reachability(offload.ProcessController(), config), offload.UnreachableHost):
         return 1
     offload.record_reachable(name, probe_started_ns=probe_started_ns)
@@ -1110,7 +1117,6 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
     from scripts.mac_test import eligibility, mac_test
 
     session = claim_state.submitting_session(session)
-    from scripts.aws_target import hana_placement
     from scripts.build_targets import target_config
 
     settings = conf.read(target.settings) if isinstance(configuration, conf.UseConfiguredValue) else configuration
@@ -1129,28 +1135,6 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
             identity.key if isinstance(identity, eligibility.KnownRepository) else '',
             package, kind, (), configuration=settings)
         return ExcludedTarget(target, policy.reason) if isinstance(policy, FixedExclusion) else EligibleTarget(target)
-    if isinstance(transport, hana_placement.HanaControlTransport):
-        if isinstance(routing, LocalRequired):
-            return ExcludedTarget(target, routing.reason)
-        policy = hana_placement.fixed_policy(transport, str(repo_root), kind)
-        if isinstance(policy, hana_placement.HanaStepRefused):
-            return ExcludedTarget(target, policy.reason)
-        controller = hana_placement.controller_for(transport, read_only=True)
-        snapshot = controller.inspect()
-        if isinstance(snapshot, hana_placement.HanaUnprovisioned):
-            return ExcludedTarget(target, 'unprovisioned')
-        if isinstance(snapshot, hana_placement.HanaLifecycleUnavailable):
-            return ExcludedTarget(target, 'state unreadable')
-        if isinstance(snapshot, hana_placement.HanaResourcesHeld):
-            return ExcludedTarget(target, 'busy')
-        from scripts.aws_target import hana_box
-        if not controller.image_is_current(snapshot.deployment):
-            return ExcludedTarget(target, hana_box.HANA_IMAGE_STALE)
-        if snapshot.claims:
-            return ExcludedTarget(target, 'busy')
-        if snapshot.state not in (hana_box.Lifecycle.READY, hana_box.Lifecycle.IDLE_STOPPED):
-            return ExcludedTarget(target, 'starting' if snapshot.state == hana_box.Lifecycle.STARTING else 'recovery')
-        return EligibleTarget(target)
     if target.platform != "macos":
         reason = routing.reason if isinstance(routing, LocalRequired) else eligibility.LINUX_SSH_OFFLOAD_REFUSED
         return ExcludedTarget(target, reason)
@@ -1172,25 +1156,10 @@ def ssh_target_config(target: SshTarget) -> eligibility.OffloadConfig | Excluded
 
     if target.name == eligibility.MAC_LINUX_TARGET:
         return ExcludedTarget(target, 'The Mac Linux guest requires an exact queue assignment')
-    if isinstance(hana_placement.read_execution_transport(target), (hana_placement.HanaControlTransport, HanaGpuNextestTransport)):
+    if isinstance(hana_placement.read_execution_transport(target), HanaGpuNextestTransport):
         return ExcludedTarget(target, 'Hana requires an exact queue assignment')
 
     return eligibility.read_config(target.settings, target=target.name)
-
-
-def local_command_eligibility(target: LocalTarget, repo_root: Path) -> EligibleTarget | ExcludedTarget:
-    """Read local eligibility without loading target status."""
-    from scripts.build_targets import target_config
-    from scripts.mac_test import eligibility
-
-    registry = target_config.read_registry()
-    if not target_config.target_enabled(registry, target.name):
-        return ExcludedTarget(target, "off")
-    repository = eligibility.repository_identity(repo_root)
-    if isinstance(repository, eligibility.KnownRepository) and isinstance(target_config.lane_limit(
-            registry, target.name, repository.policy_name), target_config.ClosedLane):
-        return ExcludedTarget(target, "repo")
-    return EligibleTarget(target)
 
 
 def command_pinned_eligible(args: CliArguments, routing: Routing) -> int:
@@ -1402,24 +1371,6 @@ def reserve_assigned(args: CliArguments) -> int:
             and isinstance(transport, SshCommandTransport)):
         print(eligibility.LINUX_SSH_OFFLOAD_REFUSED, file=sys.stderr)
         return 1
-    if isinstance(transport, HanaControlTransport):
-        from scripts.aws_target import hana_placement
-        from scripts.build_queue import placement
-        from scripts.buildlog import store
-        from scripts.lib import process_start
-
-        owner = process_start.process_start(args.pid)
-        if not isinstance(owner, process_start.Started):
-            return 78
-        holder = placement.ClaimHolderIdentity(store.host_name(), args.pid, owner.start)
-        checked = hana_placement.validate_assignment(assignment, holder)
-        if isinstance(checked, hana_placement.HanaClaimRefused):
-            return 1
-        # F1 commits lifecycle demand after this process-bound reservation handoff.
-        identity = claim_state.ClaimIdentity(execution_identity.assigned_claim_id(assignment.episode, assignment.attempt),
-            assignment.episode, assignment.attempt)
-        publish_wait_reservation(args, target, identity, assignment.session)
-        return 0
     from scripts.mac_test import mac_test
 
     paths = mac_test.state_paths(target.name)
@@ -2136,7 +2087,6 @@ def main() -> int:
         if args.command == "run-hana-gpu":
             from scripts.aws_target import hana_placement
             from scripts.aws_target.daily_limit import daily_limit_scope
-            from scripts.aws_target.gate_pin import gate_pin
             from scripts.build_queue import admission_wire as wire
 
             saved = wire.read_assignment(Path(args.assignment_file))
@@ -2144,7 +2094,6 @@ def main() -> int:
                 raise ValueError("The Hana GPU runner requires a remote assignment and a command")
             return hana_placement.run_gpu_assignment(saved.assignment, Path(args.repo_root), args.package,
                                       tuple(args.argv[1:]), Path(args.result_file), kind=args.kind,
-                                      pin=gate_pin(args.box_type, args.region),
                                       daily_limit=daily_limit_scope(args.daily_limit_words))
         if args.command == "assigned-info":
             from scripts.build_queue import admission_protocol as wire

@@ -37,12 +37,11 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
-from time import monotonic, sleep, time, time_ns
-from typing import TYPE_CHECKING, Literal, TextIO, TypedDict, cast, final, override
+from time import monotonic, sleep, time
+from typing import TYPE_CHECKING, Literal, NotRequired, TextIO, TypedDict, cast, final, override
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from scripts.aws_target import gate_box, ledger
 from scripts.build_queue import admission_records, execution_identity
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.build_targets import target_config
@@ -376,8 +375,7 @@ def save_lost_guest_fence(claim: claim_state.ClaimIdentity, record_guest_end: cl
         record_guest_end=record_guest_end)
 
 
-def consume_launch_permission(launch: GuestLaunchRecovery,
-                              assignment: PlacementAssignment) -> ProviderClaimReference:
+def consume_launch_permission(launch: GuestLaunchRecovery, dispatch: GuestGateDispatch) -> None:
     """Consume permission after the gate syncs its launch record.
 
     The gate process is the holder, so the queue keeps the guest assignment current until the gate ends.
@@ -386,9 +384,7 @@ def consume_launch_permission(launch: GuestLaunchRecovery,
     from scripts.build_queue import admission_client, admission_protocol as wire, placement
 
     gate_holder, = launch.holders
-    destination = assignment.destination
-    reference = placement.ProviderClaimReference(destination.provider, destination.target, destination.scope,
-                                                 launch.claim, assignment.episode, assignment.attempt)
+    assignment, reference = dispatch.assignment, dispatch.claim
     holder = placement.ClaimHolderIdentity(store.host_name(), gate_holder.pid, gate_holder.start)
     try:
         permission = admission_client.consume_permission(
@@ -400,7 +396,9 @@ def consume_launch_permission(launch: GuestLaunchRecovery,
         if isinstance(permission.permission, placement.PermissionConsumed):
             raise GuestPermissionUnknown(reason, reference)
         raise GuestTookNoRun(reason)
-    return permission.claim
+    if (permission.assignment, permission.claim) != (assignment, reference):
+        raise GuestPermissionUnknown('the launch permission differs from the request', reference)
+    dispatch.item = permission.item or admission_records.MISSING_ITEM
 
 
 class MacLoadReading(TypedDict):
@@ -445,6 +443,7 @@ class GuestGateDispatch:
     folder_start_reports: ExitStack = field(default_factory=ExitStack, repr=False, compare=False)
     samples: GuestGateSamples | GuestGateSamplesUnavailable = GuestGateSamplesUnavailable()
     end_unproven: GuestEndUnproven | None = None
+    item: admission_records.ItemRecord = admission_records.MISSING_ITEM
 
 
 class GuestRunRequest(TypedDict):
@@ -469,6 +468,7 @@ class GuestRequest(GuestRunRequest):
     module_time_limit_s: float
     run_time_limit_seconds: int
     jobs: int
+    item: NotRequired[admission_records.ItemPayload]
 
 
 @final
@@ -814,7 +814,7 @@ def guest_probe(*, respect_backoff: bool = True, wait_for_result_lock: bool = Tr
     """Record probe results. A running step can check its cleanup during backoff."""
     from scripts.mac_test import offload
 
-    started_ns = time_ns()
+    started_ns = offload.probe_start_ns(TARGET)
     if respect_backoff and isinstance(eligibility.read_backoff(time(), TARGET), eligibility.ActiveBackoff):
         raise GuestProbeBackoff('guest unreachable during retry backoff')
 
@@ -1289,6 +1289,13 @@ def guest_group_signal_command() -> str:
 
 def run_shell(settings: GuestSettings, source: CheckoutSource, bootstrap_bytes: int, armed: ArmedGuestAttempt) -> str:
     object_format = 'sha256' if len(source.commit) == 64 else 'sha1'
+    # Call both functions so an older runner cannot skip the placement check.
+    guest_entry = '''from pathlib import Path
+import sys
+from scripts.build_targets.mac_linux import check_guest_placement, run_guest
+
+request = Path(sys.argv[1])
+raise SystemExit(check_guest_placement(request) or run_guest(request))'''
     checkout = f'''set -euo pipefail
 if [ ! -f .git/mac-linux-owned ]; then
     if [ -n "$(find . -mindepth 1 -maxdepth 1 ! -name .git -print -quit)" ] ||
@@ -1380,8 +1387,7 @@ git reset --hard -q "$origin_main"
 check_guest_git_config
 git archive {shlex.quote(source.runner_commit)} scripts config | tar -xf - -C "$bootstrap"
 umask 022
-"$bootstrap/scripts/lib/py" "$bootstrap/{RUNNER_PATH}" "$bootstrap/request.json" --check-placement
-"$bootstrap/scripts/lib/py" "$bootstrap/{RUNNER_PATH}" "$bootstrap/request.json"'''
+VERIFY_PY_ENTRY="$bootstrap/{RUNNER_PATH}" "$bootstrap/scripts/lib/py" -c {shlex.quote(guest_entry)} "$bootstrap/request.json"'''
     lock = guest_attempt_command('lock', armed, RUN_LOCK_FD)
     start = guest_attempt_command('start', armed, RUN_LOCK_FD)
     locked_run = f'''set -euo pipefail
@@ -1988,6 +1994,8 @@ def guest_permission_consumed(assignment: PlacementAssignment, claim: ProviderCl
 def guest_start_execution(armed: ArmedGuestAttempt, attempt: str, folder_payload: bytes
                           ) -> execution_identity.CloudExecution | execution_identity.GuestExecution:
     if folder_payload:
+        from scripts.aws_target import ledger
+
         fields = ledger.mapping(cast(object, json.loads(folder_payload)))
         folder, home = fields.get('folder'), fields.get('home')
         if not isinstance(folder, str) or not isinstance(home, str):
@@ -2151,6 +2159,7 @@ def _release_guest_launch(launch: GuestLaunchRecovery) -> None:
 def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False, require_holder_ended: bool = False,
                     claim_id: str = ''
                     ) -> EndProofSaved | Pending | GuestEndRecovery | GuestLaunchRecovery | GuestLaunchUnrecorded:
+    from scripts.aws_target import ledger
     from scripts.build_queue.execution_identity import attempt_key
     from scripts.build_queue.placement import Pending
 
@@ -2997,7 +3006,7 @@ def stream_arguments(settings: GuestSettings, shell: str, prefix: str, send: Bun
 
 def run_remote(repo: Path, settings: GuestSettings, source: CandidateSource, request: GuestRequest,
                prefix: str, bundle: FullBundle | DeltaBundle, dispatch: GuestGateDispatch) -> MacLinuxGateRun:
-    bootstrap = runner_bootstrap(request)
+    bootstrap = runner_bootstrap({**request, 'item': dispatch.item.payload()})
     send = bundle_send(repo, source, bundle, prefix)
     armed: ArmedGuestAttempt | None = None
     end: GuestEndWait | None = None
@@ -3410,6 +3419,8 @@ def completed_run(reply: GuestReply, request: GuestRequest, source: CandidateSou
 
 
 def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource) -> MacLinuxGateRun:
+    from scripts.aws_target import gate_box, ledger
+
     row = ledger.mapping(cast(object, json.loads(reply.result)))
     for key in ('attempt', 'commit', 'tree', 'origin_main'):
         if row.get(key) != request[key]:
@@ -3437,6 +3448,8 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
                       samples: GuestGateSamples, record: RecordSelection) -> None:
     """Write the guest verdict and module times to the controller's Buildlog."""
     try:
+        from scripts.aws_target import gate_box, ledger
+
         at = samples.start.at
         row = gate_box.completion_record(run, request['attempt'], source.commit, source.tree, TARGET, at,
                                          samples.end.at, request['mode'])
@@ -3633,7 +3646,12 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                 launch = _record_guest_launch(assignment, claim, settings)
                 if isinstance(launch.retirement_evidence, ManagedGuest):
                     settings = replace(settings, managed_guest=launch.retirement_evidence)
-                dispatch = GuestGateDispatch(assignment, consume_launch_permission(launch, assignment))
+                destination = assignment.destination
+                reference = placement.ProviderClaimReference(destination.provider, destination.target, destination.scope,
+                                                             launch.claim, assignment.episode, assignment.attempt)
+                pending_dispatch = GuestGateDispatch(assignment, reference)
+                consume_launch_permission(launch, pending_dispatch)
+                dispatch = pending_dispatch
                 if sidecar := os.environ.get('BUILDLOG_PLACEMENT_SIDECAR'):
                     with suppress(OSError):
                         admission_records.publish_guest_cpu_count(Path(sidecar), assignment.attempt, request['jobs'])
@@ -4155,7 +4173,12 @@ def run_sandboxed_gate(tmp: Path, jobs: int, request_path: Path, copy: Path, env
     """Forward the gate's reply pipe to SSH. Send the gate's standard output to standard error."""
     with build_folders.authorized_removal_parent(gate_parent / ".gate-root", root=gate_parent) as parent:
         identity = os.fstat(parent.directory)
-        guest_environment = {**environment, "MAC_LINUX_GUEST_GATE_IDENTITY": f"{identity.st_dev}:{identity.st_ino}"}
+        # The sandbox mounts a private tmpfs, so the suite can see another root identity than the host.
+        root = build_folders.configured_target_gate_root(TARGET).resolve()
+        info = root.stat()
+        host_root = build_folders.HostGateRoot(root, (info.st_dev, info.st_ino))
+        guest_environment = {**environment, "MAC_LINUX_GUEST_GATE_IDENTITY": f"{identity.st_dev}:{identity.st_ino}",
+                             "MAC_LINUX_GUEST_GATE_ROOT": host_root.text()}
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, 'rb') as incoming, os.fdopen(write_fd, 'wb') as outgoing:
             command = gate_entry_command(jobs, Path(__file__).resolve(), request_path, write_fd)
@@ -4355,12 +4378,13 @@ def run_copy(request_path: Path, reply: int) -> None:
     home = Path(os.environ.pop('MAC_LINUX_GUEST_HOME'))
     gate_parent = Path(os.environ.pop('MAC_LINUX_GUEST_GATE_PARENT'))
     device, inode = os.environ.pop('MAC_LINUX_GUEST_GATE_IDENTITY').split(':')
+    host_root = build_folders.HostGateRoot.parse(os.environ.pop('MAC_LINUX_GUEST_GATE_ROOT'))
     print(guest_start_line(request['attempt'], repo, home), file=sys.stderr, flush=True)
     try:
         with (build_folders.use_build_root(Path(os.environ.pop('MAC_LINUX_GUEST_BUILD_ROOT'))),
               build_folders.inherit_build_lock(RUN_LOCK_FD),
               build_folders.inherit_build_lock(folder_descriptor),
-              build_folders.verified_guest_removal_root(gate_parent, (int(device), int(inode))),
+              build_folders.verified_guest_removal_root(gate_parent, (int(device), int(inode)), host_root=host_root),
               os.fdopen(reply, 'w', encoding='utf-8') as output):
             with GuestSuiteReportStream(output) as report, redirect_stdout(report):
                 def send_use() -> None:
@@ -4393,6 +4417,8 @@ def run_copy(request_path: Path, reply: int) -> None:
                                  selected=ALL_MODULES if selection == 'all' else SelectedModules(tuple(selection)),
                                  module_time_limit_s=request['module_time_limit_s'],
                                  time_limit=GateTimeLimit(request['run_time_limit_seconds']))
+            from scripts.aws_target import gate_box
+
             with report.lock:
                 print(json.dumps({'attempt': request['attempt'], 'commit': commit, 'tree': tree, 'origin_main': origin_main,
                                   'verdict': 'pass' if run.passed else 'fail', 'gate': gate_box.encode_run(run)}),

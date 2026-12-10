@@ -21,7 +21,6 @@ Unit workers retain their native conversations across assignments.
 Staff records identify each worker independently of its current session, run or account.
 A later assignment resumes the same conversation when the worker remains available.
 Codex code review uses read-only review workers.
-The [daily simplify run](simplify-lens.md) uses a fresh Claude review.
 Workers compact between assignments when their recorded context exceeds the configured limit.
 The launcher returns when a child accepts that dispatch through `scripts.lib.detached.start_detached`.
 The child uses a separate session, so a signal to the caller's process group does not stop it.
@@ -201,7 +200,7 @@ Reap uses `result_push_retry_seconds` in `detached_runs.conf` as the minimum int
 Reap also checks pending verification for workers that have no detached runs.
 The hook can submit a finished result while verification remains pending.
 Verification continues until completion or a pass or stage change.
-The `worker.py list` command shows `transcript verification` while the pass waits.
+The `worker.py list` command shows `worker DONE` while the pass waits for the worker's DONE line.
 Recovery requires an occurrence cursor before it accepts a saved DONE.
 The hook checks command exits separately from result delivery.
 A live detached run holds DONE.
@@ -373,7 +372,9 @@ Each registered Codex home must trust the shared `hooks.json` handlers.
 2. Run `scripts/lib/py scripts/hooks/codex_hooks.py check` with the same `CODEX_HOME`.
 
 The installer reports the `turn-end` handler as trusted.
-A worker needs no new launch-line setting to use the installed Stop hook.
+The shared Stop hook needs no worker launch option.
+Private Codex accounts install and trust the additional `role-stop` handler with `install --private-role-home PATH`.
+The private handler applies director pause and continuation rules. The shared `turn-end` handler records worker completion.
 Every Codex session runs the handler at each turn end. A non-worker turn exits as ignored and adds one line to `~/.local/state/herdr/turn-end-ignored.jsonl`.
 A Codex process that started before the Stop hook was installed (2026-11-09 08:27 EST) runs no Stop hook. Measured: such a process finished turns after that time and added no line.
 Close that worker's pane. Its next assign starts a new process that has the hook.
@@ -540,7 +541,7 @@ The [account design](accounts.md) defines the selected workers account and its a
 Both machines resolve this selection through `role_map.py`.
 The selected account is separate from a worker's thread and role.
 Account moves preserve the thread while the native worker operation changes its home.
-Claude assignment fallback does not replace the selected Codex account.
+A move to Claude keeps the selected Codex account.
 
 ### Launchers
 
@@ -908,7 +909,7 @@ After the stop or recorder cancellation, the normal close path closes the idle p
 Restore can close the same idle pane while a stopped reply remains pending.
 A closed or stopped pane sends no DONE, so it ends the stopped reply wait for restore, `end`, and assignment.
 An unconfirmed result stops holding the pass after its alert is sent, when the open pane is idle and its transcript has no entry after the submit. The result is never sent twice; a late arrival reaches the worker once.
-`end` also closes a stopped pane whose only hold is the DONE wait of an interrupted pass; a live run still keeps it.
+`end` can close an idle or stopped pane after an interrupted pass if no live run holds it.
 Restore skips a finished result marked `already delivered` with no receipt: the transcript proved that delivery.
 The pane close keeps the staff row and native conversation.
 The close checks the current pass under the worker lock after the recorder releases its lock.
@@ -1069,8 +1070,8 @@ Detached command records retain their own process and working directory checks.
 The completion hook closes a worker pane after DONE.
 An immediate repair or phase dispatch can retain the pane.
 A canceled pass permits closure when the agent is idle and no live run holds the pane.
-An interrupted pass keeps its pane until the saved stage receipt and reply match.
-Pruning uses the same receipt and reply for results from the current pass.
+An interrupted pass permits closure under the same conditions before the matching DONE arrives.
+Pruning checks the saved receipt and reply for results from the current pass.
 A finished hook permits closure of an idle pane after pruning removes the detached run records.
 An idle worker parks when its pass waits only on live runs that name the pass.
 Parking closes the pane and keeps the pass, launch settings, and conversation.

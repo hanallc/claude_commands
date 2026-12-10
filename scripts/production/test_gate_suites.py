@@ -13,7 +13,6 @@ import resource
 import time
 import subprocess
 import select
-import shutil
 import sqlite3
 from types import SimpleNamespace
 from dataclasses import replace
@@ -22,7 +21,6 @@ from typing import cast, final, override
 from collections.abc import Generator, Sequence
 from unittest import mock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
-from scripts.aws_target.gate_pin import NO_PIN, GatePin
 from scripts.buildlog import index
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records, placement
 from scripts.build_queue.admission_test_support import only_admitted
@@ -33,7 +31,8 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import affected_modules, checkpoint_gate, gate
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.copies import copies
-from scripts.lib import git_index, limit_stops, process_group, scratch
+from scripts.copies.copies_test_support import copy_fixture_snapshot
+from scripts.lib import build_folders, git_index, limit_stops, process_group, scratch
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.test_times import gate_record
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
@@ -58,14 +57,31 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @override
     def save_fixture_seed(self, snapshot: Path) -> None:
-        # Retain the links to the read-only runtime when the fixture takes a snapshot.
-        _ = shutil.copytree(self.fixture_root, snapshot, symlinks=True)
+        copy_fixture_snapshot(self.fixture_root, snapshot)
 
     @override
     def setUp(self) -> None:
         environment = {**fixture_git_environment(self.fixture_root.parent), "GIT_CONFIG_SYSTEM": os.devnull}
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
         super().setUp()
+
+    @gate_suites("hooks")
+    def test_snapshot_keeps_runtime_links_and_drops_publication_state(self) -> None:
+        source = self.fixture_snapshot / "publication-source"
+        fixture_state = source / "config" / build_folders.FIXTURE_PUBLICATION_DIR
+        fixture_state.mkdir(parents=True)
+        self.write(fixture_state / "roots.json", "{}")
+        snapshot = self.fixture_snapshot / "publication-proof"
+        with (mock.patch.object(self, "fixture_root", source),
+              mock.patch.object(self, "bin", source / "tools/bin")):
+            self.install_tool_runtime()
+            self.save_fixture_seed(snapshot)
+        self.assertFalse((snapshot / fixture_state.relative_to(source)).exists())
+        for folder in ("scripts", "config"):
+            link = source / "tools" / folder
+            saved = snapshot / link.relative_to(source)
+            self.assertEqual(saved.readlink(), link.readlink())
+            self.assertTrue(saved.is_dir())
 
     @gate_suites("hooks")
     def test_finished_local_job_wins_when_polling_crosses_the_deadline(self) -> None:
@@ -369,13 +385,11 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 def route(repo: Path, *, mode: gate.SuiteMode, full: bool,
                           module_time_limit_s: float, selected: gate.AllModules | gate.TreeSelection,
                           gate_job: StepJob | GateJobNotRecorded, type_dirs: Sequence[str],
-                          assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope,
-                          pin: GatePin) -> gate.GateRun | str:
+                          assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope) -> gate.GateRun | str:
                     # Only a type check run asks the AWS box for the type check.
                     self.assertEqual(type_dirs, ())
                     self.assertEqual(assignment, aws.assignment)
                     self.assertEqual(daily_limit, COUNTED_IN_DAILY_LIMIT)
-                    self.assertEqual(pin, NO_PIN)
                     self.assertEqual(gate_job, StepJob("test-affected"))
                     self.assertEqual(repo, self.checkout)
                     self.assertEqual(mode, gate.SuiteMode.TARGETED)

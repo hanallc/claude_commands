@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, redirect_stderr
+from contextlib import ExitStack, contextmanager, redirect_stderr
 from datetime import datetime, timezone
 import io
 import json
@@ -10,12 +10,13 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import tempfile
 import sys
 from typing import cast, override
 from unittest import mock
 import unittest
 
-from scripts.lib import finished_output, land_main, main_push_lock, unit_runs
+from scripts.lib import finished_output, land_main, main_push_lock, output_sweep_request, testing_marker, unit_runs
 from scripts.lib.rerun_test_support import SCRIPTS, ScriptRepositoryTestCase
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import behavior_check
@@ -51,6 +52,24 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
     def completion(self) -> Path:
         common = self.git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
         return Path(common) / "post-push-completed"
+
+    def test_exact_hook_checkout_keeps_its_prefix_until_cleanup(self) -> None:
+        from scripts.buildlog.store import host_name
+        from scripts.lib.build_copies_test_support import write_private_build_roots
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+
+        config = config_environment(self.root / "config")
+        write_private_build_roots(Path(config["CONF_DIR"]) / "build_folders.conf", self.root, host_name())
+        managed = self.root / "build"
+        managed.mkdir(parents=True, exist_ok=True)
+        commit = self.git("rev-parse", "HEAD").stdout.strip()
+        with (mock.patch.dict(os.environ, config),
+              mock.patch.object(tempfile, "gettempdir", return_value=str(managed))):
+            with land_main.exact_hook_checkout(self.repo, commit) as exact:
+                require_prefix_before_legacy(exact)
+                self.assertEqual(self.git("-C", str(exact), "rev-parse", "HEAD").stdout.strip(), commit)
+            self.assertFalse(exact.exists())
+
 
     def test_fetches_the_symbolic_remote_head_without_updating_local_refs(self) -> None:
         writer = self.root / "writer"
@@ -138,9 +157,56 @@ os.execvp(program, [program, {str(self.remote)!r}])
                 raise subprocess.CalledProcessError(exit_status, argv)
             return subprocess.CompletedProcess(argv, 0, "", "")
 
+        # The fake subprocess.run records the call, so the live-start refusal does not apply here.
         with (mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(output_sweep_request, "refuse_live_submit_in_test"),
               mock.patch.object(subprocess, "run", side_effect=submit_or_run)):
             yield submissions
+
+    def test_a_test_run_never_starts_the_real_detached_submit(self) -> None:
+        real = "/run/current-system/sw/bin/systemd-run"
+        live = Path("/home/fixture/.claude")
+        marked = self.root / "marked"
+        cases = ((marked, live, real, True), (None, live, real, False), (marked, live, str(marked / "bin/systemd-run"), False),
+                 (None, Path("/build/test-runs/unit/1/repo"), real, True),
+                 (None, Path("/build/gate-test-runs/unit/1/repo"), real, True),
+                 (None, Path("/build/test-runs/unit/1/repo"), "/build/test-runs/unit/1/bin/systemd-run", False),
+                 (marked, live, None, True))
+        for marker, repository, program, refused in cases:
+            with self.subTest(marker=marker, repository=repository, program=program), ExitStack() as stack:
+                _ = stack.enter_context(mock.patch.object(testing_marker, "active_test_run_folder", return_value=marker))
+                _ = stack.enter_context(mock.patch.object(sys, "platform", "linux"))
+                _ = stack.enter_context(mock.patch("shutil.which", return_value=program))
+                if refused:
+                    with self.assertRaisesRegex(output_sweep_request.LiveSubmitInTest, "starts no real detached"):
+                        output_sweep_request.refuse_live_submit_in_test(repository)
+                else:
+                    output_sweep_request.refuse_live_submit_in_test(repository)
+
+    def test_a_refused_test_submit_starts_nothing_and_says_why(self) -> None:
+        commit = self.next_commit()
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        started: list[list[str]] = []
+
+        def record(argv: list[str], **keywords: object) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "systemd-run":
+                started.append(argv)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return run(argv, **keywords)
+
+        with (testing_marker.mark_test_run_folder(self.root),
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
+              mock.patch.object(sys, "platform", "linux"),
+              mock.patch("shutil.which", return_value="/run/current-system/sw/bin/systemd-run"),
+              mock.patch.object(subprocess, "run", side_effect=record),
+              redirect_stderr(io.StringIO()) as errors):
+            _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
+        self.assertEqual(started, [])
+        self.assertIn("a test run starts no real detached sweep", errors.getvalue())
+
+    def tips_landed_submission(self) -> list[str]:
+        return ["systemd-run", "--user", "--collect", "--no-block", "--quiet", f"--working-directory={self.repo}", "--",
+                sys.executable, "-u", str(SCRIPTS / "worktree/tips.py"), "landed"]
 
     def test_a_main_push_from_a_linked_worktree_submits_the_sweep(self) -> None:
         commit = self.next_commit()
@@ -186,8 +252,9 @@ with Path({str(log)!r}).open("a") as out:
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
         self.assertTrue(log.exists(), result.stderr)
         submissions = log.read_text().splitlines()
-        self.assertEqual(len(submissions), 1)
+        self.assertEqual(len(submissions), 2)
         self.assertEqual(cast(list[str], json.loads(submissions[0]))[-3:], ["--unused-folders", "--repo", str(self.repo)])
+        self.assertEqual(cast(list[str], json.loads(submissions[1])), self.tips_landed_submission()[1:])
 
         fork = self.root / "fork" / self.remote.name
         fork.parent.mkdir()
@@ -213,8 +280,9 @@ with Path({str(log)!r}).open("a") as out:
         with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
             _ = land_main.push_to_origin(clone, f"{commit}:refs/heads/main", land_main.checked_git)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
-        self.assertEqual(len(submissions), 1)
+        self.assertEqual(len(submissions), 2)
         self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+        self.assertEqual(submissions[1], self.tips_landed_submission())
 
     def test_retirement_submits_the_same_repository_sweep_as_a_main_push(self) -> None:
         commit = self.next_commit()
@@ -225,7 +293,8 @@ with Path({str(log)!r}).open("a") as out:
 
         command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
                    sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
-        self.assertEqual(submissions, [command, command])
+        tips = self.tips_landed_submission()
+        self.assertEqual(submissions, [command, tips, command, tips])
 
     def test_a_relative_ssh_push_path_does_not_match_an_absolute_origin(self) -> None:
         relative = "git@example.invalid:group/remote.git"
@@ -241,8 +310,9 @@ with Path({str(log)!r}).open("a") as out:
             self.assertEqual(submissions, [])
             _ = self.git("remote", "set-url", "origin", relative)
             finished_output.submit_unused_folder_sweep(self.repo)
-        self.assertEqual(len(submissions), 1)
+        self.assertEqual(len(submissions), 2)
         self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+        self.assertEqual(submissions[1], self.tips_landed_submission())
 
     def test_a_local_push_uses_the_origin_symlink_name_for_the_checkout(self) -> None:
         alias = self.root / "alias.git"
@@ -256,8 +326,9 @@ with Path({str(log)!r}).open("a") as out:
         with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
             _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
-        self.assertEqual(len(submissions), 1)
+        self.assertEqual(len(submissions), 2)
         self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+        self.assertEqual(submissions[1], self.tips_landed_submission())
 
     def test_an_unchanged_tip_with_a_completion_record_skips_the_push_and_hook(self) -> None:
         self.install_hook()
@@ -291,7 +362,7 @@ with Path({str(log)!r}).open("a") as out:
                 for command in ([*prefix, "ls-remote", "--symref", "--", "origin", "HEAD", "refs/heads/main"],
                                 [*prefix, "push", "origin", f"{commit}:refs/heads/main"]):
                     commands.assert_any_call(command, capture_output=True, text=True, check=False,
-                                             timeout=None, env=expected_environment)
+                                             timeout=None, env=expected_environment, pass_fds=mock.ANY)
                 self.assertEqual(sum("ls-remote" in cast(list[str], call.args[0])
                                      for call in commands.call_args_list), 1)
                 self.assertEqual(os.environ["GIT_CONFIG_PARAMETERS"], inherited)

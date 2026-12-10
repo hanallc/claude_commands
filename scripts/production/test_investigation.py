@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import TextIO, cast, override
 from unittest.mock import patch
 
-from scripts.console_text.test_support import accepting_console_text, real_review_question
+from scripts.console_text.test_support import accepting_console_text, real_review_question, rewriting_reader
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
-from scripts.production import investigation, list_exchange, staff, the_list
+from scripts.production import investigation, list_exchange, repair_l2633_requesters, staff, the_list
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.review_links import change_page, new_item_dialog, reply_tokens, review_page, test_review_page
 
@@ -61,25 +61,106 @@ class InvestigationTests(unittest.TestCase):
             result = investigation.main(arguments)
         return result, output.getvalue(), errors.getvalue()
 
-    def test_answer_refuses_a_draft_and_records_a_model_outage(self) -> None:
+    def test_remove_checks_the_owner_chain_and_hides_the_entry(self) -> None:
+        _ = self.enterContext(patch.object(staff, "runtime_id", side_effect=staff.caller_identity))
+        reports = tuple(investigation.file(OWNER.id, title, "Why did the check fail?",
+                         waiting_why="The owner checks the result.") for title in ("First check", "Second check"))
+        owner_args = ("--owner", OWNER.id)
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": OTHER.current_session}):
+            code, output, error = self.command("remove", "--id", reports[0].id, *owner_args)
+        self.assertEqual((code, output), (1, ""))
+        self.assertEqual(error.splitlines(), [
+            f"investigation: {reports[0].id}: only the owner or a parent can remove this investigation"])
+        self.assertEqual(investigation.records(OWNER.id), list(reports))
+        self.assertEqual(self.command("remove", "--id", reports[0].id), (0, f"removed {reports[0].id}\n", ""))
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
+            self.assertEqual(self.command("remove", "--id", reports[1].id, *owner_args),
+                             (0, f"removed {reports[1].id}\n", ""))
+        self.assertEqual(investigation.records(OWNER.id, include_read=True), [])
+        self.assertEqual(self.command("remove", "--id", reports[0].id),
+                         (1, "", f"investigation: {reports[0].id}: no investigation for owner {OWNER.id}\n"))
+        self.assertEqual(self.command("answer", "--id", reports[0].id, "--text", "The build stopped."),
+                         (1, "", f"investigation: {reports[0].id}: no investigation for owner {OWNER.id}\n"))
+        self.assertEqual(self.command("remove", "--id", "I999"),
+                         (1, "", f"investigation: I999: no investigation for owner {OWNER.id}\n"))
+
+    def test_requester_repair_removes_the_false_mockup_from_both_records(self) -> None:
+        bob = replace(LIST_KEEPER, name="bob")
+        builds = replace(RUNNER, name="builds")
+        morty = replace(OTHER, kind="producer", name="morty")
+        members = staff.StaffSnapshot((bob, builds, morty, OWNER))
+        words = "Check the build result."
+        wrong_words = f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"
+        native = investigation.file(bob.id, "Check the build result", wrong_words, waiting_why="The build must finish.")
+        path = investigation.review_record_path(bob.id, native.id)
+        report = the_list.report_from_investigation(native, the_list.ReportKind.BUG, investigation.investigation_record_key(native))
+        saved = investigation.file_on_list(path, lambda _item: the_list.file_report(
+            bob.id, report, native.title, owner=OWNER.id, producer=bob.id, unit=OWNER.name, source="nate via /new_item"))
+        assert isinstance(saved.list_destination, investigation.ListDestination)
+        identity = f"L{saved.list_destination.number}"
+        with (patch.object(repair_l2633_requesters, "RECORDS", {identity: ("builds", native.id)}),
+              patch.object(staff, "snapshot", return_value=members),
+              patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": morty.current_session}),
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(repair_l2633_requesters.main([]), 0)
+            self.assertEqual(the_list.load(bob.id, identity).requested_by, the_list.RequestedBy.NATE)
+            self.assertEqual(investigation.load(bob.id, native.id).question, wrong_words)
+            self.assertEqual(repair_l2633_requesters.main(["--write"]), 0)
+            changed = the_list.load(bob.id, identity)
+            self.assertEqual(changed.requested_by, builds.id)
+            assert isinstance(changed.report, the_list.ListReport)
+            self.assertEqual(changed.report.words, words)
+            self.assertEqual(investigation.load(bob.id, native.id).question, words)
+            list_path = the_list.folder(bob.id) / f"{identity}.md"
+            saved_times = (list_path.stat().st_mtime_ns, path.stat().st_mtime_ns)
+            self.assertEqual(repair_l2633_requesters.main(["--write"]), 0)
+            self.assertEqual((list_path.stat().st_mtime_ns, path.stat().st_mtime_ns), saved_times)
+            self.assertEqual(the_list.load(bob.id, identity), changed)
+
+    def test_answer_saves_a_refused_draft_in_its_simple_form(self) -> None:
+        """List 2495: an Investigation answer is never refused. A failed draft saves in its simple form."""
+        report = investigation.file(OWNER.id, "Find the cause", "Why did it stop?", waiting_why="The owner answers.")
+        draft = "Read /tmp/result.txt."
+        simple = "The download stopped when the disk filled."
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              rewriting_reader(simple) as seen):
+            code, _, errors = self.command("answer", "--id", report.id, "--text", draft)
+            self.assertEqual(code, 0, errors)
+            saved = investigation.load(OWNER.id, report.id)
+            self.assertEqual(saved.answer, simple)
+            reads = list(seen)
+            self.assertEqual(reads[-1], simple)
+            # A repeat with the same original words is a success with no second save.
+            code, _, errors = self.command("answer", "--id", report.id, "--text", draft)
+            self.assertEqual(code, 0, errors)
+            self.assertEqual(investigation.load(OWNER.id, report.id), saved)
+            self.assertEqual(seen, reads)
+
+    def test_answer_records_a_model_outage(self) -> None:
         self.assertEqual(self.command("file", "--title", "Find the cause", "--question", "Why did it stop?")[0], 0)
-        before = investigation.load(OWNER.id, "I1")
         directory = self.root / "notify"
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(directory)}),
               patch.object(review, "review_question", new=real_review_question),
               patch.object(review, "_review", return_value=review.Unreviewed("reviewer unavailable")) as reader):
-            code, _, errors = self.command("answer", "--id", "I1", "--text", "Read /tmp/result.txt.")
-            self.assertEqual(code, 1)
-            self.assertIn("Revise the investigation answer draft. omit-file-path: /tmp/result.txt", errors)
-            self.assertEqual(investigation.load(OWNER.id, "I1"), before)
-            reader.assert_not_called()
-
             answer = "The download stopped when the disk filled."
             code, _, errors = self.command("answer", "--id", "I1", "--text", answer)
             self.assertEqual(code, 0, errors)
             self.assertEqual(investigation.load(OWNER.id, "I1").answer, answer)
             self.assertIn("unreviewed: reviewer unavailable", (directory / "review.jsonl").read_text())
             reader.assert_called_once()
+
+    def test_answer_saves_the_words_when_the_reader_gives_no_rewrite(self) -> None:
+        """List 2495: a model refusal with no rewrite saves the words as given, at the first call."""
+        report = investigation.file(OWNER.id, "Find the cause", "Which check failed?",
+                                    waiting_why="The owner answers.")
+        first = "The check failed."
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question",
+                           return_value=review.QuestionReviewFailed(first, ("Name the check.",))),
+              patch.object(review, "rewrite_question", return_value="")):
+            code, _, errors = self.command("answer", "--id", report.id, "--text", first)
+            self.assertEqual(code, 0, errors)
+            self.assertEqual(investigation.load(OWNER.id, report.id).answer, first)
 
     def test_answer_reviews_without_the_owner_lock_and_refuses_a_changed_record(self) -> None:
         report = investigation.file(OWNER.id, "Find the cause", "Which check failed?",
@@ -109,6 +190,7 @@ class InvestigationTests(unittest.TestCase):
         row, = the_list.records(LIST_KEEPER.id)
         self.assertEqual(item.list_destination, investigation.ListDestination(LIST_KEEPER.id, row.number))
         self.assertEqual((row.owner, row.producer), (OWNER.id, OTHER.id))
+        self.assertEqual(row.requested_by, OWNER.id)
         self.assertEqual((item.owner, item.title, item.question, item.answer), (OWNER.id, title, question, ""))
         self.assertEqual(item.state, investigation.InvestigationState.OPEN)
         self.assertTrue(item.filed)
@@ -152,6 +234,15 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual((first.id, second.id), ("I1", "I2"))
         self.assertEqual(investigation.load(OTHER.id, first.id), first)
         self.assertEqual(investigation.load(OWNER.id, second.id), second)
+
+    def test_file_refuses_a_long_title_before_it_saves(self) -> None:
+        _ = write_config_fixture(self.root / "config" / "the_list.conf", "max_chars.title=200\n")
+        result, output, errors = self.command("file", "--title", "Find the cause ".ljust(201, "x"),
+                                              "--question", "Why did it stop?")
+        self.assertEqual((result, output), (1, ""), errors)
+        self.assertIn("A title has 201 characters. The limit is 200.", errors)
+        self.assertEqual(investigation.records(OWNER.id), [])
+        self.assertEqual(the_list.records(LIST_KEEPER.id), [])
 
     def test_file_refuses_an_unreadable_staff_record(self) -> None:
         _ = (self.root / "staff.json").write_text("invalid staff record")

@@ -20,9 +20,48 @@ It refuses an unrecorded checkout or a detached HEAD.
 
 Landed cleanup reports the checkout and its assigned output for manual review.
 It keeps the worktree record until the checkout and its Git registration are absent.
+A present tree with no work of its own stays, because a unit can use it before its first commit.
+An absent tree has no user, so `end_landed` ends its record even with no work of its own.
 If worktree setup fails, the checkout stays for review.
 
 Worktree creation releases its source lease before it prepares the target link and calls `write_record()`.
+
+## Finish
+
+`worktrees.py finish <path>` ends a phase worktree after its merge reaches main.
+It runs every check before the first removal, so a refusal changes nothing:
+
+- the checkout has no uncommitted or untracked file;
+- the checkout has no ignored file that no build or tool makes again. Only `__pycache__`, `.pytest_cache`, `.direnv` and the `target` link are made again;
+- the landed-record checks of `end_landed` pass, except the keep of a tree with no work of its own;
+- each local, origin and push tip of the branch is on the origin `main` tip;
+- `origin_retention` and `branch_keep_reason` permit the branch delete;
+- the process scan of `finished_worktrees.py` finds no process in the checkout;
+- the build output locks are free.
+
+Then it runs `git worktree remove` under the checkout publication names and the move lock.
+`finished_output.remove_finished_output` removes the build output.
+`finish_absent_record` checks the branch again and deletes the origin branch, the local branch and its config.
+A rerun after a stop continues from the first part that is still present.
+
+| Exit | Meaning | Next step |
+| --- | --- | --- |
+| 0 | The checkout, the output and both branches are gone. | None. |
+| 1 | The printed reason keeps the worktree. | Fix the cause, then run finish again. |
+| 3 | A pushed branch is not on main. | Send the line to bob through the showrunner. |
+| 4 | The checkout has uncommitted work or ignored files that only it holds. | The producer and the showrunner decide. To drop the work, run `finish --discard`. |
+
+`worktrees.py finish --discard <path>` drops the work: it skips the check of uncommitted files and the check that the branch is on main.
+Before it deletes a branch, it writes one line to `discarded.log` in the worktrees state folder: the time, the branch, the local commit and the origin commit. Use these commit ids to make the branch again.
+It removes the checkout with `git worktree remove --force`, then the build output, the origin branch and the local branch.
+All other checks stay: staff use, processes, output locks and other worktrees on the branch.
+Only the producer and the showrunner decide to drop work.
+
+`worktrees.py make` and `make_worktree.sh` refuse a new worktree while the unit has an idle worktree.
+An idle worktree is on the local `origin/main` history, clean and free of processes.
+The refusal prints one finish command for each idle worktree.
+
+## Remove
 
 `worktrees.py remove <path>` reports the checkout and its assigned output.
 Use `--repo WORD` to select the repository. The command uses the checkout at `<path>` by default.

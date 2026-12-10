@@ -26,6 +26,7 @@ from scripts.agents.remote import local_machine
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.buildlog import store
 from scripts.copies import copies
+from scripts.lib import folder_publication
 from scripts.lib import (
     build_copies, build_folder_lock, build_folders, conf, copy_record, file_lock, finished_output,
     git_files, git_rescue, scratch, session_folder,
@@ -1359,7 +1360,7 @@ class BuildCopiesTests(unittest.TestCase):
         rules = build_folders.FixedFolderRemovalRules.read()
         with (
             ExitStack() as leases,
-            mock.patch.object(build_folders, "_settings", side_effect=AssertionError("The scan read configuration")),
+            mock.patch.object(folder_publication, "folder_settings", side_effect=AssertionError("The scan read configuration")),
             mock.patch.object(os, "scandir", wraps=os.scandir) as scan,
             mock.patch.object(os, "stat", wraps=os.stat) as status,
             mock.patch.object(os, "lstat", wraps=os.lstat) as link_status,
@@ -1375,7 +1376,7 @@ class BuildCopiesTests(unittest.TestCase):
         settings = conf.read_or_repository("build_folders")
         effective_root = build_folders.build_root()
         with (
-            mock.patch.object(build_folders, "_settings", return_value=settings),
+            mock.patch.object(folder_publication, "folder_settings", return_value=settings),
             mock.patch.object(os, "open", side_effect=PermissionError("build root unreadable")),
             mock.patch.object(os, "lstat", wraps=os.lstat) as link_status,
             mock.patch.object(os, "stat", wraps=os.stat) as status,
@@ -2605,6 +2606,8 @@ with folders.temporary_build_folder(request) as path:
         self.assertTrue(path.is_relative_to(build_root))
         self.assertTrue(path.resolve().is_relative_to(real_root))
 
+        info = self.root.stat()
+        self.enterContext(build_folders.verified_guest_removal_root(self.root, (info.st_dev, info.st_ino)))
         lock_path = path / "target.lock"
         with lock_path.open("r+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

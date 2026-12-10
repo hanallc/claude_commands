@@ -13,7 +13,6 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.lib.helper_tree_test_support import verify_test_environment
-from scripts.aws_target.hana_placement import HanaControlTransport
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service as service, placement
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.build_targets import build_targets, targets
@@ -50,17 +49,16 @@ class RoutingRuleTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(message, result.stderr)
 
-    def test_gpu_box_flags_need_a_value_and_the_hana_gpu_target(self) -> None:
+    def test_outside_daily_limit_needs_a_value_and_the_hana_gpu_target(self) -> None:
         parser = shell_functions(Path(__file__).with_name("verify.sh"),
                                  "verify_option_takes_value", "parse_routing_arguments")
         script = parser + '\nCMD=test\nparse_routing_arguments "$@"\nprintf "%s|" "${GPU_RUN_FLAGS[@]}" "${ARGS[@]}"'
         cases = (
-            (("--region",), 2, "--region needs a value."),
-            (("--box-type", "g6.2xlarge", "--target", "mac"), 2,
-             "--box-type, --region and --outside-daily-limit need --target hana-gpu."),
-            (("pkg", "--target", "hana-gpu", "--box-type", "g6.2xlarge", "--region", "eu-west-3",
-              "--outside-daily-limit", "nate allows it"), 0,
-             "--box-type|g6.2xlarge|--region|eu-west-3|--outside-daily-limit|nate allows it|pkg|"),
+            (("--outside-daily-limit",), 2, "--outside-daily-limit needs a value."),
+            (("--outside-daily-limit", "nate allows it", "--target", "mac"), 2,
+             "--outside-daily-limit needs --target hana-gpu."),
+            (("pkg", "--target", "hana-gpu", "--outside-daily-limit", "nate allows it"), 0,
+             "--outside-daily-limit|nate allows it|pkg|"),
         )
         with tempfile.TemporaryDirectory() as directory:
             for words, status, text in cases:
@@ -270,11 +268,11 @@ class RemoteWaitStateTests(VerifyMacOffloadFixture):
     """The machine watch counts a waiting_ssh step only for the target that the state names."""
 
     def declined_states(self, mode: str, reason: str) -> list[str]:
-        """Read the states for a Hana check with the given runner result."""
-        settings = self.root / "hana_aws.conf"
+        """Read the states for a check on an SSH peer with the given runner result."""
+        settings = self.root / "peer.conf"
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace("targets=mac,natedev", "targets=mac,natedev,peer")
-            + "kind.peer=ssh\nplatform.peer=linux\nsettings.peer=hana_aws.conf\nenabled.peer=on\nlanes.peer.hana=1\n")
+            + f"kind.peer=ssh\nplatform.peer=macos\nsettings.peer=peer.conf\nenabled.peer=on\nlanes.peer.{self.root.name.lower()}=1\n")
         states = self.root / "step-states"
         _ = (self.root / ".git/config").write_text("[remote \"origin\"]\nurl=https://example.com/team/hana\n")
         git = self.bin_directory / "git"
@@ -297,15 +295,13 @@ raise SystemExit(75)
         with mock.patch.dict(os.environ, self.environment, clear=True):
             repository = eligibility.repository_identity(self.root)
             assert isinstance(repository, eligibility.KnownRepository), repository
-            _ = write_config_fixture(settings,
-                f"execution_transport=hana-control\nhost=fake-hana\n"
-                + f"repository_identity={repository.key}\nkinds=check,lint\nstep_memory_gib=24\n", template="hana_aws")
+            _ = write_config_fixture(settings, "host=fake-peer\n", template="mac_test")
             args = offload.parser().parse_args(["run", "--repo-root", str(self.root),
                 "--package", "sample", "--settings", str(settings), "--target", "peer",
                 "--verb", "check", "--kind", "check", "--call-id", f"fixture-{os.getpid()}-hana",
                 "--result", str(assigned.with_suffix(".result"))], namespace=offload.CliArguments())
             request = offload.submit_direct_placement(offload.request_from_arguments(args), 1.0,
-                                                       HanaControlTransport(settings, "fake-hana"))
+                                                       eligibility.read_config(settings, target="peer"))
             assert isinstance(request.placement, offload.AssignedOffloadRequest)
             admission_client.write_assignment(assigned, wire.Assignment(request.placement.assignment))
         result = self.call_mac_functions('step_state() { printf "%s\\n" "$*" >> "$TEST_STEP_STATES"; }\n'

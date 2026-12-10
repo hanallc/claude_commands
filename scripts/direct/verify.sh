@@ -35,6 +35,7 @@
 #   --no-cache           test, lint: ignore saved results
 #   --attached           build: stay in the foreground; never detach
 #   --target <name>      pin movable steps to one configured target
+#   --item LNNNN        name the List item for all steps
 #   --mac "<reason>"     pin movable steps to the Mac
 #   --local "<reason>"   pin steps to natedev
 #   --session-dir <dir>  use a worker session; put this before the command
@@ -83,9 +84,8 @@
 # --local "<reason>" runs on natedev for a test that cannot pass on macOS.
 # --target <name> selects one configured target, including natedev.
 # The command waits for that target without a fallback.
-# With --target hana-gpu, --box-type <type> and --region <region> pin the box,
-# and --outside-daily-limit "<nate's words>" puts the run outside
-# daily_limit_usd.
+# With --target hana-gpu, --outside-daily-limit "<nate's words>" puts the run
+# outside daily_limit_usd.
 #
 # A manual run without a worker session always runs the tests.
 # UNIT_RUN_DIR, UNIT_SESSION_DIR or --session-dir enables saved results.
@@ -300,7 +300,7 @@ parse_routing_arguments() {
                 fi
                 PINNED_TARGET=$2
                 ;;
-            --box-type|--region|--outside-daily-limit)
+            --outside-daily-limit)
                 if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
                     printf 'verify.sh: %s needs a value.\n' "$1" >&2
                     exit 2
@@ -394,7 +394,7 @@ parse_routing_arguments() {
         fi
     fi
     if [[ ${#GPU_RUN_FLAGS[@]} -gt 0 && "$PINNED_TARGET" != hana-gpu ]]; then
-        echo 'verify.sh: --box-type, --region and --outside-daily-limit need --target hana-gpu.' >&2
+        echo 'verify.sh: --outside-daily-limit needs --target hana-gpu.' >&2
         exit 2
     fi
     if [[ -n "$PINNED_TARGET" ]]; then
@@ -409,6 +409,7 @@ parse_routing_arguments() {
 
 
 # The queue reads this case pattern to find the options that take a value.
+# The pattern includes the old box flags for saved commands on the Builds page.
 verify_option_takes_value() {
     case "$1" in
         --tree|--test|--name|--run-ignored|--features|--filter|--gpu-tests|--bin|--example|--target|--env|--fetch|--mac|--local|--box-type|--region|--outside-daily-limit)
@@ -581,6 +582,26 @@ print(" ".join(targets))
     fi
 }
 
+verify_item_args=()
+while (( $# )); do
+    if [[ "$1" == --item ]]; then
+        if [[ ! "${2:-}" =~ ^L[1-9][0-9]*$ ]]; then
+            echo 'verify.sh: Use --item L<number> to name the List item.' >&2
+            exit 2
+        fi
+        export BUILDLOG_ITEM="$2" BUILDLOG_ITEM_SOURCE=SUBMITTED
+        shift 2
+    elif [[ "$1" == --session-dir ]] || verify_option_takes_value "$1"; then
+        verify_item_args+=("${@:1:2}")
+        shift "$(( $# > 1 ? 2 : 1 ))"
+    else
+        verify_item_args+=("$1")
+        shift
+    fi
+done
+set -- "${verify_item_args[@]}"
+unset verify_item_args
+
 VERIFY_QUERY_ARGS=("$@")
 if [[ "${1:-}" == --session-dir ]]; then
     VERIFY_QUERY_ARGS=("${VERIFY_QUERY_ARGS[@]:2}")
@@ -669,25 +690,30 @@ VERIFY_OWNED_PIN=""
 finish_verify_script_pin() {
     [[ -n "$VERIFY_OWNED_PIN" ]] || return 0
     local saved_traps cleanup_signal="" cleanup_status=0 cleanup_pid cause=""
+    local start="${VERIFY_START_DIR:-}" identity="${VERIFY_SCRIPT_PIN_IDENTITY:-}" owner=$$
+    if [[ -z "$start" ]]; then
+        start="$(git rev-parse --show-toplevel)" || return 0
+        start="$start/scripts/direct"
+        read -r owner < "$VERIFY_OWNED_PIN/.verify-owner" || return 0
+        identity="${identity:-$(stat -c '%d:%i' -- "$VERIFY_OWNED_PIN")}"
+    fi
     saved_traps="$(trap -p INT TERM HUP)"
     trap 'cleanup_signal=SIGINT' INT
     trap 'cleanup_signal=SIGTERM' TERM
     trap 'cleanup_signal=SIGHUP' HUP
-    if mv -- "$VERIFY_OWNED_PIN/.verify-owner" "$VERIFY_OWNED_PIN/.removing" 2>/dev/null; then
-        # Status 75 gives removal to the sweep that holds the copy.
-        flock -x -n -E 75 -F "$VERIFY_OWNED_PIN/.sweep-lock" rm -rf -- "$VERIFY_OWNED_PIN" 2>/dev/null &
-        cleanup_pid=$!
-        if [[ -z "$cleanup_signal" ]]; then wait "$cleanup_pid" || cleanup_status=$?; fi
-        if [[ -n "$cleanup_signal" ]]; then
-            kill -KILL "$cleanup_pid" 2>/dev/null || true
-            wait "$cleanup_pid" 2>/dev/null || true
-            cause="cleanup interrupted by $cleanup_signal"
-        elif (( cleanup_status != 0 && cleanup_status != 75 )); then
-            cause="cleanup lock or removal failed"
-        fi
-        if [[ -n "$cause" && -d "$VERIFY_OWNED_PIN" ]]; then
-            printf 'kept for a manual removal list: %s (verify, %s)\n' "$VERIFY_OWNED_PIN" "$cause" >&2
-        fi
+    "$start/../lib/py" -IB "$start/../lib/build_folders.py" \
+        remove-verify-pin "$VERIFY_OWNED_PIN" "$owner" "$identity" --phase "${1:-attached}" >/dev/null 2>&1 &
+    cleanup_pid=$!
+    if [[ -z "$cleanup_signal" ]]; then wait "$cleanup_pid" || cleanup_status=$?; fi
+    if [[ -n "$cleanup_signal" ]]; then
+        kill -KILL "$cleanup_pid" 2>/dev/null || true
+        wait "$cleanup_pid" 2>/dev/null || true
+        cause="cleanup interrupted by $cleanup_signal"
+    elif (( cleanup_status != 0 )); then
+        cause="cleanup lock or removal failed"
+    fi
+    if [[ -n "$cause" && -d "$VERIFY_OWNED_PIN" ]]; then
+        printf 'kept for a manual removal list: %s (verify, %s)\n' "$VERIFY_OWNED_PIN" "$cause" >&2
     fi
     VERIFY_OWNED_PIN=""
     trap - INT TERM HUP
@@ -701,7 +727,7 @@ verify_scripts_git() (
 )
 
 pin_verify_scripts() {
-    local repo commit status parent run
+    local repo commit status parent run created name
     [[ "$OSTYPE" == linux* ]] || return 0
     repo="$(verify_scripts_git -C "$VERIFY_START_DIR" rev-parse --show-toplevel 2>/dev/null)" || return 0
     [[ "$VERIFY_START_DIR/verify.sh" -ef "$repo/scripts/direct/verify.sh" ]] || return 0
@@ -721,31 +747,34 @@ pin_verify_scripts() {
     if [[ ! -d "$parent" ]]; then
         TMPDIR="$parent" source "$VERIFY_START_DIR/../lint/invoke.sh" --prepare-temp || return 2
     fi
-    # Own the private directory before publishing it for handoff.
-    trap '[[ -z "$VERIFY_OWNED_PIN" ]] || rm -rf -- "$VERIFY_OWNED_PIN"' EXIT
-    if ! parent="$(cd -- "$parent" 2>/dev/null && pwd -P)" || [[ "$parent" == / ]] ||
-            ! VERIFY_OWNED_PIN="$(mktemp -d "$parent/verify-scripts.XXXXXXXX" 2>/dev/null)"; then
+    if ! parent="$(cd -- "$parent" 2>/dev/null && pwd -P)" || [[ "$parent" == / ]]; then
         printf '%s\n' 'verify.sh: cannot create the private script copy' >&2
         return 2
     fi
-    if ! printf '%s\n' "$$" > "$VERIFY_OWNED_PIN/.verify-owner"; then
-        rm -rf -- "$VERIFY_OWNED_PIN"
-        VERIFY_OWNED_PIN=""
-        printf '%s\n' 'verify.sh: scripts are not pinned: could not record the copy owner' >&2
-        return 0
+    if created="$(
+        unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+        GIT_OPTIONAL_LOCKS=0 "$VERIFY_START_DIR/../lib/py" -IB "$VERIFY_START_DIR/../lib/build_folders.py" \
+            create-verify-pin "$parent" "$$" "$repo" "$commit"
+    )"; then
+        read -r name VERIFY_SCRIPT_PIN_IDENTITY <<< "$created"
+    else
+        status=$?
+        if (( status == 3 )); then
+            printf '%s\n' 'verify.sh: scripts are not pinned: could not copy the script tree' >&2
+            return 0
+        fi
+        if (( status == 1 )); then return 1; fi
+        printf '%s\n' 'verify.sh: cannot create the private script copy' >&2
+        return 2
     fi
+    VERIFY_OWNED_PIN="$parent/$name"
+    export VERIFY_SCRIPT_PIN_IDENTITY
     trap 'finish_verify_script_pin' EXIT
-    # Use local timestamps so a future commit date does not trigger a helper reload.
-    if (verify_scripts_git -C "$repo" archive "$commit" scripts | tar -mxf - -C "$VERIFY_OWNED_PIN") 2>/dev/null &&
-            [[ -x "$VERIFY_OWNED_PIN/scripts/direct/verify.sh" && -x "$VERIFY_OWNED_PIN/scripts/lib/py" ]] &&
-            : > "$VERIFY_OWNED_PIN/.sweep-lock" &&
-            printf '%s\0%s\0' "$repo" "$commit" > "$VERIFY_OWNED_PIN/.verify-source"; then
-        export VERIFY_SCRIPT_PIN="$VERIFY_OWNED_PIN" VERIFY_SCRIPT_REPO="$repo" VERIFY_SCRIPT_COMMIT="$commit"
-        shopt -s execfail
-        exec "$BASH" "$VERIFY_SCRIPT_PIN/scripts/direct/verify.sh" "$@" || true
-        shopt -u execfail
-        unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT
-    fi
+    export VERIFY_SCRIPT_PIN="$VERIFY_OWNED_PIN" VERIFY_SCRIPT_REPO="$repo" VERIFY_SCRIPT_COMMIT="$commit"
+    shopt -s execfail
+    exec "$BASH" "$VERIFY_SCRIPT_PIN/scripts/direct/verify.sh" "$@" || true
+    shopt -u execfail
+    unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT
     finish_verify_script_pin
     trap - EXIT
     printf '%s\n' 'verify.sh: scripts are not pinned: could not copy the script tree' >&2
@@ -765,7 +794,7 @@ if [[ -n "${VERIFY_SCRIPT_PIN:-}" && "${VERIFY_SCRIPT_PIN##*/}" == verify-script
         trap 'finish_verify_script_pin' EXIT
     fi
 else
-    unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT
+    unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT VERIFY_SCRIPT_PIN_IDENTITY
     case "${VERIFY_QUERY_ARGS[0]:-}" in
         check|test|lint|doc|build|example|*,*) pin_verify_scripts "$@" ;;
         final)
@@ -1156,7 +1185,7 @@ if [[ -n "${VERIFY_SCRIPT_PIN:-}" ]]; then
 fi
 
 exec_verify_live_python() {
-    unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT
+    unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT VERIFY_SCRIPT_PIN_IDENTITY
     if [[ "${1:-}" == -c ]]; then
         export VERIFY_PY_ENTRY="${3:--c}"
     fi
@@ -2348,11 +2377,21 @@ if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSI
     VERIFY_SELF="$VERIFY_START_DIR/${BASH_SOURCE[0]##*/}"
     if [[ -n "${VERIFY_SCRIPT_REPO:-}" ]]; then VERIFY_SELF="$VERIFY_SCRIPT_REPO/scripts/direct/verify.sh"; fi
     DETACH_STATUS=0
-    verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" -- \
+    detach_item_args=()
+    if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then detach_item_args+=(--item "$BUILDLOG_ITEM"); fi
+    verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" "${detach_item_args[@]}" -- \
         bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
     finish_verify_detach "$DETACH_STATUS"
 fi
 
+resolve_verify_item() {
+    if [[ -n "${BUILDLOG_ITEM:-}" && "$BUILDLOG_ITEM" != MISSING ]]; then return 0; fi
+    local item args=()
+    if [[ -n "${UNIT_SESSION_DIR:-}" ]]; then args+=(--session-dir "$UNIT_SESSION_DIR"); fi
+    item=$(verify_helper "$STEP_COPIES_SCRIPT" resolve-item "${args[@]}") || return $?
+    read -r BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE <<< "$item"
+    export BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE
+}
 # Set the run identity after detachment so the run owns its queue place.
 # shellcheck source=/dev/null
 source "$VERIFY_START_DIR/../lib/buildlog_run.sh"
@@ -2360,6 +2399,7 @@ buildlog_initialize_run verify_helper "$STEP_RECORD_SCRIPT"
 
 shift
 if (( ${#VERIFY_VERBS[@]} || ${#VERIFY_STEP_LENGTHS[@]} )); then
+    resolve_verify_item || exit $?
     run_verify_verbs
     exit 0
 fi
@@ -2388,6 +2428,7 @@ VERIFY_STEP_COUNT=$(verify_step_count "$CMD")
 
 parse_routing_arguments "$@"
 parse_command_arguments "${ARGS[@]}"
+resolve_verify_item || exit $?
 set -- ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}
 if [[ "$CMD" == final && -z "$VERIFY_PACKAGE" && -z "$PINNED_TARGET" && "$MAC_ONLY" == 0 && "$LOCAL_ONLY" == 0 ]]; then
     if [[ -n "$GPU_TEST_MODE" ]]; then
@@ -2933,7 +2974,7 @@ cancel_tree_run() {
     if [[ -n "${TOKEN_WAITER_FILE:-}" ]]; then
         rm -f "$TOKEN_WAITER_FILE" "${TOKEN_WAITER_FILE}.again"
     fi
-    exec 9>&-
+    if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
     [[ -z "${MAC_LOG_FILE:-}" ]] || rm -f "$MAC_LOG_FILE"
     [[ -z "${MAC_RESULT_FILE:-}" ]] || rm -f "$MAC_RESULT_FILE"
     local changed_path=""
@@ -3163,7 +3204,7 @@ forward_mac_runner_signal() {
         fi
     fi
     if [[ -n "$MAC_LOG_FILE" ]]; then
-        exec 9>&-
+        if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
         rm -f "$MAC_LOG_FILE"
     fi
     note_event interrupted "$SECONDS" 0 "" 0 "$exit_status"
@@ -3261,7 +3302,9 @@ try_mac_test() {
     fi
     MAC_LOG_FILE="$(mktemp "$HOLD_WAIT_DIR/mac-output.XXXXXX")"
     # Both tee processes inherit this descriptor before a signal removes the file.
-    exec 9>>"$MAC_LOG_FILE"
+    # A free descriptor keeps an inherited lease descriptor open; a fixed number can close it.
+    MAC_LOG_FD=$(first_free_fd 74)
+    eval "exec $MAC_LOG_FD>>"'"$MAC_LOG_FILE"'
     if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then step_state on_natedev
     elif [[ "$selected_is_mac" == 1 ]]; then step_state on_mac
     else step_state on_ssh "$selected_target"; fi
@@ -3295,14 +3338,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     runner_stdout_fd=$(first_free_fd 74)
     eval "exec $runner_stdout_fd> "'>(
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a /dev/fd/9
+        exec tee -a "/dev/fd/$MAC_LOG_FD"
     )'
     runner_stdout_pid=${!:-}
     runner_stderr_fd=$(first_free_fd 74)
     eval "exec $runner_stderr_fd> "'>(
         eval "exec $runner_stdout_fd>&-"
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a /dev/fd/9 >&2
+        exec tee -a "/dev/fd/$MAC_LOG_FD" >&2
     )'
     runner_stderr_pid=${!:-}
     MAC_RUNNER_PRIOR_JOB=${!:-}
@@ -3389,7 +3432,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         BUILDLOG_MAC_REASON=runner
         BUILDLOG_MAC_S=""
         BUILDLOG_MAC_HOLDER=""
-        exec 9>&-
+        if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
         rm -f "$MAC_LOG_FILE"
         MAC_LOG_FILE=""
         export BUILDLOG_TARGET=""
@@ -3425,7 +3468,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             if [[ "$result_word" == declined && -n "$result_seconds" ]]; then
                 printf '%s\n' "$result_seconds" >> "$BUILDLOG_HOLD_WAIT_FILE"
             fi
-            exec 9>&-
+            if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
             rm -f "$MAC_LOG_FILE"
             MAC_LOG_FILE=""
             export BUILDLOG_TARGET=""
@@ -3438,7 +3481,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             return
             ;;
         failed|prelaunch_failed)
-            exec 9>&-
+            if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
             rm -f "$MAC_LOG_FILE"
             MAC_LOG_FILE=""
             if [[ "${linux_coverage:-0}" == 1 ||
@@ -3454,7 +3497,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             if [[ "$MAC_FETCH_GIVEN" == 1 && "$result_fetch" != fetched ]]; then
                 if [[ "$FILTER_RUN" == 1 ]]; then BUILDLOG_MAC=passed_filter; else BUILDLOG_MAC=passed_full; fi
                 printf 'verify.sh: FAIL: the tests passed on the Mac, but --fetch %s brought nothing back (%s).\n' "$MAC_FETCH" "$result_fetch" >&2
-                exec 9>&-
+                if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
                 note_event failed "$SECONDS" 0 "" 0 2
@@ -3462,7 +3505,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             fi
             MAC_PASSED=1
             if [[ "$MAC_FINISH_CALL" == 0 ]]; then
-                exec 9>&-
+                if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
                 if [[ "$selected_target" == hana-gpu && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
@@ -4007,6 +4050,7 @@ placement_once() {
         --kind "$CMD" --source-key "$PLACEMENT_SOURCE_KEY" --session-id "$PLACEMENT_SESSION"
         --sidecar "${BUILDLOG_PEAK:+$BUILDLOG_PEAK.cgroup}" --token "$token"
         --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" --shell-state "$PLACEMENT_GRANT_FILE")
+    if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then placement_args+=(--item "$BUILDLOG_ITEM"); fi
     if [[ "${GPU_TEST_MODE:-}" == only && ( "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'cargo nextest'
             || "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'env HANA_GPU_TEST_MODE=only' ) ]]; then
         placement_args+=(--gpu-test-targets "$GPU_TEST_TARGETS")
@@ -4017,12 +4061,6 @@ placement_once() {
     fi
     if [[ -n "${PINNED_TARGET:-}" ]]; then
         placement_args+=(--target "$PINNED_TARGET")
-        if [[ "$PINNED_TARGET" == hana-gpu ]]; then
-            local gpu_flag
-            for ((gpu_flag = 0; gpu_flag < ${#GPU_RUN_FLAGS[@]}; gpu_flag += 2)); do
-                [[ "${GPU_RUN_FLAGS[gpu_flag]}" != --region ]] || placement_args+=(--region "${GPU_RUN_FLAGS[gpu_flag+1]}")
-            done
-        fi
     elif [[ "${STEP_FORCE_MAC:-0}" != 0 ]]; then
         placement_args+=(--target mac)
     fi
@@ -4695,7 +4733,7 @@ cache_record() {
 # seconds, what a reuse saves.
 record_mac_pass() {
     local log=$1 mac_seconds=${2%%.*}
-    exec 9>&-
+    if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
     if [[ -z "${CACHE_DIR}" ]] || ! mkdir -p "${CACHE_DIR}"; then
         rm -f "$log" "${RUN_LOG}"
         RUN_LOG=""

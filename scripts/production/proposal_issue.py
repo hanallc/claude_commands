@@ -444,7 +444,9 @@ def _numbering_input(path: Path, source: Path) -> tuple[Issue, str, str]:
 
 def _review_numbering_body(path: Path, body: str) -> None:
     title = path.stem
-    console_text.require(f"## {title}\n\n{body}", "proposal", identity=str(path), title=title, refusal=Refusal)
+    key = console_text.key_for_identity("proposal", str(path))
+    console_text.require(f"## {title}\n\n{body}", "proposal", identity=key, title=title, refusal=Refusal,
+                         keep_title=True)
 
 
 def _numbered_proposal(issue: Issue, text: str, identity: str, today: date, *,
@@ -503,6 +505,8 @@ def number(paths: list[Path], today: date) -> list[str]:
                 _ = rollback.enter_context(record_store.keep_file_on_error(write.path))
                 with numbers.write(write.path, write.identity, write.owner):
                     _replace_issue(write.path, write.text)
+        for write in writes:
+            console_text.clear_refusal(console_text.key_for_identity("proposal", str(write.path)))
         return lines
 
 
@@ -525,6 +529,7 @@ def publish_numbered_draft(path: Path, draft_file: Path, today: date) -> str:
             with numbers.write(write.path, write.identity, write.owner, new_record=True):
                 _require_moved(write.path, write.text)
                 record_store.create_record_text(write.path, write.text)
+    console_text.clear_refusal(console_text.key_for_identity("proposal", str(path)))
     return f"number {path.name}: {write.identity}"
 
 
@@ -571,8 +576,12 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
                          details: new_item_dialog.ReviewSubmission, *,
                          before_write: Callable[[str, Path], None] = lambda _id, _path: None) -> Issue:
     """File the user's proposal with a P number in the existing vault."""
-    console_text.require(f"## {title}\n\n{words}", "proposal", identity=f"{recipient}/{details.request_id}",
-                         title=title, refusal=Refusal)
+    key = console_text.key_for_identity("proposal", f"{recipient}/{details.request_id}")
+    from_command = isinstance(details.notice, new_item_dialog.SubmissionNotice) and details.notice.from_command
+    if not from_command:
+        first_line = words.lstrip().partition("\n")[0].strip()
+        review_title = first_line if first_line.startswith(title) else title
+        console_text.require(words.strip(), "proposal", identity=key, title=review_title, refusal=Refusal)
     slug = " ".join(re.sub(r"[^\w ]", " ", title.lower()).split())[:50].rstrip() or "proposal"
     today = datetime.now(user_zone()).date()
     why = review_events.require_waiting_why(waiting_why)
@@ -604,11 +613,15 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
                                 or PROPOSAL_TAG not in found.fields.get("tags", []) or not numbers.number(saved_id)):
                             raise OSError(f"Cannot read a saved proposal at {path}.") from None
                         before_write(saved_id, path)
+                        if not from_command:
+                            console_text.clear_refusal(key)
                         return found
             except record_store.OccupiedRecordPath:
                 names.add(path.name)
                 identity = numbers.next_id_after_collision(identity, path)
                 continue
+            if not from_command:
+                console_text.clear_refusal(key)
             lines = text.splitlines()
             return Issue(path, header_fields(lines[1:_closing_fence(lines, path)]))
 
@@ -622,13 +635,18 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
                              owner: staff.StaffId) -> Callable[[], bool]:
     """Review the reply and return a function that checks and saves it."""
     selected = Issue(path, frontmatter(path))
-    reply = "Answer: " + words
+    review_key = console_text.key_for_identity("reply", f"{path}/{key.request_id}")
+    # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
+    reply = "Answer: " + console_text.saved_form(words, review_key)
     if not _submission_reply_is_repeat(selected, key, reply, token, owner, review_log(selected)):
-        console_text.require(words, "reply", identity=f"{path}/{key.request_id}", refusal=Refusal)
+        # List 2495: a failed answer saves in its simple form at the first call.
+        reply = "Answer: " + console_text.settle(words, "reply", key=review_key).words
 
     def save() -> bool:
-        return record_review(path, reply, NoMark(), datetime.now(user_zone()).date(), owner,
-                             submission_reply=ProposalSubmissionReply(owner, key, token, selected))
+        changed = record_review(path, reply, NoMark(), datetime.now(user_zone()).date(), owner,
+                                submission_reply=ProposalSubmissionReply(owner, key, token, selected))
+        console_text.clear_refusal(review_key)
+        return changed
 
     return save
 

@@ -4,6 +4,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import StrEnum
+from hashlib import sha256
 import html
 import importlib
 import json
@@ -13,18 +16,21 @@ import sys
 from threading import Lock
 from time import monotonic
 from typing import Literal, NotRequired, TypedDict, cast
-from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
-from scripts.lib import atomic_file, conf, file_lock
+from scripts.accounts import accounts, moves, refusals
+from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
 from scripts.production import staff
+from scripts.production.development_roles import is_test_role
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
-    accounts_page, change_page, console_theme, for_you, for_you_page, new_item_dialog, page_frame, record_table, review_link,
+    change_page, console_theme, for_you, for_you_page, new_item_dialog, page_frame, quota_badge, record_table, review_link,
     review_legacy, review_submissions,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
 from scripts.for_you.action import FOR_YOU_QUERY
+from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
 PHONE_QUERY = "(max-width:680px)"
 
@@ -32,7 +38,7 @@ PAGE_NAME = "console.html"
 # The console posts the open page here and reads which other pages hold new items.
 NEWS_NAME = "news"
 # The console script's placeKey uses the same prefix for the place it keeps for each page.
-PLACE_PREFIX = "at."
+PLACE_PREFIX = new_item_dialog.CONSOLE_PLACE_PREFIX
 REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(params, legacy=''){
  if((params.get('legacy') || legacy)==='investigation' && params.get('type')==='investigation')
   params.set('type','investigations');
@@ -50,6 +56,437 @@ REFERENCE = re.compile(r"python:([a-zA-Z_][\w.]*)\:([a-zA-Z_]\w*)")
 SEEN_NAME = ".review-link-seen.json"
 SEEN_LOCK = ".review-link-seen.lock"
 ITEM_ERRORS = (*review_link.SNAPSHOT_ERRORS, ChangeReviewError, Refusal)
+
+
+class AccountsMoveAction(StrEnum):
+    PREVIEW = "preview"
+    SUBMIT = "submit"
+
+
+@dataclass(frozen=True)
+class AccountsMoveRequest:
+    scope: moves.ProfileMoveScope
+    target: moves.ProfileMoveTarget
+    request_id: str
+    profile_key: str
+    family: str
+
+
+@dataclass(frozen=True)
+class AccountsMoveSubmission(AccountsMoveRequest):
+    preview_id: str
+
+    @property
+    def saved_request(self) -> str:
+        # The controller keeps continuing moves. The next-job route has its own receipt.
+        return sha256(f"accounts next job {self.request_id}".encode()).hexdigest() if self.profile_key else self.request_id
+
+    @property
+    def inputs(self) -> str:
+        return moves.profile_submission_inputs(self.scope, self.target)
+
+
+ACCOUNT_MOVE_GROUPS = {group: "worker" if group == "workers" else role
+                       for role, group, _, _ in moves.PROFILE_ROLES if group}
+DOCUMENT_PROFILE_ROLES = frozenset(role for role, group, _, _ in moves.PROFILE_ROLES if not group)
+PROFILE_MOVE_ROLES = frozenset(role for role, _, _, _ in moves.PROFILE_ROLES)
+
+
+def _move_object(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError("Send an Accounts move as an object.")
+    return cast(dict[str, object], value)
+
+
+def _move_text(value: object) -> str:
+    if not isinstance(value, str) or not value or value != value.strip() or not value.isprintable():
+        raise ValueError("Supply all fields for the Accounts move.")
+    return value
+
+
+def _move_id(value: object) -> str:
+    identifier = _move_text(value)
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", identifier):
+        raise ValueError("Use 1 to 64 letters, digits or hyphens for move IDs.")
+    return identifier
+
+
+def accounts_move_request(value: object) -> AccountsMoveRequest:
+    fields = _move_object(value)
+    action = AccountsMoveAction(_move_text(fields.get("action")))
+    expected = {"action", "scope", "target", "request_id"}
+    if action is AccountsMoveAction.SUBMIT:
+        expected.add("preview_id")
+    if fields.keys() != expected:
+        raise ValueError("Send one Accounts move with its required fields.")
+    scope = _move_object(fields["scope"])
+    profile_key = ""
+    if scope.keys() == {"profile_key"}:
+        profile_key = _move_text(scope["profile_key"])
+        role, separator, component = profile_key.partition(".")
+        if role not in DOCUMENT_PROFILE_ROLES or not separator:
+            raise ValueError("Select an exact named designer or reviewer profile.")
+        member = _move_text(registry_rows.decode_component(component))
+        if not is_test_role(member):
+            raise ValueError("The named profile must belong to a test role.")
+    elif scope.keys() == {"group", "member"}:
+        role = ACCOUNT_MOVE_GROUPS.get(_move_text(scope["group"]), "")
+        member = _move_text(scope["member"])
+        if not role:
+            raise ValueError("Select the member's Accounts group.")
+    elif scope.keys() == {"role"}:
+        role, member = _move_text(scope["role"]), ""
+        if role not in PROFILE_MOVE_ROLES:
+            raise ValueError("Select an Accounts profile role.")
+    else:
+        raise ValueError("Select a role, member ID or exact named profile.")
+    target = _move_object(fields["target"])
+    family = ""
+    if "remove_override" in target:
+        if target != {"remove_override": True} or target["remove_override"] is not True:
+            raise ValueError("Remove override accepts no account or profile.")
+        desired = moves.ProfileMoveTarget(remove_override=True)
+    else:
+        if not target or target.keys() - {"account", "profile"} or (profile_key and "account" in target):
+            raise ValueError("Select a valid account or profile for the move.")
+        account = _move_text(target["account"]) if "account" in target else ""
+        if "profile" in target:
+            profile = models_registry.parse_role_profile(_move_text(target["profile"]))
+            family = profile.family
+            effort = profile.effort.name if isinstance(profile.effort, models_registry.ConfiguredEffort) else ""
+            desired = moves.ProfileMoveTarget(profile.model, effort, account)
+        else:
+            desired = moves.ProfileMoveTarget(account=account)
+    if not member and not desired.model and role in DOCUMENT_PROFILE_ROLES:
+        raise ValueError("Select a model for the role.")
+    request_id = _move_id(fields["request_id"])
+    selection = moves.ProfileMoveScope(role, member)
+    if action is AccountsMoveAction.SUBMIT:
+        return AccountsMoveSubmission(selection, desired, request_id, profile_key, family,
+                                      _move_id(fields["preview_id"]))
+    return AccountsMoveRequest(selection, desired, request_id, profile_key, family)
+
+
+def _move_profile(profile: moves.PreviewProfile) -> str:
+    return f"{profile['family']}:{profile['model']}:{profile['effort']}" if profile["model"] else ""
+
+
+def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", admitted: bool = False,
+                        request_id: str = "", target: moves.ProfileMoveTarget | None = None,
+                        preview: moves.ModelPreview | None = None,
+                        scope: moves.ProfileMoveScope | None = None) -> dict[str, object]:
+    """Give the form the requested values and the native evidence separately."""
+    result_rows: list[dict[str, object]] = []
+    preview_id = moves.profile_preview_digest(report["preview_id"])
+    entries = report.get("members")
+    if scope is not None and not scope.member and not entries:
+        name = next((title for role, _, _, title in moves.PROFILE_ROLES if role == scope.role), scope.role)
+        entries = [moves.ProfileMemberResult(member=name, owner=f"role:{scope.role}", account=report["account"],
+            actual_profile=report["actual_profile"], profile=report["profile"], eligible=report["eligible"],
+            reason=report["reason"], revision=report["revision"], operation_id="", status=report.get("status", "preview"))]
+    if entries is None:
+        entries = [moves.ProfileMemberResult(member=profile_key or report.get("member", ""),
+            owner=report.get("owner", "") or profile_key, account=report["account"],
+            actual_profile=report["actual_profile"], profile=report["profile"], eligible=report["eligible"],
+            reason=report["reason"], revision=report["revision"], operation_id="", status=report.get("status", "preview"))]
+    for item in entries:
+        desired, actual = _move_profile(item["profile"]), _move_profile(item["actual_profile"])
+        account = item["account"]
+        before_account = item.get("actual_account", "")
+        revision = item["revision"]
+        bound = (next((member for member in preview.get("members", ()) if member["owner"] == item["owner"]), None)
+                 if preview is not None else item)
+        expected_revision = bound["revision"] if bound is not None else revision
+        row: dict[str, object] = dict(member_id=item["owner"], name=item["member"], actual_profile=actual,
+            desired_profile=desired, actual_account=before_account, desired_account=account,
+            eligible=item["eligible"], reason=item["reason"], source=report["source"], revision=expected_revision)
+        if profile_key:
+            row.update(profile_key=profile_key, next_job=True)
+        if admitted:
+            status = item["status"]
+            observed = item.get("observed_profile")
+            observed_account = item.get("observed_account", "")
+            if status == "confirmed" and item["actual_profile"]["family"] != item["profile"]["family"]:
+                # The controller checks the destination home before it confirms a family switch.
+                observed_account = observed_account or account
+            proved = (bound is not None and expected_revision == revision
+                      and bound["profile"] == item["profile"] and bound["account"] == account
+                      and status == "confirmed" and observed is not None and _move_profile(observed) == desired
+                      and bool(account) and observed_account == account and bool(revision))
+            state = ("proved" if proved else "saved" if (profile_key and status == "confirmed") or status == "scheduled"
+                     else "failed" if status == "rolled back" else "pending")
+            row.update(state=state, operation_id=item["operation_id"] or report.get("operation_id", ""),
+                       request_id=request_id or report["request_id"], preview_id=preview_id)
+            if proved:
+                row["proof"] = dict(profile=desired, account=observed_account, revision=revision)
+            if target is not None:
+                group = next((group for group, role in ACCOUNT_MOVE_GROUPS.items()
+                              if role == report["role"].removesuffix("s")), "")
+                row["scope"] = ({"profile_key": profile_key} if profile_key else
+                                {"role": scope.role} if scope is not None and not scope.member else
+                                {"group": group, "member": item["owner"]})
+                row["target"] = ({"remove_override": True} if target.remove_override else
+                                 {key: value for key, value in (("account", target.account),
+                                  ("profile", f"{item['profile']['family']}:{target.model}:{target.effort}"
+                                   if target.model else "")) if value})
+        result_rows.append(row)
+    pending = admitted and (report.get("status") == "pending" or any(row.get("state") == "pending" for row in result_rows))
+    return dict(state="pending" if pending else "saved" if admitted else "preview", members=result_rows,
+                preview_id=preview_id, request_id=request_id or report["request_id"],
+                operation_id=report.get("operation_id", ""), source=report["source"],
+                revision=report["revision"], reason=report["reason"])
+
+
+def _read_move_report(text: str) -> moves.ModelPreview:
+    parsed = cast(object, json.loads(text))
+    if not isinstance(parsed, dict):
+        raise ValueError("The saved Accounts move report is invalid.")
+    return cast(moves.ModelPreview, cast(object, parsed))
+
+
+def _move_report(saved: moves.ProfileSubmission) -> moves.ModelPreview:
+    report = _read_move_report(saved.result or saved.preview)
+    report["operation_id"] = saved.operation_id
+    if not saved.result:
+        report["status"] = "pending"
+    return report
+
+
+def saved_accounts_move(request: AccountsMoveSubmission) -> moves.ProfileSubmission | None:
+    return moves.read_profile_submission(request.saved_request, request.inputs, request.preview_id, digest=True)
+
+
+def _verify_move_family(request: AccountsMoveRequest, report: moves.ModelPreview) -> None:
+    if request.family and report["profile"]["family"] != request.family:
+        raise ValueError("The selected model belongs to a different family.")
+
+
+def _already_saved_next_job(request: AccountsMoveRequest, report: moves.ModelPreview) -> bool:
+    snapshot = models_registry.preview_snapshot()
+    key = report["key"]
+    if request.target.remove_override:
+        if any(row.section == "roles" and row.key == key for row in snapshot.rows):
+            return False
+    else:
+        desired = models_registry.role_profile(cast(Literal["claude", "codex"], request.family),
+                                              request.target.model, report["profile"]["effort"]).value()
+        if not any(row.section == "roles" and row.key == key and row.value == desired for row in snapshot.rows):
+            return False
+    owner = models_registry.resolve_profile_owner(request.scope.role, request.scope.member, staff.StaffSnapshot(()))
+    settings = models_registry.resolve_owned_profile(owner, snapshot).settings
+    return (settings.kind, settings.model, settings.effort) == (
+        report["profile"]["family"], report["profile"]["model"], report["profile"]["effort"])
+
+
+def _save_next_job(request: AccountsMoveSubmission, report: moves.ModelPreview, *, retry: bool) -> moves.ModelPreview:
+    """Keep a next-job receipt across browser retries."""
+    with moves.claim_profile_submission(request.saved_request, request.inputs, request.preview_id,
+                                        json.dumps(report, sort_keys=True), digest=True) as saved:
+        if saved.result:
+            return _move_report(saved)
+        if retry and _already_saved_next_job(request, report):
+            confirmed = True
+        else:
+            result = accounts.apply_move(report["preview_id"], request.request_id, scope=request.scope, target=request.target)
+            report = result.report.copy()
+            confirmed = result.exit_code == 0
+        report.update(operation_id=saved.operation_id, status="confirmed" if confirmed else "pending")
+        if confirmed:
+            report["revision"] = models_registry.current_launch_snapshot().revision
+            moves.finish_profile_submission(saved, json.dumps(report, sort_keys=True))
+        return report
+
+
+def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
+    """Validate one Accounts action and use the shared move controller."""
+    if not request.scope.member and not request.target.model and not moves.is_profile_pilot_registry(
+            models_registry.preview_snapshot().path):
+        raise ValueError("Use the configured pilot registry to move test members of a role.")
+    saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
+    if saved is not None and saved.result:
+        report = _move_report(saved)
+        _verify_move_family(request, report)
+    else:
+        if not request.profile_key and request.scope.member:
+            row = staff.initial_snapshot().by_id(staff.StaffId(request.scope.member))
+            if row is None or not moves.is_test_profile_member(row, request.scope.role):
+                raise ValueError("Select a current test member by its ID.")
+        if isinstance(request, AccountsMoveSubmission) and not request.profile_key:
+            result = accounts.apply_move(request.preview_id, request.request_id, scope=request.scope, target=request.target,
+                                         digest=True, family=request.family, pilot=True)
+            report = result.report
+        else:
+            report = _move_report(saved) if saved is not None else accounts.preview_move(
+                request.scope, request.target, request.request_id, pilot=not request.profile_key)
+            _verify_move_family(request, report)
+            if isinstance(request, AccountsMoveSubmission):
+                if moves.profile_preview_digest(report["preview_id"]) != request.preview_id:
+                    raise ValueError("The preview is stale or belongs to a different request.")
+                if not report["eligible"]:
+                    raise ValueError(report["reason"])
+                report = _save_next_job(request, report, retry=saved is not None)
+    saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
+    return accounts_move_reply(report, profile_key=request.profile_key, admitted=isinstance(request, AccountsMoveSubmission),
+                               request_id=request.request_id, target=request.target,
+                               preview=_read_move_report(saved.preview) if saved is not None else None, scope=request.scope)
+
+
+def pending_accounts_move(request: AccountsMoveRequest, reason: str) -> dict[str, object] | None:
+    """Return a retry record only when the controller admitted this request."""
+    if not isinstance(request, AccountsMoveSubmission):
+        return None
+    try:
+        saved = saved_accounts_move(request)
+    except ValueError:
+        return None
+    if saved is None or saved.result:
+        return None
+    report = _move_report(saved)
+    report["reason"] = reason
+    return accounts_move_reply(report, profile_key=request.profile_key, admitted=True,
+                               request_id=request.request_id, target=request.target, scope=request.scope)
+
+
+def _move_receipts() -> list[dict[str, object]]:
+    receipts: list[dict[str, object]] = []
+    for saved in moves.profile_submissions():
+        try:
+            role, member, model, effort, account, remove = cast(
+                tuple[str, str, str, str, str, bool], json.loads(saved.inputs))
+            profile_key = f"{role}.{registry_rows.encode_component(member)}" if role in DOCUMENT_PROFILE_ROLES and member else ""
+            report = _move_report(saved)
+            target = moves.ProfileMoveTarget(model, effort, account, remove)
+            reply = accounts_move_reply(report, profile_key=profile_key, admitted=True, target=target,
+                                       preview=_read_move_report(saved.preview), scope=moves.ProfileMoveScope(role, member))
+            receipts.extend(cast(list[dict[str, object]], reply["members"]))
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+            print(f"Accounts move receipt {saved.request_id}: {error}", file=sys.stderr)
+    return receipts
+
+
+def _accounts_profile_choices(snapshot: models_registry.ConfigurationSources) -> list[str]:
+    values = {(row.section, row.key): row.value for row in snapshot.rows}
+    choices: set[str] = set()
+    for (section, name), value in values.items():
+        if section in ("claude.agents", "codex.agents", "claude.families", "codex.families"):
+            family, _, kind = section.partition(".")
+            allowed = values.get((f"{family}.agents", value), "") if kind == "families" else value
+            choices.update(f"{family}:{name}:{effort.strip()}" for effort in allowed.split(",") if effort.strip())
+    return sorted(choices)
+
+
+def _profile_model_labels(snapshot: models_registry.ConfigurationSources) -> dict[str, str]:
+    return {f"{row.section.partition('.')[0]}:{row.key}": row.value for row in snapshot.rows
+            if row.section in ("claude.families", "codex.families")}
+
+
+class ProfileAccountChoice(TypedDict):
+    label: str
+    left: str
+    fable: str
+    picked: bool
+
+
+def _profile_capacity(choices: list[str], labels: dict[str, str],
+                      snapshot: models_registry.ConfigurationSources) -> dict[str, list[ProfileAccountChoice]]:
+    sections = models_registry.parse_registry(snapshot.text)
+    known = refusals.registry_families(sections)
+    now = datetime.now(timezone.utc)
+    by_family: dict[tuple[str, refusals.ModelFamily | refusals.UnknownFamily], list[ProfileAccountChoice]] = {}
+    capacity: dict[str, list[ProfileAccountChoice]] = {}
+    for value in choices:
+        key, _, _ = value.rpartition(":")
+        if key in capacity:
+            continue
+        family, _, model = key.partition(":")
+        if family not in ("claude", "codex"):
+            continue
+        native = labels.get(key, model)
+        bucket = (family, refusals.model_family(native, known) if family == "claude" else refusals.UNKNOWN_FAMILY)
+        if bucket not in by_family:
+            ready = accounts.profile_account_capacity(family, native, known, now)
+            by_family[bucket] = [
+                ProfileAccountChoice(label=reason.label, picked=reason.label == ready.picked,
+                    left=f"{reason.weekly.left:.1f}%" if isinstance(reason.weekly, accounts.ReadingWindow) else "",
+                    fable=f"{reason.fable.left:.0f}%" if isinstance(reason.fable, accounts.ReadingWindow) else "")
+                for reason in ready.choices]
+        capacity[key] = by_family[bucket]
+    return capacity
+
+
+def accounts_move_data() -> dict[str, object]:
+    """Read one current Accounts snapshot and the saved move receipts."""
+    record = staff.initial_snapshot()
+    snapshot = models_registry.preview_snapshot()
+    revision = snapshot.revision
+    reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_upcoming_move_lines=False)
+    account_rows = [dict(label=account.label, family=account.tool) for row in reading.rows
+                    if isinstance(account := parse_account_label(row.label), NumberedAccountLabel)]
+    members: list[dict[str, object]] = []
+    role_defaults: list[dict[str, object]] = []
+    pilot_registry = moves.is_profile_pilot_registry(snapshot.path)
+    needs_capacity = False
+    for role, group, member_role, title in moves.PROFILE_ROLES:
+        owner = models_registry.resolve_profile_owner(role, "", record)
+        try:
+            profile = models_registry.resolve_owned_profile(owner, snapshot)
+        except ValueError:
+            value = ""
+        else:
+            value = profile.triple.value()
+        for row in record.rows:
+            if not group or not moves.is_test_profile_member(row, role):
+                continue
+            member_owner = models_registry.resolve_profile_owner(role, row.id, record)
+            profile = models_registry.resolve_owned_profile(member_owner, snapshot)
+            home = row.home
+            account = Path(home.path).name.lstrip(".") if isinstance(home, staff.SessionHome) else ""
+            override = profile.key == member_owner.key
+            members.append(dict(id=row.id, name=row.name, group=group, account=account, profile=profile.triple.value(),
+                                role=role, role_label=member_role, source=profile.key, override=override, revision=revision,
+                                family=row.ownership.family if isinstance(row.ownership, staff.RecordedOwnership)
+                                else profile.settings.kind))
+        editable = pilot_registry and bool(value)
+        needs_capacity |= bool(group) and editable
+        role_defaults.append(dict(role=role, group=group, name=title, profile=value, editable=editable))
+    needs_capacity |= bool(members)
+    model_keys = {key for row in snapshot.rows if row.section == "roles" and row.key
+                  if (key := registry_rows.parse_role_key(row.key)).setting == "model"}
+    receipts = _move_receipts()
+    model_keys.update(registry_rows.parse_role_key(f"{key}.model") for receipt in receipts
+                      if receipt["state"] == "pending" and receipt.get("target") == {"remove_override": True}
+                      and isinstance(key := receipt.get("profile_key"), str))
+    for role in sorted(DOCUMENT_PROFILE_ROLES):
+        names = ("", *sorted(key.components[0] for key in model_keys if key.role == role and key.components))
+        for name in names:
+            owner = models_registry.resolve_profile_owner(role, name, record)
+            profile = models_registry.resolve_owned_profile(owner, snapshot)
+            key = owner.key.removesuffix(".model")
+            members.append(dict(id=key, name=key, group=role, profile_key=key, account="", profile=profile.triple.value(),
+                                source=profile.key, override=profile.key == owner.key, revision=revision,
+                                editable=is_test_role(name)))
+    profiles = _accounts_profile_choices(snapshot)
+    labels = _profile_model_labels(snapshot)
+    capacity_error = ""
+    try:
+        capacity = _profile_capacity(profiles, labels, snapshot) if needs_capacity else {}
+    except (accounts.AccountsError, conf.Unusable, OSError):
+        capacity = {}
+        capacity_error = "The account capacity could not be read."
+    return dict(members=members, accounts=account_rows, profiles=profiles, receipts=receipts,
+                roles=role_defaults, model_labels=labels, capacity=capacity, capacity_error=capacity_error)
+
+
+def accounts_move_notes() -> tuple[str, ...]:
+    """Read the saved test pin cleanup reason and retry command."""
+    notes: list[str] = []
+    for path in sorted((moves.store_file().parent / "test-pin-expiry").glob("*.log")):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            continue
+        notes.extend(line for line in lines[-1:] if line.startswith("Test pin cleanup pending: "))
+    return tuple(notes)
 
 
 class NewsRequest:
@@ -117,7 +554,12 @@ def read_pages(*, fixture_paths: Mapping[str, str] | None = None) -> tuple[Conso
 
 def place_query(identity: str, place: str) -> str:
     """Return the console query that opens a page at a place in it, such as one image."""
-    return "?" + urlencode({"page": identity, PLACE_PREFIX + identity: place})
+    return new_item_dialog.console_place_query(identity, place)
+
+
+def place_url(identity: str, place: str) -> str:
+    """Open a place inside the console."""
+    return new_item_dialog.console_place_url(identity, place)
 
 
 def read_rebuilds() -> AvailablePage | UnavailablePage:
@@ -426,7 +868,7 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
     if not controls:
         return ""
     try:
-        dialog = new_item_dialog.render() if show_dialog else ""
+        dialog = new_item_dialog.render_unavailable_page() if show_dialog else ""
     except conf.Unusable as error:
         print(f"review-links New item limits: {error}", file=sys.stderr)
         return ""
@@ -472,8 +914,8 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
                               + SETTINGS_ICON + '<span class="entry-label">Settings</span></a>')
     notifier = NAV_BADGES_SCRIPT
     if any(page.identity == "accounts" and isinstance(page.destination, AvailablePage) for page in pages):
-        icons = {level: accounts_page.quota_icon(level)
-                 for level in (accounts_page.QuotaLevel.WARNING, accounts_page.QuotaLevel.URGENT)}
+        icons = {level: quota_badge.quota_icon(level)
+                 for level in (quota_badge.QuotaLevel.WARNING, quota_badge.QuotaLevel.URGENT)}
         notifier = notifier.replace("/* Quota icons. */ {}", json.dumps(icons))
     if any(page.identity == "alerts" and isinstance(page.destination, AvailablePage) for page in pages):
         notifier = notifier.replace("/* Alert icon. */ ''", json.dumps(page_frame.icon_svg("octagon-alert")))
@@ -482,7 +924,8 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     content = content.replace("<!-- CLOSE -->", icon_svg("panel-left-close"))
     content = content.replace("<!-- OPEN -->", icon_svg("panel-left-open"))
     content = content.replace("<!-- MENU -->", icon_svg("menu") + '<span class="new-mark" id="menu-new" hidden>' + new_mark + '</span>')
-    content = content.replace('<script>', '<script>'+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
+    content = content.replace('<script>', '<script>'+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
+    content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
     unavailable = tuple(page.identity for page in pages if isinstance(page.destination, UnavailablePage))
     if isinstance(rebuilds, UnavailablePage):
         unavailable += ("rebuilds",)
@@ -794,10 +1237,14 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     if (!base || !stored?.trim()) return;
     try {
       const target = new URL(stored, location.href);
-      // A recorded place stays on the page's own path, so a link cannot frame another page.
+      // Accept the page path and the Studio card path for Studio.
       const path = new URL(base, location.href).pathname;
       if (target.origin === location.origin && (target.pathname === path || target.pathname === oldPath)) {
         return path + target.search + target.hash;
+      }
+      if (target.origin === location.origin && entry.dataset.page === 'studio' &&
+          target.pathname === __STUDIO_CARD_PATH__) {
+        return target.pathname + target.search;
       }
     } catch (_) {}
   }
@@ -846,6 +1293,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     frame = document.createElement('iframe');
     frame.dataset.consolePage = entry.dataset.page;
     frame.hidden = true;
+    frame.consoleLinkHandler = openFrameLink;
     const savedPlace = () => placeOf(entry, new URL(location.href).searchParams.get(placeKey(entry.dataset.page)));
     const target = savedPlace();
     const restored = history.state?.reviewPlace;
@@ -1031,10 +1479,18 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     event.preventDefault();
     openConsolePlace(entry, url);
   }
+  document.addEventListener('click', openFrameLink);
   collapse(collapsed);
   pageLinks.forEach(entry => entry.addEventListener('click', event => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    event.preventDefault(); select(linkPage(entry), true);
+    event.preventDefault();
+    const current = new URL(location.href);
+    const page = linkPage(entry);
+    const place = current.searchParams.get(placeKey(page));
+    if (page === 'studio' && studioEntry && place && new URL(place, location.href).pathname === __STUDIO_CARD_PATH__) {
+      current.searchParams.set(placeKey('studio'), studioEntry.dataset.url);
+      openConsolePlace(studioEntry, current);
+    } else select(page, true);
   }));
   toggle.addEventListener('click', () => collapse(!collapsed, true));
   mobileToggle.addEventListener('click', () => {
@@ -1059,7 +1515,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     try {
       const response = await fetch(rebuildLink.dataset.url, {cache: 'no-store'});
       if (!response.ok) return;
-      const parsed = new DOMParser().parseFromString(await response.text(), 'text/html').querySelector('[data-rebuilds]');
+      const parsed = new DOMParser().parseFromString(await readCompleteDetail(response), 'text/html').querySelector('[data-rebuilds]');
       if (!parsed) return;
       const count = Number(parsed.dataset.count);
       rebuildLink.hidden = count === 0;

@@ -4,10 +4,12 @@ from __future__ import annotations
 from collections.abc import Generator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 import io
+import json
 from dataclasses import replace
 from functools import partial
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -33,9 +35,12 @@ from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.lib import build_folders, process_stat
-from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_from_process
+from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.build_steps import (
+    GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_from_process,
+)
 from scripts.lib.process_group import signal_descendant
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import config_environment, write_config_fixture, write_private_build_roots
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test.claim_state import RepositoryScope
 from scripts.production import checkpoint_gate, merge_checkpoint
@@ -67,7 +72,7 @@ def write_gate(folder: Path, command: Sequence[str], status: int, diagnostic: st
         """))
 
 
-def run_gate_step(case: unittest.TestCase, argv: list[str]) -> subprocess.CompletedProcess[str]:
+def run_gate_step(case: unittest.TestCase, argv: list[str], *, starts: int = 1) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryFile(mode="w+") as errors, redirect_stderr(errors):
         # Capture the gate child and the cleanup messages in the same stream.
         saved_stderr = os.dup(2)
@@ -79,7 +84,7 @@ def run_gate_step(case: unittest.TestCase, argv: list[str]) -> subprocess.Comple
             os.close(saved_stderr)
         _ = errors.seek(0)
         diagnostic = errors.read()
-    case.assertEqual(diagnostic.splitlines().count("gate fixture started"), 1, diagnostic)
+    case.assertEqual(diagnostic.splitlines().count("gate fixture started"), starts, diagnostic)
     return subprocess.CompletedProcess(argv, code, "", diagnostic)
 
 
@@ -123,8 +128,8 @@ class CheckpointGateTests(unittest.TestCase):
             step = checkpoint_gate.CheckpointTestStep("merge test 1", command, folder)
             log = folder / "test.log"
             script_dir = Path(checkpoint_gate.__file__).resolve().parents[1]
-            expected = [*prefix, str(script_dir / "lib/py"), str(script_dir / "copies/copies.py"), "run",
-                        "--repo", str(folder), "--commit", "merged-tip", "--", *GATE, "--checkout", "{tree}"]
+            expected = [str(script_dir / "lib/py"), str(script_dir / "copies/copies.py"), "run",
+                        "--repo", str(folder), "--commit", "merged-tip", *prefix, "--", *GATE, "--checkout", "{tree}"]
             retry = [*expected, "--module", "known_flake"]
 
             with mock.patch.object(subprocess, "run", side_effect=[
@@ -140,43 +145,137 @@ class CheckpointGateTests(unittest.TestCase):
             self.assertIn("merge_test_1_RERUN_EXIT=0", log.read_text())
             self.assertIn("known flaky tests known_flake", production.log.read_text())
 
+    def test_publication_refusals_block_a_checkpoint_before_tests_start(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        config = root / "config"
+        environment = config_environment(config)
+        build = root / "build"
+        write_private_build_roots(config / "build_folders.conf", build)
+        folder = build / "checkout"
+        folder.mkdir(parents=True)
+        step = checkpoint_gate.CheckpointTestStep("merge test 1", list(GATE), folder)
+        log = root / "log"
+
+        def supervise(argv: list[str], _cwd: Path, descriptors: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(descriptors, ())
+            errors = io.StringIO()
+            with build_folders.independent_publications(), redirect_stderr(errors):
+                code = copies.main(argv[2:])
+            self.assertIn("publication name is held", errors.getvalue())
+            return subprocess.CompletedProcess(argv, code, "", errors.getvalue())
+
+        with (mock.patch.dict(os.environ, {**environment, "SCRATCH_ROOT": str(root)}),
+              build_folders.hold_path_changes((folder,)),
+              mock.patch.object(checkpoint_gate, "checkpoint_gate_targets", return_value=("natedev",)),
+              mock.patch.object(checkpoint_gate, "run_gate_step_command", supervise),
+              mock.patch.object(first_step, "gate_targets") as select,
+              mock.patch.object(copies, "run_prepared_gate") as launch):
+            with self.assertRaises(checkpoint_gate.Stop) as blocked:
+                _ = checkpoint_gate.run_logged_step(step, log)
+            self.assertEqual(blocked.exception.state, "blocked")
+            self.assertIn(f"EXIT={GATE_PRELAUNCH_REFUSED_STATUS}\n", log.read_text())
+            select.assert_not_called()
+            launch.assert_not_called()
+
+    def test_gate_step_refuses_an_unmanaged_checkout_alias_before_placement(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        checkout = root / "checkout"
+        checkout.mkdir()
+        alias = root / "alias"
+        alias.symlink_to(checkout, target_is_directory=True)
+        for path in (alias, alias / ".." / checkout.name):
+            with (self.subTest(path=path), redirect_stderr(io.StringIO()),
+                  mock.patch.object(first_step, "gate_targets") as select,
+                  mock.patch.object(copies, "run_prepared_gate") as launch):
+                self.assertEqual(copies.main(["gate-step", "--repo", str(path), "--", *GATE]),
+                                 GATE_PRELAUNCH_REFUSED_STATUS)
+                select.assert_not_called()
+                launch.assert_not_called()
+
+    def test_gate_step_refuses_a_replaced_checkout_after_admission(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        checkout = root / "checkout"
+        checkout.mkdir()
+
+        def handoff(path: Path) -> None:
+            self.assertEqual(path, checkout)
+            _ = checkout.rename(root / "original")
+            checkout.mkdir()
+
+        admission = first_step.FirstStepAdmission(CopyQueuePosition("episode", 1), first_step.HandedOff(),
+                                                   root / "assignment.json")
+        with (mock.patch.dict(os.environ, {"SCRATCH_ROOT": str(root)}),
+              build_folders.independent_publications(),
+              mock.patch.object(copies, "gate_command_source_check", return_value=None),
+              mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("natedev",), ())),
+              mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admission)),
+              mock.patch.object(admission, "handoff", side_effect=handoff),
+              mock.patch.object(copies, "run_prepared_gate") as launch,
+              redirect_stderr(io.StringIO()) as errors):
+            result = copies.main(["gate-step", "--repo", str(checkout), "--", *GATE])
+        self.assertEqual(result, GATE_PRELAUNCH_REFUSED_STATUS, errors.getvalue())
+        self.assertIn("gate checkout changed", errors.getvalue())
+        launch.assert_not_called()
+
+    def test_verify_recorder_refuses_a_replaced_checkout_symlink(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        scratch = root / "scratch"
+        checkout = scratch / "checkout"
+        checkout.mkdir(parents=True)
+        outside = root / "outside"
+        outside.mkdir()
+        with (mock.patch.dict(os.environ, {"SCRATCH_ROOT": str(scratch)}),
+              build_folders.independent_publications(),
+              build_folders.hold_path_changes((checkout,)) as hold,
+              build_folders.pin_publication_checkout(checkout) as pin):
+            descriptors = (*hold.descriptors, pin)
+            _ = checkout.rename(scratch / "original")
+            checkout.symlink_to(outside, target_is_directory=True)
+            with (mock.patch.dict(os.environ, {"COPIES_STEP_SOURCE": str(checkout),
+                                              "COPIES_COMMAND_LEASE_FDS": ",".join(map(str, descriptors))}),
+                  mock.patch.object(copies, "requested_source") as record, redirect_stderr(io.StringIO()) as errors):
+                recorder = ["hold", "--scratch", "--repo", str(checkout), "--tree", "fixture"]
+                self.assertEqual(copies.main(recorder), copies.COPY_ERROR_STATUS, errors.getvalue())
+                self.assertIn("publication checkout changed", errors.getvalue())
+                record.assert_not_called()
+
     def test_named_gate_uses_a_supervisor_with_the_gate_command(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryFile() as lease:
-            folder = Path(temporary)
+            folder = Path(temporary).resolve()
             _ = lease.write(b"gate fixture lease\n")
             _ = lease.seek(0)
             descriptor = lease.fileno()
             token = copies.COMMAND_LOCKS.set((descriptor,))
             self.addCleanup(copies.COMMAND_LOCKS.reset, token)
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev,mac-linux"}),
-                  mock.patch.object(checkpoint_gate, "run_gate_step_command",
-                      return_value=subprocess.CompletedProcess(GATE, 0, "", "")) as run):
-                result = checkpoint_gate.run_test_command(list(GATE), folder)
-                self.assertEqual(result.returncode, 0)
-                run.assert_called_once()
-                argv = cast(list[str], run.call_args.args[0])
-                self.assertEqual(run.call_args.args[1:], (folder, (descriptor,)))
-                self.assertEqual(argv[2:], ["gate-step", "--repo", str(folder),
-                    "--lease-fd", str(descriptor), "--", *GATE])
-
-            process = folder / "42"
-            write_process(folder, 42, start="123")
-            _ = (process / "cmdline").write_text("\0".join(("python3", *argv[1:])) + "\0")
-            self.assertEqual(gate_job_from_process("gate", process, start_time="123"), StepJob("test-all"))
-
             write_gate(folder, GATE, 0, lease_fd=descriptor)
-            # gate-step reads the caller's names from the environment it inherits (List 845).
-            with (mock.patch.object(first_step, "admitted_run") as place,
-                  mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev,mac-linux"})):
-                handoff = mock.Mock()
-                admitted = mock.Mock(spec=first_step.FirstStepAdmission, handoff=handoff,
-                                     grant=first_step.HandedOff())
-                place.return_value = nullcontext(admitted)
-                result = run_gate_step(self, argv[2:])
+
+            def supervise(argv: list[str], cwd: Path, descriptors: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
+                self.assertEqual(cwd, folder)
+                self.assertIn(descriptor, descriptors)
+                with build_folders.independent_publications():
+                    return run_gate_step(self, argv[2:])
+
+            command = ["env", "BUILDLOG_GATE_TARGETS=natedev,mac-linux", *GATE]
+            admitted = first_step.FirstStepAdmission(CopyQueuePosition("episode", 1), first_step.HandedOff(),
+                                                     folder / "assignment.json")
+            with (mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)) as place,
+                  mock.patch.object(admitted, "handoff") as handoff,
+                  mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "aws"}),
+                  mock.patch.object(checkpoint_gate, "run_gate_step_command", supervise)):
+                self.assertEqual(checkpoint_gate.checkpoint_gate_targets(command, folder), ("natedev", "mac-linux"))
+                result = checkpoint_gate.run_test_command(command, folder)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                argv = cast(list[str], result.args)
+                self.assertEqual(argv[:3], ["gate-step", "--repo", str(folder)])
+                self.assertEqual(argv[argv.index("--") + 1:], list(GATE))
                 place.assert_called_once_with(list(GATE), folder, targets=placement.GateTargets(
                     ("natedev", "mac-linux"), (("aws", placement.GATE_CALLER_EXCLUSION),), caller_supplied=True))
                 handoff.assert_called_once_with(folder)
+
+            process = folder / "42"
+            write_process(folder, 42, start="123")
+            _ = (process / "cmdline").write_text("\0".join(("python3", str(Path(copies.__file__)), *argv)) + "\0")
+            self.assertEqual(gate_job_from_process("gate", process, start_time="123"), StepJob("test-all"))
 
     def test_gate_without_targets_starts_directly(self) -> None:
         folder = Path("/fixture")
@@ -288,6 +387,10 @@ class CheckpointGateTests(unittest.TestCase):
                     local.destination, request.constraints.source_key, request.owner, request.constraints.session,
                     request.since))
 
+            def supervise(argv: list[str], _cwd: Path, _descriptors: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
+                with build_folders.independent_publications():
+                    return run_gate_step(self, argv[2:])
+
             for requested in ("", "natedev"):
                 with (self.subTest(requested=requested),
                       mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": requested}),
@@ -297,14 +400,13 @@ class CheckpointGateTests(unittest.TestCase):
                       mock.patch.object(first_step, "_placement_grant", side_effect=grant) as place,
                       mock.patch.object(admission_client, "cancel_placement", return_value=admission_wire.Ok()),
                       mock.patch.object(checkpoint_gate, "run_gate_step_command",
-                          return_value=subprocess.CompletedProcess(GATE, 0, "", "")) as run):
+                          side_effect=supervise) as run):
                     result = checkpoint_gate.run_test_command(list(GATE), fixture.root)
-                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(result.returncode, 0, result.stderr)
                     run.assert_called_once()
-                    argv = cast(list[str], run.call_args.args[0])
-                    self.assertEqual(argv[2:], ["gate-step", "--repo", str(fixture.root), "--", *GATE])
-                    gate_result = run_gate_step(self, argv[2:])
-                    self.assertEqual(gate_result.returncode, 0, gate_result.stderr)
+                    argv = cast(list[str], result.args)
+                    self.assertEqual(argv[:3], ["gate-step", "--repo", str(fixture.root)])
+                    self.assertEqual(argv[argv.index("--") + 1:], list(GATE))
                     place.assert_called_once()
 
     def test_named_module_gate_keeps_the_parent_reservation(self) -> None:
@@ -381,6 +483,17 @@ class PackageStepFixture:
 
 
 class CheckpointPackageTests(unittest.TestCase):
+    def _select_example_steps(self, fixture: PackageStepFixture, package: Path, *paths: str,
+                              targets: tuple[tuple[str, str, str], ...] = ()) -> list[checkpoint_gate.CheckpointTestStep]:
+        command = ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+        output = json.dumps({"packages": [{"manifest_path": str(package / "Cargo.toml"),
+                                          "targets": [{"name": name, "kind": [kind], "src_path": str(package / source)}
+                                                      for name, kind, source in targets]}]})
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(command, 0, output, "")) as run:
+            steps = fixture.select_steps(*paths)
+        run.assert_called_once_with(command, cwd=package, capture_output=True, text=True, check=False)
+        return steps
+
     def test_three_packages_use_one_verify_step_list(self) -> None:
         fixture = PackageStepFixture(self)
         rows = "".join(f"verify.sh: step result: test {name} exit=0\n" for name in ("alpha", "beta", "gamma"))
@@ -445,6 +558,147 @@ class CheckpointPackageTests(unittest.TestCase):
                       text=True, check=False, pass_fds=()),
         ])
 
+    def test_absent_example_leaves_the_package_test(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        steps = self._select_example_steps(fixture, package, "crates/alpha/examples/demo.rs",
+                                           targets=(("demo", "bin", "src/main.rs"),))
+        self.assertEqual(steps, fixture.steps)
+
+    def test_undeclared_example_with_autoexamples_disabled_leaves_the_package_test(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        with (package / "Cargo.toml").open("a", encoding="utf-8") as manifest:
+            _ = manifest.write("autoexamples = false\n")
+        path = "crates/alpha/examples/demo.rs"
+        source = fixture.production.checkout / path
+        source.parent.mkdir()
+        _ = source.write_text("fn main() {}\n", encoding="utf-8")
+
+        self.assertEqual(self._select_example_steps(fixture, package, path), fixture.steps)
+
+    def test_changed_example_source_selects_its_cargo_target_name(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        with (package / "Cargo.toml").open("a", encoding="utf-8") as manifest:
+            _ = manifest.write('autoexamples = false\n[[example]]\nname = "preview"\npath = "examples/demo.rs"\n'
+                               + '[[example]]\nname = "alternate"\npath = "src/demo.rs"\n')
+        (package / "examples").mkdir()
+        for path in ("examples/demo.rs", "src/demo.rs"):
+            _ = (package / path).write_text("fn main() {}\n", encoding="utf-8")
+
+        steps = self._select_example_steps(fixture, package, "crates/alpha/examples/demo.rs", "crates/alpha/src/demo.rs",
+                                           targets=(("preview", "example", "examples/demo.rs"),
+                                                    ("alternate", "example", "src/demo.rs")))
+        self.assertEqual(steps, [
+            *fixture.steps, checkpoint_gate.CheckpointTestStep(
+                "example alpha/alternate", ["bash", fixture.verify, "example", "alpha", "--name", "alternate"], package),
+            checkpoint_gate.CheckpointTestStep(
+                "example alpha/preview", ["bash", fixture.verify, "example", "alpha", "--name", "preview"], package),
+        ])
+
+    def test_changed_helper_selects_the_example_in_its_entry_point_folder(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        preview = package / "examples/preview"
+        preview.mkdir(parents=True)
+        (preview / "main.rs").touch()
+        (preview / "helper.rs").touch()
+
+        steps = self._select_example_steps(fixture, package, "crates/alpha/examples/preview/helper.rs",
+                                           targets=(("preview", "example", "examples/preview/main.rs"),
+                                                    ("other", "example", "examples/other/main.rs")))
+
+        self.assertEqual(steps, [
+            *fixture.steps, checkpoint_gate.CheckpointTestStep(
+                "example alpha/preview", ["bash", fixture.verify, "example", "alpha", "--name", "preview"], package),
+        ])
+
+    def test_changed_single_file_example_leaves_its_sibling_out(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        (package / "examples").mkdir()
+        for name in ("alpha", "beta"):
+            (package / f"examples/{name}.rs").touch()
+
+        steps = self._select_example_steps(fixture, package, "crates/alpha/examples/alpha.rs",
+                                           targets=(("alpha", "example", "examples/alpha.rs"),
+                                                    ("beta", "example", "examples/beta.rs")))
+
+        self.assertEqual(steps, [
+            *fixture.steps, checkpoint_gate.CheckpointTestStep(
+                "example alpha/alpha", ["bash", fixture.verify, "example", "alpha", "--name", "alpha"], package),
+        ])
+
+    def test_changed_shared_helper_selects_all_package_examples(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        helper = package / "examples/common/helper.rs"
+        helper.parent.mkdir(parents=True)
+        helper.touch()
+        for name in ("alpha", "beta"):
+            (package / f"examples/{name}.rs").touch()
+
+        for paths in (("crates/alpha/examples/common/helper.rs",),
+                      ("crates/alpha/examples/common/helper.rs", "crates/alpha/examples/alpha.rs")):
+            with self.subTest(paths=paths):
+                steps = self._select_example_steps(fixture, package, *paths,
+                                                   targets=(("alpha", "example", "examples/alpha.rs"),
+                                                            ("beta", "example", "examples/beta.rs")))
+                self.assertEqual(steps, [
+                    *fixture.steps,
+                    *(checkpoint_gate.CheckpointTestStep(
+                        f"example alpha/{name}", ["bash", fixture.verify, "example", "alpha", "--name", name], package,
+                    ) for name in ("alpha", "beta")),
+                ])
+
+    def test_auto_discovered_example_keeps_the_package_test(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        path = "crates/alpha/examples/demo.rs"
+        source = fixture.production.checkout / path
+        source.parent.mkdir()
+        _ = source.write_text("fn main() {}\n", encoding="utf-8")
+
+        steps = self._select_example_steps(fixture, package, path, targets=(("demo", "example", "examples/demo.rs"),))
+        self.assertEqual(steps, [
+            *fixture.steps, checkpoint_gate.CheckpointTestStep(
+                "example alpha/demo", ["bash", fixture.verify, "example", "alpha", "--name", "demo"], package),
+        ])
+
+    def test_excluded_package_example_runs_in_its_folder_and_fails_the_gate(self) -> None:
+        fixture = PackageStepFixture(self)
+        _ = fixture.write_package("crates/solo")
+        package = fixture.production.checkout / "crates/solo"
+        (package / "examples").mkdir()
+        _ = (package / "examples/demo.rs").write_text("fn main() {}\n", encoding="utf-8")
+        _ = Path(fixture.verify).write_text(dedent("""\
+            if [ "$1" = test ]; then
+                printf 'Package tests passed for %s\\n' "$2"
+                exit 0
+            fi
+            if [ "$*" = 'example solo --name demo' ] && [ -f examples/demo.rs ]; then
+                printf 'Example failed in %s\\n' "$PWD"
+                exit 1
+            fi
+            exit 125
+            """), encoding="utf-8")
+        steps = self._select_example_steps(fixture, package, "crates/solo/examples/demo.rs",
+                                           targets=(("demo", "example", "examples/demo.rs"),))
+        example = checkpoint_gate.CheckpointTestStep(
+            "example solo/demo", ["bash", fixture.verify, "example", "solo", "--name", "demo"], package)
+        self.assertEqual(steps, [*fixture.steps, checkpoint_gate.CheckpointTestStep(
+            "package solo", ["bash", fixture.verify, "test", "solo"], package), example])
+
+        with self.assertRaises(checkpoint_gate.RedCheckpointTests) as red:
+            _ = checkpoint_gate.run_test_steps(fixture.production, steps, frozenset(), frozenset(), fixture.log,
+                                               retry_failed_steps=False)
+
+        self.assertEqual(tuple(result.step for result in red.exception.red), (example,))
+        output = fixture.log.read_text(encoding="utf-8")
+        self.assertIn("Package tests passed for solo", output)
+        self.assertIn(f"Example failed in {package}", output)
+
     def test_red_step_list_names_the_failed_package(self) -> None:
         fixture = PackageStepFixture(self)
         with (mock.patch.object(subprocess, "run", return_value=fixture.beta_red) as run,
@@ -484,6 +738,135 @@ class BatchProbeTests(GateSuitesFixture):
 
     def test_configured_merge_commands_probe_under_the_parent_reservation(self) -> None:
         self.check_configured_merge_commands(under_parent=True)
+
+    def test_serial_and_batch_gates_refuse_a_busy_output(self) -> None:
+        environment = self.probe_environment()
+        config = self.state / "probe-config"
+        _ = shutil.copytree(environment["CONF_DIR"], config)
+        home = self.state / "probe-home"
+        home.mkdir()
+        module = "hooks/test_first.py"
+        write_gate(self.checkout, GATE, 0)
+        write_gate(self.main, (*GATE, "--module", module), 0)
+        pinned_main = self.commit(self.main, "Add the gate environment fixture")
+        with (mock.patch.dict(os.environ, environment, clear=True),
+              build_folders.independent_publications()):
+            output = build_folders.build_root() / "probe-output"
+            command = ["env", f"HOME={home}", f"CONF_DIR={config}", f"COPIES_STEP_OUTPUT={output}", *GATE]
+            step = checkpoint_gate.CheckpointTestStep("merge test 1", command, self.checkout)
+            red = checkpoint_gate.RedStep(step, frozenset({module}))
+            batch = self.make_probe_batch(red, pinned_main)
+            with build_folders.hold_path_changes((output,)), build_folders.independent_publications():
+                result = checkpoint_gate.run_test_command(command, self.checkout)
+                self.assertEqual(result.returncode, GATE_PRELAUNCH_REFUSED_STATUS)
+                self.assertIn("publication name is held", result.stderr)
+                with self.assertRaises(checkpoint_gate.Stop) as blocked:
+                    _ = merge_checkpoint.run_batch_probes(batch, ("",))
+                self.assertIn(f"Gate status {GATE_PRELAUNCH_REFUSED_STATUS}", blocked.exception.detail)
+                self.assertIn("publication name is held", batch.log.read_text())
+            result = checkpoint_gate.run_test_command(command, self.checkout)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            write_process(self.state, 42, start="123")
+            process = self.state / "42"
+            argv = checkpoint_gate.gate_step_command(command, self.checkout, ())
+            _ = (process / "cmdline").write_text("\0".join(("python3", *argv[1:])) + "\0")
+            self.assertEqual(gate_job_from_process("gate", process, start_time="123"), StepJob("test-all"))
+            try:
+                result, = merge_checkpoint.run_batch_probes(batch, ("",))
+            except checkpoint_gate.Stop as error:
+                self.fail(f"{error.detail}\n{batch.log.read_text()}")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(os.environ["HOME"], environment["HOME"])
+            self.assertEqual(os.environ["CONF_DIR"], environment["CONF_DIR"])
+
+    def test_gate_child_reads_relative_configuration_from_its_checkout(self) -> None:
+        environment = self.probe_environment()
+        environment["CONF_DIR"] = os.path.relpath(environment["CONF_DIR"])
+        home = self.state / "child-home"
+        home.mkdir()
+        module = "hooks/test_first.py"
+        for folder, gate in ((self.checkout, GATE), (self.main, (*GATE, "--module", module))):
+            write_gate(folder, gate, 0)
+            (folder / "fixture-config").mkdir()
+            _ = (folder / "fixture-config/value").write_text("child")
+            for name in ("build_admission.conf", "build_targets.conf", "mac_linux.conf"):
+                _ = shutil.copyfile(Path(environment["CONF_DIR"]) / name, folder / "fixture-config" / name)
+            script = folder / GATE[1]
+            checks = dedent(f"""\
+                from pathlib import Path
+                assert os.environ["HOME"] == {str(home)!r}
+                assert (Path(os.environ["CONF_DIR"]) / "value").read_text() == "child"
+                """)
+            _ = script.write_text(script.read_text().replace("assert sys.argv", checks + "assert sys.argv"))
+        pinned_main = self.commit(self.main, "Read the relative gate configuration")
+        command = ["env", "CONF_DIR=fixture-config", f"HOME={home}", *GATE]
+        step = checkpoint_gate.CheckpointTestStep("merge test 1", command, self.checkout)
+        batch = self.make_probe_batch(checkpoint_gate.RedStep(step, frozenset({module})), pinned_main)
+        with mock.patch.dict(os.environ, environment, clear=True), build_folders.independent_publications():
+            serial = checkpoint_gate.run_test_command(command, self.checkout)
+            self.assertEqual(serial.returncode, 0, serial.stdout + serial.stderr)
+            probe, = merge_checkpoint.run_batch_probes(batch, ("",))
+            self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+
+    def test_command_assignments_cannot_replace_the_gate_placement(self) -> None:
+        environment = self.probe_environment()
+        write_gate(self.checkout, GATE, 0)
+        script = self.checkout / GATE[1]
+        keys = dict(zip(copies.CALLER_PLACEMENT_VARIABLES, ("wrong-file", "wrong-episode", "wrong-sidecar"), strict=True))
+        checks = dedent(f"""\
+            from pathlib import Path
+            assignment = Path(os.environ["BUILDLOG_PLACEMENT_FILE"]).read_text()
+            assert os.environ["BUILDLOG_PLACEMENT_EPISODE"] in assignment
+            for key, wrong in {keys!r}.items():
+                assert os.environ.get(key) != wrong
+            """)
+        _ = script.write_text(script.read_text().replace("raise SystemExit(0)\n", checks + "raise SystemExit(0)\n"))
+        command = ["env", *(f"{key}={value}" for key, value in keys.items()), *GATE]
+        with mock.patch.dict(os.environ, environment, clear=True), build_folders.independent_publications():
+            result = checkpoint_gate.run_test_command(command, self.checkout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_gate_uses_the_command_registry_and_the_host_build_root(self) -> None:
+        environment = self.probe_environment()
+        host_config = Path(environment["CONF_DIR"])
+        _ = write_config_fixture(host_config / "build_folders.conf", "repo_word.origin=claude\n")
+        command_config = self.state / "command-config"
+        _ = shutil.copytree(host_config, command_config)
+        _ = write_config_fixture(host_config / "build_targets.conf", "targets=mac-linux\n")
+        _ = write_config_fixture(command_config / "build_targets.conf", "targets=natedev\n")
+        _ = write_config_fixture(command_config / "build_folders.conf",
+                                 f"roots.build={self.state / 'other-build'}\nroots.build.natedev={self.state / 'other-build'}\n")
+        environment["BUILDLOG_GATE_TARGETS"] = ""
+        write_gate(self.checkout, GATE, 0)
+        command = ["env", f"CONF_DIR={command_config}", *GATE]
+        with mock.patch.dict(os.environ, environment, clear=True), build_folders.independent_publications():
+            self.assertEqual(checkpoint_gate.checkpoint_gate_targets(command, self.checkout), ("natedev",))
+            output = build_folders.build_root() / "gate-output"
+            command.insert(2, f"COPIES_STEP_OUTPUT={output}")
+            with build_folders.hold_path_changes((output,)), build_folders.independent_publications():
+                blocked = checkpoint_gate.run_test_command(command, self.checkout)
+                self.assertEqual(blocked.returncode, GATE_PRELAUNCH_REFUSED_STATUS, blocked.stderr)
+                self.assertIn("publication name is held", blocked.stderr)
+            result = checkpoint_gate.run_test_command(command, self.checkout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_invalid_publication_path_returns_placement_refusal(self) -> None:
+        environment = {**self.probe_environment(), "SCRATCH_ROOT": str(self.state)}
+        with mock.patch.dict(os.environ, environment, clear=True), build_folders.independent_publications():
+            parent = self.state / "not-a-folder"
+            parent.touch()
+            output = parent / "output"
+            command = ["env", f"COPIES_STEP_OUTPUT={output}", *GATE]
+            step = checkpoint_gate.CheckpointTestStep("merge test 1", command, self.checkout)
+            batch = self.make_probe_batch(checkpoint_gate.RedStep(step, frozenset({"hooks/test_first.py"})), self.base)
+            result = checkpoint_gate.run_test_command(command, self.checkout)
+            self.assertEqual(result.returncode, GATE_PRELAUNCH_REFUSED_STATUS, result.stderr)
+            self.assertIn(parent.name, result.stderr)
+            with self.assertRaises(checkpoint_gate.Stop) as blocked:
+                _ = merge_checkpoint.run_batch_probes(batch, ("",))
+            self.assertEqual(blocked.exception.state, "blocked")
+            self.assertIn(f"status {GATE_PRELAUNCH_REFUSED_STATUS}", blocked.exception.detail)
+            self.assertIn(parent.name, batch.log.read_text())
 
     def probe_environment(self) -> dict[str, str]:
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
@@ -689,7 +1072,8 @@ class GatePlacementFixture:
 
 @final
 class CheckpointGatePlacementTests(unittest.TestCase):
-    def check_exit_status(self, status: int, *, retry_failed_steps: bool, output: str = RED_OUTPUT) -> None:
+    def check_exit_status(self, status: int, *, retry_failed_steps: bool, output: str = RED_OUTPUT,
+                          merge_head: str = "merged-tip") -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         production = ProductionDocument(root / "production.md", "fixture", "merge", root,
                                         root / "production.log", ZoneInfo("UTC"))
@@ -697,11 +1081,12 @@ class CheckpointGatePlacementTests(unittest.TestCase):
         command = ["env", "HERDR_BIN=/nonexistent/herdr", *GATE]
         step = checkpoint_gate.CheckpointTestStep("merge test 1", command, root)
 
-        with (mock.patch.object(subprocess, "run",
+        with (mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets((), ())),
+              mock.patch.object(subprocess, "run",
                                 return_value=subprocess.CompletedProcess(command, status, output, "")) as child,
               self.assertRaises(checkpoint_gate.Stop) as stopped):
             _ = checkpoint_gate.run_test_steps(production, [step], frozenset(), frozenset({"known_flake"}), log,
-                                               retry_failed_steps=retry_failed_steps, merge_head="merged-tip")
+                                               retry_failed_steps=retry_failed_steps, merge_head=merge_head)
         child.assert_called_once()
         if status in (0, 1):
             assert isinstance(stopped.exception, checkpoint_gate.RedCheckpointTests)
@@ -761,6 +1146,50 @@ class CheckpointGatePlacementTests(unittest.TestCase):
 
     def test_unknown_guest_result_blocks_the_checkpoint_without_a_retry(self) -> None:
         self.check_exit_status(GATE_UNSETTLED_LAUNCH_STATUS, retry_failed_steps=True)
+
+    def test_aws_machine_failure_blocks_both_checkpoint_types_without_a_red_result(self) -> None:
+        for head in ("", "merged-tip"):
+            with self.subTest(merge_head=head):
+                self.check_exit_status(GATE_MACHINE_FAILURE_STATUS, retry_failed_steps=True, merge_head=head)
+
+    def test_prepared_checkpoint_uses_the_replacement_gate_verdict(self) -> None:
+        fixture = GatePlacementFixture(self)
+        aws = replace(fixture.guest, attempt="aws-attempt",
+                      destination=replace(fixture.guest.destination, provider="scaler", target="claude-aws"))
+        folder = fixture.step.folder
+        request = replace(fixture.request, constraints=replace(fixture.request.constraints,
+            candidates=(placement.PlacementCandidate(aws.destination), *fixture.request.constraints.candidates[1:])))
+        initial = admission_wire.Assignment(aws)
+        red = "lib/test_gate.py"
+        write_gate(folder, COMMAND, GATE_MACHINE_FAILURE_STATUS, "The AWS machine lost its verdict.\n")
+
+        def grant(placed: admission_wire.PlacementRequest) -> admission_wire.Assignment | admission_wire.LocalPlacementGranted:
+            self.assertEqual(placed, request)
+            if place.call_count == 1:
+                return initial
+            self.assertEqual(admission_wire.read_assignment(fixture.assignment_file), initial)
+            settlement.assert_called_once_with(admission_wire.SettlementRequest(aws))
+            write_gate(folder, COMMAND, 1, f"--- {red} exit=1 ---\n")
+            return fixture.local
+
+        def supervise(argv: list[str], checkout: Path, locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(checkout, folder)
+            self.assertEqual(locks, ())
+            return run_gate_step(self, argv[2:], starts=2)
+
+        with (PlacementFixture(), mock.patch.dict(os.environ),
+              mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("claude-aws", "natedev"), ())),
+              mock.patch.object(first_step, "_gate_request", return_value=request),
+              mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(folder)),
+              mock.patch.object(admission_client, "request_settlement") as settlement,
+              mock.patch.object(first_step, "_placement_grant", side_effect=grant) as place,
+              mock.patch.object(admission_client, "cancel_placement", return_value=admission_wire.Ok()),
+              mock.patch.object(checkpoint_gate, "run_gate_step_command", side_effect=supervise)):
+            _ = os.environ.pop("BUILDLOG_PLACEMENT_FILE", None)
+            result = checkpoint_gate.run_test_command(COMMAND, folder)
+        self.assertEqual(place.call_args_list, [mock.call(request)] * 2)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(checkpoint_gate.red_names(COMMAND, result.stderr), frozenset({red}))
 
     def test_silent_guest_output_does_not_select_a_flaky_test(self) -> None:
         fixture = GatePlacementFixture(self)
@@ -847,7 +1276,7 @@ class CheckpointGatePlacementTests(unittest.TestCase):
               mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": ""}, clear=False),
               mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("mac-linux",), ())),
               mock.patch.object(first_step, "_gate_request", return_value=fixture.request),
-              mock.patch.object(first_step, "_placement_grant", return_value=admission_wire.Assignment(fixture.guest)),
+              mock.patch.object(first_step, "_placement_grant", return_value=admission_wire.Assignment(fixture.guest)) as place,
               mock.patch.object(admission_records, "process_start_time", return_value="456"),
               mock.patch.object(build_folders, "tool_folder", side_effect=tool_folder),
               mock.patch.object(admission_client, "_connect", side_effect=FileNotFoundError("fixture socket is gone")) as connect,
@@ -858,6 +1287,7 @@ class CheckpointGatePlacementTests(unittest.TestCase):
                                                    frozenset(), fixture.log)
         self.assertEqual(stopped.exception.state, "blocked")
         self.assertIn("launch settlement", stopped.exception.detail)
+        place.assert_called_once_with(fixture.request)
         connect.assert_called_once()
         runner.assert_called_once_with(COMMAND, fixture.step.folder, merge_head="")
         output = fixture.log.read_text()

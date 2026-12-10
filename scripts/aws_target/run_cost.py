@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 import json
@@ -15,7 +15,7 @@ import sys
 from threading import local
 from typing import Final, cast
 
-from scripts.aws_target import config, hana_spend, ledger
+from scripts.aws_target import config, ledger
 from scripts.aws_target.ledger import gate_vcpus as gate_vcpus
 from scripts.aws_target.measurement import number
 from scripts.lib import conf
@@ -24,7 +24,6 @@ from scripts.lib.build_steps import read_step_names
 KINDS = ('gate', 'test-affected')
 # The mode of a launch request written before launch rows recorded a mode.
 NO_MODE = ''
-_NO_RESERVED_HOURS = Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -91,6 +90,7 @@ QUOTA_REFUSALS = frozenset({'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded'}
 
 # The launch row result of a box that reached its life with no final result.
 EXPIRED_RESULT: Final = 'expired'
+SPOT_INTERRUPTED_RESULT: Final = 'spot-interrupted'
 
 
 @dataclass(frozen=True)
@@ -188,20 +188,6 @@ def bills_from_readings(readings: Sequence[ledger.ChargeRead]) -> dict[tuple[str
     return bills
 
 
-def hana_billed_hours(directory: Path, day: date) -> Decimal | None:
-    """Read Hana's billed Spot hours for a UTC day, or return None when the bill is unavailable."""
-    path = directory / 'charges' / (day.isoformat() + '.json')
-    try:
-        bill = ledger.read_strict_charge(path)
-        if not ledger.matches_utc_charge_day(path.name, bill, day):
-            return None
-    except (OSError, ValueError, ArithmeticError):
-        return None
-    settings = hana_spend.read_settings(conf.read_or_repository('hana_aws'))
-    keys = {(size, settings.region) for size in (settings.instance_type, *settings.fallback_instance_types)}
-    return sum((row.quantity for row in bill.usage_types if _spot_usage_key(row.usage_type) in keys), Decimal('0.0'))
-
-
 def paid_per_hour(bills: dict[tuple[str, str, str], tuple[Decimal, Decimal]]) -> dict[tuple[str, str], Decimal]:
     """The billed Spot USD per box hour of each type and region."""
     totals: dict[tuple[str, str], tuple[Decimal, Decimal]] = {}
@@ -240,32 +226,25 @@ def billed_cost_per_run(runs: list[FinishedGateRun], allocations: dict[BilledKey
 
 @dataclass(frozen=True)
 class SpotHoursScope:
-    """The checked machine types and the types eligible for Hana hours in each region."""
+    """The checked machine types."""
     sizes: tuple[str, ...]
-    hana_sizes_by_region: Mapping[str, tuple[str, ...]]
 
 
 @dataclass(frozen=True)
 class HoursCheck:
-    """Compare billed Spot hours with recorded and reserved hours on billed days."""
+    """Compare billed Spot hours with recorded hours on billed days."""
     # None when no day has a bill read; box_hours then counts every day.
     billed_hours: Decimal | None
     box_hours: Decimal
     # Distance from the range, divided by the bound on that side.
     hours_gap_ratio: Decimal | None
     hours_gap_over: bool
-    hana_reserved_hours: Decimal = _NO_RESERVED_HOURS
 
 
-def hours_check(billed: Decimal | None, box: Decimal, max_ratio: Decimal, *,
-                hana_reserved_hours: Decimal = _NO_RESERVED_HOURS) -> HoursCheck:
-    if hana_reserved_hours > 0 and billed is not None and billed >= box:
-        high = box + hana_reserved_hours
-        ratio = max(billed - high, Decimal(0)) / high
-        return HoursCheck(billed, box, ratio, billed > high * (1 + max_ratio), hana_reserved_hours)
+def hours_check(billed: Decimal | None, box: Decimal, max_ratio: Decimal) -> HoursCheck:
     ratio = abs(billed - box) / box if billed is not None and box > 0 else None
     over = billed is not None and (ratio > max_ratio if ratio is not None else billed > 0)
-    return HoursCheck(billed, box, ratio, over, hana_reserved_hours)
+    return HoursCheck(billed, box, ratio, over)
 
 
 def _utc_day_hours(left: int, right: int, start: datetime, end: datetime) -> Iterator[tuple[str, Decimal]]:
@@ -281,19 +260,34 @@ def box_hours(book: ledger.CostLedger, start: datetime, end: datetime, home: str
     return _box_hours(book.read_snapshot(), start, end, home, builder)
 
 
+def counted_gate_running_interval(reservation: ledger.GateReservation) -> tuple[int, int] | None:
+    """Select the interval to compare with the settled bill."""
+    if not isinstance(reservation.state, ledger.GateTerminated):
+        return None
+    end = reservation.termination_observed_at
+    if end is None:
+        # Older records contain only the interval used to price the gate.
+        return reservation.at, reservation.state.at
+    start = reservation.running_started_at
+    if start is None:
+        start = reservation.guest_boot_at
+    return (start, end) if start is not None else None
+
+
 def _box_hours(snapshot: ledger.LedgerEvidence, start: datetime, end: datetime, home: str,
                builder: str) -> dict[DayKey, Decimal]:
     """The recorded box hours of each type, region and UTC day in [start, end).
 
-    A gate counts from its reservation to its confirmed end; open and absent gates do not count.
-    The builder box of type builder in the home region counts from each running observation to the next other state."""
+    Count each closed gate's running interval.
+    Count the builder from each running observation to the next other state."""
     hours: dict[DayKey, Decimal] = defaultdict(Decimal)
     def add(size: str, region: str, left: int, right: int) -> None:
         for day, duration in _utc_day_hours(left, right, start, end):
             hours[size, region, day] += duration
     for reservation in snapshot.gate_reservations:
-        if isinstance(reservation.state, ledger.GateTerminated) and reservation.instance_type:
-            add(reservation.instance_type, reservation.region or home, reservation.at, reservation.state.at)
+        interval = counted_gate_running_interval(reservation)
+        if interval is not None and reservation.instance_type:
+            add(reservation.instance_type, reservation.region or home, *interval)
     # A builder day bills Spot hours of the builder type, so its running time is box time too.
     running: int | None = None
     for observation in sorted(snapshot.observations, key=lambda row: row.at):
@@ -320,23 +314,9 @@ def day_hours_checks(book: ledger.CostLedger, start: datetime, end: datetime, ho
     bills = bills_from_readings(readings)
     snapshot = book.read_snapshot()
     boxes = _box_hours(snapshot, start, end, home, builder)
-    reserved_by_region: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
-    seen_generations: set[int] = set()
-    for exposure in snapshot.hana_compute:
-        if exposure.generation in seen_generations or not ledger.hana_compute_counts(snapshot, exposure):
-            continue
-        seen_generations.add(exposure.generation)
-        if exposure.region not in scope.hana_sizes_by_region:
-            continue
-        stop = min(exposure.state.at, now) if isinstance(exposure.state, ledger.HanaExposureClosed) else now
-        for day, duration in _utc_day_hours(exposure.at, stop, start, end):
-            reserved_by_region[exposure.region, day] += duration
-    reserved = {(size, region, day): duration for (region, day), duration in reserved_by_region.items()
-                for size in scope.hana_sizes_by_region[region]}
-    keys = {key for key in boxes.keys() | bills.keys() | reserved.keys() if key[0] in scope.sizes}
+    keys = {key for key in boxes.keys() | bills.keys() if key[0] in scope.sizes}
     return {key: hours_check(bills[key][1] if key in bills else Decimal(0) if key[2] in read_days else None,
-                             boxes.get(key, Decimal(0)), max_ratio,
-                             hana_reserved_hours=reserved.get(key, _NO_RESERVED_HOURS)) for key in keys}
+                             boxes.get(key, Decimal(0)), max_ratio) for key in keys}
 
 
 def hours_checks(book: ledger.CostLedger, start: datetime, end: datetime, home: str, builder: str,
@@ -352,8 +332,7 @@ def hours_checks(book: ledger.CostLedger, start: datetime, end: datetime, home: 
     for key in billed.keys() | unbilled.keys():
         days = billed[key] if key in billed else unbilled[key]
         billed_hours = sum((day.billed_hours or Decimal(0) for day in days), Decimal(0)) if key in billed else None
-        checks[key] = hours_check(billed_hours, sum((day.box_hours for day in days), Decimal(0)), max_ratio,
-                                 hana_reserved_hours=sum((day.hana_reserved_hours for day in days), Decimal(0)))
+        checks[key] = hours_check(billed_hours, sum((day.box_hours for day in days), Decimal(0)), max_ratio)
     return checks
 
 
@@ -541,6 +520,7 @@ def current_zone_prices(directory: Path, now: float, max_age: int) -> dict[tuple
 class PlacementRunHistory:
     """Zone cooldowns and run evidence for placement."""
     cooling_zones: frozenset[tuple[str, str, str]]
+    interrupted_zones: frozenset[tuple[str, str]]
     run_history: GateRunHistory
 
 
@@ -586,12 +566,14 @@ def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: flo
     else:
         history = _gate_history(rows, journal.launches, start, end, home)
         _run_history_cache.last = _RunHistoryRead(journal, span, home, history)
+    recent = [row for at, row in rows if cooldown_start <= at <= now]
     zones = frozenset(
         (str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', '')))
-        for at, row in rows if cooldown_start <= at <= now
-        and row.get('result') == 'refused' and row.get('error_code') in ZONE_REFUSALS
+        for row in recent if row.get('result') == 'refused' and row.get('error_code') in ZONE_REFUSALS
     )
-    return PlacementRunHistory(zones, history)
+    interrupted = frozenset((str(row.get('region', '')), str(row.get('availability_zone', '')))
+                            for row in recent if row.get('result') == SPOT_INTERRUPTED_RESULT)
+    return PlacementRunHistory(zones, interrupted, history)
 
 
 def deployed_gate_prices(

@@ -1,7 +1,6 @@
 # Model registry
 
 Codex code reviews use the unit's persistent `review` and `review2` workers through `assign.sh --role review`.
-The [daily simplify run](simplify-lens.md) uses a fresh Claude review.
 Pool maintenance paths do not dispatch new reviews.
 
 ## What it is
@@ -17,27 +16,26 @@ The registry gives each task one source for its launch settings.
 ### Registry schema
 
 `config/models.conf` is the shared registry.
-Its INI-style sections hold assignments, task rows, catalogs, family aliases, and options.
-`#` starts a comment, including a trailing row comment.
+The approved form stores role profiles, role settings, and model catalogs.
+The installed files keep their old form until publication.
+The converter preserves the effective values from each installed form.
 
-```ini
-[assignments]                 # <function>=<family>; optional <function>.<subtask>=<family>
-direct=codex
+Use `role` for a default, `role.name` for a named instance, and `worker.staff-id` for a staff worker.
+Encode each name component. Use one literal slash between a namesake unit's parent and name.
+Use one or two `family:model:effort` entries in each model row.
+Separate entries with a comma and use each family once. The first entry is active.
+An empty effort uses the native client default.
+A family switch puts the saved entry for that family first.
+A switch with a new model keeps the old entry for the other family.
 
-[direct.codex]              # [<function>.<family>] — <subtask>=<agent>[:<effort>]
-impl=sol:high
-review=sol:high
+Use the same keys in `[compact_windows]` for Claude and in `[service_tiers]` for Codex.
+The resolver checks the named row, then the role default.
+For a worker, it checks the staff ID, the kind, then the worker default.
+The worker kinds are implement, test, fix, and review.
+With no tier row, Codex uses its native setting.
 
-[codex.agents]                # [<family>.agents] — <agent>=<comma-separated valid efforts>
-gpt-5.6-sol=low,medium,high,xhigh,max,ultra
-
-[direct.options]            # [<function>.options] — launch flags, not agent rows
-codex_service_tier=fast
-```
-
-`[compact_windows]` sets the Claude auto-compact window for producer, showrunner, unit, or worker.
 The Accounts Roles editor writes the role window through the shared registry writer.
-The editor rejects malformed section headers and invalid `[compact_windows]` rows before it writes.
+The editor rejects malformed section headers and invalid window rows before it writes.
 The new value takes effect at the next session start.
 `scripts/lib/autocompact.py` validates a token count from 100k to 1M.
 A valid count adds `--autocompact <tokens>` to the launch.
@@ -54,13 +52,29 @@ An invalid role key or an invalid value for the launched role prints one `anomal
 An invalid role value leaves the window to Claude.
 
 ```ini
+[roles]
+producer=claude:fable:medium, codex:astra:medium
+showrunner=claude:opus:high, codex:sol:high
+unit=claude:opus:medium
+worker=codex:sol:high, claude:opus:high
+designer=codex:astra:xhigh
+design_reviewer=codex:astra:xhigh
+
 [compact_windows]
-producer=300000
+producer=383000
+showrunner=283800
+unit=283800
+
+[service_tiers]
+worker.test=flex
 ```
 
-Options sections hold launch flags instead of agent rows.
-`[<function>.options]` can set `codex_service_tier` and `codex_service_tier.<subtask>`.
-It can also set `claude_account` and `claude_account.<subtask>`: the Claude launch account, `workers` (the default) or `caller`. `agent_exec.sh` runs a `caller` task on the caller's own account; `[direct.options] claude_account.simplify=caller` keeps the /simplify review there.
+In `cli.conf`, `<tool>.family` selects the active family for each tool with model rows.
+
+Options sections hold launch flags.
+Before migration, `[<function>.options]` can set `codex_service_tier` and `codex_service_tier.<subtask>`.
+`claude_account` and `claude_account.<subtask>` select the Claude launch account.
+The default is `workers`. `agent_exec.sh` runs a `caller` task on the caller's account.
 The editor excludes options sections from family enumeration.
 
 A family is `codex` or `claude`.
@@ -70,11 +84,12 @@ A function names a consumer; a task has exactly two segments, `<function>.<subta
 A function normally has complete task sets for both families.
 A single-family function stays pinned to that family.
 A global family change keeps pinned functions and prints their names.
-A direct change to an unsupported family refuses without writing.
+In the approved form, a family change without a model keeps each role or CLI tool that lacks a target model.
+The writer reports each role or tool that it keeps.
 
 | Function | Sub-tasks |
 | --- | --- |
-| `direct` | `impl`, `test`, `fix`, `review`, plus the Claude `simplify` task |
+| `direct` | `impl`, `test`, `fix`, `review` |
 | `cli` | `merge_branch`, `interactive` |
 | `production` | `director` |
 | `design_roles` | `designer`, `reviewer` |
@@ -83,7 +98,7 @@ A direct change to an unsupported family refuses without writing.
 Family aliases such as `sol` resolve to a concrete model from `[codex.families]`.
 The Claude catalog and family aliases are hand-maintained. Each `[claude.families]` value is the family word itself (`fable=fable`).
 A Claude launch turns that word into the newest model of the family; see [Claude family resolution](#claude-family-resolution).
-`production` has only a Claude set. `design_roles` has only a Codex set.
+In the legacy form, `production` has only a Claude set and `design_roles` has only a Codex set.
 
 ### Registry publication
 
@@ -302,6 +317,9 @@ An executable invocation runs `assign_gate.py` before dispatch.
 `assign.sh` is the worker launch entry point.
 `assign.py` submits assignments through native worker panes.
 Live displays read staff membership and pane evidence.
+Only test roles use the recorded owner for delivery to a fixed staff ID.
+The fixed staff ID resolves to the current native address and owner generation.
+Live roles keep their native session routes.
 The [worker design](long-lived-workers.md) describes admission, staff identity, family changes, retries, and messages.
 The plain `codex exec` worker fallback is absent.
 
@@ -309,6 +327,7 @@ The plain `codex exec` worker fallback is absent.
 These roles keep their staff row and current session in a pane.
 Held roles receive messages through `send.py`.
 An ad hoc Astra review starts through `assign.sh --target consultation-pane --operation astra-review`.
+An enrolled live showrunner uses this route for an unheld document, even without a recorded run.
 `side_pane.py` supplies pane functions for Astra consultations without a staff row.
 Its command interface retains `send` and `close`.
 A managed Astra review starts through `assign.sh --role review --operation astra-review`.
@@ -378,7 +397,19 @@ The output names preserved pinned functions and marks inactive rows.
 Invalid argument counts print usage and return 1.
 `commands/default_models.md` relays the script output and renders resolved rows as a table.
 
-`agents set-model ROLE MODEL [EFFORT]` saves a role default and checks the role's live sessions on both hosts.
+`agents set-model ROLE MODEL [EFFORT]` saves a role default.
+Before publication, the command writes the installed sections.
+In the approved form, `agents set-model astra-designer astra xhigh` writes `designer=codex:astra:xhigh` in `[roles]`.
+With plain `astra-designer` and `astra-reviewer` commands, it also updates live sessions for that role.
+The command reports each session that it cannot update.
+
+`--dry-run` prints a preview without changes.
+Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
+`--request-id` identifies the request.
+Use the same request ID with `--preview-id` to submit or retry a model change.
+Use `agents move` for an account change.
+
+The command checks the role's live sessions on both hosts when it applies a live update.
 It sends model and effort commands during a turn or while idle.
 The command never clears composer text.
 It reports each session with unsent text by name so Nate can repair it.

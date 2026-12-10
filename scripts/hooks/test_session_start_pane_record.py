@@ -8,14 +8,58 @@ import json
 import os
 from pathlib import Path
 import runpy
+import tempfile
+import time
 from typing import cast
+import unittest
 from unittest import mock
 
-from scripts.hooks import staff_session_identity
+from scripts.hooks import direct_run, staff_session_identity
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_runtime_id
 from scripts.agents import pane_record
+
+
+class PrivateClaudeCompactionTests(unittest.TestCase):
+    def test_private_claude_compaction_uses_only_an_active_run(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = root / "config"
+        config.mkdir()
+        _ = (config / "staff.conf").write_text("producer_workspace=producers\n", encoding="utf-8")
+        _ = (config / "build_folders.conf").write_text(f"roots.session={root / 'sessions'}\n", encoding="utf-8")
+        staff_file = root / "staff.json"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "HOME": str(root), "CONF_DIR": str(config), "STAFF_FILE": str(staff_file),
+            "XDG_STATE_HOME": str(root / "state"),
+        }, clear=True)))
+        script = Path(__file__).with_name("session-start-pane-record.py")
+        main = cast(Callable[[], None], runpy.run_path(str(script))["main"])
+        run = root / "unit-run"
+        run.mkdir()
+        heartbeat = run / "heartbeat.log"
+        heartbeat.touch()
+        identity = staff.native_id(fixture_runtime_id("private-compaction"))
+        row = staff.StaffRow(identity, "unit", "i1716-unit", staff.StaffRoot(), current_session=identity,
+                             unit_type=staff.UnitDetails("direct"), run=staff.OpenRun(run))
+        saved = json.dumps({"schema": 2, "rows": [row.to_json()]})
+        _ = staff_file.write_text(saved)
+        payload = json.dumps({"session_id": identity, "source": "compact", "hook_event_name": "SessionStart"})
+        now = time.time()
+        for active, age in ((True, 0), (False, direct_run.MAX_AGE_SECONDS + 60)):
+            with self.subTest(active=active):
+                os.utime(heartbeat, (now - age, now - age))
+                output = io.StringIO()
+                with (mock.patch("sys.argv", [str(script), "--restore-role"]),
+                      mock.patch("sys.stdin", io.StringIO(payload)), mock.patch("sys.stdout", output)):
+                    main()
+                decoded = cast(dict[str, dict[str, str]], json.loads(output.getvalue()))
+                context = decoded["hookSpecificOutput"]["additionalContext"]
+                if active:
+                    self.assertIn(f"Unit session directory: {run}", context)
+                else:
+                    self.assertEqual(context, "Read ~/.claude/commands/unit/direct.md in full.")
+        self.assertEqual(staff_file.read_text(), saved)
 
 
 class SessionStartPaneRecordTests(StaffTestCase):
@@ -56,6 +100,19 @@ class SessionStartPaneRecordTests(StaffTestCase):
         handle.assert_not_called()
         write.assert_not_called()
         self.assertIn("socket denied", output.getvalue())
+
+    def test_codex_start_without_session_id_reports_the_missing_evidence(self) -> None:
+        namespace = runpy.run_path(str(Path(__file__).with_name("session-start-pane-record.py")))
+        main = cast(Callable[[], None], namespace["main"])
+        environment = {"HERDR_ENV": "1", "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w16:p3"}
+        payload = {"native_family": "codex", "source": "startup"}
+        with (mock.patch.dict(os.environ, environment, clear=True),
+              mock.patch("sys.stdin", io.StringIO(json.dumps(payload))),
+              mock.patch("sys.stdout", io.StringIO()) as stdout,
+              mock.patch("sys.stderr", io.StringIO()) as stderr):
+            main()
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "session launch observation: Codex SessionStart has no session ID\n")
 
     def test_nested_claude_cannot_write_the_outer_claudes_records(self) -> None:
         namespace = runpy.run_path(str(Path(__file__).with_name("session-start-pane-record.py")))

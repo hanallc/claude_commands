@@ -485,6 +485,15 @@ Each detached `stay` command holds a session lock from the start of its check un
 A second `stay` command for the same session writes one line and exits with status zero without checking the session.
 
 Retirement, checkout moves, running-session attach, and nix-shell healing use this API.
+Each staff member can hold a set of duties. See `staff-accessors.md` for the duty names.
+`agents duty list` prints the holder's name and staff ID for each duty. It prints `no holder` for an unassigned duty.
+`agents duty move DUTY --to STAFF` moves the selected duty in one staff write.
+Supply the staff ID or unique name of an active unit, showrunner, or producer. An exited member cannot receive duties.
+Use `agents retire NAME --duty-to STAFF` to retire a holder.
+Without `--duty-to`, retirement names the duties, lists eligible staff, and gives the command to run.
+Retirement moves all duties to `STAFF` before it continues. A retry after all moves can omit `--duty-to`.
+For producer retirement, `--to PRODUCER` selects the recipient of open List items.
+
 Retirement reads process facts on the worktree host.
 Active retirement saves the pane address and terminal ID in a cleanup journal before it removes the staff rows.
 Before active unit retirement removes the staff rows, it moves the unit's List items in every state to its showrunner.
@@ -528,7 +537,7 @@ It checks the branch tips for each old record and keeps the Git refs and folders
 A failed check keeps the showrunner and names the old unit.
 The staff writer removes the showrunner and its direct workers in the same transaction that records the cleanup receipt.
 The receipt records the session host. The command refuses if it cannot identify the host.
-Before any staff write, the session host checks the live process in each pane.
+Before removing the staff rows, the session host checks the live process in each pane.
 For a worker, the publication must match the live process PID and start.
 If ownership is unclear, the command names the panes to close before retirement can proceed.
 The journal saves each proved terminal ID, shell identity, and original publication.
@@ -576,7 +585,8 @@ Each producer uses its own tab in the `producers` workspace of the shared herdr 
 It takes the family, model, and effort from the current producer profile.
 `pane_launch` reads `--effort` and `--autocompact` as options with a value.
 
-Claude launches use the auto-compact window for producer, showrunner, unit, or worker from `[compact_windows]` in `config/models.conf`.
+Until the 6b publication, Claude launches read the role window from `[compact_windows]` in `config/models.conf`.
+After publication, Claude launches read the role's `.compact_window` setting from `[roles]`.
 The role window applies on start, restart, account move, relaunch, transfer, and resume.
 The unit session's recorded window takes precedence over its role setting.
 An absent key or the value `auto` leaves the window to Claude.
@@ -592,14 +602,17 @@ First admission binds the new conversation to the existing producer row.
 A retry uses the saved admission record to complete the launch or bind the live conversation.
 If an interruption occurs after tab creation and before the admission write, a retry can leave an extra shell tab open.
 
-`producer_defaults.model` in `config/models.conf` is the one saved profile of all producers, in the form `family:model:effort`.
-`agents set-model producers` writes it.
-`models_registry.producer_launch_settings()` validates it for each producer start, restart, resume, move, transfer, and clone.
-No row for one producer exists. A `[producers]` section in the file has no effect.
+`agents set-model producers` saves the default producer profile as `family:model:effort`.
+Until the 6b publication, the command writes `model` in `[producer_defaults]`.
+After publication, the command writes `producer.model` in `[roles]`.
+`models_registry.producer_launch_settings()` validates the profile for each producer start, restart, resume, move, transfer, and clone.
+A named producer profile in `[roles]` uses `producer.instance.model`.
+
+After the 6b publication, the default row has this form.
 
 ```ini
-[producer_defaults]
-model=claude:fable:medium
+[roles]
+producer.model=claude:fable:medium
 ```
 
 The model name is an alias that the shared model registry resolves.
@@ -646,6 +659,15 @@ A Claude compaction summary is one block. A Codex compaction summary is encrypte
 The reader finds transcripts through `scripts/lib/transcripts.py` and reads from the end of the file in windows that double.
 `config/catch_up.conf` sets the default block count, the characters kept from one message, the tool line length and the first read window. Times use the user's zone.
 
+`scripts/agents/catch_up.py NATIVE_ID --since-compaction` prints the last compaction and all later blocks in transcript order.
+The compaction block shows the Claude summary or the Codex compaction time.
+If the block count is below `blocks` in `config/catch_up.conf`, the reader adds earlier blocks up to that total.
+The `--blocks` option has no effect with `--since-compaction`.
+Earlier blocks print before the compaction in transcript order.
+The reader skips blocks with empty text.
+If the transcript has no compaction, the reader prints from the start.
+The message and tool line limits come from `config/catch_up.conf`.
+
 `scripts/agents/catch_up.py NATIVE_ID --user-prompts --near ISO_TIME [--minutes N]` reads typed prompts from the saved transcript.
 `near_minutes` in `config/catch_up.conf` sets the default window on each side of `ISO_TIME` to 10 minutes.
 If `ISO_TIME` has no offset, the reader uses the user's time zone.
@@ -654,7 +676,7 @@ It skips tool results, hook text, system reminders and messages from other sessi
 
 ### Create a producer
 
-`agents add-producer NAME` validates `producer_defaults.model` in `config/models.conf`.
+`agents add-producer NAME` validates the producer profile in `config/models.conf`.
 The create command validates the name and records the README text before it writes the README.
 The staff owner publishes the creation machine and creation ID under `[producer_creations]`.
 The staff owner compares names without case distinctions and refuses a claim when a marker or staff row exists.

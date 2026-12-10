@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Literal, NotRequired, ParamSpec, TypeVar, TypedDict, cast
 
 from scripts.accounts import worker_names
-from scripts.lib import conf
+from scripts.lib import conf, limit_stops
 from scripts.lib.user_zone import user_zone
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
@@ -31,6 +31,32 @@ ClaudeGroup = Literal["units", "showrunners", "producers"]
 CLAUDE_GROUPS: tuple[ClaudeGroup, ...] = ("units", "showrunners", "producers")
 Role = ClaudeGroup | Literal["workers"]
 RecordedRefusalWindow = Literal["weekly", "five_hour", "weekly_fable", "unknown"]
+
+
+def member_account_role(group: ClaudeGroup, family: Literal["claude", "codex"]) -> Role:
+    """Select the group that owns the member's account pin."""
+    return "workers" if family == "codex" else group
+
+
+class StoredMemberPin(TypedDict):
+    group: Role
+    selection: object
+    label: str
+
+
+def member_family_pins(value: object) -> dict[str, object]:
+    """Read the family map or infer the family of a legacy flat pin."""
+    if not isinstance(value, dict):
+        return {}
+    fields = cast(dict[str, object], value)
+    label = fields.get("label")
+    if isinstance(label, str) and isinstance(account := parse_account_label(label), NumberedAccountLabel):
+        return {account.tool: fields}
+    return fields.copy()
+
+
+LIVE_MEMBER_PINS = "member_pins"
+TEST_MEMBER_PINS = "test_member_pins"
 
 
 @dataclass(frozen=True)
@@ -367,7 +393,8 @@ class _StdinOverride(TypedDict, total=False):
 
 
 def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
-                 lease: RequestChannelLease | NoRequestChannelLease = NoRequestChannelLease.INHERIT_STDIN) -> str:
+                 lease: RequestChannelLease | NoRequestChannelLease = NoRequestChannelLease.INHERIT_STDIN,
+                 record_timeout: bool = True) -> str:
     """Run an Accounts command on the other machine."""
     configured = timeout = float(conf.read("accounts").whole("role_map_timeout_seconds"))
     command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
@@ -385,8 +412,7 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
         try:
             result = subprocess.run((*ssh, machine, command), capture_output=True, text=True, timeout=timeout, **stdin)
         except subprocess.TimeoutExpired:
-            if timeout == configured:
-                from scripts.lib import limit_stops
+            if record_timeout and timeout == configured:
                 limit_stops.record(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), configured,
                                    f"accounts {arguments[0] if arguments else 'command'} on {machine}")
             raise
@@ -542,6 +568,16 @@ def _cached_role_map() -> tuple[RoleMap, datetime]:
     if stamp.tzinfo is None:
         raise ValueError("invalid cache time")
     return decode_role_map(json.dumps(saved["map"])), stamp
+
+
+def read_authoritative_role_map() -> RoleMap:
+    """Read the current role map in memory."""
+    try:
+        if is_role_map_host():
+            return _local_role_map()
+        return decode_role_map_strict(ssh_role_map(("role-map-read",), record_timeout=False))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        raise RoleMapUnavailable(f"accounts: cannot verify the role map from {ROLE_MAP_HOST}: {error}") from error
 
 
 def read_role_map(*, fresh: bool = False) -> RoleMap:
@@ -884,16 +920,17 @@ class RecordedAutoMoves:
 
 
 def recorded_auto_moves(path: Path) -> RecordedAutoMoves | UnreadableAutoMoveHistory:
-    """Recorded choices consume their entries even if log removal was interrupted."""
+    """Recover the journal, then read the IDs of recorded auto moves."""
     try:
         worker_names.recover_pending_journal(path, role_history=True)
     except (OSError, ValueError) as error:
         print(f"account moves: anomaly: cannot read recorded auto moves: {error}")
         return UnreadableAutoMoveHistory()
-    return _read_recorded_auto_moves(path)
+    return read_auto_move_history(path)
 
 
-def _read_recorded_auto_moves(path: Path) -> RecordedAutoMoves | UnreadableAutoMoveHistory:
+def read_auto_move_history(path: Path) -> RecordedAutoMoves | UnreadableAutoMoveHistory:
+    """Read the IDs of recorded auto moves from the current journal."""
     try:
         text = path.read_bytes()
         lines = text.splitlines(keepends=True)
@@ -942,7 +979,7 @@ def repair_selected_auto_moves(entries: tuple[AutoMoveTarget, ...], now: datetim
                 recorded = recorded_auto_moves(history)
             else:
                 _recover_locked_role_history(history)
-                recorded = _read_recorded_auto_moves(history)
+                recorded = read_auto_move_history(history)
             if isinstance(recorded, UnreadableAutoMoveHistory):
                 return recorded
             path = groups_file()

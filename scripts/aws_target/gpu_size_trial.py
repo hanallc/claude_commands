@@ -3297,7 +3297,7 @@ def gpu_box_extra_cost(gate_settings: conf.ConfigRead, account: conf.ConfigRead,
     if region in regional_gp3:
         gp3_price = regional_gp3[region]
     else:
-        gp3_price = conf.decimal(conf.read_or_repository('hana_aws').text('gp3_usd_per_gib_month'))
+        gp3_price = conf.decimal(gate_settings.text('gpu_size_trial_gp3_usd_per_gib_month'))
     disk_cost = root_gib * gp3_price * booked_hours / (30 * 24)
     ipv4_cost = conf.decimal(account.text('ipv4_usd_per_month')) * booked_hours / 730
     return list_cost + disk_cost + ipv4_cost
@@ -3400,6 +3400,10 @@ class PendingGpuLaunchTime:
     region: str
     instance: str
     report: dict[str, object]
+    attempt: str
+    book: ledger.CostLedger
+    clock: Callable[[], float]
+    report_saved: bool = False
 
 
 @final
@@ -3417,15 +3421,17 @@ class GpuLaunchTimeRecorder:
                 for instance in ledger.rows(group, 'Instances'):
                     if instance.get('InstanceId') != pending.instance:
                         continue
-                    if 'launched_at' not in pending.report:
+                    if observed := cloud_gate.runtime_observation(instance, int(pending.clock())):
+                        cloud_gate.record_gate_runtime(pending.book, pending.attempt, pending.instance, observed)
+                    if not pending.report_saved:
                         launched_at = aws_timestamp(instance.get('LaunchTime'))
-                        if launched_at == 'unreported':
-                            continue
-                        pending = replace(pending, report=dict(pending.report, launched_at=launched_at))
-                        self.pending = pending
-                    with suppress(OSError):
-                        cloud_gate.save(pending.path, pending.report)
-                        self.pending = 'idle'
+                        if launched_at != 'unreported' and 'launched_at' not in pending.report:
+                            pending = replace(pending, report=dict(pending.report, launched_at=launched_at))
+                            self.pending = pending
+                        if 'launched_at' in pending.report:
+                            with suppress(OSError):
+                                cloud_gate.save(pending.path, pending.report)
+                                self.pending = replace(pending, report_saved=True)
                     return
 
 
@@ -4814,7 +4820,7 @@ class GpuTrialWorker:
             temporary.unlink(missing_ok=True)
 
     def collect(self, folder: Path, box: Path, request: dict[str, object], online: dict[str, object],
-                poll_seconds: int) -> None:
+                poll_seconds: int, *, instance: str) -> None:
         prefix = GPU_TRIAL_ARTIFACT_PREFIX + ledger.text(request, 'attempt')
         bucket = gpu_result_bucket_name(online)
         stop_at = ledger.instant(request, 'stop_at')
@@ -4845,11 +4851,31 @@ class GpuTrialWorker:
             remaining = stop_at - self.gates.clock()
             if remaining > 0:
                 self.gates.pause(min(poll_seconds, remaining))
-        if finished and read_json(box / 'finished.json').get('status') == 'complete' and not all(
-                (box / ('result-' + str(number) + '.tar.gz')).is_file() for number in (1, 2)):
-            raise ValueError('The completed box has missing result files')
-        cloud_gate.save(box / 'result.json', read_json(box / 'finished.json') if finished
-                        else {'status': 'incomplete', 'reason': 'The box reached its early stop time'})
+        result: dict[str, object]
+        if finished:
+            result = read_json(box / 'finished.json')
+            if result.get('status') == 'complete' and not all(
+                    (box / ('result-' + str(number) + '.tar.gz')).is_file() for number in (1, 2)):
+                raise ValueError('The completed box has missing result files')
+            self.record_comparison_runtime(request, result, instance)
+        else:
+            result = {'status': 'incomplete', 'reason': 'The box reached its early stop time'}
+        cloud_gate.save(box / 'result.json', result)
+
+    def record_comparison_runtime(self, request: dict[str, object], result: dict[str, object], instance: str) -> None:
+        try:
+            boot_at = ledger.instant(ledger.mapping(result.get('setup')), 'boot')
+            requested_at = ledger.instant(request, 'started')
+        except ledger.LedgerUnavailable:
+            return
+        now = self.gates.clock()
+        if not requested_at <= boot_at <= now:
+            return
+        finished = result.get('finished')
+        last_seen_at = (int(finished) if isinstance(finished, (int, float)) and not isinstance(finished, bool)
+                        and boot_at <= finished <= now else boot_at)
+        cloud_gate.record_gate_runtime(self.gates.book, ledger.text(request, 'attempt'), instance,
+                                      ledger.GateGuestRuntime(boot_at, last_seen_at))
 
     def read_gpu_progress(self, bucket: str, key: str,
                           path: Path) -> NoGpuProgress | GpuProgressRecord | GpuProgressReadFailure:
@@ -5637,18 +5663,21 @@ class GpuTrialWorker:
                     launched = ledger.rows(reply, 'Instances')[0]
                     instance = ledger.text(launched, 'InstanceId')
                     self.gates.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size)
+                    if observed := cloud_gate.runtime_observation(launched, int(self.gates.clock())):
+                        cloud_gate.record_gate_runtime(self.gates.book, attempt, instance, observed)
                     self.gates.record_launch(request, size, zone, 'launched')
                     report = gpu_launch_report(launched, instance, region, zone, size, offer, ranked_offers)
                     # The journal already has the location for cleanup.
                     with suppress(OSError):
                         cloud_gate.save(launch_path, report)
-                    if 'launched_at' not in report:
-                        self.launch_times.pending = PendingGpuLaunchTime(launch_path, region, instance, report)
+                    self.launch_times.pending = PendingGpuLaunchTime(
+                        launch_path, region, instance, report, attempt, self.gates.book, self.gates.clock,
+                        report_saved='launched_at' in report)
                     if isinstance(mode, HanaGpuRequest):
                         save_hana_capacity_round(folder, online, 'launched', self.gates.clock())
                         self.collect_nextest(box, request, online, poll_seconds, instance=instance)
                     else:
-                        self.collect(folder, box, request, online, poll_seconds)
+                        self.collect(folder, box, request, online, poll_seconds, instance=instance)
             except (HanaGpuOfferChanged, HanaOfferChanged, HanaSpotVcpuLookupFailure) as error:
                 first_error = error
                 if isinstance(error, HanaGpuOfferChanged):
@@ -5924,7 +5953,6 @@ def main(arguments: Sequence[str]) -> int:
     _ = archive_run.add_argument('--repo', type=Path, required=True)
     _ = archive_run.add_argument('--archive-result', type=Path, required=True, help='The successful archive command output')
     _ = archive_run.add_argument('--instance-types', required=True, help='A comma-separated list of permitted GPU types')
-    _ = archive_run.add_argument(REGION_FLAG, help='The GPU box region. It must match the bucket region.')
     args = parser.parse_args(arguments)
     command = cast(str | None, args.command)
     try:
@@ -5948,8 +5976,7 @@ def main(arguments: Sequence[str]) -> int:
                 if type(receipt.get('exit_code')) is not int or receipt['exit_code'] != 0 or receipt.get('archive_upload_error') != '':
                     raise ValueError('The Hana archive receipt does not show a successful upload')
                 stored = StoredHanaArchive.from_fields(receipt)
-                region = cast(str | None, args.region)
-                request = HanaGpuRequest(HANA_ARCHIVE_RUN_ARGUMENTS, types, Pinned(region or stored.archive_region),
+                request = HanaGpuRequest(HANA_ARCHIVE_RUN_ARGUMENTS, types, Pinned(stored.archive_region),
                                          step=ArchiveRunStep(stored))
                 commit = stored.commit
             else:

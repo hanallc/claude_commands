@@ -23,8 +23,8 @@ Error messages retain the hook's whole stripped stderr (including traceback),
 or "exit N" when stderr is blank. A timeout discards all output and decisions.
 With no JSON and no errors, stdout stays empty.
 
-Each child inherits the dispatcher's imports. The copy policy and showrunner
-guard children call their loaded entry points. Other children load their hooks
+Each child inherits the dispatcher's imports. The copy policy child calls its
+loaded entry point. Other children load their hooks
 as fresh __main__ modules through importlib's bytecode cache. Each child
 isolates its streams, file descriptors, argv, environment, cwd, and signals.
 The parent enforces the hook deadline independently of alarms in the child.
@@ -45,6 +45,7 @@ import math
 import os
 import re
 import selectors
+import shutil
 import signal
 import socket
 import sys
@@ -53,9 +54,9 @@ import time
 import traceback
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, NoReturn, TextIO, TypedDict, cast
+from typing import BinaryIO, Literal, NoReturn, TextIO, TypedDict, cast
 
 DISPATCH_OVERHEAD_SECONDS = 30
 HOOK_SETUP_SECONDS = DISPATCH_OVERHEAD_SECONDS / 3
@@ -65,9 +66,6 @@ PRE_TOOL_USE_OVERHEAD_SECONDS = DISPATCH_OVERHEAD_SECONDS - PROCFD_GUARD_TIMEOUT
 
 @dataclass(frozen=True, kw_only=True)
 class HookBehavior:
-    check_enrollment: bool = False
-    show_diagnostics: bool = False
-    missing_report_is_fault: bool = False
     resolve_timeout_in_child: bool = False
 
 
@@ -92,50 +90,7 @@ class CopyPolicyHook(HookBehavior):
         return hook_timeout()
 
 
-@dataclass(frozen=True)
-class ShowrunnerGuardHook(HookBehavior):
-    """The dispatcher gives the guard time to report its own policy deadline."""
-
-    resolve_timeout_in_child: bool = True
-    check_enrollment: bool = True
-    show_diagnostics: bool = True
-    missing_report_is_fault: bool = True
-    filename: str = "showrunner_guard.py"
-    matcher: str = "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent"
-
-    @property
-    def timeout(self) -> float:
-        from scripts.hooks.showrunner_guard import hook_timeout
-
-        return hook_timeout()
-
-    @property
-    def fault_timeout(self) -> float:
-        from scripts.hooks.showrunner_guard import fault_scope_timeout
-
-        return fault_scope_timeout()
-
-
-SHOWRUNNER_GUARD = ShowrunnerGuardHook()
-
-
-@dataclass(frozen=True)
-class ShowrunnerGuardPostHook(HookBehavior):
-    resolve_timeout_in_child: bool = True
-    check_enrollment: bool = True
-    show_diagnostics: bool = True
-    filename: str = "showrunner_guard_writes.py"
-    matcher: str = SHOWRUNNER_GUARD.matcher
-
-    @property
-    def timeout(self) -> float:
-        from scripts.hooks.showrunner_guard import post_hook_timeout
-
-        return post_hook_timeout()
-
-
-SHOWRUNNER_GUARD_POST = ShowrunnerGuardPostHook()
-HookRegistration = HookSpec | CopyPolicyHook | ShowrunnerGuardHook | ShowrunnerGuardPostHook
+HookRegistration = HookSpec | CopyPolicyHook
 
 
 @dataclass(frozen=True)
@@ -144,7 +99,6 @@ class HookResult:
     exit_code: int
     stdout: str
     stderr: str
-    show_diagnostics: bool = False
 
 
 @dataclass(frozen=True)
@@ -154,7 +108,7 @@ class DispatchResult:
     stderr: str
 
 
-PRE_TOOL_USE = (
+SHARED_SHELL_CHECKS = (
     HookSpec("pre-tool-use-heredoc-guard.py", "Bash"),
     HookSpec("pre-tool-use-tool-output-read.py", "Bash"),
     HookSpec("pre-tool-use-procfd-guard.py", "Bash", PROCFD_GUARD_TIMEOUT_SECONDS),
@@ -162,8 +116,10 @@ PRE_TOOL_USE = (
     HookSpec("pre-tool-use-change-review-gate.py", "Bash"),
     HookSpec("pre-tool-use-checkpoint-doc-gate.py", "Bash"),
     HookSpec("pre-tool-use-git-guard.py", "Bash", 10),
+)
+PRE_TOOL_USE = (
+    *SHARED_SHELL_CHECKS,
     CopyPolicyHook(),
-    SHOWRUNNER_GUARD,
 )
 POST_TOOL_USE = (
     HookSpec("post-tool-use-basedpyright.py", "Edit|MultiEdit|Write"),
@@ -171,7 +127,6 @@ POST_TOOL_USE = (
     HookSpec("post-tool-use-context-usage.py", None),
     HookSpec("post-tool-use-push-delivered.py", "PushNotification"),
     HookSpec("post-tool-use-sendmessage-miss.py", "SendMessage"),
-    SHOWRUNNER_GUARD_POST,
 )
 STOP = (
     HookSpec("compaction-marker-clear.py", None, 10),
@@ -179,11 +134,16 @@ STOP = (
     HookSpec("stop-context-deferral.py", None, 10),
     HookSpec("herdr_tab_title.py", None),
 )
+CODEX_START = (
+    HookSpec("session-start-pane-record.py", None, 10),
+    HookSpec("session-start-review-hold.py", None, 10),
+    HookSpec("session-start-direct-resume.py", None, 10),
+    HookSpec("showrunner-compaction.py", None, 10),
+)
 EVENTS = {"pre_tool_use": PRE_TOOL_USE, "post_tool_use": POST_TOOL_USE, "stop": STOP}
+CODEX_EVENTS = {"codex_pre_tool_use": ("pre_tool_use", SHARED_SHELL_CHECKS)}
 HOOKS = Path(__file__).resolve().parent
 COPY_POLICY_PATH = (HOOKS / CopyPolicyHook.filename).resolve()
-SHOWRUNNER_GUARD_PATH = (HOOKS / SHOWRUNNER_GUARD.filename).resolve()
-SHOWRUNNER_GUARD_POST_PATH = (HOOKS / SHOWRUNNER_GUARD_POST.filename).resolve()
 
 
 class ToolEventPayload(TypedDict, total=False):
@@ -227,16 +187,6 @@ def _execute(path: Path) -> None:
     if path == COPY_POLICY_PATH:
         from scripts.copies.copy_guard import main as copy_policy_main
         copy_policy_main()
-        return
-    if path == SHOWRUNNER_GUARD_PATH:
-        from scripts.hooks.showrunner_guard import claude_front, emit
-
-        emit(claude_front(sys.stdin.read()))
-        return
-    if path == SHOWRUNNER_GUARD_POST_PATH:
-        from scripts.hooks.showrunner_guard import post_tool_front
-
-        _ = post_tool_front(sys.stdin.read())
         return
     specification = importlib.util.spec_from_file_location("__main__", path)
     if specification is None or specification.loader is None:
@@ -332,8 +282,7 @@ def _read_hook_report(descriptor: int, deadline: float, pending: bytearray) -> b
     return report
 
 
-def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 600, *,
-             missing_report_is_fault: bool = False) -> HookResult:
+def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 600) -> HookResult:
     """Execute a child and keep its report if it arrives within the budget."""
     path = path.resolve()
     deadline = time.monotonic() + (HOOK_SETUP_SECONDS if callable(timeout) else timeout)
@@ -362,8 +311,6 @@ def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 60
                     raise ValueError("Invalid hook result.")
                 return HookResult(path.name, code, stdout, stderr)
         except HookDeadlineExpired:
-            if missing_report_is_fault:
-                return HookResult(path.name, 1, "", "The hook exceeded its deadline.")
             return HookResult(path.name, 0, "", "")
         except (TypeError, ValueError, RecursionError, OverflowError):
             return HookResult(path.name, 1, "", "Invalid hook report.")
@@ -373,8 +320,6 @@ def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 60
                     os.kill(pid, signal.SIGKILL)
             _, status = os.waitpid(pid, 0)
     code = os.waitstatus_to_exitcode(status)
-    if code == 0 and missing_report_is_fault:
-        return HookResult(path.name, 1, "", "The hook exited without a report.")
     return HookResult(path.name, 128 - code if code < 0 else code, "", "")
 
 
@@ -407,7 +352,8 @@ def _valid_output(document: dict[str, object], event: str) -> bool:
     if not isinstance(value, dict):
         return False
     specific = _mapping(cast(object, value))
-    expected_event = {"pre_tool_use": "PreToolUse", "post_tool_use": "PostToolUse", "stop": "Stop"}
+    expected_event = {"pre_tool_use": "PreToolUse", "post_tool_use": "PostToolUse", "stop": "Stop",
+                      "session_start": "SessionStart"}
     if specific.get("hookEventName") != expected_event.get(event):
         return False
     if not _valid_fields(specific, ("hookEventName", "permissionDecision", "permissionDecisionReason",
@@ -459,18 +405,12 @@ def _merge_permissions(specifics: Sequence[dict[str, object]], merged: dict[str,
 
 def combine_results(event: str, results: Sequence[HookResult]) -> DispatchResult:
     """Combine script outcomes using the explicit policy in this module's docstring."""
-    guard_reports = [
-        line for result in results
-        if result.show_diagnostics and result.exit_code == 0
-        for line in result.stderr.splitlines()
-        if line.startswith(("showrunner guard: unknown ", "showrunner guard report: "))
-    ]
     refusals = [result.stderr.rstrip("\n") for result in results if result.exit_code == 2]
     if refusals:
-        return DispatchResult(2, "", "\n\n".join((*refusals, *guard_reports)))
+        return DispatchResult(2, "", "\n\n".join(refusals))
     documents: list[dict[str, object]] = []
     names: list[str] = []
-    debug = guard_reports
+    debug: list[str] = []
     for result in results:
         invalid = False
         document: dict[str, object] = {}
@@ -509,36 +449,6 @@ def combine_results(event: str, results: Sequence[HookResult]) -> DispatchResult
         merged["decision"] = "block"
         merged["reason"] = "\n\n".join(str(item["reason"]) for item in blocked if "reason" in item)
     return DispatchResult(0, json.dumps(merged) if merged else "", "\n".join(debug))
-
-
-def _showrunner_result(result: HookResult, payload: str) -> HookResult:
-    if result.exit_code == 2:
-        return result
-    if result.exit_code == 0:
-        if not result.stdout.strip():
-            return result
-        try:
-            document = _read_hook_output(result.stdout, "pre_tool_use")
-        except (ValueError, RecursionError):
-            pass
-        else:
-            output = _mapping(document.get("hookSpecificOutput"))
-            reason = output.get("permissionDecisionReason")
-            if output.get("permissionDecision") == "deny" and isinstance(reason, str) and reason.strip():
-                return result
-        detail = "The hook returned an invalid result."
-    else:
-        detail = result.stderr.strip() or f"Exit {result.exit_code}."
-
-    from scripts.hooks import showrunner_guard
-
-    decision = showrunner_guard.after_child_fault(payload, detail)
-    if isinstance(decision, showrunner_guard.Deny):
-        return HookResult(result.filename, 2, "", decision.reason)
-    if isinstance(decision, showrunner_guard.Unknown):
-        warning = f"{result.filename} hook error: {detail}"
-        return HookResult(result.filename, 0, json.dumps({"systemMessage": warning}), decision.diagnostic())
-    return HookResult(result.filename, 1, "", detail)
 
 
 def _shared_dependencies(hooks: Sequence[HookRegistration]) -> list[str]:
@@ -581,40 +491,12 @@ def _freeze_parent_heap() -> Generator[None]:
             gc.unfreeze()
 
 
-def _run_hooks(event: str, hooks: Iterable[HookRegistration], payload: str, session: object) -> DispatchResult:
+def _run_hooks(event: str, hooks: Iterable[HookRegistration], payload: str) -> DispatchResult:
     with _freeze_parent_heap():
         results: list[HookResult] = []
         for spec in hooks:
-            if spec.check_enrollment:
-                from scripts.hooks import showrunner_guard_deadline as enrollment_check
-
-                enrollment = enrollment_check.check_local_enrollment(session)
-                if enrollment is enrollment_check.GuardEnrollmentCheck.UNENROLLED:
-                    continue
-                if isinstance(enrollment, enrollment_check.Unknown):
-                    detail = " ".join(enrollment.reason.splitlines())
-                    diagnostic = (enrollment.diagnostic() if spec.missing_report_is_fault
-                                  else enrollment_check.GUARD_REPORT_PREFIX + detail)
-                    results.append(HookResult(spec.filename, 0, "", diagnostic, show_diagnostics=spec.show_diagnostics))
-                    continue
-                if enrollment is enrollment_check.GuardEnrollmentCheck.TIMED_OUT:
-                    detail = enrollment_check.ENROLLMENT_TIMEOUT
-                    if spec.missing_report_is_fault:
-                        result = _showrunner_result(HookResult(spec.filename, 1, "", detail), payload)
-                    else:
-                        result = HookResult(spec.filename, 0, "", enrollment_check.GUARD_REPORT_PREFIX + detail)
-                    results.append(replace(result, show_diagnostics=spec.show_diagnostics))
-                    continue
             timeout = (lambda spec=spec: spec.timeout) if spec.resolve_timeout_in_child else spec.timeout
-            if spec.missing_report_is_fault:
-                try:
-                    result = run_hook(HOOKS / spec.filename, payload, timeout, missing_report_is_fault=True)
-                except Exception as error:
-                    result = HookResult(spec.filename, 1, "", f"{type(error).__name__}: {error}")
-                result = _showrunner_result(result, payload)
-            else:
-                result = run_hook(HOOKS / spec.filename, payload, timeout)
-            results.append(replace(result, show_diagnostics=spec.show_diagnostics))
+            results.append(run_hook(HOOKS / spec.filename, payload, timeout))
     return combine_results(event, results)
 
 
@@ -632,7 +514,7 @@ def _approved_hooks(hooks: Sequence[HookRegistration],
 
 
 def _preloaded_dispatch(event: str, hooks: Sequence[HookRegistration],
-                        payload: str, session: object, modules: Sequence[str]) -> DispatchResult:
+                        payload: str, modules: Sequence[str]) -> DispatchResult:
     deadline = time.monotonic() + HOOK_SETUP_SECONDS
     parent, child = socket.socketpair()
     with parent, child, tempfile.TemporaryFile() as report:
@@ -644,7 +526,7 @@ def _preloaded_dispatch(event: str, hooks: Sequence[HookRegistration],
                 child.sendall(b"1")
                 # Wait for permission before a hook can change state.
                 if child.recv(1):
-                    result = _run_hooks(event, _approved_hooks(hooks, child), payload, session)
+                    result = _run_hooks(event, _approved_hooks(hooks, child), payload)
                     _write_frame(report, [result.exit_code, result.stdout, result.stderr])
             except BaseException:
                 os._exit(1)
@@ -668,14 +550,238 @@ def _preloaded_dispatch(event: str, hooks: Sequence[HookRegistration],
             _ = report.seek(0)
             code, stdout, stderr = cast(tuple[int, str, str], json.load(report))
             return DispatchResult(code, stdout, stderr)
-    return _run_hooks(event, hooks, payload, session)
+    return _run_hooks(event, hooks, payload)
+
+
+def deny_tool(reason: str) -> NoReturn:
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }}))
+    raise SystemExit(0)
+
+
+def role_tool(family: Literal["claude", "codex"]) -> NoReturn:
+    try:
+        payload = cast(object, json.load(sys.stdin))
+        if not isinstance(payload, dict):
+            deny_tool("The role tool check received invalid input.")
+        native_role_tool_denial = cast(Callable[[dict[str, object], Literal["claude", "codex"]], str],
+                                      importlib.import_module("scripts.herdr.worker_panes").native_role_tool_denial)
+        reason = native_role_tool_denial(_mapping(cast(object, payload)), family)
+    except Exception as error:
+        deny_tool(f"The role tool check failed. {type(error).__name__}: {error}")
+    if reason:
+        deny_tool(reason)
+    raise SystemExit(0)
+
+
+def codex_shell_payload(fields: dict[str, object]) -> str:
+    import shlex
+
+    inputs = _mapping(fields.get("tool_input"))
+    command = inputs.get("command")
+    if isinstance(command, list):
+        arguments = cast(list[object], command)
+        if all(isinstance(word, str) for word in arguments):
+            command = shlex.join(cast(list[str], arguments))
+    if not isinstance(command, str) or not command.strip():
+        deny_tool("The shell tool check requires a command.")
+    if runs_git_stash(command):
+        deny_tool("The Git policy denies git stash.")
+    workdir = inputs.get("workdir")
+    if isinstance(workdir, str) and workdir:
+        cwd = fields.get("cwd")
+        fields["cwd"] = os.path.join(cwd if isinstance(cwd, str) else os.getcwd(), workdir)
+    return json.dumps({**fields, "tool_input": {**inputs, "command": command}})
+
+
+def runs_git_stash(command: str) -> bool:
+    from scripts.hooks.checkpoint_gate import shell_commands, shell_text, without_redirections
+    from scripts.hooks.git_guard import GIT_VALUE_OPTIONS, program_position
+
+    try:
+        segments = shell_commands(command)
+    except ValueError:
+        return re.search(r"\bgit\s+stash\b", command) is not None
+    for segment in segments:
+        words = without_redirections(segment.words)
+        index = program_position(words)
+        if index >= len(words) or shell_text(words[index]).rsplit("/", 1)[-1] != "git":
+            continue
+        index += 1
+        while index < len(words):
+            word = shell_text(words[index])
+            if not word.startswith("-"):
+                if word == "stash":
+                    return True
+                break
+            index += 2 if word in GIT_VALUE_OPTIONS else 1
+    return False
+
+
+def codex_start(fields: dict[str, object]) -> DispatchResult:
+    session = fields.get("session_id")
+    if (fields.get("hook_event_name") != "SessionStart" or not isinstance(session, str) or not session
+            or fields.get("source") not in ("startup", "resume", "clear", "compact")):
+        return DispatchResult(0, "", "")
+    return _run_hooks("session_start", CODEX_START, json.dumps({**fields, "native_family": "codex"}))
+
+
+def codex_role_prompt(fields: dict[str, object]) -> None:
+    from scripts.hooks import conversation_pause as pause
+    from scripts.production import staff
+
+    session, prompt = fields.get("session_id"), fields.get("prompt")
+    if (fields.get("hook_event_name") != "UserPromptSubmit" or "agent_id" in fields
+            or not isinstance(session, str) or not session or not isinstance(prompt, str)):
+        return
+    row = staff.local_by_current_session(session)
+    if row is None or row.kind not in ("unit", "showrunner"):
+        return
+    if isinstance(row.paused, staff.Paused):
+        reply = pause.ContextOnly(pause.DIRECTOR_HOLD_CONTEXT)
+    else:
+        source = pause.prompt_source(prompt, pause.scheduled_senders, lambda: pause.read_scheduled_prompts(session))
+        if source is pause.PromptSource.TYPED and prompt.partition("\n")[2].startswith("Sender native id: "):
+            source = pause.PromptSource.PEER
+        if isinstance(row.run, staff.OpenRun):
+            from scripts.direct.progress_history import finish_turn_wait
+
+            finish_turn_wait(row.run.path, session, source=source.name, prompt=prompt)
+        reply = pause.message_arrived(session, source, prompt, pause.now_epoch(), record=staff.StaffSnapshot((row,)))
+        if source is pause.PromptSource.SCHEDULED:
+            pause.consume_scheduled_prompt(session, prompt)
+    if reply is pause.NoReply.NOTHING:
+        return
+    context = reply.context
+    for command in (pause.RESUME_COMMAND, pause.KEEP_COMMAND):
+        context = context.replace(command, 'CLAUDE_CODE_SESSION_ID="$CODEX_THREAD_ID" ' + command)
+    result: dict[str, object] = {"hookSpecificOutput": {
+        "hookEventName": "UserPromptSubmit", "additionalContext": context,
+    }}
+    if isinstance(reply, pause.ShownToUser):
+        result["systemMessage"] = reply.system_message
+    print(json.dumps(result))
+
+
+def codex_stop_receipts() -> Path:
+    from scripts.hooks.hook_budget import pause_state_root
+
+    return pause_state_root() / "codex-stops"
+
+
+def codex_stop_key(session: str, turn: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(json.dumps([session, turn]).encode()).hexdigest()
+
+
+def codex_stop_directory(root: Path, session: str) -> Path:
+    import hashlib
+
+    return root / hashlib.sha256(session.encode()).hexdigest()
+
+
+def duplicate_codex_stop(session: str, turn: str) -> bool:
+    root = codex_stop_receipts()
+    key = codex_stop_key(session, turn)
+    if (root / key).is_file():
+        return True
+    path = codex_stop_directory(root, session) / key
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("x", encoding="utf-8") as receipt:
+            _ = receipt.write(turn + "\n")
+    except FileExistsError:
+        return True
+    return False
+
+
+def hook_input_fields(payload: str) -> dict[str, object] | None:
+    try:
+        fields = cast(object, json.loads(payload))
+    except ValueError as error:
+        print(f"hook dispatcher: invalid stdin JSON: {error}", file=sys.stderr)
+        return None
+    if not isinstance(fields, dict):
+        print("hook dispatcher: stdin JSON must be an object", file=sys.stderr)
+        return {}
+    return cast(dict[str, object], fields)
+
+
+def codex_session_end(fields: dict[str, object]) -> None:
+    session = fields.get("session_id")
+    if (fields.get("hook_event_name") != "SessionEnd" or "agent_id" in fields
+            or not isinstance(session, str) or not session):
+        return
+    root = codex_stop_receipts()
+    try:
+        shutil.rmtree(codex_stop_directory(root, session))
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        print(f"Codex SessionEnd: {error}", file=sys.stderr)
+    # Match the session against receipts from the old flat layout.
+    for path in root.glob("*"):
+        if not re.fullmatch("[0-9a-f]{64}", path.name) or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            turn = path.read_text(encoding="utf-8").removesuffix("\n")
+            if path.name == codex_stop_key(session, turn):
+                path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError) as error:
+            print(f"Codex SessionEnd: {error}", file=sys.stderr)
+
+
+def codex_stop(payload: str) -> DispatchResult:
+    fields = hook_input_fields(payload)
+    if fields is None:
+        return DispatchResult(0, "", "")
+    session = fields.get("session_id")
+    if (fields.get("hook_event_name") != "Stop" or "agent_id" in fields
+            or not isinstance(session, str) or not session):
+        return DispatchResult(0, "", "")
+    turn = fields.get("turn_id")
+    pause_payload = payload
+    active = bool(fields.get("stop_hook_active"))
+    if isinstance(turn, str) and turn:
+        if duplicate_codex_stop(session, turn):
+            pause_fields = {**fields, "stop_hook_active": True}
+            _ = pause_fields.pop("session_crons", None)
+            pause_payload = json.dumps(pause_fields)
+    elif not active:
+        pause_payload = json.dumps({**fields, "stop_hook_active": True})
+    with _freeze_parent_heap():
+        return combine_results("stop", (
+            run_hook(HOOKS / "stop-conversation-pause.py", pause_payload, 10),
+            run_hook(HOOKS / "stop-direct-continue.py", payload, 10),
+        ))
 
 
 def main() -> NoReturn:
-    if len(sys.argv) != 2 or sys.argv[1] not in EVENTS:
-        print("usage: hook_dispatch.py <pre_tool_use|post_tool_use|stop>", file=sys.stderr)
+    if sys.argv[1:] == ["codex_role_prompt"]:
+        try:
+            codex_role_prompt(_mapping(cast(object, json.load(sys.stdin))))
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f"Codex role prompt: {error}", file=sys.stderr)
+            raise SystemExit(1) from error
+        raise SystemExit(0)
+    if sys.argv[1:] == ["codex_role_start"]:
+        fields = hook_input_fields(sys.stdin.read())
+        emit_result(codex_start(fields) if fields is not None else DispatchResult(1, "", ""))
+    if sys.argv[1:] == ["codex_stop"]:
+        emit_result(codex_stop(sys.stdin.read()))
+    if sys.argv[1:] == ["codex_session_end"]:
+        codex_session_end(hook_input_fields(sys.stdin.read()) or {})
+        raise SystemExit(0)
+    if len(sys.argv) != 2 or (sys.argv[1] not in EVENTS and sys.argv[1] not in CODEX_EVENTS):
+        print("usage: hook_dispatch.py <event>", file=sys.stderr)
         raise SystemExit(1)
     event = sys.argv[1]
+    output_event, registered_hooks = CODEX_EVENTS[event] if event in CODEX_EVENTS else (event, EVENTS[event])
     payload = sys.stdin.read()
     try:
         parsed = _mapping(cast(object, json.loads(payload)))
@@ -687,10 +793,16 @@ def main() -> NoReturn:
 
         staff_start.record_hook_start(session, "claude")
     tool_name = cast(ToolEventPayload, cast(object, parsed)).get("tool_name", "")
-    hooks = [spec for spec in EVENTS[event] if spec.matcher is None or re.fullmatch(spec.matcher, tool_name)]
+    if event == "codex_pre_tool_use" and tool_name == "Bash":
+        payload = codex_shell_payload(parsed)
+    hooks = [spec for spec in registered_hooks if spec.matcher is None or re.fullmatch(spec.matcher, tool_name)]
     modules = _shared_dependencies(hooks)
-    result = (_preloaded_dispatch(event, hooks, payload, session, modules) if modules
-              else _run_hooks(event, hooks, payload, session))
+    result = (_preloaded_dispatch(output_event, hooks, payload, modules) if modules
+              else _run_hooks(output_event, hooks, payload))
+    emit_result(result)
+
+
+def emit_result(result: DispatchResult) -> NoReturn:
     if result.stdout:
         print(result.stdout)
     if result.stderr:

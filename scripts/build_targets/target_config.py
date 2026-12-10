@@ -6,13 +6,12 @@ from dataclasses import dataclass, field, replace
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
 from pathlib import Path
 import os
-import re
 from typing import Literal
 from scripts.build_targets.execution_transport import (
-    ExecutionTransport, HanaControlTransport, HanaGpuNextestTransport, SshCommandTransport,
+    ExecutionTransport, HanaGpuNextestTransport, SshCommandTransport,
 )
 
 
@@ -98,26 +97,45 @@ class PinnedTarget:
     target: str
 
 
-# The Mac target. The Mac queue route pins each Mac command to it.
+# The Mac target, when the registry names no macOS target.
 MAC_TARGET = "mac"
 
 
-@dataclass(frozen=True)
-class MacQueueRoute(PinnedTarget):
-    """mac_queue_run.py --mac-queue: the Mac queue route of a Mac command.
+class StepFact(StrEnum):
+    """What a step needs, with no machine name; the queue derives the place (List 2602)."""
 
-    It places as a pin to the Mac target. List 845 lets it pass with no showrunner only when the
-    nightly service (claude-nightly.service) runs the installed mac_queue_run.py on the caller's chain.
-    """
+    MACOS = "macos"
+    THIS_HOST = "this-host"
+    GPU = "gpu"
+    NO_COPY = "no-copy"
+
+
+# The reason each fact gives when it keeps a step on this host.
+STEP_FACT_LOCAL_REASONS = {StepFact.THIS_HOST: "needs this host", StepFact.NO_COPY: "cannot use a copy"}
+
+
+def step_fact_local_reason(facts: frozenset[StepFact]) -> str:
+    """The local reason of the facts that keep a step on this host, or empty."""
+    return "; ".join(reason for fact, reason in STEP_FACT_LOCAL_REASONS.items() if fact in facts)
+
+
+def macos_target(registry: conf.ConfigRead) -> str:
+    """The configured macOS target, which a step that needs macOS uses."""
+    return next((target.name for target in read_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)
+                 if target.platform == "macos"), MAC_TARGET)
+
+
+def gpu_targets(registry: conf.ConfigRead) -> tuple[str, ...]:
+    """The configured targets with a GPU (gpu_test_targets)."""
+    return tuple(registry.text("gpu_test_targets").split())
 
 
 # Where a step can run, as the caller asked. The placement request carries it to the queue's waiter record.
-StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget | MacQueueRoute
+StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget
 MAC_ONLY = MacOnly()
 
 
-def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "",
-               mac_queue: bool = False) -> StepRoute:
+def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "") -> StepRoute:
     """Apply the placement client's order: tree writes and --local stay on natedev, then --mac-only, then a pin."""
     if local_reason:
         return LocalRequired(local_reason)
@@ -127,8 +145,6 @@ def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, l
         return LOCAL_CALLER
     if mac_only:
         return MAC_ONLY
-    if mac_queue:
-        return MacQueueRoute(MAC_TARGET)
     if target:
         return PinnedTarget(target)
     return ANY_ELIGIBLE_TARGET
@@ -151,7 +167,7 @@ ConfigError = conf.Unusable
 
 
 LANE_EXEMPT_UNIT_KEY = "lanes.exempt_unit"
-SINGLE_LANE_TARGETS = frozenset({"mac", "mac-linux", "hana-aws"})
+SINGLE_LANE_TARGETS = frozenset({"mac", "mac-linux"})
 CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build_targets.conf)"
 
 
@@ -207,23 +223,16 @@ class CappedLane:
     count: int
 
 
-@dataclass(frozen=True)
-class UnlimitedLane:
-    pass
+type LaneLimit = ClosedLane | CappedLane
 
 
-type LaneLimit = ClosedLane | CappedLane | UnlimitedLane
-
-
-def lane_count(limit: LaneLimit) -> int | None:
+def lane_count(limit: LaneLimit) -> int:
     """Convert a lane to the count used in existing queue records and page data."""
     match limit:
         case ClosedLane():
             return 0
         case CappedLane(count):
             return count
-        case UnlimitedLane():
-            return None
 
 
 def lane_key(target: str, repository: str, *, gpu_tests: bool = False) -> str:
@@ -245,10 +254,8 @@ def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_t
     def limit(raw: str) -> LaneLimit:
         if target in SINGLE_LANE_TARGETS and raw not in {"0", "1"}:
             raise ValueError("expected 0 or 1")
-        if raw == "unlimited":
-            return UnlimitedLane()
         if not raw.isascii() or not raw.isdecimal():
-            raise ValueError("expected 0, a positive integer, or unlimited")
+            raise ValueError("expected 0 or a positive integer")
         count = int(raw)
         return CappedLane(count) if count else ClosedLane()
 
@@ -481,25 +488,18 @@ def read_execution_transport(target: SshTarget, *,
                              ) -> ExecutionTransport:
     """Select the transport before reading connection settings."""
     def transport_kind(value: str) -> str:
-        if value == "ssh" or (target.platform == "linux" and value == "hana-control"):
+        if value == "ssh":
             return value
         if value == "hana-gpu" and target.platform == "linux" and target.name == "hana-gpu":
             return value
-        raise ValueError("expected ssh, Linux hana-control, or the Linux hana-gpu target")
-
-    def reporting_host(value: str) -> str:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value):
-            raise ValueError("expected a safe Hana reporting alias")
-        return value
+        raise ValueError("expected ssh or the Linux hana-gpu target")
 
     settings = conf.read(target.settings) if isinstance(configuration, conf.UseConfiguredValue) else configuration
     transport = settings.value("execution_transport", transport_kind, default="ssh",
                                recover_invalid=target.name != "hana-gpu")
     if transport == "hana-gpu":
         return HanaGpuNextestTransport(target.settings, target.name)
-    if transport == "ssh":
-        return SshCommandTransport(target.settings)
-    return HanaControlTransport(target.settings, settings.value("host", reporting_host))
+    return SshCommandTransport(target.settings)
 
 
 def command_target_name(given: str | None) -> str:
