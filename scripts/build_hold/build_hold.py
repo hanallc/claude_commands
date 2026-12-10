@@ -1123,14 +1123,22 @@ class ReleaseLockHeld:
             raise ValueError("the release record is outside the locked release directory")
 
 
+class HoldStateChanging(Exception):
+    """Another process holds the release lock, so the hold state is changing."""
+
+
 @contextmanager
-def release_lock(*directories: Path) -> Generator[ReleaseLockHeld]:
+def release_lock(*directories: Path, wait: bool = True) -> Generator[ReleaseLockHeld]:
+    """Lock the hold records. With wait=False, raise HoldStateChanging instead of waiting for the lock."""
     require_hold_write(*directories)
     directory = release_directory()
     require_hold_write(directory / "release.lock")
     directory.mkdir(parents=True, exist_ok=True)
     with record_after_unlock(), (directory / "release.lock").open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise HoldStateChanging(str(error)) from error
         try:
             yield ReleaseLockHeld(holder_directory().resolve(), directory.resolve(), lock)
         finally:

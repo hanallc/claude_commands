@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -109,39 +109,65 @@ def admitted_processes() -> frozenset[build_hold.ProcessIdentity]:
     return reservation_owners(admission_state())
 
 
-def remote_work(target: str) -> dict[build_hold.ProcessIdentity, bool]:
-    """Read the local controller of each queued or started step on the target."""
+# Seconds between TERM and KILL for a stopped build, and the base wait to confirm a stopped step runner.
+TERM_GRACE_SECONDS = 2
+
+
+@dataclass(frozen=True)
+class RemoteStep:
+    """A started step on a held target: the local runner of the step and the run that owns it."""
+    runner: build_hold.ProcessIdentity
+    run: build_hold.ProcessIdentity
+
+
+def remote_steps(target: str) -> tuple[RemoteStep, ...]:
+    """Read each started step on the target that a local runner controls.
+
+    A queued step needs no stop: the queue gives it no launch permission while the target is held.
+    """
     try:
         state = admission_service.read_state(store.root() / "admission")
     except FileNotFoundError:
-        return {}
-    work: dict[build_hold.ProcessIdentity, bool] = {}
+        return ()
     host = store.host_name()
+    steps: list[RemoteStep] = []
     for key in state.current_assignments.values():
         saved = state.assignments.get(key)
         if saved is None:
             continue
         assignment = saved.assignment
+        runner = saved.holder
         if (assignment.destination.target != target or assignment.owner.host != host
                 or not isinstance(saved.state, placement.CurrentAssignment)
-                or not isinstance(saved.terminal_report, placement.NoTerminalReport)):
+                or not isinstance(saved.terminal_report, placement.NoTerminalReport)
+                or not isinstance(saved.permission, placement.PermissionConsumed)
+                or not isinstance(runner, placement.ClaimHolderIdentity) or runner.host != host):
             continue
-        started = isinstance(saved.permission, placement.PermissionConsumed)
-        controller = saved.holder if started else assignment.owner
-        if isinstance(controller, (placement.SubmittingOwner, placement.ClaimHolderIdentity)) and controller.host == host:
-            identity = build_hold.ProcessIdentity(controller.pid, controller.start_time)
-            work[identity] = work.get(identity, False) or started
-    for episode, request in state.placement_requests.items():
-        if episode in state.current_assignments or request.owner.host != host:
-            continue
-        selection = request.constraints.selection
-        offered = {entry.destination.target for entry in request.constraints.candidates
-                   if not isinstance(entry.eligibility, placement.FixedExclusion)}
-        if (isinstance(selection, placement.PinnedHost) and selection.target == target
-                or offered == {target}):
-            identity = build_hold.ProcessIdentity(request.owner.pid, request.owner.start_time)
-            _ = work.setdefault(identity, False)
-    return work
+        steps.append(RemoteStep(build_hold.ProcessIdentity(runner.pid, runner.start_time),
+                                build_hold.ProcessIdentity(assignment.owner.pid, assignment.owner.start_time)))
+    return tuple(steps)
+
+
+def remote_runners(target: str) -> frozenset[build_hold.ProcessIdentity]:
+    return frozenset(step.runner for step in remote_steps(target))
+
+
+def runner_ended(identity: build_hold.ProcessIdentity, proc_root: Path, *,
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> bool:
+    """Confirm that a stopped step runner exited. It stops its remote command and gives its claim back first."""
+    from scripts.lib import conf
+
+    try:
+        with conf.diagnostics(report=False):
+            cleanup = conf.read("mac_test").number("leftover_timeout_s")
+    except conf.Unusable:
+        cleanup = 0
+    deadline = clock() + TERM_GRACE_SECONDS + cleanup
+    while build_hold.process_start_time(identity.pid, proc_root) == identity.start_time:
+        if clock() >= deadline:
+            return False
+        sleep(0.2)
+    return True
 
 
 @dataclass(frozen=True)
@@ -354,8 +380,9 @@ def drain_identities(
     A gate that only waits under no taken run is not kept: it waits for the release like new work.
     """
     if target := hold_target():
-        return tuple(run for run, started in remote_work(target).items()
-                     if started and build_hold.process_start_time(run.pid, proc_root) == run.start_time)
+        # Keep the run, not only its step runner: the next step of a kept run asks as the run.
+        return tuple(dict.fromkeys(step.run for step in remote_steps(target)
+                                   if build_hold.process_start_time(step.run.pid, proc_root) == step.run.start_time))
     processes = build_hold.read_audit_processes(proc_root, build_hold.DRAIN_BUILD_AUDIT)
     admission: admission_service.ServiceState | AdmissionUnreadable
     try:
@@ -610,15 +637,19 @@ def stop_waiting_run(
     ancestors = build_hold.audit_ancestors(process, processes)
     recipients = notice_recipients(run.owner, build_hold.run_agent(process, ancestors))
     entry = restart_entry(detached, process, (process, *ancestors), recipients, proc_root)
-    if isinstance(detached, DetachedRun) and isinstance(entry, dict):
+    if hold_target():
+        # The run asks the queue for the step again and waits for the release, so it needs no restart notice.
+        entry, recipients = NO_RUN_NOTICE, ()
+    elif isinstance(detached, DetachedRun) and isinstance(entry, dict):
         recipients = (entry["session_id"],)
 
     def stop(request_id: str) -> bool:
         if target := hold_target():
-            if identity not in remote_work(target) or not gate_is_current():
+            # Stop only the step runner on the held target; the run and its steps on other machines go on.
+            if identity not in remote_runners(target) or not gate_is_current():
                 return False
             signal_process(identity.pid, signal.SIGTERM)
-            return True
+            return runner_ended(identity, proc_root)
         if isinstance(detached, DetachedRun):
             supervised = detached
             return detached_runs.stop_command(
@@ -672,7 +703,7 @@ def stop_queued_runs(
     """Apply the clear rule after checking claims and the current holder set."""
     target = hold_target()
     try:
-        selected = remote_work(target) if target else None
+        selected = remote_runners(target) if target else None
     except (OSError, ValueError) as error:
         print(f"{target} work is unreadable; clear waits: {error}", file=sys.stderr)
         return
@@ -1031,7 +1062,7 @@ def gate_job_root(
 def decide_builds(
     processes: Mapping[int, build_hold.AuditProcess], holders: Sequence[build_hold.Holder],
     uid: int, enforcer_pid: int, claimed: frozenset[build_hold.ProcessIdentity],
-    *, drain: bool = False, selected: Mapping[build_hold.ProcessIdentity, bool] | None = None,
+    *, drain: bool = False, selected: Collection[build_hold.ProcessIdentity] | None = None,
 ) -> tuple[BuildDecision, ...]:
     protected: frozenset[build_hold.ProcessIdentity] = frozenset()
     if enforcer_pid in processes:
@@ -1275,7 +1306,7 @@ class StopBuildsAndTests:
             if isinstance(keeping_holder(process, parents, processes, holders), build_hold.Holder):
                 continue
             if process.identity not in self.terminating and self.signal_if_current(process.identity, signal.SIGTERM):
-                self.terminating[process.identity] = self.clock() + 2
+                self.terminating[process.identity] = self.clock() + TERM_GRACE_SECONDS
                 stopped = True
             pending.extend(child for child in children.get(process.identity.pid, [])
                            if int(child.identity.start_time) >= int(process.identity.start_time))
@@ -1396,7 +1427,7 @@ def report(proc_root: Path, directory: Path, *, drain: bool = False) -> list[str
     processes = read_processes(proc_root, os.getuid())
     if target := hold_target():
         return lines + decision_lines(decide_builds(
-            processes, holders, os.getuid(), os.getpid(), frozenset(), drain=drain, selected=remote_work(target)))
+            processes, holders, os.getuid(), os.getpid(), frozenset(), drain=drain, selected=remote_runners(target)))
     claims = claimed_processes(proc_root) if holders else build_hold.LiveClaims(frozenset())
     if isinstance(claims, build_hold.ClaimsUnreadable):
         lines.append(f"claims unreadable: {claims.reason}")

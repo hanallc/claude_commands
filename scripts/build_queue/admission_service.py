@@ -9173,7 +9173,13 @@ done
             if destination.provider in ("mac", "ssh"):
                 try:
                     hold_scope.enter_context(ssh_hold_target(destination.target))
-                    _ = hold_scope.enter_context(build_hold.release_lock())
+                    # Never wait for the lock here: a release holds it while it sends notices,
+                    # and a wait would stop the service for every machine.
+                    _ = hold_scope.enter_context(build_hold.release_lock(wait=False))
+                except build_hold.HoldStateChanging:
+                    reason = placement.TARGET_HOLD_CHANGING
+                    return replace(self._placement_status(assignment, reason, check_lifetime=False),
+                                   permission=placement.NoLaunchPermission(reason))
                 except (OSError, ValueError, override_guard.SharedStateWriteRefused) as error:
                     reason = f"{destination.target} hold state is unreadable: {error}"
                     return replace(self._placement_status(assignment, reason, check_lifetime=False),

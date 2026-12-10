@@ -518,30 +518,84 @@ class HoldEnforcerTests(unittest.TestCase):
                 self.assertIn(f"unknown hold target {target}; valid targets: ", output.getvalue())
                 start.assert_not_called()
 
-    def test_named_clear_and_drain_use_only_the_selected_controllers(self) -> None:
+    def remote_step(self, state: admission_service.ServiceState, run: int, runner: int, target: str, *,
+                    started: bool) -> None:
+        """Save one step of the run on the target; a started step names its local runner as the holder."""
+        episode = f"episode-{runner}"
+        owner = placement.SubmittingOwner(store.host_name(), run, "11000")
+        destination = placement.PlacementDestination("ssh", target, "fixture", claim_state.WholeMacScope())
+        assignment = placement.PlacementAssignment(episode, episode, destination,
+            execution_identity.SourceKeyKnown("fixture"), owner, NoOwningSession(), 100)
+        permission = placement.PermissionConsumed(101) if started else placement.PermissionAvailable()
+        state.assignments[episode] = admission_records.SavedPlacementAssignment(assignment, permission=permission,
+            holder=placement.ClaimHolderIdentity(owner.host, runner, "11000"))
+        state.current_assignments[episode] = episode
+
+    def two_machine_run(self) -> admission_service.ServiceState:
+        """Write run 5: a started mac step (runner 10), a queued mac step, a started mac-linux step (runner 30),
+        and a natedev step (gate 40 with cargo 41)."""
         state = self.run_state()
-        for pid, target, started in ((10, "mac", True), (20, "mac", False), (30, "mac-linux", True)):
-            _ = self.process(pid, "python3", argv=("python3", "fixture-runner.py"))
-            episode = f"episode-{pid}"
-            owner = placement.SubmittingOwner(store.host_name(), pid, "11000")
-            destination = placement.PlacementDestination("ssh", target, "fixture", claim_state.WholeMacScope())
-            assignment = placement.PlacementAssignment(episode, episode, destination,
-                execution_identity.SourceKeyKnown("fixture"), owner, NoOwningSession(), 100)
-            permission = placement.PermissionConsumed(101) if started else placement.PermissionAvailable()
-            state.assignments[episode] = admission_records.SavedPlacementAssignment(assignment, permission=permission,
-                holder=placement.ClaimHolderIdentity(owner.host, pid, owner.start_time))
-            state.current_assignments[episode] = episode
+        _ = self.process(5, "bash", argv=("bash", "verify.sh", "final"))
+        for pid in (10, 30):
+            _ = self.process(pid, "python3", parent=5, argv=("python3", "offload.py", "run"))
+        _ = self.process(40, "bash", parent=5, argv=("bash", "verify.sh", "test"))
+        _ = self.process(41, "cargo", parent=40, argv=("cargo", "test"))
+        self.remote_step(state, 5, 10, "mac", started=True)
+        self.remote_step(state, 5, 20, "mac", started=False)
+        self.remote_step(state, 5, 30, "mac-linux", started=True)
+        return state
+
+    def start_target_hold(self) -> build_hold.HolderIdentity:
+        identity = build_hold.HolderIdentity("holder", "holder")
+        _ = build_hold.start_hold(build_hold.holder_directory(), identity, "private test", build_hold.NoReleaseEta(),
+                                 datetime.now(timezone.utc), words=fixture_hold_words())
+        return identity
+
+    def test_named_clear_stops_only_the_step_on_the_held_target(self) -> None:
+        state = self.two_machine_run()
         with (ssh_hold_target("mac"), mock.patch.object(admission_service, "read_state", return_value=state),
                 mock.patch.object(hold_enforcer, "read_clear_cutoff", return_value=12000),
                 mock.patch.object(hold_enforcer, "stop_waiting_run") as stop, redirect_stdout(io.StringIO())):
-            directory = build_hold.holder_directory()
-            identity = build_hold.HolderIdentity("holder", "holder")
-            _ = build_hold.start_hold(directory, identity, "private test", build_hold.NoReleaseEta(),
-                                     datetime.now(timezone.utc), words=fixture_hold_words())
-            self.assert_kept(hold_enforcer.drain_identities(self.proc, identity), 10)
+            _ = self.start_target_hold()
             hold_enforcer.clear_queued_runs(self.proc)
-            stopped = [cast(hold_enforcer.WaitingRun, call.args[0]).process.identity.pid for call in stop.call_args_list]
-            self.assertCountEqual(stopped, (10, 20))
+        stopped = [cast(hold_enforcer.WaitingRun, call.args[0]).process.identity.pid for call in stop.call_args_list]
+        # Not the run, its natedev step, its mac-linux step, or the queued mac step.
+        self.assertEqual(stopped, [10])
+
+    def test_named_clear_terms_the_step_runner_and_confirms_its_exit(self) -> None:
+        state = self.two_machine_run()
+
+        def end_runner(pid: int, _number: int) -> None:
+            shutil.rmtree(self.proc / str(pid))
+
+        send_term = mock.Mock(side_effect=end_runner)
+        with ssh_hold_target("mac"), mock.patch.object(admission_service, "read_state", return_value=state):
+            _ = self.start_target_hold()
+            holder, = build_hold.home_holds(build_hold.holder_directory()).in_force
+            table = self.table()
+            run = hold_enforcer.WaitingRun(table[10], NoOwningSession())
+            result = hold_enforcer.stop_waiting_run(run, holder, table, self.proc, signal_process=send_term)
+        self.assertEqual(result, hold_enforcer.StoppedRun(run))
+        send_term.assert_called_once_with(10, signal.SIGTERM)
+        for pid in (5, 30, 40, 41):
+            self.assertTrue((self.proc / str(pid)).exists(), pid)
+
+    def test_named_drain_keeps_the_run_for_its_next_step(self) -> None:
+        from scripts.build_targets import build_targets
+
+        state = self.two_machine_run()
+        with (ssh_hold_target("mac"), mock.patch.object(admission_service, "read_state", return_value=state),
+                redirect_stdout(io.StringIO())):
+            keep = hold_enforcer.drain_identities(self.proc, self.start_target_hold())
+        self.assert_kept(keep, 5)
+        # The next step of the run asks the queue as the run, so the kept run passes the hold.
+        lineage = build_targets.read_caller_lineage(self.proc, 5, "11000")
+        for kept, expected in ((keep, build_targets.NoBlockingHold),
+                               ((build_hold.ProcessIdentity(10, "11000"),), build_hold.Holder)):
+            with self.subTest(kept=kept):
+                self.write_holder(kept)
+                self.assertIsInstance(build_targets.hold_waited_on(build_hold.home_holds(self.holders),
+                    NoOwningSession(), self.holders, lineage), expected)
 
     def test_kept_drain_interrupt_retains_the_hold(self) -> None:
         _ = self.process(10, "Runner.Worker")

@@ -638,6 +638,8 @@ PLACEMENT_REASON_TEXT = {
 
 
 TARGET_HELD = "build hold"
+# A hold on the target is being written or released; the launch asks again on the next pass.
+TARGET_HOLD_CHANGING = "build hold changing"
 
 
 def retry_decision(destination: PlacementDestination, reason: str | execution_identity.HanaCommandAdmissionRefused,

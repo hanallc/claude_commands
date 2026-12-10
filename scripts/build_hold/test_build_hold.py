@@ -246,6 +246,14 @@ class HolderTests(IsolatedBuildHoldTest):
                              + " | nate's words: not recorded")
 
 
+    def test_release_lock_without_wait_refuses_while_the_lock_is_held(self) -> None:
+        # The admission service gives launch permissions with wait=False, so a release never stops it.
+        with build_hold.release_lock():
+            with self.assertRaises(build_hold.HoldStateChanging), build_hold.release_lock(wait=False):
+                pass
+        with build_hold.release_lock(wait=False):
+            pass
+
 class RenameHolderTests(IsolatedBuildHoldTest):
     def holder(self, name: str) -> Path:
         folder = self.scratch / "holders"
