@@ -23,7 +23,7 @@ from scripts.production import change_review, change_routing, investigation, pro
 from scripts.production.production_doc import Production
 from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
 from scripts.review_links import page_frame, picture_links, question_path, question_record, reply_tokens, review_events
-from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewMark
+from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewLog, ReviewMark
 
 PY = '~/.claude/scripts/lib/py ~/.claude/scripts/'
 
@@ -46,12 +46,15 @@ NO_SCOPED_WAIT = NoScopedWait()
 
 
 def record_action(item: review_items.ReviewItem, words: str, *, root: Path | None = None,
-                  check: Callable[[], object] | None = None) -> None:
+                  check: Callable[[], object] | None = None, exact_copy: bool = False) -> None:
     source = item.source
     if isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
         update_registration.record_review_log(source.record, words, check=check)
     elif isinstance(source, review_items.InvestigationSource):
-        investigation.record_review_log(source.record.owner, source.record.id, words, check=check)
+        if exact_copy:
+            write_investigation_action(source, 'log', words, check=check)
+        else:
+            investigation.record_review_log(source.record.owner, source.record.id, words, check=check)
     elif isinstance(source, review_items.ChangeSource):
         production = source.assignment.production
         assert isinstance(production, Path)
@@ -284,10 +287,10 @@ def require_linked_fault_target(target: change_page.LinkedChange) -> None:
 
 
 def record_superseded(item: review_items.ReviewItem, action: str, *,
-                      scope: update_registration.QuestionScope | None = None) -> None:
+                      scope: update_registration.QuestionScope | None = None, exact_copy: bool = False) -> None:
     """Keep the displaced wait in the record and the owner's production log."""
     words = superseded_words(action)
-    record_action(item, words)
+    record_action(item, words, exact_copy=exact_copy)
     log_superseded(item, words, scope=scope)
 
 
@@ -514,7 +517,7 @@ def save_timed_park[Result](value: str, zone: tzinfo,
 
 def _save_review_park(item: review_items.ReviewItem, until: datetime, words: str, *,
                       check_deadline: Callable[[datetime], None],
-                      verify_revision: Callable[[], object] | None, root: Path | None) -> str:
+                      verify_revision: Callable[[], object] | None, root: Path | None, exact_copy: bool = False) -> str:
     event = 'Later until '+question_path.write_later(until)+(': '+words if words else '')
     def record_later(publish_deadline: Callable[[], None]) -> None:
         def check_and_publish() -> None:
@@ -523,7 +526,7 @@ def _save_review_park(item: review_items.ReviewItem, until: datetime, words: str
             check_deadline(datetime.now(UTC))
             publish_deadline()
 
-        record_action(item, event, root=root, check=check_and_publish)
+        record_action(item, event, root=root, check=check_and_publish, exact_copy=exact_copy)
 
     # Use the same lock order as the Changes form.
     with (change_review.review_delivery_lock(root) if root is not None and isinstance(item.source, review_items.ChangeSource)
@@ -563,13 +566,14 @@ def studio_later(target: StudioQuestionTarget, value: str, words: str, request: 
 
 
 def later(item: review_items.ReviewItem, value: str, words: str, *,
-          verify_revision: Callable[[], object] | None = None, root: Path | None = None) -> str:
+          verify_revision: Callable[[], object] | None = None, root: Path | None = None, exact_copy: bool = False) -> str:
     if isinstance(item.source, review_items.ChangeSource) and isinstance(
             item.source.assignment.production, change_routing.UnavailableProduction):
         raise question_record.AnswerRefused("the production document is not available")
     zone = user_zone()
     return save_timed_park(value, zone, lambda until, check: _save_review_park(
-        item, until.astimezone(zone), words, check_deadline=check, verify_revision=verify_revision, root=root))
+        item, until.astimezone(zone), words, check_deadline=check, verify_revision=verify_revision,
+        root=root, exact_copy=exact_copy))
 
 
 type ActionFeedbackResult = tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str]
@@ -666,9 +670,10 @@ def save_action_feedback(item: review_items.ReviewItem, action: str, label: str,
 
 def later_action(item: review_items.ReviewItem, value: str, words: str, status: change_page.DeliveryStatus, *,
                  verify_revision: Callable[[], object] | None = None, root: Path | None = None,
-                 feedback_revision: str = '') -> ActionFeedbackResult:
+                 feedback_revision: str = '', exact_copy: bool = False) -> ActionFeedbackResult:
     return save_action_feedback(item, 'later', 'Later', words,
-        lambda _delivery: later(item, value, words, verify_revision=verify_revision, root=root), status,
+        lambda _delivery: later(item, value, words, verify_revision=verify_revision, root=root, exact_copy=exact_copy),
+        status,
         revision=feedback_revision, until=value)
 
 
@@ -1246,33 +1251,52 @@ def message_text(item: review_items.ReviewItem, action: str, words: str) -> str:
     return message
 
 
-def save_investigation_read_with_words(source: review_items.InvestigationSource, words: str,
-                                       delivery: ReviewActionWordsDelivery, *, waiting: bool,
-                                       check: Callable[[], object] | None) -> None:
-    """Save Mark read and its delivery key in one native write."""
+def write_investigation_action(source: review_items.InvestigationSource, action: str, words: str, *,
+                               check: Callable[[], object] | None,
+                               proof: reply_tokens.ReplyTokenProof | None = None,
+                               feedback_key: str = '') -> None:
+    """Apply the action to the checked Investigation path."""
     before = source.record
     store = investigation.Investigations(before.owner, "investigations", "I", "investigation",
                                           investigation.InvestigationError)
     with store.locked(check=check):
-        path = investigation.review_record_path(before.owner, before.id)
-        current = investigation.read_review_record(path)
-        if current.belongs_on_list:
+        current = investigation.read_review_record(source.path)
+        if (current.id != before.id or current.owner != before.owner or current.filed != before.filed
+                or current.submission != before.submission or current.state != before.state):
+            raise review_items.ReviewRecordChanged('The selected investigation changed.')
+        if investigation._list_owns_review_actions(current):  # pyright: ignore[reportPrivateUsage]
             raise investigation.InvestigationError("Open the report on the List.")
-        expected = investigation.InvestigationState.OPEN if waiting else investigation.InvestigationState.ANSWER_READY
-        if current.state != expected or current.submission != before.submission or current.filed != before.filed:
-            raise investigation.InvestigationError("The selected investigation changed.")
-        moment = datetime.now(user_zone() if waiting else UTC)
-        stamp = moment.isoformat()
-        event = review_events.ReviewLog(moment, "nate", "Marked read: " + words, feedback_request_id=delivery.key)
-        updated = replace(current, state=investigation.InvestigationState.READ,
-                          answered=current.answered or stamp, read=stamp, log=(*current.log, event))
-        # Use the native writer for the record and its submission fields.
-        _ = investigation._save(store, updated, path)  # pyright: ignore[reportPrivateUsage]
+        waiting = current.state == investigation.InvestigationState.OPEN
+        moment = datetime.now(user_zone() if waiting and proof is None and action != 'log' else UTC)
+        log = current.log
+        if not waiting and action in ('question', 'feedback') and current.answer:
+            answer = 'Answer: ' + current.answer
+            if not any(entry.words == answer for entry in log):
+                log = tuple(sorted((*log, ReviewLog(datetime.fromisoformat(current.answered), str(current.owner), answer)),
+                                   key=lambda entry: entry.time))
+        label = {'read': 'Marked read', 'feedback': 'feedback sent'}.get(action, action)
+        event = words if action == 'log' else label + (': ' + words if words else '')
+        entry = ReviewLog(moment, 'nate', event, feedback_request_id=feedback_key)
+        log = (review_events.append(log, entry) if action == 'log' or waiting and proof is None and not feedback_key
+               else (*log, entry))
+        updated = replace(current, log=log)
+        if action == 'question' and (not waiting or proof is not None):
+            submission = current.submission
+            if isinstance(submission, new_item_dialog.ReviewSubmission):
+                submission = submission.next_reply_wait(current.id, proof or reply_tokens.mint())
+            updated = replace(updated, state=investigation.InvestigationState.OPEN, answered='', read='',
+                              waiting_why=review_events.require_waiting_why(words), submission=submission)
+        if action in ('read', 'feedback'):
+            stamp = moment.isoformat()
+            updated = replace(updated, state=investigation.InvestigationState.READ,
+                              answered=current.answered or stamp, read=stamp)
+        _ = investigation._save(store, updated, source.path)  # pyright: ignore[reportPrivateUsage]
 
 
 def investigation_action(item: review_items.ReviewItem, action: str, words: str,
                          status: change_page.DeliveryStatus, *,
-                         verify_revision: Callable[[], object] | None = None, feedback_revision: str = ''
+                         verify_revision: Callable[[], object] | None = None, feedback_revision: str = '',
+                         exact_copy: bool = False
                          ) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str]:
     source = item.source
     assert isinstance(source,review_items.InvestigationSource)
@@ -1284,8 +1308,10 @@ def investigation_action(item: review_items.ReviewItem, action: str, words: str,
     if action != 'read' and not words.strip():
         raise investigation.InvestigationError('enter your words')
     def save(delivery: ReviewActionWordsDelivery | NoReviewActionWordsDelivery) -> None:
-        if isinstance(delivery, ReviewActionWordsDelivery):
-            save_investigation_read_with_words(source, words, delivery, waiting=waiting, check=verify_revision)
+        if exact_copy or isinstance(delivery, ReviewActionWordsDelivery):
+            write_investigation_action(source, action, words, check=verify_revision,
+                                       proof=scoped.proof if isinstance(scoped, ScopedWait) else None,
+                                       feedback_key=delivery.key if isinstance(delivery, ReviewActionWordsDelivery) else '')
         elif isinstance(scoped, ScopedWait):
             _ = investigation.review_action(record.owner, record.id, action, words, new_reply_proof=scoped.proof, check=verify_revision)
         elif waiting:
@@ -1296,7 +1322,9 @@ def investigation_action(item: review_items.ReviewItem, action: str, words: str,
             _ = investigation.review_action(record.owner, record.id, action, words, check=verify_revision)
         if waiting:
             with review_items.after_store_write(item.key):
-                record_superseded(item, action)
+                saved = (replace(item, source=replace(source, record=investigation.read_review_record(source.path)))
+                         if exact_copy else item)
+                record_superseded(saved, action, exact_copy=exact_copy)
     if action == 'read':
         def mark_read(delivery: ReviewActionWordsDelivery | NoReviewActionWordsDelivery) -> str:
             save(delivery)
