@@ -64,7 +64,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
-from scripts.accounts import accounts, role_map
+from scripts.accounts import accounts, moves, role_map
 from scripts.build_hold import override_guard
 from scripts.buildlog import repository as build_repository
 from scripts.herdr import herdr_types
@@ -730,6 +730,18 @@ def _lifecycle(options: CommandLine) -> int:
                           file=sys.stderr)
                     code = 2
                     continue
+                if ((isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending))
+                        and moves.is_test_profile_member(row, row.kind)):
+                    try:
+                        waiting = moves.paused_profile_publication_pending(row)
+                    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                        print(f"{row.name}: {error}", file=sys.stderr)
+                        code = max(code, 1)
+                        continue
+                    if waiting:
+                        print(f"{row.name}: {moves.PAUSED_PROFILE_PUBLICATION_PENDING}", file=sys.stderr)
+                        code = max(code, 1)
+                        continue
                 started: stop_resume.ClaudeUp | None = None
                 if isinstance(row.resume_pending, staff.ResumePending) and isinstance(row.paused, staff.Active):
                     if isinstance(row.exited, staff.Exited):

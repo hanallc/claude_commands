@@ -159,10 +159,16 @@ class AssignedCloudGate:
     binding: gate_dispatch.GateDispatchBinding
     holder: placement.ClaimHolderIdentity
     outcome: CloudRunIncomplete | CloudDeclined | CloudCompleted = CloudRunIncomplete()
+    item: admission_records.ItemRecord = admission_records.MISSING_ITEM
 
     @property
     def journal(self) -> gate_dispatch.GateDispatchJournal:
         return gate_dispatch.GateDispatchJournal(self.binding.journal)
+
+    def bind_request(self, request: dict[str, object]) -> None:
+        """Add the coordinator's claim and List item to the guest request."""
+        request['placement_claim'] = self.binding.claim.claim_id
+        request['item'] = self.item.payload()
 
 
 @dataclass
@@ -246,6 +252,7 @@ def settings() -> conf.ConfigRead:
 
 
 LIFETIME_LIMIT = limit_stops.ConfigLimit('cloud_gate', 'lifetime_minutes')
+ESTIMATE_HEADROOM_PERCENT_KEY: Final = 'estimate_headroom_percent'
 
 
 def record_lifetime_stop(request: dict[str, object], stop: str) -> None:
@@ -1033,8 +1040,9 @@ def slow_module_seconds(modules: Sequence[str], vcpus: int) -> dict[str, float]:
     return {module: wall for module, (wall,) in zip(modules, rows, strict=True) if wall is not None}
 
 
-def module_run_estimate(seconds: Sequence[float], vcpus: int) -> float:
-    return max(max(seconds), sum(seconds) / vcpus) if seconds else 0.0
+def module_run_estimate(seconds: Sequence[float], vcpus: int, factor: float) -> float:
+    estimate_s = max(max(seconds), sum(seconds) / vcpus) if seconds else 0.0
+    return estimate_s * factor
 
 
 def balance_module_times(times: dict[str, float]) -> GateParts:
@@ -1781,286 +1789,307 @@ class GateWorker:
         modules = cast(list[str], request.get('modules', []))
         can_split = len(modules) > 1 and not request.get('deadline_part') and not request.get('retry_launch')
         slow_history = cache(partial(slow_module_seconds, modules))
-        fallback_variants: list[tuple[int, bool]] = []
-        split: CloudSplitRequired | None = None
 
-        def defer_launch(offset: int, vcpus: int, times: dict[str, float], reserve_s: float,
-                         split: CloudSplitRequired | None, *, use_history_only: bool,
-                         has_slow_estimate: bool) -> CloudSplitRequired | None:
-            if use_history_only:
+        def place(estimate_factor: float) -> str | CloudDeclined | None:
+            with_headroom = estimate_factor > 1.0
+            fallback_variants: list[tuple[int, bool]] = []
+            split: CloudSplitRequired | None = None
+
+            def defer_launch(offset: int, vcpus: int, times: dict[str, float], reserve_s: float,
+                             split: CloudSplitRequired | None, *, use_history_only: bool,
+                             has_slow_estimate: bool) -> CloudSplitRequired | None:
+                if use_history_only:
+                    return split
+                if can_split and times and split is None:
+                    parts = balance_module_times(times)
+                    part_budget = values.whole('lifetime_minutes') * 60 - reserve_s
+                    if all(module_run_estimate([times[module] for module in part], vcpus, estimate_factor) <= part_budget
+                           for part in parts):
+                        split = CloudSplitRequired(parts=parts)
+                if has_slow_estimate and not with_headroom:
+                    fallback_variants.append((offset, True))
                 return split
-            if can_split and times and split is None:
-                parts = balance_module_times(times)
-                part_budget = values.whole('lifetime_minutes') * 60 - reserve_s
-                if all(module_run_estimate([times[module] for module in part], vcpus) <= part_budget for part in parts):
-                    split = CloudSplitRequired(parts=parts)
-            if has_slow_estimate:
-                fallback_variants.append((offset, True))
-            return split
 
-        skipped_for_time = False
-        fallback_logged = False
-        launch_refusal: CloudDeclined | None = None
-        ranked_variants = ((choice, False) for choice in range(index, launch_end))
-        for offset, use_history_only in chain(ranked_variants, fallback_variants):
-            if use_history_only and split is not None:
-                break
-            if launch_refusal is not None and not use_history_only:
-                continue
-            earlier_call_may_have_launched = False
-            variant = variants[offset]
-            pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))
-            if variant.instance_type in unauthorized or variant.region in unreachable or pool in refused_pools:
-                continue
-            regional = regional_rows[variant.region]
-            cpu_image = (regional.get('cpu_image') if not paired
-                         and deployment.get('cpu_gate_packages') == list(values.words('packages')) else None)
-            size = variant.instance_type
-            subnet = {'id': variant.subnet_id, 'zone': variant.zone}
-            self.box_region = ledger.text(regional, 'region')
-            zone = variant.zone
-            tools: tuple[str, ...] = ()
-            if private_source and not cpu_image:
-                source = gate_source.deployment_source(deployment)
-                if not isinstance(source, gate_source.CurrentFilesSource):
-                    raise gate_source.GateToolsUnavailable('GateToolsUnavailable: the saved deployment has no gate tool paths')
-                tools = source.tool_paths
-            lifetime = max(1, (ledger.instant(request, 'expires') - int(self.clock()) + 59) // 60)
-            prefix = 'artifacts/' + ledger.text(request, 'attempt')
-            links = {key: ledger.text(request, key) for key in ('attempt', 'commit', 'tree', 'mode', 'origin')}
-            vcpus = ledger.gate_vcpus(size, values) or CPU_TRIAL_VCPUS.get(size, 0)
-            if self.clock() >= expires:
-                skipped_for_time = True
-                break
-            if use_history_only and not fallback_logged:
-                print('The slow-box estimate exceeds the launch budget. Use the previous admission check.', flush=True)
-                fallback_logged = True
-            budget = history_limit(vcpus)
-            use_slow_history = not (use_history_only or paired or request.get('named_modules') is True)
-            slow = slow_history(vcpus) if use_slow_history and self.clock() < expires else {}
-            if self.clock() >= expires:
-                skipped_for_time = True
-                break
-            seconds = budget.seconds if isinstance(budget, gate_record.GateTimeLimit) else 0.0
-            latest_launch = float('inf')
-            factor = 0.0
-            if isinstance(budget, gate_record.GateTimeLimit) and seconds > 0:
-                assert isinstance(budget.history_factor, float)
-                factor = budget.history_factor
-            history_run_s = seconds / factor if factor else 0.0
-            missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
-            times = {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
-            expected_run_s = module_run_estimate(list(times.values()), vcpus) if slow else history_run_s
-            reserve_s = 0.0
-            if expected_run_s:
-                reserve_s = self.api.timeout_s + values.number('result_margin_s')
-                startup = startup_seconds()
-                if not isinstance(startup, GateStartupUnmeasured):
-                    reserve_s += startup
-                latest_launch = expires - reserve_s - expected_run_s
-                if self.clock() > latest_launch:
+            skipped_for_time = False
+            offer_refused = False
+            fallback_logged = False
+            launch_refusal: CloudDeclined | None = None
+            ranked_variants = ((choice, False) for choice in range(index, launch_end))
+            for offset, use_history_only in chain(ranked_variants, fallback_variants):
+                if use_history_only and split is not None:
+                    break
+                if launch_refusal is not None and not use_history_only:
+                    continue
+                earlier_call_may_have_launched = False
+                variant = variants[offset]
+                pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))
+                if variant.instance_type in unauthorized or variant.region in unreachable or pool in refused_pools:
+                    continue
+                regional = regional_rows[variant.region]
+                cpu_image = (regional.get('cpu_image') if not paired
+                             and deployment.get('cpu_gate_packages') == list(values.words('packages')) else None)
+                size = variant.instance_type
+                subnet = {'id': variant.subnet_id, 'zone': variant.zone}
+                self.box_region = ledger.text(regional, 'region')
+                zone = variant.zone
+                tools: tuple[str, ...] = ()
+                if private_source and not cpu_image:
+                    source = gate_source.deployment_source(deployment)
+                    if not isinstance(source, gate_source.CurrentFilesSource):
+                        raise gate_source.GateToolsUnavailable('GateToolsUnavailable: the saved deployment has no gate tool paths')
+                    tools = source.tool_paths
+                lifetime = max(1, (ledger.instant(request, 'expires') - int(self.clock()) + 59) // 60)
+                prefix = 'artifacts/' + ledger.text(request, 'attempt')
+                links = {key: ledger.text(request, key) for key in ('attempt', 'commit', 'tree', 'mode', 'origin')}
+                vcpus = ledger.gate_vcpus(size, values) or CPU_TRIAL_VCPUS.get(size, 0)
+                if self.clock() >= expires:
                     skipped_for_time = True
-                    split = defer_launch(offset, vcpus, times, reserve_s, split,
-                                         use_history_only=use_history_only, has_slow_estimate=bool(slow))
-                    continue
-            links['gate_time_limit_s'] = str(seconds)
-            credentials = self.api.call('export-credentials', '--format', 'process', service='configure')
-            signing = s3_presign.SigningKey(ledger.text(credentials, 'AccessKeyId'), ledger.text(credentials, 'SecretAccessKey'),
-                ledger.text(credentials, 'SessionToken') if 'SessionToken' in credentials else '')
-            at = int(self.clock())
-            def url(method: str, key: str) -> str:
-                return s3_presign.presign(method, ledger.text(deployment, 'bucket') + '.s3.' + self.api.region + '.amazonaws.com',
-                    key, self.api.region, signing, datetime.fromtimestamp(at, UTC), max(1, ledger.instant(request, 'expires') - at))
-            links.update(production='true', step='size', expires=str(request['expires']),
-                         guest=url('GET', 'requests/' + ledger.text(request, 'attempt') + '.guest.py'),
-                         request=url('GET', 'requests/' + ledger.text(request, 'attempt') + '.json'),
-                         log=url('PUT', prefix + '/gate.log'), result=url('PUT', prefix + '/result.json'),
-                         boot_error=url('PUT', prefix + '/boot-error.json'))
-            if private_source:
-                links['source'] = url('GET', gate_source.object_key(request))
-                links['source_sha256'] = gate_source.archive_sha256(gate_source.archive_path(folder, request))
-            elif request['source_key']:
-                links['source'] = url('GET', ledger.text(request, 'source_key'))
-            if request.get('task') == 'paired':
-                links['paired'] = 'true'
-            if cpu_image:
-                links['image_tools'] = 'true'
-            if (folder / 'module_seconds.json').is_file():
-                links['module_seconds'] = url('GET', 'requests/' + ledger.text(request, 'attempt') + '.module_seconds.json')
-            policy = read_settings(self.settings_path)
-            tags = [{'Key': 'GateDeployment', 'Value': ledger.text(deployment, 'deployment_id')},
-                    {'Key': 'Workload', 'Value': 'cloud-claude-gate'}, {'Key': 'Name', 'Value': 'cloud-claude-gate'}, {'Key': 'GateAttempt', 'Value': ledger.text(request, 'attempt')},
-                    {'Key': 'ExpiresAt', 'Value': str(request['expires'])},
-                    {'Key': policy.cost_explorer_tag_key, 'Value': policy.cost_explorer_tag_value}]
-            arguments: dict[str, object] = {
-                'LaunchTemplate': {'LaunchTemplateId': regional['template'], 'Version': regional['version']},
-                'MinCount': 1, 'MaxCount': 1, 'ClientToken': ledger.text(request, 'attempt') + '-' + str(offset),
-                'InstanceType': size,
-                'InstanceMarketOptions': {'MarketType': 'spot', 'SpotOptions': {
-                    'MaxPrice': str(offer_policy.cap), 'SpotInstanceType': 'one-time',
-                    'InstanceInterruptionBehavior': 'terminate'}},
-                'NetworkInterfaces': [{'DeviceIndex': 0, 'SubnetId': subnet['id'],
-                                       'Groups': [regional['security_group']], 'AssociatePublicIpAddress': True}],
-                'TagSpecifications': [{'ResourceType': kind, 'Tags': tags} for kind in ('instance', 'volume')],
-                'UserData': gate_box.user_data({**links, 'instance_type': size}, ledger.text(deployment, 'revision'), lifetime,
-                          settings().number('log_push_s'), float(str(request['module_time_limit_s'])), tool_paths=tools)}
-            if cpu_image:
-                arguments['ImageId'] = ledger.text(regional, 'cpu_image')
-            elif regional.get('image'):
-                arguments['ImageId'] = ledger.text(regional, 'image')
-            launch = {**saved_order, 'variant': offset, 'region': self.box_region, 'zone': zone, 'gate_time_limit_s': seconds,
-                      'gate_time_limit_factor': factor, 'source_commit': links['commit'], 'source_tree': links['tree'],
-                      'arguments': {'ClientToken': arguments['ClientToken'], 'InstanceType': size}}
-            if self.cpu_trial_type and (price := offer_prices.get((variant.region, size, zone))) is not None:
-                launch[CPU_TRIAL_OFFER_RATE] = str(price)
-            api = self.regional_api(self.box_region)
-            launch_json = ''
-            try:
-                for retry in range(settings().whole('launch_reply_tries')):
-                    try:
-                        with ExitStack() as access, ExitStack() as hold:
-                            launch_booking = None
-                            if retry == 0:
-                                _ = hold.enter_context(self._cli_timing.step('prepare_gate_launch'))
-                                launch_booking = hold.enter_context(self.book.gate_launch_transaction(attempt, self.box_region))
-                                self.size_vcpus = vcpus
-                                if not fresh_assignment and self.clock() >= expires:
-                                    launch_booking.close_gate(attempt, int(self.clock()))
+                    break
+                if use_history_only and not fallback_logged:
+                    print('The slow-box estimate exceeds the launch budget. Use the previous admission check.', flush=True)
+                    fallback_logged = True
+                budget = history_limit(vcpus)
+                use_slow_history = not (use_history_only or paired or request.get('named_modules') is True)
+                slow = slow_history(vcpus) if use_slow_history and self.clock() < expires else {}
+                if self.clock() >= expires:
+                    skipped_for_time = True
+                    break
+                seconds = budget.seconds if isinstance(budget, gate_record.GateTimeLimit) else 0.0
+                latest_launch = float('inf')
+                factor = 0.0
+                if isinstance(budget, gate_record.GateTimeLimit) and seconds > 0:
+                    assert isinstance(budget.history_factor, float)
+                    factor = budget.history_factor
+                history_run_s = seconds / factor if factor else 0.0
+                missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
+                times = {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
+                expected_run_s = module_run_estimate(list(times.values()), vcpus, estimate_factor) if slow else history_run_s
+                reserve_s = 0.0
+                if expected_run_s:
+                    reserve_s = self.api.timeout_s + values.number('result_margin_s')
+                    startup = startup_seconds()
+                    if not isinstance(startup, GateStartupUnmeasured):
+                        reserve_s += startup
+                    latest_launch = expires - reserve_s - expected_run_s
+                    if self.clock() > latest_launch:
+                        skipped_for_time = True
+                        split = defer_launch(offset, vcpus, times, reserve_s, split,
+                                             use_history_only=use_history_only, has_slow_estimate=bool(slow))
+                        continue
+                links['gate_time_limit_s'] = str(seconds)
+                credentials = self.api.call('export-credentials', '--format', 'process', service='configure')
+                signing = s3_presign.SigningKey(ledger.text(credentials, 'AccessKeyId'), ledger.text(credentials, 'SecretAccessKey'),
+                    ledger.text(credentials, 'SessionToken') if 'SessionToken' in credentials else '')
+                at = int(self.clock())
+                def url(method: str, key: str) -> str:
+                    return s3_presign.presign(method, ledger.text(deployment, 'bucket') + '.s3.' + self.api.region + '.amazonaws.com',
+                        key, self.api.region, signing, datetime.fromtimestamp(at, UTC), max(1, ledger.instant(request, 'expires') - at))
+                links.update(production='true', step='size', expires=str(request['expires']),
+                             guest=url('GET', 'requests/' + ledger.text(request, 'attempt') + '.guest.py'),
+                             request=url('GET', 'requests/' + ledger.text(request, 'attempt') + '.json'),
+                             log=url('PUT', prefix + '/gate.log'), result=url('PUT', prefix + '/result.json'),
+                             boot_error=url('PUT', prefix + '/boot-error.json'))
+                if private_source:
+                    links['source'] = url('GET', gate_source.object_key(request))
+                    links['source_sha256'] = gate_source.archive_sha256(gate_source.archive_path(folder, request))
+                elif request['source_key']:
+                    links['source'] = url('GET', ledger.text(request, 'source_key'))
+                if request.get('task') == 'paired':
+                    links['paired'] = 'true'
+                if cpu_image:
+                    links['image_tools'] = 'true'
+                if (folder / 'module_seconds.json').is_file():
+                    links['module_seconds'] = url('GET', 'requests/' + ledger.text(request, 'attempt') + '.module_seconds.json')
+                policy = read_settings(self.settings_path)
+                tags = [{'Key': 'GateDeployment', 'Value': ledger.text(deployment, 'deployment_id')},
+                        {'Key': 'Workload', 'Value': 'cloud-claude-gate'}, {'Key': 'Name', 'Value': 'cloud-claude-gate'}, {'Key': 'GateAttempt', 'Value': ledger.text(request, 'attempt')},
+                        {'Key': 'ExpiresAt', 'Value': str(request['expires'])},
+                        {'Key': policy.cost_explorer_tag_key, 'Value': policy.cost_explorer_tag_value}]
+                arguments: dict[str, object] = {
+                    'LaunchTemplate': {'LaunchTemplateId': regional['template'], 'Version': regional['version']},
+                    'MinCount': 1, 'MaxCount': 1, 'ClientToken': ledger.text(request, 'attempt') + '-' + str(offset),
+                    'InstanceType': size,
+                    'InstanceMarketOptions': {'MarketType': 'spot', 'SpotOptions': {
+                        'MaxPrice': str(offer_policy.cap), 'SpotInstanceType': 'one-time',
+                        'InstanceInterruptionBehavior': 'terminate'}},
+                    'NetworkInterfaces': [{'DeviceIndex': 0, 'SubnetId': subnet['id'],
+                                           'Groups': [regional['security_group']], 'AssociatePublicIpAddress': True}],
+                    'TagSpecifications': [{'ResourceType': kind, 'Tags': tags} for kind in ('instance', 'volume')],
+                    'UserData': gate_box.user_data({**links, 'instance_type': size}, ledger.text(deployment, 'revision'), lifetime,
+                              settings().number('log_push_s'), float(str(request['module_time_limit_s'])), tool_paths=tools)}
+                if cpu_image:
+                    arguments['ImageId'] = ledger.text(regional, 'cpu_image')
+                elif regional.get('image'):
+                    arguments['ImageId'] = ledger.text(regional, 'image')
+                launch = {**saved_order, 'variant': offset, 'region': self.box_region, 'zone': zone, 'gate_time_limit_s': seconds,
+                          'gate_time_limit_factor': factor, 'source_commit': links['commit'], 'source_tree': links['tree'],
+                          'arguments': {'ClientToken': arguments['ClientToken'], 'InstanceType': size}}
+                if self.cpu_trial_type and (price := offer_prices.get((variant.region, size, zone))) is not None:
+                    launch[CPU_TRIAL_OFFER_RATE] = str(price)
+                api = self.regional_api(self.box_region)
+                launch_json = ''
+                try:
+                    for retry in range(settings().whole('launch_reply_tries')):
+                        try:
+                            with ExitStack() as access, ExitStack() as hold:
+                                launch_booking = None
+                                if retry == 0:
+                                    _ = hold.enter_context(self._cli_timing.step('prepare_gate_launch'))
+                                    launch_booking = hold.enter_context(self.book.gate_launch_transaction(attempt, self.box_region))
+                                    self.size_vcpus = vcpus
+                                    if not fresh_assignment and self.clock() >= expires:
+                                        launch_booking.close_gate(attempt, int(self.clock()))
+                                        hold.close()
+                                        record_lifetime_stop(request, 'launch refused')
+                                        return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+                                    launch_json = json.dumps(arguments)
+                                    cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress(
+                                        'requesting', self.size_vcpus, 0, self.clock(), stage='launch'))
+                                    self.publish_use()
+                                def close_unsent_booking() -> None:
+                                    if earlier_call_may_have_launched:
+                                        return
+                                    now = int(self.clock())
+                                    if launch_booking is None:
+                                        self.book.resolve_gate(attempt, ledger.GateAbsent(now))
+                                    else:
+                                        launch_booking.close_gate(attempt, now)
+                                # The stack lock does not wait. Keep it through the AWS call.
+                                _ = access.enter_context(
+                                    gate_source.source_write_access(self.book.directory, ledger.text(deployment, 'deployment_id'))
+                                    if cpu_image or self.cpu_trial_type else self._launch_access(request, deployment))
+                                if cpu_image or self.cpu_trial_type:
+                                    live = read(self.book.directory / 'gate-deployment.json')
+                                    if self.cpu_trial_type and variant not in cpu_trial_variants(live, self.cpu_trial_type):
+                                        close_unsent_booking()
+                                        return CloudDeclined('The gate stack no longer allows the CPU trial launch', 'aws_closed')
+                                    if cpu_image and not any(row.get('region') == self.box_region and row.get('cpu_image') == cpu_image
+                                                             for row in ledger.rows(live, 'regions')):
+                                        close_unsent_booking()
+                                        return CloudDeclined('The CPU gate image changed. Submit the gate again.', 'aws_closed')
+                                permission = self.launch_switch(request)
+                                if isinstance(permission, CloudDeclined):
+                                    close_unsent_booking()
+                                    return permission
+                                if launch_booking is not None:
+                                    if fresh_assignment:
+                                        reason = launch_booking.check_launch_booking(self.settings_path, attempt, int(self.clock()))
+                                        if reason:
+                                            return CloudDeclined(reason)
                                     hold.close()
-                                    record_lifetime_stop(request, 'launch refused')
-                                    return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
-                                launch_json = json.dumps(arguments)
-                                cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress(
-                                    'requesting', self.size_vcpus, 0, self.clock(), stage='launch'))
-                                self.publish_use()
-                            def close_unsent_booking() -> None:
-                                if earlier_call_may_have_launched:
-                                    return
-                                now = int(self.clock())
-                                if launch_booking is None:
-                                    self.book.resolve_gate(attempt, ledger.GateAbsent(now))
-                                else:
-                                    launch_booking.close_gate(attempt, now)
-                            # The stack lock does not wait. Keep it through the AWS call.
-                            _ = access.enter_context(
-                                gate_source.source_write_access(self.book.directory, ledger.text(deployment, 'deployment_id'))
-                                if cpu_image or self.cpu_trial_type else self._launch_access(request, deployment))
-                            if cpu_image or self.cpu_trial_type:
-                                live = read(self.book.directory / 'gate-deployment.json')
-                                if self.cpu_trial_type and variant not in cpu_trial_variants(live, self.cpu_trial_type):
-                                    close_unsent_booking()
-                                    return CloudDeclined('The gate stack no longer allows the CPU trial launch', 'aws_closed')
-                                if cpu_image and not any(row.get('region') == self.box_region and row.get('cpu_image') == cpu_image
-                                                         for row in ledger.rows(live, 'regions')):
-                                    close_unsent_booking()
-                                    return CloudDeclined('The CPU gate image changed. Submit the gate again.', 'aws_closed')
-                            permission = self.launch_switch(request)
-                            if isinstance(permission, CloudDeclined):
-                                close_unsent_booking()
-                                return permission
-                            if launch_booking is not None:
-                                if fresh_assignment:
-                                    reason = launch_booking.check_launch_booking(self.settings_path, attempt, int(self.clock()))
-                                    if reason:
-                                        return CloudDeclined(reason)
-                                hold.close()
-                            self.book.require_gate_launchable(attempt)
-                            if retry == 0:
-                                if self.clock() > latest_launch:
+                                self.book.require_gate_launchable(attempt)
+                                if retry == 0:
+                                    if self.clock() > latest_launch:
+                                        break
+                                    # Save the send before calling AWS. The reply can be lost.
+                                    save(path, launch)
+                                sent_at = self.clock()
+                                if sent_at > latest_launch:
+                                    if earlier_call_may_have_launched:
+                                        record_lifetime_stop(request, 'launch refused')
+                                        return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
                                     break
-                                # Save the send before calling AWS. The reply can be lost.
-                                save(path, launch)
-                            sent_at = self.clock()
-                            if sent_at > latest_launch:
-                                if earlier_call_may_have_launched:
-                                    record_lifetime_stop(request, 'launch refused')
-                                    return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
-                                break
-                            try:
-                                reply = api.call('run-instances', '--cli-input-json', launch_json)
-                            except subprocess.TimeoutExpired as error:
-                                raise subprocess.TimeoutExpired('ec2 run-instances', error.timeout) from None
-                            except subprocess.CalledProcessError as error:
-                                raise subprocess.CalledProcessError(error.returncode, 'ec2 run-instances') from None
-                            self.record_launch(request, size, zone, 'launched')
-                            instances = ledger.rows(reply, 'Instances')
-                            if len(instances) != 1:
-                                raise AwsUnavailable('The launch reply has no unique instance')
-                            instance = ledger.text(instances[0], 'InstanceId')
-                            launch_time = instances[0].get('LaunchTime')
-                            save_launched_instance(path, launch, instance, launch_time)
-                            # A retry of an uncertain call can return the earlier launch.
-                            self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size,
-                                launch_sent_at=ledger.NO_GATE_LAUNCH_SEND
-                                if earlier_call_may_have_launched or self.cpu_trial_type else sent_at)
-                            if observation := runtime_observation(instances[0], int(self.clock())):
-                                record_gate_runtime(self.book, attempt, instance, observation)
-                            self.box_zone = zone
-                            return instance
-                    except AwsUnavailable as error:
-                        reason = safe_launch_reason(str(error), links)
-                        if not (not_sent(reason) or definite_refusal(reason) or capacity_error(reason)):
-                            earlier_call_may_have_launched = True
-                        self.record_launch(request, size, zone, 'refused', reason)
-                        if not aws_down(reason) or retry + 1 == settings().whole('launch_reply_tries'):
-                            raise AwsUnavailable(reason) from None
-                    except subprocess.SubprocessError as error:
-                        reason = safe_launch_reason(str(error), links)
-                        self.record_launch(request, size, zone, 'refused', type(error).__name__ + ': ' + reason)
-                        if reason != str(error):
-                            raise subprocess.SubprocessError(reason) from None
+                                try:
+                                    reply = api.call('run-instances', '--cli-input-json', launch_json)
+                                except subprocess.TimeoutExpired as error:
+                                    raise subprocess.TimeoutExpired('ec2 run-instances', error.timeout) from None
+                                except subprocess.CalledProcessError as error:
+                                    raise subprocess.CalledProcessError(error.returncode, 'ec2 run-instances') from None
+                                self.record_launch(request, size, zone, 'launched')
+                                instances = ledger.rows(reply, 'Instances')
+                                if len(instances) != 1:
+                                    raise AwsUnavailable('The launch reply has no unique instance')
+                                instance = ledger.text(instances[0], 'InstanceId')
+                                launch_time = instances[0].get('LaunchTime')
+                                save_launched_instance(path, launch, instance, launch_time)
+                                # A retry of an uncertain call can return the earlier launch.
+                                self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size,
+                                    launch_sent_at=ledger.NO_GATE_LAUNCH_SEND
+                                    if earlier_call_may_have_launched or self.cpu_trial_type else sent_at)
+                                if observation := runtime_observation(instances[0], int(self.clock())):
+                                    record_gate_runtime(self.book, attempt, instance, observation)
+                                self.box_zone = zone
+                                return instance
+                        except AwsUnavailable as error:
+                            offer_refused = True
+                            reason = safe_launch_reason(str(error), links)
+                            if not (not_sent(reason) or definite_refusal(reason) or capacity_error(reason)):
+                                earlier_call_may_have_launched = True
+                            self.record_launch(request, size, zone, 'refused', reason)
+                            if not aws_down(reason) or retry + 1 == settings().whole('launch_reply_tries'):
+                                raise AwsUnavailable(reason) from None
+                        except subprocess.SubprocessError as error:
+                            reason = safe_launch_reason(str(error), links)
+                            self.record_launch(request, size, zone, 'refused', type(error).__name__ + ': ' + reason)
+                            if reason != str(error):
+                                raise subprocess.SubprocessError(reason) from None
+                            raise
+                    else:
+                        raise AssertionError('The launch retry count must be positive')
+                except AwsUnavailable as error:
+                    # A later refusal cannot settle an earlier uncertain call.
+                    if earlier_call_may_have_launched:
                         raise
-                else:
-                    raise AssertionError('The launch retry count must be positive')
-            except AwsUnavailable as error:
-                # A later refusal cannot settle an earlier uncertain call.
-                if earlier_call_may_have_launched:
-                    raise
-                reason = str(error)
-                code = launch_error_code(reason)
-                if capacity_error(reason):
-                    if code in run_cost.QUOTA_REFUSALS:
-                        refused_pools.add(pool)
-                    launch = {**saved_order, 'variant': offset + 1}
-                    save(path, launch)
-                    continue
-                remaining = variants[offset + 1:launch_end] if not use_history_only else ()
-                deferred = (variants[choice] for choice, _ in fallback_variants
-                            if split is None and (not use_history_only or choice > offset))
-                if not_sent(reason) and any(row.region != self.box_region for row in chain(remaining, deferred)):
-                    # No box exists, so the next region can launch; this region's other variants would fail the same way.
-                    print(f'Cloud gate skips {self.box_region}: {code or reason}', flush=True)
-                    unreachable.add(self.box_region)
-                    launch = {**saved_order, 'variant': offset + 1}
-                    save(path, launch)
-                    continue
-                if code == 'UnauthorizedOperation':
-                    # The stack policy names its types, so another type can still launch.
-                    unauthorized.append(size)
-                    saved_order['unauthorized_types'] = unauthorized
-                    if any(row.instance_type not in unauthorized for row in remaining):
+                    reason = str(error)
+                    code = launch_error_code(reason)
+                    if capacity_error(reason):
+                        if code in run_cost.QUOTA_REFUSALS:
+                            refused_pools.add(pool)
                         launch = {**saved_order, 'variant': offset + 1}
                         save(path, launch)
                         continue
-                if not definite_refusal(reason):
-                    raise
-                launch_refusal = CloudDeclined(f'{size} in {zone}: {code}', 'aws_closed')
-                save(path, {**saved_order, 'variant': offset + 1})
-            else:
-                # The time check stopped the send. Clear the launch marker before the next variant.
-                skipped_for_time = True
-                split = defer_launch(offset, vcpus, times, reserve_s, split,
-                                     use_history_only=use_history_only, has_slow_estimate=bool(slow))
-                save(path, {**saved_order, 'variant': offset + 1})
-        self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
-        if launch_refusal is not None and split is None:
-            return launch_refusal
-        if skipped_for_time:
-            record_lifetime_stop(request, 'launch refused')
-            if split is not None:
-                return split
-            return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
-        return CloudDeclined('Spot capacity is unavailable in every configured region')
+                    remaining = variants[offset + 1:launch_end] if not use_history_only else ()
+                    deferred = (variants[choice] for choice, _ in fallback_variants
+                                if split is None and (not use_history_only or choice > offset))
+                    if not_sent(reason) and any(row.region != self.box_region for row in chain(remaining, deferred)):
+                        # No box exists, so the next region can launch; this region's other variants would fail the same way.
+                        print(f'Cloud gate skips {self.box_region}: {code or reason}', flush=True)
+                        unreachable.add(self.box_region)
+                        launch = {**saved_order, 'variant': offset + 1}
+                        save(path, launch)
+                        continue
+                    if code == 'UnauthorizedOperation':
+                        # The stack policy names its types, so another type can still launch.
+                        unauthorized.append(size)
+                        saved_order['unauthorized_types'] = unauthorized
+                        if any(row.instance_type not in unauthorized for row in remaining):
+                            launch = {**saved_order, 'variant': offset + 1}
+                            save(path, launch)
+                            continue
+                    if not definite_refusal(reason):
+                        raise
+                    launch_refusal = CloudDeclined(f'{size} in {zone}: {code}', 'aws_closed')
+                    save(path, {**saved_order, 'variant': offset + 1})
+                else:
+                    # The time check stopped the send. Clear the launch marker before the next variant.
+                    skipped_for_time = True
+                    split = defer_launch(offset, vcpus, times, reserve_s, split,
+                                         use_history_only=use_history_only, has_slow_estimate=bool(slow))
+                    # Keep the original cursor for a time-only second pass.
+                    cursor = index if with_headroom and not offer_refused else offset + 1
+                    save(path, {**saved_order, 'variant': cursor})
+            if with_headroom and skipped_for_time and split is None and not offer_refused and self.clock() < expires:
+                return None
+            self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+            if launch_refusal is not None and split is None:
+                return launch_refusal
+            if skipped_for_time:
+                record_lifetime_stop(request, 'launch refused')
+                if split is not None:
+                    return split
+                return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+            return CloudDeclined('Spot capacity is unavailable in every configured region')
+
+        estimate_factor = 1.0
+        if not paired and request.get('named_modules') is not True:
+            percent = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True).number(
+                ESTIMATE_HEADROOM_PERCENT_KEY)
+            estimate_factor += percent / 100
+        outcome = place(estimate_factor)
+        if outcome is None:
+            outcome = place(1.0)
+            assert outcome is not None
+        return outcome
 
     def artifact_etags(self, bucket: str, prefix: str) -> dict[str, str]:
         listing = self.api.call('list-objects-v2', '--bucket', bucket, '--prefix', prefix,
@@ -3484,7 +3513,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                     # The Builds page tooltip shows the run time on each machine; this is when the new one began.
                     _ = request.setdefault('box_started_at', time.time())
                 if isinstance(dispatch, AssignedCloudGate):
-                    request['placement_claim'] = dispatch.binding.claim.claim_id
+                    dispatch.bind_request(request)
                 if isinstance(attempt.daily_limit, OutsideDailyLimit):
                     request[OUTSIDE_DAILY_LIMIT] = attempt.daily_limit.words
                 for key in (BOX_TYPE_PIN, REGION_PIN):
@@ -3836,6 +3865,7 @@ def authorize_assigned_gate(assignment: placement.PlacementAssignment, dispatch:
         raise gate.AwsGateTookNoRun(f'The queue refused AWS launch permission. {authorization.reason}')
     if (authorization.assignment, authorization.claim) != (assignment, claim):
         raise gate.AwsGateTookNoRun('The AWS launch permission differs from the request')
+    dispatch.item = authorization.item or admission_records.MISSING_ITEM
 
 
 def alert_unknown_verdict(dispatch: AssignedCloudGate) -> None:
