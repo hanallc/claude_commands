@@ -655,7 +655,12 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
         return item_text_html(", ".join(f"L{entry.number} ({entry.condition})" for entry in dependencies)) or "None"
     if field == "related_to":
         return ", ".join(f"#{number}" for number in cast(tuple[int, ...], value)) or "None"
-    if field in ("state", "requested_by"):
+    if field == "requested_by":
+        requester = cast(the_list.ListRequester, value)
+        if isinstance(requester, the_list.RequestedBy):
+            return html.escape(requester)
+        return html.escape(owner_name(names.members, requester))
+    if field == "state":
         return html.escape(cast(str, value)) or "Not recorded"
     if field == "start_delay_hours":
         return html.escape(start_delay_choice(cast(int, value)))
@@ -703,6 +708,20 @@ def repeats_question(value: object, asked: frozenset[str]) -> bool:
 
 
 NO_ASKED_WORDS: frozenset[str] = frozenset()
+# List 1678: words that only say that an answer came; they add no fact to a status.
+ANSWER_REPORT_WORDS = frozenset({"a", "an", "the", "and", "is", "was", "it", "this", "that", "to", "of", "for",
+                                 "answer", "answers", "answered", "question", "says", "said", "specifies",
+                                 "specified", "chose", "chosen", "nate", "by", "with", "from"})
+
+
+def status_words(text: str) -> frozenset[str]:
+    return frozenset(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def repeats_answer(value: str, answers: tuple[str, ...]) -> bool:
+    """List 1678: a status repeats an answer when each word it adds is in the question or the answer."""
+    added = status_words(value) - ANSWER_REPORT_WORDS
+    return bool(answers) and bool(value.strip()) and added <= status_words(" ".join(answers))
 
 
 def asked_words(item: the_list.ListItem) -> frozenset[str]:
@@ -1677,6 +1696,8 @@ class QuestionCard:
     log_rows: tuple[tuple[datetime, str], ...]
     unread: bool = False
     filed_answer: the_list.ReturnedAnswerId | None = None
+    has_answer: bool = False
+    answer_text: str = ""
 
 
 def filed_answer_key(identity: the_list.ReturnedAnswerId) -> str:
@@ -1748,7 +1769,8 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
                                                   question="Answer", answerer=answerer)))
         cards.append(QuestionCard(f'<section class="page-question"{answer_key}>' + body + '</section>',
                                   newest, pending or missing_time or unread and bool(answer_key), tuple(rows),
-                                  unread and bool(answer_key), filed_answer))
+                                  unread and bool(answer_key), filed_answer, has_answer=bool(answer_key),
+                                  answer_text=answer.text if answer_key and isinstance(answer, list_exchange.ExchangeAnswer) else ""))
     for identity, (stamp, source, words) in returned.items():
         if identity not in unshown_replies:
             continue
@@ -1757,7 +1779,8 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
         body = (f'<section class="page-question" data-filed-answer="{filed_answer_key(identity)}">'
                 + f'<h3>Answer from {answerer} <span class="question-unread">Unread</span></h3>'
                 + time_html(stamp, today) + answer_html(words, answer_links) + '</section>')
-        cards.append(QuestionCard(body, stamp, True, (), unread=True, filed_answer=identity))
+        cards.append(QuestionCard(body, stamp, True, (), unread=True, filed_answer=identity, has_answer=True,
+                                  answer_text=words))
     return cards
 
 
@@ -2688,12 +2711,6 @@ def linked_change_card(root: Path, address: str, key: str) -> str:
         staff_names.StaffNames(members), linked_change=target), list_copy=review_page.list_review_copy(change))
 
 
-def log_toggle_html(log_id: str, count: int) -> str:
-    """Item 1084: the log is folded under the buttons; one click opens it."""
-    return (f'<button type="button" class="list-log-toggle" data-log-toggle aria-expanded="false" aria-controls="{log_id}-panel">'
-            + f'<span class="list-chevron" aria-hidden="true">›</span>Log <b>{count}</b></button>')
-
-
 def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames, keeper: staff.StaffId) -> str:
     """Item 1029: the status of a question item says the state of its answer, never the question again.
 
@@ -2745,12 +2762,14 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                            and (item.state is not the_list.ItemState.CLOSED or bool(replies)))
     log = item_log(entry, today, names, replies.list_ids, extra_rows=logged_rows,
                    shown_filed_answers=shown_filed_answers, show_list_questions=show_list_questions)
-    log_id = html.escape('log-' + entry.key.replace('/', '-'), quote=True)
+    log_id = 'log-' + entry.key.replace('/', '-')
     asked = asked_words(item)
     latest_status = progress.latest_status
     status_time = progress.status_time if isinstance(progress.status_time, datetime) else None
     followup_open = question and the_list.has_open_followup(item)
-    if question and not followup_open and (not latest_status.strip() or repeats_question(latest_status, asked)):
+    answered_by = question and not followup_open and (not latest_status.strip()
+                                                      or repeats_question(latest_status, asked))
+    if answered_by:
         latest_status = answer_state_text(item, names, entry.keeper)
         status_time = None
     delivered = the_list.delivered_status_lines(item)
@@ -2763,7 +2782,12 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     created = item_created_text(item.opened, today.tzinfo)
     created_line = f'<span class="list-created">{html.escape(created)}</span>' if created else ''
     status = ''
-    if latest_status and not duplicate_status and not stale_status and not (question_is_newest and not question):
+    # List 1678: an answer card replaces a status that only repeats it; a status with new facts stays.
+    shown_answers = tuple(card.answer_text for card in shown_cards if card.has_answer)
+    lead_has_answer = (question and not answered_by
+                       and repeats_answer(latest_status, (*shown_answers, *asked) if shown_answers else ()))
+    if (latest_status and not duplicate_status and not stale_status and not lead_has_answer
+            and not (question_is_newest and not question)):
         stamp = " · " + time_html(status_time, today) if status_time is not None else ""
         status = ('<section class="list-field-latest_status list-lead"><div class="list-status-heading">'
                   + f'<h3>{FIELD_LABELS["latest_status"]}{stamp}</h3>' + created_line + '</div>'
@@ -2809,8 +2833,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
             + '</div>' + changes_html + linked_items + item_links
             + f'<div data-list-item-content{fingerprint}>' + sections + '</div>'
-            + log_toggle_html(log_id, count)
-            + f'<div class="list-log-fold" id="{log_id}-panel" hidden>' + record_table.log_panel(log_id, log.markup) + '</div>'
+            + page_frame.counted_fold_html(f'{log_id}-panel', 'Log', count,
+                                           record_table.log_panel(html.escape(log_id, quote=True), log.markup))
             + '</div></div>')
 
 
@@ -5408,7 +5432,8 @@ DONE_COLORS = console_theme.palette("--done:#166534;--done-bg:#dcfce7", "--done:
                                     "--done:#b9f8cf;--done-bg:transparent")
 STYLE = (record_table.STYLE + record_table.DATE_TIME_STYLE + '<style>' + DONE_COLORS + VALUE_PICKER_COLORS + TAG_STYLE
          + review_page.QUESTION_COLOR_RULE
-         + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE + review_page.WAITING_REASON_STYLE + page_frame.UNDO_TOAST_STYLE) + '''
+         + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE + review_page.WAITING_REASON_STYLE + page_frame.UNDO_TOAST_STYLE
+         + page_frame.COUNTED_FOLD_STYLE) + '''
 [data-list-review-dialog]{position:fixed;inset:0;margin:calc(var(--page-window-top,0px) + 16px) auto auto;
 width:min(1060px,calc(100% - 48px));
 max-width:none;max-height:calc(100dvh - 32px - var(--page-window-top,0px));padding:0;
@@ -5432,6 +5457,10 @@ position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;whit
 [data-list-review-dialog] iframe{display:block;width:100%;height:var(--review-card-height,15rem);
 min-height:0;border:0}
 :root[data-list-review-open]{overflow:hidden}
+:root[data-list-card-only],:root[data-list-card-only] body{background:transparent}
+:root[data-list-card-only] body{visibility:hidden}
+:root[data-list-card-only] [data-list]{display:none}
+:root[data-list-card-only] [data-list-review-dialog]{visibility:visible}
 :root[data-list-review-fullscreen]{scrollbar-gutter:auto}
 [data-list-review-dialog][data-fullscreen]{width:100vw;height:calc(100dvh - var(--page-window-top,0px));border:0;
 max-height:none;border-radius:0;margin:var(--page-window-top,0px) 0 0}
@@ -5497,12 +5526,6 @@ font-weight:700}
 .list-panel .list-lead-cards>section h3:first-child,.list-panel [data-unread-replies]>section h3:first-child{margin-top:0}
 .list-lead-cards .list-field-latest_status p{font-size:15px;line-height:1.5;color:var(--ink)}
 .list-panel .list-lead-cards>.page-question[data-studio-question-card]{padding-block:12px;border-bottom:1px solid var(--line)}
-.list-log-toggle{display:inline-flex;align-items:center;gap:8px;margin-top:16px;padding:5px 12px;border:1px solid var(--line);
- border-radius:999px;background:transparent;color:var(--ink);font:inherit;font-size:13px;cursor:pointer}
-.list-log-toggle b{color:var(--ink-2);font-weight:600}
-.list-log-toggle .list-chevron{color:var(--ink-3)}
-.list-log-toggle[aria-expanded="true"] .list-chevron{transform:rotate(90deg)}
-.list-log-fold{margin-top:10px;padding:12px 16px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
 .list-log-fold>.list-log-panel{contain:none}.list-log-fold>.list-log-panel>h3{display:none}
 .list-log-fold .list-log-scroll{max-height:var(--list-log-max-height)}
 .list-changes .link-table{display:grid;grid-template-columns:minmax(0,1fr) 62px 116px 104px 64px;
@@ -6378,7 +6401,7 @@ async function saveListTag(key,edit,draft,undo){
 
 # Use the Python case-folding table for browser search.
 SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT + record_table.SCRIPT
-          + page_frame.LIST_ROW_TOGGLE_SCRIPT
+          + page_frame.LIST_ROW_TOGGLE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
@@ -6822,6 +6845,7 @@ function scheduleParkExpiry({readAt},requestStarted){
  };
  schedule();
 }
+const logFolds = createCountedFolds(button => recordFromDetail(button)?.dataset.key);
 const drafts=new Map();
 const repairRequests=(()=>{
  const records=new Map(),active=new Set();
@@ -7242,7 +7266,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
    if(replaceDetails){
     form?.retainDraft?.();
     detail.replaceChildren(...incoming.childNodes);
-    keepOpenLogs(detail);
+    logFolds.restore(detail);
     row.dataset.detailRevision=revision;
     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
     row.dataset.listProseVersion=snapshot.dataset.listProseVersion;
@@ -7612,7 +7636,7 @@ function replaceListDetail(detail,text,{retainSequence=true}={}){
  const opened=openLinkedChanges(detail);
  detail.innerHTML=text;
  hidePendingPictureRows(detail);
- keepOpenLogs(detail);
+ logFolds.restore(detail);
  restoreLinkedChanges(detail,opened);
  if(sequence && !detail.querySelector('[data-sequence]')) detail.querySelector('.list-item-fields')?.after(sequence);
 }
@@ -9576,7 +9600,7 @@ function applyListSnapshot(fresh){
   for(const name of ['src','srcset']) next?.setAttribute(name,picture.getAttribute(name));
  }
  restoreEvidenceDetails(fresh);
- keepOpenLogs(fresh);
+ logFolds.restore(fresh);
  keepClosedRows(fresh);
  const linked=tableView.linkedItem;
  const linkedArrives=linked && !rowIn(content,linked) && rowIn(fresh,linked);
@@ -10457,27 +10481,6 @@ async function finishPictureDelete(picture,send,button){
   refreshAfterListSave(saved);
  }
 }
-/** Item 1084: the log is folded under the buttons; one click opens or folds it. */
-const openLogs=new Set();
-function showItemLog(button,open){
- const fold=button.nextElementSibling;
- if(!fold?.matches('.list-log-fold')) return;
- button.setAttribute('aria-expanded',String(open));
- fold.hidden=!open;
-}
-function toggleItemLog(button){
- const key=recordFromDetail(button)?.dataset.key,open=button.getAttribute('aria-expanded')!=='true';
- showItemLog(button,open);
- if(!key) return;
- if(open) openLogs.add(key); else openLogs.delete(key);
-}
-// A refresh or a save replaces the detail; an open log stays open.
-function keepOpenLogs(root){
- for(const button of root.querySelectorAll('[data-log-toggle]')){
-  const key=recordFromDetail(button)?.dataset.key;
-  if(key && openLogs.has(key)) showItemLog(button,true);
- }
-}
 function showSequenceRemoval(section,number,hidden){
  const card=section.querySelector('[data-sequence-number="'+number+'"]');
  if(!card) return;
@@ -10711,8 +10714,7 @@ document.addEventListener('click',event=>{
  if(sequenceAdd && !event.defaultPrevented && event.button===0){toggleSequencePicker(sequenceAdd);return;}
  const linkAdd=event.target instanceof Element && event.target.closest('[data-link-add-number]');
  if(linkAdd && !event.defaultPrevented && event.button===0){void linkListItem(linkAdd.closest('[data-link-add]'),linkAdd);return;}
- const logToggle=event.target instanceof Element && event.target.closest('[data-log-toggle]');
- if(logToggle && !event.defaultPrevented && event.button===0){toggleItemLog(logToggle);return;}
+ if(logFolds.handleClick(event)) return;
  const link=event.target instanceof Element && event.target.closest('a[href]');
  if(!link || event.defaultPrevented || event.button!==0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
  const row=recordFromDetail(link);
@@ -10870,6 +10872,16 @@ function refreshAfterNewItem(){
 document.addEventListener('review-item-saved',refreshAfterNewItem);
 document.addEventListener('review-item-created',refreshAfterNewItem);
 scheduleParkExpiry(pageRefreshFacts(),performance.getEntriesByType('navigation')[0]?.requestStart ?? 0);
+// In a page_frame Studio card host, the Studio shows only its item overlay (List 2626).
+if(window.frameElement?.hasAttribute('data-studio-card-host')){
+ document.documentElement.toggleAttribute('data-list-card-only',true);
+ const host=window.frameElement;
+ window.studioCardOnly={open(key){
+  const label='Item #'+key.split('/').at(-1).replace(/^L/,'');
+  void showListCard(key,label,{key,restore:()=>host.dispatchEvent(new Event('studio-card-closed'))},{readMissing:true});
+ }};
+ host.dispatchEvent(new Event('studio-card-ready'));
+}
 void loadListCounts();
 watchClosedRowsEnd();loadClosedRowsWhenShown();
 ''' + studio_page.ORG_SCRIPT + '''})();''')

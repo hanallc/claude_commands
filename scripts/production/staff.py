@@ -181,16 +181,13 @@ def caller_identity() -> str:
     return os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
 
 
-def runtime_id(pid: int | None = None, *, proved: bool = False) -> str:
-    """Read the exact Claude registry pid, or the caller's Codex runtime identity.
-
-    With proved, read only the Claude registry: any process can export a Codex thread id.
-    """
+def runtime_id(pid: int | None = None) -> str:
+    """Read the exact Claude registry pid, or the caller's Codex runtime identity."""
     import subprocess
     from scripts.agents import worker_lifecycle
     from scripts.message import session_records as sessions
 
-    if pid is None and not proved and (thread := os.environ.get("CODEX_THREAD_ID", "")):
+    if pid is None and (thread := os.environ.get("CODEX_THREAD_ID", "")):
         try:
             return str(native_id(thread))
         except StaffRefused:
@@ -6471,7 +6468,7 @@ class DutyMove(NamedTuple):
     destination: str
 
 
-def _can_take_duty(row: StaffRow) -> bool:
+def can_take_duty(row: StaffRow) -> bool:
     return (row.kind in ("unit", "showrunner", "producer") and _current_staff_row(row)
             and not isinstance(row.exited, Exited))
 
@@ -6495,7 +6492,7 @@ def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) ->
         record = StaffSnapshot(tuple(rows))
         old = duty_holder(record, duty)
         new = record.resolve_member_reference(to)
-        if not isinstance(new, StaffRow) or to not in (new.id, new.name) or not _can_take_duty(new):
+        if not isinstance(new, StaffRow) or to not in (new.id, new.name) or not can_take_duty(new):
             raise StaffRefused(f"{to}: choose an active unit, showrunner, or producer by staff ID or unique name")
         if expected_holder is not None:
             if not isinstance(old, StaffRow) or old.id != expected_holder:
@@ -6525,7 +6522,7 @@ def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: str | 
         return False
     duties = tuple(dict.fromkeys(row.duties))
     if to is None:
-        candidates = sorted((member for member in record.rows if member.id != row.id and _can_take_duty(member)),
+        candidates = sorted((member for member in record.rows if member.id != row.id and can_take_duty(member)),
                             key=lambda member: (member.kind, record.qualified_name(member), member.id))
         names = ", ".join(f"{member.kind} {record.qualified_name(member)} ({member.id})" for member in candidates)
         command = ["agents", "retire", row.id]

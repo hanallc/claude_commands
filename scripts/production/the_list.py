@@ -43,7 +43,7 @@ if __name__ == "__main__":
     # The CLI and decision recorder must use the same List classes.
     sys.modules["scripts.production.the_list"] = sys.modules[__name__]
 
-from scripts.agents import remote, worker_lifecycle
+from scripts.agents import remote, staff_record, worker_lifecycle
 from scripts.console_text import check as console_text
 from scripts.lib import conf, operation_deadline, process_group
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
@@ -252,6 +252,15 @@ class NoRepairRevision(Enum):
 class RequestedBy(StrEnum):
     NATE = "nate"
     DWIGHT = "dwight"
+
+
+type ListRequester = RequestedBy | staff.StaffId
+
+
+def requester_for(member: staff.StaffRow) -> ListRequester:
+    if member.name in RequestedBy:
+        return RequestedBy(member.name)
+    return member.id
 
 
 @dataclass(frozen=True)
@@ -1081,7 +1090,7 @@ class ListItem:
     parked_until: Parking
     blocked_by: tuple[ItemDependency, ...]
     related_to: tuple[int, ...]
-    requested_by: RequestedBy
+    requested_by: ListRequester
     opened: Timestamp
     updated: Timestamp
     closed: Timestamp
@@ -1318,7 +1327,7 @@ class ItemFieldChanges(TypedDict, total=False):
     next_check: NextCheck
     blocked_by: tuple[ItemDependency, ...]
     related_to: tuple[int, ...]
-    requested_by: RequestedBy
+    requested_by: ListRequester
     next_step: str
     latest_status: str
     evidence: str
@@ -2116,10 +2125,17 @@ def _record_marks(item: ListItem, marks: frozenset[ItemMark], moment: datetime, 
     return replace(changed, updated=max(item.updated, moment), log=(*changed.log, event))
 
 
-def _requester(value: str) -> RequestedBy:
-    if value not in RequestedBy:
-        raise ListError("invalid requester")
-    return RequestedBy(value)
+def _requester(value: str) -> ListRequester:
+    if value in RequestedBy:
+        return RequestedBy(value)
+    if staff_record.valid_staff_id(value):
+        return staff.StaffId(value)
+    raise ListError("invalid requester")
+
+
+def filing_requester(author: staff.StaffId, members: staff.StaffSnapshot) -> ListRequester:
+    member = members.by_id(author)
+    return requester_for(member) if member is not None else _requester(author)
 
 
 def _validate_unit(value: str) -> None:
@@ -3254,7 +3270,7 @@ def _item_text(item: ListItem) -> record_store.RecordText:
               "related_to": json.dumps(item.related_to), "reviews": json.dumps(item.reviews),
               "tags": json.dumps([tag.text for tag in item.tags], ensure_ascii=False),
               "marks": json.dumps(ordered_marks(item.marks)),
-              "requested_by": item.requested_by.value,
+              "requested_by": item.requested_by,
               "opened": _time_text(item.opened), "updated": _time_text(item.updated),
               "closed": _time_text(item.closed), "closing_words": item.closing_words}
     if item.closed_by:
@@ -3955,7 +3971,7 @@ class _CreationDefaults(TypedDict):
     parked_until: Parking
     blocked_by: tuple[ItemDependency, ...]
     related_to: tuple[int, ...]
-    requested_by: RequestedBy
+    requested_by: ListRequester
     closing_words: str
     next_step: str
     latest_status: str
@@ -4031,7 +4047,7 @@ def _require_model_state(before: ItemState, item: ListItem, fields: Collection[s
 
 def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         changes: ItemChanges,
-        number: int | NextNumber = NextNumber.AVAILABLE, requested_by: RequestedBy = _CREATION_DEFAULTS["requested_by"],
+        number: int | NextNumber = NextNumber.AVAILABLE, requested_by: ListRequester = _CREATION_DEFAULTS["requested_by"],
         assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
         new_item_draft_id: list_draft.ListDraftOrigin = list_draft.NoNewItemDraft.ABSENT,
         assignee_copy: ScheduledAssigneeCopy | NoScheduledAssigneeCopy = NoScheduledAssigneeCopy.ABSENT,
@@ -4099,7 +4115,7 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
 
 
 def _new_item(number: int, title: str, owner: ItemOwner, keeper: staff.StaffId, source: str,
-              changes: ItemChanges, *, requested_by: RequestedBy = RequestedBy.NATE,
+              changes: ItemChanges, *, requested_by: ListRequester = RequestedBy.NATE,
               reviews: tuple[str, ...] = (),
               new_item_draft_id: list_draft.ListDraftOrigin = list_draft.NoNewItemDraft.ABSENT) -> ListItem:
     moment = now()
@@ -4126,18 +4142,22 @@ def _new_item(number: int, title: str, owner: ItemOwner, keeper: staff.StaffId, 
 
 
 def _change_item(number: int, title: str, owner: staff.StaffId, review_key: str, source: str,
-                 kind: ItemType, route: ReportRoute) -> ListItem:
+                 kind: ItemType, route: ReportRoute, *, requested_by: ListRequester) -> ListItem:
     return _new_item(number, title, owner, route.keeper, source,
-                     {"producer": route.producer, "unit": route.unit, "item_type": kind}, reviews=(review_key,))
+                     {"producer": route.producer, "unit": route.unit, "item_type": kind},
+                     requested_by=requested_by, reviews=(review_key,))
 
 
 def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source: str,
+                    requester: staff.StaffId | list_exchange.Nate = list_exchange.Nate.USER,
                     kind: ItemType = ItemType.TASK) -> str:
     """Create the item and its change review link in one List write. A new change to check is a Task."""
-    route = report_route(owner, staff.authority_snapshot())
+    members = staff.authority_snapshot()
+    route = report_route(owner, members)
+    requested_by = RequestedBy.NATE if requester is list_exchange.Nate.USER else filing_requester(requester, members)
     store = _store(route.keeper)
     with _list_allocation(store):
-        item = _change_item(store.next_number(), title, owner, review_key, source, kind, route)
+        item = _change_item(store.next_number(), title, owner, review_key, source, kind, route, requested_by=requested_by)
         _require_active_producers((item.producer,), staff.authority_snapshot())
         with _assign_review_keys(store, item.id, item.reviews):
             store.reserve_number(item.number)
@@ -4250,7 +4270,8 @@ def add_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId, 
 
 def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId, producer: staff.StaffId,
                      unit: str | ReviewListUnit, words: str, evidence: str, review_key: str, source: str,
-                     reservation: Path, item_type: ItemType) -> investigation.ListDestination:
+                     reservation: Path, item_type: ItemType,
+                     requested_by: ListRequester = RequestedBy.NATE) -> investigation.ListDestination:
     """Reserve a number for this Review filing and publish its List row."""
     if review_key.startswith("investigation/"):
         try:
@@ -4265,7 +4286,7 @@ def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId,
                     report = report_from_investigation(current, report_kind, review_key)
                     unit_name = _review_unit_name(unit, staff.authority_snapshot()) if isinstance(unit, ReviewListUnit) else unit
                     return file_report(keeper, report, current.title, owner=owner, producer=producer, unit=unit_name,
-                                       source=source, reservation=reservation)
+                                       source=source, reservation=reservation, requested_by=requested_by)
 
                 record = investigation.file_on_list(path, finish_report)
                 assert isinstance(record.list_destination, investigation.ListDestination)
@@ -4304,7 +4325,7 @@ def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId,
             unit_name = _review_unit_name(unit, staff.authority_snapshot()) if isinstance(unit, ReviewListUnit) else unit
             item = _new_item(destination.number, title, owner, keeper, source,
                              {"producer": producer, "unit": unit_name, "latest_status": words, "evidence": evidence,
-                              "item_type": item_type}, reviews=(review_key,))
+                              "item_type": item_type}, reviews=(review_key,), requested_by=requested_by)
             _require_active_producers((item.producer,), staff.authority_snapshot())
             if isinstance(reserved, NextNumber):
                 store.reserve_number(destination.number)
@@ -5143,7 +5164,7 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
         item = _save_linked_exchanges(store, row.item, changed.item)
     else:
         item = _save_new_exchanges(store, destination.number, title, owner, report_route(owner, members),
-                                   candidate, question_filing, closing_source=closing_source)
+                                   candidate, question_filing, members, closing_source=closing_source)
     saved = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
     confirmed = confirmed_exchanges(key, destination, saved)
     receipted = tuple(exchange for exchange in saved if exchange.exchange_id not in conflicts or exchange in confirmed)
@@ -5198,12 +5219,17 @@ def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem, 
 
 
 def _save_new_exchanges(store: record_store.NumberedRecords, number: int, title: str, owner: staff.StaffId,
-                        route: ReportRoute, exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling, *,
+                        route: ReportRoute, exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling,
+                        members: staff.StaffSnapshot, *,
                         closing_source: str) -> ListItem:
-    item = _new_item(number, title, owner, store.owner, PAGE_SOURCE, {"producer": route.producer, "unit": route.unit})
-    _require_active_producers((item.producer,), staff.authority_snapshot())
     first = exchanges[0]
     kind = native_question_kind(first)
+    requested_by: ListRequester = RequestedBy.NATE
+    if kind is QuestionItemKind.TO_NATE and (asker := _native_prompt(exchanges).asker) is not list_exchange.Nate.USER:
+        requested_by = filing_requester(asker, members)
+    item = _new_item(number, title, owner, store.owner, PAGE_SOURCE,
+                     {"producer": route.producer, "unit": route.unit}, requested_by=requested_by)
+    _require_active_producers((item.producer,), staff.authority_snapshot())
     origin = NativeQuestionItem(kind, first.source_key) if isinstance(kind, QuestionItemKind) else kind
     item = _with_filed_exchanges(replace(item, unread_since=NoTimestamp.UNSET), exchanges, filing, origin,
                                  closing_source=closing_source)
@@ -5289,7 +5315,11 @@ def file_investigation_report(
     if isinstance(route, dict):
         keeper, owner, producer, unit = route['keeper'], route['owner'], route['producer'], route['unit']
         source = route['source']
+        requested_by = filing_requester(route["author"], members) if "author" in route else RequestedBy.NATE
     else:
+        requested_by = (filing_requester(record.owner, members)
+                        if record.purpose is investigation.InvestigationPurpose.LIST_INVESTIGATION
+                        and isinstance(record.submission, new_item_dialog.NoReviewSubmission) else RequestedBy.NATE)
         owner = record.owner
         pending = record.list_move
         previous = pending.destination if isinstance(pending, investigation.PendingListMove) else investigation.NoListDestination.ABSENT
@@ -5298,10 +5328,10 @@ def file_investigation_report(
     report = report_from_investigation(record, report_kind, investigation.investigation_record_key(record))
     if isinstance(record.list_move, investigation.PendingListMove):
         return file_report(keeper, report, record.title, owner=owner, producer=producer, unit=unit,
-                           source=source, reservation=record.list_move,
+                           source=source, reservation=record.list_move, requested_by=requested_by,
                            before_write=partial(investigation.reserve_move_destination, record))
     return file_report(keeper, report, record.title, owner=owner, producer=producer,
-                       unit=unit, source=source, reservation=reservation)
+                       unit=unit, source=source, reservation=reservation, requested_by=requested_by)
 
 
 def verify_investigation_move(record: investigation.Investigation, destination: investigation.ListDestination) -> None:
@@ -5350,9 +5380,12 @@ def file_cli_investigation(owner: staff.StaffId, title: str, words: str, reason:
 def finish_cli_investigation(path: Path, members: staff.StaffSnapshot) -> None:
     from scripts.review_links import review_submissions
 
+    owner = investigation.review_owner(path)
+    member = members.by_id(owner)
+    name = member.name if member is not None else owner
     _ = investigation.file_on_list(path, lambda current: file_investigation_report(
         current, ReportKind.INVESTIGATION, members, route=review_submissions.NoListFiling(),
-        reservation=NextNumber.AVAILABLE, source="nate via investigation file"))
+        reservation=NextNumber.AVAILABLE, source=f"{name} via investigation file"))
 
 
 def move_review_bugs(members: staff.StaffSnapshot) -> list[investigation.ListDestination]:
@@ -5363,10 +5396,11 @@ def move_review_bugs(members: staff.StaffSnapshot) -> list[investigation.ListDes
     owners = record_store.store_owners(record_store.RecordKind.INVESTIGATION, strict=True)
     for owner in sorted(owners):
         for path in investigation.review_record_paths(owner, strict=True):
-            fields = frozenset(('kind', 'state', 'list_destination', 'purpose', 'list_move'))
+            fields = frozenset(('kind', 'state', 'list_destination', 'purpose', 'list_move', 'review_presence'))
             header = record_store.read_header(path, keys=fields, strict=True)
             pending = header.get('list_move')
-            if header.get('kind') != [investigation.InvestigationKind.BUG]:
+            if (header.get('kind') != [investigation.InvestigationKind.BUG]
+                    or header.get('review_presence') == [investigation.InvestigationReviewPresence.REMOVED]):
                 continue
             if pending:
                 if pending != [investigation.ListFilingMode.MOVE_BUG.value]:
@@ -5535,7 +5569,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                 state: ItemState = ItemState.NEW,
                 retry: ReportRetry = ReportRetry.KEEP,
                 before_write: Callable[[investigation.ListDestination], None] | None = None,
-                requires_closed_link: bool = False) -> investigation.ListDestination:
+                requires_closed_link: bool = False,
+                requested_by: ListRequester = RequestedBy.NATE) -> investigation.ListDestination:
     """File a report without moving an existing review link."""
     with record_store.list_destination_lock(), ExitStack() as locks:
         verdict = reservation if isinstance(reservation, _ChangeVerdictFiling) else None
@@ -5632,7 +5667,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             new_fields: ItemChanges = {"producer": producer, "unit": unit, "state": state}
             if state is ItemState.WORKING:
                 new_fields["eta"] = EtaStatus.NO_ETA_YET
-            item = replace(_new_item(chosen, title, owner, keeper, source, new_fields, reviews=reviews), report=report)
+            item = replace(_new_item(chosen, title, owner, keeper, source, new_fields,
+                                     reviews=reviews, requested_by=requested_by), report=report)
             _require_active_producers((item.producer,), staff.authority_snapshot())
             if isinstance(reserved, NextNumber):
                 store.reserve_number(chosen)
@@ -6543,7 +6579,7 @@ def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunN
         message = f"{heading}. {delivery.title} was due at {due}."
     recipient = delivery.owner if notice is RunNotice.OWNER_START else delivery.producer
     return session_send.send_argv("--from", "the List", "--key", key, *repeat,
-                                  "--to", f"staff:{recipient}", "--text", message)
+                                  "--to", f"staff:{recipient}", "--text", message, urgent=False)
 
 
 # Adopt and reap children that remain in the sender group after the sender exits.
@@ -8293,7 +8329,8 @@ def _require_separate_change_item(row: ScannedListRow, key: str) -> Path:
     path = change_backfill_item_path(row.keeper, item.id)
     if not isinstance(item.owner, UnassignedOwner) and isinstance(item.opened, datetime):
         route = ReportRoute(row.keeper, item.producer, item.unit)
-        initial = _change_item(item.number, item.title, item.owner, key, "change review", ItemType.TASK, route)
+        initial = _change_item(item.number, item.title, item.owner, key, "change review", ItemType.TASK, route,
+                               requested_by=item.requested_by)
         initial = replace(initial, opened=item.opened, updated=item.opened, unread_since=item.opened,
                           log=tuple(replace(entry, time=item.opened) for entry in initial.log))
         if item.log[:2] == initial.log:
@@ -8451,7 +8488,8 @@ def change_backfill_item_builders(owners: Iterable[staff.StaffId], keeper: staff
 
 def _prepare_change_backfill_item(number: int, title: str, key: str, kind: str, source: str, *,
                                   owner: staff.StaffId, route: ReportRoute) -> _PreparedChangeBackfillItem:
-    item = replace(_change_item(number, title, owner, key, source, ItemType(kind), route), unread_since=NoTimestamp.UNSET)
+    item = replace(_change_item(number, title, owner, key, source, ItemType(kind), route,
+                                requested_by=RequestedBy.NATE), unread_since=NoTimestamp.UNSET)
     return {"identity": item.id, "created": _time_text(item.opened), "text": change_backfill_item_text(item)}
 
 
@@ -9808,7 +9846,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                 if recipient is not ReadCurrentRecipient.CURRENT and recipient not in (
                         item.owner, keeper, feedback_recipient(item)):
                     raise ListError("The question recipient changed. Check it again before sending.")
-                console_text.require(page_request.words, "list field", refusal=ListError)
+                console_text.require_fast(page_request.words, "list field", refusal=ListError)
         if prepared is not None:
             prepared.save_changes()
             if shown:
@@ -11370,7 +11408,7 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
     if isinstance(eta, str):
         changes["eta"] = _cli_eta(eta)
     if isinstance(requested, str):
-        changes["requested_by"] = RequestedBy(requested)
+        changes["requested_by"] = _requester(requested)
     blocked_by, related_to = options.get("blocked_by"), options.get("related_to")
     if isinstance(blocked_by, list):
         dependencies: list[ItemDependency] = []
@@ -11469,7 +11507,7 @@ def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: boo
     """An urgent notice passes the recipient's review hold at once."""
     delivery = ("--key", once_key, "--once-per-key") if once_key else ()
     command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
-                                     "--from", "morty", "--text", text, *delivery, *(("--urgent",) if urgent else ()))
+                                     "--from", "morty", "--text", text, *delivery, urgent=urgent)
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if (isinstance(outcome, send_result.ConfirmedSendOutcome)
@@ -11544,7 +11582,7 @@ def _notify_question_asker(item: ListItem, reservation: Path,
 
 
 def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId, keeper: staff.StaffId, *,
-                               caller: staff.StaffId) -> int:
+                               caller: staff.StaffId | list_exchange.Nate) -> int:
     """Send the notices for a saved producer assignment."""
     if item.producer in (keeper, previous_producer):
         return 0
@@ -11821,7 +11859,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
             _ = command.add_argument("--start", help="ISO time with an offset or [IANA zone]")
             _ = command.add_argument("--do", help="At that time, do this")
             _ = command.add_argument("--repeat", help="RFC 5545 rule, or empty to remove the repeat")
-            _ = command.add_argument("--requested-by", choices=list(RequestedBy))
+            _ = command.add_argument("--requested-by", metavar="nate|dwight|STAFF_ID")
             _ = command.add_argument("--blocked-by", nargs="*")
             _ = command.add_argument("--related-to", nargs="*")
         if name in ("update", "park", "close"):
@@ -11964,6 +12002,67 @@ def _show_saved_top_priority(caller: staff.StaffRow, record: staff.StaffSnapshot
     _print_top_priority(item, record)
 
 
+def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str, *,
+             source: str, add_evidence: str | None) -> int:
+    filer: staff.StaffRow | list_exchange.Nate = list_exchange.Nate.USER
+    if session:
+        if record.by_current_session(session) is None:
+            raise ListError("the current session has no staff row")
+        caller = staff.resolve_native_owner(record, session)
+        family = "codex" if os.environ.get("CODEX_THREAD_ID") else "claude"
+        if not (isinstance(caller, staff.LegacyOwner)
+                or isinstance(caller, staff.StaffOwner) and caller.family == family):
+            raise ListError("the current session has no current owner proof")
+        filer = caller.row
+
+    morty = producer_id(record, "morty")
+    caller_id = filer.id if isinstance(filer, staff.StaffRow) else filer
+    assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED
+    keeper = _cli_list_keeper(record).id
+    changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
+    title = cast(str, args.title)
+    require_title_limit(title)
+    if changes.get("state") is ItemState.DELIVERED:
+        raise ListError(DELIVER_COMMAND)
+    number = cast(int | None, args.number)
+    if isinstance(filer, staff.StaffRow) and filer.kind == "producer" and filer.id != morty:
+        if changes.get("producer", filer.id) != filer.id:
+            raise ListError(f"To add an item, use --producer {filer.name} or your staff ID.")
+        assigned_to = filer.id
+        changes["producer"] = filer.id
+        source = filer.name
+    if number is not None and caller_id != morty:
+        raise ListError("only morty can choose an item number")
+    owner = changes.get("owner")
+    if owner is None:
+        raise ListError(OWNER_REFUSAL)
+    draft = console_text.draft_key("list-field", keeper, "new", caller_id)
+    review_keys = _review_cli_fields(draft, changes, add_evidence or "")
+    if add_evidence is not None:
+        changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
+    schedule_edits = _cli_schedule_edits(args)
+    if schedule_edits or changes.get("state") is ItemState.SCHEDULED:
+        if changes.get("state") is not ItemState.SCHEDULED:
+            raise ListError("use --state Scheduled with schedule fields")
+        schedule = _schedule_edit(NoSchedule.UNSET, schedule_edits, ScheduleScope.UNSPECIFIED, now(),
+                                  repeat_zone=RepeatInSelectedRunZone.KEEP)
+        _validate_schedule(schedule)
+        _check_series_limit(schedule)
+        changes["schedule"] = schedule
+        _say_schedule(schedule)
+    default_requester = (RequestedBy.NATE if caller_id is list_exchange.Nate.USER
+                         else filing_requester(caller_id, record))
+    item = add(keeper, title, owner=owner, source=source,
+               number=number if number is not None else NextNumber.AVAILABLE, changes=changes,
+               assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args),
+               requested_by=changes.pop("requested_by", default_requester))
+    for key in review_keys:
+        console_text.clear_refusal(key)
+    console_text.clear_draft_field_refusals(draft)
+    print(item.id)
+    return notify_producer_assignment(item, keeper, keeper, caller=caller_id)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser(os.path.basename(sys.argv[0]))
     args = parser.parse_args(argv)
@@ -12000,6 +12099,9 @@ def main(argv: list[str] | None = None) -> int:
             if item_id is None or as_json:
                 parser.error("queue takes an item ID, or --owner to read a queue")
         session = staff.runtime_id() if name == "withdraw-ask" else staff.caller_identity()
+        if name == "add":
+            assert source is not None
+            return _cli_add(args, record, session, source=source, add_evidence=add_evidence)
         caller = record.by_current_session(session) if session or name != "withdraw-ask" else None
         if caller is None:
             raise ListError("the current session has no staff row")
@@ -12196,7 +12298,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 _print_top_priority(make_top_priority(keeper, identity, assigned_to=assigned_to), record)
             return 0
-        if assigned_to is not AllItems.INCLUDED and name not in ("add", "park", "unpark", "close", "reopen"):
+        if assigned_to is not AllItems.INCLUDED and name not in ("park", "unpark", "close", "reopen"):
             raise ListError(f"only morty can run {name}")
         assert source is not None
         if name == "clean-evidence":
@@ -12240,45 +12342,6 @@ def main(argv: list[str] | None = None) -> int:
                 _ = link(keeper, identity, resolved, source=source)
             else:
                 _ = _unlink_reviews(keeper, identity, resolved, source=source, open_only=uses_shown_id)
-        elif name == "add":
-            changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
-            title = cast(str, args.title)
-            require_title_limit(title)
-            if changes.get("state") is ItemState.DELIVERED:
-                raise ListError(DELIVER_COMMAND)
-            number = cast(dict[str, object], vars(args)).get("number")
-            if assigned_to is not AllItems.INCLUDED:
-                if changes.get("producer", caller.id) != caller.id:
-                    raise ListError(f"To add an item, use --producer {caller.name} or your staff ID.")
-                if number is not None:
-                    raise ListError("only morty can choose an item number")
-                changes["producer"] = caller.id
-                source = caller.name
-            owner = changes.get("owner")
-            if owner is None:
-                raise ListError(OWNER_REFUSAL)
-            draft = console_text.draft_key("list-field", keeper, "new", caller.id)
-            review_keys = _review_cli_fields(draft, changes, add_evidence or "")
-            if add_evidence is not None:
-                changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
-            schedule_edits = _cli_schedule_edits(args)
-            if schedule_edits or changes.get("state") is ItemState.SCHEDULED:
-                if changes.get("state") is not ItemState.SCHEDULED:
-                    raise ListError("use --state Scheduled with schedule fields")
-                schedule = _schedule_edit(NoSchedule.UNSET, schedule_edits, ScheduleScope.UNSPECIFIED, now(),
-                                          repeat_zone=RepeatInSelectedRunZone.KEEP)
-                _validate_schedule(schedule)
-                _check_series_limit(schedule)
-                changes["schedule"] = schedule
-                _say_schedule(schedule)
-            item = add(keeper, title, owner=owner, source=source,
-                       number=number if isinstance(number, int) else NextNumber.AVAILABLE, changes=changes,
-                       assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args))
-            for key in review_keys:
-                console_text.clear_refusal(key)
-            console_text.clear_draft_field_refusals(draft)
-            print(item.id)
-            return notify_producer_assignment(item, keeper, keeper, caller=caller.id)
         elif name == "park":
             _ = park(keeper, cast(str, args.id), parking_value(cast(str, args.until)), source=source,
                      assigned_to=assigned_to, schedule_scope=schedule_scope)

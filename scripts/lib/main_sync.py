@@ -290,7 +290,7 @@ def notify(name: str, outcome: Outcome) -> None:
     text = (f"main sync on {host}: {outcome.detail}. Commands there stay old until this is "
             + "cleared; the job retries every 15 minutes.")
     _ = subprocess.run(session_send.send_argv("--to", name, "--from", "main-sync", "--text", text,
-                        "--key", f"main-sync-{host}-{outcome.state}", "--repeat-minutes", f"{minutes:g}"),
+                        "--key", f"main-sync-{host}-{outcome.state}", "--repeat-minutes", f"{minutes:g}", urgent=False),
                        check=False, capture_output=True)
 
 

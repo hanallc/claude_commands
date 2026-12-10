@@ -5,31 +5,36 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tomllib
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime
+from glob import escape as glob_escape
 from itertools import takewhile
 from pathlib import Path
 from threading import Thread
-from typing import Literal, NamedTuple, TypedDict, cast
+from typing import Literal, NamedTuple, TypedDict, cast, overload
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
+from scripts.buildlog.parse import PASSED as NEXTEST_PASSED, TEST_LINE as NEXTEST_RESULT, TIMED_OUT as NEXTEST_TIMED_OUT
 from scripts.copies import copies
+from scripts.direct.verify_metadata import CargoMetadata
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import (
     GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS, OtherCommand,
-    command_program, parse_command_program,
+    command_program, parse_command_program, verify_command,
 )
 from scripts.lib.cargo_target_config import cargo_home_folder, cargo_workspace_manifest
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.step_report import report as report
 from scripts.message import session_send
-from scripts.production import production_log, showrunners, staff
+from scripts.production import merge_bisect, production_log, showrunners, staff
 from scripts.production.production_doc import ProductionDocument
 
 TREE_CHANGED_STATUS = 77
@@ -121,49 +126,120 @@ class RedCheckpointTests(Stop):
 class CargoPackage(NamedTuple):
     folder: Path
     name: str
+    has_declared_examples: bool
 
 
 class CargoWorkspace(NamedTuple):
     pass
 
 
+class SelectionError(ValueError):
+    pass
+
+
+class SelectionTreeFault(SelectionError):
+    def __init__(self, detail: str, path: Path) -> None:
+        super().__init__(detail)
+        self.path: Path = path
+
+
+class SelectionToolFault(SelectionError):
+    pass
+
+
 def read_cargo_package(folder: Path) -> CargoPackage | CargoWorkspace:
-    manifest = tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8"))
+    path = folder / "Cargo.toml"
+    try:
+        manifest = cast(dict[str, object], tomllib.loads(path.read_text(encoding="utf-8")))
+    except (tomllib.TOMLDecodeError, UnicodeError, FileNotFoundError, IsADirectoryError) as error:
+        raise SelectionTreeFault(f"{path}: {error}", path) from error
+    except OSError as error:
+        raise SelectionToolFault(str(error)) from error
     if "package" not in manifest:
-        # A workspace root has no package tests.
-        return CargoWorkspace()
-    return CargoPackage(folder, cast(str, manifest["package"]["name"]))
+        if isinstance(manifest.get("workspace"), dict):
+            return CargoWorkspace()
+        raise SelectionTreeFault(f"{path} has no Cargo package or workspace table", path)
+    package = manifest["package"]
+    name = cast(dict[str, object], package).get("name") if isinstance(package, dict) else None
+    if not isinstance(name, str) or not name:
+        raise SelectionTreeFault(f"{path} has no valid Cargo package name", path)
+    return CargoPackage(folder, name, "example" in manifest)
+
+
+# Cargo prints the cause after the workspace or dependency that referred to it.
+_CARGO_MANIFEST_ERROR = re.compile(
+    r"(?:failed to (?:parse|read) manifest at|errors in .* manifest) `([^`]+)`|^current: ([^\n]+/Cargo\.toml)$",
+    re.MULTILINE,
+)
+
+
+def _cargo_example_targets(folder: Path) -> dict[Path, tuple[tuple[str, Path], ...]]:
+    try:
+        result = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=folder,
+                                capture_output=True, text=True, check=False)
+    except (OSError, UnicodeError) as error:
+        raise SelectionToolFault(str(error)) from error
+    if result.returncode:
+        detail = failure_detail(result)
+        paths = [match[1] or match[2] for match in _CARGO_MANIFEST_ERROR.finditer(result.stderr)]
+        machine_error = re.search(r"Permission denied|Input/output error|No space left on device", result.stderr)
+        if paths and not machine_error:
+            raise SelectionTreeFault(detail, folder / paths[-1])
+        raise SelectionToolFault(detail)
+    try:
+        metadata = cast(CargoMetadata, json.loads(result.stdout))
+        return {Path(package["manifest_path"]).resolve(): tuple(
+            (target["name"], Path(target["src_path"]).resolve())
+            for target in package["targets"] if "example" in target["kind"]
+        ) for package in metadata["packages"]}
+    except (ValueError, KeyError, TypeError) as error:
+        raise SelectionToolFault(str(error)) from error
 
 
 def test_steps(production: ProductionDocument, paths: tuple[str, ...],
                merge_tests: tuple[tuple[str, ...], ...]) -> list[CheckpointTestStep]:
     checkout = production.checkout
-    packages: set[CargoPackage] = set()
-    examples: set[tuple[str, str]] = set()
+    manifests: dict[Path, CargoPackage | CargoWorkspace] = {}
+    example_paths: dict[CargoPackage, set[Path]] = {}
     for raw in paths:
         path = checkout / raw
-        for parent in (path.parent, *path.parents):
-            if parent == checkout.parent:
+        for parent in path.parents:
+            if not parent.is_relative_to(checkout):
                 break
             manifest = parent / "Cargo.toml"
-            if manifest.exists():
-                package = read_cargo_package(parent)
-                if isinstance(package, CargoPackage):
-                    packages.add(package)
-                break
-        match = re.search(r"(?:^|/)crates/([^/]+)/examples/([^/.]+)", raw)
-        if match:
-            folder = checkout / "crates" / match.group(1)
-            if (folder / "Cargo.toml").exists():
-                package = read_cargo_package(folder)
-                if isinstance(package, CargoPackage):
-                    examples.add((package.name, match.group(2)))
+            package = manifests.get(manifest)
+            if package is None:
+                if not (manifest.exists() or manifest.is_symlink()):
+                    continue
+                package = manifests[manifest] = read_cargo_package(parent)
+            parts = path.relative_to(parent).parts
+            if isinstance(package, CargoPackage) and (package.has_declared_examples or parts[:1] == ("examples",)):
+                example_paths.setdefault(package, set()).add(path)
+            break
     verify = tool("verify.sh", Path.home() / ".claude/scripts/direct/verify.sh", "MERGE_CHECKPOINT_VERIFY")
     verify_command = [verify] if os.access(verify, os.X_OK) else ["bash", verify]
     steps = [CheckpointTestStep(f"package {package.name}", [*verify_command, "test", package.name], package.folder)
-             for package in sorted(packages)]
-    steps.extend(CheckpointTestStep(f"example {package}/{name}", [*verify_command, "example", package, "--name", name], checkout)
-                 for package, name in sorted(examples))
+             for package in sorted(value for value in manifests.values() if isinstance(value, CargoPackage))]
+    targets: dict[Path, tuple[tuple[str, Path], ...]] = {}
+    for package, changed in sorted(example_paths.items()):
+        manifest = (package.folder / "Cargo.toml").resolve()
+        if manifest not in targets:
+            targets.update(_cargo_example_targets(package.folder))
+            _ = targets.setdefault(manifest, ())
+        selected: set[str] = set()
+        for path in changed:
+            resolved = path.resolve()
+            matches = {name for name, source in targets[manifest]
+                       if resolved == source or (source.name == "main.rs"
+                           and source.parent.parent == manifest.parent / "examples"
+                           and resolved.is_relative_to(source.parent))}
+            if not matches and path.is_relative_to(package.folder / "examples"):
+                selected = {name for name, _ in targets[manifest]}
+                break
+            selected.update(matches)
+        for name in sorted(selected):
+            steps.append(CheckpointTestStep(f"example {package.name}/{name}",
+                                            [*verify_command, "example", package.name, "--name", name], package.folder))
     steps.extend(CheckpointTestStep(f"merge test {index}", list(command), checkout)
                  for index, command in enumerate(merge_tests, 1))
     return steps
@@ -338,6 +414,25 @@ NEXTEST_FAIL = re.compile(r"^\s+FAIL \[[^]]*\] \([^)]*\) \S+ (\S+)\s*$", re.MULT
 def failed_tests(output: str) -> frozenset[str]:
     """Return unique names of tests that nextest reports as failed."""
     return frozenset(NEXTEST_FAIL.findall(output))
+
+
+NEXTEST_FLAKY = re.compile(r"^[ \t]*FLAKY \d+/\d+ (\[[^\r\n]+)", re.MULTILINE)
+VERIFY_MEMORY_RETRY = re.compile(r"^killed for memory: (.+); retrying once$", re.MULTILINE)
+TERMINAL_COLOR = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def verify_retry_names(output: str) -> frozenset[str]:
+    """Read nextest passes after retries and Verify memory retries."""
+    output = TERMINAL_COLOR.sub("", output)
+    names = set(VERIFY_MEMORY_RETRY.findall(output))
+    for line in output.splitlines():
+        flaky = NEXTEST_FLAKY.match(line)
+        result = NEXTEST_RESULT.match(f"PASS {flaky[1]}" if flaky else line)
+        if result:
+            attempt, status, _, _, binary, test = result.groups()
+            if status in NEXTEST_PASSED and (flaky or (attempt and int(attempt) > 1)):
+                names.add(f"{binary} {test}")
+    return frozenset(names)
 
 
 # A failed module in the gate output: `--- accounts/test_accounts.py exit=1 ---`.
@@ -519,12 +614,16 @@ def run_checkpoint_test_steps(production: ProductionDocument, paths: tuple[str, 
                           merge_head=merge_head)
 
 
-def run_logged_step(step: CheckpointTestStep, log: Path, *, merge_head: str = "") -> subprocess.CompletedProcess[str]:
+def run_logged_step(step: CheckpointTestStep, log: Path, *, merge_head: str = "",
+                    require_result: bool = True) -> subprocess.CompletedProcess[str]:
     with log.open("a", encoding="utf-8") as output:
+        if not require_result:
+            _ = output.write(f"[{step.folder}] {shlex.join(step.command)}\n")
         result = run_test_command(step.command, step.folder, merge_head=merge_head)
         _ = output.write(result.stdout + result.stderr)
         _ = output.write(f"{step.label.replace(' ', '_')}_EXIT={result.returncode}\n")
-    stop_test_without_result(step, result, log, merge_head=merge_head)
+    if require_result:
+        stop_test_without_result(step, result, log, merge_head=merge_head)
     return result
 
 
@@ -582,13 +681,188 @@ def initial_test_results(steps: Sequence[CheckpointTestStep], log: Path, *, merg
         yield step, run_logged_step(step, log, merge_head=merge_head)
 
 
+class CommandRun(NamedTuple):
+    step: CheckpointTestStep
+    result: merge_bisect.CommandResult
+    retried: frozenset[str] = frozenset()
+
+
+RUST_BUILD_ERROR = re.compile(
+    r"^\s*error\[E\d+\]:|^\s*error: could not compile .+ due to \d+ previous errors?"
+    + r"|^\s*error: .+\n\s*--> |^\s*\{[^\n]*\"reason\":\s*\"compiler-message\"[^\n]*\"level\":\s*\"error\"",
+    re.MULTILINE,
+)
+PYTHON_BUILD_ERROR = re.compile(
+    r"^(?:SyntaxError|IndentationError|TabError):|^ImportError: Failed to import test module:"
+    + r"|^ERROR: .*\(unittest\.loader\._FailedTest\.|^\*\*\* Error compiling ", re.MULTILINE,
+)
+GATE_IMPORT_ERROR = re.compile(r"""^ModuleNotFoundError: No module named ['"]([^'"
+]+)['"]""", re.MULTILINE)
+GATE_OUTPUT_HEADING = re.compile(
+    r"^(--- \S+ (?:(?:passed on rerun alone; first run|first run|rerun alone) )?exit=-?\d+ ---"
+    + r"|--- end module failure ---|basedpyright: (?:OK|RED)"
+    + r"|\S+: (?:OK|RED) (?:\d+(?:\.\d+)?s|reused|\(did not start\))"
+    + r"|Mac Linux guest gate failed|Gate tests:[^\n]*)$", re.MULTILINE,
+)
+GATE_DID_NOT_START = re.compile(
+    r"^--- \S+ (?:rerun alone )?exit=124 ---\r?\ndid not start before the time limit$"
+    + r"|^[^:\n]+: RED \(did not start\)$", re.MULTILINE,
+)
+NEXTEST_FAILURE = NEXTEST_TIMED_OUT | {"FAIL"}
+
+
+def _nextest_failures(output: str) -> frozenset[str]:
+    names: set[str] = set()
+    for line in output.splitlines():
+        result = NEXTEST_RESULT.match(line)
+        if result is None:
+            continue
+        _, status, _, progress, binary, test = result.groups()
+        if status in NEXTEST_FAILURE and (not progress or "/" in progress):
+            names.add(f"{binary} {test}")
+    return frozenset(names)
+
+
+def restore_test_tree(checkout: Path, tip: str, log: Path, label: str) -> None:
+    state = subprocess.run(["git", "status", "--porcelain=v2", "--branch", "--untracked-files=normal"],
+                           cwd=checkout, capture_output=True, text=True, check=True)
+    lines = state.stdout.splitlines()
+    if f"# branch.oid {tip}" not in lines:
+        raise ValueError(f"The gate checkout HEAD differs from {tip}")
+    changes = [line for line in lines if not line.startswith(("# ", "? "))]
+    if changes:
+        with log.open("a", encoding="utf-8") as output:
+            _ = output.write(f"{label} changed tracked files:\n" + "\n".join(changes) + "\n")
+        _ = subprocess.run(["git", "restore", "--source", tip, "--staged", "--worktree", "--", "."],
+                           cwd=checkout, capture_output=True, text=True, check=True)
+    # A restored ignore file can also expose untracked files.
+    if changes or any(line.startswith("? ") for line in lines):
+        command = ["git", "clean", "-ffd"]
+        log_path = log.resolve()
+        if log_path.is_relative_to(checkout):
+            pattern = glob_escape(log_path.relative_to(checkout).as_posix().replace("\\", "\\\\"))
+            command.extend(("-e", f"/{pattern}"))
+        _ = subprocess.run(command, cwd=checkout, capture_output=True, text=True, check=True)
+
+
+def _missing_checkout_module(name: str, step: CheckpointTestStep, checkout: Path, tip: str) -> bool:
+    parts = name.split(".")
+    if not tip or not all(part.isidentifier() for part in parts) or parts[0] in sys.stdlib_module_names:
+        return False
+    folders = {checkout, step.folder}
+    program = parse_command_program(gate_command_words(step.command), keep_path=True)
+    if not isinstance(program, OtherCommand):
+        folders.add((step.folder / program[0]).resolve().parent)
+    module = Path(*parts)
+    paths = [path.as_posix() for folder in sorted(folders) if folder.is_relative_to(checkout)
+             for prefix in (folder.relative_to(checkout) / module,)
+             for path in (prefix.with_suffix(".py"), prefix / "__init__.py")]
+    # The change can delete the imported file. Search the history of the tested commit.
+    try:
+        found = subprocess.run(["git", "--literal-pathspecs", "log", "-1", "--format=%H", tip, "--", *paths],
+                               cwd=checkout, capture_output=True, text=True, check=False)
+    except OSError:
+        return False
+    return found.returncode == 0 and bool(found.stdout.strip())
+
+
+def _gate_failure(step: CheckpointTestStep, result: subprocess.CompletedProcess[str],
+                  checkout: Path, tip: str, retried: frozenset[str]) -> merge_bisect.Failed | merge_bisect.NoVerdict:
+    command = shlex.join(step.command)
+    modules: dict[str, str] = {}
+    gate_output: list[str] = []
+    for stream in (result.stdout, result.stderr):
+        preamble, *sections = GATE_OUTPUT_HEADING.split(TERMINAL_COLOR.sub("", stream))
+        gate_output.append(preamble)
+        for heading, body in zip(sections[::2], sections[1::2], strict=True):
+            if match := GATE_RED.fullmatch(heading):
+                if match[2] != "0" and match[1] not in retried:
+                    modules[match[1]] = heading + body
+            elif not heading.startswith("--- ") or heading == "--- end module failure ---":
+                gate_output.append(heading + body)
+    summary = "\n".join(gate_output)
+    if GATE_DID_NOT_START.search(summary) or any(GATE_DID_NOT_START.match(output) for output in modules.values()):
+        return merge_bisect.NoVerdict(failure_detail(result))
+    names: set[str] = set()
+    for name, output in (("", summary), *modules.items()):
+        missing = [match[1] for match in GATE_IMPORT_ERROR.finditer(output)]
+        if any(not _missing_checkout_module(module, step, checkout, tip) for module in missing):
+            continue
+        if result.returncode in (1, 2, 101) and (missing or PYTHON_BUILD_ERROR.search(output)):
+            names.add(f"build:{command}")
+        elif name:
+            names.add(name)
+    if names:
+        return merge_bisect.Failed(frozenset(names))
+    if not modules and not GATE_IMPORT_ERROR.search(summary) and (
+        "types or suites failed" in summary or "basedpyright: RED" in summary
+    ):
+        return merge_bisect.Failed(frozenset({command}))
+    return merge_bisect.NoVerdict(failure_detail(result))
+
+
+def _run_full_step(step: CheckpointTestStep, log: Path, merge_head: str, checkout: Path) -> CommandRun:
+    gate = is_gate_command(step.command)
+    retried = frozenset[str]()
+    try:
+        if merge_head:
+            restore_test_tree(checkout, merge_head, log, f"Checkout before {step.label}")
+        try:
+            result = run_logged_step(step, log, merge_head=merge_head, require_result=False)
+            output = TERMINAL_COLOR.sub("", result.stdout + "\n" + result.stderr)
+            retried = gate_rerun_red(step.command, output) if gate else verify_retry_names(output)
+        finally:
+            if merge_head:
+                restore_test_tree(checkout, merge_head, log, step.label)
+    except (Stop, OSError, ValueError, subprocess.CalledProcessError) as error:
+        return CommandRun(step, merge_bisect.NoVerdict(str(error)), retried)
+    status = result.returncode
+    command = shlex.join(step.command)
+    if status == 0:
+        return CommandRun(step, merge_bisect.PASSED, retried)
+    if (status in (GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS)
+            or not 0 < status < 125 or status == TREE_CHANGED_STATUS):
+        return CommandRun(step, merge_bisect.NoVerdict(failure_detail(result)), retried)
+    if gate:
+        return CommandRun(step, _gate_failure(step, result, checkout, merge_head, retried), retried)
+    names = _nextest_failures(output) - retried
+    if names:
+        return CommandRun(step, merge_bisect.Failed(names), retried)
+    words = gate_command_words(step.command)
+    rust = (step.label.startswith(("package ", "example "))
+            or not isinstance(verify_command(words), OtherCommand)
+            or command_program(words) in ("cargo", "cargo-berth")
+    )
+    if "killed for memory twice:" in output or "verify.sh: stopped by a failed command" in output:
+        return CommandRun(step, merge_bisect.NoVerdict(failure_detail(result)), retried)
+    if not rust or "error: test run failed" in output or "test result: FAILED." in output:
+        return CommandRun(step, merge_bisect.Failed(frozenset({command})), retried)
+    if status in (1, 2, 101) and RUST_BUILD_ERROR.search(output):
+        return CommandRun(step, merge_bisect.Failed(frozenset({f"build:{command}"})), retried)
+    return CommandRun(step, merge_bisect.NoVerdict(failure_detail(result)), retried)
+
+
+@overload
 def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTestStep], flakes: frozenset[str],
                    flaky_tests: frozenset[str], log: Path, *, retry_failed_steps: bool = True,
-                   merge_head: str = "") -> str:
+                   merge_head: str = "", run_to_end: Literal[False] = False) -> str: ...
+
+
+@overload
+def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTestStep], flakes: frozenset[str],
+                   flaky_tests: frozenset[str], log: Path, *, retry_failed_steps: bool = True,
+                   merge_head: str = "", run_to_end: Literal[True]) -> tuple[CommandRun, ...]: ...
+
+
+def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTestStep], flakes: frozenset[str],
+                   flaky_tests: frozenset[str], log: Path, *, retry_failed_steps: bool = True,
+                   merge_head: str = "", run_to_end: bool = False) -> str | tuple[CommandRun, ...]:
     """Run checkpoint tests with the caller's retry policy."""
     log.parent.mkdir(parents=True, exist_ok=True)
     if not steps:
         log.touch(exist_ok=True)
+    if run_to_end:
+        return tuple(_run_full_step(step, log, merge_head, production.checkout) for step in steps)
     failed: list[tuple[RedStep, frozenset[str]]] = []
     count = 0
     for count, (step, result) in enumerate(initial_test_results(steps, log, merge_head=merge_head), 1):
@@ -724,7 +998,7 @@ def send_result(path: Path, record: BumpGateRecord) -> None:
                     target = members[staff.StaffId(current["unit_id"])] if recipient == "unit" else owner
                     address = f"session:{target.current_session}"
                     result = subprocess.run(
-                        session_send.send_argv("--to", address, "--from", owner.name, "--text", text, send_script=Path(script)),
+                        session_send.send_argv("--to", address, "--from", owner.name, "--text", text, send_script=Path(script), urgent=False),
                         capture_output=True, text=True, check=False,
                     )
                     if result.returncode:

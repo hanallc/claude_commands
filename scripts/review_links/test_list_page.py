@@ -1219,7 +1219,8 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         places = [panel.index(marker) for marker in order]
         self.assertEqual(places, sorted(places))
         self.assertRegex(panel, r'<button type="button" class="list-log-toggle" data-log-toggle aria-expanded="false"'
-                         + r' aria-controls="log-[^"]+-panel"><span class="list-chevron" aria-hidden="true">›</span>Log <b>\d+</b></button>')
+                         + r' aria-controls="(log-[^"]+-panel)" id="\1-toggle">'
+                         + r'<span class="list-chevron" aria-hidden="true">›</span>Log <b>\d+</b></button>')
         self.assertRegex(panel, r'<div class="list-log-fold" id="log-[^"]+-panel" hidden>')
         composer = panel.split('<div class="list-composer">', 1)[1]
         self.assertLess(composer.index('<div class="list-composer-bar"><div class="list-actions">'),
@@ -2387,6 +2388,53 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  check(!opened().querySelector('.list-top-mark') && !row(2).querySelector('.list-top-mark'),
   'Clear removes both priority flags.');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_card_host_opens_the_studio_item_overlay_on_another_page(self) -> None:
+        """dwight 12-10 (List 2626): another page shows a List item in the Studio's own overlay, and Esc closes one level."""
+        item = self.add("Show the item from the Builds page", number=2626)
+        style, script = (re.search(f"<{tag}>(.*?)</{tag}>", page_frame.STUDIO_CARD_HOST, re.S) for tag in ("style", "script"))
+        assert style is not None and script is not None
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.chrome().navigate(origin + "/studio-card-host")
+            self.studio_review_check(r"""
+ document.head.insertAdjacentHTML('beforeend','<style>'+__STYLE__+'</style>');
+ document.body.innerHTML='<button id="opener">Open</button>';
+ (0,eval)(__SCRIPT__);
+ let parentEscapes=0;
+ document.addEventListener('keydown',event=>{if(event.key==='Escape') parentEscapes++;});
+ const wait=async(predicate,message)=>{
+  for(const end=performance.now()+10000;!predicate();await new Promise(resolve=>setTimeout(resolve,10)))
+   if(performance.now()>end) throw new Error(message);
+ };
+ const opener=document.querySelector('#opener');
+ opener.focus();
+ studioCard.open(__KEY__,opener);
+ const frame=document.querySelector('iframe[data-studio-card-host]');
+ const studio=()=>frame.contentDocument;
+ const overlay=()=>studio()?.querySelector('[data-list-linked-overlay]');
+ await wait(()=>frame.hasAttribute('data-open') && overlay()?.querySelector('[data-list-item-content]'),
+  'The item does not open in the Studio overlay.');
+ check(studio().documentElement.hasAttribute('data-list-card-only'),'The frame shows the Studio in item-only mode.');
+ check(studio().querySelector('[data-list-review-dialog]').open,'The Studio item overlay is open.');
+ check(overlay().querySelector('[data-list-item]').dataset.number==='2626','The overlay shows the asked item.');
+ check(overlay().querySelector('[data-title-editor]'),'The item is editable as in the Studio overlay.');
+ check(getComputedStyle(studio().querySelector('[data-list]')).display==='none','The Studio table takes no layout.');
+ check(frame.contentWindow.getComputedStyle(studio().body).visibility==='hidden','The Studio page stays hidden.');
+ (studio().activeElement || studio().body).dispatchEvent(
+  new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ await wait(()=>!frame.hasAttribute('data-open'),'Escape does not close the item.');
+ check(document.activeElement===opener,'Focus goes back to the opener.');
+ check(parentEscapes===0,'Escape closes only the item and does not reach the page.');
+ studioCard.open(__KEY__,opener);
+ await wait(()=>frame.hasAttribute('data-open') && overlay()?.querySelector('[data-list-item-content]'),
+  'The prepared frame does not open the item again.');
+ check(document.querySelectorAll('iframe[data-studio-card-host]').length===1,'A second open keeps one frame.');
+ studioCard.release();
+ check(!document.querySelector('iframe[data-studio-card-host]'),'Release removes the frame.');
+""".replace("__STYLE__", json.dumps(style.group(1))).replace("__SCRIPT__", json.dumps(script.group(1)))
+                .replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_overlay_close_handles_missing_item_and_returns_focus(self) -> None:
@@ -6287,6 +6335,37 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_answered_lead_card_replaces_latest_status(self) -> None:
+        pending = self.studio_team_question()
+        self.file_answered_studio_question()
+        _ = the_list.update(MORTY.id, pending.id, {"latest_status": "The team is waiting for a layout choice."},
+                            source="morty")
+        _ = the_list.update(MORTY.id, "L2", {"latest_status": "The answer specifies 800 pixels."}, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(r"""
+ const answered=await openRow(row(2));
+ const card=answered.querySelector('.list-lead-cards [data-filed-answer]');
+ check(card?.textContent.includes('Which width?') && card.textContent.includes('Use 800 pixels.'),
+  'The lead card shows the question and its answer.');
+ check(!answered.querySelector('.list-field-latest_status'),'The answered lead card replaces Latest status.');
+ const unanswered=await openRow(row(1));
+ check(unanswered.querySelector('.list-field-latest_status')?.textContent.includes(
+  'The team is waiting for a layout choice.'),'The unanswered question keeps Latest status.');
+""")
+
+    def test_answered_question_keeps_a_status_with_new_facts(self) -> None:
+        self.file_answered_studio_question()
+        for status, shown in (("The answer specifies 800 pixels.", False),
+                              ("The 800 pixel layout is on main.", True)):
+            with self.subTest(status=status):
+                _ = the_list.update(MORTY.id, "L1", {"latest_status": status}, source="morty")
+                detail = list_page.saved_action_state(MORTY.id, "L1", include_detail=True).get("detail_html", "")
+                self.assertIn("Use 800 pixels.", detail)
+                # The status text stays in the item log; only the lead Latest status section is checked.
+                self.assertEqual('class="list-field-latest_status' in detail, shown)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_followup_with_an_open_approval_shows_only_under_answering(self) -> None:
         self.file_answered_studio_question()
         item, = the_list.records(MORTY.id)
@@ -6918,6 +6997,66 @@ window.fetch=()=>new Promise(resolve=>{
  check(row(1).querySelector('[data-record-link-notice]').hidden,'Opening the card clears the load error.');
  close();
 """.replace("KEY", json.dumps(key)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_review_frame_keeps_a_complete_change_page(self) -> None:
+        item = self.add("Open a published change", number=1)
+        _, page, status = self.linked_change_records(item)
+        with patch.object(change_review, "_commit"):
+            _ = change_review.set_row_kind(page.review_list, "C1", "See in action", page.production)
+        review = investigation.file(OWNER.id, "Find the cause", "Read the published change.", waiting_why="Work continues.")
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        published = status.root / "change"
+        published.mkdir(parents=True)
+        _ = (published / change_page.MANIFEST).write_text(json.dumps({
+            "review_list": str(page.review_list), "production": str(page.production),
+            "rows": ["C1"], "token": "fixture",
+        }))
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ await until(link);
+ const card=await open(link());
+ check(card.querySelector('.review-box'),'The Studio Review card opens.');
+ const frame=dialog.querySelector('iframe');
+ const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ frame.contentWindow.location.href='/change/changes.html';
+ await loaded;
+ const change=frame.contentDocument?.querySelector('#C1[data-change-card] h1');
+ check(dialog.open && frame.isConnected && getComputedStyle(frame).visibility==='visible' &&
+   change?.textContent==='Keep the List filters and scroll position' && change.getClientRects().length,
+   'The published change remains visible in the Review frame.');
+ check(row(1).querySelector('[data-record-link-notice]').hidden &&
+   document.querySelector('[data-review-refresh-error]').hidden,
+   'Studio shows no load failure for the published change.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_review_frame_keeps_a_static_snapshot(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the snapshot.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", number=1)
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        with self.studio_review_server() as origin:
+            _ = (self.root / "reviews" / "snapshot.html").write_bytes(
+                b'<!doctype html><title>Review snapshot</title>')
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ await until(link);
+ await open(link());
+ const frame=dialog.querySelector('iframe');
+ const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ frame.contentWindow.location.href='/snapshot.html';
+ await loaded;
+ const doc=frame.contentDocument;
+ check(dialog.open && frame.isConnected && getComputedStyle(frame).visibility==='visible' &&
+   doc?.title==='Review snapshot' && doc.body?.lastElementChild?.matches('meta[data-studio-detail-complete]'),
+   'The static snapshot stays visible in the Review frame.');
+ check(row(1).querySelector('[data-record-link-notice]').hidden &&
+   document.querySelector('[data-review-refresh-error]').hidden,
+   'Studio shows no load failure for the static snapshot.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_shows_the_missing_review_card(self) -> None:
@@ -8238,7 +8377,9 @@ document.body.append(result);
             _ = the_list.update(MORTY.id, item.id, {"next_step": "The newest step."}, source="morty")
             fresh = self.render_card_fixture(self.root / "reviews").decode()
         steps = r"""
- recordDetails(row).querySelector('[data-log-toggle]').click();
+ const toggle=recordDetails(row).querySelector('[data-log-toggle]');
+ toggle.click();
+ toggle.focus({preventScroll:true});
  const log=recordDetails(row).querySelector('.list-log-scroll');
  row.scrollIntoView({block:'start',behavior:'instant'});
  scrollBy({top:-40,behavior:'instant'});
@@ -8251,9 +8392,11 @@ document.body.append(result);
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
  const freshLog=recordDetails(row).querySelector('.list-log-scroll');
+ const freshToggle=recordDetails(row).querySelector('[data-log-toggle]');
  check(freshLog.querySelectorAll('[data-log-index]').length>entries,'The refresh adds the new log entry.');
- check(recordDetails(row).querySelector('[data-log-toggle]').getAttribute('aria-expanded')==='true' &&
+ check(freshToggle.getAttribute('aria-expanded')==='true' &&
   !freshLog.closest('.list-log-fold').hidden,'The refresh keeps the log open.');
+ check(document.activeElement===freshToggle,'The refresh keeps focus on the Log button.');
  check(row.getBoundingClientRect().top===top,
   'The open row keeps its place. Expected '+top+' px, found '+row.getBoundingClientRect().top+' px.');
  const entry=freshLog.querySelector('[data-log-index="'+index+'"]');

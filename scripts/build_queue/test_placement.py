@@ -864,7 +864,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                 journal = gate_dispatch.GateDispatchJournal(binding.journal)
                 journal.begin(binding, holder)
                 authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
-                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
                 folder = fixture.root / "worker"
                 folder.mkdir()
                 journal.register(binding.claim, holder, folder)
@@ -917,7 +917,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                 journal.begin(binding, holder)
                 authorized, = fixture.server.handle_request(
                     wire.ConsumePermission(f"consume {assignment.attempt}", assignment, binding.claim, holder))
-                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
                 folder = fixture.root / f"worker-{assignment.attempt}"
                 folder.mkdir()
                 journal.register(binding.claim, holder, folder)
@@ -972,7 +972,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                 journal = gate_dispatch.GateDispatchJournal(binding.journal)
                 journal.begin(binding, holder)
                 authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
-                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
                 reason = "AWS gate took no run. fixture decline"
                 outcome = (placement.AttemptCancelled(reason) if kind == "run_ends"
                            else placement.PrelaunchRefused(reason, kind))
@@ -1020,7 +1020,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             journal = gate_dispatch.GateDispatchJournal(binding.journal)
             journal.begin(binding, holder)
             authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
-            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
             folder = fixture.root / "worker"
             folder.mkdir()
             journal.register(binding.claim, holder, folder)
@@ -1052,7 +1052,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             journal = gate_dispatch.GateDispatchJournal(binding.journal)
             journal.begin(binding, holder)
             authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
-            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
             folder = fixture.root / "worker"
             folder.mkdir()
             reason = "The tested commit sends the run word 'targeted-test', which main does not read. Merge main first."
@@ -1088,7 +1088,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             journal = gate_dispatch.GateDispatchJournal(binding.journal)
             journal.begin(binding, holder)
             authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
-            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
             reason = cloud_gate.old_candidate_reason(SuiteMode.GATE)
             path = placement.DispatchPathPending("launch settlement is pending")
             dispatch = cloud_gate.AssignedCloudGate(binding, holder, cloud_gate.CloudDeclined(reason, "run_ends"))
@@ -1126,7 +1126,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             journal = gate_dispatch.GateDispatchJournal(binding.journal)
             journal.begin(binding, holder)
             authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
-            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
             folder = fixture.root / "worker"
             folder.mkdir()
             journal.register(binding.claim, holder, folder)
@@ -1160,7 +1160,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             journal = gate_dispatch.GateDispatchJournal(binding.journal)
             journal.begin(binding, holder)
             authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
-            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
             folder = fixture.root / "worker"
             folder.mkdir()
             journal.register(binding.claim, holder, folder)
@@ -1191,7 +1191,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                 journal = gate_dispatch.GateDispatchJournal(binding.journal)
                 journal.begin(binding, holder)
                 authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
-                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
                 folder = fixture.root / "worker"
                 folder.mkdir()
                 journal.register(binding.claim, holder, folder)
@@ -1244,7 +1244,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                 binding, folder = scaler_launch(fixture, request, assignment)
                 journal = gate_dispatch.GateDispatchJournal(binding.journal)
                 authorized, = fixture.server.handle_request(consume_permission("launch", assignment, binding.claim))
-                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
                 path = folder / "outcome.json"
                 cloud_gate.save(path, {})
                 reason = (f"The AWS worker result at {path} is unreadable: status: expected nonempty text. "
@@ -1286,7 +1286,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             journal = gate_dispatch.GateDispatchJournal(binding.journal)
             journal.begin(binding, holder)
             authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
-            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
             reason = cloud_gate.old_candidate_reason(SuiteMode.GATE)
             ended, = fixture.server.handle_request(wire.ExecutionReport("report", assignment, binding.claim,
                 execution_identity.ExecutionNotStarted(), placement.AttemptCancelled(reason), placement.DispatchPathSettled()))
@@ -1306,7 +1306,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                 gate_dispatch.GateDispatchJournal(binding.journal).begin(binding, holder)
                 reply, = fixture.server.handle_request(
                     wire.ConsumePermission("consume", assignment, binding.claim, holder))
-                self.assertEqual(reply, wire.FirstAuthorization(assignment, binding.claim))
+                self.assertEqual(reply, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
                 assert isinstance(request.local, wire.LocalAdmissionContext)
                 for counter in (progress_profile.NoCounter(), progress_profile.ProgressCounter("modules", 7, 12)):
                     with self.subTest(counter=counter):
@@ -1331,7 +1331,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                     if consumed:
                         reply, = fixture.server.handle_request(
                             wire.ConsumePermission("consume", assignment, binding.claim, holder))
-                        self.assertEqual(reply, wire.FirstAuthorization(assignment, binding.claim))
+                        self.assertEqual(reply, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
                     fixture.proc.kill(wire.Owner(owner.pid, owner.start_time))
                     fixture.restart()
                     _ = fixture.server.run_pass()
@@ -2082,7 +2082,7 @@ class PlacementTests(unittest.TestCase):
             if isinstance(outcome, placement.AttemptDeclined):
                 claim = adopt_assignment(fixture, request, assignment)
                 self.assertEqual(fixture.server.handle_request(consume_permission("launch", assignment, claim)),
-                                 [wire.FirstAuthorization(assignment, claim)])
+                                 [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
 
             peer = placement_request(fixture, session=OwningSession("peer-session"), scope=RepositoryScope("peer"))
             self.assertIsInstance(fixture.server.handle_request(peer)[0], wire.PlacementWait)
@@ -2573,7 +2573,7 @@ class PlacementTests(unittest.TestCase):
                 _ = fixture.run_pass()
                 with mock.patch.object(mac_run, "claim_held", return_value=True):
                     granted, = fixture.server.handle_request(consume_permission("guest-launch", assignment, claim))
-                self.assertEqual(granted, wire.FirstAuthorization(assignment, claim))
+                self.assertEqual(granted, wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM))
                 wrong = replace(assignment, attempt="another-attempt")
                 _ = fixture.server.handle_request(wire.ExecutionReport("stale-guest-running", wrong, claim, execution))
                 _ = fixture.run_pass()
@@ -4976,7 +4976,8 @@ class PlacementTests(unittest.TestCase):
                 with mock.patch.object(fixture.server, "host_evidence_key",
                                        wraps=fixture.server.host_evidence_key) as read_key:
                     _ = fixture.run_pass()
-                read_key.assert_called_once_with(request, assigned.destination)
+                saved_request = replace(request, identity=replace(request.identity, item=records.MISSING_ITEM))
+                read_key.assert_called_once_with(saved_request, assigned.destination)
                 if reason == "command":
                     self.assertNotIn(assigned.episode, fixture.server.current_assignments)
                     self.assertEqual(fixture.server.placement_eligibility[assigned.episode],
@@ -5052,7 +5053,7 @@ class PlacementTests(unittest.TestCase):
             assigned = assignment_for(fixture, request)
             claim = adopt_assignment(fixture, request, assigned)
             self.assertEqual(fixture.server.handle_request(consume_permission("repo-consume", assigned, claim)),
-                [wire.FirstAuthorization(assigned, claim)])
+                [wire.FirstAuthorization(assigned, claim, item=records.MISSING_ITEM)])
             _ = fixture.connect(wire.ExecutionReport("repo-decline", assigned, claim, execution_identity.ExecutionNotStarted(),
                 placement.AttemptDeclined("repo"), placement.DispatchPathSettled())).replies()
             key = execution_identity.attempt_key(assigned.episode, assigned.attempt)
@@ -5998,7 +5999,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                         peer.close()
                     elif response == "delivered":
                         reply, = fixture.connect(consume).replies()
-                        self.assertEqual(reply, wire.FirstAuthorization(assignment, claim))
+                        self.assertEqual(reply, wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM))
                     else:
                         from scripts.build_queue import admission_client
 
@@ -6023,7 +6024,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                              fixture.serving():
                             try:
                                 self.assertEqual(admission_client.consume_permission(consume),
-                                                 wire.FirstAuthorization(assignment, claim))
+                                                 wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM))
                             finally:
                                 finish.set()
                     if restart:
@@ -6083,7 +6084,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                     claim = (replace(claim, claim_id="claim-a") if case.startswith("generation-")
                              else adopt_assignment(fixture, request, original))
                     reply, = fixture.server.handle_request(consume_permission("valid-consumption", original, claim))
-                    self.assertEqual(reply, wire.FirstAuthorization(original, claim))
+                    self.assertEqual(reply, wire.FirstAuthorization(original, claim, item=records.MISSING_ITEM))
 
     def test_session_evidence_cannot_transfer_a_holders_exemption(self) -> None:
         with PlacementFixture() as fixture:
@@ -7385,7 +7386,7 @@ class MacOrderTests(unittest.TestCase):
         assignment = assignment_for(fixture, older)
         claim = adopt_assignment(fixture, older, assignment)
         self.assertEqual(fixture.server.handle_request(consume_permission("consume-mac", assignment, claim)),
-                         [wire.FirstAuthorization(assignment, claim)])
+                         [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
         return older, younger, assignment, claim
 
     def hana_pair_after_coordinator_exit(self, fixture: PlacementFixture) -> tuple[
@@ -7458,7 +7459,7 @@ class MacOrderTests(unittest.TestCase):
                 if consumed:
                     claim = adopt_assignment(fixture, older, assignment)
                     self.assertEqual(fixture.server.handle_request(consume_permission("consume-mac", assignment, claim)),
-                                     [wire.FirstAuthorization(assignment, claim)])
+                                     [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
 
                 fixture.clock.advance(1)
                 _ = fixture.run_pass()
@@ -7707,7 +7708,7 @@ class MacOrderTests(unittest.TestCase):
                 self.assertIsInstance(fixture.connect(younger).replies()[-1], wire.PlacementWait)
                 claim = adopt_assignment(fixture, older, assignment)
                 self.assertEqual(fixture.server.handle_request(consume_permission("consume-mac", assignment, claim)),
-                                 [wire.FirstAuthorization(assignment, claim)])
+                                 [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
                 key = fixture.server.current_assignments[older.episode]
                 if case != "kept claim":
                     fixture.server.assignments[key] = replace(fixture.server.assignments[key],
@@ -7814,7 +7815,7 @@ class MacOrderTests(unittest.TestCase):
                 assignment = assignment_for(fixture, copy)
                 claim = adopt_assignment(fixture, copy, assignment)
                 self.assertEqual(fixture.server.handle_request(consume_permission("consume-copy", assignment, claim)),
-                                 [wire.FirstAuthorization(assignment, claim)])
+                                 [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
                 self.write_mac_claim(fixture, assignment, claim, coordinator_holder(assignment), copy=gives_way)
                 younger = placement_request(fixture, session=OwningSession("younger-session"),
                                             since=now - 10, scope=scope)
@@ -7833,7 +7834,7 @@ class MacOrderTests(unittest.TestCase):
             assignment = assignment_for(fixture, older)
             claim = adopt_assignment(fixture, older, assignment)
             self.assertEqual(fixture.server.handle_request(consume_permission("consume-mac", assignment, claim)),
-                             [wire.FirstAuthorization(assignment, claim)])
+                             [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
             key = fixture.server.current_assignments[older.episode]
             fixture.proc.kill(wire.Owner(older.owner.pid, older.owner.start_time))
             fixture.clock.advance(1)

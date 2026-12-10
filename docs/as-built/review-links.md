@@ -1255,8 +1255,11 @@ The route ends with **bob assigns it** when bob is the producer.
 The route has no sentence below it.
 A Bug or Enhancement shows **Mockup** below the route, with **Mockup first** selected and **No mockup**.
 With **Mockup first**, the hint says **You get a picture on the Mockups page before any build.**
-The filed words end with the mockup choice, so the List record and the producer and owner notices carry it.
-`/new_item` files **Mockup first** for a Bug or Enhancement unless nate's words say "no mockup".
+The window files for nate and adds the mockup choice to the filed words and notices.
+`/new_item` adds **Mockup first** to nate's Bug or Enhancement unless his words say "no mockup".
+The command records a staff requester's name on the List. It adds no **Mockup first** line for that requester.
+An agent session with no staff row must use an explicit nate relay to file for nate.
+The command checks the previous draft scope and the native session before it creates a draft under the fixed staff ID.
 The text box has room for at least three lines.
 When the window shows **Mockup**, the text box stays below it.
 In a short window, the body scrolls as one area.
@@ -2005,6 +2008,19 @@ Its focus, draft and text selection stay.
 The List measures the open row before and after an update or a save result, then scrolls by the difference.
 If the frozen top grows during refresh, a visible row moves below it after the picture tabs or the status line change.
 At a scroll limit, it adds space to keep the row in place.
+
+### The Studio item overlay on other pages
+
+A page outside the Studio shows one List item in the Studio item overlay (List 2626).
+`page_frame.STUDIO_CARD_HOST` adds the `studioCard` host to the page. The Builds page has it.
+- `studioCard.prepare()` loads the Studio in a hidden full-page frame. Call it when a list of items opens.
+- `studioCard.open(key, returnTo)` shows the item for the List key `<keeper>/L<number>`.
+- `studioCard.release()` removes the frame.
+In the frame, the Studio hides its page and shows only the item overlay (`data-list-card-only`).
+The hidden List table takes no layout, so the overlay opens without a style pass over the whole List.
+The item is editable exactly as in the Studio overlay, because it is the same code.
+Esc or Close closes the item, and focus goes back to `returnTo`.
+A page that has the host has no copy of the overlay markup, style or script.
 The List keeps the open row in place while another row changes height during an animation.
 It reserves space below the list before a row shrinks near the bottom.
 User scrolling ends the correction and removes the extra space.
@@ -2015,7 +2031,9 @@ If the row closes with an action result, the page notice keeps the result until 
 The footer gets fresh counts from the other pages on each refresh.
 The List discards a result if a newer snapshot has replaced its source.
 The open row's log scrolls in its own area.
-The log is folded under the buttons (List 1084). Select **Log N** to open or fold it.
+The log starts closed under the buttons (List 1084).
+Select **Log N** to open or close the log.
+Studio and Mockups share the fold in `scripts/review_links/page_frame.py`.
 The open log is at most `list_log_max_height_rem` tall, which each render reads.
 A refresh or a save that replaces the item keeps an open log open.
 A refresh, a save result, a sort or a filter change keeps the log's first visible entry at the same place.
@@ -2547,6 +2565,7 @@ The List replays the log in record order to find the previous value of each fiel
 Replay starts with the creation defaults for fields that Added omits, except the requester.
 If Added omits the requester, the first update that records it shows the value.
 New Added entries record the effective requester.
+Studio resolves a staff requester from the fixed staff ID in the List record.
 Replay applies linked delivery, Close, and Reopen before it compares later updates.
 An Updated entry shows its time, source, and the fields that changed.
 An Updated entry compares Evidence lines with the last Evidence value that a field change recorded.
@@ -3555,7 +3574,10 @@ A reply to the native question or a Studio follow-up changes the item from **Wor
 An **Answered** question item shows **Make it a work item ▾** after **Mark read**.
 The open question item shows the words of the question one time (List 1029, nate 2026-12-01).
 The question card shows the question, so the body omits a description with the same words.
-A latest status that repeats the question shows `Answered by <name>.` or nothing.
+A latest status that is empty or repeats the question shows `Answered by <name>.` or nothing.
+When the lead question card shows an answer, the item omits a written Latest status that only repeats it (List 1678).
+A status repeats the answer when each word it adds, except words such as "answer" or "specifies", is in the question or the answer.
+A status with new facts stays.
 The log omits each field whose value is the question or its start.
 The open item uses the row for the State box (List 1030).
 The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
@@ -3823,6 +3845,13 @@ The page also hides an image while the server recovers its verified delivery on 
 A failed or unconfirmed delivery returns the card.
 Only a confirmed failure shows the shared question failure line.
 When the owner answers the last open question, the card returns and the console shows a new update.
+The card shows the newest question and its answer, if available.
+An earlier unanswered question whose send failed stays above the fold with its failure line.
+Select **Earlier questions** to see the other earlier questions, oldest first.
+The button shows how many questions the fold contains.
+The fold starts closed.
+A refresh keeps the fold state.
+The button appears only when the fold contains at least one question.
 The first line names the answer: `From the user (via the Mockups page): ` and then `your image is approved.` or `your image is not approved. The feedback follows.`
 The Images command checks replies to questions before it takes the image write lock.
 The writer checks that the question is still open.
@@ -3848,9 +3877,14 @@ The question message also includes the title, the look-for points and the same c
 For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
-A private answer record outside the picture folder saves the words, delivery key and confirmed recipients.
-A retry uses the saved delivery key and sends only to recipients that have no confirmation.
-The live picture gets `feedback_at` after all recipients confirm the send.
+A private answer record outside the picture folder saves the words, delivery key and recipients whose messages the transport accepted.
+A retry uses the saved delivery key. It sends only to recipients whose messages the transport has yet to accept.
+An accepted pause hold completes the handoff for that recipient.
+A retry uses Send's saved acceptance result for the same delivery key.
+If Send cannot confirm acceptance, Mockups keeps the draft and returns HTTP 202.
+Mockups shows any wait that Send reports.
+The message system releases the original words with the resume continuation.
+The live picture gets `feedback_at` after the transport accepts the answer for every recipient.
 The page then hides the card unless a new question answer needs review.
 Delete creates the empty `removed_from_mockups` file in the picture folder while it holds `images/.review-link-images.lock`.
 The Mockups page and the waiting count skip records whose folders have this file.
@@ -3876,11 +3910,14 @@ Recovery closes unsent questions for removed pictures.
 An open card can still send an answer after deletion.
 The page shows only the fading Undo message, which names the recipients.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
-On reload, each pending answer for a removed picture shows its saved title and look-for points.
-It also shows the saved words, **Not sent yet**, and a **Retry** button.
+On reload, one card groups the saved attempts for a removed picture under one title and set of look-for points.
+Each attempt shows its saved words, **Not sent yet**, and a **Retry** button.
+The same card shows a different draft when the draft can still be sent.
+The card folds earlier questions when the picture record remains.
+An image link opens the picture on that card with its saved attempts and draft.
 Older records without a saved title show the picture id.
 The page also shows Retry if the picture folder remains after its record is removed.
-The retry card leaves the page when delivery is confirmed.
+When a send succeeds, the card keeps any other saved attempt and its Retry button.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
@@ -3895,17 +3932,16 @@ A server restart loses the receipts.
 The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
 Mockups and Review check the script version before the snapshot sequence so a rollback can reload the page.
 A reload restores the drafts, including drafts for removed pictures.
-A complete snapshot shows a draft for a removed picture in the read-only card if no retry remains.
-A read-only **Unsent feedback** card keeps the draft words available to copy.
-A refresh keeps keyboard focus on **Delete** if its draft card remains.
-**Delete** removes the draft from memory and session storage.
-The browser removes the card at once and sends no request.
-The card list keeps its column when no picture card is left, so a draft card for a removed picture keeps the full width.
+A complete snapshot restores an editable draft for a removed picture.
+The signed card reference supplies the picture owner and List item when the picture record disappears.
+When the picture or List record is missing, feedback goes to the owner without a List write.
+Feedback goes to the admin-console unit if the card has no known owner.
+The tab saves a failed draft's error with its words and shows both after a reload.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
 The buttons remain disabled until response handling and card removal finish.
 Other pictures can accept a request during this time.
-A confirmed send or Retry clears its matching draft if the draft has the same revision.
+A send or Retry clears the matching draft only when HTTP 200 confirms completion and the draft has the same revision.
 A refresh keeps each Retry error with its saved attempt.
 The linked answer stays in the List log if delivery fails or the owner deletes the image.
 A timeout shows **No answer in N s. The save can still finish.**

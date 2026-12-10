@@ -14,7 +14,13 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.lib.process_start import Started, process_start
-from scripts.production import checkpoint_gate, land_runs, merge_checkpoint, gate
+from scripts.production import checkpoint_gate, land_queue, land_runs, merge_checkpoint, merge_group_record, gate
+from scripts.production import test_merge_checkpoint_batch as group_tests
+from scripts.production.merge_checkpoint_test_support import configure_test_environment, invoke_checkpoint
+
+
+def setUpModule() -> None:
+    configure_test_environment()
 
 
 class LandRunTests(unittest.TestCase):
@@ -42,6 +48,26 @@ class LandRunTests(unittest.TestCase):
             self.assertEqual(land_runs.running_lands(), {"a" * 40: "shelled images-card", "b" * 9: ""})
         self.assertEqual(list(land_runs.lands_dir().iterdir()), [])
         self.assertEqual(land_runs.running_lands(), {})
+
+    def test_land_keeps_the_group_id_in_the_running_record_and_result(self) -> None:
+        group_id = "g-20261209T120000-aaaaaaaa"
+        first, second = "a" * 40, "b" * 40
+        path = land_runs.lands_dir() / f"{os.getpid()}.json"
+        with land_runs.landing([first, second], ["alpha 1", "beta 2"], group_id=group_id):
+            initial = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+            self.assertEqual(initial.get("group_id"), group_id)
+            land_runs.update_landing([second], ["beta 2"])
+            updated = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+            self.assertEqual(updated.get("group_id"), group_id)
+            self.assertEqual(land_runs.running_lands(), {second: "beta 2"})
+            land_runs.record_result(commit=second, production="sdlc", unit="beta", phase="2", landed=True,
+                                    group_id=group_id)
+
+        self.assertFalse(path.exists())
+        land_runs.record_result(commit=first, production="sdlc", unit="alpha", phase="1", landed=True)
+        results = land_runs.last_results()
+        self.assertEqual(results[second].get("group_id"), group_id)
+        self.assertFalse(results[first].get("group_id"))
 
     def test_merge_checkpoint_holds_the_record_while_a_batch_lands(self) -> None:
         seen: list[dict[str, str]] = []
@@ -113,6 +139,72 @@ class LandRunTests(unittest.TestCase):
         self.assertEqual(sorted(land_runs.last_results()), ["2" * 40, "3" * 40, "4" * 40])
         self.assertIsNone(land_runs.result_for(land_runs.last_results(), "0" * 40))
         self.assertIsNone(land_runs.result_for(land_runs.last_results(), ""))
+
+    def test_a_result_without_a_time_does_not_replace_the_last_result(self) -> None:
+        commit = "a" * 40
+        land_runs.record_result(commit=commit, production="sdlc", unit="alpha", phase="1", landed=True)
+        with land_runs.results_path().open("a", encoding="utf-8") as stream:
+            _ = stream.write(json.dumps({"commit": commit, "landed": False}) + "\n")
+
+        result = land_runs.result_for(land_runs.last_results(), commit)
+        assert result is not None
+        self.assertTrue(result["landed"])
+
+    def test_a_standalone_result_does_not_inherit_a_matching_group(self) -> None:
+        commit, base = "a" * 40, "b" * 40
+        row = land_queue.BatchCommit("alpha", "1", commit)
+        member = merge_group_record.Member(row, f"alpha 1 {commit}", "L2467", "Change", "producer", commit)
+        group = merge_group_record.create((member,), merge_group_record.Pinned("main", "sdlc", "all", base, base))
+        _ = group.begin(merge_group_record.Step.GATING)
+
+        with land_runs.landing([commit], ["alpha 1"]):
+            land_runs.record_result(commit=commit, production="sdlc", unit="alpha", phase="1", landed=True)
+        self.assertNotIn("group_id", land_runs.last_results()[commit])
+
+
+class GroupLandWriterTests(group_tests.GroupBatchFixture):
+    def test_direct_batch_records_the_saved_group_and_resolved_commit(self) -> None:
+        alpha = self.row("alpha", 1)
+        self.queue_rows(alpha)
+        running: list[land_runs.LandRecord] = []
+
+        def gate_result(_: group_tests.GroupGateCall) -> tuple[int, str]:
+            running.extend(land_runs.running_land_records())
+            return self.red()
+
+        with self.gate(gate_result):
+            result = self.batch(alpha._replace(commit="origin/alpha-branch"), approve=False)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        record, = running
+        group = self.group()
+        self.assertEqual(record["commits"], [alpha.commit])
+        self.assertEqual(record.get("group_id"), group.group_id)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_runs.last_results()[alpha.commit].get("group_id"), group.group_id)
+
+    def test_run_group_records_the_claim_in_the_running_land_and_result(self) -> None:
+        alpha = self.row("alpha", 1)
+        self.queue_rows(alpha)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            claim = land_queue.claim_group()
+        assert claim is not None
+        running: list[land_runs.LandRecord] = []
+
+        def gate_result(_: group_tests.GroupGateCall) -> tuple[int, str]:
+            running.extend(land_runs.running_land_records())
+            return self.red()
+
+        def run_group() -> int:
+            return land_queue.main(["run-group", claim.group_id])
+
+        with self.gate(gate_result), patch.object(merge_checkpoint, "main", run_group):
+            result = invoke_checkpoint([], self.env, self.checkout, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        record, = running
+        self.assertEqual(record["commits"], [alpha.commit])
+        self.assertEqual(record.get("group_id"), claim.group_id)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_runs.last_results()[alpha.commit].get("group_id"), claim.group_id)
 
 
 if __name__ == "__main__":

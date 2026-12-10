@@ -1410,7 +1410,10 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                         if fields.get('state') == [investigation.InvestigationState.READ]:
                             continue
                     record = investigation.read_review_record(path)
-                    if record.owner != identity or investigation_type(record) not in kinds:
+                    if (record.owner != identity or investigation_type(record) not in kinds
+                            or record.review_presence is investigation.InvestigationReviewPresence.REMOVED
+                            and not (isinstance(selection, ExactReviewRecord)
+                                     and isinstance(record.list_destination, investigation.ListDestination))):
                         continue
                     if owner_options is not None:
                         for owner in (record.source_owner, owner_for(identity, members)):
@@ -1962,7 +1965,8 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
         if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', identity) and name == Path(name).name:
             store = record_store.RecordKind(kind)
             if store is record_store.RecordKind.QUESTION and update_registration.is_refusal_question_file(name):
-                record = update_registration.read_filed_staff_question(owner, name, members)
+                record = update_registration.read_filed_staff_question(owner, name, members,
+                                                                      use_default_on_folder_error=True)
                 if isinstance(record, update_registration.QuestionRecord) and question_record_key(record) == key:
                     return question_item(record, members, zone=zone)
             member = members.by_id(owner)
