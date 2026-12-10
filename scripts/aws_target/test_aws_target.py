@@ -13,8 +13,11 @@ import json
 import os
 from pathlib import Path
 import re
+from shutil import copy2
 import subprocess
 import sys
+from threading import Event
+import time
 from types import SimpleNamespace
 from typing import cast, override
 import unittest
@@ -23,6 +26,7 @@ from unittest import mock
 from scripts.alerts import active, switch
 from scripts.aws_target import aws_target, aws_trial, deploy, key_refusal, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
+from scripts.aws_target.controller_lock import LEDGER_MIGRATION_PENDING, LedgerWriterFenced, ledger_writer
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
@@ -154,14 +158,169 @@ class LedgerMigrationTests(CostFixture):
             self.assertEqual(ledger.mapping(ledger.mapping(abandoned['admission'])['ordinary'])[version], 'allowed')
         self.assertEqual(book.path.read_bytes(), previous)
 
-    def test_apply_refuses_before_it_reads_the_ledger(self) -> None:
-        with (mock.patch.object(sys, 'argv', ['aws_target.py', 'migrate-ledger', '--apply']),
-              mock.patch.object(ledger.CostLedger, 'gate_start_migration_report') as report,
-              redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as refusal):
-            _ = aws_target.main()
-        self.assertEqual(refusal.exception.code, 2)
-        self.assertIn('part 2b', errors.getvalue())
-        report.assert_not_called()
+    def apply_fixture(self) -> tuple[ledger.CostLedger, int]:
+        now = instant('2026-01-15T12:00:00+00:00')
+        self.text_setting('accounting_zone', 'UTC')
+        book = ledger.CostLedger(self.state)
+        book.observe(ledger.InstanceObservation(now - 1, 'terminated', 'fixture'))
+        book.record_inventory(ledger.ResourceInventory(
+            now - 1, (ledger.PricedResource('fixture-fixed', Decimal(0)),), 'fixture'))
+        installed = self.root / '.claude/scripts/aws_target'
+        installed.mkdir(parents=True)
+        for name in ('aws_target', 'aws_trial', 'cloud_gate', 'controller_lock', 'deploy', 'gate_dispatch',
+                     'gpu_size_trial', 'ledger', 'measurement', 'teardown'):
+            _ = copy2(Path(__file__).with_name(name + '.py'), installed)
+        return book, now
+
+    def test_apply_refuses_an_old_installed_writer_before_fencing(self) -> None:
+        book, now = self.apply_fixture()
+        old = self.root / '.claude/scripts/aws_target/measurement.py'
+        _ = old.write_text('LEDGER_WRITER_PROTOCOL = 2\n')
+        before = book.path.read_bytes()
+        with redirect_stderr(StringIO()) as errors:
+            self.assertEqual(aws_target.report_ledger_migration(self.state, self.settings, now, apply=True), 1)
+        self.assertIn(str(old), errors.getvalue())
+        self.assertEqual(book.path.read_bytes(), before)
+        self.assertFalse((self.state / LEDGER_MIGRATION_PENDING).exists())
+
+    def test_apply_verifies_restore_and_publishes_history_before_json(self) -> None:
+        book, now = self.apply_fixture()
+        ledger.write_spot_prices(self.state, ())
+        reading = ledger.ChargeRead('2026-01-14', now, now - 129600, now - 43200, Decimal(0), Decimal(0), Decimal(0))
+        charges = self.state / 'charges'
+        charges.mkdir()
+        _ = (charges / '2026-01-14.json').write_text(json.dumps(ledger.charge_record(reading)))
+        expected = book.read_snapshot()
+        before = book.path.read_bytes()
+        published: list[str] = []
+        rename = os.replace
+
+        def record_publication(source: str | Path, target: str | Path) -> None:
+            path = Path(target)
+            if path in (book.path, self.state / ledger.GATE_BOOKING_HISTORY_NAME):
+                self.assertEqual(book.path.read_bytes(), before)
+                self.assertTrue((self.state / LEDGER_MIGRATION_PENDING).is_file())
+                published.append(path.name)
+            rename(source, target)
+
+        args = ['aws_target.py', 'migrate-ledger', '--apply', '--directory', str(self.state), '--settings', str(self.settings)]
+        with (mock.patch.object(sys, 'argv', args), mock.patch.object(time, 'time', return_value=now),
+              mock.patch.object(os, 'replace', side_effect=record_publication),
+              mock.patch.object(subprocess, 'run', side_effect=AssertionError('No external command')),
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(aws_target.main(), 0)
+        report = ledger.mapping(cast(object, json.loads(output.getvalue())))
+        self.assertEqual(report['installed_writers_without_version_3'], {})
+        self.assertEqual(published, [ledger.GATE_BOOKING_HISTORY_NAME, book.path.name])
+        self.assertEqual(book.read_snapshot(), expected)
+        backup = Path(ledger.text(report, 'backup'))
+        self.assertEqual((backup / 'source' / book.path.name).read_bytes(), before)
+        hashes = ledger.mapping(cast(object, json.loads((backup / 'checksums.json').read_text())))
+        self.assertIn('source/spot-prices.json', hashes)
+        self.assertIn('source/charges/2026-01-14.json', hashes)
+        self.assertIn('account.conf', hashes)
+        self.assertFalse((self.state / LEDGER_MIGRATION_PENDING).exists())
+
+    def test_apply_failures_before_json_keep_version_two(self) -> None:
+        book, now = self.apply_fixture()
+        before = book.path.read_bytes()
+        rename = os.replace
+        sync = atomic_file.sync_folder
+        compare = ledger.CostLedger._compare_migration_copy  # pyright: ignore[reportPrivateUsage]
+        checksums = ledger.CostLedger._migration_checksums  # pyright: ignore[reportPrivateUsage]
+
+        for failure in ('restore', 'comparison', 'inputs', 'history replace', 'history sync', 'json replace'):
+            with self.subTest(failure=failure):
+                history = self.state / ledger.GATE_BOOKING_HISTORY_NAME
+                history.unlink(missing_ok=True)
+
+                def fail_replace(source: str | Path, target: str | Path) -> None:
+                    path = Path(target)
+                    if (failure == 'history replace' and path == history
+                            or failure == 'json replace' and path == book.path):
+                        raise OSError('fixture publication failure')
+                    rename(source, target)
+
+                def fail_sync(path: Path) -> None:
+                    if failure == 'history sync' and path == self.state and history.exists():
+                        raise OSError('fixture history sync failure')
+                    sync(path)
+
+                def compare_copy(source: ledger.CostLedger, copy: ledger.CostLedger, policy: Path,
+                                 gate_settings: conf.ConfigRead, at: int, *,
+                                 writers_drained: bool = False) -> tuple[dict[str, object], bool]:
+                    report, matches = compare(source, copy, policy, gate_settings, at, writers_drained=writers_drained)
+                    if failure == 'inputs':
+                        self.costs({'monthly_limit_usd': '500'})
+                    return report, matches and failure != 'comparison'
+
+                def verify_backup(root: Path, *, durable: bool = False) -> dict[str, str]:
+                    if failure == 'restore' and root.name == 'restored':
+                        return {}
+                    return checksums(root, durable=durable)
+
+                with (mock.patch.object(os, 'replace', side_effect=fail_replace),
+                      mock.patch.object(ledger, 'sync_folder', side_effect=fail_sync),
+                      mock.patch.object(ledger.CostLedger, '_compare_migration_copy', compare_copy),
+                      mock.patch.object(ledger.CostLedger, '_migration_checksums', staticmethod(verify_backup)),
+                      redirect_stderr(StringIO())):
+                    self.assertEqual(aws_target.report_ledger_migration(self.state, self.settings, now, apply=True), 1)
+                self.assertEqual(book.path.read_bytes(), before)
+                self.assertFalse(book.requires_gate_history())
+                self.assertFalse((self.state / LEDGER_MIGRATION_PENDING).exists())
+
+    def test_apply_refuses_a_busy_legacy_controller(self) -> None:
+        book, now = self.apply_fixture()
+        before = book.path.read_bytes()
+        (self.state / 'up').mkdir()
+        with exclusive(self.state / 'up' / 'controller.lock'), redirect_stderr(StringIO()) as errors:
+            self.assertEqual(aws_target.report_ledger_migration(self.state, self.settings, now, apply=True), 1)
+        self.assertIn('older writer', errors.getvalue())
+        self.assertEqual(book.path.read_bytes(), before)
+        self.assertFalse((self.state / LEDGER_MIGRATION_PENDING).exists())
+
+    def test_apply_keeps_writers_fenced_after_json_sync_fails(self) -> None:
+        book, now = self.apply_fixture()
+        sync = atomic_file.sync_folder
+
+        def fail_sync(path: Path) -> None:
+            if path == self.state and book.requires_gate_history():
+                raise OSError('fixture JSON sync failure')
+            sync(path)
+
+        with mock.patch.object(ledger, 'sync_folder', side_effect=fail_sync), redirect_stderr(StringIO()):
+            self.assertEqual(aws_target.report_ledger_migration(self.state, self.settings, now, apply=True), 1)
+        self.assertTrue(book.requires_gate_history())
+        with self.assertRaises(LedgerWriterFenced):
+            book.observe(ledger.InstanceObservation(now, 'stopped', 'fixture'))
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(aws_target.report_ledger_migration(self.state, self.settings, now, apply=True), 0)
+        self.assertIn('"recovered": true', output.getvalue())
+        book.observe(ledger.InstanceObservation(now, 'stopped', 'fixture'))
+
+    def test_apply_fences_new_writers_and_drains_active_writers(self) -> None:
+        book, now = self.apply_fixture()
+        fenced = Event()
+        write = atomic_file.write_text_atomic
+
+        def publish_fence(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            write(path, text, new_file_mode=new_file_mode)
+            if path == self.state / LEDGER_MIGRATION_PENDING:
+                fenced.set()
+
+        observation = ledger.InstanceObservation(now, 'stopped', 'fixture')
+        with (ThreadPoolExecutor(max_workers=2) as pool, redirect_stdout(StringIO()),
+              mock.patch('scripts.aws_target.controller_lock.write_text_atomic', side_effect=publish_fence)):
+            with ledger_writer(self.state):
+                migration = pool.submit(aws_target.report_ledger_migration, self.state, self.settings, now, apply=True)
+                self.assertTrue(fenced.wait(TEST_HANG_GUARD_SECS))
+                denied = pool.submit(book.observe, observation)
+                with self.assertRaises(LedgerWriterFenced):
+                    denied.result(TEST_HANG_GUARD_SECS)
+                self.assertFalse(migration.done())
+                book.observe(observation)
+            self.assertEqual(migration.result(TEST_HANG_GUARD_SECS), 0)
+        self.assertIn(observation, book.read_snapshot().observations)
 
 
 class ConfigNumberReaderTests(unittest.TestCase):

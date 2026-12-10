@@ -45,7 +45,8 @@ from scripts.aws_target.config import (
 )
 from scripts.production import duty_alert
 from scripts.build_targets.target_config import build_targets_state_root
-from scripts.aws_target.controller_lock import ledger_writer
+from scripts.aws_target.controller_lock import (LEDGER_MIGRATION_PENDING, ledger_migration_fence, ledger_writer,
+                                                release_ledger_migration_fence)
 
 InstanceState = Literal["pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"]
 SpendingPurpose = Literal["deployment", "start", "admission"]
@@ -3982,41 +3983,163 @@ class CostLedger:
     def gate_start_migration_report(self, settings_path: Path, gate_settings: conf.ConfigRead,
                                     now: int) -> tuple[dict[str, object], bool]:
         """Compare a scratch copy and its migrated ledger at the same spending time."""
+        with self._migration_scratch() as root:
+            inputs = self.gate_start_inputs(settings_path)
+            copy, policy = self._copy_migration_inputs(root, settings_path, inputs)
+            return self._compare_migration_copy(copy, policy, gate_settings, now)
+
+    @contextmanager
+    def _migration_scratch(self) -> Generator[Path]:
         # Avoid gettempdir(), which can test the directory by writing a file.
         parent = Path(os.environ.get('TMPDIR') or '/tmp').resolve()
         root = parent / f'ledger-dry-run-{uuid4().hex}'
         self._check_migration_target(self.directory, root)
-        inputs = self.gate_start_inputs(settings_path)
         root.mkdir(mode=0o700)
         try:
-            copy = CostLedger(root / 'source')
-            copy.directory.mkdir()
-            policy = root / settings_path.name
-            _ = copy2(settings_path, policy)
-            for path, version in inputs.publication:
-                if not path.is_relative_to(self.directory) or isinstance(version, _SpendingFileMissing):
-                    continue
-                target = copy.directory / path.relative_to(self.directory)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if path.is_dir():
-                    _ = copytree(path, target)
-                else:
-                    _ = copy2(path, target)
-            legacy = copy._read()
-            now = _gate_start_time(now, legacy.gate_reservations)
-            if self.reconcile_gpu_closure_copies(legacy, now):
-                copy._save(legacy)
-            if self.gate_start_inputs(settings_path) != inputs:
-                raise SpendingInputsChanged('Cost files changed during the migration copy')
-            with ExitStack() as locks:
-                if any(isinstance(row.state, GpuClosureCopyPending) for row in legacy.gpu_closure_copies):
-                    # Preserve the source lock observations for both comparisons.
-                    controller = copy._gpu_upload_directory / 'controller.lock'
-                    controller.parent.mkdir(parents=True)
-                    _ = locks.enter_context(exclusive(controller))
-                return copy._compare_gate_start_migration(root / 'version-3', policy, gate_settings, legacy, now)
+            yield root
         finally:
             rmtree(root)
+
+    def _copy_migration_inputs(self, root: Path, settings_path: Path,
+                               inputs: _GateStartInputs) -> tuple[CostLedger, Path]:
+        copy = CostLedger(root / 'source')
+        copy.directory.mkdir()
+        policy = root / 'account.conf'
+        _ = copy2(settings_path, policy)
+        for number, (path, version) in enumerate(inputs.publication):
+            if path == settings_path or isinstance(version, _SpendingFileMissing):
+                continue
+            target = (copy.directory / path.relative_to(self.directory) if path.is_relative_to(self.directory)
+                      else root / f'pricing-{number}-{path.name}')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_dir():
+                _ = copytree(path, target)
+            else:
+                _ = copy2(path, target)
+        if self.gate_start_inputs(settings_path) != inputs:
+            raise SpendingInputsChanged('Cost files changed during the migration copy')
+        return copy, policy
+
+    def _compare_migration_copy(self, copy: CostLedger, policy: Path, gate_settings: conf.ConfigRead,
+                               now: int, *, writers_drained: bool = False) -> tuple[dict[str, object], bool]:
+        legacy = copy._read()
+        now = _gate_start_time(now, legacy.gate_reservations)
+        locks_book = copy if writers_drained else self
+        if locks_book.reconcile_gpu_closure_copies(legacy, now):
+            copy._save(legacy)
+        with ExitStack() as locks:
+            if any(isinstance(row.state, GpuClosureCopyPending) for row in legacy.gpu_closure_copies):
+                # Preserve the source lock observations for both comparisons.
+                controller = copy._gpu_upload_directory / 'controller.lock'
+                controller.parent.mkdir(parents=True)
+                _ = locks.enter_context(exclusive(controller))
+            return copy._compare_gate_start_migration(copy.directory.with_name('version-3'), policy, gate_settings,
+                                                       legacy, now)
+
+    @staticmethod
+    def _migration_checksums(root: Path, *, durable: bool = False) -> dict[str, str]:
+        checksums: dict[str, str] = {}
+        directories = [root]
+        for path in sorted(root.rglob('*')):
+            if path.is_dir():
+                directories.append(path)
+            elif path != root / 'checksums.json':
+                with path.open('rb') as file:
+                    checksums[str(path.relative_to(root))] = sha256(file.read()).hexdigest()
+                    if durable:
+                        os.fsync(file.fileno())
+        if durable:
+            for path in reversed(directories):
+                sync_folder(path)
+        return checksums
+
+    def apply_gate_start_migration(self, settings_path: Path, gate_settings: conf.ConfigRead,
+                                   now: int, *, verify_writers: Callable[[], None]) -> dict[str, object]:
+        """Make a verified backup and publish history before the compact ledger."""
+        verify_writers()
+        if self.requires_gate_history() and not (self.directory / LEDGER_MIGRATION_PENDING).exists():
+            raise LedgerUnavailable('the AWS ledger already uses version 3')
+        with self._migration_scratch() as root, ledger_migration_fence(self.directory) as pending:
+            try:
+                verify_writers()
+                if self.requires_gate_history():
+                    _ = self.read_snapshot()
+                    sync_folder(self.directory)
+                    report: dict[str, object] = {'version': _GATE_START_VERSION, 'recovered': True}
+                else:
+                    with self._drained_legacy_locks():
+                        report = self._apply_migration_copy(root, settings_path, gate_settings, now, verify_writers)
+            except BaseException:
+                # Keep the fence when the replacement is visible or the version is uncertain.
+                with suppress(OSError, ValueError):
+                    if not self.requires_gate_history():
+                        release_ledger_migration_fence(pending)
+                raise
+            release_ledger_migration_fence(pending)
+            return report
+
+    @contextmanager
+    def _drained_legacy_locks(self) -> Generator[None]:
+        """Refuse the switch while a pre-protocol worker can still write."""
+        with ExitStack() as locks:
+            for relative in ('gate-up/controller.lock', 'up/controller.lock', 'gpu-size-trial/controller.lock',
+                             'gpu-size-trial/uploads/controller.lock', 'cost-notice.lock'):
+                path = self.directory / relative
+                if path.is_file() and locks.enter_context(exclusive(path, wait=False)) is LockResult.BUSY:
+                    raise LedgerUnavailable(f'An older writer holds {relative}')
+            for reservation in self.read_open_gate_evidence().gate_reservations:
+                if isinstance(owner := reservation.owner, GateWorkerOwner):
+                    current = process_start.process_start(owner.pid)
+                    if (isinstance(current, process_start.Unreadable)
+                            or isinstance(current, process_start.Started) and current.start == owner.start):
+                        raise LedgerUnavailable(f'An older gate worker can still write {reservation.attempt}')
+            yield
+
+    def _apply_migration_copy(self, root: Path, settings_path: Path, gate_settings: conf.ConfigRead,
+                              now: int, verify_writers: Callable[[], None]) -> dict[str, object]:
+        inputs = self.gate_start_inputs(settings_path)
+        backup = self.directory / f'ledger-migration-backup-{uuid4().hex}'
+        backup.mkdir(mode=0o700)
+        _ = self._copy_migration_inputs(backup, settings_path, inputs)
+        checksums = self._migration_checksums(backup, durable=True)
+        write_text_atomic(backup / 'checksums.json', json.dumps(checksums, sort_keys=True) + '\n', new_file_mode=0o600)
+        sync_folder(self.directory)
+        restored = root / 'restored'
+        _ = copytree(backup, restored)
+        manifest = mapping(cast(object, json.loads((restored / 'checksums.json').read_text())))
+        if manifest != checksums or self._migration_checksums(restored) != checksums:
+            raise LedgerUnavailable('the ledger backup failed restore verification')
+        copy = CostLedger(restored / 'source')
+        report, matches = self._compare_migration_copy(copy, restored / 'account.conf', gate_settings, now,
+                                                        writers_drained=True)
+        if not matches:
+            raise LedgerUnavailable('the restored ledger did not match the version 3 comparison')
+        self._publish_migration(copy, settings_path, inputs, verify_writers)
+        return {**report, 'version': _GATE_START_VERSION, 'backup': str(backup)}
+
+    def _publish_migration(self, copy: CostLedger, settings_path: Path, inputs: _GateStartInputs,
+                           verify_writers: Callable[[], None]) -> None:
+        record = copy.read_open_gate_evidence().gate_start_record
+        if record is None:
+            raise LedgerUnavailable('the migration has no compact ledger record')
+        document = replace(record, spending_inputs=inputs.spending_revision).encode()
+        history = self.directory / GATE_BOOKING_HISTORY_NAME
+        history_bytes = (copy.directory / GATE_BOOKING_HISTORY_NAME).read_bytes()
+        if self.gate_start_inputs(settings_path) != inputs:
+            raise SpendingInputsChanged('Cost files changed before ledger migration')
+        mode = stat.S_IMODE(self.path.stat().st_mode)
+        with (atomic_file.prepared_replacement(history, history_bytes, mode=0o600) as sqlite,
+              atomic_file.prepared_replacement(self.path, json.dumps(document) + '\n', mode=mode) as compact,
+              self._gate_start_publication_locks('until available')):
+            if not _spending_versions_match(inputs.publication):
+                raise SpendingInputsChanged('Cost files changed before ledger migration')
+            os.replace(sqlite, history)
+            sync_folder(self.directory)
+            verify_writers()
+            if not _spending_versions_match(inputs.publication):
+                raise SpendingInputsChanged('Cost files changed before ledger migration')
+            os.replace(compact, self.path)
+            sync_folder(self.directory)
 
     def _compare_gate_start_migration(self, staging: Path, settings_path: Path, gate_settings: conf.ConfigRead,
                                       legacy: LedgerEvidence, now: int) -> tuple[dict[str, object], bool]:

@@ -747,7 +747,18 @@ Confirmed termination retries use the same termination evidence.
 It checks the source locks to settle abandoned GPU copies in the comparison.
 It releases the reserve for an abandoned copy with no parts at risk.
 It reports the exact spending totals, admission decisions, and installed writers that need version 3 support.
-`--apply` requires part 2b.
+Version 3 account writes save an immutable revision in SQLite.
+The JSON record selects the current revision and marks spending totals stale after an account change.
+The writer checks the spending inputs before it replaces JSON.
+An archive allowance update uses the booking number and preserves the confirmed end facts.
+Install the version 3 writers and stop any processes that loaded older writer code before using `--apply`.
+The migration fences new writers and drains writers that hold the shared account lock.
+It saves a checksummed backup of version 2 and the inputs used to price it.
+It restores that backup into scratch space and runs the same comparison as the dry run.
+It publishes and syncs SQLite before it replaces `cost-ledger.json`.
+The JSON replacement selects version 3.
+If the final sync fails, the fence stays until a later apply verifies the published pair.
+Keep the verified version 2 backup for recovery.
 An older request uses the record's spending time if that time is later.
 The start record stores the closed charges for trials with open bookings.
 The worker uses that subtotal while the spending inputs match.
