@@ -12,14 +12,17 @@ from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 from typing import override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_hang_guard import LauncherHangGuard
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.production import land_queue, merge_bisect, merge_checkpoint, merge_group_record, staff, the_list, unit_phases
+from scripts.production import (
+    land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, production_doc, staff, the_list, unit_phases,
+)
 from scripts.production.land_queue import BlockingCause, ListDestination
 from scripts.production.merge_checkpoint_test_support import STARTED, TRIAL
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
@@ -41,6 +44,7 @@ class LandQueueTests(unittest.TestCase):
             "GATE_STATE_DIR": str(self.root),
             "SHOWRUNNER_STATE_DIR": str(self.root / "list-state"),
         }))
+        _ = self.enterContext(patch.object(merge_checkpoint, "validate_queued_checkpoint"))
 
     def run_line(self, *argv: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -72,7 +76,7 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(self.run_line("add", label, "--commit", commit, *options), (0, "", ""))
         self._approve(label, commit)
 
-    def test_the_runner_takes_each_item_once_in_line_order(self) -> None:
+    def test_the_line_keeps_old_rows_in_order_until_migration_or_removal(self) -> None:
         self.assertIsInstance(land_queue.places(), land_queue.NoLine)
         first = self.batch("first", "unit-board land-line " + "a" * 40 + " --started __STARTED__", "",
                            "phases 5 " + "b" * 40 + " --shrink")
@@ -80,9 +84,10 @@ class LandQueueTests(unittest.TestCase):
         self._add_approved_legacy("builds batch590", "c" * 40)
         self._add_approved_legacy("sdlc urgent", "d" * 9, "--first")
         self.assertEqual(self.run_line("add", "sdlc middle", "--commit", "e" * 40, "--before", "builds batch590")[0], 0)
-        self.assertEqual(self.run_line("list")[1],
-                         "1. sdlc urgent: ddddddddd\n2. sdlc first: unit-board land-line aaaaaaaaa, phases 5 bbbbbbbbb\n"
-                         + "3. sdlc middle: eeeeeeeee\n4. builds batch590: ccccccccc\n")
+        legacy = " (old row: no invocation, run migrate)\n"
+        expected = ("1. sdlc urgent: ddddddddd", "2. sdlc first: unit-board land-line aaaaaaaaa, phases 5 bbbbbbbbb",
+                    "3. sdlc middle: eeeeeeeee", "4. builds batch590: ccccccccc")
+        self.assertEqual(self.run_line("list")[1], legacy.join(expected) + legacy)
         places = land_queue.places()
         assert not isinstance(places, land_queue.NoLine)
         self.assertEqual(land_queue.place_of(places, "b" * 40), land_queue.Place(2, "sdlc first", "phases 5"))
@@ -91,26 +96,27 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(self.run_line("move", "builds batch590", "--first")[0], 0)
         self.assertEqual(self.run_line("remove", "sdlc middle")[0], 0)
         self.assertEqual(self.run_line("approve", "--label", "sdlc first", "--commit", "a" * 40, "--by", OTHER.id)[0], 1)
-        taken = [self.run_line("next")[1] for _ in range(3)]
-        self.assertEqual(taken, ["builds batch590\n", "sdlc urgent\n", ""])
-        self.assertEqual(list(self._rows()), ["sdlc first"])
-        self.assertEqual(self.run_line("remove", "sdlc first"), (0, "", ""))
+        self.assertEqual(self.run_line("next"), (0, "", ""))
+        self.assertEqual(list(self._rows()), ["builds batch590", "sdlc urgent", "sdlc first"])
+        for label in self._rows():
+            self.assertEqual(self.run_line("remove", label), (0, "", ""))
         self.assertEqual(self.run_line("list")[1], "the land line is empty\n")
         self.assertEqual(land_queue.places(), {})
 
-    def test_next_prints_the_batch_path_stored_for_the_label(self) -> None:
+    def test_old_batch_row_stores_its_absolute_batch_path(self) -> None:
         batch = self.batch("setupwait2", "aws hana-setup-wait " + "a" * 40)
         self.assertEqual(self.run_line("add", "builds setupwait3", "--batch", os.path.relpath(batch)), (0, "", ""))
-        self._approve("builds setupwait3", "a" * 40)
-        self.assertEqual(self.run_line("next"), (0, f"builds setupwait3 {Path(batch).resolve()}\n", ""))
+        self.assertEqual(self._rows()["builds setupwait3"]["batch"], str(Path(batch).resolve()))
 
-    def test_next_prints_only_the_label_for_an_item_with_only_commits(self) -> None:
-        self._add_approved_legacy("builds hashes", "a" * 40)
-        self.assertEqual(self.run_line("next"), (0, "builds hashes\n", ""))
+    def test_next_keeps_a_legacy_row_with_only_commits(self) -> None:
+        label = "builds hashes"
+        self._add_approved_legacy(label, "a" * 40)
+        self.assertEqual(self.run_line("next"), (0, "", ""))
+        self.assertIn(label, self._rows())
 
-    def test_old_batch_row_waits_for_approval_before_next(self) -> None:
+    def test_next_keeps_the_approved_legacy_row_for_migration_and_claim(self) -> None:
         label, commit = "builds legacy", "a" * 40
-        batch = self.batch("legacy", f"builds legacy {commit}")
+        batch = self.batch("legacy", self._invocation(label, commit, "L1"))
         with land_queue.edited() as rows:
             rows.append({"label": label, "batch": batch, "commits": [], "added": ""})
 
@@ -119,8 +125,16 @@ class LandQueueTests(unittest.TestCase):
         self.assertIn(label, self._rows())
         self._approve(label, commit)
 
-        self.assertEqual(self.run_line("next"), (0, f"{label} {batch}\n", ""))
-        self.assertEqual(self._rows(), {})
+        self.assertEqual(self.run_line("next"), (0, "", ""))
+        self.assertEqual(self._rows()[label]["batch"], batch)
+        self.assertEqual(self.run_line("migrate", "--label", label, "--destination", "example",
+                                       "--branch", "production", "--policy", "full"), (0, "", ""))
+        self.assertEqual(self.run_line("next"), (0, "", ""))
+        self._approve(label, commit)
+        status, output, error = self.run_line("next")
+        self.assertEqual((status, error), (0, ""))
+        group = merge_group_record.load(output.strip())
+        self.assertEqual(self._rows()[label].get("claimed_by"), group.group_id)
 
     def test_next_keeps_a_legacy_batch_with_an_unapproved_commit_after_started(self) -> None:
         label, approved, unapproved = "builds legacy", "a" * 40, "b" * 40
@@ -138,10 +152,10 @@ class LandQueueTests(unittest.TestCase):
         self._private_list()
         first = self._blocker("Main fails the first test")
         second = self._blocker("Main fails the second test")
-        self._add_approved_legacy("builds ordinary", "a" * 40)
-        self._add_approved_legacy("builds first", "b" * 40, "--item", first.id)
-        self._add_approved_legacy("builds second", "c" * 40, "--item", second.id)
-        self.assertEqual([land_queue.take_next() for _ in range(3)],
+        self._add_approved("builds ordinary", "a" * 40, item="L3")
+        self._add_approved("builds first", "b" * 40, item=first.id)
+        self._add_approved("builds second", "c" * 40, item=second.id)
+        self.assertEqual(self._claimed_labels(land_queue.take_next()),
                          ["builds first", "builds second", "builds ordinary"])
 
     def test_fix_for_a_former_keepers_item_goes_to_the_front(self) -> None:
@@ -152,19 +166,19 @@ class LandQueueTests(unittest.TestCase):
         former_folder.mkdir(parents=True)
         _ = (the_list.folder(OTHER.id) / f"{item.id}.md").rename(former_folder / f"{item.id}.md")
 
-        self._add_approved_legacy("builds ordinary", "a" * 40)
-        self._add_approved_legacy("builds fix", "b" * 40, "--item", item.id)
+        self._add_approved("builds ordinary", "a" * 40, item="L2")
+        self._add_approved("builds fix", "b" * 40, item=item.id)
         rows = land_queue.read_items()
         assert not isinstance(rows, land_queue.NoLine)
         self.assertEqual(rows[0].get("item"), f"{former}/{item.id}")
-        self.assertEqual(land_queue.take_next(), "builds fix")
+        self.assertEqual(self._claimed_labels(land_queue.take_next()), ["builds fix", "builds ordinary"])
 
     def test_next_releases_a_row_only_when_both_items_close(self) -> None:
         self._private_list()
         first = self._blocker("Main fails the first test")
         second = self._blocker("Main fails the second test")
         label = "builds held"
-        self._add_approved_legacy(label, "a" * 40)
+        self._add_approved(label, "a" * 40)
         land_queue.hold_rows([label], [ListDestination(OTHER.id, first.number)])
         land_queue.hold_rows([label], [ListDestination(OTHER.id, second.number)])
         _ = the_list.close(OTHER.id, first.id, "The first test passes.", source="test")
@@ -175,8 +189,7 @@ class LandQueueTests(unittest.TestCase):
         row, = rows
         self.assertEqual(row.get("held_on"), [f"{OTHER.id}/{first.id}", f"{OTHER.id}/{second.id}"])
         _ = the_list.close(OTHER.id, second.id, "The second test passes.", source="test")
-        self.assertEqual(self.run_line("next"), (0, f"{label}\n", ""))
-        self.assertEqual(land_queue.read_items(), [])
+        self.assertEqual(self._claimed_labels(land_queue.take_next()), [label])
 
     def test_a_closed_copy_does_not_release_a_row_held_on_the_open_item(self) -> None:
         self._private_list()
@@ -190,11 +203,11 @@ class LandQueueTests(unittest.TestCase):
         _ = original.write_bytes(open_contents)
 
         label = "builds held"
-        self._add_approved_legacy(label, "a" * 40)
+        self._add_approved(label, "a" * 40)
         land_queue.hold_rows([label], [ListDestination(OTHER.id, item.number)])
         self.assertEqual(self.run_line("next"), (0, "", ""))
         _ = the_list.close(OTHER.id, item.id, "The test passes.", source="test")
-        self.assertEqual(self.run_line("next"), (0, f"{label}\n", ""))
+        self.assertEqual(self._claimed_labels(land_queue.take_next()), [label])
 
     def test_an_unreadable_unrelated_item_does_not_stop_the_claim(self) -> None:
         self._private_list()
@@ -202,10 +215,10 @@ class LandQueueTests(unittest.TestCase):
         unrelated = self._blocker("Main fails another test")
         _ = (the_list.folder(OTHER.id) / f"{unrelated.id}.md").write_bytes(b"\xff")
 
-        self._add_approved_legacy("builds held", "a" * 40)
-        self._add_approved_legacy("builds ready", "b" * 40)
+        self._add_approved("builds held", "a" * 40)
+        self._add_approved("builds ready", "b" * 40)
         land_queue.hold_rows(["builds held"], [ListDestination(OTHER.id, item.number)])
-        self.assertEqual(self.run_line("next"), (0, "builds ready\n", ""))
+        self.assertEqual(self._claimed_labels(land_queue.take_next()), ["builds ready"])
         self.assertEqual(self.run_line("next"), (0, "", ""))
 
     def test_next_retries_filing_and_waits_for_the_item_to_close(self) -> None:
@@ -213,7 +226,7 @@ class LandQueueTests(unittest.TestCase):
         label = "builds held"
         module = "lib/test_gate.py"
         group_id, log = "group", self.root / "gate.log"
-        self._add_approved_legacy(label, "a" * 40)
+        self._add_approved(label, "a" * 40)
         with contextlib.redirect_stdout(io.StringIO()) as notice:
             land_queue.hold_filing_failure([label], module, "merge", cause=BlockingCause.MAIN_RED,
                                           group_id=group_id, log=log)
@@ -233,7 +246,7 @@ class LandQueueTests(unittest.TestCase):
         row, = rows
         self.assertEqual(row.get("held_on"), [f"{OTHER.id}/{item.id}"])
         _ = the_list.close(OTHER.id, item.id, "The test passes.", source="test")
-        self.assertEqual(land_queue.take_next(retry_filing=file), label)
+        self.assertEqual(self._claimed_labels(land_queue.take_next(retry_filing=file)), [label])
         closed, = the_list.records(OTHER.id, include_closed=True)
         self.assertEqual(closed.id, item.id)
 
@@ -243,7 +256,7 @@ class LandQueueTests(unittest.TestCase):
         module = "lib/test_gate.py"
         group_id, log = "group", self.root / "gate.log"
         for label, commit in zip((first, ready, last), "abc", strict=True):
-            self._add_approved_legacy(label, commit * 40)
+            self._add_approved(label, commit * 40)
         with contextlib.redirect_stdout(io.StringIO()):
             land_queue.hold_filing_failure([first, last], module, "merge", cause=BlockingCause.MAIN_RED,
                                           group_id=group_id, log=log)
@@ -255,15 +268,16 @@ class LandQueueTests(unittest.TestCase):
             item = self._blocker(f"Main fails {failed_module}")
             return land_queue.FiledBlockingItem(ListDestination(OTHER.id, item.number))
 
-        self.assertEqual(land_queue.take_next(retry_filing=file), ready)
+        ready_group = land_queue.take_next(retry_filing=file)
+        self.assertEqual(self._claimed_labels(ready_group), [ready])
+        self._finish_claim(ready_group)
         item, = the_list.records(OTHER.id)
         rows = land_queue.read_items()
         assert not isinstance(rows, land_queue.NoLine)
         self.assertEqual([(row["label"], row.get("held_on")) for row in rows],
                          [(first, [f"{OTHER.id}/{item.id}"]), (last, [f"{OTHER.id}/{item.id}"])])
         _ = the_list.close(OTHER.id, item.id, "The test passes.", source="test")
-        self.assertEqual(land_queue.take_next(retry_filing=file), first)
-        self.assertEqual(land_queue.take_next(retry_filing=file), last)
+        self.assertEqual(self._claimed_labels(land_queue.take_next(retry_filing=file)), [first, last])
         self.assertEqual(calls, [(module, log, group_id, BlockingCause.MAIN_RED)])
 
     def test_retry_keeps_holds_for_a_different_cause_of_the_same_module(self) -> None:
@@ -272,36 +286,40 @@ class LandQueueTests(unittest.TestCase):
         module = "select:lib/test_gate.py"
         first_log, second_log = self.root / "first.log", self.root / "second.log"
         for label, commit in zip((intermittent, ready, main_red), "abc", strict=True):
-            self._add_approved_legacy(label, commit * 40)
+            self._add_approved(label, commit * 40)
         with contextlib.redirect_stdout(io.StringIO()):
             land_queue.hold_filing_failure([intermittent], module, "merge", cause=BlockingCause.INTERMITTENT,
                                           group_id="first", log=first_log)
             land_queue.hold_filing_failure([main_red], module, "merge", cause=BlockingCause.MAIN_RED,
                                           group_id="second", log=second_log)
-        before = land_queue.read_items()
-        assert not isinstance(before, land_queue.NoLine)
 
         calls: list[tuple[str, Path, str, BlockingCause]] = []
+        records: dict[BlockingCause, the_list.ListItem] = {}
 
         def file(failed_module: str, saved_log: Path, saved_group: str, cause: BlockingCause) -> land_queue.FiledBlockingItem:
             calls.append((failed_module, saved_log, saved_group, cause))
             item = self._blocker(f"Test {failed_module} failed with cause {cause}")
+            records[cause] = item
             return land_queue.FiledBlockingItem(ListDestination(OTHER.id, item.number))
 
-        self.assertEqual(land_queue.take_next(retry_filing=file), ready)
-        first_item, = the_list.records(OTHER.id)
+        group_id = land_queue.take_next(retry_filing=file)
+        self.assertEqual(self._claimed_labels(group_id), [ready])
+        self._finish_claim(group_id)
+        first_item = records[BlockingCause.INTERMITTENT]
+        second_item = records[BlockingCause.MAIN_RED]
         rows = land_queue.read_items()
         assert not isinstance(rows, land_queue.NoLine)
         self.assertEqual([(row["label"], row.get("held_on")) for row in rows],
                          [(intermittent, [f"{OTHER.id}/{first_item.id}"]),
-                          (main_red, before[2].get("held_on"))])
+                          (main_red, [f"{OTHER.id}/{second_item.id}"])])
         _ = the_list.close(OTHER.id, first_item.id, "The intermittent failure is fixed.", source="test")
-        self.assertEqual(land_queue.take_next(), intermittent)
+        group_id = land_queue.take_next()
+        self.assertEqual(self._claimed_labels(group_id), [intermittent])
+        self._finish_claim(group_id)
         self.assertEqual(land_queue.take_next(retry_filing=file), "")
-        second_item, = the_list.records(OTHER.id)
         self.assertNotEqual(second_item.id, first_item.id)
         _ = the_list.close(OTHER.id, second_item.id, "The test on main passes.", source="test")
-        self.assertEqual(land_queue.take_next(retry_filing=file), main_red)
+        self.assertEqual(self._claimed_labels(land_queue.take_next(retry_filing=file)), [main_red])
         self.assertEqual(calls, [(module, first_log, "first", BlockingCause.INTERMITTENT),
                                  (module, second_log, "second", BlockingCause.MAIN_RED)])
 
@@ -344,17 +362,13 @@ class LandQueueTests(unittest.TestCase):
                 status, output, error = self.run_line("add", label, "--commit", "b" * 40)
                 self.assertEqual((status, output), (1, ""))
                 self.assertIn("two words separated by one space", error)
-        self.assertEqual(self.run_line("list")[1], "1. sdlc one: aaaaaaaaa\n")
+        self.assertEqual(self.run_line("list")[1], "1. sdlc one: aaaaaaaaa (old row: no invocation, run migrate)\n")
 
-    def test_next_keeps_an_item_with_invalid_fields_first(self) -> None:
+    def test_next_keeps_legacy_rows_with_invalid_fields(self) -> None:
         batch = self.batch("setupwait2", "aws hana-setup-wait " + "a" * 40)
         spaced_batch = self.batch("setup wait", "aws hana-setup-wait " + "a" * 40)
-        label_error = "two words separated by one space"
-        cases = (("builds", batch, label_error),
-                 ("builds setup wait", batch, label_error),
-                 ("", batch, label_error),
-                 ("builds setupwait3", spaced_batch, "must have no white space"))
-        for label, stored_batch, reason in cases:
+        cases = (("builds", batch), ("builds setup wait", batch), ("", batch), ("builds setupwait3", spaced_batch))
+        for label, stored_batch in cases:
             with self.subTest(label=label, batch=stored_batch):
                 with land_queue.edited() as items:
                     items[:] = [
@@ -364,9 +378,7 @@ class LandQueueTests(unittest.TestCase):
                          "approval": {"by": OTHER.id, "commit": "b" * 40, "time": STARTED}},
                     ]
                 before = land_queue.line_path().read_bytes()
-                status, output, error = self.run_line("next")
-                self.assertEqual((status, output), (1, ""))
-                self.assertIn(reason, error)
+                self.assertEqual(self.run_line("next"), (0, "", ""))
                 self.assertEqual(land_queue.line_path().read_bytes(), before)
 
     def test_carried_queue_work_names_its_recorded_production(self) -> None:
@@ -389,9 +401,9 @@ class LandQueueTests(unittest.TestCase):
     def test_an_unreadable_line_has_no_places(self) -> None:
         _ = land_queue.line_path().write_text("not json")
         self.assertEqual(land_queue.places(), {})
+        self.assertEqual(self.run_line("next")[0], 1)
         _ = land_queue.line_path().write_text('[{"batch": ""}]')
         self.assertEqual(land_queue.places(), {})
-        self.assertEqual(self.run_line("next")[0], 1)
 
     @staticmethod
     def _invocation(label: str, commit: str, item: str, *, bump: bool = False) -> str:
@@ -428,6 +440,17 @@ class LandQueueTests(unittest.TestCase):
         claim = land_queue.claim_group()
         assert claim is not None
         return merge_group_record.load(claim.group_id)
+
+    def _claimed_labels(self, group_id: str) -> list[str]:
+        return [member.title for member in merge_group_record.load(group_id).members]
+
+    def _finish_claim(self, group_id: str) -> None:
+        group = merge_group_record.load(group_id)
+        for member in group.members:
+            group = group.set_outcome(member.row, merge_bisect.Outcome.MERGED, published_tip="1" * 40,
+                                      completion_receipt="merged")
+        _ = group.close()
+        land_queue.release_group(group_id)
 
     def test_group_claims_five_compatible_rows_in_line_order(self) -> None:
         self._private_list()
@@ -514,6 +537,50 @@ class LandQueueTests(unittest.TestCase):
         self.assertIsNone(land_queue.claim_group())
         self._approve(label, commit)
         self.assertEqual(self._claim().members[0].row.commit, commit)
+
+    def test_add_records_the_producers_approval_for_its_commit(self) -> None:
+        self._private_list()
+        label, commit = "unit l1", "a" * 40
+
+        self.assertEqual(self.run_line("add", label, "--invocation", self._invocation(label, commit, "L1"),
+                                       "--destination", "example", "--branch", "production", "--policy", "full",
+                                       "--approved-by", OTHER.id), (0, "", ""))
+
+        approval = self._rows()[label].get("approval")
+        assert approval is not None
+        self.assertEqual((approval["by"], approval["commit"]), (OTHER.id, commit))
+        (member,) = self._claim().members
+        self.assertEqual((member.approved_by, member.approved_commit), (OTHER.id, commit))
+
+    def test_add_refuses_approval_without_one_commit_and_a_producer(self) -> None:
+        first, second = "a" * 40, "b" * 40
+        batch = self.batch("legacy", f"builds first {first}", f"builds second {second}")
+        for options in (("--batch", batch, "--approved-by", OTHER.id), ("--commit", first, "--approved-by", " ")):
+            with self.subTest(options=options):
+                status, output, error = self.run_line("add", "builds legacy", *options)
+                self.assertEqual((status, output), (1, ""))
+                self.assertTrue(error.startswith("land_queue: "))
+        self.assertIsInstance(land_queue.read_items(), land_queue.NoLine)
+
+    def test_list_shows_approval_waits_after_other_holds_close(self) -> None:
+        self._private_list()
+        label, commit = "unit l1", "a" * 40
+        item = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={"producer": OTHER.id})
+        self.assertEqual(self.run_line("add", *self._row_args(label, commit, item=item.id)), (0, "", ""))
+        self.assertEqual(self.run_line("add", "builds legacy", "--commit", "b" * 40), (0, "", ""))
+        blocker = self._blocker("A separate test fails on main")
+        land_queue.hold_rows([label], [ListDestination(OTHER.id, blocker.number)])
+        legacy = "2. builds legacy: bbbbbbbbb (old row: no invocation, run migrate)\n"
+        self.assertEqual(self.run_line("list"),
+                         (0, f"1. unit l1: aaaaaaaaa (held on {OTHER.id}/{blocker.id})\n" + legacy, ""))
+
+        _ = the_list.close(OTHER.id, blocker.id, "The test passes.", source="test")
+
+        self.assertEqual(self.run_line("list"),
+                         (0, f"1. unit l1: aaaaaaaaa (waits for approve by {OTHER.name})\n"
+                             + legacy, ""))
+        self._approve(label, commit)
+        self.assertEqual(self.run_line("list"), (0, "1. unit l1: aaaaaaaaa\n" + legacy, ""))
 
     def test_replacing_a_free_row_clears_its_approval(self) -> None:
         self._private_list()
@@ -698,6 +765,244 @@ class LandQueueTests(unittest.TestCase):
         assert recovered is not None
         self.assertEqual(recovered.batch.read_text(encoding="utf-8").splitlines(), [group.members[0].line])
         self.assertEqual(self._rows(), rows)
+
+    def _phase_five_group(self) -> merge_group_record.GroupRecord:
+        members = tuple(merge_group_record.Member(
+            land_queue.BatchCommit(unit, "l1", commit), self._invocation(f"{unit} l1", commit, "L1"),
+            "L1", unit, OTHER.id, commit,
+        ) for unit, commit in (("first", "a" * 40), ("second", "b" * 40)))
+        base, tip = "1" * 40, "2" * 40
+        pinned = merge_group_record.Pinned("production", "example", [], base, base)
+        group = merge_group_record.create(members, pinned, upstream_commit=base)
+        group = group.begin(merge_group_record.Step.GATING)
+        command = merge_bisect.CommandId(".", ("checkpoint-test",))
+        result = merge_bisect.GateResult(tip, tip, (command,), {command: merge_bisect.PASSED})
+        gate = merge_group_record.Evidence(group.subset_id, base, merge_bisect.Purpose.BISECT, result)
+        group = group.update(evidence=(gate,))
+        self.assertTrue(group.ledger)
+        group = group.set_outcome(members[0].row, merge_bisect.Outcome.SENT_BACK, completion_receipt="return-a")
+        batch = self.batch("shortened", members[1].line)
+        with land_queue.edited() as rows:
+            rows.append({"label": "example batch", "batch": batch, "commits": [], "added": STARTED})
+        return group
+
+    def test_phase_five_recovery_resumes_the_saved_ledger_and_receipts(self) -> None:
+        group = self._phase_five_group()
+        self.assertFalse(list(self.root.glob("groups/claims/*.txt")))
+        self.assertEqual(self.run_line("recover-group"), (0, f"{group.group_id}\n", ""))
+        claim = land_queue.recover_group()
+        assert claim is not None
+        self.assertEqual(claim.batch.read_text().splitlines(), [member.line for member in group.members])
+        claim.batch.unlink()
+        initialized = merge_checkpoint.git(self.root, "init", "--quiet")
+        self.assertEqual(initialized.returncode, 0, initialized.stderr)
+        production = Mock(checkout=self.root, merge_branch="production")
+        production.name = "example"
+        requests = tuple(Mock(production=production, commit=member.row.commit, phase=member.row.phase,
+                              unit=SimpleNamespace(name=member.row.unit)) for member in group.members)
+
+        def resume(batch: tuple[merge_checkpoint.MergeRequest, ...], *, group_id: str) -> int:
+            saved = merge_group_record.load(group_id)
+            self.assertEqual(saved, group)
+            self.assertEqual(tuple(request.commit for request in batch), tuple(member.row.commit for member in saved.members))
+            self.assertEqual(saved.members[0].completion_receipt, "return-a")
+            return 0
+
+        with (patch.object(merge_checkpoint, "batch_requests", return_value=requests) as read_batch,
+              patch.object(merge_checkpoint, "run_batch", side_effect=resume) as run_batch):
+            self.assertEqual(self.run_line("run-group", group.group_id), (0, "", ""))
+        read_batch.assert_called_once_with(claim.batch, "example", "")
+        run_batch.assert_called_once()
+        self.assertEqual(claim.batch.read_text().splitlines(), [member.line for member in group.members])
+        self.assertEqual(self._live_groups(), [group])
+
+    def test_stopping_a_group_resume_keeps_its_merged_result(self) -> None:
+        self._private_list()
+        self._add_approved("first l1", "a" * 40)
+        self._add_approved("second l1", "b" * 40)
+        base = "1" * 40
+        group = self._claim().begin(merge_group_record.Step.GATING, main_commit=base, base_commit=base)
+        first, second = (member.row for member in group.members)
+        _ = group.set_outcome(first, merge_bisect.Outcome.MERGED, published_tip=base,
+                              completion_receipt="merged")
+        land_runs.record_result(commit=first.commit, production="example", unit=first.unit, phase=first.phase,
+                                landed=True, group_id=group.group_id)
+        merged = land_runs.last_results()[first.commit]
+        self.assertEqual(self.run_line("recover-group"), (0, f"{group.group_id}\n", ""))
+        production = SimpleNamespace(name="example", checkout=self.root, merge_branch="production")
+        requests = tuple(Mock(production=production, commit=row.commit, phase=row.phase,
+                              unit=SimpleNamespace(name=row.unit)) for row in (first, second))
+
+        with (patch.object(merge_checkpoint, "batch_requests", return_value=requests),
+              patch.object(land_queue, "merge_lock", side_effect=merge_checkpoint.BatchStopped)):
+            status, _, error = self.run_line("run-group", group.group_id)
+
+        self.assertEqual((status, error), (1, ""))
+        results = land_runs.last_results()
+        self.assertEqual(results[first.commit], merged)
+        self.assertEqual(results[second.commit]["state"], "stopped")
+        self.assertEqual(results[second.commit].get("group_id"), group.group_id)
+
+    def test_stopping_a_group_resume_keeps_a_concurrent_merge_result(self) -> None:
+        self._private_list()
+        self._add_approved("first l1", "a" * 40)
+        self._add_approved("second l1", "b" * 40)
+        base = "1" * 40
+        group = self._claim().begin(merge_group_record.Step.GATING, main_commit=base, base_commit=base)
+        first, second = (member.row for member in group.members)
+        production = SimpleNamespace(name="example", checkout=self.root, merge_branch="production")
+        requests = tuple(Mock(production=production, commit=row.commit, phase=row.phase,
+                              unit=SimpleNamespace(name=row.unit)) for row in (first, second))
+        path = land_runs.results_path()
+        result_lock = path.with_name(path.name + ".lock")
+        exclusive = file_lock.exclusive
+        saved_result: land_runs.LandResult | None = None
+        saved = False
+
+        @contextlib.contextmanager
+        def merge_before_stop_write(path: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
+            nonlocal saved, saved_result
+            if path == result_lock and not saved:
+                saved = True
+                land_runs.record_result(commit=first.commit, production="example", unit=first.unit, phase=first.phase,
+                                        landed=True, group_id=group.group_id)
+                saved_result = land_runs.last_results()[first.commit]
+            with exclusive(path, wait=wait) as result:
+                yield result
+
+        with (patch.object(merge_checkpoint, "batch_requests", return_value=requests),
+              patch.object(land_queue, "merge_lock", side_effect=merge_checkpoint.BatchStopped),
+              patch.object(file_lock, "exclusive", side_effect=merge_before_stop_write)):
+            status, output, error = self.run_line("run-group", group.group_id)
+
+        self.assertEqual((status, error), (1, ""))
+        self.assertIsNotNone(saved_result)
+        results = land_runs.last_results()
+        self.assertEqual(results[first.commit], saved_result)
+        self.assertEqual(results[second.commit]["state"], "stopped")
+        self.assertEqual(results[second.commit].get("group_id"), group.group_id)
+        self.assertNotIn("send first:", output)
+
+    def test_run_group_releases_an_unstarted_claim_after_input_refusal(self) -> None:
+        self._private_list()
+        self._add_approved("first l1", "a" * 40)
+        self._add_approved("second l1", "b" * 40)
+        before = self._rows()
+        group = self._claim()
+
+        with patch.object(merge_checkpoint, "batch_requests", side_effect=production_doc.Refusal("Invalid input")):
+            self.assertEqual(self.run_line("run-group", group.group_id), (1, "", "land_queue: Invalid input\n"))
+
+        self.assertEqual(self._rows(), before)
+        self.assertIsNone(land_queue.recover_group())
+        self.assertEqual(self.run_line("withdraw", "first l1"), (0, "", ""))
+
+    def test_withdraw_refuses_a_legacy_row_that_list_shows_as_claimed(self) -> None:
+        group = self._phase_five_group()
+        self.assertIn(f"claimed by group {group.group_id}", land_queue.listing())
+        before = self._rows()
+
+        self._assert_claimed_refusal(group.group_id, "withdraw", "example batch")
+
+        self.assertEqual(self._rows(), before)
+
+    def test_release_removes_a_merged_legacy_row(self) -> None:
+        group = self._phase_five_group()
+        member = group.members[1]
+        group = group.set_outcome(member.row, merge_bisect.Outcome.MERGED, published_tip="2" * 40,
+                                  completion_receipt="merged-b")
+        _ = group.close()
+        self._add_approved_legacy("example other", "c" * 40)
+        land_queue.add("example partial", commits=[member.row.commit, "d" * 40])
+        with land_queue.edited() as rows:
+            rows[0]["destination"] = "example"
+            for label, unit, commit, destination in (
+                ("short hash", member.row.unit, member.row.commit[:9], "example"),
+                ("other unit", "other", member.row.commit, "example"),
+                ("other destination", member.row.unit, member.row.commit, "other"),
+                ("no destination", member.row.unit, member.row.commit, ""),
+            ):
+                path = self.batch(label.replace(" ", "-"), f"{unit} {member.row.phase} {commit}")
+                rows.append({"label": label, "batch": path, "commits": [], "added": STARTED,
+                             "destination": destination})
+
+        land_queue.release_group(group.group_id)
+
+        self.assertEqual(list(self._rows()),
+                         ["example other", "example partial", "short hash", "other unit", "other destination",
+                          "no destination"])
+
+    def test_migrate_splits_a_legacy_batch_and_requires_each_approval(self) -> None:
+        first, second = "c" * 40, "d" * 40
+        first_line = self._invocation("alpha l1", first, "L1")
+        second_line = self._invocation("beta l2", second, "L2")
+        batch = self.batch("old", first_line, second_line)
+        label = "example batch"
+        with land_queue.edited() as rows:
+            rows.append({"label": label, "batch": batch, "commits": [], "added": STARTED})
+        migration = ("migrate", "--label", label, "--destination", "example", "--branch", "production", "--policy", "full")
+
+        self.assertEqual(self.run_line(*migration), (0, "", ""))
+        rows = self._rows()
+        self.assertEqual(list(rows), [label, "example batch-2"])
+        self.assertEqual([(row["batch"], row["commits"], row.get("invocation"), row.get("item"), row.get("approval"))
+                          for row in rows.values()], [("", [first], first_line, "L1", None),
+                                                      ("", [second], second_line, "L2", None)])
+        path = land_queue.line_path()
+        before = path.read_bytes(), path.stat().st_ino
+        self.assertEqual(self.run_line(*migration), (0, "", ""))
+        self.assertEqual((path.read_bytes(), path.stat().st_ino), before)
+        self.assertIsNone(land_queue.claim_group())
+
+        self._approve(label, first)
+
+        self.assertEqual([member.row.commit for member in self._claim().members], [first])
+        self.assertIsNone(self._rows()["example batch-2"].get("approval"))
+
+    def test_phase_five_line_migrates_and_recovers_before_the_next_claim(self) -> None:
+        group = self._phase_five_group()
+        commit, label = "c" * 40, "third l1"
+        with land_queue.edited() as rows:
+            rows.append({"label": label, "batch": "", "commits": [commit], "added": STARTED})
+        migration = ("migrate", "--label", label, "--destination", "example", "--branch", "production", "--policy", "full")
+        status, _, error = self.run_line(*migration)
+        self.assertEqual(status, 1)
+        self.assertIn("--invocation", error)
+        self.assertEqual(self.run_line(*migration, "--invocation", self._invocation(label, commit, "L1")), (0, "", ""))
+        self.assertEqual(self.run_line("recover-group"), (0, f"{group.group_id}\n", ""))
+        status, _, error = self.run_line("migrate", "--label", "example batch", *migration[3:])
+        self.assertEqual(status, 1)
+        self.assertIn(group.group_id, error)
+        self._approve(label, commit)
+        status, _, error = self.run_line("claim-group")
+        self.assertEqual(status, 1)
+        self.assertIn(group.group_id, error)
+        _ = group.close()
+
+        self.assertEqual([member.row.commit for member in self._claim().members], [commit])
+
+    def test_migrate_expands_a_short_hash_only_in_the_checkpoint_position(self) -> None:
+        def git(*args: str) -> str:
+            result = merge_checkpoint.git(self.root, *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        _ = git("init", "--quiet")
+        _ = git("-c", "user.name=Queue Test", "-c", "user.email=queue@example.invalid", "commit",
+                "--allow-empty", "-m", "Queue fixture")
+        exact = git("rev-parse", "HEAD")
+        short = exact[:9]
+        words = ("--started", STARTED, "alpha", "l1", short, "--review-trial", TRIAL, "--delivers", short)
+        batch = self.batch("old", shlex.join(words))
+        self.assertEqual(self.run_line("add", "example batch", "--batch", batch), (0, "", ""))
+        production = SimpleNamespace(merge_branch="production", checkout=self.root)
+        with patch.object(production_doc, "read_production", return_value=production):
+            self.assertEqual(self.run_line("migrate", "--label", "example batch", "--destination", "example",
+                                           "--branch", "production", "--policy", "full"), (0, "", ""))
+
+        row = self._rows()["example batch"]
+        self.assertEqual(row["commits"], [exact])
+        self.assertEqual(row.get("invocation"), shlex.join((*words[:4], exact, *words[5:])))
 
     def test_claim_recovers_after_the_batch_write_before_the_record(self) -> None:
         self._private_list()

@@ -133,7 +133,7 @@ from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInD
                                            OutsideDailyLimit, command_daily_limit, daily_limit_scope)
 from scripts.copies import copies
 from scripts.build_queue.admission_records import ItemRecord
-from scripts.lib import build_folders, cancellation, code_pin, git_files, git_merge_tree, merged_branch
+from scripts.lib import build_folders, cancellation, code_pin, file_lock, git_files, git_merge_tree, merged_branch
 from scripts.lib.atomic_file import is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic
 from scripts.production import behavior_check, change_review, checkpoint_gate, land_queue, land_runs, merge_bisect
 from scripts.production import merge_group_record, production_log, promotion, the_list
@@ -662,28 +662,44 @@ def require_merge_test_programs(commands: tuple[tuple[str, ...], ...], checkout:
                           + f"nor an executable file in {checkout}")
 
 
-def request_from(args: argparse.Namespace) -> MergeRequest:
-    bump = user_bump(args)
-    record = staff.snapshot()
-    production = read_production(cast(str, args.production), record)
-    name = cast(str, args.unit)
-    resolver = session_staff.RowResolver(record)
+def _checkpoint_staff(production: Production, name: str, record: staff.StaffSnapshot
+                      ) -> tuple[staff.StaffRow, staff.StaffRow | None, list[staff.StaffRow], Path]:
+    name = unit_names.name(name)
     rows = record.find(kind="unit", parent=production.owner.id)
-    selected = next((row for row in rows if row.name == unit_names.name(name)), None)
+    selected = next((row for row in rows if row.name == name), None)
     selected = selected if selected is not None else unit_lookup.unit_row(name, record)
     try:
         main_checkout = worktree_records.main_checkout(production.checkout)
     except worktree_records.Refused as error:
         raise Refusal(str(error)) from error
-    parent_production: Production | StaffParentIsDestination = StaffParentIsDestination()
+    parent = None
     if selected.parent != staff.ReportsTo(production.owner.id):
         parent = record.parent_of(selected)
         if parent is None or parent.kind != "showrunner" or not worktree_in_repo(selected, main_checkout):
             raise Refusal(f"unit {name}: staff parent is {parent.name if parent else 'unavailable'}; use that production")
-        parent_production = read_production(parent)
         rows.extend(record.find(kind="unit", parent=parent.id))
     if isinstance(selected.worktree, staff.RemovedWorktree):
         raise Refusal(f"unit {name} is not a staff unit of this production")
+    return selected, parent, rows, main_checkout
+
+
+def validate_queued_checkpoint(unit: str, destination: str, branch: str) -> None:
+    """Check the unit and destination before the queue claims the row."""
+    record = staff.snapshot()
+    production = read_production(destination, record)
+    if (production.name, production.merge_branch) != (destination, branch):
+        raise Refusal(f"The destination {destination} does not use merge branch {branch}.")
+    _ = _checkpoint_staff(production, unit, record)
+
+
+def request_from(args: argparse.Namespace) -> MergeRequest:
+    bump = user_bump(args)
+    record = staff.snapshot()
+    production = read_production(cast(str, args.production), record)
+    name = cast(str, args.unit)
+    selected, parent, rows, main_checkout = _checkpoint_staff(production, name, record)
+    parent_production = read_production(parent) if parent is not None else StaffParentIsDestination()
+    resolver = session_staff.RowResolver(record)
     unit = unit_from_row(selected, resolver)
     if isinstance(unit, UnitUnavailable):
         raise Refusal(f"unit {name}: {unit.reason}")
@@ -2449,16 +2465,17 @@ def deliver_gate_result(request: MergeRequest, merge_head: str, tip: str) -> Non
         checkpoint_gate.send_result(path, record)
 
 
-def resolved_checkpoint(request: MergeRequest) -> MergeRequest:
+def resolved_checkpoint(request: MergeRequest, *, local_only: bool = False) -> MergeRequest:
     """Resolve the checkpoint hash and retain its staff snapshot."""
     if request.staff_record is None:
         request = request._replace(staff_record=staff.snapshot())
     same_parent = isinstance(request.staff_parent, StaffParentIsDestination)
     checkout = request.production.checkout if same_parent else request.unit.worktree
     commit = f"{request.commit}^{{commit}}"
-    checkpoint = git(checkout, "rev-parse", "--verify", commit)
+    run_git = local_git if local_only else git
+    checkpoint = run_git(checkout, "rev-parse", "--verify", commit)
     if checkpoint.returncode and same_parent:
-        checkpoint = git(request.unit.worktree, "rev-parse", "--verify", commit)
+        checkpoint = run_git(request.unit.worktree, "rev-parse", "--verify", commit)
     if checkpoint.returncode:
         raise checkpoint_gate.Stop("ancestry", "failed", f"commit {request.commit} is absent",
                                    "push the checkpoint and send its hash again")
@@ -2514,7 +2531,7 @@ def publish_checkpoint(request: MergeRequest, log_folder: Path, tested_tip: str,
                              tested_tip=tested_tip, before_publish=before_publish, already_validated=already_validated)
 
 
-def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str) -> None:
+def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str, *, group_id: str = "") -> None:
     """Record one completed item and print its director's result."""
     promotion_done = production_checkpoint_step_record(request.production, merge_head, "promotion")
     record(request, merge_head, tests_green)
@@ -2526,7 +2543,7 @@ def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str) 
         except (OSError, phase_reservation.StateRefused) as error:
             raise checkpoint_gate.Stop("record", "failed", str(error), "Retry the bound phase release.") from error
     end_phase_scratch(request)
-    record_land(request, landed=True)
+    record_land(request, landed=True, group_id=group_id)
     print(f"send {request.unit.name}: phase {request.phase} merged and pushed as {merge_head}; continue with the next step")
     try:
         promotion_done.parent.mkdir(parents=True, exist_ok=True)
@@ -2535,18 +2552,20 @@ def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str) 
         checkpoint_gate.report("record", "warning", f"{promotion_done}: could not mark completion ({error})")
 
 
-def land_result_error(request: MergeRequest, *, landed: bool, step: str, state: str, detail: str) -> str:
+def land_result_error(request: MergeRequest, *, landed: bool, step: str, state: str, detail: str,
+                      group_id: str = "") -> str:
     try:
         land_runs.record_result(commit=request.commit, production=request.production.name, unit=request.unit.name,
-                                phase=request.phase, landed=landed, step=step, state=state, detail=detail)
+                                phase=request.phase, landed=landed, step=step, state=state, detail=detail, group_id=group_id)
     except (OSError, UnicodeDecodeError) as error:
         return str(error)
     return ""
 
 
-def record_land(request: MergeRequest, *, landed: bool, step: str = "", state: str = "", detail: str = "") -> None:
+def record_land(request: MergeRequest, *, landed: bool, step: str = "", state: str = "", detail: str = "",
+                group_id: str = "") -> None:
     """Add the land result for the units board."""
-    if error := land_result_error(request, landed=landed, step=step, state=state, detail=detail):
+    if error := land_result_error(request, landed=landed, step=step, state=state, detail=detail, group_id=group_id):
         print(f"land result: not recorded — {error}", flush=True)
 
 
@@ -3397,18 +3416,60 @@ def _require_legacy_exclusion(checkout: BatchGateRun, tip: str) -> None:
                                    "resolve the ancestor before you resend this checkpoint")
 
 
+def _record_batch_stops(rows: tuple[BatchStopNotice, ...], stop: checkpoint_gate.Stop,
+                        group_id: str) -> tuple[BatchStopNotice, ...]:
+    """Save stop results under the lock that protects merge results."""
+    path = land_runs.results_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(path.with_name(path.name + ".lock")):
+        results = land_runs.last_results()
+        pending: list[BatchStopNotice] = []
+        stops: list[str] = []
+        time = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        for notice in rows:
+            request, detail, _ = notice
+            last = results.get(request.commit)
+            if last is not None:
+                state = last.get("state")
+                if (last.get("landed") is True or state in ("returned", "dropped")
+                        or group_id and last.get("group_id") == group_id and state != "stopped"):
+                    continue
+            result: land_runs.LandResult = {
+                "commit": request.commit, "production": request.production.name, "unit": request.unit.name,
+                "phase": request.phase, "landed": False, "step": stop.step, "state": stop.state,
+                "detail": detail, "time": time,
+            }
+            if group_id:
+                result["group_id"] = group_id
+            pending.append(notice)
+            stops.append(json.dumps(result))
+        if stops:
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except FileNotFoundError:
+                lines = []
+            write_text_atomic(path, "\n".join([*lines, *stops][-land_runs.KEPT_RESULTS:]) + "\n")
+    return tuple(pending)
+
+
 def finish_batch_stop(stop: checkpoint_gate.Stop, notices: Iterable[BatchStopNotice], *,
-                      record_results: bool = True) -> int:
+                      record_results: bool = True, group_id: str = "") -> int:
     """Send all stop notices and record the results."""
     rows = tuple(notices)
     checkpoint_gate.report(stop.step, stop.state, stop.detail.replace("\n", "; "))
+    record_errors: list[str] = []
+    if record_results and stop.state == "stopped" and rows:
+        try:
+            rows = _record_batch_stops(rows, stop, group_id)
+        except (OSError, UnicodeDecodeError) as error:
+            record_errors.extend(f"{request.unit.name} phase {request.phase}: {error}" for request, _, _ in rows)
     for request, _, message in rows:
         print(f"send {request.unit.name}: {message}", flush=True)
 
-    record_errors: list[str] = []
-    if record_results:
+    if record_results and stop.state != "stopped":
         for request, detail, _ in rows:
-            if error := land_result_error(request, landed=False, step=stop.step, state=stop.state, detail=detail):
+            if error := land_result_error(request, landed=False, step=stop.step, state=stop.state, detail=detail,
+                                         group_id=group_id):
                 record_errors.append(f"{request.unit.name} phase {request.phase}: {error}")
     for record_error in record_errors:
         print(f"land result: not recorded — {record_error}", flush=True)
@@ -4030,25 +4091,6 @@ def saved_drop_result_error(production: str, owner: SavedDropOwner, dropped: Dro
     return ""
 
 
-def _resume_legacy_batch(requests: tuple[MergeRequest, ...], production: GateProduction, published: str) -> int:
-    """Finish a batch saved before group records were available."""
-    with batch_resume_record(production, requests, published) as record:
-        try:
-            dropped = record.legacy_exclusion
-            if isinstance(dropped, DroppedBatchCheckpoint) and dropped.detail:
-                owner = next(item for item in requests if item.commit == dropped.commit)
-                saved_owner = SavedDropOwner(owner.unit.name, owner.phase)
-                if error := saved_drop_result_error(production.name, saved_owner, dropped):
-                    return hold_for_drop_result(record, owner, error)
-            remaining, resumed = resume_merged_items(record)
-            status = (run_pending_batch(remaining, record) or resumed) if remaining else resumed
-            if status == 0:
-                record.keep_dropped_for_retry = False
-            return status
-        except BatchStopped:
-            return finish_interrupted_batch(record, requests)
-
-
 @dataclass(frozen=True)
 class _GroupBatch:
     production: GateProduction
@@ -4079,12 +4121,12 @@ class _ValidationChangedTree(Exception):
         self.tip: str = tip
 
 
-def _matching_group(batch: _GroupBatch) -> merge_group_record.GroupRecord | None:
+def _find_saved_group(production: ProductionDocument,
+                      rows: tuple[land_queue.BatchCommit, ...]) -> merge_group_record.GroupRecord | None:
     folder = land_runs.state_dir() / "groups"
-    first = next(iter(batch.requests)).commit[:8]
+    first = rows[0].commit[:8]
     active = sorted(folder.glob("g-*.json"), reverse=True)
     archived = sorted((folder / "done").glob(f"g-*-{first}.json"), reverse=True)
-    rows = tuple(batch.requests)
     for paths in (active, archived):
         matches: list[merge_group_record.GroupRecord] = []
         completed = None
@@ -4093,13 +4135,15 @@ def _matching_group(batch: _GroupBatch) -> merge_group_record.GroupRecord | None
                 group = merge_group_record.load(path.stem)
             except FileNotFoundError:
                 continue
-            if (group.pinned.production, group.pinned.merge_branch) != (batch.production.name, batch.production.merge_branch):
+            if (group.pinned.production, group.pinned.merge_branch) != (production.name, production.merge_branch):
                 continue
             same_rows = group.intent_inputs().rows == rows
             if group.step is merge_group_record.Step.DONE:
-                if same_rows and completed is None:
+                refused = not group.pinned.start_tip and group.counts.changes == group.counts.pending
+                if same_rows and completed is None and not refused:
                     completed = group
-            elif same_rows or batch.pending(group):
+            elif same_rows or any(member.row in rows and member.outcome is merge_bisect.Outcome.PENDING
+                                  for member in group.members):
                 matches.append(group)
         if len(matches) > 1:
             ids = ", ".join(group.group_id for group in matches)
@@ -4109,6 +4153,40 @@ def _matching_group(batch: _GroupBatch) -> merge_group_record.GroupRecord | None
         if completed is not None:
             return completed
     return None
+
+
+def _matching_group(batch: _GroupBatch) -> merge_group_record.GroupRecord | None:
+    return _find_saved_group(batch.production, tuple(batch.requests))
+
+
+def finish_stopped_batch(requests: tuple[MergeRequest, ...], *, group_id: str = "") -> int:
+    """Report a stopped batch and keep outcomes from the saved group."""
+    stop = batch_stopped()
+    if not requests:
+        return finish_batch_stop(stop, ())
+    try:
+        if group_id:
+            group = merge_group_record.load(group_id)
+        else:
+            resolved: list[MergeRequest] = []
+            for request in requests:
+                try:
+                    resolved.append(resolved_checkpoint(request, local_only=True))
+                except checkpoint_gate.Stop:
+                    resolved.append(request)
+            requests = tuple(resolved)
+            rows = tuple(land_queue.BatchCommit(request.unit.name, request.phase, request.commit)
+                         for request in requests)
+            group = _find_saved_group(requests[0].production, rows)
+    except (OSError, ValueError, Refusal) as error:
+        checkpoint_gate.report("record", "warning", str(error))
+        return finish_batch_stop(stop, (), record_results=False)
+    if group is not None:
+        group_id = group.group_id
+        pending = {member.row for member in group.members if member.outcome is merge_bisect.Outcome.PENDING}
+        requests = tuple(request for request in requests
+                         if land_queue.BatchCommit(request.unit.name, request.phase, request.commit) in pending)
+    return finish_batch_stop(stop, batch_stop_notices(requests, stop), group_id=group_id)
 
 
 def _group_scope(batch: _GroupBatch, main: str, base: str) -> frozenset[str]:
@@ -4140,8 +4218,8 @@ def _group_main(production: GateProduction) -> str:
     return good(git(production.checkout, "rev-parse", "refs/remotes/origin/main"), "batch")
 
 
-def _start_group(batch: _GroupBatch, published: str, *,
-                 claimed: merge_group_record.GroupRecord | None = None) -> merge_group_record.GroupRecord:
+def _start_group(batch: _GroupBatch, published: str, claimed: merge_group_record.GroupRecord
+                 ) -> merge_group_record.GroupRecord:
     production = batch.production
     checkout = production.checkout
     require_closed_merge(checkout)
@@ -4157,13 +4235,11 @@ def _start_group(batch: _GroupBatch, published: str, *,
                 for commit in commits}
     pinned = batch.inputs(main, base)
     scope = _group_scope(batch, main, base)
-    if claimed is not None:
-        return claimed._save(lambda current: replace(  # pyright: ignore[reportPrivateUsage]
-            current, pinned=pinned, base_commit=base, contains=contains, scope=scope, upstream_commit=published))
-    members = tuple(merge_group_record.Member(row, request.batch_argument_line, _checkpoint_item(request).item,
-                                              merge_subject(request), str(request.parent_production.owner.id), row.commit)
-                    for row, request in batch.requests.items())
-    return merge_group_record.create(members, pinned, contains=contains, scope=scope, upstream_commit=published)
+    members = tuple(member if member.item else replace(member, item=_checkpoint_item(batch.requests[member.row]).item)
+                    for member in claimed.members)
+    return claimed._save(lambda current: replace(  # pyright: ignore[reportPrivateUsage]
+        current, members=members, pinned=pinned, base_commit=base, contains=contains, scope=scope,
+        upstream_commit=published))
 
 
 def _group_log(group: merge_group_record.GroupRecord, run_id: str) -> Path:
@@ -4478,13 +4554,14 @@ def _push_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord, 
     return group
 
 
-def _group_land_receipt(request: MergeRequest, *, landed: bool, step: str, state: str, detail: str) -> None:
+def _group_land_receipt(request: MergeRequest, group: merge_group_record.GroupRecord, *,
+                        landed: bool, step: str, state: str, detail: str) -> None:
     last = land_runs.last_results().get(request.commit)
-    if last is not None and (last["production"], last["unit"], last["phase"], last["landed"],
-                             last["step"], last["state"], last["detail"]) == (
+    if last is not None and last.get("group_id") == group.group_id and (
+            last["production"], last["unit"], last["phase"], last["landed"], last["step"], last["state"], last["detail"]) == (
             request.production.name, request.unit.name, request.phase, landed, step, state, detail):
         return
-    if error := land_result_error(request, landed=landed, step=step, state=state, detail=detail):
+    if error := land_result_error(request, landed=landed, step=step, state=state, detail=detail, group_id=group.group_id):
         raise checkpoint_gate.Stop(step, "held", error, "Resend the group after you repair the land result store.")
 
 
@@ -4514,8 +4591,9 @@ def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupReco
             record_pushed_merges(request.production, head, request.commit, tip, phase_id=request.phase,
                                  issue=str(checkpoint_plan(request)))
             if not production_checkpoint_step_record(request.production, head, "promotion").exists():
-                finish_checkpoint(request, head, "merge tests" if isinstance(request.kind, CodeCheckpoint) else "no tests")
-            _group_land_receipt(request, landed=True, step="", state="", detail="")
+                finish_checkpoint(request, head, "merge tests" if isinstance(request.kind, CodeCheckpoint) else "no tests",
+                                  group_id=group.group_id)
+            _group_land_receipt(request, group, landed=True, step="", state="", detail="")
             receipts = tuple(f"{entry.item} {head}" for entry in delivery_store.records_for_merge(head)
                              if entry.source == request.commit)
             group = group.set_outcome(member.row, merge_bisect.Outcome.MERGED, published_tip=tip,
@@ -4809,7 +4887,7 @@ def _return_group_decisions(batch: _GroupBatch, group: merge_group_record.GroupR
             main = _group_main(production)
             return_inputs = group.intent_inputs(main=main, rows=tuple(batch.requests))
             if saved is not None and batch_ancestor(production.checkout, request.commit, main):
-                _group_land_receipt(request, landed=True, step="", state="", detail="")
+                _group_land_receipt(request, group, landed=True, step="", state="", detail="")
                 _remove_queued_checkpoint(request)
                 group = group.cancel_landed_return(member.row)
                 if batch.pending(group):
@@ -4827,7 +4905,7 @@ def _return_group_decisions(batch: _GroupBatch, group: merge_group_record.GroupR
             labels = _group_line_labels((request,))
             if labels:
                 land_queue._add_holds(labels, (f"ancestor:{commit}",))  # pyright: ignore[reportPrivateUsage]
-            _group_land_receipt(request, landed=False, step="red", state="held", detail=detail)
+            _group_land_receipt(request, group, landed=False, step="red", state="held", detail=detail)
             print(f"send {request.unit.name}: {detail}", flush=True)
             group = group.set_outcome(member.row, decision.outcome)
             continue
@@ -4851,7 +4929,7 @@ def _return_group_decisions(batch: _GroupBatch, group: merge_group_record.GroupR
         with cancellation.defer_cleanup_signals():
             if not saved.receipt:
                 detail = f"{saved.detail} Decided on pinned main {plan.main_commit}. Test log {saved.log}."
-                _group_land_receipt(request, landed=False, step="red", state="returned", detail=detail)
+                _group_land_receipt(request, group, landed=False, step="red", state="returned", detail=detail)
                 print(f"send {request.unit.name}: phase {request.phase} ({request.commit[:12]}). "
                       + f"List item {saved.item}. {detail}", flush=True)
                 saved = replace(saved, receipt=request.commit)
@@ -4895,7 +4973,7 @@ def _report_group_hold(batch: _GroupBatch, group: merge_group_record.GroupRecord
     pending = batch.pending(group)
     checkpoint_gate.report("red", "held", detail)
     for request in pending:
-        _group_land_receipt(request, landed=False, step="red", state="held", detail=detail)
+        _group_land_receipt(request, group, landed=False, step="red", state="held", detail=detail)
         print(f"send {request.unit.name}: held, not blamed: {detail}.", flush=True)
     return 1
 
@@ -5033,9 +5111,9 @@ def _group_batch(production: GateProduction, requests: tuple[MergeRequest, ...])
     return _GroupBatch(production, rows)
 
 
-def _restore_group_batch(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> _GroupBatch:
+def _restore_group_batch(batch: _GroupBatch, group: merge_group_record.GroupRecord, *, use_saved: bool = False) -> _GroupBatch:
     saved = group.intent_inputs()
-    if saved == group.intent_inputs(rows=tuple(batch.requests)):
+    if not use_saved and saved.rows == tuple(batch.requests):
         return batch
     daily_words = next((scope.words for request in batch.requests.values() for command in request.merge_tests
                         if isinstance(scope := command_daily_limit(command), OutsideDailyLimit)), "")
@@ -5048,8 +5126,6 @@ def _restore_group_batch(batch: _GroupBatch, group: merge_group_record.GroupReco
     if extra:
         names = ", ".join(f"{row.unit} {row.phase}" for row in batch.requests if row in extra)
         checkpoint_gate.report("batch", "held", f"Resuming group {group.group_id}. Submit {names} separately.")
-    land_runs.update_landing([row.commit for row in restored.requests],
-                             [f"{row.unit} {row.phase}" for row in restored.requests])
     return restored
 
 
@@ -5073,6 +5149,7 @@ def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None
             raise Refusal(f"The destination branch of {group_id} changed.")
         if tuple(batch.requests) != group.intent_inputs().rows:
             raise Refusal(f"The resolved checkpoints differ from the approvals of {group_id}.")
+    new_claim = group is None
     if group is None:
         path = batch_resume_path(production)
         try:
@@ -5083,19 +5160,34 @@ def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None
             raise bad_batch_record(path, error) from error
         else:
             if legacy.text == BatchResumeRecord(path, requests, ()).checkpoint_rows():
-                return _resume_legacy_batch(requests, production, published)
-        group = _start_group(batch, published)
+                raise Refusal("Use migrate and claim-group for old rows. Use recover-group for a saved group.")
+        try:
+            claim = land_queue.claim_group(destination=(production.name, production.merge_branch),
+                                           requested=batch.requests.keys())
+        except land_queue.Refusal as error:
+            raise Refusal(str(error)) from error
+        assert claim is not None
+        group = merge_group_record.load(claim.group_id)
+    refused = False
     try:
-        if group_id is not None and isinstance(group.pinned.gate_policy, str):
-            group = _start_group(batch, published, claimed=group)
-        batch = _restore_group_batch(batch, group)
+        rows = group.intent_inputs().rows
+        land_runs.update_landing([row.commit for row in rows], [f"{row.unit} {row.phase}" for row in rows],
+                                 group_id=group.group_id)
+        batch = _restore_group_batch(batch, group, use_saved=new_claim)
+        if group.step is merge_group_record.Step.CLAIMED and not group.pinned.start_tip:
+            group = _start_group(batch, published, group)
         return _run_group(batch, group, published)
-    except (BatchStopped, OSError, ValueError, Refusal, checkpoint_gate.Stop) as error:
+    except (BatchStopped, OSError, ValueError, Refusal, staff.StaffRefused, checkpoint_gate.Stop) as error:
+        if isinstance(error, BatchStopped):
+            return finish_stopped_batch(tuple(batch.requests.values()), group_id=group.group_id)
+        refused = isinstance(error, (Refusal, ValueError, staff.StaffRefused, staff.StaffUnreadable))
         latest = merge_group_record.load(group.group_id)
-        stop = (batch_stopped() if isinstance(error, BatchStopped) else error
-                if isinstance(error, checkpoint_gate.Stop) else checkpoint_gate.Stop(
-                    "batch", "failed", str(error), "Resend the group after you repair the problem."))
-        return finish_batch_stop(stop, batch_stop_notices(batch.pending(latest), stop))
+        stop = error if isinstance(error, checkpoint_gate.Stop) else checkpoint_gate.Stop(
+            "batch", "failed", str(error), "Resend the group after you repair the problem.")
+        return finish_batch_stop(stop, batch_stop_notices(batch.pending(latest), stop), group_id=group.group_id)
+    finally:
+        if group_id is None or refused:
+            land_queue.release_group(group.group_id, refused=refused)
 
 
 def hold_for_drop_result(record: BatchResumeRecord, owner: MergeRequest, error: str) -> int:
@@ -5527,8 +5619,7 @@ def main() -> int:
             checkpoint_gate.report("input", "failed", str(error))
             return 1
         except BatchStopped:
-            stopped = batch_stopped()
-            return finish_batch_stop(stopped, batch_stop_notices(requests, stopped))
+            return finish_stopped_batch(requests)
     if not cast(str | None, args.started):
         parser.error("the following arguments are required: --started")
     if cast(str | None, args.from_child):

@@ -32,7 +32,7 @@ from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAIL
                                            command_daily_limit)
 from scripts.build_queue import admission_client, admission_records, ci_cargo_front
 from scripts.build_queue.admission_test_support import caller_admission
-from scripts.production import merge_checkpoint
+from scripts.production import land_queue, merge_checkpoint
 from scripts.direct import phase_reservation
 from scripts.worktree import worktrees
 from scripts.production import showrunners
@@ -988,8 +988,17 @@ if "-E" not in args:
                     beta_tip = self.git("rev-parse", "HEAD", cwd=self.other)
                     flags = ("--started", STARTED, "--review-trial", TRIAL, "--delivers", DELIVERS)
                     batch = self.root / "batch.txt"
-                    _ = batch.write_text(shlex.join(["beta", "2", beta_tip, *flags]) + "\n"
-                                         + shlex.join(["alpha", "2", checkpoint, *flags]) + "\n")
+                    self.env["GATE_STATE_DIR"] = str(self.root / "gate-state")
+                    lines: list[str] = []
+                    with mock.patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                        for unit, commit in (("beta", beta_tip), ("alpha", checkpoint)):
+                            label = f"{unit} 2"
+                            invocation = shlex.join((unit, "2", commit, *flags))
+                            land_queue.add(label, invocation=invocation, destination="sdlc", branch=repo_branch,
+                                           policy="all")
+                            land_queue.approve(label, commit, by="producer")
+                            lines.append(invocation)
+                    _ = batch.write_text("\n".join(lines) + "\n", encoding="utf-8")
                     result = self.invoke(["--production", "sdlc", "--batch", str(batch)])
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     landed = self.git("rev-parse", repo_branch, cwd=self.origin)

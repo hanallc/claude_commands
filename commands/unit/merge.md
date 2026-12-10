@@ -82,10 +82,14 @@ Serialize operations that publish to the same destination branch, including oper
 Hold the next merge during validation and smoke checks under <CIPoint/> and <PromoteMain/>.
 Dispatch independent gates and builds concurrently under <MergeWorkerPaths/>.
 Preserve the showrunner's order and active holds when a new notice arrives.
+The showrunner records the producer's go for the exact commit.
+Run `land_queue.py list` to see which rows need migration.
+Ask the showrunner to run `migrate` and record each approval as described in `commands/showrunner/produce.md`.
 When the line is free, call `land_queue.py take-bump`.
 Dispatch its arguments to `merge_checkpoint.py` as a single command.
 If no bump is ready, call `land_queue.py recover-group`.
 Use its group ID to resume an interrupted claim or retry a failure receipt.
+Recovery reads the saved members of old groups.
 Call `land_queue.py claim-group` if there is no group to recover.
 Dispatch `land_queue.py run-group <id>` for the recovered or new group through the merge worker.
 </MergeQueue>

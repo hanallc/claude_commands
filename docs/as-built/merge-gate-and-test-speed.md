@@ -1256,12 +1256,18 @@ Git, executable stand-ins, and selected unit and child-handoff cases retain real
 
 ### Land line
 
-`land_queue.py` stores the producer's approval for the exact checkpoint hash.
-`next` takes an approved legacy row.
+The showrunner records the producer's go for the exact commit with `add --approved-by` or `approve --by`.
+`list` shows why a row cannot enter a group.
+It shows `waits for approve` when the row needs approval.
+It adds `by <producer>` when it can find the linked List item's producer.
+`migrate` converts a free old row into one request per commit under the queue lock.
+The showrunner supplies the target and any missing invocation, then records approval for each exact commit.
+`next` is an alias for `claim-group`. It prints the group ID, or prints nothing when no rows qualify.
 `take-bump` gives the first approved bump to the single checkpoint command.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
 Under the queue lock, it writes the batch file and group record before it marks each row as claimed.
 `recover-group` finds interrupted work, failed filings, and requested search resumes before the next claim.
+`recover-group` and `run-group` rebuild a missing batch from the saved members, including for Phase 5 groups.
 `run-group` uses the saved batch and releases the rows when the group ends.
 The queue saves the final failure receipts before it closes a group with a main-red hold.
 The queue removes merged and returned rows and releases rows held on List items.

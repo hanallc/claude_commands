@@ -19,7 +19,6 @@ from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_start import Started, Unreadable, process_start
 
-
 # The results file keeps only this many newest rows.
 KEPT_RESULTS = 300
 DEFAULT_STATE_DIR = "~/.local/state/gate"
@@ -32,6 +31,7 @@ class LandRecord(TypedDict):
     start: str
     commits: list[str]
     owners: NotRequired[list[str]]
+    group_id: NotRequired[str]
 
 
 class LandResult(TypedDict):
@@ -44,6 +44,7 @@ class LandResult(TypedDict):
     state: str
     detail: str
     time: str
+    group_id: NotRequired[str]
 
 
 def default_state_dir() -> Path:
@@ -66,7 +67,7 @@ def results_path() -> Path:
 
 
 @contextmanager
-def landing(commits: Sequence[str], owners: Sequence[str] = ()) -> Generator[None]:
+def landing(commits: Sequence[str], owners: Sequence[str] = (), *, group_id: str = "") -> Generator[None]:
     """Record the commits of this land, and the "unit phase" that owns each, while the caller runs it."""
     identity = process_start(os.getpid())
     if not isinstance(identity, Started):
@@ -75,6 +76,8 @@ def landing(commits: Sequence[str], owners: Sequence[str] = ()) -> Generator[Non
     path = lands_dir() / f"{os.getpid()}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     record: LandRecord = {"pid": os.getpid(), "start": identity.start, "commits": list(commits), "owners": list(owners)}
+    if group_id:
+        record["group_id"] = group_id
     write_text_atomic(path, json.dumps(record) + "\n")
     try:
         yield
@@ -82,32 +85,51 @@ def landing(commits: Sequence[str], owners: Sequence[str] = ()) -> Generator[Non
         path.unlink(missing_ok=True)
 
 
-def running_lands() -> dict[str, str]:
-    """The commits of every land whose process still runs, each with its "unit phase" or "".
+def _read_land(path: Path) -> LandRecord | None:
+    try:
+        record = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+        commits, owners = record["commits"], record.get("owners", [])
+        if (isinstance(record["pid"], int) and isinstance(record["start"], str)
+                and isinstance(record.get("group_id", ""), str)
+                and isinstance(commits, list) and all(isinstance(word, str) for word in cast(list[object], commits))
+                and isinstance(owners, list) and all(isinstance(word, str) for word in cast(list[object], owners))):
+            return cast(LandRecord, cast(object, record))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
 
-    It removes the record of a land that ended.
-    """
-    commits: dict[str, str] = {}
+
+def running_land_records(*, clean: bool = False) -> tuple[LandRecord, ...]:
+    """Read records of the land processes that still run."""
+    records: list[LandRecord] = []
     try:
         paths = sorted(lands_dir().glob("*.json"))
     except OSError:
-        return {}
+        return ()
     for path in paths:
-        try:
-            record = cast(LandRecord, json.loads(path.read_text()))
-            pid, start, listed, owners = record["pid"], record["start"], record["commits"], record.get("owners", [])
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        record = _read_land(path)
+        if record is None:
             continue
-        owner = process_start(pid)
-        if owner == Started(start):
-            commits.update((commit, owners[index] if index < len(owners) else "") for index, commit in enumerate(listed))
-        elif not isinstance(owner, Unreadable):
+        owner = process_start(record["pid"])
+        if owner == Started(record["start"]):
+            records.append(record)
+        elif clean and not isinstance(owner, Unreadable):
             path.unlink(missing_ok=True)
+    return tuple(records)
+
+
+def running_lands() -> dict[str, str]:
+    """Read the commits and owners of live lands. Remove the records of lands that ended."""
+    commits: dict[str, str] = {}
+    for record in running_land_records(clean=True):
+        owners = record.get("owners", [])
+        commits.update((commit, owners[index] if index < len(owners) else "")
+                       for index, commit in enumerate(record["commits"]))
     return commits
 
 
-def update_landing(commits: Sequence[str], owners: Sequence[str]) -> None:
-    """Replace the rows in the caller's active land record."""
+def update_landing(commits: Sequence[str], owners: Sequence[str], *, group_id: str = "") -> None:
+    """Save the resolved rows and group ID in the caller's active land record."""
     path = lands_dir() / f"{os.getpid()}.json"
     try:
         record = cast(LandRecord, json.loads(path.read_text(encoding="utf-8")))
@@ -115,6 +137,8 @@ def update_landing(commits: Sequence[str], owners: Sequence[str]) -> None:
         return
     record["commits"] = list(commits)
     record["owners"] = list(owners)
+    if group_id:
+        record["group_id"] = group_id
     write_text_atomic(path, json.dumps(record) + "\n")
 
 
@@ -124,11 +148,13 @@ def holds(running: Collection[str], commit: str) -> bool:
 
 
 def record_result(*, commit: str, production: str, unit: str, phase: str,
-                  landed: bool, step: str = "", state: str = "", detail: str = "") -> None:
+                  landed: bool, step: str = "", state: str = "", detail: str = "", group_id: str = "") -> None:
     """Add the result of one checkpoint land, and keep only the newest rows."""
     row: LandResult = {"commit": commit, "production": production, "unit": unit, "phase": phase, "landed": landed,
                        "step": step, "state": state, "detail": detail,
                        "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    if group_id:
+        row["group_id"] = group_id
     path = results_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path.with_name(path.name + ".lock")):
@@ -150,10 +176,12 @@ def last_results() -> dict[str, LandResult]:
     for line in lines:
         try:
             row = cast(LandResult, json.loads(line))
-            commit = cast(object, row["commit"])
+            commit, time = cast(object, row["commit"]), cast(object, row["time"])
         except (ValueError, KeyError, TypeError):
             continue
-        if isinstance(commit, str) and commit:
+        if isinstance(commit, str) and commit and isinstance(time, str) and time:
+            if not isinstance(cast(object, row.get("group_id", "")), str):
+                _ = row.pop("group_id")
             results[commit] = row
     return results
 

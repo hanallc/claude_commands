@@ -1,8 +1,9 @@
 """Test process identity reads for admission clients."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 from dataclasses import replace
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,11 @@ from unittest.mock import patch
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records
 from scripts.build_queue import admission_service, memory_feed, queue_snapshot, queue_view, target_availability
 from scripts.build_queue import snapshot_codec as codec
+from scripts.build_queue.admission_jobs import HAND_MADE
 from scripts.build_queue.admission_test_support import AdmissionFixture
+from scripts.copies import copies
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 
 
@@ -51,6 +56,66 @@ class QueueCallerTests(unittest.TestCase):
 
 
 class AdmissionItemTests(unittest.TestCase):
+    def test_direct_build_without_an_item_is_refused_when_all_standing_keys_are_set(self) -> None:
+        with AdmissionFixture(skip_idle_spacing=True) as fixture:
+            _ = write_config_fixture(fixture.root / "build_admission.conf",
+                "item.standing.nightly=L2470\nitem.standing.main_repair=L2471\nitem.standing.maintenance=L2472\n")
+            request = fixture.request(step="build")
+            request = replace(request, sidecar=str(fixture.scope(request.owner)))
+            self.assertIsNone(request.identity.item)
+
+            reply, = fixture.server.handle_request(request)
+
+            assert isinstance(reply, wire.Refused), reply
+            self.assertIn("--item", reply.reason)
+            saved = admission_service.parse_service_state((fixture.state_dir / "state.json").read_text())
+            self.assertNotIn(request.episode, saved.reservations)
+            self.assertNotIn(request.episode, saved.places)
+
+    def test_hand_made_admission_saves_missing_while_a_standing_key_is_unset(self) -> None:
+        with AdmissionFixture(skip_idle_spacing=True) as fixture:
+            _ = write_config_fixture(fixture.root / "build_admission.conf",
+                "item.standing.nightly=L2470\nitem.standing.main_repair=L2471\n")
+            request = fixture.request(step=HAND_MADE.step)
+            item = copies.unresolved_job_item(warn=False)
+            self.assertEqual(item, records.MISSING_ITEM)
+            request = replace(request, sidecar=str(fixture.scope(request.owner)),
+                              identity=replace(request.identity, job=HAND_MADE, item=item))
+
+            reply, = fixture.server.handle_request(request)
+
+            self.assertIsInstance(reply, wire.Admitted)
+            saved = admission_service.parse_service_state((fixture.state_dir / "state.json").read_text())
+            self.assertEqual(saved.reservations[request.episode].queue_waiter.get("item"), records.MISSING_ITEM)
+            _ = fixture.run_pass()
+            running = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.running
+            row, = [step for step in running if step.pid == request.owner.pid]
+            self.assertEqual(row.item, records.MISSING_ITEM)
+
+    def test_hand_made_admission_saves_missing_when_standing_config_is_unusable(self) -> None:
+        with AdmissionFixture(skip_idle_spacing=True) as fixture:
+            request = fixture.request(step=HAND_MADE.step)
+            request = replace(request, sidecar=str(fixture.scope(request.owner)),
+                              identity=replace(request.identity, job=HAND_MADE))
+            unreadable = fixture.root / "standing-keys.conf"
+            _ = unreadable.write_bytes(b"\xff")
+            read_or_repository = conf.read_or_repository
+
+            def read_settings(stem: str, *, missing_keys_from_repository: bool = False) -> conf.ConfigRead:
+                if stem == "build_admission" and missing_keys_from_repository:
+                    return conf.read(unreadable)
+                return read_or_repository(stem, missing_keys_from_repository=missing_keys_from_repository)
+
+            errors = StringIO()
+            with patch.object(conf, "read_or_repository", side_effect=read_settings), redirect_stderr(errors):
+                reply, = fixture.server.handle_request(request)
+            self.assertIsInstance(reply, wire.Admitted)
+            lines = errors.getvalue().splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            self.assertTrue(lines[0].startswith(f"warning: {unreadable}: keys:"), lines)
+            saved = admission_service.parse_service_state((fixture.state_dir / "state.json").read_text())
+            self.assertEqual(saved.reservations[request.episode].queue_waiter.get("item"), records.MISSING_ITEM)
+
     def test_direct_client_saves_the_item_and_publishes_it_in_the_feed(self) -> None:
         item = records.ItemRecord("L2467", "SUBMITTED")
         with AdmissionFixture(skip_idle_spacing=True) as fixture:

@@ -435,7 +435,10 @@ class GroupBaseRedTests(group_tests.GroupBatchFixture):
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
         delta = self.row("delta", 3)
-        self.queue_rows(alpha, beta, delta)
+        self.queue_rows(alpha, beta, delta, approved_by=None)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            land_queue.approve("alpha 2", alpha.commit, by="producer")
+            land_queue.approve("beta 2", beta.commit, by="producer")
         with self.gate(lambda _: self.red(group_tests.GROUP_MAIN)):
             _ = self.batch(alpha, beta)
         previous = self.group()
@@ -443,6 +446,8 @@ class GroupBaseRedTests(group_tests.GroupBatchFixture):
         self.assertIs(previous.hold.reason, merge_group_record.HoldReason.MAIN_RED)
         calls = len(self.gates)
 
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            land_queue.approve("delta 2", delta.commit, by="producer")
         with self.gate(lambda _: self.red()):
             result = self.batch(beta, delta)
 

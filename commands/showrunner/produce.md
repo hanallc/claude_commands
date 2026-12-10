@@ -618,10 +618,16 @@ notice to the unit director before any merge command runs:
    Queue each checkpoint with `land_queue.py add "<label>" --invocation "<arguments after --production NAME>" --destination <production> --branch <branch> --policy <policy>`.
    Start the invocation with `<unit> <phase> <hash> --started <ISO> --review-trial <line> --delivers <summary>`.
    Give the List item with `--item` and include `--list-item` in the invocation.
+   Convert each free old row with `land_queue.py migrate --label "<label>" --destination <production> --branch <branch> --policy <policy>`.
+   Add `--invocation "<checkpoint arguments>"` for an old row with one commit and no batch file.
+   `migrate` refuses an old row with several explicit commits and no batch file and keeps the row.
+   Run `list` to get the split labels and record approval for each exact commit.
    Use `add --replace` for a free row with a new checkpoint.
    Use `withdraw` to remove a free row. Wait for a claimed group to finish before adding its replacement.
 5. **Producer go.** Apply <ProducerCodeReview/> to top items while their rows wait.
-   Have the producer store `reviewed, go` with `land_queue.py approve --label "<label>" --commit <hash> --by <producer>`.
+   Record `reviewed, go` with `add --approved-by <producer>` when you queue the row.
+   If the go arrives later, use `land_queue.py approve --label "<label>" --commit <hash> --by <producer>`.
+   The showrunner must have the go message of that producer for that exact commit. It never approves on its own word.
    Get a new go for each replacement.
 6. **Run the checkpoint.**
    Follow <MergeQueue/> in `commands/unit/merge.md` to dispatch the line.
@@ -720,13 +726,11 @@ each item in its `related_to` and `blocked_by`.
    send its producer one message in the same turn. Give the item number, the
    repo or worktree path, the branch, the base hash, the tip hash, and one line
    on what changed.
+   If the producer's session is unavailable, send the change to Morty.
+   Morty reviews in the producer's place.
 2. **Wait in the line.** The review runs while the change waits in the merge
    line. Do not hold its test run for the review.
-3. **Store the go.** The producer runs `approve` for the exact reviewed hash after `reviewed, go`.
-   Only the producer answers; a peer word for it is not the answer.
-   If the producer's session is not live, send the change to morty. morty
-   reviews in its place.
-4. **Findings.** Findings come to you. Decide the repair and send it to the unit.
+3. **Findings.** Findings come to you. Decide the repair and send it to the unit.
    Send the repaired change to the producer again, with the new tip hash and
    the changed files only.
 </ProducerCodeReview>
