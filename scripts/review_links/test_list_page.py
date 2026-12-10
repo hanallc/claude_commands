@@ -6935,6 +6935,66 @@ window.fetch=()=>new Promise(resolve=>{
 """.replace("KEY", json.dumps(key)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_review_frame_keeps_a_complete_change_page(self) -> None:
+        item = self.add("Open a published change", number=1)
+        _, page, status = self.linked_change_records(item)
+        with patch.object(change_review, "_commit"):
+            _ = change_review.set_row_kind(page.review_list, "C1", "See in action", page.production)
+        review = investigation.file(OWNER.id, "Find the cause", "Read the published change.", waiting_why="Work continues.")
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        published = status.root / "change"
+        published.mkdir(parents=True)
+        _ = (published / change_page.MANIFEST).write_text(json.dumps({
+            "review_list": str(page.review_list), "production": str(page.production),
+            "rows": ["C1"], "token": "fixture",
+        }))
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ await until(link);
+ const card=await open(link());
+ check(card.querySelector('.review-box'),'The Studio Review card opens.');
+ const frame=dialog.querySelector('iframe');
+ const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ frame.contentWindow.location.href='/change/changes.html';
+ await loaded;
+ const change=frame.contentDocument?.querySelector('#C1[data-change-card] h1');
+ check(dialog.open && frame.isConnected && getComputedStyle(frame).visibility==='visible' &&
+   change?.textContent==='Keep the List filters and scroll position' && change.getClientRects().length,
+   'The published change remains visible in the Review frame.');
+ check(row(1).querySelector('[data-record-link-notice]').hidden &&
+   document.querySelector('[data-review-refresh-error]').hidden,
+   'Studio shows no load failure for the published change.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_review_frame_keeps_a_static_snapshot(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the snapshot.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", number=1)
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        with self.studio_review_server() as origin:
+            _ = (self.root / "reviews" / "snapshot.html").write_bytes(
+                b'<!doctype html><title>Review snapshot</title>')
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ await until(link);
+ await open(link());
+ const frame=dialog.querySelector('iframe');
+ const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ frame.contentWindow.location.href='/snapshot.html';
+ await loaded;
+ const doc=frame.contentDocument;
+ check(dialog.open && frame.isConnected && getComputedStyle(frame).visibility==='visible' &&
+   doc?.title==='Review snapshot' && doc.body?.lastElementChild?.matches('meta[data-studio-detail-complete]'),
+   'The static snapshot stays visible in the Review frame.');
+ check(row(1).querySelector('[data-record-link-notice]').hidden &&
+   document.querySelector('[data-review-refresh-error]').hidden,
+   'Studio shows no load failure for the static snapshot.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_shows_the_missing_review_card(self) -> None:
         review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)

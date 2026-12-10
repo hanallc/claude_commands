@@ -4565,8 +4565,7 @@ process.stdout.write(JSON.stringify({
         self.assertEqual(response.status, 200)
         self.assertNotIn(response.getheader("X-Frame-Options", "").upper(), ("DENY",))
         self.assertNotIn("frame-ancestors 'none'", response.getheader("Content-Security-Policy", "").lower())
-        page = response.read().decode()
-        self.assertEqual(page, self.expected_page())
+        self.assertEqual(response.read(), page_frame.complete_detail(self.expected_page().encode()))
 
     def test_start_publishes_the_page_before_the_first_queue_reading(self) -> None:
         def view(_folder: Path) -> queue_snapshot.PublishedView:

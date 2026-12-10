@@ -1850,6 +1850,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     """Serve regular files within the snapshot root, without directory indexes."""
 
     close_connection: bool
+    error_message_format: str = page_frame.complete_detail(SimpleHTTPRequestHandler.error_message_format.encode()).decode()
 
     @override
     def send_head(self) -> BinaryIO | None:
@@ -2262,17 +2263,24 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         try:
             stat = os.fstat(stream.fileno())
+            content_type = self.guess_type(str(file))
+            is_html = content_type.startswith("text/html")
             headers = self.gzip_headers() if file.suffix.lower() in GZIP_FILE_SUFFIXES else {}
             compressed = "Content-Encoding" in headers
             encoding = "-gzip" if compressed else ""
+            # Use a new ETag for HTML with the marker in the body.
+            representation = "-html-body-end" if is_html else ""
             etag = (f'"{stat.st_dev:x}-{stat.st_ino:x}-{stat.st_size:x}'
-                    f'-{stat.st_mtime_ns:x}-{stat.st_ctime_ns:x}{encoding}"')
+                    f'-{stat.st_mtime_ns:x}-{stat.st_ctime_ns:x}{representation}{encoding}"')
             modified = stat.st_mtime_ns // 1_000_000_000
             unchanged = self.static_file_unchanged(etag)
             size = stat.st_size
-            if compressed and not unchanged:
+            if (is_html or compressed) and not unchanged:
                 with stream:
-                    wire = gzip_content(stream.read())
+                    body = stream.read()
+                if is_html:
+                    body = page_frame.complete_detail(body)
+                wire = gzip_content(body) if compressed else body
                 stream = BytesIO(wire)
                 size = len(wire)
             self.send_response(304 if unchanged else 200)
@@ -2281,7 +2289,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if unchanged:
                 _ = headers.pop("Content-Encoding", None)
             else:
-                self.send_header("Content-Type", self.guess_type(str(file)))
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(size))
                 self.send_header("X-Content-Type-Options", "nosniff")
             for name, value in headers.items():
@@ -2331,25 +2339,28 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         headers = {"X-Review-Version": version} if version else {}
         if delivery_pending is not None:
             headers["X-Item-Delivery-Pending"] = str(delivery_pending).lower()
-        if content_type.startswith("text/html"):
-            marked = page_frame.complete_detail(content)
-            if marked is not content:
-                content, prepared = marked, b""
-        render_seconds = time.monotonic() - started
+        self.encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip,
+                              detail=(key, time.monotonic() - started))
+
+    def encoded_response(self, status: int, content: bytes, content_type: str,
+                         headers: dict[str, str], prepared: bytes = b"", *, cache_gzip: bool = False,
+                         apply_theme: bool = True, detail: tuple[str, float] | None = None) -> None:
         try:
-            self.encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
+            if content_type.startswith("text/html"):
+                page = page_frame.complete_detail(content)
+                if apply_theme:
+                    server = cast(ReviewLinksServer, self.server)
+                    page = settings_page.with_theme(page, settings_page.theme(server.store_folder))
+                if page is not content:
+                    content, prepared = page, b""
+            self.send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
         except (OSError, ValueError) as error:
+            if detail is None:
+                raise
+            key, render_seconds = detail
             self.close_connection = True
             self.log_error("Detail write failed for %s: render %.3f s, body %d bytes: %s",
                            key, render_seconds, len(content), error)
-
-    def encoded_response(self, status: int, content: bytes, content_type: str,
-                         headers: dict[str, str], prepared: bytes = b"", *, cache_gzip: bool = False) -> None:
-        if content_type.startswith("text/html"):
-            themed = settings_page.with_theme(content, settings_page.theme(cast(ReviewLinksServer, self.server).store_folder))
-            if themed is not content:
-                content, prepared = themed, b""
-        self.send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
 
     def send_encoded_response(self, status: int, content: bytes, content_type: str,
                               headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
@@ -3678,7 +3689,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         content = self.studio_picture_deletes(page.body)
         prepared = page.gzip_body if content is page.body else b""
-        self.send_encoded_response(200, content, "text/html; charset=utf-8", headers, prepared)
+        self.encoded_response(200, content, "text/html; charset=utf-8", headers, prepared, apply_theme=False)
 
     def org_chart_document(self, fields: dict[str, list[str]]) -> None:
         """Serve the org chart of the Studio and the queue of the open person (List 1103)."""
@@ -5502,6 +5513,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     else:
                         self.json_response(503, {"reason": send_hold.MAY_HAVE_LEFT})
                     return
+            if result.content_type.startswith("text/html"):
+                self.encoded_response(result.status, result.body, result.content_type, {}, apply_theme=False)
+                return
             self.send_response(result.status)
             self.send_header("Content-Type", result.content_type)
             self.send_header("Content-Length", str(len(result.body)))
