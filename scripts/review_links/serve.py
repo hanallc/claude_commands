@@ -5876,6 +5876,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
             staff_scope=self.staff_read_scope, report=journal_line if initialize_review and mode is ServerMode.LIVE
             else None)
+        if initialize_review and mode is ServerMode.LIVE:
+            self.review_cache.prepare_initial_snapshot()
         self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache(self.review_cache.question_queue)
         self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,

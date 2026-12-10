@@ -9153,6 +9153,30 @@ addEventListener('DOMContentLoaded', async () => {
             finally:
                 connection.close()
 
+    def test_live_server_reads_question_history_before_binding(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        bind = serve.ReviewLinksServer.server_bind
+        assemble = review_page.build_snapshot
+
+        def build(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
+            self.assertIn(key, {item.key for item in prepared.questions})
+            return assemble(root, prepared=prepared)
+
+        def bind_with_snapshot(server: serve.ReviewLinksServer) -> None:
+            self.assertIn(key, server.review_cache.get().records)
+            bind(server)
+
+        with (patch.object(serve.ReviewLinksServer, 'server_bind', bind_with_snapshot),
+              patch.object(review_page, 'build_snapshot', side_effect=build),
+              started_review_server(('127.0.0.1', 0), case.root, initialize_review=True) as server,
+              patch.object(self.server, 'review_cache', server.review_cache),
+              patch.object(review_items, 'question_items', side_effect=AssertionError('A page read Question history.'))):
+            reply = self.request(review_page.PAGE_PATH + '?index=1')
+        self.assertEqual(reply.status, 200)
+        rows = test_review_page.unpack_index(json.dumps(json.loads(reply.body)['index']))
+        self.assertIn(key, {entry['key'] for entry in rows})
+
     def test_server_recovers_legacy_transfer_before_moving_its_proof(self) -> None:
         from scripts.review_links.test_review_submissions import request
 
