@@ -20,6 +20,7 @@ from typing import NotRequired, TypedDict, cast
 
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.process_group import run_process_group
+from scripts.message.send_result import HandoffWait
 from scripts.production import change_routing, delivery_state
 from scripts.review_links import question_record
 
@@ -76,6 +77,9 @@ class ImageAnswer(TypedDict):
     answered: list[str]
     recipients: list[str]
     confirmed: list[str]
+    owner_feedback: NotRequired[bool]
+    pending: NotRequired[bool]
+    waits: NotRequired[dict[str, HandoffWait]]
 
 
 class ImageAnswers(ImageReference):
@@ -130,17 +134,20 @@ def is_removed(folder: Path) -> bool:
     return True
 
 
-def deleted_answer_ids(directory: Path, *, include_removed: bool = False) -> Iterator[str]:
-    """Find saved answers for missing records and, if requested, removed pictures."""
+def saved_answer_ids(directory: Path) -> Iterator[str]:
     for path in sorted(directory.glob(f"{_ANSWERS_PREFIX}*.json")):
         identity = path.stem.removeprefix(_ANSWERS_PREFIX)
+        if IDENTITY.fullmatch(identity) and not path.is_symlink():
+            yield identity
+
+
+def deleted_answer_ids(directory: Path) -> Iterator[str]:
+    """Find saved answers for missing records."""
+    for identity in saved_answer_ids(directory):
         folder = directory / identity
-        if not IDENTITY.fullmatch(identity) or path.is_symlink() or folder.is_symlink():
+        if folder.is_symlink():
             continue
         try:
-            if include_removed and is_removed(folder):
-                yield identity
-                continue
             _ = (folder / RECORD).lstat()
         except FileNotFoundError:
             yield identity
@@ -193,6 +200,15 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             if not isinstance(words, str):
                 raise ValueError(f"{identity}: invalid image answer words")
             saved["words"] = words
+        if fields.get("owner_feedback") is True:
+            saved["owner_feedback"] = True
+        if fields.get("pending") is True:
+            saved["pending"] = True
+        if "waits" in fields:
+            waits = fields["waits"]
+            if not isinstance(waits, dict):
+                raise ValueError(f"{identity}: invalid image answer waits")
+            saved["waits"] = {recipient: HandoffWait(wait) for recipient, wait in cast(dict[str, str], waits).items()}
         answers["attempts"][key] = saved
     return answers
 

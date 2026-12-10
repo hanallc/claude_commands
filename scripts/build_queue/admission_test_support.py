@@ -16,6 +16,7 @@ import errno
 import math
 import os
 import json
+import re
 from pathlib import Path
 import select
 from selectors import EVENT_READ, EVENT_WRITE
@@ -41,6 +42,7 @@ from scripts.build_queue import admission_records as records
 from scripts.build_queue import named_machines
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import placement, queue_snapshot
+from scripts.production import staff
 from scripts.mac_test import claim_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue.queue_fixture import blocking_slot, fixture_reservation, write_process, write_scope
@@ -140,12 +142,13 @@ class ObservedAdmissionServer(service.AdmissionServer):
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
-                 mac_queue_caller: Callable[[int], bool] | None = None) -> None:
+                 member_row: Callable[[str], staff.StaffRow | None] | None = None) -> None:
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
         super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
-                         job_start_reader=job_start_reader, caller_role=caller_role, mac_queue_caller=mac_queue_caller)
+                         job_start_reader=job_start_reader, caller_role=caller_role,
+                         member_row=member_row)
 
     @override
     def close(self) -> None:
@@ -524,9 +527,9 @@ class AdmissionFixture(ExitStack):
             self.job_starts: dict[int, records.CiJobStart] = {}
             # The test process has no Claude session chain; a test that checks List 845 sets its own role.
             self.caller_role: Callable[[int], named_machines.CallerRole] = (
-                lambda pid: named_machines.ShowrunnerCaller("fixture showrunner"))
-            # The test process runs no mac_queue_run.py; a test of the Mac queue route sets its own answer.
-            self.mac_queue_caller: Callable[[int], bool] = lambda pid: False
+                lambda pid: named_machines.ProducerCaller("fixture producer"))
+            # The test reads no live staff record; a test of a machine permission sets its own rows (List 2602).
+            self.member_row: Callable[[str], staff.StaffRow | None] = lambda reference: None
             self.server: ObservedAdmissionServer = self.new_server()
         except BaseException:
             self.close()
@@ -539,7 +542,7 @@ class AdmissionFixture(ExitStack):
                                          before_admission=self.advance_idle_spacing, host_probe=self.read_provider,
                                          job_start_reader=self.read_job_start,
                                          caller_role=lambda pid: self.caller_role(pid),
-                                         mac_queue_caller=lambda pid: self.mac_queue_caller(pid))
+                                         member_row=lambda reference: self.member_row(reference))
         if start:
             server.start()
         return server
@@ -779,11 +782,23 @@ class AdmissionFixture(ExitStack):
                 return [wire.parse_reply(stream.readline())]
 
     def occupy_host(self) -> wire.Admitted:
-        """Keep one measured run active without another memory keep-aside."""
+        """Keep one measured run active without another memory keep-aside.
+
+        The scenery run gets room to start, then the test's own memory reading returns (List 2671).
+        """
+        meminfo = self.readings.host_path
+        saved = meminfo.read_text() if meminfo.exists() else None
+        if saved is not None:
+            _ = meminfo.write_text(re.sub(r"^MemAvailable:.*$", "MemAvailable: " + str(60 * GIB // 1024) + " kB",
+                                          saved, flags=re.MULTILINE))
         with self.loop_turn():
             request = self.request(need=GIB, run=self.run_owner())
             request = replace(request, sidecar=str(self.scope(request.owner)))
-            grant = only_admitted(self.server.handle_request(request))
+            try:
+                grant = only_admitted(self.server.handle_request(request))
+            finally:
+                if saved is not None:
+                    _ = meminfo.write_text(saved)
             self.scenery_reservations.add(grant.reservation)
             self.allow_next_start()
             return grant
