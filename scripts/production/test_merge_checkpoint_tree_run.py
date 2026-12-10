@@ -1,7 +1,7 @@
 """Test checkpoint gates on exact Git trees."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 import os
 from pathlib import Path
 import shlex
@@ -384,18 +384,16 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
                                           "--delivers", DELIVERS, "--scratch", str(self.state)]) + "\n",
                              encoding="utf-8")
 
-        run_batch_tests = merge_checkpoint.run_batch_tests
+        run_tree = cast(Callable[..., merge_bisect.GateResult | merge_bisect.MergeConflict], merge_checkpoint.run_tree)
 
-        def run_singleton(reference: merge_checkpoint.MergeRequest, paths: tuple[str, ...],
-                          requests: Iterable[merge_checkpoint.MergeRequest],
-                          paths_for_row: Callable[[merge_checkpoint.MergeRequest], tuple[str, ...]],
-                          log: Path, rollback: merge_checkpoint.BatchGateRun) -> str:
-            result = run_batch_tests(reference, paths, requests, paths_for_row, log, rollback, run_to_end=True)
+        def check_gate(*args: object, **kwargs: object) -> merge_bisect.GateResult:
+            result = run_tree(*args, **kwargs)
+            assert isinstance(result, merge_bisect.GateResult), result
             self.assertEqual(len(result.selected), 2)
             self.assertEqual(result.results, dict.fromkeys(result.selected, merge_bisect.PASSED))
-            return "merge test 1, merge test 2"
+            return result
 
-        with patch.object(merge_checkpoint, "run_batch_tests", side_effect=run_singleton) as run:
+        with patch.object(merge_checkpoint, "run_tree", side_effect=check_gate) as run:
             result = self.invoke(["--production", "example", "--batch", str(batch)])
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

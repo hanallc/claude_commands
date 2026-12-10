@@ -29,7 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -135,6 +135,7 @@ from scripts.copies import copies
 from scripts.build_queue.admission_records import ItemRecord
 from scripts.lib import build_folders, cancellation, code_pin, git_files, git_merge_tree, merged_branch
 from scripts.lib.atomic_file import is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic
+from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
 from scripts.production import behavior_check, change_review, checkpoint_gate, land_queue, land_runs, merge_bisect
 from scripts.production import merge_group_record, production_log, promotion, the_list
 from scripts.production.development_roles import is_test_role
@@ -3397,6 +3398,48 @@ def _require_legacy_exclusion(checkout: BatchGateRun, tip: str) -> None:
                                    "resolve the ancestor before you resend this checkpoint")
 
 
+def run_batch_probes(red: BatchRed, commits: Sequence[str]) -> tuple[subprocess.CompletedProcess[str], ...]:
+    """Test the selected modules in parallel on numbered copies of pinned main.
+
+    An empty commit probes main alone. Each probe uses the checkpoint gate targets.
+    """
+    checkout = red.rollback.production.checkout
+    outer = copies.COMMAND_LOCKS.get()
+    try:
+        owner = copies.source_owner(showrunner_checkout(red.rollback.production))
+        with ExitStack() as held:
+            probes: list[tuple[str, checkpoint_gate.CheckpointTestStep, checkpoint_gate.GateStepLaunch]] = []
+            for commit in commits:
+                before = copies.COMMAND_LOCKS.get()
+                merge = copies.MergeRevision(commit) if commit else copies.NO_MERGE
+                tree = held.enter_context(copies.standing(owner, checkout, copies.CommittedSource(red.main_tip),
+                                                          merge=merge, step="test-modules"))
+                # Keep the parent leases and this probe's copy lease.
+                locks = (*outer, *(fd for fd in copies.COMMAND_LOCKS.get() if fd not in before))
+                command = checkpoint_gate.batch_module_command(red.red[0], checkout, tree)
+                assert command is not None
+                # Check the targets before starting the probes.
+                _ = checkpoint_gate.checkpoint_gate_targets(command, tree)
+                submitted = checkpoint_gate.gate_step_command(command, tree, locks)
+                probes.append((commit, checkpoint_gate.CheckpointTestStep("batch module probe", command, tree),
+                               checkpoint_gate.GateStepLaunch(submitted, tree, locks, dict(os.environ))))
+            results = checkpoint_gate.run_gate_step_commands([launch for _, _, launch in probes])
+            with red.log.open("a", encoding="utf-8") as output:
+                for (commit, _, _), result in zip(probes, results, strict=True):
+                    _ = output.write(f"\nProbe {commit or 'main'} on {red.main_tip}\n")
+                    _ = output.write(result.stdout + result.stderr)
+                    _ = output.write(f"\nPROBE_EXIT={result.returncode}\n")
+            for (_, step, _), result in zip(probes, results, strict=True):
+                checkpoint_gate.stop_test_without_result(step, result, red.log, merge_head="")
+            return results
+    except (build_folders.CommandPublicationRefused, build_folders.PublicationNameHeld,
+            build_folders.BuildFolderClaimHeld, build_folders.CopySourceBusy) as error:
+        detail = f"batch module probe could not complete placement. Gate status {GATE_PRELAUNCH_REFUSED_STATUS}. {error}"
+        raise checkpoint_gate.Stop("test", "blocked", detail, f"Check the gate placement in {red.log}.") from error
+    except (copies.CopyError, scratch.ScratchError) as error:
+        raise checkpoint_gate.Stop("batch probe", "held", str(error), str(error)) from error
+
+
 def finish_batch_stop(stop: checkpoint_gate.Stop, notices: Iterable[BatchStopNotice], *,
                       record_results: bool = True) -> int:
     """Send all stop notices and record the results."""
@@ -4225,9 +4268,10 @@ def _restore_group_filing_holds(group: merge_group_record.GroupRecord) -> None:
             return FiledBlockingItem(destination)
         return land_queue.FilingFailed.STILL_UNFILED
 
-    with land_queue.edited() as items:
+    with land_queue.edited() as items, cancellation.deferred_stops():
         replacements: dict[str, str] = {}
         for row in items:
+            cancellation.check()
             if blockers := row.get("held_on"):
                 land_queue._retry_failed_filings(blockers, replacements, saved)  # pyright: ignore[reportPrivateUsage]
                 row["held_on"] = list(dict.fromkeys(replacements.get(blocker, blocker) for blocker in blockers))
@@ -4360,10 +4404,12 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
             return items[request.commit]
 
         with ExitStack() as waits:
-            for request in by_commit.values():
-                if isinstance(request.kind, CodeCheckpoint) and not docs:
-                    _ = waits.enter_context(gate_wait(request.unit.worktree, request.phase,
-                                                     request.unit.name, request.commit))
+            with cancellation.deferred_stops():
+                for request in by_commit.values():
+                    cancellation.check()
+                    if isinstance(request.kind, CodeCheckpoint) and not docs:
+                        _ = waits.enter_context(gate_wait(request.unit.worktree, request.phase,
+                                                         request.unit.name, request.commit))
             if formatted:
                 _checkout_group_tip(production, formatted)
                 result = _test_group_tip(production, tuple(sorted(paths)), commands, formatted, run.base_commit, log,
@@ -4590,8 +4636,9 @@ def _regate_after_invocation_change(batch: _GroupBatch, group: merge_group_recor
 def _clear_ancestor_holds(blockers: frozenset[str], labels: frozenset[str] | None = None) -> None:
     if not blockers or isinstance(land_queue.read_items(), land_queue.NoLine):
         return
-    with land_queue.edited() as items:
+    with land_queue.edited() as items, cancellation.deferred_stops():
         for row in items:
+            cancellation.check()
             if (labels is None or row["label"] in labels) and (holds := row.get("held_on")):
                 row["held_on"] = [hold for hold in holds if hold not in blockers]
 
@@ -4717,9 +4764,10 @@ def _remove_queued_checkpoint(request: MergeRequest) -> None:
         return resolved.commit == request.commit
 
     parser = checkpoint_parser(batch_item=True, saved_item=True, require_started=False)
-    with land_queue.edited() as items:
+    with land_queue.edited() as items, cancellation.deferred_stops():
         remaining: list[land_queue.LineItem] = []
         for row in items:
+            cancellation.check()
             commits = [queued for queued in row["commits"] if not land_runs.holds((request.commit,), queued)]
             batch = row["batch"]
             if batch:
@@ -4730,6 +4778,7 @@ def _remove_queued_checkpoint(request: MergeRequest) -> None:
                     continue
                 kept: list[str] = []
                 for line in lines:
+                    cancellation.check()
                     try:
                         args = parser.parse_args(shlex.split(line))
                     except (Refusal, ValueError):
@@ -5316,10 +5365,11 @@ def run_handoff(request: ChildHandoffRequest) -> int:
             return
         try:
             with child_handoff_wait(request.child.name, checkpoint):
-                _ = checkpoint_tests(request.production, paths, checkpoint, request.merge_tests,
-                                     request.flakes, request.scratch, test_tip, request.flaky_tests,
-                                     before_merge_tip=before_merge_tip,
-                                     item=_merge_job_item(request.list_item, checkout, checkpoint, request.child.owner.id))
+                item = _merge_job_item(request.list_item, checkout, checkpoint, request.child.owner.id)
+                with copies.export_item(item):
+                    _ = checkpoint_tests(request.production, paths, checkpoint, request.merge_tests,
+                                         request.flakes, request.scratch, test_tip, request.flaky_tests,
+                                         before_merge_tip=before_merge_tip)
         except (OSError, ValueError) as error:
             raise checkpoint_gate.Stop("red", "failed", str(error), "repair the test logging failure and send a new checkpoint") from error
 

@@ -24,7 +24,8 @@ from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import placement
 from scripts.build_queue import remote_use as remote
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, HAND_MADE, VERIFY_VERBS as VERIFY_VERBS,
-    GateJobNotRecorded, NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
+    GateJobNotRecorded, ItemPayload as ItemPayload, ItemRecord as ItemRecord, ItemSource as ItemSource,
+    NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
     VerifyStep as VerifyStep, VerifyVerb as VerifyVerb)
 from scripts.build_queue.snapshot_codec import parse_snapshot_value, row_what, select_queue_name, snapshot_value, wait_line_name
 from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, LiveBuildRun, NoLiveBuildRun,
@@ -480,46 +481,6 @@ class StepPlan:
     def __post_init__(self) -> None:
         if not 1 <= self.number <= self.count:
             raise ValueError("the step number must be within the plan")
-
-
-ItemSource = Literal["SUBMITTED", "DELIVERY_RECORD", "PHASE", "STANDING", "MISSING"]
-
-
-class ItemPayload(TypedDict):
-    """The List item fields sent to a guest."""
-
-    item: str
-    source: ItemSource
-
-
-@dataclass(frozen=True)
-class ItemRecord:
-    """The List item and its source in a saved job record."""
-
-    item: str
-    source: ItemSource
-
-    def __post_init__(self) -> None:
-        if self.source == "STANDING" and not self.item:
-            return
-        if self.source == "MISSING":
-            if self.item:
-                raise ValueError("A List item with source MISSING must be empty.")
-        elif re.fullmatch(r"L[1-9][0-9]*", self.item) is None:
-            raise ValueError("Use --item L<number> to name the List item.")
-
-    @classmethod
-    def from_source(cls, item: str, source: str) -> ItemRecord:
-        """Read the List item and source sent by the submitting process."""
-        if item == "MISSING" and source in ("STANDING", "MISSING"):
-            return cls("", source)
-        if source in ("SUBMITTED", "DELIVERY_RECORD", "PHASE", "STANDING"):
-            return cls(item, source)
-        raise ValueError("The List item source is invalid.")
-
-    def payload(self) -> ItemPayload:
-        """Send the List item to a guest."""
-        return {"item": self.item, "source": self.source}
 
 
 MISSING_ITEM = ItemRecord("", "MISSING")

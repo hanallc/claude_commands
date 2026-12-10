@@ -1293,7 +1293,7 @@ print("placement image", flush=True)
                     offload.report_placement_result(controller, runner, result)
                     self.assertEqual([type(reply) for reply in replies], [wire.PlacementWait, wire.Assignment])
                     self.assertEqual(client.main(arguments), 0)
-                    self.assertEqual(replies[-1], wire.Assignment(assignment))
+                    self.assertEqual(replies[-1], wire.Assignment(assignment, item=records.MISSING_ITEM))
 
                     # The next report can finish after the start operation ends. The kept claim remains.
                     controller.pending = offload.SettledDispatchOperations()
