@@ -1288,7 +1288,8 @@ The Spend card lists finished runs by size for the last `run_cost_days` days.
 The table shows Test all, Test affected, Test named, and Total. Test all includes nightly runs.
 Each group shows its count, median box time, and the cost of that time at the cheapest deployed Spot price.
 The cell tooltips show the totals for the window. The Test all indicator turns green at `min_runs_per_instance_type`.
-The mark identifies the latest Test all launch. Runs without a recorded step supply no table data.
+The **gate now** mark identifies the first choice for the next gate.
+Runs without a recorded step supply no table data.
 Gate price estimates, the break-even report, and placement use the same full-run box times.
 Only `test-all` and `test-nightly` supply those times. The Both scope adds the targeted run times.
 Named runs and runs without a recorded step supply no full-run box time.
