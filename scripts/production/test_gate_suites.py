@@ -419,7 +419,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 def route(repo: Path, *, mode: gate.SuiteMode, full: bool,
                           module_time_limit_s: float, selected: gate.AllModules | gate.TreeSelection,
                           gate_job: StepJob | GateJobNotRecorded, type_dirs: Sequence[str],
-                          assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope) -> gate.GateRun | str:
+                          assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope,
+                          reuse_saved_passes: bool) -> gate.GateRun | str:
                     # Only a type check run asks the AWS box for the type check.
                     self.assertEqual(type_dirs, ())
                     self.assertEqual(assignment, aws.assignment)
@@ -428,6 +429,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                     self.assertEqual(repo, self.checkout)
                     self.assertEqual(mode, gate.SuiteMode.TARGETED)
                     self.assertFalse(full)
+                    self.assertFalse(reuse_saved_passes)
                     self.assertEqual(module_time_limit_s, gate.DEFAULT_MODULE_TIME_LIMIT_S)
                     routed.append(selected)
                     if change.startswith("fallback-"):
