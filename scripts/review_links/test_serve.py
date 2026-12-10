@@ -11121,6 +11121,35 @@ addEventListener('DOMContentLoaded', async () => {
                              (200, {'outcome': 'unknown'}))
         self.assertEqual(investigation.records(morty.id), [])
 
+    def test_interrupted_review_save_reads_only_the_question_in_the_attempt(self) -> None:
+        case = self.review_fixture()
+        key = case.question('Recover this saved Question')
+        other = case.question('Leave this Question alone')
+        snapshot = review_page.build_snapshot(case.root)
+        source = snapshot.records[key].source
+        unrelated = snapshot.records[other].source
+        assert isinstance(source, review_items.QuestionSource)
+        assert isinstance(unrelated, review_items.QuestionSource)
+        words = 'Use the wide layout for this Question.'
+        form = case.card_body(snapshot, key, 'answer', words)
+        attempt = secrets.token_hex(16)
+        _ = self.server.review_attempts.start_save(attempt)
+        interrupted = self.server.review_attempts.interrupted(attempt)
+        assert isinstance(interrupted, serve.InterruptedReviewSave)
+        event = review_events.ReviewLog(interrupted.since, 'nate', 'Answer: ' + words)
+        for record in (source.record, unrelated.record):
+            update_registration.write_question_record(replace(record, status='closed', item={
+                **record.item, 'review_log': review_events.encode((event,)),
+            }))
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server.review_cache, 'root', case.root),
+              patch.object(record_store, 'read_header', wraps=record_store.read_header) as header):
+            status, report = self.review_save_report(form, attempt, 'The reply was lost.')
+        self.assertEqual(status, 200, report)
+        self.assertEqual((status, report['outcome'], report['words_saved']), (200, 'saved', True))
+        opened = {cast(Path, invocation.args[0]) for invocation in header.call_args_list}
+        self.assertIn(source.record.path, opened)
+        self.assertNotIn(unrelated.record.path, opened)
+
     def test_review_restart_recovers_an_interrupted_hold_replay_as_unknown(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
@@ -11951,6 +11980,72 @@ addEventListener('DOMContentLoaded', async () => {
                     settings = re.search(rb'<div data-card-settings hidden>([^<]+)</div>', response.body)
                     assert settings is not None
                     self.assertEqual(json.loads(html.unescape(settings[1].decode()))["entry"]["key"], key)
+
+    def test_saved_question_reads_only_matching_history(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        case = self.review_fixture()
+        key = case.question('Saved layout Question')
+        other = case.question('Another Question for the same owner')
+        snapshot = review_page.build_snapshot(case.root)
+        source = snapshot.records[key].source
+        unrelated = snapshot.records[other].source
+        assert isinstance(source, review_items.QuestionSource)
+        assert isinstance(unrelated, review_items.QuestionSource)
+        owner = fixture_member('producer', name='other-question-owner').id
+        unrelated_store = record_store.default_question_folder(owner)
+        elsewhere = unrelated_store / 'question-unrelated.md'
+        elsewhere.parent.mkdir(parents=True)
+        update_registration.write_question_record(replace(unrelated.record, owner=owner, path=elsewhere, status='closed'))
+        update_registration.write_question_record(replace(unrelated.record, status='closed'))
+        image = new_item_dialog.ImageReference('a123456789ab', 'image.png')
+        origin = new_item_dialog.ReviewSubmission('saved-layout', 'saved', new_item_dialog.NoEvidence(), (image,))
+        png = base64.b64decode(PNG)
+        path = review_submissions.image_folder(origin) / image.id / image.file
+        path.parent.mkdir(parents=True)
+        _ = path.write_bytes(png)
+        archive = source.record.path.parent / 'archive' / source.record.path.name
+        archive.parent.mkdir()
+        source.record.path.unlink()
+        update_registration.write_question_record(replace(source.record, path=archive, status='closed', item={
+            **source.record.item, 'review_id': 'Q8', 'review_submission': new_item_dialog.stored_submission(origin),
+        }))
+        snapshot = review_page.build_snapshot(case.root)
+        self.assertNotIn(key, snapshot.records)
+        review = review_page.PAGE_PATH
+        studio = list_page.STUDIO_CARD_PATH
+        shown_id = f'{review_items.name(source.record.owner, snapshot.members).lower()}/q8'
+        attachment = html.unescape(review_page.attachment_url(key, image))
+        with (patch.object(self.server.review_cache, 'get', return_value=snapshot),
+              patch.object(self.server.review_cache, 'root', case.root),
+              patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'),
+              patch.object(record_store, 'read_header', wraps=record_store.read_header) as header,
+              patch.object(review_items, 'question_item', wraps=review_items.question_item) as project):
+            for route, shown in (
+                    (review + '?' + urlencode({'filed': key}), False),
+                    (review_page.card_url(key), False),
+                    (studio + '?' + urlencode({'body': key}), False),
+                    (attachment, False),
+                    (review + '?' + urlencode({'filed': shown_id, 'item-kind': 'id'}), True),
+                    (studio + '?' + urlencode({'body': shown_id, 'item-kind': 'id'}), True)):
+                with self.subTest(route=route):
+                    header.reset_mock()
+                    project.reset_mock()
+                    reply = self.request(route)
+                    self.assertEqual(reply.status, 200, reply.body[-500:])
+                    if 'filed=' in route:
+                        self.assertEqual(json.loads(reply.body), {'url': ''})
+                    elif route == attachment:
+                        self.assertEqual(reply.body, png)
+                    else:
+                        self.assertIn(b'Saved layout Question', reply.body)
+                    opened = {cast(Path, invocation.args[0]) for invocation in header.call_args_list}
+                    self.assertIn(archive, opened)
+                    self.assertNotIn(elsewhere, opened)
+                    if not shown:
+                        self.assertNotIn(unrelated.record.path, opened)
+                    self.assertEqual({cast(update_registration.QuestionRecord, invocation.args[0]).path
+                                      for invocation in project.call_args_list}, {archive})
 
     def test_studio_inline_team_question_uses_the_review_answer(self) -> None:
         case, key, row = self.filed_studio_team_question()
