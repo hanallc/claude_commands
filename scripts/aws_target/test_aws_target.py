@@ -6,6 +6,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
+import fcntl
 from functools import partial
 from io import StringIO
 import json
@@ -188,10 +189,23 @@ class HanaGpuSnapshotTests(CostFixture):
                                   + 'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8')
         now = 1768478400
         reads: list[str] = []
+        published: list[Path] = []
+        lock_path = self.state / ledger.LAUNCH_JOURNAL_LOCK
+        replace_at = os.replace
+
+        def check_replace(source: Path, target: Path) -> None:
+            if target == self.state / 'spot-prices.json':
+                with lock_path.open('a') as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                published.append(target)
+            replace_at(source, target)
 
         def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
                     check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
             del capture_output, text, timeout, check, env
+            with lock_path.open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if 'describe-spot-price-history' in arguments:
                 sizes = arguments[arguments.index('--instance-types') + 1:arguments.index('--product-descriptions')]
                 reads.extend(sizes)
@@ -201,10 +215,12 @@ class HanaGpuSnapshotTests(CostFixture):
             self.assertIn('get-service-quota', arguments)
             return subprocess.CompletedProcess(arguments, 0, '{"Quota":{"Value":8}}', '')
 
-        with mock.patch.object(plan_identity, 'plan_credentials',
-                               side_effect=plan_identity.PlanIdentityRefused('The AWS plan key is missing.')):
+        with (mock.patch.object(plan_identity, 'plan_credentials',
+                                side_effect=plan_identity.PlanIdentityRefused('The AWS plan key is missing.')),
+              mock.patch.object(os, 'replace', side_effect=check_replace)):
             status = aws_target.snapshot(self.settings, self.state, execute=execute, clock=lambda: now)
         self.assertEqual(status, 0)
+        self.assertEqual(published, [self.state / 'spot-prices.json'])
         self.assertEqual(reads.count('g6.2xlarge'), 1)
         self.assertEqual(reads.count('g4dn.2xlarge'), 1)
         prices = ledger.read_spot_prices(self.state)

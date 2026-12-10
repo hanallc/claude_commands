@@ -809,9 +809,9 @@ def write_spot_prices(directory: Path, prices: Sequence[RegionalSpotPrice]) -> N
     document = {'prices': [dict(region=row.region, zone=row.zone, instance_type=row.instance_type,
         usd_per_hour=str(row.usd_per_hour), read_at=row.read_at) for row in prices]}
     directory.mkdir(parents=True, exist_ok=True)
-    with (directory / 'spot-prices.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        write_text_atomic(directory / 'spot-prices.json', json.dumps(document, sort_keys=True) + '\n')
+    content = json.dumps(document, sort_keys=True) + '\n'
+    with exclusive(directory / LAUNCH_JOURNAL_LOCK):
+        write_text_atomic(directory / 'spot-prices.json', content)
 
 
 GATE_CLI_CALLS_FIELD = 'aws_cli_calls'
@@ -4013,9 +4013,8 @@ class CostLedger:
             raise SpendingInputsChanged('Cost files changed during the spending check')
         with ExitStack() as locks:
             def verify_and_lock() -> None:
-                prices = locks.enter_context(exclusive(self.directory / 'spot-prices.lock', wait=False))
-                journal = locks.enter_context(exclusive(self.directory / LAUNCH_JOURNAL_LOCK, wait=False))
-                if prices is LockResult.BUSY or journal is LockResult.BUSY:
+                publication = locks.enter_context(exclusive(self.directory / LAUNCH_JOURNAL_LOCK, wait=False))
+                if publication is LockResult.BUSY:
                     raise SpendingInputsChanged('Cost files changed during the spending check')
                 lock = locks.enter_context((self.directory / 'cost-ledger.lock').open('a'))
                 if isinstance(lock_wait, LedgerLockDeadline):

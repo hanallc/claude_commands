@@ -702,8 +702,9 @@ The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and
 Admission uses the saved closed charges while the input revision and accounting day match.
 It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
 The worker prepares spending before it acquires `cost-ledger.lock` and checks the revision before it replaces the record.
-The worker takes the Spot price and launch journal locks before it takes `cost-ledger.lock`.
-It holds all three locks during the version check and replacement.
+The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
+It holds both locks during the version check and replacement.
+The launch journal lock protects launch appends and Spot snapshot replacements.
 The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
 Cleanup writes the confirmed outcome to history before it replaces the start record.
 A retry keeps the first outcome for the same open booking and owner.
@@ -912,7 +913,9 @@ The hourly timer starts one hour after the last run ends, so two hourly reads ar
 A failed regional read can leave older values in the snapshot.
 It tries `deploy_price_fill_attempts=3` times, `deploy_price_fill_pause_s=10` seconds apart, while IAM shows the new policy.
 The deploy prints the reasons and sends no alert; a failed fill does not fail the deploy, and the hourly refresh sends the alert.
-The snapshot takes `spot-prices.lock` without blocking.
+The snapshot takes `spot-prices.lock` without blocking to prevent overlapping refreshes.
+It takes `cloud-gate-launches.lock` only when it publishes the snapshot.
+A refresh can read from AWS while the ledger commits a booking.
 It reads each distinct `spot_candidate_regions` region once.
 Each regional read requests Linux/UNIX prices for all standard and GPU types.
 The AWS CLI reads all pages, and the reader selects the latest price for each type and zone.

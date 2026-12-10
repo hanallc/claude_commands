@@ -2013,7 +2013,9 @@ class LedgerTests(CostFixture):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return glob(path, pattern)
 
-        with mock.patch.object(Path, 'glob', autospec=True, side_effect=check_scan):
+        with ((staging / 'spot-prices.lock').open('a') as refresh,
+              mock.patch.object(Path, 'glob', autospec=True, side_effect=check_scan)):
+            fcntl.flock(refresh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertIsInstance(book.reserve_gate(self.settings, pending), ledger.GateReserved)
 
     def test_compact_publish_holds_the_launch_writer_lock_during_replace(self) -> None:
@@ -2028,10 +2030,9 @@ class LedgerTests(CostFixture):
 
         def check_replace(source: Path, target: Path) -> None:
             if target == book.path:
-                for name in ('spot-prices.lock', ledger.LAUNCH_JOURNAL_LOCK):
-                    with (staging / name).open('a') as lock:
-                        with self.assertRaises(BlockingIOError):
-                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with (staging / ledger.LAUNCH_JOURNAL_LOCK).open('a') as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             replace_at(source, target)
 
         with mock.patch.object(os, 'replace', side_effect=check_replace):

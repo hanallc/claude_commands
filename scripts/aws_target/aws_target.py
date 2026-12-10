@@ -748,7 +748,9 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
         def save_snapshot() -> None:
             if isinstance(streak, SnapshotFailureStreak):
                 output['failure_streak'] = streak.record()
-            write_text_atomic(directory / 'spot-prices.json', json.dumps(output, sort_keys=True) + '\n')
+            content = json.dumps(output, sort_keys=True) + '\n'
+            with exclusive(directory / ledger.LAUNCH_JOURNAL_LOCK):
+                write_text_atomic(directory / 'spot-prices.json', content)
 
         save_snapshot()
         try:
