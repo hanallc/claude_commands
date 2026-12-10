@@ -9,7 +9,7 @@ import json
 import re
 import sys
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import Enum, StrEnum
@@ -970,6 +970,21 @@ def read_submission(value: object) -> ReviewSubmission:
     data = read_evidence(row["page_state_data"]) if row.get("page_state_data") is not None else None
     if data is not None and not isinstance(data, PageDataEvidence):
         raise SubmissionError("Invalid page data in Review submission.")
+    revision = read_reply_wait_revision(row)
+    page_state: BugPageState | NoBugPageState = NoBugPageState()
+    if row.get("page_state") is not None:
+        url_chars = conf.read("review_links").whole_upper_bound("new_item.max_page_url_chars")
+        page_state = read_bug_page_state(row["page_state"], url_chars) or NoBugPageState()
+    return ReviewSubmission(
+        read_request_id(row.get("request_id")), _text(row.get("request_digest"), "Request digest", 64),
+        read_evidence(row.get("evidence")), images, page_state, data,
+        capture_intent=_read_capture_intent(row["capture_intent"]) if "capture_intent" in row else NoDeferredCapture.ABSENT,
+        reply_wait_revision=revision,
+        image_digests=tuple(image_digests),
+        notice=_read_notice(row.get("notice")), assignment=_read_assignment(row.get("assignee_id")))
+
+
+def read_reply_wait_revision(row: Mapping[str, object]) -> reply_proofs.ReplyWaitRevision:
     revision = row.get("reply_wait_revision", reply_proofs.INITIAL_REPLY_WAIT)
     if not isinstance(revision, str):
         raise SubmissionError("Invalid reply wait revision.")
@@ -979,17 +994,15 @@ def read_submission(value: object) -> ReviewSubmission:
                 raise ValueError
         except ValueError:
             raise SubmissionError("Invalid reply wait revision.") from None
-    page_state: BugPageState | NoBugPageState = NoBugPageState()
-    if row.get("page_state") is not None:
-        url_chars = conf.read("review_links").whole_upper_bound("new_item.max_page_url_chars")
-        page_state = read_bug_page_state(row["page_state"], url_chars) or NoBugPageState()
-    return ReviewSubmission(
-        read_request_id(row.get("request_id")), _text(row.get("request_digest"), "Request digest", 64),
-        read_evidence(row.get("evidence")), images, page_state, data,
-        capture_intent=_read_capture_intent(row["capture_intent"]) if "capture_intent" in row else NoDeferredCapture.ABSENT,
-        reply_wait_revision=reply_proofs.ReplyWaitRevision(revision),
-        image_digests=tuple(image_digests),
-        notice=_read_notice(row.get("notice")), assignment=_read_assignment(row.get("assignee_id")))
+    return reply_proofs.ReplyWaitRevision(revision)
+
+
+def saved_submission_proof_identity(value: str, number: str) -> reply_proofs.SubmissionIdentity | None:
+    """Find the proof path without reading the saved submission evidence."""
+    if not value:
+        return None
+    row = _mapping(cast(object, json.loads(value)), "Review submission")
+    return reply_proofs.SubmissionIdentity(number, read_request_id(row.get("request_id")), read_reply_wait_revision(row))
 
 
 def decode_submission(value: str) -> SubmissionOrigin:
@@ -1040,12 +1053,14 @@ MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item o
 NO_MOCKUP = "No mockup."
 
 
-def request_words(request: NewItemRequest, maximum: int) -> str:
+def request_words(request: NewItemRequest, maximum: int, *, nate_requested: bool = True) -> str:
     """Check the words, then add the Enhancement prefix and the mockup choice of a Bug or Enhancement."""
     words = read_words(request.words, "Your words", maximum, kind=request.kind)
     if request.kind != SubmissionKind.BUG and request.kind != "enhancement":
         return words
-    return f"{words.rstrip()}\n\n{MOCKUP_FIRST if request.mockup_first else NO_MOCKUP}"
+    if not request.mockup_first:
+        return f"{words.rstrip()}\n\n{NO_MOCKUP}"
+    return f"{words.rstrip()}\n\n{MOCKUP_FIRST}" if nate_requested else words
 
 
 def optional_feedback(words: str) -> str:

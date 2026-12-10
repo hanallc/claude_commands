@@ -84,7 +84,6 @@ from scripts.agents import remote
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
                                            daily_limit_scope)
-from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, NO_PIN, REGION_FLAG, GatePin, gate_pin
 from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
@@ -213,9 +212,6 @@ class GateArguments(argparse.Namespace):
     prepared_copy: bool = False
     # nate's words for a run outside daily_limit_usd; empty for a run that the daily limit counts.
     daily_limit_words: str = ""
-    # The box type and region that one AWS run takes (List 931); empty keeps the normal ranking.
-    box_type_pin: str = ""
-    region_pin: str = ""
 
 
 class NightlyRunState(Enum):
@@ -3081,7 +3077,8 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
 
         try:
             if args.legacy_direct_main:
-                published = promotion.publish_legacy_main(source, target, install)
+                published = promotion.publish_legacy_main(source, target, install,
+                                                          change_review.production_doc(args.production))
             else:
                 document = change_review.production_doc(args.production)
                 published = promotion.publish(promotion.CollectedCi(document), source, args.merge_branch, target, install)
@@ -3276,7 +3273,8 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         raise GateRefused("merge checkout has uncommitted tracked changes")
     if checked_git(repo, "branch", "--show-current") != args.merge_branch:
         raise GateRefused("checkout is not on the merge branch")
-    fetch_branches(repo, args.merge_branch, args.unit_branch)
+    # List 2607: the record cut reads origin/main, so main is fresh before the first record write.
+    fetch_branches(repo, args.merge_branch, args.unit_branch, "main")
     baseline = checked_git(repo, "rev-parse", "HEAD")
     checkpoint = checked_git(repo, "rev-parse", "--verify", "--end-of-options", f"{args.checkpoint}^{{commit}}")
     origin = f"origin/{args.merge_branch}"
@@ -3296,6 +3294,18 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         raise GateRefused(str(error)) from error
     if refused := change_review.missing(commits):
         raise GateRefused(f"{change_review.refusal_summary(refused)}. {change_review.HELD_NEXT_STEP}")
+    from scripts.production import merge_records
+
+    message = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}\n\n{args.body}"
+    try:
+        items = merge_records.delivery_items(repo, merge_records.DeliveryKind.MERGE, checkpoint, pre_merge,
+                                             phase=str(args.phase), subject=message)
+    except merge_records.MergeRecordRefused as error:
+        raise GateRefused(str(error)) from error
+    if len(items) == 1:
+        trailer = f"{change_review.WORK_ITEM_TRAILER}: {items[0]}"
+        if trailer not in message.splitlines():
+            message += f"\n\n{trailer}"
     producer = change_review.unit_producer(args.unit)
     if review_list is not None:
         try:
@@ -3313,7 +3323,6 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
             behavior_check.require_review(change)
         except (behavior_check.BehaviorCheckError, OSError) as error:
             raise GateRefused(str(error)) from error
-    subject = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}"
     recovery = ACTIVE_GATE_RECOVERY.get()
     merged = ""
     if isinstance(recovery, GateRecovery):
@@ -3324,23 +3333,31 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
     try:
         hold.wait_until_free()
         receipt = push_record_path(repo, "checkpoint", origin + ":" + checkpoint)
-        message = f"{subject}\n\n{args.body}"
         merged = merge_for_gate(repo, checkpoint, message)
         if isinstance(recovery, GateRecovery):
             recovery.rollback_head = merged
             recovery.save()
         if isinstance(producer, str):
             change_review.record_merge_producer(change_review.KnownMergeProducer(merged, producer))
+        if git(repo, "rev-parse", "--verify", "-q", f"{merged}^2").stdout.strip() != checkpoint:
+            # A retry can leave HEAD on a commit that is not this merge; its hash must not go on the record.
+            raise GateRefused(f"HEAD {merged[:10]} is not the merge of {checkpoint[:10]}; no delivery record was written")
+        try:
+            deliveries = merge_records.record_delivery(repo, merge_records.DeliveryKind.MERGE, checkpoint,
+                f"{merged}^1", merged, str(args.merge_branch), phase=str(args.phase), subject=message)
+        except merge_records.MergeRecordRefused as error:
+            raise GateRefused(str(error)) from error
+        item = admission_records.ItemRecord(deliveries[0].item, "DELIVERY_RECORD")
         if merged != baseline:
             write_push_record(receipt, RecordedPush(baseline, merged, checkpoint))
         previous_unit = os.environ.get(admission_records.BUILDLOG_UNIT)
         os.environ[admission_records.BUILDLOG_UNIT] = args.unit
         try:
-            with admission_records.default_owner(args.unit), gate_suite_target(args, repo, target) as assigned:
+            with (copies.export_item(item), admission_records.default_owner(args.unit),
+                  gate_suite_target(args, repo, target) as assigned):
                 suites = run_gate_suites(repo, module_time_limit_s=float(args.module_time_limit_s),
                                          source="checkpoint", full=args.full, gate_job=args.gate_job, target=assigned,
-                                         daily_limit=daily_limit_scope(args.daily_limit_words),
-                                         pin=gate_pin(args.box_type_pin, args.region_pin))
+                                         daily_limit=daily_limit_scope(args.daily_limit_words))
         finally:
             if previous_unit is None:
                 _ = os.environ.pop(admission_records.BUILDLOG_UNIT, None)
@@ -3380,7 +3397,22 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         recovery.rollback = ""
         recovery.save()
     if args.legacy_direct_main:
-        _ = land_main.push_to_origin(repo, "main", checked_git)
+        from scripts.production.checkpoint_gate import Stop as ChangesStop
+        try:
+            promotion.add_changes(repo, change_review.production_doc(args.production), "main", merged)
+        except ChangesStop as error:
+            raise GateRefused(f"{error}; the merge is not pushed") from error
+        try:
+            _ = land_main.push_to_origin(repo, "main", checked_git)
+        except Exception:
+            # Opus read round 2, point 2: a push that the remote took before the error is on main, so its
+            # entries stay. When origin cannot be read, they stay too: an entry off main shows "not on main".
+            if reached_origin_main(repo, merged):
+                print(f"change review: {merged[:change_review.SHORT]} may be on main; its entries stay", flush=True)
+            else:
+                for line in change_review.take_back_changes([merged], change_review.production_doc(args.production)):
+                    print(line, flush=True)
+            raise
     else:
         from scripts.production.checkpoint_gate import Stop
         try:
@@ -4514,8 +4546,7 @@ def nightly(args: GateArguments, clone: Path) -> int:
             with gate_suite_target(args, clone, target) as assigned:
                 run = run_gate_suites(clone, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
                                       full=True, gate_job=args.gate_job, target=assigned, nightly_types=True,
-                                      daily_limit=daily_limit_scope(args.daily_limit_words),
-                                      pin=gate_pin(args.box_type_pin, args.region_pin))
+                                      daily_limit=daily_limit_scope(args.daily_limit_words))
         except GatePlacementIncomplete:
             raise
         except (GateRefused, first_step.FirstStepRefused, OSError, subprocess.SubprocessError) as error:
@@ -4774,6 +4805,17 @@ class MacLinuxTookNoRun(GateTookNoRun):
     """The assigned Mac Linux guest did not start the tests."""
 
 
+def reached_origin_main(repo: Path, merged: str) -> bool:
+    """Whether origin main may hold the merge: True when it does, and when origin cannot be read."""
+    from scripts.production import change_review
+
+    fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
+                             capture_output=True, text=True, check=False)
+    if fetched.returncode != 0:
+        return True
+    return change_review.on_main(repo, merged)
+
+
 def raise_gate_cleanup_failure(error: GatePlacementIncomplete, cleanup_error: Exception, action: str) -> NoReturn:
     detail = str(cleanup_error) or type(cleanup_error).__name__
     raise type(error)(f"{error}\n{action} failed. {detail}") from cleanup_error
@@ -4826,8 +4868,7 @@ class AssignedCloudGateRoute(Protocol):
     def route(self, repo: Path, *, mode: SuiteMode, full: bool,
               module_time_limit_s: float, selected: AllModules | TreeSelection,
               gate_job: StepJob | GateJobNotRecorded, type_dirs: Sequence[str],
-              assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope,
-              pin: GatePin) -> GateRun | str: ...
+              assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope) -> GateRun | str: ...
 
 
 class MacLinuxGateRoute(Protocol):
@@ -4877,14 +4918,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                     mode: SuiteMode = SuiteMode.GATE,
                     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
                     target: GateTarget, nightly_types: bool = False, named: Sequence[str] = (),
-                    types_only: bool = False, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
-                    pin: GatePin = NO_PIN) -> GateRun:
-    """Run the test selection on the assigned target. With types_only, run the type check and no test module.
-
-    A pinned run takes only an AWS assignment, so it never runs on another machine.
-    """
-    if pin.pinned and not isinstance(target, AwsGateAssignment):
-        raise GateRefused(f"gate.py {pin.words()} runs only on AWS, and the queue gave this run no AWS assignment")
+                    types_only: bool = False, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> GateRun:
+    """Run the test selection on the assigned target. With types_only, run only the type check."""
     def run_local(types: Sequence[str]) -> GateRun:
         return run_suites(repo, types, module_time_limit_s, source=source, full=full, mode=mode)
 
@@ -4914,7 +4949,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             outcome = cloud_route().route(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
                                           selected=selection, gate_job=gate_job,
                                           type_dirs=type_dirs if types_only else (),
-                                          assignment=assignment, daily_limit=daily_limit, pin=pin)
+                                          assignment=assignment, daily_limit=daily_limit)
         except AwsGateTookNoRun as error:
             claim = placement.assigned_claim_reference(assignment)
             try:
@@ -5160,8 +5195,7 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
                 owner if isinstance(caller, admission_records.OwnerNotGiven) else ""))
             result = run_gate_suites(repo, module_time_limit_s=args.module_time_limit_s, full=args.full,
                                      mode=mode, gate_job=args.gate_job, target=target, named=args.modules,
-                                     daily_limit=daily_limit_scope(args.daily_limit_words),
-                                     pin=gate_pin(args.box_type_pin, args.region_pin))
+                                     daily_limit=daily_limit_scope(args.daily_limit_words))
             if result.time_limit_report:
                 tell_time_limit(owner, repo, result)
             record_main_red(repo, result)
@@ -5218,10 +5252,6 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
                             help="promote origin/<merge-branch> to main and the Mac with a collected CI verdict")
     _ = parser.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
                             help="nate's words that put this run outside daily_limit_usd; monthly_limit_usd still counts it")
-    _ = parser.add_argument(BOX_TYPE_FLAG, dest="box_type_pin", default="",
-                            help="launch only this AWS box type; the type must be in the deployed stack")
-    _ = parser.add_argument(REGION_FLAG, dest="region_pin", default="",
-                            help="launch only in this AWS region; the region must be in the cloud_gate regions")
     args = parser.parse_args(arguments, namespace=GateArguments(repo=repo_default))
     if args.affected and (args.tests_only or args.nightly or args.promote_only or args.promote):
         parser.error("--affected cannot be combined with --tests-only, --nightly or promotion")

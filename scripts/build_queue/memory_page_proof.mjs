@@ -3969,6 +3969,7 @@ try {
           return true;
         })()`);
         await waitForLine('unit-board · test affected moved from 2 to 3');
+        await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'aws', 'unit-board', 'postmaster', 'typesafe']);
         const moveStart = await grip('typesafe');
         const moveTarget = await cell('aws', 'machine');
@@ -4046,6 +4047,8 @@ try {
         assert.ok(await evaluate(`document.querySelector('.wrow[data-tip="wait:mac-only"]').textContent.includes('Newest eligible copy starts first')`));
         assert.equal(await evaluate(`document.querySelector('.wrow[data-tip="wait:mac-only"] .amounts').textContent`), '');
 
+        // The move answer changes the unnamed row's position in the stub.
+        await sent();
         unnamedPlace = 1;
         queueFixture.move_revision += 'head-undo';
         await evaluate('pageRefresh.refresh(true)');
@@ -6332,14 +6335,18 @@ try {
               assert.ok(Math.abs(row.chartTop-row.tableTop)<1);
               assert.ok(/<dt>In queue cap<\/dt><dd>no<\/dd>/.test(row.tip));
             }
-            await show(readings.mac_failed);
-            const failedMac=await evaluate(`({rows:document.querySelectorAll('.wrow[data-run]').length,
-              text:document.querySelector('#walk').textContent,
-              unknown:document.querySelector('.walk-table tr[data-tip="'+proofTip('row',latest.walk.findIndex(row=>row.kind==='mac-unavailable'))+'"] .place').textContent})`);
-            assert.ok(failedMac.text.includes('Mac reading is old'));
-            assert.ok(!failedMac.text.includes('private raw error'));
-            assert.ok(!failedMac.text.includes('Progress unavailable: Mac process'));
-            assert.equal(failedMac.unknown,'—');
+            for (const [reading, status] of [
+              [readings.mac_failed, 'Mac reading is old · age 9m'],
+              [readings.mac_not_read, 'Mac not read yet'],
+            ]) {
+              await show(reading);
+              const failedMac=await evaluate(`({text:document.querySelector('#walk').textContent,
+                unknown:document.querySelector('.walk-table tr[data-tip="'+proofTip('row',latest.walk.findIndex(row=>row.kind==='mac-unavailable'))+'"] .place').textContent})`);
+              assert.ok(failedMac.text.includes(status));
+              assert.ok(!failedMac.text.includes('private raw error'));
+              assert.ok(!failedMac.text.includes('Progress unavailable: Mac process'));
+              assert.equal(failedMac.unknown,'—');
+            }
             await show(base);
 
             // Waiting step names must leave Duration and Step in place.

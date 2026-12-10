@@ -15,6 +15,9 @@ RoleSettingName = Literal["model", "service_tier", "compact_window", "code_mode"
 ROLE_SETTINGS = cast(tuple[RoleSettingName, ...], get_args(RoleSettingName))
 CompactRole = Literal["producer", "showrunner", "unit", "worker"]
 COMPACT_ROLES = cast(tuple[CompactRole, ...], get_args(CompactRole))
+ROLE_SECTIONS: Mapping[RoleSettingName, str] = {
+    "model": "roles", "service_tier": "service_tiers", "compact_window": "compact_windows",
+}
 
 
 class RoleKey(NamedTuple):
@@ -32,9 +35,7 @@ class RoleKey(NamedTuple):
                      if _supports_setting(self.role, self.components, setting))
 
 
-def _supports_setting(role: RoleKind, components: tuple[str, ...], setting: RoleSettingName) -> bool:
-    if setting == "compact_window":
-        return role in COMPACT_ROLES and not components
+def _supports_setting(role: RoleKind, _components: tuple[str, ...], setting: RoleSettingName) -> bool:
     if setting == "code_mode":
         return role in ("showrunner", "unit")
     return True
@@ -110,24 +111,71 @@ def records(text: str) -> list[RegistryRow]:
     return [row for _, row in _indexed_records(text.splitlines())]
 
 
-def role_row_key(row: RegistryRow) -> RoleKey | None:
-    """Read a role key at its installed or current address."""
+def approved_role_form(text: str) -> bool:
+    """Check for unsuffixed model rows in the installed file."""
+    sections = parse_registry(text)
+    role_rows = sections.get("roles", {})
+    return ("roles" in sections and "assignments" not in sections
+            and ("service_tiers" in sections or not role_rows
+                 or any(key.split(".")[-1] not in ROLE_SETTINGS
+                        or (key.split(".")[-1] != "model" and value.startswith(("claude:", "codex:")))
+                        for key, value in role_rows.items())))
+
+
+def parse_role_address(key: str, setting: RoleSettingName = "model") -> RoleKey:
+    """Parse a key from an approved settings section."""
+    base, dot, name = key.partition(".")
+    if base == "design_reviewer":
+        base = "reviewer"
+    return parse_role_key(f"{base}{dot}{name}.{setting}")
+
+
+def role_row_key(row: RegistryRow, *, approved: bool | None = None) -> RoleKey | None:
+    """Convert a stored address to the role setting used by callers."""
     if row.section == "roles":
-        return parse_role_key(row.key)
+        if approved is False or (approved is None and row.key.split(".")[-1] in ROLE_SETTINGS and "." in row.key):
+            return parse_role_key(row.key)
+        return parse_role_address(row.key)
     if row.section == "role_service_tiers":
         return parse_role_key(f"{row.key}.service_tier")
-    if row.section == "compact_windows" and row.key in COMPACT_ROLES:
-        return parse_role_key(f"{row.key}.compact_window")
+    for setting, section in ROLE_SECTIONS.items():
+        if row.section == section:
+            return parse_role_address(row.key, setting)
     return None
 
 
 def configuration_rows(text: str) -> tuple[RegistryRow, ...]:
-    """Read the installed and current settings at their current addresses."""
+    """Read the approved settings or the installed assignment settings."""
+    sections = parse_registry(text)
+    approved = approved_role_form(text)
+    if "assignments" not in sections and (
+            "role_service_tiers" in sections or any(
+                key.count(".") > 1 or (not approved and key.partition(".")[2] in ROLE_SETTINGS)
+                for key in sections.get("roles", {}))):
+        raise ValueError("the Dec 8 role settings require migration")
+    return _configuration_rows(text, approved=approved)
+
+
+def migration_rows(text: str) -> tuple[RegistryRow, ...]:
+    """Read both source forms for migration."""
+    return _configuration_rows(text, approved=approved_role_form(text), migration=True)
+
+
+def _configuration_rows(text: str, *, approved: bool, migration: bool = False) -> tuple[RegistryRow, ...]:
     other: list[RegistryRow] = []
     role_rows: dict[str, RegistryRow] = {}
     current: set[str] = set()
     for row in records(text):
-        key = role_row_key(row) if row.key else None
+        if row.section == "compact_windows" and row.key and row.key not in COMPACT_ROLES:
+            if approved or migration:
+                try:
+                    key = parse_role_address(row.key, "compact_window")
+                except ValueError:
+                    key = None
+            else:
+                key = None
+        else:
+            key = role_row_key(row, approved=approved) if row.key else None
         if key is None:
             other.append(row)
         else:
@@ -171,9 +219,14 @@ def parse_registry(text: str) -> dict[str, dict[str, str]]:
     return sections
 
 
-def role_write_address(key: RoleKey, *, role_first: bool) -> tuple[str, str]:
+def role_write_address(key: RoleKey, *, role_first: bool, approved: bool = False) -> tuple[str, str]:
     """Keep the installed tier and window addresses before publication."""
     encoded = key.encoded()
+    if approved and key.setting in ROLE_SECTIONS:
+        name = encoded.removesuffix(f".{key.setting}")
+        if key.role == "reviewer":
+            name = "design_reviewer" + name.removeprefix("reviewer")
+        return ROLE_SECTIONS[key.setting], name
     if role_first or key.setting in ("model", "code_mode"):
         return "roles", encoded
     section = {"service_tier": "role_service_tiers", "compact_window": "compact_windows"}[key.setting]
@@ -208,6 +261,7 @@ def move_role_rows(text: str, old: RoleKey, new: RoleKey, *, role_first: bool) -
     if old == new:
         return []
     current = role_values(text)
+    approved = approved_role_form(text)
     edits: list[RowChange] = []
     for source, destination in zip(old.settings(), new.settings(), strict=True):
         if ("roles", source) not in current:
@@ -215,15 +269,31 @@ def move_role_rows(text: str, old: RoleKey, new: RoleKey, *, role_first: bool) -
         value = current["roles", source]
         if current.get(("roles", destination), value) != value:
             raise ValueError(f"cannot move {source}: {destination} already has a different [roles] row")
-        old_address = role_write_address(parse_role_key(source), role_first=role_first)
-        new_address = role_write_address(parse_role_key(destination), role_first=role_first)
+        old_address = role_write_address(parse_role_key(source), role_first=role_first, approved=approved)
+        new_address = role_write_address(parse_role_key(destination), role_first=role_first, approved=approved)
         edits.extend((RowChange(*old_address, ""), RowChange(*new_address, f"{new_address[1]}={value}")))
     return edits
 
 
+def approved_role_edits(changes: Iterable[RowChange]) -> list[RowChange]:
+    """Give role edits their addresses in the approved file."""
+    translated: list[RowChange] = []
+    for change in changes:
+        key = role_row_key(RegistryRow(change.section, change.key, "", ""))
+        if key is None:
+            translated.append(change)
+            continue
+        section, name = role_write_address(key, role_first=True, approved=True)
+        value = change.replacement.partition("=")[2]
+        translated.append(RowChange(section, name, f"{name}={value}" if change.replacement else ""))
+    return translated
+
+
 def replay_role_edits(text: str, edits: Iterable[RowChange]) -> str:
-    """Apply current role keys and remove their old addresses."""
+    """Apply stored row edits and remove superseded legacy addresses."""
     changes = list(edits)
+    if approved_role_form(text):
+        return replay(text, changes, False)
     keys = {edit.key for edit in changes if edit.section == "roles" and edit.key.rpartition(".")[2] in ROLE_SETTINGS}
     if keys:
         for row in records(text):

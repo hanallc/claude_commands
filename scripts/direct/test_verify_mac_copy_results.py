@@ -12,12 +12,12 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 @final
 class VerifyMacCopyResultsTests(VerifyMacOffloadFixture):
     def test_copy_waits_for_the_cargo_start_record(self) -> None:
-        # If the Mac can start early, let it stop Cargo before the start record is written.
+        # If the Mac starts early, let it stop Cargo before Cargo publishes the record.
         code = CARGO_STUB.replace(
-            '    (root / "cargo-compiling").write_text',
+            '    os.replace(root / "cargo-compiling.new", root / "cargo-compiling")',
             '''    if (root / "mac-free").exists():
         signal.pause()
-    (root / "cargo-compiling").write_text''',
+    os.replace(root / "cargo-compiling.new", root / "cargo-compiling")''',
         )
         self.assertNotEqual(code, CARGO_STUB)
         self.write_executable(self.bin_directory / "cargo", code)
