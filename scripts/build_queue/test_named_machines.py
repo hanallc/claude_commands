@@ -108,14 +108,16 @@ class CallerRoleTests(unittest.TestCase):
         chain = self.chain()
         chain.claude(UNIT_SESSION)
         write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
-        self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer("the unit verify", str(ROWS[UNIT_SESSION].id)))
+        self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(
+            "the unit verify", str(ROWS[UNIT_SESSION].id), session_id=str(ROWS[UNIT_SESSION].current_session)))
 
     def test_a_showrunner_session_is_not_a_producer(self) -> None:
         chain = self.chain()
         chain.claude(SHOWRUNNER_SESSION)
         write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
         self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(
-            "the showrunner builds", str(ROWS[SHOWRUNNER_SESSION].id)))
+            "the showrunner builds", str(ROWS[SHOWRUNNER_SESSION].id),
+            session_id=str(ROWS[SHOWRUNNER_SESSION].current_session)))
 
     def test_a_codex_worker_below_a_producer_is_refused(self) -> None:
         chain = self.chain()
@@ -129,7 +131,8 @@ class CallerRoleTests(unittest.TestCase):
         verify = str(ROWS[UNIT_SESSION].id)
         cases: dict[str, tuple[str, int, str, named_machines.CallerRole]] = {
             "a producer run": (bob, SUPERVISOR_PID, "700", named_machines.ProducerCaller("bob")),
-            "a unit run": (verify, SUPERVISOR_PID, "700", named_machines.NotProducer("the unit verify", verify)),
+            "a unit run": (verify, SUPERVISOR_PID, "700", named_machines.NotProducer(
+                "the unit verify", verify, session_id=str(ROWS[UNIT_SESSION].current_session))),
             "no staff row": (str(uuid.UUID(int=9)), SUPERVISOR_PID, "700",
                              named_machines.NotProducer("a detached run with no staff row")),
             "a record of another supervisor": (bob, SUPERVISOR_PID + 1, "700", named_machines.NotProducer(
@@ -162,34 +165,25 @@ class CallerRoleTests(unittest.TestCase):
             write_process(chain.proc, TOOL_PID, parent=1, name="python3")
             self.assertFalse(named_machines.in_service(TOOL_PID, proc=chain.proc))
 
-    def test_only_an_installed_mac_job_of_the_code_is_a_mac_job(self) -> None:
-        queue_run = str(named_machines.MAC_QUEUE_RUN)
-        smoke = ("--kind", "run", "--lifecycle-script", str(named_machines.MAC_SMOKE), "--", "/repo", "abc", "60")
-        sweep = ("--kind", "run", "--", *named_machines.MAC_FOLDER_SWEEP)
-        copy = "/home/fixture/worktrees/claude/x/scripts/mac_test/mac_queue_run.py"
-        cases: dict[str, tuple[tuple[str, ...], bool]] = {
-            "the Mac smoke": ((queue_run, *smoke), True),
-            "the Mac folder sweep": ((queue_run, *sweep), True),
-            "a hand Mac command": ((queue_run, "--kind", "run", "--", "cargo", "test"), False),
-            "a hand command after the sweep words": ((queue_run, *sweep, "extra"), False),
-            "the smoke of a worktree copy": ((copy, *smoke), False),
-            "another lifecycle script": ((queue_run, "--lifecycle-script", "/tmp/mac_run.sh", "--", "x"), False),
+    def test_only_the_cgroup_of_a_mac_job_service_is_a_mac_job(self) -> None:
+        # A caller can write its command words; it cannot write its cgroup (bob 16:14, E1 blocker 1).
+        smoke = ("/home/fixture/.claude/scripts/mac_test/mac_queue_run.py", "--kind", "run", "--lifecycle-script",
+                 "/home/fixture/.claude/scripts/production/mac_run.sh", "--", "/repo", "abc", "60")
+        cases = {
+            "the nightly service": (f"/system.slice/{named_machines.NIGHTLY_SERVICE}", True),
+            "the folder sweep service": (f"/system.slice/{named_machines.FOLDER_SWEEP_SERVICE}", True),
+            "a session with the Mac smoke words": ("/user.slice/app-agents.slice/session.scope", False),
         }
-        for label, (words, job) in cases.items():
+        for label, (cgroup, job) in cases.items():
             with self.subTest(label):
                 chain = self.chain()
                 chain.claude(UNIT_SESSION)
-                chain.python(SHELL_PID, CLAUDE_PID, *words)
+                chain.python(SHELL_PID, CLAUDE_PID, *smoke)
                 write_process(chain.proc, TOOL_PID, parent=SHELL_PID, name="python3")
+                _ = (chain.proc / str(TOOL_PID) / "cgroup").write_text(f"0::{cgroup}\n")
                 self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(
-                    "the unit verify", str(ROWS[UNIT_SESSION].id), mac_job=job))
-        with self.subTest("the nightly service"):
-            chain = self.chain()
-            write_process(chain.proc, TOOL_PID, parent=1, name="python3")
-            _ = (chain.proc / str(TOOL_PID) / "cgroup").write_text(f"0::/app.slice/{named_machines.NIGHTLY_SERVICE}\n")
-            role = chain.role(TOOL_PID)
-            self.assertIsInstance(role, named_machines.NotProducer)
-            self.assertTrue(isinstance(role, named_machines.NotProducer) and role.mac_job)
+                    "the unit verify", str(ROWS[UNIT_SESSION].id), mac_job=job,
+                    session_id=str(ROWS[UNIT_SESSION].current_session)))
 
     def test_no_proof_is_refused(self) -> None:
         cases = {
@@ -336,8 +330,8 @@ class NamedMachineServiceTests(unittest.TestCase):
 
 
 MAC_FACT_REFUSAL = (REFUSAL_HEAD + "This run asks for macos, and the queue cannot prove it: it is not a Mac job of the "
-                    + "code (the nightly run, the Mac smoke or the Mac folder sweep), no earlier lint step of this "
-                    + "run failed on the Mac, and no natedev hold applies to it.")
+                    + "code (the nightly run or the folder sweep), no earlier lint step of this "
+                    + "run failed on the Mac, and it is not a lint step under a natedev hold.")
 LINUX_FACT_REFUSAL = (REFUSAL_HEAD + "This run asks for linux-only, and the queue cannot prove it: no earlier lint step "
                       + "of this run failed on natedev, and no earlier Mac step of this run skipped Linux-only code of "
                       + "this package.")
@@ -397,6 +391,8 @@ class StepFactProofTests(unittest.TestCase):
         holders.mkdir(parents=True, exist_ok=True)
         _ = (holders / "other").write_text("test hold\n")
         self.assertEqual(self.unit_step(request), [])
+        self.assertEqual(self.unit_step(replace(placement_request(self.fixture), route=target_config.MAC_ONLY)),
+                         [MAC_FACT_REFUSAL], "a hold proves macos only for a lint step")
         (holders / "other").unlink()
         self.assertEqual(self.unit_step(request), [MAC_FACT_REFUSAL], "the hold ended")
 
@@ -504,6 +500,27 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertIn(str(self.showrunner.id), self.case.fixture.server.machine_permissions, "a later step of the same run")
         _, written = self.step(wire.RunIdentity(first.owner.pid + 1, first.owner.start_time))
         self.assertNotIn("pinned", written, "another run of the member is not pinned while the first lives")
+
+    def test_a_tree_write_of_a_member_with_a_permission_stays_on_natedev(self) -> None:
+        # The caller is a showrunner, not a producer: the rule reads its permission (bob 16:14, E1 blocker 3).
+        _ = self.allow()
+        self.as_showrunner()
+        fmt = self.case.request(names=None, route=target_config.WRITES_TREE, command=("cargo", "fmt"))
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(named_refusals(self.case.replies(fmt)), [])
+        self.assertNotIn("pinned", stderr.getvalue())
+        permission = self.case.fixture.server.machine_permissions[str(self.showrunner.id)]
+        self.assertNotIsInstance(permission.run, wire.RunIdentity, "a tree write takes no permission")
+
+    def test_a_local_admission_takes_no_permission(self) -> None:
+        _ = self.allow()
+        self.as_showrunner()
+        peer, other = socket.socketpair()
+        with peer, other, redirect_stderr(io.StringIO()), self.case.fixture.server.silent_replies():
+            _ = self.case.fixture.server.handle_request(self.case.fixture.request(), service.Connection(peer))
+        self.assertIn(str(self.showrunner.id), self.case.fixture.server.machine_permissions,
+                      "an admission with no run identity leaves the permission for the run")
 
     def test_the_permitted_machine_passes_and_another_machine_is_refused(self) -> None:
         _ = self.allow()
@@ -619,6 +636,32 @@ class FailedPinTests(unittest.TestCase):
         recipient, message = sent[0]
         self.assertEqual(recipient, "bob")
         self.assertIn("The mac reservation failed (blocked), so the run stops.", message)
+
+    def test_a_declined_attempt_after_the_end_ends_the_permission(self) -> None:
+        # bob 16:14, E1 point 7: a decline through ExecutionReport ends the pin like a claim failure.
+        fixture = self.enterContext(PlacementFixture())
+        request = placement_request(fixture)
+        assert isinstance(request.run, wire.RunIdentity)
+        fixture.server.machine_permissions["unit-id"] = wire.MachinePermission(
+            "unit-id", "builds", "bob", "mac", "proof", fixture.clock.now() + 60, request.run)
+        sent: list[str] = []
+        delivered = threading.Event()
+
+        def send(recipient: str, message: str, once_key: str = "") -> bool:
+            del once_key
+            sent.append(f"{recipient}: {message}")
+            delivered.set()
+            return True
+
+        with mock.patch.object(service, "send_admission_alert", send), redirect_stderr(io.StringIO()):
+            fixture.clock.advance(120)
+            authorized = authorize_mac(fixture, request)
+            _ = fixture.server.handle_request(wire.ExecutionReport("declined", authorized.assignment, authorized.claim,
+                execution_identity.ExecutionEvidenceUnavailable("the Mac declined", fixture.clock.now()),
+                placement.AttemptDeclined("the Mac is busy"), placement.DispatchPathSettled()))
+            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+        self.assertEqual(fixture.server.machine_permissions, {})
+        self.assertIn("The mac reservation failed (the Mac is busy), so the run stops.", sent[0])
 
 
 class PermissionEndTests(unittest.TestCase):

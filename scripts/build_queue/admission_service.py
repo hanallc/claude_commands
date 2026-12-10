@@ -9986,6 +9986,9 @@ done
                                                     retry=retry, aws_refusal=aws_refusal)
                     if isinstance(outcome, placement.AttemptCompleted):
                         self._record_step(assignment, outcome.status)
+                    elif isinstance(outcome, (placement.AttemptDeclined, placement.PrelaunchRefused)):
+                        # A decline ends an expired pin, the same as a claim failure (bob 16:14, E1 point 7).
+                        self._end_failed_pin(assignment, outcome.reason)
                     self._refresh_after_mac_busy_refusal(assignment.destination, terminal)
                 elif previous.outcome == outcome:
                     terminal = (replace(previous, path=path)
@@ -10029,13 +10032,16 @@ done
         if machines and not permitted:
             return wire.Refused(named_machines.refusal(machines, role))
         if fact is not None and not permitted and isinstance(request, wire.PlacementRequest):
-            unproved = self._unproved_fact(fact, request, role)
+            unproved = self._unproved_fact(fact, request, role, _peer_pid(connection))
             if unproved:
                 return wire.Refused(named_machines.fact_refusal(fact, unproved))
         if permission is None:
             return request
         ruled: wire.Request | wire.Refused = request
-        if not machines and fact is None and isinstance(request, wire.PlacementRequest):
+        if not machines and fact is None:
+            # A tree write stays on natedev, and a local admission asks for no machine: neither takes the permission.
+            if not isinstance(request, wire.PlacementRequest) or named_machines.writes_tree(request):
+                return request
             ruled = named_machines.pinned_request(request, permission)
         if not isinstance(ruled, wire.Refused):
             # Only a request that the rule lets through takes the permission.
@@ -10043,11 +10049,12 @@ done
         return ruled
 
     def _unproved_fact(self, fact: target_config.StepFact, request: wire.PlacementRequest,
-                       role: named_machines.NotProducer) -> str:
+                       role: named_machines.NotProducer, peer: int) -> str:
         """Why the queue cannot prove the step fact from the caller or the earlier steps of this run, or empty when it can (List 2602).
 
-        macos: a Mac command of a Mac job of the code (the nightly service, the Mac smoke, the Mac folder sweep), an earlier
-        lint step of the run failed on the Mac, or a natedev hold applies to the caller, so its lint judgment goes to the Mac.
+        macos: a Mac command from the cgroup of a Mac job service (the nightly run, the folder sweep), an earlier
+        lint step of the run failed on the Mac, or a natedev hold applies to the caller of a lint step, so its judgment goes
+        to the Mac. The hold proof reads the kernel's peer process and the staff row's session, not the request.
         The command kind alone is the caller's claim and proves nothing.
         linux-only: an earlier lint step of the run failed on natedev, or an earlier step ran on a macOS target that skips
         Linux-only code of this package.
@@ -10058,10 +10065,10 @@ done
         if fact == target_config.StepFact.MACOS:
             if ((request.constraints.command_kind in placement.MAC_RUN_KINDS and role.mac_job)
                     or any(step.step == "lint" and step.macos and step.status != 0 for step in steps)
-                    or self._local_hold_applies(request)):
+                    or request.constraints.command_kind == "lint" and self._local_hold_applies(peer, role.session_id)):
                 return ""
-            return ("it is not a Mac job of the code (the nightly run, the Mac smoke or the Mac folder sweep), "
-                    + "no earlier lint step of this run failed on the Mac, and no natedev hold applies to it")
+            return ("it is not a Mac job of the code (the nightly run or the folder sweep), "
+                    + "no earlier lint step of this run failed on the Mac, and it is not a lint step under a natedev hold")
         if any(step.step == "lint" and step.target == named_machines.local_machine() and step.status != 0 for step in steps):
             return ""
         if any(step.macos and self.linux_only_after_mac(step.target, request.constraints) for step in steps):
@@ -10069,14 +10076,11 @@ done
         return ("no earlier lint step of this run failed on natedev, and no earlier Mac step of this run "
                 + "skipped Linux-only code of this package")
 
-    def _local_hold_applies(self, request: wire.PlacementRequest) -> bool:
-        """Check whether a natedev hold in force applies to the local caller, as its lint hold wait read it (List 2602)."""
-        if request.owner.host != self.host:
-            return False
+    def _local_hold_applies(self, peer: int, session: str) -> bool:
+        """Check whether a natedev hold in force applies to the peer process, as its lint hold wait read it (List 2602)."""
         from scripts.build_hold import build_hold
         from scripts.build_targets import build_targets
 
-        session = request.identity.session_id
         try:
             directory = build_hold.holder_directory()
             holds = build_hold.home_holds(directory)
@@ -10085,7 +10089,7 @@ done
             return False
         if not holds.in_force:
             return False
-        lineage = build_targets.read_caller_lineage(self.proc.path, request.owner.pid, request.owner.start_time)
+        lineage = build_targets.read_caller_lineage(self.proc.path, peer, build_hold.process_start_time(peer, self.proc.path))
         return isinstance(build_targets.blocking_hold(holds, own_key, lineage), build_hold.Holder)
 
     def _record_step(self, assignment: placement.PlacementAssignment, status: int) -> None:

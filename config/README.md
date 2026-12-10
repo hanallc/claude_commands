@@ -1055,7 +1055,7 @@ The command edits no tracked file.
 `enabled.claude-aws` in `build_targets.conf` controls cloud gates.
 With the scaler off, eligible gate jobs and targeted tests can use natedev.
 `enabled.hana-gpu` controls the pinned Hana GPU route.
-`hana_gpu_repository` sets the repository that can use `--target hana-gpu`.
+`hana_gpu_repository` sets the repository whose tests a producer's hana-gpu permission can pin to `hana-gpu`.
 The route accepts workspace tests and tests selected by package, target, or name.
 `regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 The first region must match the home region in `aws_target.conf`.

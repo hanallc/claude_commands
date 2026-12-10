@@ -86,9 +86,11 @@ A pin to another machine pins the movable steps to that machine.
 `verify.sh` refuses `--mac`, `--local` and `--target` with one line: "You may not ask for a machine; only a producer can authorize a named machine."
 The configured default needs no proof.
 `mac_queue_run.py` sends each Mac command with `--needs macos`. The queue proves macOS for a Mac command kind (`shot`, `install`, `probe`, `run`) only for a Mac job of the code:
-the nightly service, the installed `mac_queue_run.py` with the installed `mac_run.sh` (the Mac smoke), or the Mac folder sweep command.
+a caller in the cgroup of `claude-nightly.service` or `build-folder-sweep.service`. A caller cannot write its cgroup.
+The Mac smoke (`mac_run.sh`) has no service, so each Mac smoke needs a producer's permission for the Mac (bob, 2026-12-10).
 The command kind alone is the caller's claim and proves nothing. A hand Mac command needs a producer or a producer's permission for the Mac.
 A lint step that names `macos` is proved when an earlier lint step of its run failed on the Mac, or when a natedev hold applies to its caller.
+The hold proof is for a lint step only. It reads the kernel's peer process and the session of the caller's staff row, not the request.
 A held natedev sends the lint judgment to the Mac. The Mac fix pass judges the formatted tree on the Mac with the same proof.
 `--gpu-targets` keeps the configured `gpu_test_targets`; a caller cannot name the GPU targets.
 Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.

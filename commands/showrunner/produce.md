@@ -858,6 +858,8 @@ files for a small fix checkpoint. Log each point and its result. Pass
 
 **Mac run.** After every green CI on the merge branch, run its sha on the Mac
 in the background: `HANA_TEST_PURPOSE="CI promotion smoke" zsh ~/.claude/scripts/production/mac_run.sh <CHECKOUT> <sha> 60`.
+Each Mac run needs a producer's permission for the Mac first. Ask the producer to run
+`admission_client.py allow-machine <your staff name> mac --until <time> "<reason>"`. Without it, the queue refuses the run.
 The run builds in a numbered copy under `~/build/hana/<unit>/<n>` on the Mac.
 It runs Hana for 60 s and each configured demo example for 20 s.
 The run returns the copy after SSH input closes and the checkout passes its process check.

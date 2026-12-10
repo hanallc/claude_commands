@@ -12,7 +12,7 @@ Unpinned build and final steps retain their local rules.
 A pinned final keeps its clean-tree check and saves no local pass.
 A remote build prints its target and binary path.
 `linux_only.<repo>` keeps tests, builds, examples and finals off the Mac.
-`check`, `lint` and `doc` steps ignore it for every selection: default, `--mac`, `--target mac` and a pinned Mac.
+`check`, `lint` and `doc` steps ignore it for every selection: the default and a producer's Mac pin.
 These steps only compile, and only the Mac compiles macOS code, such as the macOS files of `hana_video`.
 `eligibility.COMPILE_ONLY_STEP_KINDS` and `eligibility.linux_only_applies` hold this rule.
 A step with a named package checks only that package against `linux_only.<repo>`.

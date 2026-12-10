@@ -34,12 +34,8 @@ CODEX_PROCESS_PREFIX = "codex"
 DETACHED_RECORD_ENVIRONMENT = "UNIT_DETACHED_RECORD"
 # The nightly timer's service. A session process is never in its cgroup.
 NIGHTLY_SERVICE = f"{NIGHTLY_UNIT}.service"
-# The installed scripts of the Mac jobs that the code starts; each needs macOS by its job (List 2602).
-INSTALL_ROOT = Path(__file__).resolve().parents[2]
-MAC_QUEUE_RUN = INSTALL_ROOT / "scripts/mac_test/mac_queue_run.py"
-MAC_SMOKE = INSTALL_ROOT / "scripts/production/mac_run.sh"
-# The Mac command of the folder sweep; sweep.py sends it through mac_queue_run.py.
-MAC_FOLDER_SWEEP = ("/bin/zsh", "-c", '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders')
+# The folder sweep's system service; its Mac command needs macOS by its job (List 2602).
+FOLDER_SWEEP_SERVICE = "build-folder-sweep.service"
 
 
 @dataclass(frozen=True)
@@ -54,12 +50,15 @@ class NotProducer:
     """No producer session is proved for the request.
 
     member_id names the caller's staff row when the chain proves one; a producer permission can be held by it (List 2602).
-    mac_job is true when the chain runs a Mac job of the code: the nightly service, the Mac smoke or the Mac folder sweep.
+    mac_job is true when the caller is in the cgroup of a system service with a Mac job: the nightly run or the folder sweep.
+    A caller cannot write its cgroup. The Mac smoke has no such service, so it needs a producer's permission (bob, 16:20).
+    session_id is the current session of that staff row, read from the staff record and not from the request.
     """
 
     reason: str
     member_id: str = ""
     mac_job: bool = False
+    session_id: str = ""
 
 
 def permission_holder(row: staff.StaffRow) -> str:
@@ -109,7 +108,12 @@ def _local_by_code(request: wire.PlacementRequest) -> bool:
     if request.local_from_configuration or (isinstance(route, target_config.LocalRequired)
                                             and target_config.local_reason_from_facts(route.reason)):
         return True
-    return route == target_config.WRITES_TREE and target_config.command_writes_tree(request.constraints.command)
+    return writes_tree(request)
+
+
+def writes_tree(request: wire.PlacementRequest) -> bool:
+    """True when the step writes the tree (cargo fmt, a --fix repair): it runs on natedev, also in a pinned run."""
+    return request.route == target_config.WRITES_TREE and target_config.command_writes_tree(request.constraints.command)
 
 
 def local_machine() -> str:
@@ -197,30 +201,8 @@ def _role(row: staff.StaffRow | None, missing: str) -> CallerRole:
     if row is None:
         return NotProducer(missing)
     if row.kind != "producer":
-        return NotProducer(f"the {row.kind} {row.name}", permission_holder(row))
+        return NotProducer(f"the {row.kind} {row.name}", permission_holder(row), session_id=str(row.current_session))
     return ProducerCaller(row.name)
-
-
-def _installed(word: str, script: Path) -> bool:
-    return word.startswith("/") and Path(word).resolve() == script
-
-
-def _mac_job(proc: Path, pid: int) -> bool:
-    """True when the process is the installed mac_queue_run.py for the Mac smoke or the Mac folder sweep (List 2602)."""
-    try:
-        words = [word.decode() for word in (proc / str(pid) / "cmdline").read_bytes().split(b"\0")[:-1]]
-    except (OSError, UnicodeDecodeError):
-        return False
-    script = next((index for index, word in enumerate(words) if _installed(word, MAC_QUEUE_RUN)), None)
-    if script is None:
-        return False
-    rest = words[script + 1:]
-    end = rest.index("--") if "--" in rest else len(rest)
-    if tuple(rest[end + 1:]) == MAC_FOLDER_SWEEP:
-        return True
-    options = rest[:end]
-    return any(word == "--lifecycle-script" and _installed(value, MAC_SMOKE)
-               for word, value in zip(options, options[1:]))
 
 
 def _environment_value(proc: Path, pid: int, name: str) -> str:
@@ -261,10 +243,11 @@ def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader, o
     """Walk up from the peer process to the first Claude session or detached run and read its staff kind.
 
     `member` reads a row by its current session; `owner` reads a row by its staff id.
-    A caller that is not a producer also gets the Mac job fact of the processes walked (List 2602).
+    A caller that is not a producer also gets the Mac job fact of its cgroup (List 2602).
     """
-    role, chain = _walk(pid, proc=proc, sessions=sessions, member=member, owner=owner)
-    if isinstance(role, NotProducer) and (in_service(pid, proc=proc) or any(_mac_job(proc, item) for item in chain)):
+    role, _ = _walk(pid, proc=proc, sessions=sessions, member=member, owner=owner)
+    if isinstance(role, NotProducer) and (in_service(pid, proc=proc)
+                                           or in_service(pid, proc=proc, service=FOLDER_SWEEP_SERVICE)):
         return replace(role, mac_job=True)
     return role
 
