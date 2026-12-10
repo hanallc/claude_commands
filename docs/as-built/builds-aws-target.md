@@ -713,6 +713,8 @@ The other inputs upload in parallel with their usual timeout.
 The pack upload timeout starts after the scaler takes the lock.
 The scaler excludes variants that saved history rules out before it calculates the deadline for the pack upload.
 The earlier of the latest eligible launch deadline and the request expiry limits the wait for the host lock.
+If the wait expires before the request, the scaler reads saved history again.
+The scaler waits again if the new deadline extends the wait.
 The scaler takes the shared account stack lock after the host lock.
 The scaler reads the current result margin and recalculates the deadline before it starts the upload.
 The scaler reads and ranks live Spot offers after the upload.

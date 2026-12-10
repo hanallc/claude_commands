@@ -2632,6 +2632,50 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertFalse(any('put-object' in call for call in self.fake.commands))
         self.assertEqual(self.fake.launches, [])
 
+    def test_pack_wait_retries_when_saved_history_clears_an_exclusion(self) -> None:
+        self.current_files_fixture()
+        self.configure_gate('result_margin_s=60')
+        started = self.now
+        self.request['expires'] = int(started) + 150
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        self.deployment['regions'] = list(ledger.rows(self.deployment, 'regions')[:1])
+        cloud_gate.save(self.state / 'gate-deployment.json', self.deployment)
+        small = {'mode': 'gate', 'instance_type': 'm7a.4xlarge', 'region': 'us-east-2'}
+        cloud_gate.append_launch(self.state, {**small, 'attempt': 'prior-expiry', 'time': started - 60,
+            'result': 'expired'}, gate_job=GATE_JOB_NOT_RECORDED)
+        cloud_gate.append_launch(self.state, {**small, 'attempt': 'concurrent-run', 'time': started - 40,
+            'result': 'launched'}, gate_job=GATE_JOB_NOT_RECORDED)
+        waits: list[tuple[float, float]] = []
+
+        @contextmanager
+        def wait_for_pack(_path: Path, seconds: float) -> Generator[LockResult]:
+            waits.append((self.now - started, seconds))
+            if len(waits) == 1:
+                self.advance(10)
+                cloud_gate.append_launch(self.state, {**small, 'attempt': 'concurrent-run', 'time': self.now,
+                    'result': 'finished', 'gate_s': 7}, gate_job=GATE_JOB_NOT_RECORDED)
+                self.advance(seconds - 10)
+                yield LockResult.BUSY
+            else:
+                self.advance(10)
+                yield LockResult.ACQUIRED
+
+        def history(vcpus: int, *_arguments: object) -> gate_record.GateTimeLimit:
+            return gate_record.GateTimeLimit(40 if vcpus == 16 else 80, 2.0)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=self.fake), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        with (mock.patch.object(cloud_gate, 'exclusive_within', side_effect=wait_for_pack),
+              mock.patch.object(gate, 'read_time_limit', side_effect=history)):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+
+        self.assertEqual(waits, [(0, 20), (20, 20)])
+        self.assertEqual(outcome['status'], 'complete')
+        pack, = (i for i, call in enumerate(self.fake.commands) if 'put-object' in call and 'source/attempt.pack' in call)
+        launch, = (i for i, call in enumerate(self.fake.commands) if 'run-instances' in call)
+        self.assertLess(pack, launch)
+        self.assertEqual([row['InstanceType'] for row in self.fake.launches], ['m7a.4xlarge'])
+
     def test_pack_launch_refuses_an_offer_above_the_cap_after_the_wait(self) -> None:
         self.current_files_fixture()
         self.configure_gate('machines=m7a.8xlarge cpu 32')
