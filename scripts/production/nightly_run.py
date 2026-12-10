@@ -6,7 +6,6 @@ This module imports neither copies.py nor gate.py, so each one can use it.
 import os
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
@@ -57,31 +56,10 @@ def not_run_reason(error: BaseException) -> str:
     return " ".join(str(error).split()).rstrip(".") or type(error).__name__
 
 
-@dataclass(frozen=True)
-class FailedTestModules:
-    names: tuple[str, ...]
-    omitted: int
-
-    def summary(self, room: int | None = None) -> str:
-        prefix, separator = "failed in ", ", "
-        count = len(self.names)
-        total = count + self.omitted
-        length = len(prefix) + sum(map(len, self.names)) + (count - 1) * len(separator)
-        while count:
-            omitted = total - count
-            suffix = f" and {omitted} more" if omitted else ""
-            if room is None or length + len(suffix) <= room:
-                return prefix + separator.join(self.names[:count]) + suffix
-            count -= 1
-            length -= len(separator) + len(self.names[count])
-        return f"{total} failed modules" if total != 1 else "1 failed module"
-
-
-def unassigned_values(types: str, tests: str, minutes: int,
-                      failed_modules: FailedTestModules | None) -> dict[str, str]:
-    """Fit complete module names and the omitted count in the phone push."""
+def unassigned_values(types: str, tests: str, minutes: int) -> dict[str, str]:
+    """Fit a legacy test summary in the phone push."""
     values = {"types": types, "tests": tests, "minutes": str(minutes)}
-    if failed_modules is None and not tests.startswith("failed in "):
+    if not tests.startswith("failed in "):
         return values
 
     from scripts.notify import push_texts
@@ -89,10 +67,7 @@ def unassigned_values(types: str, tests: str, minutes: int,
 
     empty = push_texts.render("nightly.unassigned", **(values | {"tests": ""}))
     room = phone_message_limit(empty.sender, empty.id) - len(empty.phone_message)
-    if failed_modules is not None:
-        values["tests"] = failed_modules.summary(room)
-    elif len(tests) > room:
-        # A legacy record stores the names as one string.
+    if len(tests) > room:
         values["tests"] = "failed"
     return values
 

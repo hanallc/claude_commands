@@ -113,9 +113,9 @@ raise SystemExit(pushover.send(sys.argv[1:], keys, post))
                      "send.USER_CHANNEL = Path(sys.argv[1]); raise SystemExit(send.main(sys.argv[2:]))")
         with mock.patch.dict(os.environ, environment, clear=True):
             _ = self.main("on")
-            first = push_texts.render("nightly.incomplete", types="passed")
-            second = push_texts.render("nightly.unassigned", minutes="30", types="passed",
-                                       tests="failed in message/test_send.py")
+            daily = {"branch": "main", "time": "03:00 EST", "outcome": "failed", "tests": "not part of this check"}
+            first = push_texts.render("nightly.result", types="failed", **daily)
+            second = push_texts.render("nightly.result", types="did not run", **daily)
             results = ((first, "nightly-result:first"), (second, "nightly-result:second"))
             for index, (rendered, key) in enumerate(results, 1):
                 command = push_texts.user_send_argv(rendered, key=key)
@@ -131,12 +131,9 @@ raise SystemExit(pushover.send(sys.argv[1:], keys, post))
             self.assertEqual(released.returncode, 0, released.stdout + released.stderr)
             deliveries = [cast(dict[str, list[str]], json.loads(line)) for line in posted.read_text().splitlines()]
             self.assertEqual([delivery["title"] for delivery in deliveries],
-                             [["Nightly check did not finish"], ["Nightly check failed: no fix assigned"]])
-            self.assertEqual([delivery["message"] for delivery in deliveries], [
-                ["Type check: passed.\nTests: did not finish.\n\nSent by: nightly · Template: nightly.incomplete"],
-                ["No unit took the fix in 30 minutes.\nType check: passed.\nTests: failed in message/test_send.py."
-                 + "\n\nSent by: nightly · Template: nightly.unassigned"],
-            ])
+                             [["Nightly check failed"], ["Nightly check failed"]])
+            footer = "Sent by: nightly · Template: nightly.result"
+            self.assertEqual([delivery["message"] for delivery in deliveries], [[footer], [footer]])
             self.assertEqual(silence.read_kept(), [])
             self.assertIsNone(silence.read_state())
 

@@ -1509,14 +1509,7 @@ class PushoverTests(unittest.TestCase):
         for text_id, example_name, sender, priority, title, message in (
                 ("github.keys_cold", "typical", "hana", "2", "GitHub keys locked on natedev",
                  "Action: Run github-warmup in a terminal on natedev"),
-                ("nightly.unassigned", "tests_failed", "nightly", "0", "Nightly check failed: no fix assigned",
-                 "No unit took the fix in 30 minutes.\nType check: passed.\nTests: failed in production/test_staff.py."),
-                ("nightly.unassigned", "types_failed", "nightly", "0", "Nightly check failed: no fix assigned",
-                 "No unit took the fix in 30 minutes.\nType check: failed with 3 errors, 0 warnings, 0 notes.\nTests: passed."),
-                ("nightly.incomplete", "runner_failed", "nightly", "0", "Nightly check did not finish",
-                 "Type check: did not run.\nTests: did not finish."),
-                ("nightly.incomplete", "tests_stopped", "nightly", "0", "Nightly check did not finish",
-                 "Type check: passed.\nTests: did not finish."),
+                ("nightly.result", "types_failed", "nightly", "0", "Nightly check failed", ""),
                 ("nightly.not_run", "fetch_failed", "nightly", "0", "Nightly check did not run",
                  "Why: git fetch of main failed: ssh connection timed out.\nNext run: Tue 11-24 00:53 PST."),
                 ("nightly.not_run", "cold_credentials", "nightly", "0", "Nightly check did not run",
@@ -1530,7 +1523,7 @@ class PushoverTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(form["priority"], [priority])
                 self.assertEqual(form["title"], [title])
-                self.assertEqual(form["message"], [footed(message, sender, text_id)])
+                self.assertEqual(form["message"], [footed(message, sender, text_id).lstrip("\n")])
 
     def test_action_only_templates_keep_their_approved_text(self) -> None:
         entries = {entry.id: entry for entry in push_texts.catalog()}

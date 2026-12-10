@@ -928,7 +928,6 @@ When the file list exceeds 512 bytes, the notice shows part of the list and give
 The notice to the production owner also shows up to 20 lines from the list of author units and their diagnostics.
 The `claude-nightly.service` type check saves red results for `main`.
 The gate saves each result in `${GATE_STATE_DIR:-~/.local/state/gate}/nightly-red/<id>.json`.
-Assignment and alert commands remove results from other branches and legacy results from manual type checks.
 The record holds the branch, tree, finish time, failure lines, receipt time, assignment, push acceptance, and last owner alert.
 When every diagnostic reaches its author, the gate assigns the result to the unit with the most diagnostics.
 The receipt time records successful delivery to the production owner.
@@ -951,6 +950,7 @@ A failed alert stays due for the next check. The check attempts the phone push b
 The existing `scripts/maintenance/herdr_upkeep.py` job runs this check every 120 seconds.
 It checks results before it restores terminal sessions.
 Assignment and the check use the same file lock.
+Both skip saved results from other branches and legacy manual type checks. The files stay in place.
 A failed push keeps delivery pending.
 The next `nightly-check` retries a due push while the result stays unassigned.
 Each result push uses the key `nightly-result:<id>`.

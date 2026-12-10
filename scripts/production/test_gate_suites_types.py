@@ -686,6 +686,7 @@ class NightlyPushTests(unittest.TestCase):
             sent.side_effect = [unavailable, accepted]
             NightlyClock.current += timedelta(minutes=30)
             self.assertEqual(gate.main(["nightly-check"]), 1)
+            self.assertEqual(gate.read_nightly_red(path), saved)
             NightlyClock.current += timedelta(minutes=30)
             self.assertEqual(gate.main(["nightly-check"]), 0)
             self.assertEqual(gate.main(["nightly-check"]), 0)
@@ -909,18 +910,18 @@ class NightlyPushTests(unittest.TestCase):
                 self.assertEqual(saved["failed_modules"], failed)
                 self.assertFalse((self.root / "state/nightly-red").exists())
 
-    def test_phone_push_keeps_complete_module_names_and_the_omitted_count(self) -> None:
+    def test_phone_push_fits_a_legacy_test_summary(self) -> None:
         from scripts.notify import push_texts
         from scripts.notify.phone_footer import MESSAGE_MAX, phone_footer, sender_name
 
-        names = ("production/test_render, snapshots.py",
-                 *(f"production/test_{index:02}, {'a' * 225}.py" for index in range(1, 32)))
-        modules = nightly_run.FailedTestModules(names, 1)
-        values = nightly_run.unassigned_values("did not run", modules.summary(), 30, modules)
-        rendered = push_texts.render("nightly.unassigned", **values)
-        footer = phone_footer(sender_name(rendered.sender), rendered.id)
-        self.assertLessEqual(len(rendered.phone_message + footer), MESSAGE_MAX)
-        self.assertEqual(values["tests"], "failed in " + ", ".join(names[:4]) + " and 29 more")
+        summary = "failed in production/test_render.py"
+        for tests, expected in ((summary, summary), (summary + ", " + "a" * MESSAGE_MAX, "failed")):
+            with self.subTest(expected=expected):
+                values = nightly_run.unassigned_values("did not run", tests, 30)
+                rendered = push_texts.render("nightly.unassigned", **values)
+                footer = phone_footer(sender_name(rendered.sender), rendered.id)
+                self.assertLessEqual(len(rendered.phone_message + footer), MESSAGE_MAX)
+                self.assertEqual(values["tests"], expected)
 
     def test_success_skips_rendering_and_full_nightly_clears_the_marker(self) -> None:
         from scripts.notify import push_texts
@@ -1198,7 +1199,7 @@ class NightlyPushTests(unittest.TestCase):
         sent.assert_not_called()
         self.assertFalse((self.root / "state/nightly-red").exists())
 
-    def test_check_removes_a_legacy_type_only_runner_failure(self) -> None:
+    def test_check_skips_and_keeps_a_legacy_type_only_runner_failure(self) -> None:
         finished = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
         saved = gate.NightlyRedResult("legacy-runner", "main", self.tree, finished.isoformat(),
             ("runner/suite-run", "fixture runner failure"), "did not run", "not part of this check",
@@ -1206,17 +1207,19 @@ class NightlyPushTests(unittest.TestCase):
         with gate.nightly_red_lock() as directory:
             gate.save_nightly_red(directory, saved)
         path = directory / f"{saved.id}.json"
+        saved_bytes = path.read_bytes()
 
         with (self.execution(gate.GateRun((), 0, 0)) as sent,
               mock.patch.object(gate, "datetime", NightlyClock), redirect_stdout(io.StringIO()) as output):
-            NightlyClock.current = finished + timedelta(minutes=1)
+            NightlyClock.current = finished + timedelta(minutes=31)
             self.assertEqual(gate.main(["nightly-check"]), 0)
             self.assertEqual(gate.main(["nightly-check"]), 0)
-        self.assertEqual(output.getvalue().count("Removed nightly result legacy-runner: hand type check"), 1)
-        self.assertFalse(path.exists())
+            cast(mock.MagicMock, showrunners.tell).assert_not_called()
+        self.assertEqual(output.getvalue().splitlines(), ["unchanged", "unchanged"])
+        self.assertEqual(path.read_bytes(), saved_bytes)
         sent.assert_not_called()
 
-    def test_assignment_and_alert_remove_hand_checks_and_queue_tip_results(self) -> None:
+    def test_assignment_and_alert_skip_and_keep_hand_checks_and_queue_tip_results(self) -> None:
         now = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
         older = (now - timedelta(hours=1)).isoformat()
         main = gate.NightlyRedResult("main-red", TYPE_CHECK_BRANCH, self.tree, now.isoformat(),
@@ -1243,11 +1246,11 @@ class NightlyPushTests(unittest.TestCase):
                 for row in (hand, full, daily):
                     saved_row = cast(dict[str, object], json.loads((directory / f"{row.id}.json").read_text()))
                     self.assertNotIn("origin", saved_row)
+                skipped_paths = tuple(directory / f"{row.id}.json" for row in (hand, other))
+                skipped_bytes = [path.read_bytes() for path in skipped_paths]
                 self.assertEqual(gate.main(command), 0, errors.getvalue())
-                self.assertEqual(output.getvalue().count(f"{other.id}.json"), 1)
-                self.assertEqual(output.getvalue().count("Removed nightly result hand-red: hand type check"), 1)
-                self.assertFalse((directory / f"{other.id}.json").exists())
-                self.assertFalse((directory / f"{hand.id}.json").exists())
+                self.assertEqual(output.getvalue().strip(), "done" if command[0] == "nightly-assigned" else "unchanged")
+                self.assertEqual([path.read_bytes() for path in skipped_paths], skipped_bytes)
                 self.assertEqual(gate.read_nightly_red(directory / f"{full.id}.json"), full)
                 self.assertEqual(gate.read_nightly_red(directory / f"{daily.id}.json"), daily)
                 saved = gate.read_nightly_red(directory / f"{main.id}.json")

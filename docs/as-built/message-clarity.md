@@ -547,9 +547,8 @@ New escalate holds retain their registered template and values.
   At silence release, Pushover reads the session and account from the old saved text and renders the current push.
   Pushover drops an old push with one log entry if the saved text lacks either value.
 - `nixos.gpu_stopped`: sender `gpu`, need `decision` (priority 0 without an in-window `--due`), values `xid`, `meaning`, and `time` as `HH:MM <zone>` in the user's zone; wording lives in `push_catalog.py`. `scripts/notify/gpu_xid.py` owns the code-to-meaning table and CLI: `gpu_xid.py <code>` prints the meaning and exits 0; an unknown code exits 2.
-- `nightly.unassigned` shows `Nightly check failed: no fix assigned` when the scheduled `main` type check fails and remains unassigned at its deadline.
-  The text gives the assignment window, the type result, and the tests result.
-  The tests result says `not part of this check`.
+- `nightly.result` sends a push when the scheduled `main` type check fails and stays unassigned at its deadline.
+  The push title is `Nightly check failed`.
   The push uses sender `nightly`, need `note`, and the key `nightly-result:<id>`.
   The gate reports failed or incomplete full nightly results to the production owner.
   `nightly.not_run` shows `Nightly check did not run`, the reason, and the next scheduled run in the user's time zone.
