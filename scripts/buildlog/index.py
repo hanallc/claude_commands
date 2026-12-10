@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, BinaryIO, TypeGuard, TypedDict, cast
 from urllib.parse import quote
 
 from scripts.buildlog import store, parse
+from scripts.buildlog.store import entries as entries
 
 from scripts.lib import conf
 
@@ -971,14 +972,6 @@ def pick(record: dict[str, object], columns: list[Column]) -> dict[str, object]:
         value = record.get(name)
         row[name] = json.dumps(value) if isinstance(value, list | dict) else value
     return row
-
-
-def entries(record: dict[str, object], field: str) -> list[dict[str, object]]:
-    """Return the dictionary entries of a list field."""
-    value = record.get(field)
-    if not isinstance(value, list):
-        return []
-    return [cast(dict[str, object], item) for item in cast(list[object], value) if isinstance(item, dict)]
 
 
 @dataclass(frozen=True)

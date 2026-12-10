@@ -689,7 +689,6 @@ def write_gate_run(run: GateRun, executions: Sequence[Execution]) -> None:
     """Append one gate record without failing the caller."""
     row_written = False
     try:
-        # This import keeps gate_record free of an import cycle with index.py.
         from scripts.buildlog import record, store
 
         epoch = time.time()
@@ -719,7 +718,7 @@ def write_gate_run(run: GateRun, executions: Sequence[Execution]) -> None:
 
 def module_failed_after(tree: str, since: datetime) -> bool:
     """Check the Buildlog for a test module failure on this tree after the pass."""
-    from scripts.buildlog import index, store
+    from scripts.buildlog import store
     from scripts.lib import cancellation
 
     # An imported gate can start in the month before it ends.
@@ -735,14 +734,14 @@ def module_failed_after(tree: str, since: datetime) -> bool:
             match row.get("kind"):
                 case "module_pass_invalidation":
                     stamp = row.get("at")
-                    failed = bool(index.entries(row, "modules"))
+                    failed = bool(store.entries(row, "modules"))
                 case "gate_run":
                     stamp = row.get("ended_at")
                     failed = any(
                         (module.get("suite"), module.get("module")) != TYPE_CHECK_JOB
                         and type(module.get("status")) is int and module["status"] != 0
                         and not module.get("restart") and not module.get("stop_reason")
-                        for module in index.entries(row, "modules")
+                        for module in store.entries(row, "modules")
                     )
                 case _:
                     continue

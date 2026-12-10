@@ -50,6 +50,14 @@ def root() -> Path:
     return Path(override) if override else Path(DEFAULT_ROOT_DISPLAY).expanduser()
 
 
+def entries(record: dict[str, object], field: str) -> list[dict[str, object]]:
+    """Return the dictionary entries of a list field."""
+    value = record.get(field)
+    if not isinstance(value, list):
+        return []
+    return [cast(dict[str, object], item) for item in cast(list[object], value) if isinstance(item, dict)]
+
+
 class DiskWalkRequest(TypedDict):
     requested_at: str
     alert_at: str
