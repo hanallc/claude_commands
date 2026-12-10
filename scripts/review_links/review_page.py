@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 from scripts.lib import conf
 from scripts.for_you.action import ActionStore, ActionStoreError, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_review, change_routing, investigation, proposal_issue
+from scripts.production import change_review, change_routing, investigation, proposal_issue, proposals_table
 from scripts.production import delivery_state, producer_map, record_store, staff, the_list, update_registration
 from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
@@ -1085,8 +1085,10 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
     efficiencies = review_items.efficiency_items(members, documents, zone=zone, states=active, sources=sources)
     items = review_items.with_later([*questions, *changes, *reports, *proposals, *efficiencies], sources, zone=zone)
     cards = review_items.ordered([item for item in items if item.state in active or moved_question(item)], sources, zone)
+    open_keys = {item.key for item in cards if item.state is not ReviewState.DONE}
     for item in reports:
-        if (item.state == ReviewState.DONE and isinstance(source := item.source, review_items.InvestigationSource)
+        if (item.state == ReviewState.DONE and item.key not in open_keys
+                and isinstance(source := item.source, review_items.InvestigationSource)
                 and (isinstance(source.record.list_destination, investigation.ListDestination)
                      or isinstance(source.record.list_move, investigation.PendingListMove))):
             cards.append(item)
@@ -1133,6 +1135,44 @@ def read_linked_project_records(root: Path, kind: str, key: str, value: str, mem
         return []
     return review_items.project(root, members, (review_type,), review_items.REVIEW_STATES, None, sources,
                                 review_items.ReviewRecordPath(path, key), zone)
+
+
+def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff.StaffSnapshot,
+                                zone: ZoneInfo, sources: ReviewSourceStamps,
+                                history_scope: record_store.HistoryScope) -> list[ReviewItem]:
+    """Read the Review stores that can supply the requested List links."""
+    owners: dict[str, set[staff.StaffId]] = {'question': set(), 'investigation': set()}
+    projects: dict[ReviewType, dict[Path, set[str]]] = {ReviewType.PROPOSAL: {}, ReviewType.EFFICIENCY: {}}
+    for key in keys:
+        kind, _, value = key.partition('/')
+        if kind in owners:
+            owner, separator, _ = value.partition('/')
+            if separator:
+                owners[kind].add(staff.StaffId(owner))
+        elif kind == 'proposal':
+            path = Path(value.removeprefix(proposals_table.BACKLOG_KEY).split(': ', 1)[0]
+                        if value.startswith(proposals_table.BACKLOG_KEY) else value)
+            if path.is_absolute():
+                projects[ReviewType.PROPOSAL].setdefault(path, set()).add(key)
+        elif kind == 'efficiency' and value.rpartition('/')[2].isdecimal():
+            path = Path(value.rpartition('/')[0])
+            if path.is_absolute():
+                projects[ReviewType.EFFICIENCY].setdefault(path, set()).add(key)
+
+    items = list(read_linked_change_candidates(root, keys, members, zone=zone, sources=sources))
+    if questions := owners['question']:
+        items.extend(review_items.question_items(members, (), zone=zone, sources=sources,
+                                                 linked_owners=frozenset(questions), history_scope=history_scope))
+    if reports := owners['investigation']:
+        items.extend(review_items.investigation_items(members, owners=tuple(sorted(reports)), zone=zone, sources=sources))
+    for kind, paths in projects.items():
+        if paths:
+            selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in paths.items()})
+            items.extend(review_items.project(root, members, (kind,), review_items.REVIEW_STATES, None, sources,
+                                              selection, zone, history_scope=history_scope))
+    ordered = review_items.ordered(review_items.with_later(items, sources, zone=zone), sources, zone)
+    return review_items.apply_list_handoffs([item for item in ordered if item.key in keys], zone,
+                                            sources=sources, members=members)
 
 
 @dataclass(frozen=True)
@@ -1185,6 +1225,29 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
     published.update(zip(pending, items, strict=True))
     return PublishedListRecords(published, frozenset(inputs.before_read.keys() - inputs.entries.keys()),
                                 item_links.item_link_targets(publication.rows, members, folder_aliases=publication.aliases))
+
+
+def saved_list_reviews(root: Path, previous: Mapping[ListReviewKey, ReviewItem],
+                       keys: set[str], saved: ReviewItem | ReviewRecordNotPublished, members: staff.StaffSnapshot,
+                       zone: ZoneInfo, sources: ReviewSourceStamps) -> dict[ListReviewKey, ReviewItem]:
+    """Refresh an open List link when its Review copy changes."""
+    retained = {key: item for key, item in previous.items() if review_key(key) not in keys}
+    if not isinstance(saved, ReviewItem) or not saved.key.startswith(('question/', 'investigation/')):
+        return retained
+    scope = report_review_source(saved)
+    links = frozenset(key for key in previous if review_key(key) == saved.key and (isinstance(key, str) or key == scope))
+    if not links:
+        return retained
+
+    saved = review_items.normalize_times(saved, zone)
+    if saved.state is ReviewState.DONE:
+        copies = read_requested_list_reviews(root, frozenset((saved.key,)), members, zone, sources,
+                                              record_store.HistoryScope.ALL)
+        _, opened = select_list_reviews(copies, links)
+        retained.update({key: opened.get(key, saved) for key in links})
+    else:
+        retained.update(dict.fromkeys(links, saved))
+    return retained
 
 
 @record_store.shared_record_folders()
@@ -1757,6 +1820,11 @@ class ReviewSnapshotCache:
                 _ = submission_keys.pop(previous_origin.request_id, None)
         names = staff_names.StaffNames(members)
         sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+        list_records = saved_list_reviews(self.root, current.list_detail_records, {key, previous_key},
+                                          item, members, current.zone, sources)
+        if (isinstance(item, ReviewItem) and item.state is ReviewState.DONE
+                and (opened := list_records.get(key)) is not None and opened.state is not ReviewState.DONE):
+            item = opened
         if isinstance(item, ReviewRecordNotPublished) or (
                 item.state == ReviewState.DONE and (item.type == ReviewType.FOR_YOU or (
                     not review_items.on_list(item) and review_items.pending_list_move(item) is investigation.NoListMove.ABSENT
@@ -1790,8 +1858,6 @@ class ReviewSnapshotCache:
                 entries = [entry for entry in current.entries if entry['key'] not in (key, previous_key)]
             record_version = repr((item, tuple(assets.get(asset) for asset in asset_keys)))
         version = hashlib.sha256((current.version+record_version).encode()).hexdigest()[:20]
-        list_records = {identity: record for identity, record in current.list_detail_records.items()
-                        if review_key(identity) not in (key, previous_key)}
         fresh = pack_snapshot(replace(current, version=version, members=members, names=names, records=records, assets=assets, entries=entries,
                                       source_stamps={**current.source_stamps, **(stamps or {}), **sources.before_read},
                                       source_checks=current.source_checks.merged(sources.checks()),

@@ -548,7 +548,17 @@ class ExactReviewRecord(ReviewRecordPath):
     prerequisite: Path | None = None
 
 
-type ReviewSelection = AllReviewRecords | ReviewRecordPath
+@dataclass(frozen=True)
+class ReviewRecordPaths:
+    """Select Review keys in known store paths."""
+
+    paths: Mapping[Path, frozenset[str]]
+
+    def includes(self, path: Path, key: str = '') -> bool:
+        return path in self.paths and (not key or key in self.paths[path])
+
+
+type ReviewSelection = AllReviewRecords | ReviewRecordPath | ReviewRecordPaths
 ALL_RECORDS = AllReviewRecords()
 
 
@@ -1019,12 +1029,15 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                    selection: ReviewSelection = ALL_RECORDS, retain_moved_questions: bool = False,
                    count_shared_legacy: bool = False,
                    history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL,
+                   linked_owners: frozenset[staff.StaffId] | None = None,
                    document_lines: Mapping[Path, list[str]] | None = None) -> list[ReviewItem]:
     selected = owners or tuple(member for member in members.rows if member.kind == 'producer' or
         member.kind == 'showrunner' and (include_unowned or
             isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) and member.doc.path in documents))
     if isinstance(selection, ExactReviewRecord):
         selected = tuple(member for member in selected if member.id == selection.owner)
+    elif linked_owners is not None and history_scope is record_store.HistoryScope.CHECKOUT:
+        selected = tuple(member for member in selected if member.id in linked_owners)
     found: list[ReviewItem] = []
     identities_found: set[staff.StaffId] = set()
     statuses = tuple(status for status in ('open', 'closed')
@@ -1032,6 +1045,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                          else states != (ReviewState.DONE,)))
 
     def append(record: update_registration.QuestionRecord, *, unowned: bool = False) -> None:
+        if linked_owners is not None and record.owner not in linked_owners:
+            return
         if question_state(record) not in states and not (
                 retain_moved_questions and any(list_move_event(event)
                                                for event in review_events.decode(record.item.get('review_log', '')))):
@@ -1078,13 +1093,26 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 registered = record_store.store_owners(record_store.RecordKind.QUESTION, members,
                                                        strict=sources is not None, sources=sources)
                 for identity, member in registered.items():
-                    if member is None or member.kind not in ('showrunner', 'producer'):
+                    if ((member is None or member.kind not in ('showrunner', 'producer'))
+                            and (linked_owners is None or history_scope is record_store.HistoryScope.ALL
+                                 or identity in linked_owners)):
                         unowned_ids.add(identity)
                         add_owner(identity, None)
         paths: dict[Path, list[staff.StaffId]] = {}
+        # History must detect shared stores before it assigns a legacy owner.
+        other_archives: dict[Path, list[staff.StaffId]] = {}
         for folder, identities_in_folder in scopes.items():
+            if linked_owners is not None and linked_owners.isdisjoint(identities_in_folder):
+                for archive in record_store.archive_folders((folder,)):
+                    other_archives.setdefault(archive, []).extend(identities_in_folder)
+                continue
             for path in store_paths((folder,), sources):
                 paths.setdefault(path, []).extend(identities_in_folder)
+        if other_archives:
+            for path, owners_for_path in paths.items():
+                owners_for_path.extend(scopes.get(path.parent, ()))
+                for parent in path.parents:
+                    owners_for_path.extend(other_archives.get(parent, ()))
     for path, identities_in_path in paths.items():
         with guard_record(path, sources, skip=(FileNotFoundError,)) as readable:
             if not readable:
@@ -1500,9 +1528,16 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                                                          strict=sources is not None, sources=sources,
                                                          history_scope=history_scope):
                     folders.setdefault(folder, []).append(scope)
+        if isinstance(selection, ReviewRecordPaths):
+            linked_scopes = {scope for folder, owners in folders.items()
+                             if any(path.parent == folder or any(path.is_relative_to(archive)
+                                    for archive in record_store.archive_folders((folder,))) for path in selection.paths)
+                             for scope in owners}
+            folders = {folder: [scope for scope in owners if scope in linked_scopes]
+                       for folder, owners in folders.items() if not linked_scopes.isdisjoint(owners)}
         for folder, owners in folders.items():
             for path in store_paths((folder,), sources):
-                if selection.includes(path):
+                if isinstance(selection, ReviewRecordPaths) or selection.includes(path):
                     paths_by_scope.setdefault(path, []).extend(owners)
 
     proposers = {owner:{owner, *(member.id for member in members.find(kind='unit', parent=owner))}
@@ -1537,6 +1572,8 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     for scope, owner in scopes.items():
         queue = 'proposal-'+owner
         for issue in selected_issues[scope]:
+            if not selection.includes(issue.path):
+                continue
             with guard_record(issue.path, sources) as readable:
                 if not readable:
                     continue
@@ -1636,7 +1673,8 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                 if isinstance(sources, ReviewSourceStamps):
                     sources.skipped_record(source, identity, error)
                 elif sources is not None and (isinstance(selection, AllReviewRecords)
-                        or identity == 'E'+str(int(selection.key.rsplit('/', 1)[-1])+1)):
+                        or isinstance(selection, ReviewRecordPath)
+                        and identity == 'E'+str(int(selection.key.rsplit('/', 1)[-1])+1)):
                     raise error
                 else:
                     logging.getLogger(__name__).warning('Review source %s (%s): %s', source, identity, error)

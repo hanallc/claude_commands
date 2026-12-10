@@ -16641,6 +16641,41 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertIn(b'Archived question copy', dialog.body)
         self.assertNotIn(b'Current question copy', dialog.body)
 
+    def test_studio_investigation_dialog_keeps_actions_when_a_completed_copy_has_a_list_destination(self) -> None:
+        case = self.review_fixture()
+        owner = case.fixture.unit.id
+        keeper = fixture_member('producer', name='morty').id
+        report = investigation.file(owner, 'Open investigation copy', 'Why did it stop?',
+                                    waiting_why='The owner must complete the investigation.')
+        with patch.object(answer_sources, 'file_saved_investigation'):
+            _ = investigation.answer(owner, report.id, 'The cause is known.')
+        key = review_items.investigation_record_key(report)
+        item = the_list.add(keeper, 'Review the investigation', owner=owner, source='test', changes={})
+        _ = the_list.link(keeper, item.id, (key,), source='test')
+        path = investigation.review_record_path(owner, report.id)
+        opened = path.read_bytes()
+        _ = investigation.mark_read(owner, report.id)
+        _ = investigation.file_on_list(path, lambda _: investigation.ListDestination(keeper, item.number))
+        archive = path.parent / 'archive' / 'completed.md'
+        archive.parent.mkdir()
+        _ = archive.write_bytes(path.read_bytes().replace(report.title.encode(), b'Completed investigation copy', 1))
+        _ = path.write_bytes(opened)
+
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        snapshot = cache.get()
+        selected = snapshot.list_detail_records[key]
+        self.assertEqual(review_items.source_path(selected), path)
+        self.assertEqual(review_items.source_path(snapshot.records[key]), path)
+        self.assertFalse(review_items.on_list(snapshot.records[key]))
+        url = list_page.review_card_url(selected)
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache)):
+            dialog = self.request(url)
+        self.assertEqual(dialog.status, 200)
+        self.assertIn(b'Open investigation copy', dialog.body)
+        self.assertNotIn(b'Completed investigation copy', dialog.body)
+        self.assertTrue(b'<form method="post" data-review-form' in dialog.body, 'The open copy needs a form.')
+
     def test_list_report_renders_answer_and_attachment_from_its_resolved_copy(self) -> None:
         from scripts.review_links.test_review_submissions import PNG, request
 

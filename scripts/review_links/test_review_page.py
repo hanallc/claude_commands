@@ -3959,9 +3959,9 @@ function installCardTransport(view){
         cache = list_page.LinkedReviewCache()
 
         def read(_root: Path, _members: staff.StaffSnapshot, scope: record_store.HistoryScope,
-                 _sources: review_items.ReviewSourceStamps | None
+                 _sources: review_items.ReviewSourceStamps | None, keys: frozenset[str] | None
                  ) -> tuple[tuple[review_items.ReviewItem, ...], dict[Path, record_store.FileStamp]]:
-            return (() if scope is record_store.HistoryScope.CHECKOUT else (archived,)), {}
+            return (() if scope is record_store.HistoryScope.CHECKOUT or key not in (keys or ()) else (archived,)), {}
 
         with patch.object(cache, '_read_disk', side_effect=read) as project:
             for _ in range(2):
@@ -3969,6 +3969,7 @@ function installCardTransport(view){
                 self.assertEqual(reviews, {key: archived})
         self.assertEqual([call.args[2] for call in project.call_args_list],
                          [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.ALL])
+        self.assertEqual([call.args[4] for call in project.call_args_list], [frozenset({'question/missing'})] * 2)
 
     def test_deferred_list_updates_use_question_checkout_before_history(self) -> None:
         _, _, key, current, archive = self.linked_question_copies()
@@ -3981,8 +3982,10 @@ function installCardTransport(view){
         disk = list_page.LinkedReviewRead.FROM_DISK
 
         def read(_root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
-                 history_scope: record_store.HistoryScope) -> list[review_items.ReviewItem]:
+                 history_scope: record_store.HistoryScope, keys: frozenset[str] | None = None
+                 ) -> list[review_items.ReviewItem]:
             del members, sources
+            self.assertEqual(keys, frozenset({key}))
             if history_scope is record_store.HistoryScope.ALL:
                 return [archived]
             return [card] if current.path.exists() else []
@@ -4003,9 +4006,8 @@ function installCardTransport(view){
                          [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.CHECKOUT,
                           record_store.HistoryScope.ALL])
 
-    def test_saved_question_publication_drops_the_stale_list_copy(self) -> None:
+    def test_saved_question_publication_keeps_the_fresh_copy_ahead_of_a_closed_archive(self) -> None:
         keeper, identity, key, current, archive = self.linked_question_copies()
-        archive.unlink()
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         self.addCleanup(cache.close)
         before = cache.get()
@@ -4014,8 +4016,8 @@ function installCardTransport(view){
         update_registration.write_question_record(replace(current, status='closed'))
         partial, _ = cache.publish_record(before, key)
         self.assertTrue(partial.partial)
-        self.assertNotIn(key, partial.list_detail_records)
         entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+        self.assertTrue(archive.is_file())
         request, token = list_page.signed_item_request(entry, list_page.form_secret(self.root))
         body = urlencode(dict(keeper=keeper, id=identity, request=request, token=token, action='read', words='', until=''))
         _, saved = list_page.save_action(self.root, body, self.status, include_detail=True,
@@ -4027,6 +4029,55 @@ function installCardTransport(view){
             self.assertIn('Reviews done', markup)
             self.assertIn(copy, markup)
             self.assertNotIn('1 review for you', markup)
+
+    def test_deferred_list_updates_find_an_open_question_in_history(self) -> None:
+        _, _, key, current, archive = self.linked_question_copies()
+        document = self.fixture.production
+
+        def git(*words: str) -> None:
+            _ = subprocess.run(['git', '-C', str(document.parent), '-c', 'user.name=Fixture',
+                                '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+                                *words], check=True, capture_output=True, text=True)
+
+        git('init', '-b', 'main')
+        git('add', '--', document.name)
+        git('commit', '-m', 'Add the production document')
+        former = self.fixture.temporary / 'former-questions'
+        former.mkdir()
+        git('switch', '-c', 'former')
+        _ = document.write_text(document.read_text() + f'- **Proposals:** `{former}`\n')
+        git('commit', '-am', 'Declare the former Question store')
+        git('switch', 'main')
+        history = former / current.path.name
+        update_registration.write_question_record(replace(current, path=history))
+        update_registration.write_question_record(replace(current, status='closed'))
+        archive.unlink()
+
+        snapshot = review_page.build_snapshot(self.root)
+        selected = snapshot.list_detail_records[key]
+        self.assertEqual(review_items.source_path(selected), history)
+        with patch.object(record_store, 'known_folders', wraps=record_store.known_folders) as folders:
+            updates = list_page.render_review_updates(self.root, snapshot.members, list_page.LinkedReviewRead.FROM_DISK,
+                                                     disk_cache=list_page.LinkedReviewCache())
+        self.assertIn('1 review for you', updates)
+        self.assertIn(f'list-copy={review_page.list_review_copy(selected)}', updates)
+        checkout = [call.args[:2] for call in folders.call_args_list
+                    if call.kwargs.get('history_scope') is record_store.HistoryScope.CHECKOUT]
+        self.assertEqual(checkout, [(record_store.RecordKind.QUESTION, current.owner)])
+
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        _ = cache.get()
+        update_registration.write_question_record(current)
+        fresh = review_page.build_snapshot(self.root)
+        active = fresh.records[key]
+        update_registration.write_question_record(replace(update_registration.read_question_record(
+            review_items.source_path(active)), status='closed'))
+        partial, _ = cache.publish_record(fresh, key)
+        remaining = current.path if review_items.source_path(active) == history else history
+        self.assertEqual(review_items.source_path(partial.list_detail_records[key]), remaining)
+        self.assertEqual(partial.list_detail_records[key].state, review_items.ReviewState.OPEN)
+        self.assertEqual(review_items.source_path(partial.records[key]), remaining)
 
     def test_a_new_list_link_uses_the_full_question_copy_order(self) -> None:
         keeper, identity, key, current, _ = self.linked_question_copies()

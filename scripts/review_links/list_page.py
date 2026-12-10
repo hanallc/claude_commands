@@ -2829,9 +2829,13 @@ def _has_all_review_details(item: the_list.ListItem, reviews: ReviewRecords) -> 
 
 
 def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
-                        history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL
+                        history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL,
+                        keys: frozenset[str] | None = None
                         ) -> list[review_items.ReviewItem]:
     """Read the Review records without assigning IDs to legacy questions."""
+    if keys is not None:
+        stamps = sources if isinstance(sources, review_items.ReviewSourceStamps) else review_items.LinkedReviewSourceStamps()
+        return review_page.read_requested_list_reviews(root, keys, members, user_zone(), stamps, history_scope)
     return review_items.read(root, members=members, sources=sources, history_scope=history_scope)
 
 
@@ -2848,11 +2852,13 @@ class LinkedReviewProjection:
     root: Path
     members: staff.StaffSnapshot
     zone: ZoneInfo
+    keys: frozenset[str] | None
     stamps: Mapping[Path, record_store.FileStamp]
     records: tuple[review_items.ReviewItem, ...]
 
-
-NO_REQUESTED_REVIEW_KEYS: frozenset[str] = frozenset()
+    def current(self, root: Path, members: staff.StaffSnapshot, zone: ZoneInfo, keys: frozenset[str] | None) -> bool:
+        return (self.root == root and self.members == members and self.zone == zone and self.keys == keys
+                and review_sources_current(self.stamps))
 
 
 class LinkedReviewCache:
@@ -2863,47 +2869,45 @@ class LinkedReviewCache:
         self.projection: LinkedReviewProjection | Literal[LinkedReviewRead.FROM_DISK] = LinkedReviewRead.FROM_DISK
         self._history: LinkedReviewProjection | Literal[LinkedReviewRead.FROM_DISK] = LinkedReviewRead.FROM_DISK
 
-    def read(self, root: Path, members: staff.StaffSnapshot, *, keys: frozenset[str] = NO_REQUESTED_REVIEW_KEYS,
+    def read(self, root: Path, members: staff.StaffSnapshot, *, keys: frozenset[str] | None = None,
              sources: review_items.LinkedReviewSourceStamps | None = None) -> tuple[review_items.ReviewItem, ...]:
         """Keep the ordered candidates from the applicable history scope."""
         with self._lock:
             reads = sources if sources is not None else review_items.LinkedReviewSourceStamps()
             projection = self.projection
             zone = user_zone()
-            if (isinstance(projection, LinkedReviewProjection) and projection.root == root
-                    and projection.members == members and projection.zone == zone
-                    and review_sources_current(projection.stamps)):
+            if isinstance(projection, LinkedReviewProjection) and projection.current(root, members, zone, keys):
                 reviews = projection.records
             else:
                 self.projection = LinkedReviewRead.FROM_DISK
                 self._history = LinkedReviewRead.FROM_DISK
-                reviews, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT, reads)
+                reviews, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT, reads, keys)
                 if stamps is not None:
-                    self.projection = LinkedReviewProjection(root, members, zone, stamps, reviews)
+                    self.projection = LinkedReviewProjection(root, members, zone, keys, stamps, reviews)
 
-            history_keys = {key for key in keys if key.startswith(('question/', 'proposal/'))}
-            if history_keys:
-                history_keys.difference_update(item.key for item in reviews)
+            found = {item.key for item in reviews
+                     if item.state is not review_items.ReviewState.DONE or not item.key.startswith('question/')}
+            history_keys = frozenset(key for key in keys or () if key not in found
+                                     and key.startswith(('question/', 'proposal/')))
             if not history_keys:
                 return reviews
             history = self._history
-            if (isinstance(history, LinkedReviewProjection) and history.root == root
-                    and history.members == members and history.zone == zone and review_sources_current(history.stamps)):
+            if isinstance(history, LinkedReviewProjection) and history.current(root, members, zone, history_keys):
                 full = history.records
             else:
                 self._history = LinkedReviewRead.FROM_DISK
-                full, stamps = self._read_disk(root, members, record_store.HistoryScope.ALL, reads)
+                full, stamps = self._read_disk(root, members, record_store.HistoryScope.ALL, reads, history_keys)
                 if stamps is not None:
-                    self._history = LinkedReviewProjection(root, members, zone, stamps, full)
-            return (*(item for item in reviews if item.key not in history_keys),
-                    *(item for item in full if item.key in history_keys))
+                    self._history = LinkedReviewProjection(root, members, zone, history_keys, stamps, full)
+            covered = {item.key for item in full}
+            return (*(item for item in reviews if item.key not in covered), *full)
 
     @staticmethod
     def _read_disk(root: Path, members: staff.StaffSnapshot, history_scope: record_store.HistoryScope,
-                   sources: review_items.LinkedReviewSourceStamps
+                   sources: review_items.LinkedReviewSourceStamps, keys: frozenset[str] | None
                    ) -> tuple[tuple[review_items.ReviewItem, ...], Mapping[Path, record_store.FileStamp] | None]:
         sources.extend((root, record_store.state_root(), conf.path('change_review'), conf.path('production')))
-        items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope)
+        items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope, keys=keys)
         stamps = dict(sources.before_read) if not sources.notices and review_sources_current(sources.before_read) else None
         return tuple(items), stamps
 
