@@ -2078,19 +2078,22 @@ addEventListener('DOMContentLoaded', async () => {
     def test_browser_settings_retries_sync_and_reports_uncertainty(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
         sync_folder = atomic_file.sync_folder
-        failures = 2
+        settings_syncs = 0
 
         def sync(folder: Path) -> None:
-            nonlocal failures
-            if failures:
-                failures -= 1
-                raise OSError("Directory sync failed.")
+            nonlocal settings_syncs
+            if folder == self.root:
+                settings_syncs += 1
+                if settings_syncs <= 2:
+                    raise OSError("Directory sync failed.")
             sync_folder(folder)
 
         browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(atomic_file, "sync_folder", side_effect=sync) as sync_mock):
+              patch.object(atomic_file, "sync_folder", side_effect=sync)):
             browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
+            # A page capture can save while the Settings test runs.
+            _ = self.server.page_captures.start(live_capture(), limit=FIXTURE_CAPTURE_LIMIT)
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
 (async()=>{
  const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
@@ -2128,7 +2131,7 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 """}, browser.session)
             self.assertNotIn("exceptionDetails", result, result)
-            self.assertEqual(sync_mock.call_count, 3)
+            self.assertEqual(settings_syncs, 3)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_can_undo_an_unconfirmed_save_until_expiry(self) -> None:
