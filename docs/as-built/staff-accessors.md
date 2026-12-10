@@ -278,6 +278,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/accounts/refusal_watch.py` | read | initial_snapshot |
 | `scripts/accounts/session_state.py` | read | StaffRow, Exited, Paused |
 | `scripts/accounts/unit_watchdog.py` | read | active, initial_snapshot, snapshot |
+| `scripts/adhoc_review/migrate_legacy.py` | read | `local_snapshot` supplies staff IDs and current session IDs for review file migration. |
 | `scripts/adhoc_review/shared_review.py` | read | snapshot supplies the staff names and current sessions for join |
 | `scripts/agents/codex_test_support.py` | read | CodexBackend (fixture) |
 | `scripts/agents/detached_runs.py` | read | local_snapshot, snapshot, supplied_snapshot |

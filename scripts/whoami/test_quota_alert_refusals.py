@@ -70,7 +70,6 @@ class ManualRefusalNoticeTests(unittest.TestCase):
                       mock.patch("scripts.whoami.quota_alert.subprocess.run", side_effect=run_sender),
                       mock.patch.object(send, "STATE", case.root / "message-state"),
                       mock.patch.object(send, "send_with_membership", side_effect=accept) as transport,
-                      mock.patch.object(review_hold, "sweep_legacy_reviews"),
                       mock.patch.object(review_hold, "kept_once", return_value=False),
                       redirect_stdout(io.StringIO()) as output):
                     agent_notes.main()
