@@ -41,7 +41,7 @@ from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from collections.abc import Callable, Generator, Iterator
 from types import SimpleNamespace
-from typing import BinaryIO, Literal, Protocol, Self, TextIO, TypedDict, cast, final, override
+from typing import BinaryIO, Literal, NotRequired, Protocol, Self, TextIO, TypedDict, cast, final, override
 from uuid import UUID
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 from zoneinfo import ZoneInfo
@@ -89,6 +89,10 @@ local_codex_processes = cast(Callable[[], dict[str | int, accounts.CodexRoleProc
     getattr(accounts, "_local_codex_processes"))
 
 
+class OlderSessionModelCountDocument(accounts.SessionModelCountDocument):
+    launch_only: NotRequired[Literal[True]]
+
+
 def _older_decode_model_count(value: object, total: int) -> list[accounts.SessionModelCountDocument]:
     """Keep optional model evidence only if it fits the verified role total."""
     if not isinstance(value, list):
@@ -101,7 +105,7 @@ def _older_decode_model_count(value: object, total: int) -> list[accounts.Sessio
                 or not isinstance(effort, str) or effort not in accounts.MODEL_EFFORTS
                 or not isinstance(count, int) or isinstance(count, bool) or not 0 < count <= total):
             return []
-        entry = accounts.SessionModelCountDocument(model=model, effort=effort, count=count)
+        entry = OlderSessionModelCountDocument(model=model, effort=effort, count=count)
         if fields.get("launch_only") is True:
             entry["launch_only"] = True
         if names := accounts._decode_model_names(fields.get("names"), count):  # pyright: ignore[reportPrivateUsage]
@@ -1609,6 +1613,23 @@ class AccountsTests(unittest.TestCase):
                 self.assertEqual([model_totals[column][0]["text"] for column in accounts.MODEL_COUNT_COLUMNS],
                                  [total] * len(accounts.MODEL_COUNT_COLUMNS))
 
+    def test_models_board_keeps_document_job_totals_when_the_claude_registry_is_unreadable(self) -> None:
+        model = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
+        roles = ("designer", "reviewer")
+        names = {"designer": ("design-job",), "reviewer": ("review-job",)}
+        row = replace(SharedStatusDocumentTests().row(), label="codex1", roles=roles,
+                      role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0),) * len(roles),
+                      models_by_role={role: Counter({model: 1}) for role in roles},
+                      model_names_by_role={role: {model: accounts.ModelSessionNames(list(names[role]))}
+                                           for role in roles})
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, datetime.now(timezone.utc),
+                                         claude_registry_unreadable=True)
+        summary = accounts.models_board(reading, {}).rows[-1]
+        self.assertEqual([summary["cells"][role][0]["text"] for role in roles], ["1", "1"])
+        self.assertEqual(summary["session_names"], names)
+        for column in accounts.MODEL_COUNT_COLUMNS:
+            self.assertEqual(summary["cells"][column][0]["text"], "unknown")
+
     def test_unreadable_peer_registry_keeps_local_claude_counts_known(self) -> None:
         local = accounts.RoleSessionCounts(1, 2, 0, 0)
         row = replace(SharedStatusDocumentTests().row(), label="claude1", tool="claude",
@@ -2451,14 +2472,30 @@ class AccountsTests(unittest.TestCase):
     def test_worker_model_uses_launch_settings_when_the_narrow_pane_shows_the_draft(self) -> None:
         self._check_worker_model(
             screen="› A long draft extends beyond the\n   visible part of the composer.\n  Keep the draft for the next turn",
-            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh", launch_only=True))
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"))
 
     def test_worker_model_reads_equals_flags_when_the_narrow_pane_shows_the_draft(self) -> None:
         self._check_worker_model(
             screen="› A long draft extends beyond the\n   visible part of the composer.\n  Keep the draft for the next turn",
-            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium", launch_only=True),
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium"),
             flags=["--model=gpt-6.2-sol", "--config=model_reasoning_effort=medium"],
             changes=((-1, "gpt-6.2-astra", "xhigh"),))
+
+    def test_models_board_combines_the_same_pair_from_the_footer_and_launch_arguments(self) -> None:
+        home = self.home / ".codex1"
+        reader = accounts.SessionModelReader()
+        arguments = ["codex", "--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="high"']
+        with (patch.object(reader, "_footer", side_effect=[("  gpt-6.2-sol high · fixture",), ()]),
+              patch.object(reader, "_worker_launch", return_value=(arguments, accounts.NoRunningSessionStart()))):
+            readings = (reader.worker(home, "footer-worker", "codex", staff_pane="fixture:footer"),
+                        reader.worker(home, "launch-worker", "codex", staff_pane="fixture:launch"))
+        row = replace(SharedStatusDocumentTests().row(), label="codex1", tool="codex", folder=str(home),
+                      roles=("workers",), role_counts=(accounts.RoleSessionCounts(0, 2, 0, 0),),
+                      models_by_role={"workers": Counter(model for model in readings
+                                                         if isinstance(model, accounts.ObservedSessionModel))})
+        board = accounts.models_board(accounts.StatusReading((row,), (), (), timezone.utc, datetime.now(timezone.utc)), {})
+        self.assertEqual([(row["model_name"], row["cells"]["effort"][0]["text"], row["cells"]["workers"][0]["text"])
+                          for row in board.rows[:-1]], [("gpt-6.2-sol", "high", "2")])
 
     def test_worker_model_reads_the_change_after_launch_when_the_footer_is_hidden(self) -> None:
         self._check_worker_model(
@@ -2476,7 +2513,7 @@ class AccountsTests(unittest.TestCase):
     def test_worker_model_rejects_an_older_pair_after_a_conflicting_turn(self) -> None:
         self._check_worker_model(
             screen="› A draft covers the footer",
-            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh", launch_only=True),
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"),
             changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.1-sol", None)))
 
     def test_worker_model_reads_claude_turn_settings_from_the_current_launch(self) -> None:
@@ -2501,7 +2538,7 @@ class AccountsTests(unittest.TestCase):
               patch.object(reader, "_worker_launch", return_value=(arguments, started))):
             with patch.object(json, "loads", wraps=json.loads) as decode:
                 self.assertEqual(reader.worker(home, identity, "claude"),
-                                 accounts.ObservedSessionModel("claude-opus-5-5", "medium", launch_only=True))
+                                 accounts.ObservedSessionModel("claude-opus-5-5", "medium"))
             self.assertLess(decode.call_count, 10)
             with path.open("a", encoding="utf-8") as stream:
                 _ = stream.write(turn(1, "high"))
@@ -2568,8 +2605,7 @@ class AccountsTests(unittest.TestCase):
         rows, _ = count((account_row,), observed)
         board = accounts.models_board(accounts.StatusReading(rows, (), (), timezone.utc, started), {})
         model_row, _ = board.rows
-        label = f"{expected.effort} (launch settings)" if expected.launch_only else expected.effort
-        self.assertEqual(model_row["cells"]["effort"][0]["text"], label)
+        self.assertEqual(model_row["cells"]["effort"][0]["text"], expected.effort)
 
     def test_peer_counts_age_failure_and_recovery_use_only_the_local_counts(self) -> None:
         row = replace(SharedStatusDocumentTests().row(), label="claude1", roles=("units",),
@@ -2680,6 +2716,44 @@ class AccountsTests(unittest.TestCase):
                 model="gpt-fixture", effort="high", count=1)]}})
         encoded = json.dumps(document)
         self.assertEqual(decode_session_counts(encoded, "mac"), _older_decode_session_counts(encoded, "mac"))
+
+    def test_legacy_counts_merge_a_launch_argument_pair_and_a_footer_pair(self) -> None:
+        document = {"machine": "mac", "at": RoleWriteTime.now(timezone.utc).isoformat(),
+                    "accounts": {"codex1": {"workers": {"busy": 2, "idle": 0, "paused": 0, "exited": 0, "total": 2}}},
+                    "models": {"codex1": {"workers": [
+                        {"model": "gpt-6.2-sol", "effort": "high", "count": 1, "names": ["footer-worker"]},
+                        {"model": "gpt-6.2-sol", "effort": "high", "count": 1, "names": ["launch-worker"],
+                         "launch_only": True},
+                    ]}}}
+        checked = decode_session_counts(json.dumps(document), "mac")
+        assert "models" in checked
+        self.assertEqual(checked["models"]["codex1"]["workers"], [
+            accounts.SessionModelCountDocument(model="gpt-6.2-sol", effort="high", count=2,
+                                               names=["footer-worker", "launch-worker"]),
+        ])
+
+    def test_legacy_document_job_counts_validate_entries_before_merging(self) -> None:
+        model = "gpt-6.2-sol"
+        count = accounts.RoleSessionCountsDocument(busy=2, idle=0, paused=0, exited=0, total=2)
+        for role in accounts.DOCUMENT_ROLES:
+            with self.subTest(role=role):
+                entries: list[accounts.SessionModelCountDocument] = [
+                    accounts.SessionModelCountDocument(model=model, effort="high", count=1, names=["footer-job"]),
+                    OlderSessionModelCountDocument(model=model, effort="high", count=1, names=["launch-job"],
+                                                   launch_only=True),
+                ]
+                document = accounts.MachineSessionCounts(machine="mac", at=RoleWriteTime.now(timezone.utc).isoformat(),
+                    accounts={"codex1": {role: count}}, models={"codex1": {role: entries}})
+                checked = decode_session_counts(json.dumps(document), "mac")
+                self.assertEqual(checked.get("models"), {"codex1": {role: [
+                    accounts.SessionModelCountDocument(model=model, effort="high", count=2,
+                                                       names=["footer-job", "launch-job"]),
+                ]}})
+
+                entries[0]["names"] = ["footer-job", "extra-job"]
+                del entries[1]["names"]
+                with self.assertRaisesRegex(ValueError, "invalid document job model names"):
+                    _ = decode_session_counts(json.dumps(document), "mac")
 
     def test_unreadable_claude_counts_keep_valid_codex_counts(self) -> None:
         codex = {"workers": {"busy": 1, "idle": 0, "paused": 0, "exited": 0, "total": 1}}

@@ -6216,7 +6216,6 @@ class ObservedSessionModel:
 
     model: str
     effort: str
-    launch_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -6245,7 +6244,6 @@ class SessionModelCountDocument(TypedDict):
     effort: str
     count: int
     names: NotRequired[list[str]]
-    launch_only: NotRequired[Literal[True]]
 
 
 @dataclass(frozen=True)
@@ -7189,7 +7187,7 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
     grouped_names: dict[SessionModel, dict[str, ModelSessionNames]] = {}
     total: Counter[str] = Counter()
     total_names: dict[str, ModelSessionNames] = {}
-    unknown_roles: set[str] = set(model_roles) if reading.claude_registry_unreadable else set()
+    unknown_roles: set[str] = set(MODEL_ROLES) if reading.claude_registry_unreadable else set()
     for row in reading.rows:
         for role, activity in zip(row.roles, row.role_counts):
             if isinstance(activity, UnknownRoleCounts):
@@ -7235,7 +7233,6 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
     for model in models:
         name = model_name(model)
         effort = model.effort if isinstance(model, ObservedSessionModel) else "-"
-        launch_only = isinstance(model, ObservedSessionModel) and model.launch_only
         key = f"model.{name}"
         if isinstance(model, ObservedSessionModel) and not conf.host_suffix(key, hosts):
             label = _colored_span(name, key, colors, kind="bold")
@@ -7244,9 +7241,9 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
             label = _span(name, kind="bold")
         rows.append(ModelsBoardRow(cells={
             "model": [label] if name != previous else [],
-            "effort": [_span(f"{effort} (launch settings)" if launch_only else effort)],
+            "effort": [_span(effort)],
             **count_cells(grouped[model]),
-        }, model_name=name, effort=f"{effort}-launch" if launch_only else effort,
+        }, model_name=name, effort=effort,
             session_names=names_by_column(grouped_names.get(model, {}), set())))
         previous = name
     totals = count_cells(total)
@@ -8685,7 +8682,7 @@ class SessionModelReader:
         worker_panes = cast(AccountPaneReader, cast(object, import_module("scripts.herdr.worker_panes")))
         settings = worker_panes.kept_settings(models_registry.LaunchSettings(kind, "", "", ""), arguments)
         if _full_session_model(settings.model) and settings.effort in MODEL_EFFORTS:
-            return ObservedSessionModel(settings.model, settings.effort, launch_only=True)
+            return ObservedSessionModel(settings.model, settings.effort)
         return SessionModelUnknown()
 
     @staticmethod
@@ -9428,8 +9425,6 @@ def _session_counts_document(counts: dict[tuple[Path, str], dict[str, session_st
             if isinstance(model, ObservedSessionModel):
                 if model not in known:
                     known[model] = SessionModelCountDocument(model=model.model, effort=model.effort, count=0)
-                    if model.launch_only:
-                        known[model]["launch_only"] = True
                 entry = known[model]
                 entry["count"] += 1
                 if name:
@@ -9471,10 +9466,10 @@ def _decode_model_names(value: object, count: int) -> list[str]:
 
 
 def _decode_model_count(value: object, total: int, prefix: str = "") -> list[SessionModelCountDocument]:
-    """Keep optional model evidence only if it fits the verified role total."""
+    """Read each stored entry and check its count against the verified role total."""
     if not isinstance(value, list):
         return []
-    models: list[SessionModelCountDocument] = []
+    entries: list[SessionModelCountDocument] = []
     for item in cast(list[object], value):
         fields = _model_fields(item)
         model, effort, count = fields.get("model"), fields.get("effort"), fields.get("count")
@@ -9483,13 +9478,22 @@ def _decode_model_count(value: object, total: int, prefix: str = "") -> list[Ses
                 or not isinstance(count, int) or isinstance(count, bool) or not 0 < count <= total):
             return []
         entry = SessionModelCountDocument(model=model, effort=effort, count=count)
-        if fields.get("launch_only") is True:
-            entry["launch_only"] = True
         if names := _decode_model_names(fields.get("names"), count):
             entry["names"] = names
-        models.append(entry)
+        entries.append(entry)
         total -= count
-    return models
+    return entries
+
+
+def _merge_model_counts(entries: Sequence[SessionModelCountDocument]) -> list[SessionModelCountDocument]:
+    models: dict[tuple[str, str], SessionModelCountDocument] = {}
+    for entry in entries:
+        model, effort = entry["model"], entry["effort"]
+        merged = models.setdefault((model, effort), SessionModelCountDocument(model=model, effort=effort, count=0))
+        merged["count"] += entry["count"]
+        if names := entry.get("names"):
+            merged.setdefault("names", []).extend(names)
+    return list(models.values())
 
 
 def _validate_job_metadata(counts: Mapping[str, Mapping[str, RoleSessionCountsDocument]],
@@ -9568,7 +9572,7 @@ def _decode_session_counts(text: str, machine: str) -> MachineSessionCounts:
         for role, count in roles.items():
             entries = _decode_model_count(model_roles.get(role), count["total"])
             if entries:
-                models.setdefault(label, {})[role] = entries
+                models.setdefault(label, {})[role] = _merge_model_counts(entries)
             remainder = count["total"] - sum(entry["count"] for entry in entries)
             if names := _decode_model_names(name_roles.get(role), remainder):
                 unknown_names.setdefault(label, {})[role] = names
