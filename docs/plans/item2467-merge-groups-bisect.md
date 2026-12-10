@@ -357,7 +357,6 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 - The claim repeats the staff and git reads for each row under the queue lock.
 - A Phase 5 row with no destination stays in the line after its group merges.
 - An Escape before the feed reports a finished group leaves the final change list closed (Phase 9).
-- The durable group member has no request ID. Recovery matches a group to its rows by checkpoint and target. A fresh request for the same checkpoint and target as a live group can inherit that group's claim.
 - `add --started ''` is accepted by the queue and refused by the runner before the bump claim opens. take-bump then repeats the refused command.
 
 **Acceptance gate:** `test_land_queue.py` and `test_merge_checkpoint_batch.py` pass through the queued test command; `basedpyright` reports 0/0/0.

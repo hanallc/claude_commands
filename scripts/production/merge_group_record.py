@@ -83,6 +83,7 @@ class Member:
     log: str = ""
     entry_receipts: tuple[str, ...] = ()
     completion_receipt: str = ""
+    request_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -916,6 +917,7 @@ class _MemberJSON(TypedDict):
     log: str
     entry_receipts: list[str]
     completion_receipt: str
+    request_id: NotRequired[str]
 
 
 class _PinnedJSON(TypedDict):
@@ -1053,7 +1055,7 @@ def _failure_key(data: _FailureKeyJSON) -> FailureKey:
 def _member(data: _MemberJSON) -> Member:
     return Member(Row(*data["row"]), data["line"], data["item"], data["title"], data["approved_by"],
                   data["approved_commit"], bisect.Outcome(data["outcome"]), data["published_tip"], tuple(data["failures"]),
-                  data["log"], tuple(data["entry_receipts"]), data["completion_receipt"])
+                  data["log"], tuple(data["entry_receipts"]), data["completion_receipt"], data.get("request_id", ""))
 
 
 def _command_json(command: bisect.CommandId) -> _CommandJSON:

@@ -2491,7 +2491,7 @@ class MergeGroupBatchTests(GroupBatchFixture):
         self.assertRegex(listing, r"bad destination:[^\n]*no-such-production")
         self.assertRegex(listing, r"bad branch:[^\n]*no-such-branch")
 
-    def test_direct_batch_releases_the_legacy_row_of_its_saved_group(self) -> None:
+    def test_direct_batch_keeps_a_legacy_row_without_a_saved_request_id(self) -> None:
         alpha = self.row("alpha", 1)
         line = shlex.join((alpha.unit, "2", alpha.commit, "--started", STARTED, "--review-trial", TRIAL,
                            "--list-item", alpha.item, "--delivers", DELIVERS, "--scratch", str(self.state)))
@@ -2513,7 +2513,10 @@ class MergeGroupBatchTests(GroupBatchFixture):
         self.assertEqual(self.group().group_id, saved.group_id)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED)
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
-            self.assertEqual(land_queue.read_items(), [])
+            self.assertEqual(land_queue.read_items(), [
+                {"label": "example batch", "batch": str(path), "commits": [], "added": STARTED,
+                 "destination": "example", "branch": "production"},
+            ])
 
     def test_stopping_a_direct_batch_resume_keeps_the_merge_result_and_group_id(self) -> None:
         alpha, beta = self.row("alpha", 1), self.row("beta", 2)

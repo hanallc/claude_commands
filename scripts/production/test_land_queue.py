@@ -1118,42 +1118,52 @@ class LandQueueTests(unittest.TestCase):
         self.assertIsNone(land_queue.recover_group())
         self.assertEqual(self.run_line("withdraw", "first l1"), (0, "", ""))
 
-    def test_withdraw_refuses_a_legacy_row_that_list_shows_as_claimed(self) -> None:
-        group = self._phase_five_group()
-        self.assertIn(f"claimed by group {group.group_id}", land_queue.listing())
-        before = self._rows()
-
-        self._assert_claimed_refusal(group.group_id, "withdraw", "example batch")
-
-        self.assertEqual(self._rows(), before)
-
-    def test_release_removes_a_merged_legacy_row(self) -> None:
+    def test_a_group_without_request_ids_keeps_its_ambiguous_rows(self) -> None:
         group = self._phase_five_group()
         member = group.members[1]
-        self._add_approved_legacy("example other", "c" * 40)
-        land_queue.add("example partial", commits=[member.row.commit, "d" * 40])
+        self._private_list()
+        label = f"{member.row.unit} {member.row.phase}"
+        self._add_approved(label, member.row.commit)
         with land_queue.edited() as rows:
-            rows[0].update(destination="example", branch="production")
-            for label, unit, commit, destination in (
-                ("short hash", member.row.unit, member.row.commit[:9], "example"),
-                ("other unit", "other", member.row.commit, "example"),
-                ("other destination", member.row.unit, member.row.commit, "other"),
-                ("no destination", member.row.unit, member.row.commit, ""),
-            ):
-                path = self.batch(label.replace(" ", "-"), f"{unit} {member.row.phase} {commit}")
-                rows.append({"label": label, "batch": path, "commits": [], "added": STARTED,
-                             "destination": destination, "branch": "production"})
-        _ = land_queue.recover_group()
-        self.assertEqual(self._rows()["example batch"].get("claimed_by"), group.group_id)
+            rows[0].update(destination="example", branch="production", claimed_by=group.group_id)
+            rows[1]["claimed_by"] = group.group_id
+
+        self.assertEqual(self.run_line("recover-group"), (0, f"{group.group_id}\n", ""))
+
+        before = self._rows()
+        self.assertEqual(list(before), ["example batch", label])
+        self.assertTrue(all(not row.get("claimed_by") for row in before.values()))
         group = group.set_outcome(member.row, merge_bisect.Outcome.MERGED, published_tip="2" * 40,
                                   completion_receipt="merged-b")
         _ = group.close()
-
         land_queue.release_group(group.group_id)
 
-        self.assertEqual(list(self._rows()),
-                         ["example other", "example partial", "short hash", "other unit", "other destination",
-                          "no destination"])
+        self.assertEqual(self._rows(), before)
+
+    def test_a_fresh_request_does_not_inherit_a_live_group_claim(self) -> None:
+        self._private_list()
+        label, commit = "unit l1", "a" * 40
+        self._add_approved(label, commit)
+        original = self._rows()[label]
+        group = self._claim()
+        with land_queue.edited() as rows:
+            rows.clear()
+        self.assertEqual(self.run_line("add", *self._row_args(label, commit), "--approved-by", OTHER.id),
+                         (0, "", ""))
+        fresh = self._rows()[label]
+        self.assertNotEqual(fresh.get("request_id"), original.get("request_id"))
+
+        recovered = land_queue.recover_group()
+        assert recovered is not None
+        self.assertEqual(recovered.group_id, group.group_id)
+        self.assertEqual(self._rows()[label].get("claimed_by"), "")
+        self.assertEqual(group.members[0].request_id, original.get("request_id"))
+
+        group = group.set_outcome(group.members[0].row, merge_bisect.Outcome.SENT_BACK, completion_receipt=commit)
+        _ = group.close()
+        land_queue.release_group(group.group_id)
+
+        self.assertEqual(self._rows(), {label: fresh})
 
     def test_archived_group_cleanup_keeps_a_fresh_request_for_its_returned_commit(self) -> None:
         self._private_list()
@@ -1184,22 +1194,6 @@ class LandQueueTests(unittest.TestCase):
         land_queue.release_group(group.group_id)
 
         self.assertEqual(self._rows(), before)
-
-    def test_legacy_batch_claim_does_not_own_a_previously_returned_member(self) -> None:
-        group = self._phase_five_group()
-        returned, pending = group.members
-        path = self.batch("current", returned.line, pending.line)
-        with land_queue.edited() as rows:
-            rows[0].update(batch=path, destination="example", branch="production")
-        _ = land_queue.recover_group()
-        group = group.set_outcome(pending.row, merge_bisect.Outcome.MERGED, published_tip="2" * 40,
-                                  completion_receipt=pending.row.commit)
-        _ = group.close()
-
-        land_queue.release_group(group.group_id)
-
-        row = self._rows()["example batch"]
-        self.assertEqual(land_queue.batch_commits(row["batch"]), (returned.row,))
 
     def test_migrate_splits_a_legacy_batch_and_requires_each_approval(self) -> None:
         first, second = "c" * 40, "d" * 40
@@ -1239,9 +1233,6 @@ class LandQueueTests(unittest.TestCase):
         self.assertIn("--invocation", error)
         self.assertEqual(self.run_line(*migration, "--invocation", self._invocation(label, commit, "L1")), (0, "", ""))
         self.assertEqual(self.run_line("recover-group"), (0, f"{group.group_id}\n", ""))
-        status, _, error = self.run_line("migrate", "--label", "example batch", *migration[3:])
-        self.assertEqual(status, 1)
-        self.assertIn(group.group_id, error)
         self._approve(label, commit)
         status, _, error = self.run_line("claim-group")
         self.assertEqual(status, 1)

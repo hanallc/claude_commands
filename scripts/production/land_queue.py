@@ -58,7 +58,6 @@ class LineItem(TypedDict):
     approval: NotRequired[Approval | None]
     claimed_by: NotRequired[str]
     request_id: NotRequired[str]
-    request_claims: NotRequired[dict[str, str]]
 
 
 class BlockingCause(StrEnum):
@@ -110,11 +109,6 @@ class BumpClaim(TypedDict):
     index: NotRequired[int]
     returned: NotRequired[LineItem]
     released: NotRequired[bool]
-
-
-class Removal(NamedTuple):
-    request_ids: tuple[str, ...]
-    replacement: tuple[LineItem, ...] = ()
 
 
 class NoLine(NamedTuple):
@@ -416,8 +410,8 @@ def _target(row: LineItem) -> tuple[str, str, str]:
     return row.get("destination", ""), row.get("branch", ""), row.get("policy", "")
 
 
-def _free(row: LineItem, groups: Iterable[merge_group_record.GroupRecord] = ()) -> None:
-    if group_id := _claimed_by(row, groups):
+def _free(row: LineItem) -> None:
+    if group_id := row.get("claimed_by"):
         raise Refusal(f"Group {group_id} claims {row['label']}.")
 
 
@@ -452,7 +446,7 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
     row: LineItem = {"label": label, "batch": batch_path, "commits": commits, "held_on": [], "request_id": uuid4().hex,
                      "added": datetime.now(timezone.utc).isoformat(timespec="seconds"), "item": "",
                      "invocation": invocation, "destination": destination, "branch": branch, "policy": policy,
-                     "bump": bump, "approval": None, "claimed_by": "", "request_claims": {}}
+                     "bump": bump, "approval": None, "claimed_by": ""}
     if approved_by is not None:
         _store_approval(row, approved_by)
     if item:
@@ -460,7 +454,7 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
             item = f"L{match[1]}"
         elif _item_destination(item) is None:
             raise Refusal("Use a List item reference such as L123 or keeper/L123.")
-    with _reconciled() as (items, groups):
+    with _reconciled() as (items, _groups):
         pending = _pending_bump()
         _check_bump_owner(pending, destination, branch, request)
         if pending is not None and pending["label"] == label:
@@ -468,7 +462,7 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
         previous = position(items, label) if replace else None
         if previous is not None:
             replaced = items[previous]
-            _free(replaced, groups.values())
+            _free(replaced)
             same_commit = _row_commits(replaced, require_all=False) == set(commits)
             row["held_on"] = [hold for hold in replaced.get("held_on", [])
                               if same_commit or not hold.startswith(_ANCESTOR_HOLD)]
@@ -494,10 +488,10 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
 
 
 def move(label: str, *, first: bool, before: str | None) -> None:
-    with _reconciled() as (items, groups):
+    with _reconciled() as (items, _groups):
         index = position(items, label)
         item = items[index]
-        _free(item, groups.values())
+        _free(item)
         if before == label:
             return
         if before is not None:
@@ -507,9 +501,9 @@ def move(label: str, *, first: bool, before: str | None) -> None:
 
 
 def withdraw(label: str) -> None:
-    with _reconciled() as (items, groups):
+    with _reconciled() as (items, _groups):
         index = position(items, label)
-        _free(items[index], groups.values())
+        _free(items[index])
         _remove_request(items, items[index], "withdraw")
 
 
@@ -575,13 +569,13 @@ def migrate(label: str, *, destination: str, branch: str, policy: str, invocatio
     """Convert one free legacy row to exact checkpoint requests."""
     if not all(value.strip() for value in (destination, branch, policy)):
         raise Refusal("Give the destination, branch, and policy for the old row.")
-    with _reconciled(skip_unchanged=True) as (items, groups):
+    with _reconciled(skip_unchanged=True) as (items, _groups):
         index = position(items, label)
         row = items[index]
         if row.get("invocation"):
             _check_bump_owner(_pending_bump(), *_target(row)[:2], _request_row(row))
             return
-        _free(row, groups.values())
+        _free(row)
         check_label(label)
         if row["batch"]:
             if invocation:
@@ -629,7 +623,7 @@ def migrate(label: str, *, destination: str, branch: str, policy: str, invocatio
             if request in queued:
                 raise Refusal(f"Checkpoint {request.commit} already has a row for the destination branch.")
             converted.append({**row, "label": new_label, "batch": "", "commits": [request.commit],
-                              "request_id": uuid4().hex, "request_claims": {},
+                              "request_id": uuid4().hex,
                               "invocation": entry.invocation, "destination": destination, "branch": branch,
                               "policy": policy, "approval": None, "claimed_by": "",
                               "item": entry.item or row.get("item", "")})
@@ -649,11 +643,10 @@ def _groups() -> dict[str, merge_group_record.GroupRecord]:
 
 
 def _remove_request(items: list[LineItem], row: LineItem, action: str, replacement: tuple[LineItem, ...] = ()) -> None:
-    request_id = _request_id(row)
-    _remove_recorded_rows(items, {request_id: Removal((request_id,), replacement)}, action=action)
+    _remove_recorded_rows(items, {_request_id(row): replacement}, action=action)
 
 
-def _remove_recorded_rows(items: list[LineItem], changes: Mapping[str, Removal], *,
+def _remove_recorded_rows(items: list[LineItem], changes: Mapping[str, tuple[LineItem, ...]], *,
                           action: str) -> None:
     """Save the disposition before removing or replacing any row."""
     if not changes:
@@ -664,91 +657,30 @@ def _remove_recorded_rows(items: list[LineItem], changes: Mapping[str, Removal],
     if action:
         receipt = json.dumps(
             {"action": action, "rows": [
-                {"removed": {**row, "request_id": _request_id(row)}, "request_ids": change.request_ids,
+                {"removed": {**row, "request_id": _request_id(row)}, "request_ids": [_request_id(row)],
                  "batch_members": batch_commits(row["batch"]),
-                 "replacement": change.replacement} for row, change in affected
+                 "replacement": replacement} for row, replacement in affected
             ]}, sort_keys=True,
         ) + "\n"
         digest = hashlib.sha256(receipt.encode()).hexdigest()
         write_text_atomic(land_runs.state_dir() / "queue-dispositions" / f"{digest}.json", receipt)
     kept: list[LineItem] = []
     for row in items:
-        change = changes.get(_request_id(row))
-        kept.extend(change.replacement if change is not None else (row,))
+        kept.extend(changes.get(_request_id(row), (row,)))
     items[:] = kept
-
-
-def _batch_request_id(row: LineItem, line: str) -> str:
-    return hashlib.sha256(json.dumps([_request_id(row), line]).encode()).hexdigest()
-
-
-def _remove_recorded_batch_members(row: LineItem, recorded: set[str]) -> Removal | None:
-    if row["commits"]:
-        return None
-    try:
-        lines = Path(row["batch"]).read_text(encoding="utf-8").splitlines(keepends=True)
-    except (OSError, UnicodeError):
-        return None
-    removed: set[str] = set()
-    kept: list[str] = []
-    for line in lines:
-        request_id = _batch_request_id(row, line.rstrip("\r\n"))
-        if request_id in recorded:
-            removed.add(request_id)
-        else:
-            kept.append(line)
-    if not removed:
-        return None
-    request_ids = tuple(sorted(removed))
-    contents = "".join(kept)
-    if not contents.strip():
-        return Removal(request_ids)
-    digest = hashlib.sha256(contents.encode("utf-8")).hexdigest()
-    path = land_runs.state_dir().absolute() / "groups" / "queue-batches" / f"{digest}.txt"
-    write_text_atomic(path, contents)
-    return Removal(request_ids, ({**row, "batch": str(path)},))
-
-
-def _request_groups(row: LineItem) -> dict[str, str]:
-    if (claims := row.get("request_claims")) is not None:
-        return claims
-    # Only a single request can use an old claim as proof of ownership.
-    if row.get("invocation") and (group_id := row.get("claimed_by")):
-        return {_request_id(row): group_id}
-    return {}
 
 
 def _remove_completed_rows(items: list[LineItem], group: merge_group_record.GroupRecord, *, preview: bool) -> None:
     from scripts.production import merge_bisect
 
-    recorded = {member.row for member in group.members if member.outcome in (
+    changes = {member.request_id: () for member in group.members if member.request_id and member.outcome in (
         merge_bisect.Outcome.MERGED, merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE)}
-    if not recorded:
-        return
-    target = group.pinned.production, group.pinned.merge_branch
-    changes: dict[str, Removal] = {}
-    for row in items:
-        if _target(row)[:2] != target or row.get("bump"):
-            continue
-        owned = {request_id for request_id, group_id in _request_groups(row).items() if group_id == group.group_id}
-        if not owned:
-            continue
-        request_id = _request_id(row)
-        if row.get("invocation"):
-            if request_id in owned and (entry := _claim_request(row)) is not None and entry.row in recorded:
-                changes[request_id] = Removal((request_id,))
-        elif not preview and row["batch"]:
-            finished = {_batch_request_id(row, entry.invocation) for entry in _batch_entries(row["batch"], require_all=False)
-                        if entry.row in recorded}
-            if (removal := _remove_recorded_batch_members(row, owned & finished)) is not None:
-                changes[request_id] = removal
     _remove_recorded_rows(items, changes, action="" if preview else group.group_id)
 
 
 def _group_line_rows(items: list[LineItem], group: merge_group_record.GroupRecord) -> dict[BatchCommit, LineItem]:
-    return {entry.row: row for row in items if _request_groups(row).get(_request_id(row)) == group.group_id
-            and _target(row)[:2] == (group.pinned.production, group.pinned.merge_branch)
-            and not row.get("bump") and (entry := _claim_request(row)) is not None}
+    members = {member.request_id: member.row for member in group.members if member.request_id}
+    return {members[request_id]: row for row in items if (request_id := _request_id(row)) in members}
 
 
 def _save_ancestor_hold(row: LineItem, ancestor: str) -> None:
@@ -776,70 +708,28 @@ def _retain_group_rows(items: list[LineItem], group: merge_group_record.GroupRec
     return True
 
 
-def _legacy_target(row: LineItem, group: merge_group_record.GroupRecord) -> bool:
-    destination, branch, _ = _target(row)
-    return ((not destination or destination == group.pinned.production)
-            and (not branch or branch == group.pinned.merge_branch))
-
-
-def _claimed_by(row: LineItem, groups: Iterable[merge_group_record.GroupRecord]) -> str:
-    from scripts.production import merge_bisect
-    from scripts.production.merge_group_record import Step
-
-    if owner := row.get("claimed_by"):
-        return owner
-    if row.get("invocation") or not groups:
-        return ""
-    commits = _row_commits(row, require_all=False)
-    return next((group.group_id for group in groups if group.step is not Step.DONE
-                 and _legacy_target(row, group)
-                 and any(member.outcome is merge_bisect.Outcome.PENDING
-                         and land_runs.holds(commits, member.row.commit) for member in group.members)), "")
-
-
-def _group_owners(groups: Iterable[merge_group_record.GroupRecord], *,
-                  pending_only: bool = False) -> dict[tuple[str, str, BatchCommit], str]:
+def _reconcile(items: list[LineItem], groups: dict[str, merge_group_record.GroupRecord], *, preview: bool = False) -> None:
     from scripts.production import merge_bisect, merge_group_record
 
-    outcomes = (merge_bisect.Outcome.PENDING,) if pending_only else (
-        merge_bisect.Outcome.PENDING, merge_bisect.Outcome.HELD_WITH_ANCESTOR)
-    return {(group.pinned.production, group.pinned.merge_branch, member.row): group.group_id
-            for group in groups if group.step is not merge_group_record.Step.DONE
-            for member in group.members if member.outcome in outcomes}
-
-
-def _reconcile(items: list[LineItem], groups: dict[str, merge_group_record.GroupRecord], *, preview: bool = False) -> None:
-    from scripts.production import merge_group_record
-
-    for group_id in {group_id for row in items for group_id in _request_groups(row).values()} - groups.keys():
+    # The cached group ID locates archived records. The saved request ID proves ownership.
+    for group_id in {owner for row in items if (owner := row.get("claimed_by"))} - groups.keys():
         try:
             groups[group_id] = merge_group_record.load(group_id)
         except FileNotFoundError:
             continue
     for group in groups.values():
         _remove_completed_rows(items, group, preview=preview)
-    owners = _group_owners(groups.values())
-    pending = _group_owners(groups.values(), pending_only=True)
+    owners = {member.request_id: group.group_id
+              for group in groups.values() if group.step is not merge_group_record.Step.DONE
+              for member in group.members if member.request_id and member.outcome in (
+                  merge_bisect.Outcome.PENDING, merge_bisect.Outcome.HELD_WITH_ANCESTOR)}
     for row in items:
-        destination, branch, _ = _target(row)
-        claims: dict[str, str] = {}
-        if not row.get("bump"):
-            if (request := _request_row(row)) is not None:
-                if group_id := owners.get((destination, branch, request)):
-                    claims[_request_id(row)] = group_id
-            elif destination and branch and row["batch"]:
-                saved = _request_groups(row)
-                for entry in _batch_entries(row["batch"], require_all=False):
-                    request_id = _batch_request_id(row, entry.invocation)
-                    key = destination, branch, entry.row
-                    owner = owners.get(key) if request_id in saved else pending.get(key)
-                    if owner:
-                        claims[request_id] = owner
-        if claims or row.get("claimed_by") or row.get("request_claims"):
-            row["request_claims"] = claims
-            row["claimed_by"] = next(iter(claims.values()), "")
-        if claims:
-            row["request_id"] = _request_id(row)
+        request_id = _request_id(row)
+        owner = owners.get(request_id, "")
+        if owner or row.get("claimed_by"):
+            row["claimed_by"] = owner
+        if owner:
+            row["request_id"] = request_id
 
 
 def preview_groups(items: list[LineItem], groups: dict[str, merge_group_record.GroupRecord]) -> None:
@@ -937,15 +827,13 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
             assert approval is not None
             item = entry.item or row.get("item", "")
             members.append(merge_group_record.Member(entry.row, entry.invocation, item, row["label"],
-                                                     approval["by"], approval["commit"]))
+                                                     approval["by"], approval["commit"], request_id=_request_id(row)))
         lines = "".join(f"{member.line}\n" for member in members)
         production, branch, policy = target
         batch = _claim_file(production, branch, lines)
         write_text_atomic(batch, lines)
         pinned = merge_group_record.Pinned(branch, production, policy, "", "")
         group = merge_group_record.create(members, pinned)
-        for row, _entry in rows:
-            row["request_claims"] = {_request_id(row): group.group_id}
         groups[group.group_id] = group
         _reconcile(items, groups)
         return Claim(group.group_id, batch, production)
@@ -1060,6 +948,8 @@ def run_bump_claim(claim_id: str, arguments: list[str]) -> Generator[BumpExecuti
 
 def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
     """Recover a pending bump or save the next approved single command."""
+    from scripts.production import merge_bisect, merge_group_record
+
     with _reconciled() as (items, groups), _check_holds(items, retry_filing) as held:
         if (pending := _active_bump()) is not None:
             running = land_runs.running_lands()
@@ -1067,10 +957,13 @@ def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
                     or any(land_runs.holds(running, commit) for commit in pending["row"]["commits"])):
                 return ""
             return shlex.join(_bump_words(pending))
-        owners = _group_owners(groups.values())
+        active_checkpoints = {(group.pinned.production, group.pinned.merge_branch, member.row)
+                              for group in groups.values() if group.step is not merge_group_record.Step.DONE
+                              for member in group.members if member.outcome in (
+                                  merge_bisect.Outcome.PENDING, merge_bisect.Outcome.HELD_WITH_ANCESTOR)}
         for index, row in enumerate(items):
             if (row.get("bump", False) and _approved(row) and (entry := _claim_request(row)) is not None
-                    and (*_target(row)[:2], entry.row) not in owners and not held(row)):
+                    and (*_target(row)[:2], entry.row) not in active_checkpoints and not held(row)):
                 claim = BumpClaim(row=row, merged=False, index=index, claim_id=secrets.token_hex(32))
                 _save_bump(claim)
                 _remove_request(items, row, f"bump {_bump_id(claim)}")
@@ -1123,9 +1016,8 @@ def _release_item_holds(items: list[LineItem], groups: dict[str, merge_group_rec
         group = groups[group_id] = _file_final_receipts(group, retry_filing)
         if group.missing_final_failure_items or not _retain_group_rows(items, group):
             continue
-        for row in items:
-            if _claimed_by(row, (group,)) == group_id:
-                row["held_on"] = list(dict.fromkeys((*row.get("held_on", ()), *hold.items)))
+        for row in _group_line_rows(items, group).values():
+            row["held_on"] = list(dict.fromkeys((*row.get("held_on", ()), *hold.items)))
         # Keep the blockers in the line if the process ends after it archives the group.
         write_text_atomic(line_path(), json.dumps(items, indent=1) + "\n")
         groups[group_id] = group.close()
@@ -1150,6 +1042,15 @@ def hold_group_descendant(group: merge_group_record.GroupRecord, member: BatchCo
     with _reconciled(skip_unchanged=True) as (items, _groups):
         if (row := _group_line_rows(items, group).get(member)) is not None:
             _save_ancestor_hold(row, ancestor)
+
+
+def clear_group_ancestor_hold(member: merge_group_record.Member, ancestor: str) -> None:
+    if not member.request_id:
+        return
+    with edited(skip_unchanged=True) as items:
+        for row in items:
+            if _request_id(row) == member.request_id and (holds := row.get("held_on")):
+                row["held_on"] = [hold for hold in holds if hold != f"{_ANCESTOR_HOLD}{ancestor}"]
 
 
 def close_group(group: merge_group_record.GroupRecord) -> merge_group_record.GroupRecord:
@@ -1235,11 +1136,32 @@ def hold_rows(labels: Iterable[str], blockers: Iterable[ListDestination]) -> Non
     _add_holds(labels, tuple(map(_item_reference, blockers)))
 
 
+def _add_group_holds(group: merge_group_record.GroupRecord, blockers: tuple[str, ...]) -> None:
+    from scripts.production import merge_bisect
+
+    if not blockers:
+        return
+    with edited(skip_unchanged=True) as items:
+        owned = _group_line_rows(items, group)
+        for member in group.members:
+            if member.outcome is merge_bisect.Outcome.PENDING and (row := owned.get(member.row)) is not None:
+                row["held_on"] = list(dict.fromkeys((*row.get("held_on", ()), *blockers)))
+
+
+def hold_group_rows(group: merge_group_record.GroupRecord, blockers: Iterable[ListDestination]) -> None:
+    _add_group_holds(group, tuple(map(_item_reference, blockers)))
+
+
 def hold_filing_failure(labels: Iterable[str], module: str, merge_unit: str, *,
-                        cause: BlockingCause, group_id: str, log: Path) -> None:
+                        cause: BlockingCause, group_id: str, log: Path,
+                        group: merge_group_record.GroupRecord | None = None) -> None:
     """Hold the rows after a filing failure and report it to the merge unit."""
     evidence = json.dumps([group_id, str(log.absolute()), cause, module])
-    _add_holds(labels, (f"{_FILING_FAILED}{evidence}",))
+    blockers = (f"{_FILING_FAILED}{evidence}",)
+    if group is None:
+        _add_holds(labels, blockers)
+    else:
+        _add_group_holds(group, blockers)
     print(f"send {merge_unit}: Filing the blocking List item for {module} failed.", flush=True)
 
 
@@ -1357,7 +1279,7 @@ def listing() -> str:
             named = [f"{entry.unit} {entry.phase} {entry.commit[:9]}" for entry in batch_commits(item["batch"])]
             named += [commit[:9] for commit in item["commits"]]
             reason = ""
-            if group_id := _claimed_by(item, groups.values()):
+            if group_id := item.get("claimed_by"):
                 reason = f"claimed by group {group_id}"
             elif not item.get("invocation"):
                 reason = "old row: no invocation, run migrate"

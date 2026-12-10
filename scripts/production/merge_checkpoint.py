@@ -4276,18 +4276,6 @@ def _subset_run_limit() -> int:
     return config.value("subset_run_limit", nonnegative, default=30)
 
 
-def _queue_commits(row: land_queue.LineItem) -> tuple[str, ...]:
-    return (*row["commits"], *(item.commit for item in land_queue.batch_commits(row["batch"])))
-
-
-def _group_line_labels(requests: Iterable[MergeRequest]) -> tuple[str, ...]:
-    commits = frozenset(request.commit for request in requests)
-    rows = land_queue.read_items()
-    if isinstance(rows, land_queue.NoLine):
-        return ()
-    return tuple(row["label"] for row in rows if any(land_runs.holds(commits, commit) for commit in _queue_commits(row)))
-
-
 def _group_filing_cause(key: merge_group_record.FailureKey, run: merge_group_record.Evidence, *,
                         main_red: bool) -> BlockingCause:
     if main_red or run.purpose is merge_bisect.Purpose.MAIN and (key.command, key.name) not in run.result.retried:
@@ -4351,13 +4339,9 @@ def _save_group_failure_receipts(batch: _GroupBatch, group: merge_group_record.G
             hold = merge_group_record.Hold(merge_group_record.HoldReason.FILING_FAILED, (),
                                            merge_group_record.Release.RESEND)
             required = tuple(dict.fromkeys((*group.required_failure_items, *missing)))
-            _ = group.update(hold=hold, required_failure_items=required)
-            labels = _group_line_labels(batch.pending(group))
-            if labels:
-                land_queue.hold_filing_failure(labels, key.name, batch.production.name, cause=cause,
-                                              group_id=group.group_id, log=log)
-            else:
-                print(f"send {batch.production.name}: Filing the blocking List item for {key.name} failed.", flush=True)
+            group = group.update(hold=hold, required_failure_items=required)
+            land_queue.hold_filing_failure((), key.name, batch.production.name, cause=cause,
+                                           group_id=group.group_id, log=log, group=group)
             raise checkpoint_gate.Stop("red", "held", f"Filing failed for {key.name}. {error}",
                                        "Resend the group after you repair the List.") from error
         destination = filed.destination
@@ -4688,17 +4672,16 @@ def _regate_after_invocation_change(batch: _GroupBatch, group: merge_group_recor
     return group
 
 
-def _clear_ancestor_holds(blockers: frozenset[str], labels: frozenset[str] | None = None) -> None:
+def _clear_ancestor_holds(blockers: frozenset[str]) -> None:
     if not blockers or isinstance(land_queue.read_items(), land_queue.NoLine):
         return
     with land_queue.edited() as items:
         for row in items:
-            if (labels is None or row["label"] in labels) and (holds := row.get("held_on")):
+            if holds := row.get("held_on"):
                 row["held_on"] = [hold for hold in holds if hold not in blockers]
 
 
-def _reopen_provisional_ancestor_rows(batch: _GroupBatch, group: merge_group_record.GroupRecord
-                                     ) -> merge_group_record.GroupRecord:
+def _reopen_provisional_ancestor_rows(group: merge_group_record.GroupRecord) -> merge_group_record.GroupRecord:
     plan = group.plan
     if plan is None:
         return group
@@ -4713,9 +4696,7 @@ def _reopen_provisional_ancestor_rows(batch: _GroupBatch, group: merge_group_rec
             continue
         for member in group.members_for_run_rows((decision.row,)):
             if member.outcome is merge_bisect.Outcome.HELD_WITH_ANCESTOR:
-                labels = _group_line_labels((batch.requests[member.row],))
-                if labels:
-                    _clear_ancestor_holds(frozenset({f"ancestor:{commit}"}), frozenset(labels))
+                land_queue.clear_group_ancestor_hold(member, commit)
                 reopened.add(member.row)
     return group.reopen_ancestor_rows(frozenset(reopened)) if reopened else group
 
@@ -4741,7 +4722,7 @@ def _resume_group_base(batch: _GroupBatch, group: merge_group_record.GroupRecord
         group = _save_group_failure_receipts(batch, group, final=True)
     base = _integrate_group_main(batch.production, base, main)
     scope = _group_scope(batch, main, base)
-    group = _reopen_provisional_ancestor_rows(batch, group)
+    group = _reopen_provisional_ancestor_rows(group)
     if restart:
         return group.restart_gate(replace(inputs, start_tip=base), _saved_member_inputs(batch, group), scope,
                                   upstream_commit=published)
@@ -4964,8 +4945,8 @@ def _hold_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, plan:
     hold = merge_group_record.Hold(reason, receipts, release, plan.search if release is
                                    merge_group_record.Release.RESUME_GROUP else None)
     group = group.update(hold=hold)
-    if reason is merge_group_record.HoldReason.MAIN_RED and (labels := _group_line_labels(batch.pending(group))):
-        land_queue.hold_rows(labels, map(_group_list_destination, receipts))
+    if reason is merge_group_record.HoldReason.MAIN_RED:
+        land_queue.hold_group_rows(group, map(_group_list_destination, receipts))
     return _report_group_hold(batch, group, hold)
 
 
@@ -4992,8 +4973,7 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
     group = _save_group_failure_receipts(batch, group, final=final)
     _abort_group_merge(batch, group)
     if group.hold is not None and _group_hold_open(group.hold):
-        if labels := _group_line_labels(batch.pending(group)):
-            land_queue.hold_rows(labels, map(_group_list_destination, group.hold.items))
+        land_queue.hold_group_rows(group, map(_group_list_destination, group.hold.items))
         return _report_group_hold(batch, group, group.hold)
     if group.hold is not None:
         if group.hold.reason is merge_group_record.HoldReason.FILING_FAILED:

@@ -1273,14 +1273,15 @@ The queue refuses approval or migration for a checkpoint with a live bump claim.
 A group skips checkpoints with live bump claims.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
 Under the queue lock, it writes the batch file and group record before it marks each row as claimed.
+The group record saves the request ID for each member.
 `recover-group` finds interrupted work, failed filings, and requested search resumes before the next claim.
+Recovery restores each claim by request ID.
 `recover-group` and `run-group` rebuild a missing batch from the saved members, including for Phase 5 groups.
 `run-group` uses the saved batch and releases the rows when the group ends.
 The queue saves final failure receipts before it closes a held group.
-The group keeps its record if the line lacks a pending checkpoint or a checkpoint held on a returned ancestor.
-The queue removes merged and returned requests by ID from the saved group claim.
-For a legacy batch, the claim records an ID for each exact pending member.
-The queue keeps legacy batch rows that lack a branch.
+The group keeps its record if the line lacks the original request for a pending or held checkpoint.
+The queue removes merged and returned requests by the member's saved request ID.
+The queue keeps rows when the old group record lacks their request IDs.
 Withdraw, replacement, migration, and cleanup save the disposition of each row before they change the line.
 Builds reads a preview of the group claims and queue.
 `resume-group` schedules the same group for rows that reach a search limit.

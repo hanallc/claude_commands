@@ -41,6 +41,7 @@ def _member(row: Row, item: str) -> Member:
         title=f"Change from {row.unit}",
         approved_by="producer",
         approved_commit=row.commit,
+        request_id=f"request-{item}",
     )
 
 
@@ -88,6 +89,18 @@ class MergeGroupRecordTests(unittest.TestCase):
         self.assertEqual(saved.base_commit, _MAIN)
         self.assertEqual((saved.counts.changes, saved.counts.active, saved.counts.merged,
                           saved.counts.sent_back, saved.counts.pending), (2, 0, 0, 0, 2))
+
+    def test_load_accepts_a_member_without_a_request_id(self) -> None:
+        record = self._create(_A)
+        path = self.groups / f"{record.group_id}.json"
+        original = path.read_text(encoding="utf-8")
+        old = original.replace(', "request_id": "request-L2467"', "")
+        self.assertNotEqual(old, original)
+        _ = path.write_text(old, encoding="utf-8")
+
+        member, = load(record.group_id).members
+
+        self.assertEqual(member.request_id, "")
 
     def test_create_claims_both_rows_with_the_same_commit(self) -> None:
         duplicate = Row(_B.unit, _B.phase, _A.commit)

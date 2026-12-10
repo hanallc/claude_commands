@@ -879,6 +879,10 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         beta = self.row("beta", 2, ancestor=alpha)
         self.queue_rows(alpha, beta)
         gate_state = {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}
+        with patch.dict("os.environ", gate_state):
+            rows = land_queue.read_items()
+        assert not isinstance(rows, land_queue.NoLine)
+        descendant = next(row for row in rows if row["commits"] == [beta.commit])
         original = merge_checkpoint._return_group_decisions  # pyright: ignore[reportPrivateUsage]
 
         def stop_after_return(batch: merge_checkpoint._GroupBatch,  # pyright: ignore[reportPrivateUsage]
@@ -909,7 +913,8 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
             self.assertIsNotNone(claim)
             assert claim is not None
             self.assertEqual(claim.group_id, saved.group_id)
-        self.queue_rows(beta)
+            with land_queue.edited() as rows:
+                rows.append(descendant)
         with self.gate(verdict):
             result = self._resume_batch()
         self.assertEqual(result.returncode, 1, self.last_batch_output)
@@ -985,11 +990,12 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         self.assertEqual(returned.item, "L2")
         self.assertIn(f"send beta: phase 2 ({beta.commit[:12]}). List item L2.", result.stdout)
 
-    def test_return_removes_only_its_checkpoint_from_a_queue_entry(self) -> None:
+    def test_return_removes_its_request_and_keeps_legacy_queue_entries(self) -> None:
         beta = self.row("beta", 1)
         delta = self.row("delta", 2)
         batch = self.root / "queued-batch.txt"
-        _ = batch.write_text(f"beta 2 {beta.commit}\ndelta 2 {delta.commit}\n", encoding="utf-8")
+        contents = f"beta 2 {beta.commit}\ndelta 2 {delta.commit}\n"
+        _ = batch.write_text(contents, encoding="utf-8")
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             land_queue.add("direct batch", batch="", commits=[beta.commit[:12], delta.commit], first=False, before=None)
             land_queue.add("queued batch", batch=str(batch), commits=[], first=False, before=None)
@@ -1004,8 +1010,8 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         assert not isinstance(queue, land_queue.NoLine)
         direct, stored = queue
         self.assertEqual((direct["label"], direct["commits"]), ("direct batch", [beta.commit[:12], delta.commit]))
-        self.assertEqual(stored["label"], "queued batch")
-        self.assertEqual(land_queue.batch_commits(stored["batch"]), (land_queue.BatchCommit("delta", "2", delta.commit),))
+        self.assertEqual((stored["label"], stored["batch"]), ("queued batch", str(batch)))
+        self.assertEqual(batch.read_text(encoding="utf-8"), contents)
 
     def test_return_recovery_keeps_the_same_commit_for_another_destination(self) -> None:
         beta = self.row("beta", 1)
@@ -1055,7 +1061,8 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
             land_queue.add("queued batch", batch=str(batch), commits=[], first=False, before=None)
             with land_queue.edited() as items:
                 items[-1].update(destination="example", branch="production")
-        _ = batch.write_text(f"--started {shlex.quote(STARTED)} beta 2 {beta.commit}\n{kept}", encoding="utf-8")
+        contents = f"--started {shlex.quote(STARTED)} beta 2 {beta.commit}\n{kept}"
+        _ = batch.write_text(contents, encoding="utf-8")
 
         with self.gate(self._verdict):
             result = self.batch(beta)
@@ -1068,7 +1075,7 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         self.assertEqual(len(queue), 1, queue)
         stored, = queue
         self.assertEqual(stored["label"], "queued batch")
-        self.assertEqual(Path(stored["batch"]).read_text(encoding="utf-8"), kept)
+        self.assertEqual(Path(stored["batch"]).read_text(encoding="utf-8"), contents)
 
     def test_group_resumes_each_publication_step_before_and_after_its_effect(self) -> None:
         steps: tuple[tuple[object, str, Callable[..., object]], ...] = (
@@ -1248,10 +1255,11 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
         self.assertEqual(recovered.evidence[-1].commit, new_main)
         self.assertEqual(self.origin_tip("production"), self.start)
 
-    def test_shortened_queue_batch_resumes_the_live_group_and_ledger(self) -> None:
+    def test_pending_checkpoint_resumes_the_live_group_and_ledger(self) -> None:
         alpha, beta = self.row("alpha", 1), self.row("beta", 2)
         queued = self.root / "queued-batch.txt"
-        _ = queued.write_text(f"alpha 2 {alpha.commit}\nbeta 2 {beta.commit}\n", encoding="utf-8")
+        contents = f"alpha 2 {alpha.commit}\nbeta 2 {beta.commit}\n"
+        _ = queued.write_text(contents, encoding="utf-8")
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             land_queue.add("queued batch", batch=str(queued), commits=[], first=False, before=None)
             with land_queue.edited() as items:
@@ -1286,7 +1294,7 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
             self.assertEqual(row["label"], "queued batch")
             self.assertEqual(approved["commits"], [beta.commit])
             self.assertEqual(approved.get("claimed_by"), interrupted.group_id)
-            self.assertEqual(land_queue.batch_commits(row["batch"]), (land_queue.BatchCommit("beta", "2", beta.commit),))
+            self.assertEqual(Path(row["batch"]).read_text(encoding="utf-8"), contents)
             previous_calls = len(self.gates)
             result = self._resume_batch(beta)
 
@@ -1296,6 +1304,8 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
         self.assertEqual(recovered.ledger, interrupted.ledger)
         self.assertEqual(len(self.gates), previous_calls)
         self.outcomes(alpha=merge_bisect.Outcome.SENT_BACK, beta=merge_bisect.Outcome.SENT_BACK)
+        with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_queue.read_items(), [row])
 
     def test_group_resumes_between_two_parts_without_republishing_the_first(self) -> None:
         rows = self._three_rows()
