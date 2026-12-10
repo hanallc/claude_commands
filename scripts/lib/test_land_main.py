@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, redirect_stderr
+from contextlib import ExitStack, contextmanager, redirect_stderr
 from datetime import datetime, timezone
 import io
 import json
@@ -16,7 +16,7 @@ from typing import cast, override
 from unittest import mock
 import unittest
 
-from scripts.lib import finished_output, land_main, main_push_lock, unit_runs
+from scripts.lib import finished_output, land_main, main_push_lock, output_sweep_request, testing_marker, unit_runs
 from scripts.lib.rerun_test_support import SCRIPTS, ScriptRepositoryTestCase
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import behavior_check
@@ -157,9 +157,52 @@ os.execvp(program, [program, {str(self.remote)!r}])
                 raise subprocess.CalledProcessError(exit_status, argv)
             return subprocess.CompletedProcess(argv, 0, "", "")
 
+        # The fake subprocess.run records the call, so the live-start refusal does not apply here.
         with (mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(output_sweep_request, "refuse_live_submit_in_test"),
               mock.patch.object(subprocess, "run", side_effect=submit_or_run)):
             yield submissions
+
+    def test_a_test_run_never_starts_the_real_detached_submit(self) -> None:
+        real = "/run/current-system/sw/bin/systemd-run"
+        live = Path("/home/fixture/.claude")
+        marked = self.root / "marked"
+        cases = ((marked, live, real, True), (None, live, real, False), (marked, live, str(marked / "bin/systemd-run"), False),
+                 (None, Path("/build/test-runs/unit/1/repo"), real, True),
+                 (None, Path("/build/gate-test-runs/unit/1/repo"), real, True),
+                 (None, Path("/build/test-runs/unit/1/repo"), "/build/test-runs/unit/1/bin/systemd-run", False),
+                 (marked, live, None, True))
+        for marker, repository, program, refused in cases:
+            with self.subTest(marker=marker, repository=repository, program=program), ExitStack() as stack:
+                _ = stack.enter_context(mock.patch.object(testing_marker, "active_test_run_folder", return_value=marker))
+                _ = stack.enter_context(mock.patch.object(sys, "platform", "linux"))
+                _ = stack.enter_context(mock.patch("shutil.which", return_value=program))
+                if refused:
+                    with self.assertRaisesRegex(output_sweep_request.LiveSubmitInTest, "starts no real detached"):
+                        output_sweep_request.refuse_live_submit_in_test(repository)
+                else:
+                    output_sweep_request.refuse_live_submit_in_test(repository)
+
+    def test_a_refused_test_submit_starts_nothing_and_says_why(self) -> None:
+        commit = self.next_commit()
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        started: list[list[str]] = []
+
+        def record(argv: list[str], **keywords: object) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "systemd-run":
+                started.append(argv)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return run(argv, **keywords)
+
+        with (testing_marker.mark_test_run_folder(self.root),
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
+              mock.patch.object(sys, "platform", "linux"),
+              mock.patch("shutil.which", return_value="/run/current-system/sw/bin/systemd-run"),
+              mock.patch.object(subprocess, "run", side_effect=record),
+              redirect_stderr(io.StringIO()) as errors):
+            _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
+        self.assertEqual(started, [])
+        self.assertIn("a test run starts no real detached sweep", errors.getvalue())
 
     def tips_landed_submission(self) -> list[str]:
         return ["systemd-run", "--user", "--collect", "--no-block", "--quiet", f"--working-directory={self.repo}", "--",

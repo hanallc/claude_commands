@@ -445,19 +445,19 @@ test_approved_role_pins() (
     AGENTS="$TEST_DIR/approved/models.conf"
     MODELS_CACHE="$TEST_DIR/approved-cache.json"
     SYNC_STATE="$TEST_DIR/approved-state/last_success"
-    write_test_registry "$AGENTS" --replace-provided-sections assignments/cli=claude \
-        roles/producer.model=claude:opus:high \
-        roles/showrunner.model=claude:opus:high \
-        roles/unit.model=claude:opus:high \
-        roles/worker.implement.model=codex:gpt-retired:high \
-        roles/worker.test.model=codex:sol:high \
-        roles/worker.fix.model=claude:opus:high \
-        roles/worker.review.model=claude:opus:high \
-        roles/designer.model=claude:opus:high \
-        roles/reviewer.model=codex:sol:high \
-        roles/reviewer.layout.model=codex:gpt-retired:high \
-        'roles/reviewer.design%231.model=codex:gpt-retired:high' \
-        roles/worker.service_tier=flex roles/unit.compact_window=283800 \
+    write_test_registry "$AGENTS" --replace-provided-sections --replace-section assignments \
+        roles/producer=claude:opus:high \
+        roles/showrunner=claude:opus:high \
+        roles/unit=claude:opus:high \
+        roles/worker.implement=codex:gpt-retired:high \
+        roles/worker.test=codex:sol:high \
+        roles/worker.fix=claude:opus:high \
+        roles/worker.review=claude:opus:high \
+        roles/designer=claude:opus:high \
+        roles/design_reviewer=codex:sol:high \
+        roles/design_reviewer.layout=codex:gpt-retired:high \
+        'roles/design_reviewer.design%231=codex:gpt-retired:high' \
+        service_tiers/worker=flex compact_windows/unit=283800 \
         codex.families/sol=gpt-9-sol \
         codex.agents/gpt-retired=low,medium,high,xhigh \
         codex.agents/gpt-9-sol=medium,high \
