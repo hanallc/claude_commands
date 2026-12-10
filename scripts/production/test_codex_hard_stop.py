@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -37,6 +37,13 @@ class CodexHardStopTests(unittest.TestCase):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(directory / "staff.json")})))
         _ = self.enterContext(mock.patch.object(moves, "store_file", return_value=directory / "moves.jsonl"))
+        _ = self.enterContext(mock.patch.object(codex_hard_stop, "Thread", side_effect=self._inline_probe, create=True))
+        _ = self.enterContext(mock.patch.object(herdr, "native_process", side_effect=OSError("no fixture session")))
+
+    @staticmethod
+    def _inline_probe(*, target: Callable[[], None], daemon: bool) -> mock.Mock:
+        del daemon
+        return mock.Mock(start=target)
 
     def test_live_owner_stops_without_a_claim_lock_or_recovery(self) -> None:
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
@@ -597,6 +604,131 @@ class CodexHardStopTests(unittest.TestCase):
                         self.assertEqual(read_login.call_args_list, [mock.call(home), mock.call(home)])
                 self.assertEqual(kill.call_args_list, [mock.call(targets[pid]) for pid in expected])
                 native.assert_not_called()
+
+    def _mac_codex_claim_stop(self, stdin: int, *, read_login: Callable[[Path], str] | None = None
+                              ) -> tuple[codex_hard_stop.HardStopReport, tuple[int, ...]]:
+        root = self.enterContext(isolated_hard_stop())
+        home = root / ".codex1"
+        home.mkdir()
+        shutdown = root / "shutdown.conf"
+        _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
+        pids = (31001, 31002, 31003)
+        targets = {pid: codex_hard_stop.MacSignalTarget(ProcessLifetime(pid, "fixture"), pid, parent)
+                   for pid, parent in zip(pids, (1, 1, 31001), strict=True)}
+        executables = {31001: "/opt/codex", 31002: "/opt/codex", 31003: "/bin/child"}
+        environment = b"CODEX_HOME=" + os.fsencode(home) + b"\0"
+        arguments = {pid: (1).to_bytes(4, sys.byteorder) + os.fsencode(path) + b"\0\0"
+                     + os.fsencode(Path(path).name) + b"\0" + environment for pid, path in executables.items()}
+        signals: list[int] = []
+
+        def kill(target: codex_hard_stop.MacSignalTarget) -> None:
+            signals.append(target.lifetime.pid)
+
+        reader = mock.Mock(pids=mock.Mock(return_value=pids), identity=mock.Mock(side_effect=targets.__getitem__),
+                           executable=mock.Mock(side_effect=executables.__getitem__),
+                           arguments=mock.Mock(side_effect=arguments.__getitem__),
+                           exits=mock.Mock(return_value=set(pids)), kill=kill)
+        login = "fixture@example.invalid"
+        request = codex_hard_stop.MacCodexStopRequest(
+            codex_hard_stop.WeeklyZero("Codex", login, datetime(2026, 11, 29, tzinfo=timezone.utc)))
+        with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
+              mock.patch.object(codex_hard_stop, "MacProcesses", return_value=reader),
+              mock.patch.object(conf, "read", return_value=conf.read(shutdown)),
+              mock.patch.object(usage_store, "store_file", return_value=root / "usage.json"),
+              mock.patch.object(agent_accounts, "codex_homes", return_value=[home]),
+              mock.patch.object(agent_accounts, "observe_workers_home", return_value=home),
+              mock.patch.object(agent_accounts, "codex_email_on_disk", side_effect=read_login, return_value=login)):
+            report = codex_hard_stop.run_mac_codex_stop(request, stdin)
+        return report, tuple(signals)
+
+    def _mac_claim(self, *, pending: bool = False, retain: bool = False) -> str:
+        identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
+        member = staff.StaffId("01a145de-ed00-7000-8000-000000000002")
+        row = staff.StaffRow(member, "producer", "fixture-producer", staff.STAFF_ROOT,
+                             current_session=identity, ownership=staff.RecordedOwnership(1, "codex", "mac"))
+        request = moves.MemberMoveRequest("fixture", "revision", "codex2",
+                                        moves.NativeGroupMove(member, identity) if retain else moves.ProfileFamilyMove.SWITCH)
+        claims = (moves.MemberMoveClaims(1, pending=request) if pending else
+                  moves.MemberMoveClaims(1, admitted=moves.MemberMoveClaim(request, 1)))
+        write = moves._write_member_move_claims  # pyright: ignore[reportPrivateUsage]
+        write(member, claims)
+        snapshot = staff.StaffSnapshot(() if retain else (row,))
+        _ = self.enterContext(mock.patch.object(staff, "local_snapshot", return_value=snapshot))
+        return identity
+
+    def test_mac_codex_stop_starts_a_fresh_claim_check_after_a_slow_leader(self) -> None:
+        identity = self._mac_claim()
+        now = 10.0
+
+        def native(pid: int, _agent: str) -> herdr.NativeAgentProcess:
+            nonlocal now
+            if pid == 31001:
+                now += 1.0
+            return herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {})
+
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        self.addCleanup(os.close, write)
+        with (mock.patch.object(time, "monotonic", side_effect=lambda: now),
+              mock.patch.object(herdr, "native_process", side_effect=native) as read_identity):
+            report, signals = self._mac_codex_claim_stop(read)
+        self.assertEqual(signals, (31001, 31003))
+        self.assertEqual(report.killed, signals)
+        self.assertEqual([failure.pid for failure in report.failures], [31002])
+        self.assertEqual(read_identity.call_args_list, [mock.call(31001, "codex"), mock.call(31002, "codex")])
+
+    def test_mac_codex_stop_signals_while_identity_is_still_unavailable(self) -> None:
+        _ = self._mac_claim()
+        queued: list[Callable[[], None]] = []
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+
+        def queue_probe(*, target: Callable[[], None], daemon: bool) -> mock.Mock:
+            self.assertTrue(daemon)
+            return mock.Mock(start=mock.Mock(side_effect=lambda: queued.append(target)))
+
+        with os.fdopen(write, "wb") as sender:
+            def timeout(_pid: int, _agent: str) -> herdr.NativeAgentProcess:
+                sender.close()
+                raise subprocess.TimeoutExpired("fixture identity", 0.25)
+
+            with (mock.patch.object(codex_hard_stop, "Thread", side_effect=queue_probe, create=True),
+                  mock.patch.object(herdr, "native_process", side_effect=timeout) as read_identity):
+                report, signals = self._mac_codex_claim_stop(read)
+                self.assertEqual(signals, (31001, 31002, 31003))
+                self.assertEqual(report.killed, signals)
+                self.assertEqual(report.failures, ())
+                read_identity.assert_not_called()
+                self.assertEqual(len(queued), 2)
+                for probe in queued:
+                    probe()
+                self.assertTrue(sender.closed)
+
+    def test_mac_codex_stop_keeps_one_login_check_per_home_and_keeps_scan_order(self) -> None:
+        _ = self._mac_claim(pending=True)
+        logins = iter(("fixture@example.invalid", "fixture@example.invalid", "changed@example.invalid"))
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        self.addCleanup(os.close, write)
+        report, signals = self._mac_codex_claim_stop(read, read_login=lambda _home: next(logins))
+        self.assertEqual(signals, (31001, 31002, 31003))
+        self.assertEqual(report.killed, signals)
+        self.assertEqual(next(logins), "changed@example.invalid")
+
+    def test_mac_codex_stop_withholds_only_for_an_admitted_claim(self) -> None:
+        for pending, retain in ((False, False), (False, True), (True, False)):
+            with self.subTest(pending=pending, retain=retain):
+                identity = self._mac_claim(pending=pending, retain=retain)
+                read, write = os.pipe()
+                self.addCleanup(os.close, read)
+                self.addCleanup(os.close, write)
+                with mock.patch.object(herdr, "native_process", side_effect=[
+                    herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {}), OSError("no session"),
+                ]):
+                    report, signals = self._mac_codex_claim_stop(read)
+                self.assertEqual(signals, (31001, 31002, 31003) if pending else (31002,))
+                self.assertEqual(report.killed, signals)
+                self.assertEqual([failure.pid for failure in report.failures], [] if pending else [31001, 31003])
 
     def test_mac_codex_stop_runs_for_each_home_that_holds_the_login(self) -> None:
         root = self.enterContext(isolated_hard_stop())

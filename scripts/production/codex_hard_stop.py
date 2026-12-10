@@ -21,13 +21,14 @@ from enum import Enum
 from functools import cache
 from importlib import import_module
 from pathlib import Path
+from threading import Event, Thread
 from typing import Literal, NotRequired, Protocol, TYPE_CHECKING, TypedDict, cast, final
 from uuid import UUID
 
 from scripts.accounts import refusals
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
-from scripts.lib import agent_program, conf, process_start
+from scripts.lib import agent_program, conf, operation_deadline, process_start
 from scripts.lib.mac_process_executable import MacProcessExecutable
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 from scripts.whoami import usage_store
@@ -36,6 +37,7 @@ from scripts.whoami.agent_accounts import ClaudeConfigHome, ClaudeConfigLayout
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
 CLEANUP_REQUEST_ENV = "CODEX_HARD_STOP_REQUEST"
+MAC_CLAIM_CHECK_SECONDS = 0.25
 CLAUDE_ACCOUNT_OVERRIDE_PREFIXES = tuple(
     os.fsencode(name) + b"=" for name in agent_program.CLAUDE_PROVIDER_OVERRIDES
 )
@@ -1133,7 +1135,38 @@ def _mac_codex_home(directory: Path | ProcessNotEligible, homes: dict[Path, Acco
     return homes[directory]
 
 
-def _mac_codex_selection(reader: MacProcesses, account: AccountDirectory) -> _MacSelection:
+def _mac_codex_claim_proved(reader: MacProcesses, leader: MacSignalTarget) -> bool:
+    """Read an admitted claim for this exact leader within its own deadline."""
+    from scripts.accounts import moves
+    from scripts.herdr import herdr
+    from scripts.production import staff
+
+    pid = leader.lifetime.pid
+    try:
+        with operation_deadline.within(time.monotonic() + MAC_CLAIM_CHECK_SECONDS):
+            if not any(moves.member_move_claim_folder().glob("native-*")):
+                return False
+            if reader.identity(pid) != leader:
+                return False
+            identity = herdr.native_process(pid, "codex").current_identity
+            operation_deadline.check()
+            if not identity:
+                return False
+            try:
+                row = staff.local_snapshot().by_current_session(identity)
+            except (OSError, ValueError, staff.StaffRefused, RecursionError):
+                row = None
+            claimed = (row is not None and isinstance(moves.member_move_claim(row.id, identity), moves.MemberMoveClaim)
+                       or moves.has_native_group_claim(identity))
+            same_leader = claimed and reader.identity(pid) == leader
+            operation_deadline.check()
+            return same_leader
+    except (OSError, ValueError, staff.StaffRefused, HerdrFailure, subprocess.SubprocessError, RecursionError):
+        return False
+
+
+def _mac_codex_selection(reader: MacProcesses, account: AccountDirectory,
+                         start_claim_check: Callable[[MacSignalTarget], None]) -> _MacSelection:
     """Select each process whose own Codex home and nearest Codex ancestor both use the account."""
     rows: dict[int, _MacCodexRow] = {}
     unverified: list[ProcessStopFailure] = []
@@ -1151,6 +1184,8 @@ def _mac_codex_selection(reader: MacProcesses, account: AccountDirectory) -> _Ma
             row = _read_mac_process(reader, pid, read_row)
             if not isinstance(row, process_start.Gone):
                 rows[pid] = row
+                if row.home == account and row.process.runs_codex() and not row.process.runs_claude():
+                    start_claim_check(row.target)
         except (OSError, ValueError) as error:
             unverified.append(ProcessStopFailure(pid, str(error)))
     checked: dict[AccountStopProcess, MacSignalTarget] = {}
@@ -1187,10 +1222,31 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
     account = _account_directory(home)
     grace = conf.read("shutdown").whole("kill_grace_seconds")
     reader = MacProcesses()
+    claim_checks: dict[ProcessLifetime, Event] = {}
+
+    def start_claim_check(leader: MacSignalTarget) -> None:
+        proved = Event()
+
+        def check() -> None:
+            if _mac_codex_claim_proved(reader, leader):
+                proved.set()
+
+        try:
+            Thread(target=check, daemon=True).start()
+        except RuntimeError:
+            return
+        claim_checks[leader.lifetime] = proved
+
+    @cache
+    def claim_proved(leader: ProcessLifetime) -> bool:
+        # A pending lookup must leave the signal path free to use the open request channel.
+        check = claim_checks.get(leader)
+        return check is not None and check.is_set()
+
     if agent == "claude":
         selection = _mac_claude_selection(reader, account, move_guard)
     elif isinstance(account, AccountDirectory):
-        selection = _mac_codex_selection(reader, account)
+        selection = _mac_codex_selection(reader, account, start_claim_check)
     else:
         raise ValueError("a Codex stop needs a Codex home")
     checked = selection.checked
@@ -1210,6 +1266,8 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
             selection.verify(match, target, reader.arguments(target.lifetime.pid))
             if isinstance(authorization, MacStopAuthorization):
                 authorization.verify_before_signal()
+            if claim_proved(match.leader):
+                raise PermissionError("an account move owns the session")
             reader.kill(target)
 
         report = _signal_matches(tuple(checked), signal_match, before_signal, after_signals)
