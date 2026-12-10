@@ -2079,12 +2079,10 @@ class LogTests(TmpSweepCase):
 
 
 class ScratchCleanerTests(TmpSweepCase):
-    def unit_row(self, name: str, responsibilities: str) -> staff.StaffRow:
-        worktree = self.tmp.parent / "worktrees" / name
-        _ = write(worktree / ".unit.toml", f'plan = "standby"\nresponsibilities = [{responsibilities}]\n')
+    def unit_row(self, name: str, duties: tuple[staff.Duty, ...] = ()) -> staff.StaffRow:
         unit_id = staff.StaffId(f"{name}-id")
         return staff.StaffRow(unit_id, "unit", name, staff.STAFF_ROOT, current_session=unit_id,
-                              worktree=staff.PresentWorktree("natedev", worktree))
+                              worktree=staff.PresentWorktree("natedev", self.tmp.parent / "worktrees" / name), duties=duties)
 
     def notified_run(self, holders: tuple[str, ...]) -> tuple[int, list[tuple[list[str], str]]]:
         self.now: float = self.now + 6 * DAY
@@ -2125,11 +2123,21 @@ class ScratchCleanerTests(TmpSweepCase):
         self.assertEqual(status, 1)
         self.assertIn(f"{tmp_sweep.SCRATCH_CLEANER} notice to resources", errors.getvalue())
 
-    def test_holders_are_live_units_that_name_the_duty(self) -> None:
-        holder = self.unit_row("resources", f'"{tmp_sweep.SCRATCH_CLEANER}"')
-        other = self.unit_row("builds", '"nightly-review"')
+    def test_the_holder_is_the_staff_row_with_the_duty(self) -> None:
+        holder = self.unit_row("resources", (staff.Duty.SCRATCH_FOLDER_CLEANER,))
+        other = self.unit_row("builds")
         with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((holder, other))):
             self.assertEqual(tmp_sweep.scratch_cleaners(), (("resources",), []))
+        with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((other,))):
+            self.assertEqual(tmp_sweep.scratch_cleaners(), ((), []))
+
+    def test_two_holders_fail_the_notice(self) -> None:
+        first = self.unit_row("resources", (staff.Duty.SCRATCH_FOLDER_CLEANER,))
+        second = self.unit_row("builds", (staff.Duty.SCRATCH_FOLDER_CLEANER,))
+        with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((first, second))):
+            holders, failed = tmp_sweep.scratch_cleaners()
+        self.assertEqual(holders, ())
+        self.assertEqual([entry["path"] for entry in failed], [f"{tmp_sweep.SCRATCH_CLEANER} holder"])
 
 
 class RunFolderTests(TmpSweepCase):

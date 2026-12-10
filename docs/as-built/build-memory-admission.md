@@ -2386,7 +2386,7 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   It runs when `tmp-sweep.stamp` in the lint-sweep state folder is at least `RUN_INTERVAL_SECONDS` old (20 hours).
   A daily timer can start a little early, so the wait is less than a full day.
   It updates the stamp before each run, so a failed run also waits.
-  A nightly list with rows goes to each unit whose `.unit.toml` `responsibilities` name `scratch-folder-cleaner`.
+  A nightly list with rows goes to the staff row that holds the `scratch-folder-cleaner` duty (`staff.duty_holder`).
   That unit removes the folders of ended sessions by `docs/as-built/removal-by-hand.md`. Folders of a running session stay.
   A failed notice is a failed sweep entry, and the temporary sweep failure notice reports it.
   Run `tmp_sweep.py [--dry-run]` to start an assessment now.

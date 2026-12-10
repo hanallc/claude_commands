@@ -7,8 +7,8 @@ them: on 2026-10-25 the two held 122 GiB and 86 GiB. The nightly job runs
 `sweep.py --unused-folders --all-machines` on natedev once a day. It calls run_if_due,
 which runs this sweep when its last run started RUN_INTERVAL_SECONDS (20 hours) or more ago.
 `sweep.py --floor-only` calls run_if_due too. No timer runs the sweep on the Mac.
-A daily list with rows goes to each unit whose .unit.toml responsibilities name
-scratch-folder-cleaner. That unit removes the folders of ended sessions by
+A daily list with rows goes to the staff row that holds the
+scratch-folder-cleaner duty. That unit removes the folders of ended sessions by
 docs/as-built/removal-by-hand.md. Folders of a running session stay.
 `tmp_sweep.py [--dry-run]` runs it at once and sends no notice.
 For hand cleanup use `tmp_sweep.py --plan <new-plan.json>` first; it lists every
@@ -2143,22 +2143,14 @@ def remove_expired_nextest_logs(root: Path, now: float, dry_run: bool, result: S
 
 
 def scratch_cleaners() -> tuple[tuple[str, ...], list[FailedEntry]]:
-    """Name each live unit whose .unit.toml names the scratch-folder-cleaner responsibility."""
-    from scripts.production import staff, unit_config
+    """Name the staff row that holds the scratch-folder-cleaner duty."""
+    from scripts.production import staff
 
-    names: list[str] = []
-    failed: list[FailedEntry] = []
-    for row in staff.local_snapshot().rows:
-        if isinstance(row.exited, staff.Exited) or not isinstance(row.worktree, staff.PresentWorktree):
-            continue
-        try:
-            config = unit_config.read(row.worktree.path, cleanup=False)
-        except unit_config.ConfigRefused as error:
-            failed.append(FailedEntry(path=f"{SCRATCH_CLEANER} holder {row.name}", error=str(error)))
-            continue
-        if isinstance(config, unit_config.UnitConfig) and SCRATCH_CLEANER in config.responsibilities:
-            names.append(row.name)
-    return tuple(names), failed
+    try:
+        holder = staff.duty_holder(staff.local_snapshot(), staff.Duty.SCRATCH_FOLDER_CLEANER)
+    except staff.StaffRefused as error:
+        return (), [FailedEntry(path=f"{SCRATCH_CLEANER} holder", error=str(error))]
+    return ((), []) if isinstance(holder, staff.NoDutyHolder) else ((holder.name,), [])
 
 
 def notify_scratch_cleaners(listing: Path, count: int, lint_settings: conf.ConfigRead) -> list[FailedEntry]:
