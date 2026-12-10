@@ -1979,87 +1979,94 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.studio_card_document(route.query)
             return None
         if route.path == review_page.PAGE_PATH:
+            fields = parse_qs(route.query)
+            if 'body' in fields and fields.get('view') == [review_page.ReviewBodyView.STUDIO_INLINE.value]:
+                self.write_studio_card(fields['body'][0], item=fields.get('item', [''])[0], legacy=True)
+                return None
+            started = time.monotonic()
+            key = fields.get('body', [route.path])[0]
+            status = 200
+            version = location = ""
+            content = prepared = b""
+            cache_gzip = False
+            media = "text/html; charset=utf-8"
+            filed: dict[str, object] | None = None
             try:
-                fields = parse_qs(route.query)
                 copy = fields.get('list-copy')
-                list_copy = (review_page.ListReviewCopy(copy[0]) if copy and 'body' in fields and fields.get('view') == ['card']
-                             else review_page.ListReviewCopySelection.BY_KEY)
-                delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
+                list_copy: review_page.LinkedCardSelection = review_page.ListReviewCopySelection.BY_KEY
+                if copy and 'body' in fields and fields.get('view') == ['card']:
+                    list_copy = review_page.ListReviewCopy(copy[0])
                 snapshot = server.review_cache.get()
-                if 'body' in fields and fields.get('view') == [review_page.ReviewBodyView.STUDIO_INLINE.value]:
-                    try:
-                        content, version = server.review_cache.studio_inline_body(
-                            snapshot, fields['body'][0], fields.get('item', [''])[0])
-                    except LookupError as error:
-                        self.review_response(html.escape(str(error)).encode(), 'text/html; charset=utf-8',
-                                             version=snapshot.version, status=404)
-                    else:
-                        self.review_response(content, 'text/html; charset=utf-8', version=version)
-                    return None
                 if 'filed' in fields:
-                    key = fields['filed'][0]
-                    url = snapshot.filed_item_url(root, key, include_done=True,
+                    item = fields['filed'][0]
+                    url = snapshot.filed_item_url(root, item, include_done=True,
                                                   allow_shown_id=fields.get('item-kind') == ['id'])
-                    if not url and change_page.change_review.split_row_key(key) is not None:
-                        url = review_page.card_url(key)
-                    self.json_response(200, {"url": url})
-                    return None
-                if 'version' not in fields and 'index' not in fields:
-                    key = next((fields[name][0] for name in ('jump', 'item', 'body') if name in fields), '')
+                    if not url and change_page.change_review.split_row_key(item) is not None:
+                        url = review_page.card_url(item)
+                    filed = {"url": url}
+                elif 'version' not in fields and 'index' not in fields:
+                    item = next((fields[name][0] for name in ('jump', 'item', 'body') if name in fields), '')
                     include_done_link = 'body' not in fields or fields.get('view') == ['card']
                     allow_shown_id = 'jump' not in fields and 'item' in fields and fields.get('item-kind') == ['id']
-                    if key and fields.get('from') != ['studio-question'] and list_copy is review_page.ListReviewCopySelection.BY_KEY:
-                        if url := snapshot.filed_item_url(root, key, include_done=include_done_link,
-                                                          allow_shown_id=allow_shown_id):
-                            self.redirect(url)
-                            return None
-                        if 'body' not in fields and change_page.change_review.split_row_key(key) is not None:
-                            self.redirect(review_page.card_url(key))
-                            return None
-                if 'body' in fields:
-                    view = (review_page.ReviewBodyView.CARD if fields.get('view') == ['card']
-                            else review_page.ReviewBodyView.TABLE)
-                    if view is review_page.ReviewBodyView.CARD and fields.get('from') == ['studio-question']:
-                        view = review_page.ReviewBodyView.STUDIO_QUESTION
-                    try:
-                        key = fields['body'][0]
-                        snapshot = review_page.refresh_card_owner(root, snapshot, key)
-                        include_done = view is not review_page.ReviewBodyView.TABLE or fields.get('saved') == ['1']
-                        legacy = fields.get('legacy', [''])[0]
-                        selection: review_page.LinkedCardSelection = list_copy
-                        if (view is review_page.ReviewBodyView.STUDIO_QUESTION
-                                and list_copy is review_page.ListReviewCopySelection.BY_KEY and 'list-item' in fields):
-                            selection = self.list_review_selection(server, fields['list-item'][0], key)
-                        content = (snapshot.linked_card(root, key, view=view, legacy=legacy, selection=selection)
-                                   if include_done else snapshot.body(key))
-                    except LookupError as error:
-                        message = str(error)
-                        content = (change_page.document(page_frame.action_failure("review-card-failure", message), 'Review card')
-                                   if view is not review_page.ReviewBodyView.TABLE else html.escape(message).encode())
-                        self.review_response(content, 'text/html; charset=utf-8', version=snapshot.version, status=404)
+                    if (item and fields.get('from') != ['studio-question']
+                            and list_copy is review_page.ListReviewCopySelection.BY_KEY):
+                        location = snapshot.filed_item_url(root, item, include_done=include_done_link,
+                                                          allow_shown_id=allow_shown_id)
+                        if not location and 'body' not in fields and change_page.change_review.split_row_key(item) is not None:
+                            location = review_page.card_url(item)
+                if filed is None and not location:
+                    if 'body' in fields:
+                        view = (review_page.ReviewBodyView.CARD if fields.get('view') == ['card']
+                                else review_page.ReviewBodyView.TABLE)
+                        if view is review_page.ReviewBodyView.CARD and fields.get('from') == ['studio-question']:
+                            view = review_page.ReviewBodyView.STUDIO_QUESTION
+                        try:
+                            snapshot = review_page.refresh_card_owner(root, snapshot, key)
+                            include_done = view is not review_page.ReviewBodyView.TABLE or fields.get('saved') == ['1']
+                            legacy = fields.get('legacy', [''])[0]
+                            selection = list_copy
+                            if (view is review_page.ReviewBodyView.STUDIO_QUESTION
+                                    and list_copy is review_page.ListReviewCopySelection.BY_KEY and 'list-item' in fields):
+                                selection = self.list_review_selection(server, fields['list-item'][0], key)
+                            content = (snapshot.linked_card(root, key, view=view, legacy=legacy, selection=selection)
+                                       if include_done else snapshot.body(key))
+                        except LookupError as error:
+                            status = 404
+                            message = str(error)
+                            content = (change_page.document(page_frame.action_failure("review-card-failure", message), 'Review card')
+                                       if view is not review_page.ReviewBodyView.TABLE else html.escape(message).encode())
+                        version = snapshot.version
+                    elif 'index' in fields:
+                        key += '?index'
+                        media = "application/json; charset=utf-8"
+                        response = snapshot.full_index if fields.get('for-you') == ['1'] else snapshot.legacy_index
+                        content, prepared = response.body, response.gzip_body
+                    elif 'version' in fields:
+                        key += '?version'
+                        media = "application/json; charset=utf-8"
+                        delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
+                        payload = {'version': snapshot.version, 'script': review_page.SCRIPT_VERSION,
+                                   'facts': snapshot.facts(), 'delivery_pending': delivery}
+                        content = json.dumps(payload).encode("utf-8")
                     else:
-                        self.review_response(content, 'text/html; charset=utf-8', version=snapshot.version)
-                    return None
-                elif 'version' in fields and 'index' not in fields:
-                    payload = {'version': snapshot.version, 'script': review_page.SCRIPT_VERSION,
-                               'facts': snapshot.facts(), 'delivery_pending': delivery}
-                    self.review_response(json.dumps(payload).encode("utf-8"), "application/json; charset=utf-8")
-                    return None
-                elif 'index' in fields:
-                    response = snapshot.full_index if fields.get('for-you') == ['1'] else snapshot.legacy_index
-                    self.review_response(response.body, 'application/json; charset=utf-8', response.gzip_body)
-                    return None
-                else:
-                    filters = parse_qs(route.query, keep_blank_values=True)
-                    show = filters.get('show', filters.get('state', ['open']))[0]
-                    content = snapshot.render(show=show or 'open')
+                        filters = parse_qs(route.query, keep_blank_values=True)
+                        show = filters.get('show', filters.get('state', ['open']))[0]
+                        page = snapshot.render(show=show or 'open')
+                        content = owned_document(page, "review")
+                        prepared = snapshot.page_gzip if page is snapshot.page and content is page else b""
+                        cache_gzip = True
             except (OSError, ValueError, change_review.ChangeReviewError) as error:
                 print(f"review-links review: {error}", file=sys.stderr)
-                self.html_response(503, change_page.document("<p>The Review page is not available.</p>"))
-                return None
-            owned = owned_document(content, "review")
-            prepared = snapshot.page_gzip if content is snapshot.page and owned is content else b""
-            self.encoded_response(200, owned, "text/html; charset=utf-8", {}, prepared, cache_gzip=True)
+                status = 503
+                media = "text/html; charset=utf-8"
+                content = change_page.document("<p>The Review page is not available.</p>")
+            if filed is not None:
+                self.json_response(200, filed)
+            elif location:
+                self.redirect(location)
+            else:
+                self.send_detail(key, content, started, status=status, version=version, content_type=media,
+                                 prepared=prepared, cache_gzip=cache_gzip)
             return None
         if route.path in LIST_ACTION_PATHS:
             self.list_document(route.path, route.query)
@@ -2272,11 +2279,25 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             headers["Content-Security-Policy"] = content_security_policy
         self.encoded_response(status, content, "text/html; charset=utf-8", headers, prepared, cache_gzip=cache_gzip)
 
-    def review_response(self, content: bytes, content_type: str, prepared: bytes = b'', *,
-                        version: str = '', status: int = 200) -> None:
-        """Serve the Review response with any prepared gzip bytes."""
+    def send_detail(self, key: str, content: bytes, started: float, *, status: int = 200,
+                    version: str = "", delivery_pending: bool | None = None,
+                    content_type: str = "text/html; charset=utf-8", prepared: bytes = b"",
+                    cache_gzip: bool = False) -> None:
+        """Send a built detail response. Log a write failure and close the connection."""
         headers = {"X-Review-Version": version} if version else {}
-        self.encoded_response(status, content, content_type, headers, prepared)
+        if delivery_pending is not None:
+            headers["X-Item-Delivery-Pending"] = str(delivery_pending).lower()
+        if content_type.startswith("text/html"):
+            marked = page_frame.complete_detail(content)
+            if marked is not content:
+                content, prepared = marked, b""
+        render_seconds = time.monotonic() - started
+        try:
+            self.encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
+        except (OSError, ValueError) as error:
+            self.close_connection = True
+            self.log_error("Detail write failed for %s: render %.3f s, body %d bytes: %s",
+                           key, render_seconds, len(content), error)
 
     def encoded_response(self, status: int, content: bytes, content_type: str,
                          headers: dict[str, str], prepared: bytes = b"", *, cache_gzip: bool = False) -> None:
@@ -3488,7 +3509,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def studio_card_document(self, query: str) -> None:
         """Read the card or inline question for a Studio item."""
-        server = cast(ReviewLinksServer, self.server)
         fields = parse_qs(query, keep_blank_values=True)
         # List copy links also accept the Studio marker used by older callers.
         if fields.get("from") == ["studio-question"] and "list-copy" in fields:
@@ -3497,32 +3517,54 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                  {"body", "list-copy"}, {"body", "list-item"})
                 or any(len(values) != 1 for values in fields.values())
                 or fields.get("item-kind", ["id"]) != ["id"]):
-            self.html_response(400, b"Open the card from Studio.")
+            self.send_detail(list_page.STUDIO_CARD_PATH, b"Open the card from Studio.", time.monotonic(), status=400)
             return
+        self.write_studio_card(fields["body"][0], item=fields["item"][0] if "item" in fields else None,
+                               allow_shown_id="item-kind" in fields,
+                               list_copy=fields["list-copy"][0] if "list-copy" in fields else None,
+                               list_item=fields["list-item"][0] if "list-item" in fields else None)
+
+    def write_studio_card(self, key: str, *, item: str | None, legacy: bool = False,
+                          allow_shown_id: bool = False, list_copy: str | None = None,
+                          list_item: str | None = None) -> None:
+        """Build the card before sending its response."""
+        server = cast(ReviewLinksServer, self.server)
+        started = time.monotonic()
+        version = ""
+        status = 200
+        media = "text/html; charset=utf-8"
         try:
             snapshot = server.review_cache.get()
-            key = fields["body"][0]
             version = snapshot.version
-            if "item" in fields:
-                body, version = server.review_cache.studio_inline_body(snapshot, key, fields["item"][0])
+            if item is not None:
+                body, version = server.review_cache.studio_inline_body(snapshot, key, item)
             else:
                 selection: review_page.LinkedCardSelection = review_page.ListReviewCopySelection.BY_KEY
-                if "list-copy" in fields:
-                    copy = fields["list-copy"][0]
-                    if not re.fullmatch(r"[0-9a-f]{20}", copy):
+                if list_copy is not None:
+                    if not re.fullmatch(r"[0-9a-f]{20}", list_copy):
                         raise LookupError("Invalid Review copy.")
-                    selection = review_page.ListReviewCopy(copy)
-                elif "list-item" in fields:
-                    selection = self.list_review_selection(server, fields["list-item"][0], key)
+                    selection = review_page.ListReviewCopy(list_copy)
+                elif list_item is not None:
+                    selection = self.list_review_selection(server, list_item, key)
                 body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
-                                            allow_shown_id="item-kind" in fields, selection=selection)
+                                            allow_shown_id=allow_shown_id, selection=selection)
         except LookupError as error:
-            self.html_response(404, change_page.document(page_frame.action_failure("review-card-failure", str(error)),
-                                                        "Review card"))
+            status = 404
+            if legacy:
+                body = html.escape(str(error)).encode()
+            else:
+                version = ""
+                body = change_page.document(page_frame.action_failure("review-card-failure", str(error)), "Review card")
         except (OSError, ValueError) as error:
-            self.browser_failure(503, "The card is not available.", error)
-        else:
-            self.review_response(body, "text/html; charset=utf-8", version=version)
+            status = 503
+            version = ""
+            self.log_error("Studio card build failed for %s: %s", key, error)
+            if legacy:
+                body = change_page.document("<p>The Review page is not available.</p>")
+            else:
+                body = json.dumps({"reason": "The card is not available."}).encode()
+                media = "application/json; charset=utf-8"
+        self.send_detail(key, body, started, version=version, status=status, content_type=media)
 
     def list_document(self, path: str, query: str) -> None:
         """Serve the Studio document and the List read routes."""
@@ -3535,17 +3577,27 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         fields = parse_qs(query)
         if "change-card" in fields:
+            started = time.monotonic()
+            keys = fields["change-card"]
+            key = keys[0]
+            status = 200
+            media = "text/html; charset=utf-8"
             try:
-                (key,) = fields["change-card"]
+                if len(keys) != 1:
+                    raise ValueError("Open one linked change.")
                 (item,) = fields.get("item", [])
                 with server.list_store_access(), server.staff_read_scope():
-                    body = list_page.linked_change_card(server.root, item, key)
+                    card = list_page.linked_change_card(server.root, item, key)
+                content = card.encode()
             except (review_items.ReviewRecordChanged, ValueError):
-                self.html_response(404, b"The change is unavailable.")
+                status = 404
+                content = b"The change is unavailable."
             except OSError as error:
-                self.browser_failure(503, "The change cannot be read. Try again.", error)
-            else:
-                self.html_response(200, body.encode())
+                self.log_error("Studio change build failed for %s: %s", key, error)
+                status = 503
+                media = "application/json; charset=utf-8"
+                content = json.dumps({"reason": "The change cannot be read. Try again."}).encode()
+            self.send_detail(key, content, started, status=status, content_type=media)
             return
         if "item-state" in fields:
             self.list_action_state(fields)
@@ -3560,11 +3612,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.list_tag_fields(fields)
             return
         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
+        if fields.get("detail") == ["1"]:
+            self.studio_item_detail(fields.get("item", [""])[0], delivery)
+            return
         try:
             with server.list_store_access(), server.staff_read_scope():
-                if fields.get("detail") == ["1"]:
-                    self.studio_item_detail(fields.get("item", [""])[0], delivery)
-                    return
                 page = (server.studio_cache.read(query) if server.mode is ServerMode.LIVE
                         else server.studio_document(query))
         except (OSError, ValueError) as error:
@@ -3612,13 +3664,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.send_error(403)
             return
         server = cast(ReviewLinksServer, self.server)
+        started = time.monotonic()
         try:
             with server.list_store_access(), server.staff_read_scope():
                 body = org_chart.fragment(server.root, fields.get(studio_page.PERSON_QUERY, [""])[0])
         except (OSError, ValueError) as error:
             self.browser_failure(503, "The org chart cannot be read. Try again.", error)
             return
-        self.html_response(200, body.encode())
+        self.send_detail("org-chart", body.encode(), started)
 
     def save_queue_action(self, server: ReviewLinksServer, body: str) -> None:
         """Save a queue action of the org chart view. A fixture saves to its own copy and sends nothing."""
@@ -3678,15 +3731,26 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.send_error(404)
             return
         keeper = staff.StaffId(keeper_id)
+        started = time.monotonic()
         try:
-            entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
-        except (FileNotFoundError, the_list.ListError):
+            with server.list_store_access(), server.staff_read_scope():
+                try:
+                    item = the_list.load(keeper, identity)
+                except (FileNotFoundError, the_list.ListError):
+                    content = None
+                else:
+                    content = list_page.render_item_detail(
+                        server.root, list_page.ListRecord(keeper, item), status=server.delivery_status,
+                        review_records=server.list_review_records(), held_unlinks=server.send_holds.sequence_unlinks())
+        except (OSError, ValueError) as error:
+            self.log_error("Studio detail build failed for %s: %s", key, error)
+            content = change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>")
+            self.send_detail(key, content, started, status=503)
+            return
+        if content is None:
             self.send_error(404)
             return
-        reviews = server.list_review_records()
-        content = list_page.render_item_detail(server.root, entry, status=server.delivery_status,
-                                               review_records=reviews, held_unlinks=server.send_holds.sequence_unlinks())
-        self.html_response(200, content, delivery_pending=delivery)
+        self.send_detail(key, content, started, delivery_pending=delivery)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:
         """Serve one Studio picture from the avatar root."""
@@ -4617,13 +4681,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if server.mode is not ServerMode.LIVE:
             self.send_error(404)
             return
+        started = time.monotonic()
         with server.staff_read_scope():
             try:
                 members = staff.snapshot()
                 content = list_page.counts_strip()
             except (OSError, ValueError) as error:
                 print(f"review-links List counts: {error}", file=sys.stderr)
-                self.html_response(503, b"")
+                self.send_detail(self.path, b"", started, status=503)
                 return
             if include_linked_reviews:
                 try:
@@ -4633,19 +4698,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 except (OSError, ValueError, change_review.ChangeReviewError) as error:
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
-            self.html_response(200, content.encode())
+        self.send_detail(self.path, content.encode(), started)
 
     def list_closed_rows(self) -> None:
         """Serve the Closed rows that the List reads after its first paint."""
         server = cast(ReviewLinksServer, self.server)
+        started = time.monotonic()
         try:
             with server.list_store_access(), server.staff_read_scope():
                 content = list_page.render_closed_rows(server.root, held_unlinks=server.send_holds.sequence_unlinks())
         except (OSError, ValueError) as error:
             print(f"review-links List closed rows: {error}", file=sys.stderr)
-            self.html_response(503, b"")
+            self.send_detail(self.path, b"", started, status=503)
             return
-        self.html_response(200, content)
+        self.send_detail(self.path, content, started)
 
     def list_tag_fields(self, fields: dict[str, list[str]]) -> None:
         """Sign the tag request for an open List item."""
@@ -5315,33 +5381,35 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return server.send_holds.hold(route.path, headers, body, seconds, request_id=hold_id,
                 validate_list=validate_list if route.path in LIST_ACTION_PATHS else None)
 
-        try:
-            # A restart waits until the browser has the hold id, so it can read the result from the next server.
-            with server.list_store_access(), server.send_holds.answering():
-                held = server.review_attempts.hold(review_attempt, request_id, submit)
-                if isinstance(held, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
-                    self.review_attempt_reply(held, hold_admission=True)
+        with ExitStack() as answer:
+            try:
+                with server.list_store_access():
+                    # Keep the hold active until the reply and any refusal writes are complete.
+                    _ = answer.enter_context(server.send_holds.answering())
+                    held = server.review_attempts.hold(review_attempt, request_id, submit)
+                    if isinstance(held, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
+                        self.review_attempt_reply(held, hold_admission=True)
+                    else:
+                        self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
+            except (send_hold.HoldsStopped, ReviewHoldReceiptFailed) as error:
+                if isinstance(error, send_hold.HoldsStopped):
+                    reason = "The console is restarting. Send again."
                 else:
-                    self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
-        except (send_hold.HoldsStopped, ReviewHoldReceiptFailed) as error:
-            if isinstance(error, send_hold.HoldsStopped):
-                reason = "The console is restarting. Send again."
-            else:
-                reason = "The server could not record the hold."
-            if route.path in CARD_SAVE_PATHS:
-                try:
-                    fields = review_page.review_fields(body.decode('utf-8'))
-                except ValueError:
-                    pass
-                else:
-                    self._write_post(lambda: self.review_refusal(503, reason, error, fields, review_attempt,
-                                                                  hold_admission=True))
-                    return
-            self.hold_admission_refusal(route.path, 503, reason)
-        except ValueError as error:
-            self.hold_admission_refusal(route.path, 400, str(error))
-        except OSError:
-            self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
+                    reason = "The server could not record the hold."
+                if route.path in CARD_SAVE_PATHS:
+                    try:
+                        fields = review_page.review_fields(body.decode('utf-8'))
+                    except ValueError:
+                        pass
+                    else:
+                        self._write_post(lambda: self.review_refusal(503, reason, error, fields, review_attempt,
+                                                                      hold_admission=True))
+                        return
+                self.hold_admission_refusal(route.path, 503, reason)
+            except ValueError as error:
+                self.hold_admission_refusal(route.path, 400, str(error))
+            except OSError:
+                self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
 
     def hold_result(self, hold_id: str) -> None:
         """Answer with the response of a released send, or say that it is still held."""

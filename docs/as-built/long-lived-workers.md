@@ -200,7 +200,7 @@ Reap uses `result_push_retry_seconds` in `detached_runs.conf` as the minimum int
 Reap also checks pending verification for workers that have no detached runs.
 The hook can submit a finished result while verification remains pending.
 Verification continues until completion or a pass or stage change.
-The `worker.py list` command shows `transcript verification` while the pass waits.
+The `worker.py list` command shows `worker DONE` while the pass waits for the worker's DONE line.
 Recovery requires an occurrence cursor before it accepts a saved DONE.
 The hook checks command exits separately from result delivery.
 A live detached run holds DONE.
@@ -541,7 +541,7 @@ The [account design](accounts.md) defines the selected workers account and its a
 Both machines resolve this selection through `role_map.py`.
 The selected account is separate from a worker's thread and role.
 Account moves preserve the thread while the native worker operation changes its home.
-Claude assignment fallback does not replace the selected Codex account.
+A move to Claude keeps the selected Codex account.
 
 ### Launchers
 
@@ -909,7 +909,7 @@ After the stop or recorder cancellation, the normal close path closes the idle p
 Restore can close the same idle pane while a stopped reply remains pending.
 A closed or stopped pane sends no DONE, so it ends the stopped reply wait for restore, `end`, and assignment.
 An unconfirmed result stops holding the pass after its alert is sent, when the open pane is idle and its transcript has no entry after the submit. The result is never sent twice; a late arrival reaches the worker once.
-`end` also closes a stopped pane whose only hold is the DONE wait of an interrupted pass; a live run still keeps it.
+`end` can close an idle or stopped pane after an interrupted pass if no live run holds it.
 Restore skips a finished result marked `already delivered` with no receipt: the transcript proved that delivery.
 The pane close keeps the staff row and native conversation.
 The close checks the current pass under the worker lock after the recorder releases its lock.
@@ -1070,8 +1070,8 @@ Detached command records retain their own process and working directory checks.
 The completion hook closes a worker pane after DONE.
 An immediate repair or phase dispatch can retain the pane.
 A canceled pass permits closure when the agent is idle and no live run holds the pane.
-An interrupted pass keeps its pane until the saved stage receipt and reply match.
-Pruning uses the same receipt and reply for results from the current pass.
+An interrupted pass permits closure under the same conditions before the matching DONE arrives.
+Pruning checks the saved receipt and reply for results from the current pass.
 A finished hook permits closure of an idle pane after pruning removes the detached run records.
 An idle worker parks when its pass waits only on live runs that name the pass.
 Parking closes the pane and keeps the pass, launch settings, and conversation.

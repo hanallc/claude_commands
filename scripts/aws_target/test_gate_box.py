@@ -552,7 +552,7 @@ subprocess.run = fail_log_put
         self.production_boot_stubs(('',), candidate_change='rename')
 
     def test_candidate_accepts_the_affected_suite_mode(self) -> None:
-        for deadline_stop in (False, True):
+        for deadline_stop in ('', 'history limit', 'request lifetime'):
             with self.subTest(deadline_stop=deadline_stop):
                 self.production_boot_stubs(('',), mode=gate.SuiteMode.TARGETED, deadline_stop=deadline_stop)
 
@@ -563,6 +563,9 @@ subprocess.run = fail_log_put
 
     def test_candidate_without_entry_point_publishes_named_refusal(self) -> None:
         self.production_boot_stubs(('',), candidate_change='missing')
+
+    def test_guest_startup_imports_the_embedded_sibling(self) -> None:
+        self.production_boot_stubs(('overlap', 'tests start'), candidate_change='startup sibling')
 
     def test_bootstrap_renders_with_mock_process_memory_mib(self) -> None:
         code = '''import inspect
@@ -581,7 +584,7 @@ with mock.patch.object(gate, 'process_memory_mib'):
         self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
 
     def production_boot_stubs(self, failures: tuple[str, ...], *, candidate_change: str = '',
-                              mode: gate.SuiteMode = gate.SuiteMode.GATE, deadline_stop: bool = False) -> None:
+                              mode: gate.SuiteMode = gate.SuiteMode.GATE, deadline_stop: str = '') -> None:
         stages = ['boot', 'tool preparation', 'tools ready', 'bwrap ready', 'tools checked',
                   'source ready', 'tests start', 'result upload']
         boot_errors = {
@@ -683,6 +686,17 @@ def run_guest(root, links, result):
     result['log_error'] = 'Older upload failed for ' + partial
     (root / 'gate.log').write_text('Older transfer log: ' + url + '\\n')
     raise subprocess.CalledProcessError(22, ['curl', url])
+''')
+                elif candidate_change == 'startup sibling':
+                    path = repo / 'scripts/aws_target/gate_box.py'
+                    _ = path.write_text(path.read_text() + '''
+import sys
+startup = sys.modules['_devtools_python_startup']
+proof = startup.runtime_test_proof
+repo = Path(__file__).resolve().parents[2]
+assert Path(proof.__file__) == repo / 'scripts/lib/python_startup/runtime_test_proof.py'
+assert not Path(proof.__file__).exists()
+assert proof.checkout_root(str(repo)) == str(repo)
 ''')
                 guest = gate_box.GUEST
                 if failure == 'overlap version start':
@@ -913,7 +927,7 @@ esac
                          'boot_error': 'https://fixture.invalid/artifacts/attempt/boot-error.json'}
                 if failure == 'paired request download':
                     links['paired'] = 'true'
-                if failure == 'transient result upload':
+                if failure == 'transient result upload' or deadline_stop == 'request lifetime':
                     # With no history limit and a near box expiry, the box life less the result margin sets the limit.
                     del links['gate_time_limit_s']
                     links['expires'] = str(int(time.time()) + 90)
@@ -1020,6 +1034,10 @@ esac
                 verdict = 'error' if expected_error else 'fail' if deadline_stop else 'pass'
                 self.assertEqual(results[-1]['verdict'], verdict,
                                  log + '\n' + str(results[-1].get('error', '')))
+                if failure == 'tests start':
+                    self.assertIn('fixture tests start failure', ledger.text(results[-1], 'error'))
+                    self.assertEqual(tuple(results[-1][key] for key in ('attempt', 'commit', 'tree')),
+                                     tuple(links[key] for key in ('attempt', 'commit', 'tree')))
                 if failure == 'source rejection upload':
                     rejection = boot_errors[failure]
                     self.assertEqual(reply.returncode, 1, log + reply.stderr)
@@ -1102,7 +1120,7 @@ esac
                 if (failure in ('', 'overlap', 'overlap timing 503', 'saved guest', 'old summary', 'transient result upload')
                         and candidate_change not in ('missing', 'old transfer')):
                     limit = float((root / 'received-limit').read_text())
-                    if failure == 'transient result upload':
+                    if 'gate_time_limit_s' not in links:
                         self.assertGreater(limit, 0)
                         self.assertLessEqual(limit, 30)
                     else:
@@ -1170,7 +1188,8 @@ esac
                     self.assertEqual(record['dirty_paths'], ['scripts/fixture/test_one.py'])
                     self.assertEqual(record['dirty_path_count'], 1)
                     if deadline_stop:
-                        self.assertIs(result.get('history_limit_stopped'), True)
+                        self.assertIs(result.get('history_limit_stopped'), deadline_stop == 'history limit')
+                        self.assertIn(f'Gate stopped at the {deadline_stop}.\n', (box / 'gate.log').read_text())
                     if image_tools:
                         self.assertEqual(ledger.mapping(result['tools'])['cargo'], 'image cargo version')
                         self.assertIn('image git clone', trace)
