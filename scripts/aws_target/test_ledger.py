@@ -1882,6 +1882,7 @@ class LedgerTests(CostFixture):
         now = midnight + 600
         self.inventory(self.start)
         self.observe(self.start, 'terminated')
+        self.costs({'daily_limit_usd': '200'})
         self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', now, self.start, midnight,
                                                            Decimal(100), Decimal(0), Decimal(0), ()))
         request = ledger.GateReservation('request', now, now + 60, Decimal(1), Decimal(0),

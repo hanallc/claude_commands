@@ -338,7 +338,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         legacy = ledger.CostLedger(self.root / "legacy")
         settings = self.root / "config" / "aws_target.conf"
         install_cost_settings(settings)
-        legacy.record_inventory(ledger.ResourceInventory(now, (), "fixture"))
+        legacy.record_inventory(ledger.ResourceInventory(now, (ledger.PricedResource("storage", Decimal(0)),), "fixture"))
         request = ledger.GateReservation("closed", now, now + 3600, Decimal(1), Decimal(0),
                                          ledger.GateRunning("i-closed"), region="us-east-2", instance_type="m7a.4xlarge")
         with legacy.transaction() as state:
