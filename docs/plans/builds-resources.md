@@ -2849,9 +2849,11 @@ Held by builds 2026-11-18 01:2x EST: about 1% of the wait. Tonight 16 Hana nexte
 
 #### As-built
 
-- A Spot quota refusal no longer cools the whole region. Zone refusals keep their `capacity_cooldown_seconds` cooldown.
+- A Spot quota refusal applies to one quota class in a region.
+- List 2623 sets a capacity pause for each machine type and zone. The pause doubles with each refusal since the last launch.
+- The pause starts at `capacity_pause.initial_seconds=30` and stops growing at `capacity_pause.maximum_seconds=1800`. A successful launch resets the streak.
 - `cloud_gate.rank_variants` counts a region as full when our live gate vCPUs plus the variant exceed the quota snapshot for the variant's class. `ledger.spot_quota_class` takes the class from the instance family: Standard, G and VT, or P.
-- A quota refusal saves `GateQuotaRefusal` with our live vCPU count and the time. `GateQuotaRefusal.is_active` is the one rule: the region ranks last until our count drops or the cooldown ends. A saved mark without a time reads as expired.
+- A quota refusal saves `GateQuotaRefusal` with our live vCPU count and the time. `GateQuotaRefusal.is_active` is the one rule: the region ranks last until our count drops or the pause ends. A saved mark without a time reads as expired.
 - `InvalidInstanceID.NotFound` closes a reserved box record. Ranking ignores expired boxes.
 - Checkpoint `a39bda2c4`; row `b763ff7f7` on main `62aca78ee`.
 
@@ -2987,7 +2989,7 @@ Held by builds 2026-11-18 01:2x EST: about 1% of the wait. Tonight 16 Hana nexte
 - `run_cost.read_placement_run_history` reads placement's launch window once and returns `PlacementRunHistory` (launch rows and run evidence). It replaces `placement_run_evidence`.
 - `cloud_gate.GateWorker.rank_variants` calls it, and its refused-zone check uses the returned rows. The copied window and evidence lines are gone. The Gate column and the break-even card use the same function. No behavior change.
 - aws was told the lines; its runner-start fix does not overlap.
-- Accepted (review): a bad `capacity_cooldown_seconds` value prints its recovery warning twice per ranking.
+- Accepted (review): a bad `capacity_pause.maximum_seconds` value prints its recovery warning twice per ranking.
 - Tests on the row in both layouts, 0 failures: 9 suites, 314 tests; types 0.
 - Checkpoint `e251ffea8`; row `15d7f8099` on the Phase 162 row `7a8fc310f`, branch `builds-resources-p163`.
 
