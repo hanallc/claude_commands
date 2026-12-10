@@ -8,7 +8,7 @@ import os
 import re
 import sys
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import InitVar, asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -49,6 +49,27 @@ class ActionClearCheck(Enum):
 
 class _RequesterMismatch(ActionStoreError):
     """The action belongs to a requester outside the supplied keys."""
+
+
+class NoActionListItem(Enum):
+    ABSENT = "The action has no List item."
+
+
+@dataclass(frozen=True)
+class ActionListItem:
+    """Identify the List item associated with an action."""
+
+    number: int
+
+    def __post_init__(self) -> None:
+        if type(self.number) is not int or self.number < 1:
+            raise ActionStoreError("Use a positive List item number.")
+
+    @classmethod
+    def from_id(cls, value: object) -> ActionListItem:
+        if not isinstance(value, str) or re.fullmatch(r"L[1-9][0-9]*", value) is None:
+            raise ActionStoreError("item: use a List item ID such as L2403.")
+        return cls(int(value[1:]))
 
 
 def actions_folder() -> Path:
@@ -119,16 +140,20 @@ class UserAction:
     withdraw_reason: str = ""
     decision: WordDecision | None = None
     tab: str = ""
+    item: ActionListItem | NoActionListItem = NoActionListItem.ABSENT
+    allow_invalid_created_at: InitVar[bool] = False
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, allow_invalid_created_at: bool) -> None:
         identifier = action_id(self.key)
         if self.key != f"action/{identifier}" or type(self.version) is not int or self.version != 1:
             raise ActionStoreError("Unsupported action key or version.")
         for name, value in cast(dict[str, object], asdict(self)).items():
-            if name not in ("version", "decision") and not isinstance(value, str):
+            if name not in ("version", "decision", "item") and not isinstance(value, str):
                 raise ActionStoreError(f"{name}: expected text.")
         if self.decision is not None and not isinstance(cast(object, self.decision), WordDecision):
             raise ActionStoreError("decision: expected a word decision.")
+        if not isinstance(cast(object, self.item), (ActionListItem, NoActionListItem)):
+            raise ActionStoreError("item: expected a List item or an action without one.")
         for name in ("title", "command", "machine", "cwd", "requested_by", "reason", "waits", "concerns", "dedupe_key"):
             if not cast(str, getattr(self, name)).strip():
                 raise ActionStoreError(f"{name}: provide a value.")
@@ -136,11 +161,20 @@ class UserAction:
             raise ActionStoreError("cwd: provide an absolute path on the target machine.")
         if self.status not in ("open", "done", "withdrawn") or self.completion not in ("manual", "automatic"):
             raise ActionStoreError("Unsupported action status or completion method.")
-        created, updated = self._time(self.created_at), self._time(self.updated_at)
-        if updated < created:
+        try:
+            created = None if self.status == "done" and self.created_at == "" else self._time(self.created_at)
+        except ValueError:
+            if not allow_invalid_created_at:
+                raise
+            created = None
+            object.__setattr__(self, "created_at", "")
+        updated = self._time(self.updated_at)
+        if created is not None and updated < created:
             raise ActionStoreError("The update time precedes the creation time.")
         if self.status == "done":
-            if self._time(self.completed_at) < created or not self.evidence.strip() or self.withdraw_reason:
+            completed = self._time(self.completed_at)
+            if ((created is not None and completed < created)
+                    or not self.evidence.strip() or self.withdraw_reason):
                 raise ActionStoreError("A done action requires a completion time and evidence.")
         elif self.completed_at or self.evidence:
             raise ActionStoreError("Only a done action can hold completion evidence.")
@@ -149,7 +183,16 @@ class UserAction:
 
     def clear_revision(self) -> str:
         """Identify the saved action that the user saw."""
-        return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
+        return hashlib.sha256(json.dumps(self.record_fields(), sort_keys=True).encode()).hexdigest()
+
+    def record_fields(self) -> dict[str, object]:
+        """Keep the saved shape of actions without a List item."""
+        fields = cast(dict[str, object], asdict(self))
+        if isinstance(self.item, ActionListItem):
+            fields["item"] = f"L{self.item.number}"
+        else:
+            del fields["item"]
+        return fields
 
     @staticmethod
     def _time(value: str) -> datetime:
@@ -159,7 +202,7 @@ class UserAction:
         return parsed
 
     @classmethod
-    def decode(cls, text: str) -> UserAction:
+    def decode(cls, text: str, *, allow_invalid_created_at: bool = False) -> UserAction:
         """Validate a stored record before it enters the action model."""
         value = cast(object, json.loads(text))
         if not isinstance(value, dict):
@@ -173,17 +216,20 @@ class UserAction:
                      "dedupe_key", "status", "created_at", "updated_at", "completed_at", "completion", "evidence",
                      "withdraw_reason", "tab"):
             item = fields.get(name, "" if name == "tab" else None)
+            if name == "created_at" and allow_invalid_created_at and not isinstance(item, str):
+                item = ""
             if not isinstance(item, str):
                 raise ActionStoreError(f"{name}: expected text.")
             text_fields[name] = item
         decision = fields.get("decision")
+        list_item = ActionListItem.from_id(fields["item"]) if "item" in fields else NoActionListItem.ABSENT
         return cls(text_fields["key"], version, text_fields["title"], text_fields["command"], text_fields["machine"],
                    text_fields["cwd"], text_fields["requested_by"], text_fields["reason"], text_fields["waits"],
                    text_fields["concerns"], text_fields["dedupe_key"], cast(ActionStatus, text_fields["status"]),
                    text_fields["created_at"], text_fields["updated_at"], text_fields["completed_at"],
                    cast(ActionCompletion, text_fields["completion"]), text_fields["evidence"],
                    text_fields["withdraw_reason"], WordDecision.decode(decision) if decision is not None else None,
-                   text_fields["tab"])
+                   text_fields["tab"], list_item, allow_invalid_created_at=allow_invalid_created_at)
 
 
 @dataclass(frozen=True)
@@ -193,7 +239,8 @@ class ActionStore:
     folder: Path = field(default_factory=actions_folder)
 
     def list(self, *, watch: Callable[[Path], None] | None = None,
-             skipped: Callable[[Path, Exception], None] | None = None) -> tuple[UserAction, ...]:
+             skipped: Callable[[Path, Exception], None] | None = None,
+             allow_invalid_created_at: bool = False) -> tuple[UserAction, ...]:
         """Read every retained action or report the damaged source."""
         if watch is not None:
             watch(self.folder)
@@ -208,7 +255,8 @@ class ActionStore:
             try:
                 if watch is not None:
                     watch(path)
-                record = UserAction.decode(path.read_text(encoding="utf-8"))
+                record = UserAction.decode(path.read_text(encoding="utf-8"),
+                                           allow_invalid_created_at=allow_invalid_created_at)
                 if path.stem != action_id(record.key):
                     raise ActionStoreError("The filename does not match the action key.")
                 records.append(record)
@@ -222,14 +270,15 @@ class ActionStore:
 
     def _write(self, record: UserAction) -> UserAction:
         path = self.folder / f"{action_id(record.key)}.json"
-        atomic_file.write_text_atomic(path, json.dumps(asdict(record), indent=2) + "\n", new_file_mode=0o600)
+        atomic_file.write_text_atomic(path, json.dumps(record.record_fields(), indent=2) + "\n", new_file_mode=0o600)
         return record
 
     def _refile_open(self, existing: UserAction, request: UserAction) -> UserAction:
         """Update the text of an open action under the store lock."""
         revised = replace(existing, title=request.title, command=request.command, machine=request.machine,
                           cwd=request.cwd, reason=request.reason, waits=request.waits, concerns=request.concerns,
-                          decision=request.decision, tab=request.tab)
+                          decision=request.decision, tab=request.tab,
+                          item=request.item if isinstance(request.item, ActionListItem) else existing.item)
         if revised == existing:
             return existing
         updated = max(datetime.now(timezone.utc),
@@ -240,13 +289,14 @@ class ActionStore:
             reason: str, waits: str, concerns: str, dedupe_key: str, key: str = "",
             completion: ActionCompletion = "manual",
             decision: WordDecision | None = None, tab: str = "",
+            item: ActionListItem | NoActionListItem = NoActionListItem.ABSENT,
             requester_aliases: frozenset[str] = _NO_REQUESTER_ALIASES) -> UserAction:
-        """Create an action or update the text of its open match."""
+        """Create an action or update its open match."""
         now = datetime.now(timezone.utc).isoformat()
         identifier = action_id(key) if key else str(uuid4())
         record = UserAction(f"action/{identifier}", 1, title, command, machine, cwd, requested_by,
                             reason, waits, concerns, dedupe_key, "open", now, now, completion=completion,
-                            decision=decision, tab=tab)
+                            decision=decision, tab=tab, item=item)
         requester_keys = requester_aliases | {requested_by}
         self.folder.mkdir(parents=True, exist_ok=True)
         with file_lock.exclusive(self.folder / ".lock"):
@@ -262,12 +312,13 @@ class ActionStore:
                     return self._refile_open(existing, record)
             return self._write(record)
 
-    def get(self, key: str) -> UserAction:
+    def get(self, key: str, *, allow_invalid_created_at: bool = False) -> UserAction:
         """Read the action with this key."""
         identity = action_id(key)
         canonical = f"action/{identity}"
         try:
-            record = UserAction.decode((self.folder / f"{identity}.json").read_text(encoding="utf-8"))
+            record = UserAction.decode((self.folder / f"{identity}.json").read_text(encoding="utf-8"),
+                                       allow_invalid_created_at=allow_invalid_created_at)
         except FileNotFoundError:
             raise ActionNotFound(f"Unknown action: {canonical}") from None
         except (OSError, ValueError, TypeError, RecursionError) as error:
@@ -298,7 +349,7 @@ class ActionStore:
             raise ActionStoreError("Provide completion evidence.")
         self.folder.mkdir(parents=True, exist_ok=True)
         with file_lock.exclusive(self.folder / ".lock"):
-            record = self.get(key)
+            record = self.get(key, allow_invalid_created_at=isinstance(clear_revision, str))
             if record.status == "done":
                 return record
             if record.status != "open":
@@ -373,6 +424,7 @@ class Arguments(argparse.Namespace):
     after_go: str = ""
     if_nothing: str = ""
     tab: str = ""
+    item: str | NoActionListItem = NoActionListItem.ABSENT
     id: str = ""
     json: bool = False
 
@@ -422,6 +474,8 @@ def main(argv: list[str], *, runner: review.ProcessRunner | None = None) -> int:
     _ = add.add_argument("--after-go", required=True)
     _ = add.add_argument("--if-nothing", required=True)
     _ = add.add_argument("--tab", default="", help="Use the tab name as the user sees it.")
+    _ = add.add_argument("--item", default=NoActionListItem.ABSENT,
+                         help="Associate a List item by ID, for example L2403.")
     _ = add.add_argument("--requested-by", required=True, help=requester_help)
     listing = commands.add_parser("list")
     _ = listing.add_argument("--json", action="store_true")
@@ -437,12 +491,13 @@ def main(argv: list[str], *, runner: review.ProcessRunner | None = None) -> int:
         if args.operation == "add":
             from scripts.console_text import check as console_text
 
+            list_item = ActionListItem.from_id(args.item) if isinstance(args.item, str) else args.item
             requester = resolve_requester(args.requested_by)
             decision, keys = _check_word_card(args, requester, store.folder, runner)
             record = store.add(title=args.title, command=args.command, machine=args.machine, cwd=args.cwd,
                                requested_by=requester.key, reason=args.reason, waits=args.waits,
                                concerns=args.concerns, dedupe_key=args.dedupe_key, requester_aliases=requester.aliases,
-                               decision=decision,
+                               decision=decision, item=list_item,
                                tab=re.sub(r"(?:^|\s+)tab$", "", args.tab.strip(), flags=re.IGNORECASE))
             for key in keys:
                 console_text.clear_refusal(key)
@@ -459,7 +514,7 @@ def main(argv: list[str], *, runner: review.ProcessRunner | None = None) -> int:
         else:
             records = store.list()
             if args.json:
-                print(json.dumps([asdict(record) for record in records]))
+                print(json.dumps([record.record_fields() for record in records]))
             else:
                 for record in records:
                     print(f"{record.key} {record.status} {record.title}")

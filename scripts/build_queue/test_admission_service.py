@@ -79,11 +79,11 @@ from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted,
     real_run_admission_sender,
 )
+from scripts.build_targets.gate_targets import PARENT_RESERVATION
 
 
 TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 100, 8192, 7, 16, 1024,
                                             final_replay_bytes=131072,
-                                            max_pending_commands=8, general_trace_share_percent=50,
                                             scope_loss_grace_seconds=5, seal_retry_count=4, shutdown_timeout_seconds=3)
 
 
@@ -162,7 +162,7 @@ class PlacementStatusTests(unittest.TestCase):
             _ = write_config_fixture(registry, "lanes.mac.hana=1\n")
             _ = adopt_assignment(fixture, original, replacement)
             self.assertEqual(fixture.server.handle_request(consume_permission("replacement", replacement, claim)),
-                             [wire.FirstAuthorization(replacement, claim)])
+                             [wire.FirstAuthorization(replacement, claim, item=records.MISSING_ITEM)])
 
     def test_hana_gpu_tests_share_the_total_lane_and_have_their_own_limit(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
@@ -258,7 +258,7 @@ class PlacementStatusTests(unittest.TestCase):
                 "host-generation-a"),))
             authorized, = fixture.connect(consume_permission("gpu-launch", first.assignment, claim)).replies()
             self.assertEqual(authorized, wire.FirstAuthorization(first.assignment, claim,
-                sidecar=str(fixture.root / f"{first.assignment.episode}.cgroup")))
+                sidecar=str(fixture.root / f"{first.assignment.episode}.cgroup"), item=records.MISSING_ITEM))
 
     def replace_waiting_placement(self, fixture: PlacementFixture) -> wire.PlacementRequest:
         from scripts.build_queue.test_place_take import mac_step, replacing, unit_request, wait_in_line
@@ -1141,7 +1141,8 @@ class PlacementStatusTests(unittest.TestCase):
             for control, reason in cases:
                 with self.subTest(control=type(control).__name__, episode=control.episode):
                     self.assertEqual(fixture.connect(control).replies(), [wire.Refused(reason)])
-            self.assertEqual(fixture.server.placement_requests.get(request.episode), request)
+            self.assertEqual(fixture.server.placement_requests.get(request.episode),
+                             replace(request, identity=replace(request.identity, item=records.MISSING_ITEM)))
 
     def test_repeated_placement_polls_share_the_pass_until_the_next_reading(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
@@ -1295,7 +1296,7 @@ class PlacementStatusTests(unittest.TestCase):
             assignment = assignment_for(fixture, request)
             claim = adopt_assignment(fixture, request, assignment)
             self.assertEqual(fixture.server.handle_request(consume_permission("consume-mac", assignment, claim)),
-                [wire.FirstAuthorization(assignment, claim)])
+                [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
             status = self.read_only_status(fixture, assignment)
             assert isinstance(status, status_wire.KnownPlacementStatus)
             self.assertEqual(status.state, placement.CurrentAssignment())
@@ -1333,7 +1334,7 @@ class PlacementStatusTests(unittest.TestCase):
             remote = assignment_for(fixture, clippy)
             claim = adopt_assignment(fixture, clippy, remote)
             self.assertEqual(fixture.server.handle_request(consume_permission("lint-start", remote, claim)),
-                             [wire.FirstAuthorization(remote, claim)])
+                             [wire.FirstAuthorization(remote, claim, item=records.MISSING_ITEM)])
             fixture.clock.advance(1)
             _ = publish_candidate(fixture, clippy)
             _ = publish_candidate(fixture, mend)
@@ -1419,7 +1420,7 @@ class PlacementStatusTests(unittest.TestCase):
                 assignment = assignment_for(fixture, request)
                 claim = adopt_assignment(fixture, request, assignment)
                 self.assertEqual(fixture.server.handle_request(consume_permission("consume-current", assignment, claim)),
-                    [wire.FirstAuthorization(assignment, claim)])
+                    [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
                 pending: Path | None = None
                 if blocker != "live holder":
                     fixture.proc.kill(wire.Owner(request.owner.pid, request.owner.start_time))
@@ -1460,7 +1461,7 @@ class PlacementStatusTests(unittest.TestCase):
             assignment = assignment_for(fixture, request)
             claim = adopt_assignment(fixture, request, assignment)
             self.assertEqual(fixture.server.handle_request(consume_permission("consume-kept", assignment, claim)),
-                [wire.FirstAuthorization(assignment, claim)])
+                [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
             kept = placement.AdoptedProviderClaim(claim, coordinator_holder(assignment), assignment.session,
                                                   assignment.destination.host, "host-generation-a")
             key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
@@ -1492,7 +1493,7 @@ class PlacementStatusTests(unittest.TestCase):
                 assignment = assignment_for(fixture, request)
                 claim = adopt_assignment(fixture, request, assignment)
                 self.assertEqual(fixture.server.handle_request(consume_permission("consume-runner", assignment, claim)),
-                    [wire.FirstAuthorization(assignment, claim)])
+                    [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
                 # The claim holder is a runner process below the owner, so the owner outlives it.
                 runner = fixture.proc.spawn()
                 holder = placement.ClaimHolderIdentity(assignment.owner.host, runner.pid, runner.start_time)
@@ -1540,7 +1541,7 @@ class PlacementStatusTests(unittest.TestCase):
                 assignment = assignment_for(fixture, request)
                 claim = adopt_assignment(fixture, request, assignment)
                 self.assertEqual(fixture.server.handle_request(consume_permission("consume-unconfirmed", assignment, claim)),
-                    [wire.FirstAuthorization(assignment, claim)])
+                    [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
                 key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
                 fixture.server.assignments[key] = replace(fixture.server.assignments[key],
                     holder=placement.ClaimHolderUnconfirmed("not consumed"))
@@ -1603,7 +1604,7 @@ class PlacementStatusTests(unittest.TestCase):
                 assignment = assignment_for(fixture, request)
                 claim = adopt_assignment(fixture, request, assignment)
                 self.assertEqual(fixture.server.handle_request(consume_permission("consume-pending", assignment, claim)),
-                    [wire.FirstAuthorization(assignment, claim)])
+                    [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
                 holder = fixture.proc.spawn(used=0)
                 key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
                 saved = fixture.server.assignments[key]
@@ -1645,7 +1646,7 @@ class PlacementStatusTests(unittest.TestCase):
                                                      assignment.destination.host, "host-generation-a")
             _ = publish_candidate(fixture, request, claims=(adopted,))
             consume = replace(consume_permission("consume-completed", assignment, claim), holder=holder)
-            self.assertEqual(fixture.server.handle_request(consume), [wire.FirstAuthorization(assignment, claim)])
+            self.assertEqual(fixture.server.handle_request(consume), [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
 
             outcome = placement.AttemptCompleted(0)
             path = placement.DispatchPathPending("adapter cleanup remains unresolved")
@@ -1754,7 +1755,7 @@ class PlacementStatusTests(unittest.TestCase):
             assignment = assignment_for(fixture, request)
             claim = adopt_assignment(fixture, request, assignment)
             self.assertEqual(fixture.server.handle_request(consume_permission("consume-declined", assignment, claim)),
-                [wire.FirstAuthorization(assignment, claim)])
+                [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
             fixture.clock.advance(1)
             _ = publish_candidate(fixture, request, claims=())
             fixture.clock.advance(1)
@@ -1793,7 +1794,7 @@ class PlacementStatusTests(unittest.TestCase):
             assignment = assignment_for(fixture, request)
             claim = adopt_assignment(fixture, request, assignment)
             self.assertEqual(fixture.server.handle_request(consume_permission("consume-expiry", assignment, claim)),
-                [wire.FirstAuthorization(assignment, claim)])
+                [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
             holder = fixture.proc.spawn(used=0)
             attempt = execution_identity.attempt_key(assignment.episode, assignment.attempt)
             fixture.server.assignments[attempt] = replace(fixture.server.assignments[attempt],
@@ -1846,7 +1847,7 @@ class PlacementStatusTests(unittest.TestCase):
             assignment = assignment_for(fixture, request)
             claim = adopt_assignment(fixture, request, assignment)
             self.assertEqual(fixture.server.handle_request(consume_permission("consume-configuration", assignment, claim)),
-                [wire.FirstAuthorization(assignment, claim)])
+                [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
             holder = fixture.proc.spawn(used=0)
             attempt = execution_identity.attempt_key(assignment.episode, assignment.attempt)
             fixture.server.assignments[attempt] = replace(fixture.server.assignments[attempt],
@@ -1926,6 +1927,55 @@ class PlacementStatusTests(unittest.TestCase):
                     self.assertNotIn(key, worker.due)
             finally:
                 release.set()
+
+    def test_a_probe_does_not_replace_a_reading_published_after_it_started(self) -> None:
+        """A slow probe answers busy after a newer reading arrived; the newer reading stays."""
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, local_candidate
+
+        class PublishedDue(dict[placement.HostEvidenceKey, float]):
+            def __init__(self, due: dict[placement.HostEvidenceKey, float], published: threading.Event) -> None:
+                super().__init__(due)
+                self.published: threading.Event = published
+
+            @override
+            def __setitem__(self, key: placement.HostEvidenceKey, value: float) -> None:
+                super().__setitem__(key, value)
+                self.published.set()
+
+        with PlacementFixture() as fixture:
+            entered, release, published, done = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+            fixture.server.background_local_evidence = True
+            calls: list[float] = []
+
+            def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+                calls.append(fixture.clock.now())
+                if len(calls) > 1:
+                    _ = done.wait(test_hang_guard.TEST_HANG_GUARD_SECS)
+                entered.set()
+                if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
+                    raise AssertionError("the test did not release the probe")
+                return placement.FreshHostEvidence(key, calls[0], "", placement.TemporaryExclusion("busy"))
+
+            fixture.server.host_probe = probe
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+            try:
+                waiting, = fixture.server.handle_request(request)
+                self.assertIsInstance(waiting, wire.PlacementWait)
+                self.assertTrue(entered.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
+                key, = fixture.server.host_readers
+                worker = fixture.server.host_readers[key].worker
+                with worker.lock:
+                    worker.due = PublishedDue(worker.due, published)
+                fixture.clock.advance(1)
+                newer = placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
+                fixture.server.publish_host_evidence(newer)
+                release.set()
+                self.assertTrue(published.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
+                self.assertEqual(worker.evidence(key), newer)
+            finally:
+                release.set()
+                done.set()
 
     def test_saved_attempt_status_is_read_only_for_current_closed_and_unknown(self) -> None:
         from scripts.build_queue import admission_wire as status_wire, placement
@@ -4768,6 +4818,31 @@ class LocalHoldPlacementTests(unittest.TestCase):
                              [placement.EvidenceNeeded("provider evidence predates the retained claim report")])
             reader.assert_called_once_with(cached.key, configuration.waiting_pass_seconds)
 
+    def test_a_waiting_step_takes_the_fixed_eligibility_of_this_pass(self) -> None:
+        # List 2602: the request keeps the places; a configuration change reaches it at the next pass.
+        from scripts.build_queue.placement_test_support import placement_request
+        from scripts.build_targets import build_targets
+
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request = placement_request(fixture)
+            candidate, = request.constraints.candidates
+            request = replace(request, constraints=replace(request.constraints,
+                candidates=(replace(candidate, eligibility=placement.FixedExclusion("repo")),)))
+            key = server._placement_evidence_key(request, candidate.destination, {})  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(key, placement.HostEvidenceKey)
+            evidence = placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
+            for current, expected in (({}, placement.FixedExclusion("repo")),
+                                      ({"mac": placement.AllowedHost()}, placement.AllowedHost())):
+                with self.subTest(current=current), \
+                     mock.patch.object(build_targets, "current_fixed_eligibility", return_value=current), \
+                     mock.patch.object(server, "_request_host_evidence", return_value=evidence), \
+                     mock.patch.object(server, "_target_retry", return_value=placement.RetryAt(0)), \
+                     mock.patch.object(server, "_lane_eligibility", return_value=placement.AllowedHost()), \
+                     mock.patch.object(server, "retained_claim_eligibility", return_value=placement.AllowedHost()):
+                    candidates, _, _ = server._candidate_eligibility(request, {}, {})  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual([item.eligibility for item in candidates], [expected])
+
     def test_a_new_reading_clears_a_retained_report_wait_before_cache_expiry(self) -> None:
         from scripts.build_queue.placement_test_support import ManualEvidenceWorker
 
@@ -5647,8 +5722,7 @@ class ReplyPublicationTests(unittest.TestCase):
             write_process(fixture.proc.path, os.getpid(), parent=owner.pid)
             request = fixture.request(need=0, owner=owner)
             grant = only_admitted(fixture.server.handle_request(request))
-            parent_reason = "the gate uses its parent reservation"
-            targets = placement.GateTargets((), (("mac-linux", parent_reason), ("aws", parent_reason)))
+            targets = placement.GateTargets((), (("mac-linux", PARENT_RESERVATION), ("aws", PARENT_RESERVATION)))
             report = status_wire.ParentGateTargets(grant.reservation, targets)
 
             def selection() -> placement.GateTargets | None:
@@ -5683,7 +5757,8 @@ class ReplyPublicationTests(unittest.TestCase):
                 run=wire.RunIdentity(owner.pid, owner.start_time),
                 constraints=replace(request.constraints, candidates=candidates),
                 identity=replace(request.identity,
-                    gate_targets=placement.GateTargets(("natedev", "mac-linux", "claude-aws"), ())))
+                    gate_targets=placement.GateTargets(("natedev", "mac-linux", "claude-aws"), (),
+                                                       caller_supplied=True)))
             granted, = fixture.connect(request).replies()
             assert isinstance(granted, wire.LocalPlacementGranted), granted
             key = fixture.server.current_assignments[request.episode]
@@ -5691,8 +5766,8 @@ class ReplyPublicationTests(unittest.TestCase):
             parent_candidates = tuple(placement.CandidateEligibility(candidate.destination, placement.AllowedHost())
                                       for candidate in candidates)
             fixture.server.assignments[key] = replace(saved, placement_candidates=parent_candidates)
-            reason = "the gate uses its parent reservation"
-            targets = placement.GateTargets(("natedev",), (("mac-linux", reason), ("aws", reason)))
+            targets = placement.GateTargets(("natedev",),
+                                           (("mac-linux", PARENT_RESERVATION), ("aws", PARENT_RESERVATION)))
 
             def row() -> records.RunningStep:
                 _ = fixture.server.run_pass()
@@ -5710,7 +5785,7 @@ class ReplyPublicationTests(unittest.TestCase):
             nested = row()
             notes = memory_feed.gate_placement_notes(nested)
             assert notes is not None
-            self.assertEqual(notes.get("because"), f"mac-linux: {reason} · aws: {reason}")
+            self.assertEqual(notes.get("because"), f"mac-linux: {PARENT_RESERVATION} · aws: {PARENT_RESERVATION}")
             self.assertEqual(notes["targets"], ["natedev"])
             self.assertEqual(nested.placement_candidates, ())
             peer.close()
@@ -6776,7 +6851,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
                 "holder": "fps", "since": "2026-11-22T22:33:19+00:00", "for": "a traced timeline",
                 "release_eta": "unknown", "keep": [{"pid": 4100, "start_time": "41000"}]}))
             write_pressure_reading(fixture.root / "pressure")
-            fixture.free(9 * GIB)
+            fixture.free(12 * GIB)
             with mock.patch.object(build_hold, "PROC_ROOT", fixture.proc.path):
                 fixture.allow_next_start()
                 kept_grant = only_admitted(fixture.server.handle_request(kept))
@@ -6808,7 +6883,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
                 "holder": "fps-run", "since": "2026-11-22T22:33:19+00:00", "for": "a traced timeline",
                 "release_eta": "unknown", "keep": []}))
             write_pressure_reading(fixture.root / "pressure")
-            fixture.free(9 * GIB)
+            fixture.free(12 * GIB)
             fixture.allow_next_start()
             _ = fixture.server.run_pass()
             self.assertIn(worker.episode, fixture.server.reservations)
@@ -6840,7 +6915,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
             with (self.subTest(host=host), mock.patch.object(store, "host_name", return_value=host),
                   AdmissionFixture() as fixture, fixture.loop_turn()):
                 _ = (fixture.root / "holders").write_text("not a folder")
-                fixture.free(9 * GIB)
+                fixture.free(12 * GIB)
                 fixture.allow_next_start()
                 _ = only_admitted(fixture.server.handle_request(fixture.request()))
 
@@ -6851,7 +6926,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
             _ = (directory / "fps").write_text(json.dumps({
                 "holder": "fps", "since": "2026-11-22T22:33:19+00:00", "for": "a traced timeline",
                 "release_eta": "unknown", "keep": []}))
-            fixture.free(9 * GIB)
+            fixture.free(12 * GIB)
             fixture.allow_next_start()
             _ = only_admitted(fixture.server.handle_request(fixture.request()))
 
@@ -6882,7 +6957,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
             fixture.hold_starts()
             self.assertIsInstance(fixture.server.handle_request(fixture.request())[0], wire.Wait)
             write_pressure_reading(fixture.root / "pressure")
-            fixture.free(9 * GIB)
+            fixture.free(12 * GIB)
             fixture.allow_next_start()
             _ = fixture.server.run_pass()
             self.assertTrue(fixture.server.reservations)
@@ -8130,7 +8205,7 @@ class PlacementRestartTests(unittest.TestCase):
                 claim = adopt_assignment(fixture, consumed, consumed_assignment)
                 consume = consume_permission("first-consumption", consumed_assignment, claim)
                 self.assertEqual(fixture.server.handle_request(consume),
-                                 [wire.FirstAuthorization(consumed_assignment, claim)])
+                                 [wire.FirstAuthorization(consumed_assignment, claim, item=records.MISSING_ITEM)])
                 positions = fixture.server.places.copy()
                 waiters = {episode: fixture.server.waiters[episode].request for episode in (local.episode, cloud.episode)}
                 fixture.restart()
@@ -8162,10 +8237,128 @@ class PlacementRestartTests(unittest.TestCase):
                 pending_claim = adopt_assignment(fixture, pending, pending_assignment)
                 self.assertEqual(fixture.server.handle_request(consume_permission(
                     "pending-consumption", pending_assignment, pending_claim)),
-                    [wire.FirstAuthorization(pending_assignment, pending_claim)])
+                    [wire.FirstAuthorization(pending_assignment, pending_claim, item=records.MISSING_ITEM)])
 
 
 class AwsGateReportingTests(unittest.TestCase):
+    def test_aws_machine_failure_keeps_placement_until_a_gate_reports_a_verdict(self) -> None:
+        from scripts.aws_target import cloud_gate, gate_dispatch, ledger
+        from scripts.build_queue import first_step
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, aws_gate_request, coordinator_holder, local_candidate, placement_request,
+            read_aws_gate_evidence, scaler_launch,
+        )
+        from scripts.lib.build_steps import GATE_MACHINE_FAILURE_STATUS
+        from scripts.production import gate as gate_runner
+
+        for replacement_target in ("natedev", "claude-aws"):
+            with (self.subTest(replacement=replacement_target), PlacementFixture() as fixture,
+                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}),
+                  mock.patch.object(service.HostEvidenceWorker, "dispatch_pending", return_value=True)):
+                request = aws_gate_request(fixture)
+                local = replacement_target == "natedev"
+                if local:
+                    request = replace(request, route=placement_request(fixture).route,
+                        constraints=replace(request.constraints,
+                                            candidates=(*request.constraints.candidates, local_candidate(fixture))))
+                _ = read_aws_gate_evidence(fixture, request)
+                initial, = fixture.server.handle_request(request)
+                assert isinstance(initial, wire.Assignment), initial
+                assignment = initial.assignment
+                assignment_path = fixture.root / "assignment.json"
+                client.write_assignment(assignment_path, initial)
+                binding, folder = scaler_launch(fixture, request, assignment)
+                holder = coordinator_holder(assignment)
+                book = ledger.CostLedger(binding.directory)
+
+                def settle_launch() -> None:
+                    book.resolve_gate(folder.name, ledger.GateTerminated(int(fixture.clock.now()), "i-ended"))
+
+                # A failed last launch can follow other boxes that used the retry limit.
+                fault = (cloud_gate.CloudMachineFailure("The machine lost its verdict") if local else
+                         cloud_gate.CloudMachineFailure("The Spot interruption retry limit is reached", "aws_closed"))
+                if not local:
+                    cloud_gate.save(folder / "outcome.json", cloud_gate.worker_declined(fault))
+                    settle_launch()
+
+                def report_execution(report: wire.ExecutionReport) -> wire.DispatchStatus:
+                    decoded = wire.parse_request(wire.encode_request(report).encode())
+                    assert isinstance(decoded, wire.ExecutionReport), decoded
+                    reply, = fixture.server.handle_request(decoded)
+                    assert isinstance(reply, wire.DispatchStatus), reply
+                    return reply
+
+                def consume_permission(consume: wire.ConsumePermission) -> wire.FirstAuthorization:
+                    reply, = fixture.server.handle_request(consume)
+                    assert isinstance(reply, wire.FirstAuthorization), reply
+                    return reply
+
+                def request_settlement(settlement: wire.SettlementRequest) -> None:
+                    self.assertEqual(settlement.assignment, assignment)
+                    self.assertEqual(fixture.server.handle_request(settlement), [wire.Ok()])
+
+                def place_again(same_request: wire.PlacementRequest) -> None:
+                    self.assertIs(same_request, request)
+                    waiting, = fixture.server.handle_request(request)
+                    assert isinstance(waiting, wire.PlacementWait), waiting
+                    self.assertEqual((waiting.episode, waiting.since), (request.episode, request.since))
+                    key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+                    if local:
+                        self.assertIsInstance(fixture.server.assignments[key].state, placement.CurrentAssignment)
+                        settle_launch()
+                        self.assertEqual(fixture.server.handle_request(wire.SettlementRequest(assignment)), [wire.Ok()])
+                    saved = fixture.server.assignments[key]
+                    self.assertEqual(saved.state, placement.ClosedAssignment(placement.AWS_GATE_MACHINE_FAILURE.reason))
+                    self.assertEqual(gate_dispatch.GateDispatchJournal(binding.journal).read().state, "launch ended")
+                    if not local:
+                        assert isinstance(saved.retry, placement.RetryAt), saved.retry
+                        fixture.clock.advance(saved.retry.deadline - fixture.clock.now() + 1)
+                    _ = read_aws_gate_evidence(fixture, request)
+                    grant, = fixture.server.handle_request(request)
+                    assert isinstance(grant, (wire.Assignment, wire.LocalPlacementGranted)), grant
+                    self.assertEqual(grant.assignment.destination.target, replacement_target)
+                    client.write_assignment(assignment_path, grant)
+
+                verdict = 1 if local else 0
+                run = gate_runner.GateRun((gate_runner.GateJobResult("fixture", "test_ok.py", verdict, 1, ""),), 1, 2)
+                statuses: list[int] = []
+
+                def run_gate() -> subprocess.CompletedProcess[str]:
+                    grant = client.read_assignment(assignment_path)
+                    placed = grant.assignment
+                    if isinstance(grant, wire.LocalPlacementGranted):
+                        self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest(
+                            "verdict", grant.grant.reservation, verdict)), [wire.Ok()])
+                        status = verdict
+                    else:
+                        if placed == assignment:
+                            dispatch = cloud_gate.AssignedCloudGate(binding, holder)
+                            outcome = fault
+                        else:
+                            next_binding, _ = scaler_launch(fixture, request, placed)
+                            dispatch = cloud_gate.AssignedCloudGate(next_binding, coordinator_holder(placed))
+                            ledger.CostLedger(next_binding.directory).resolve_gate(
+                                placed.attempt, ledger.GateTerminated(int(fixture.clock.now()), "i-replacement"))
+                            outcome = cloud_gate.CloudCompleted(run)
+                        with (mock.patch.object(cloud_gate, "begin_assigned_gate", return_value=dispatch),
+                              mock.patch.object(cloud_gate, "run", return_value=outcome)):
+                            try:
+                                result = cloud_gate.route(fixture.root, mode=gate_runner.SuiteMode.GATE, full=True,
+                                                         module_time_limit_s=10, assignment=placed)
+                            except cloud_gate.AwsGateUnavailable as error:
+                                status = error.status
+                            else:
+                                status = int(not result.passed)
+                    statuses.append(status)
+                    return subprocess.CompletedProcess(request.constraints.command, status, "", "")
+
+                with (mock.patch.object(client, "report_execution", side_effect=report_execution),
+                      mock.patch.object(client, "request_settlement", side_effect=request_settlement),
+                      mock.patch.object(client, "consume_permission", side_effect=consume_permission)):
+                    result = first_step.run_gate_with_placement(run_gate, assignment_path, request, place_again)
+                self.assertEqual(statuses, [GATE_MACHINE_FAILURE_STATUS, verdict])
+                self.assertEqual(result.returncode, verdict)
+
     @staticmethod
     def second_scaler(fixture: PlacementFixture, first: placement.PlacementCandidate
                       ) -> placement.PlacementCandidate:
@@ -8179,14 +8372,113 @@ class AwsGateReportingTests(unittest.TestCase):
 
     @staticmethod
     def gate_request(fixture: PlacementFixture, candidates: tuple[placement.PlacementCandidate, ...],
-                     exclusions: tuple[tuple[str, str], ...] = ()) -> wire.PlacementRequest:
+                     exclusions: tuple[tuple[str, str], ...] = (), *, named: bool = False) -> wire.PlacementRequest:
+        """Make a Claude gate request; a named request keeps natedev while AWS is on (List 2521)."""
         from scripts.build_queue.placement_test_support import placement_request
 
         request = placement_request(fixture)
         return replace(request, profile=replace(request.profile, step="test-affected", repo="claude_commands"),
             constraints=replace(request.constraints, candidates=candidates),
             identity=replace(request.identity, step="test-affected", job=StepJob("test-affected"),
-                gate_targets=placement.GateTargets(tuple(item.destination.target for item in candidates), exclusions)))
+                gate_targets=placement.GateTargets(tuple(item.destination.target for item in candidates), exclusions,
+                    caller_supplied=named)))
+
+    def test_a_waiting_gate_moves_to_natedev_at_the_next_pass_after_aws_turns_off(self) -> None:
+        """Dec 9 09:41 HKT: gates placed while AWS was on kept an AWS-only request after AWS was switched off.
+
+        The queue now applies AWS first (List 2521) from the live switch at each pass, so the request keeps natedev.
+        """
+        from scripts.build_queue import memory_feed
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
+        from scripts.build_targets.gate_targets import AWS_FIRST_REASON
+
+        with PlacementFixture() as fixture:
+            scaler = register_scaler(fixture)
+            fixture.free(12 * GIB)
+            local = local_candidate(fixture)
+            request = self.gate_request(fixture, (scaler, local))
+            waiting, = fixture.connect(request).replies()
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertIn(placement.CandidateEligibility(local.destination, placement.TemporaryExclusion(AWS_FIRST_REASON)),
+                          fixture.server.placement_eligibility[request.episode])
+            # nate, Dec 9 15:38: the waiting row says what the gate waits for, then why natedev does not take it.
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply), view
+            row, = view.reading.view.waiting
+            self.assertEqual(memory_feed.aws_first_lines(row)[1:],
+                             (f"{local.destination.target} take Claude gates only while AWS is off.",))
+            self.assertTrue(memory_feed.aws_first_lines(row)[0].startswith("Waits for an AWS slot"))
+
+            _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.{scaler.destination.target}=off\n")
+            _ = fixture.run_pass()
+            granted, = fixture.connect(request).replies()
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+
+    def test_a_gate_asked_before_the_live_aws_first_rule_gets_natedev_from_the_current_pass(self) -> None:
+        """Dec 9: a gate asked while AWS was on kept an AWS-only request and the old AWS-first exclusion.
+
+        The queue adds its natedev candidate, so its placement and its Because text come from the current pass.
+        """
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
+        from scripts.build_targets.gate_targets import AWS_FIRST_REASON, KEPT_AWS_FIRST_REASON
+
+        with PlacementFixture() as fixture:
+            scaler = register_scaler(fixture)
+            fixture.free(12 * GIB)
+            local = local_candidate(fixture)
+            request = self.gate_request(fixture, (scaler,), (("natedev", KEPT_AWS_FIRST_REASON),))
+            waiting, = fixture.connect(request).replies()
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertIn(placement.CandidateEligibility(local.destination, placement.TemporaryExclusion(AWS_FIRST_REASON)),
+                          fixture.server.placement_eligibility[request.episode])
+            stored = fixture.server.placement_requests[request.episode].identity.gate_targets
+            assert stored is not None
+            self.assertNotIn(KEPT_AWS_FIRST_REASON, dict(stored.exclusions).values())
+
+            _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.{scaler.destination.target}=off\n")
+            _ = fixture.run_pass()
+            granted, = fixture.connect(request).replies()
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+            self.assertEqual(granted.assignment.destination, local.destination)
+
+    def test_a_gate_asked_while_aws_is_off_goes_to_aws_at_the_next_pass_after_aws_turns_on(self) -> None:
+        """bob, Dec 9 14:55 HKT: a request keeps every configured gate target, on or off; no restart is needed."""
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, aws_gate_request, local_candidate, placement_request, read_aws_gate_evidence,
+        )
+
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            request = aws_gate_request(fixture, enabled=False)
+            request = replace(request, route=placement_request(fixture).route,
+                constraints=replace(request.constraints,
+                                    candidates=(*request.constraints.candidates, local_candidate(fixture))),
+                identity=replace(request.identity, gate_targets=placement.GateTargets(("claude-aws", "natedev"), ())))
+            fixture.hold_starts()
+            waiting, = fixture.server.handle_request(request)
+            assert isinstance(waiting, wire.PlacementWait), waiting
+
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=on\n")
+            _ = read_aws_gate_evidence(fixture, request)
+            _ = fixture.run_pass()
+            granted, = fixture.server.handle_request(request)
+            assert isinstance(granted, wire.Assignment), granted
+            self.assertEqual(granted.assignment.destination.target, "claude-aws")
+
+    def test_a_gate_asked_while_aws_was_off_before_dec_9_gets_its_aws_candidate(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
+
+        with PlacementFixture() as fixture:
+            scaler = register_scaler(fixture)
+            _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.{scaler.destination.target}=off\n")
+            fixture.hold_starts()
+            request = self.gate_request(fixture, (local_candidate(fixture),), (("aws", "off"),))
+            waiting, = fixture.connect(request).replies()
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            stored = fixture.server.placement_requests[request.episode]
+            self.assertEqual(stored.constraints.candidates[0].destination, scaler.destination)
+            assert stored.identity.gate_targets is not None
+            self.assertNotIn("aws", dict(stored.identity.gate_targets.exclusions))
 
     def test_a_local_gate_reports_aws_reopening_without_changing_its_route(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
@@ -8198,7 +8490,8 @@ class AwsGateReportingTests(unittest.TestCase):
                 key = f"enabled.{scaler.destination.target}"
                 _ = write_config_fixture(path, f"{key}=off\n")
                 fixture.hold_starts()
-                request = self.gate_request(fixture, (local_candidate(fixture),), (("aws", reason),))
+                # A caller-named local gate keeps its route; a default gate gets AWS back (see the test above).
+                request = self.gate_request(fixture, (local_candidate(fixture),), (("aws", reason),), named=True)
                 initial, = fixture.connect(request).replies()
                 assert isinstance(initial, wire.PlacementWait) and isinstance(initial.wait, wire.Wait), initial
                 self.assertEqual(initial.wait.snapshot.aws_gate_refusal, records.AwsGateOff())
@@ -8240,7 +8533,7 @@ class AwsGateReportingTests(unittest.TestCase):
             _ = only_admitted(fixture.server.handle_request(cloud))
             fixture.hold_starts()
             for _index in range(3):
-                request = self.gate_request(fixture, candidates)
+                request = self.gate_request(fixture, candidates, named=True)
                 _ = publish_candidate(fixture, request, service.CLOUD_SLOTS_FULL)
                 waiting, = fixture.connect(request).replies()
                 assert isinstance(waiting, wire.PlacementWait) and isinstance(waiting.wait, wire.Wait), waiting
@@ -8306,7 +8599,8 @@ class AwsGateReportingTests(unittest.TestCase):
             fixture.hold_starts()
             local = local_candidate(fixture)
             # The request still carries the full scaler's earlier refusal.
-            request = self.gate_request(fixture, (replace(full, eligibility=service.CLOUD_SLOTS_FULL), limited, local))
+            request = self.gate_request(fixture, (replace(full, eligibility=service.CLOUD_SLOTS_FULL), limited, local),
+                                        named=True)
             spending = placement.TemporaryExclusion("The AWS daily spending limit is full")
             _ = publish_candidate(fixture, replace(request, constraints=replace(request.constraints,
                 candidates=(limited, full, local))), spending)
@@ -8328,7 +8622,7 @@ class AwsGateReportingTests(unittest.TestCase):
             cloud = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
             _ = only_admitted(fixture.server.handle_request(cloud))
             local = local_candidate(fixture)
-            request = self.gate_request(fixture, (local, first, second))
+            request = self.gate_request(fixture, (local, first, second), named=True)
             _ = publish_candidate(fixture, request, placement.TemporaryExclusion("blocked"))
             for scaler in (first, second):
                 _ = publish_candidate(fixture, replace(request, constraints=replace(request.constraints,
@@ -8705,7 +8999,7 @@ class CloudAdmissionTests(unittest.TestCase):
             assignment = assignment_for(fixture, remote)
             claim = adopt_assignment(fixture, remote, assignment)
             self.assertEqual(fixture.server.handle_request(consume_permission("place-consume", assignment, claim)),
-                             [wire.FirstAuthorization(assignment, claim)])
+                             [wire.FirstAuthorization(assignment, claim, item=records.MISSING_ITEM)])
             _ = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
             older = replace(self.cloud_request(fixture), since=fixture.clock.now() - 30)
             newer = self.cloud_request(fixture)
@@ -9078,12 +9372,12 @@ class CloudAdmissionTests(unittest.TestCase):
             self.assertIn(waiting.episode, fixture.server.waiters)
             fixture.release(grant)
             self.assertFalse(fixture.server.reservations)
-            _ = write_config_fixture(registry, "enabled.claude-aws=on\nlanes.claude-aws.claude_commands=unlimited\n")
+            _ = write_config_fixture(registry, "enabled.claude-aws=on\nlanes.claude-aws.claude_commands=99\n")
             fixture.server.run_once(0)
             self.assertIn(waiting.episode, fixture.server.reservations)
             reading = self.reading(fixture)
             assert isinstance(reading, wire.CloudQueueRead)
-            self.assertIsNone(reading.cloud_slots)
+            self.assertEqual(reading.cloud_slots, 99)
 
     def test_dead_route_releases_the_cloud_slot_while_its_child_lives(self) -> None:
         with AdmissionFixture() as fixture:
@@ -9337,7 +9631,7 @@ class RoomAndSlotTests(unittest.TestCase):
 
     def test_older_request_keeps_the_timed_hold(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(slot_gap_seconds=10)
+            fixture.configure(next_step_gap_seconds=10)
             request = fixture.request(run=fixture.run_owner())
             raw = wire.encode_request(request)
             self.assertNotIn('"plan"', raw)
@@ -9401,7 +9695,7 @@ class RoomAndSlotTests(unittest.TestCase):
             with self.subTest(step=step), PlacementFixture() as fixture:
                 _ = (fixture.root / "build_targets.conf").write_text(
                     "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
-                    + "enabled.natedev=on\nlanes.natedev.fixture=unlimited\n"
+                    + "enabled.natedev=on\nlanes.natedev.fixture=99\n"
                     + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
                     + "enabled.hana-gpu=on\nlanes.hana-gpu.hana=1\nlanes.hana-gpu.hana.gpu_tests=1\n"
                     + "settings.hana-gpu=cloud_gate.conf\n# whole: 1..\nunreachable_wait_seconds=600\n")
@@ -9469,7 +9763,8 @@ class RoomAndSlotTests(unittest.TestCase):
                 first = only_admitted(fixture.server.handle_request(fixture.request(run=run, need=6 * GIB)))
                 fixture.release(first)
                 fixture.free(11 * GIB)
-                head = fixture.request(run=run, need=16 * GIB)
+                # 64 GiB can never fit natedev (60 GiB less the 3 GiB safety), so it starts alone (List 2671).
+                head = fixture.request(run=run, need=64 * GIB)
 
                 with mock.patch.object(gate, "CONTINUATION_MAY_PASS", bypass):
                     replies = fixture.server.handle_request(head)
@@ -9478,15 +9773,15 @@ class RoomAndSlotTests(unittest.TestCase):
                 assert isinstance(result, gate.PassResult)
                 decision = result.rows[0].decision
                 self.assertEqual(decision.room.room, 2 * GIB)
-                self.assertEqual(decision.room.need, 10 * GIB)
+                self.assertEqual(decision.room.need, 58 * GIB)
                 self.assertEqual(decision.room.basis, records.StartsAlone())
                 grant = only_admitted(replies)
-                self.assertEqual(grant.need, 16 * GIB)
+                self.assertEqual(grant.need, 64 * GIB)
                 self.assertEqual(set(fixture.server.reservations), {head.episode})
                 self.assertFalse(fixture.server.slots)
                 room = fixture.run_pass().policy.room
                 assert isinstance(room, records.MemoryRoom)
-                self.assertEqual(room.used + room.kept, 16 * GIB)
+                self.assertEqual(room.used + room.kept, 64 * GIB)
 
     def test_an_oversized_head_waits_for_another_runs_slot_to_expire(self) -> None:
         with AdmissionFixture() as fixture:
@@ -9498,7 +9793,8 @@ class RoomAndSlotTests(unittest.TestCase):
             fixture.release(other)
             other_slot = gate.between_steps(fixture.server.slots[other.reservation])
             fixture.free(11 * GIB)
-            head = fixture.request(run=run, need=16 * GIB)
+            # 64 GiB can never fit natedev (60 GiB less the 3 GiB safety), so it starts alone (List 2671).
+            head = fixture.request(run=run, need=64 * GIB)
 
             reply, = fixture.server.handle_request(head)
             self.assertIsInstance(reply, wire.Wait)
@@ -9510,7 +9806,7 @@ class RoomAndSlotTests(unittest.TestCase):
             fixture.clock.advance(lifetime.expires_at - fixture.clock.now())
             alone = fixture.run_pass()
             self.assertEqual(alone.rows[0].decision.room.basis, records.StartsAlone())
-            self.assertEqual(fixture.server.reservations[head.episode].need, 16 * GIB)
+            self.assertEqual(fixture.server.reservations[head.episode].need, 64 * GIB)
             self.assertFalse(fixture.server.slots)
 
     def test_existing_host_reading_gets_calm_pressure_without_erasing_deliberate_pressure(self) -> None:
@@ -9687,7 +9983,7 @@ class RoomAndSlotTests(unittest.TestCase):
         for step, repository in cases:
             with self.subTest(step=step, repository=repository), AdmissionFixture() as fixture:
                 _ = write_config_fixture(fixture.root / "build_targets.conf",
-                                         f"lanes.natedev.{repository}=unlimited\n")
+                                         f"lanes.natedev.{repository}=99\n")
                 folder = str(fixture.root / repository)
                 request = fixture.request(run=fixture.run_owner(), step=step, need=GIB)
                 assert isinstance(request.profile, records.StepProfile)
@@ -9719,7 +10015,7 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertEqual(cast(dict[str, object], codec.snapshot_value(slot)).get("identity"),
                              {"kind": "EndedStepFacts", "step": "nextest", "package": "hana",
                               "project": "fixture", "folder": str(fixture.root), "staff_id": "fixed-director",
-                              "caller_name": "fixture"})
+                              "caller_name": "fixture", "item": codec.snapshot_value(records.MISSING_ITEM)})
             _ = fixture.run_pass()
             saved = queue_snapshot.read_queue_snapshot(fixture.state_dir)
             assert isinstance(saved, queue_snapshot.QueueSnapshot)
@@ -9759,7 +10055,8 @@ class RoomAndSlotTests(unittest.TestCase):
 
 
     def test_a_continuation_held_behind_an_earlier_row_gives_its_claim_back(self) -> None:
-        for head_gib in (8, 16):
+        # 64 GiB can never fit natedev (60 GiB less the 3 GiB safety), so it starts alone (List 2671).
+        for head_gib in (8, 64):
             with self.subTest(head_gib=head_gib), AdmissionFixture() as fixture:
                 run = fixture.run_owner()
                 first = only_admitted(fixture.server.handle_request(fixture.request(run=run, need=6 * GIB)))
@@ -11205,7 +11502,7 @@ class ServiceTests(unittest.TestCase):
     def test_named_grant_clears_the_alert_when_a_folder_changes_repository(self) -> None:
         with AdmissionFixture() as fixture, fixture.loop_turn():
             _ = write_config_fixture(fixture.root / "build_targets.conf",
-                                     "lanes.natedev.second-repository=unlimited\n")
+                                     "lanes.natedev.second-repository=99\n")
             checkout = fixture.root / "checkout"
             checkout.mkdir()
             _ = subprocess.run(["git", "-C", str(checkout), "init", "--quiet"], check=True)
@@ -13308,7 +13605,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_aged_launch_alone_does_not_create_a_reservation(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.free(4 * GIB)
+            fixture.free(16 * GIB)
             fixture.compiler(8 * GIB)
             request = fixture.launch(since=fixture.clock.now() - 900)
             self.assertIsInstance(fixture.server.handle_request(request)[0], wire.LaunchAdmitted)
@@ -14880,7 +15177,7 @@ class CutoverServiceTests(unittest.TestCase):
 class VerifyRunSlotTests(unittest.TestCase):
 
     def configure(self, fixture: AdmissionFixture, maximum: int) -> None:
-        fixture.configure(slot_gap_seconds=60)
+        fixture.configure(next_step_gap_seconds=60)
         _ = write_config_fixture(fixture.root / "build_targets.conf", f"lanes.natedev.fixture={maximum}\n")
 
     def test_zero_lane_and_disabled_target_hold_exempt_admission(self) -> None:
@@ -15684,7 +15981,8 @@ class VerifyRunSlotTests(unittest.TestCase):
 def run_place_of(run: wire.RunIdentity, request: wire.AdmitRequest) -> wire.RunPlace:
     """The run place that a request's first step records, with the caller's session and folder."""
     return wire.RunPlace(run, request.since, request.owner,
-                         session_id=request.identity.session_id, folder=request.identity.folder)
+                         session_id=request.identity.session_id, folder=request.identity.folder,
+                         item=request.identity.item or records.MISSING_ITEM)
 
 
 class RunPlaceTests(unittest.TestCase):
@@ -15712,7 +16010,8 @@ class RunPlaceTests(unittest.TestCase):
             peer = fixture.connect(legacy)
             self.assertIsInstance(peer.replies()[0], wire.Wait)
             self.assertEqual(fixture.queue_pids(), [request.owner.pid, other.owner.pid])
-            self.assertEqual(fixture.server.waiters[request.episode].request, request)
+            self.assertEqual(fixture.server.waiters[request.episode].request,
+                             replace(request, identity=replace(request.identity, item=records.MISSING_ITEM)))
             self.assertFalse(service.read_state(fixture.state_dir).run_places)
             fixture.free(60 * GIB)
             _ = fixture.server.run_pass()
@@ -15881,7 +16180,7 @@ class RunPlaceTests(unittest.TestCase):
             self.assertTrue(saved_place.move_id)
             claim = adopt_assignment(fixture, mend, remote)
             self.assertEqual(fixture.server.handle_request(consume_permission("mend-start", remote, claim)),
-                             [wire.FirstAuthorization(remote, claim)])
+                             [wire.FirstAuthorization(remote, claim, item=records.MISSING_ITEM)])
 
             key = fixture.server.host_evidence_key(mend, remote.destination)
             evidence = fixture.provider_evidence[key]
@@ -16338,7 +16637,7 @@ assert not hasattr(place, 'repository')
         from scripts.build_queue import queue_lines
 
         with AdmissionFixture() as fixture:
-            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.project=unlimited\n")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.project=99\n")
             run = fixture.run_owner()
             first = fixture.request(run=run, since=fixture.clock.now() - 600)
             _ = fixture.finish_step(first)
@@ -17256,16 +17555,16 @@ class MemoryTraceCaptureTests(unittest.TestCase):
         with AdmissionFixture() as fixture:
             run = self.grant(fixture, repository="fixture", step="lint")
             worker = self.trace_worker(run)
-            scoped, = worker._commands  # pyright: ignore[reportPrivateUsage]
-            assert isinstance(scoped, memory_trace.TraceGrant)
+            row, = worker._rows.values()  # pyright: ignore[reportPrivateUsage]
+            scoped = row.grant
             capture = worker.capture
-            capture.process(scoped)
+            capture.start(scoped)
             with (redirect_stderr(io.StringIO()) as errors,
                   mock.patch.object(gate, "process_table", side_effect=OSError("fixture process read failed")) as read):
                 capture.sample_due(lambda _identifier: float("inf"), lambda _release: None)
                 read.assert_not_called()
                 for identifier in ("tree-one", "tree-two"):
-                    capture.process(replace(scoped, reservation_id=identifier,
+                    capture.start(replace(scoped, reservation_id=identifier,
                                            trace_sampling=wire.ProcessTreeTraceSampling()))
                 fixture.clock.advance(TRACE_POLICY.sample_seconds)
                 capture.sample_due(lambda _identifier: float("inf"), lambda _release: None)
@@ -17513,7 +17812,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                 running = published.view.reading.explanation.running
                 entry = next(entry for entry in running if entry.step.pid == run.request.owner.pid)
                 self.assertEqual(entry.promise, need_bytes)
-                for _ in range(run.store.policy.max_pending_commands + 1):
+                for _ in range(3):
                     run.reader.record_trace_reserves(published.view.reading.explanation)
 
             def later_read() -> None:
@@ -17526,78 +17825,39 @@ class MemoryTraceCaptureTests(unittest.TestCase):
             assert isinstance(trace, memory_trace.MemoryTrace)
             self.assertEqual(trace.test_start, memory_trace.TestStarted(2000, 9 * GIB))
 
-    def test_trace_worker_reports_queue_saturation(self) -> None:
+    def test_ended_row_stays_until_the_trace_thread_reads_it(self) -> None:
         with AdmissionFixture() as fixture:
-            run = self.grant(fixture, policy=replace(TRACE_POLICY, max_pending_commands=2))
-            worker = self.trace_worker(run)
-            record = fixture.server.reservations[run.request.episode]
-            shape = memory_trace.HanaTraceShape(fixture.server.host, record.repo_identity, run.request.argv,
-                                                records.RequestedTestWidth(8))
-            worker.submit(memory_trace.TraceGrant("excess", shape, service.reservation_row(record),
-                                                  fixture.clock.now(), fixture.clock.monotonic()))
-
-            def release() -> None:
-                for _ in range(3):
-                    worker.release(run.grant.reservation, fixture.clock.now(), 0)
-                command = worker._commands[-1]  # pyright: ignore[reportPrivateUsage]
-                assert isinstance(command, memory_trace.TraceRelease)
-                self.assertIsInstance(command.test_reserve, memory_trace.TestReserveUnavailable)
-
-            error_output = io.StringIO()
-            with mock.patch.object(sys, "stderr", error_output):
-                self.drive(fixture, run, 2, ((1, release),))
-            self.assertIn("command queue is full", error_output.getvalue())
-            self.assertEqual([sample.elapsed_ms for sample in self.sealed(run).compile_samples], [0])
-
-    def test_general_trace_commands_leave_capacity_for_hana(self) -> None:
-        with AdmissionFixture() as fixture:
-            run = self.grant(fixture, repository="fixture", step="lint")
-            worker = self.trace_worker(run)
-            commands = worker._commands  # pyright: ignore[reportPrivateUsage]
-            general, = commands
-            assert isinstance(general, memory_trace.TraceGrant)
-            worker.submit(replace(general, reservation_id="general-2"))
-            worker.submit(replace(general, reservation_id="general-3"))
-            worker.submit(replace(general, reservation_id="general-4"))
-            worker.release("general-2", fixture.clock.now(), 0)
-            worker.submit(replace(general, reservation_id="general-5"))
-            hana = memory_trace.HanaTraceShape("natedev", "hana", ("cargo", "nextest"), records.RequestedTestWidth(8))
-            worker.submit(replace(general, reservation_id="hana", shape=hana))
-            self.assertEqual([entry.reservation_id for entry in commands if isinstance(entry, memory_trace.TraceGrant)],
-                             [run.grant.reservation, "general-2", "hana"])
-
-    def test_general_trace_share_at_64_command_slots(self) -> None:
-        for share, expected in ((50, 16), (25, 8)):
-            with self.subTest(share=share), AdmissionFixture() as fixture:
-                policy = replace(TRACE_POLICY, max_pending_commands=64, general_trace_share_percent=share)
-                run = self.grant(fixture, repository="fixture", step="lint", policy=policy)
-                worker = self.trace_worker(run)
-                commands = worker._commands  # pyright: ignore[reportPrivateUsage]
-                general, = commands
-                assert isinstance(general, memory_trace.TraceGrant)
-                for number in range(1, 33):
-                    worker.submit(replace(general, reservation_id=f"general-{number}"))
-                self.assertEqual(len(commands), expected)
-
-    def test_full_queue_keeps_the_first_test_reserve(self) -> None:
-        with AdmissionFixture() as fixture:
-            run = self.grant(fixture, policy=replace(TRACE_POLICY, max_pending_commands=2))
+            run = self.grant(fixture)
             worker = self.trace_worker(run)
             identifier = run.grant.reservation
-            worker.submit({identifier: 9 * GIB})
+            ended_at = fixture.clock.now()
+            worker.release(identifier, ended_at, 3)
+            end = worker._rows[identifier].end  # pyright: ignore[reportPrivateUsage]
+            assert end is not None
+            self.assertEqual((end.wall, end.status), (ended_at, 3))
+            self.drive(fixture, run, 1, ())
+            self.assertNotIn(identifier, worker._rows)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(list(run.store.root.rglob(f"*{identifier}*")), [])
+
+    def test_first_test_reserve_stays(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = self.grant(fixture)
+            worker = self.trace_worker(run)
+            identifier = run.grant.reservation
+            worker.record_reserves({identifier: 9 * GIB})
 
             def later_reserve() -> None:
                 self.append(run.log, "    Starting 1 test\n")
-                worker.submit({identifier: 12 * GIB})
+                worker.record_reserves({identifier: 12 * GIB})
 
             self.drive(fixture, run, 3, ((2, later_reserve),))
             live = run.store.read_live(identifier)
             assert isinstance(live, memory_trace.MemoryTrace)
             self.assertEqual(live.test_start, memory_trace.TestStarted(2000, 9 * GIB))
 
-    def test_expired_scope_releases_its_queue_capacity(self) -> None:
+    def test_expired_scope_deletes_its_trace_row(self) -> None:
         with AdmissionFixture() as fixture:
-            policy = replace(TRACE_POLICY, max_pending_commands=2, scope_loss_grace_seconds=1)
+            policy = replace(TRACE_POLICY, scope_loss_grace_seconds=1)
             run = self.grant(fixture, policy=policy)
             record = fixture.server.reservations[run.request.episode]
             shape = memory_trace.HanaTraceShape(fixture.server.host, record.repo_identity, run.request.argv,
@@ -17610,7 +17870,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                 write_scope(run.scope, members=(run.request.owner.pid,), current=2 * GIB, anonymous=2 * GIB)
                 stamp = round(fixture.clock.now() * 1_000_000_000)
                 os.utime(run.sidecar, ns=(stamp, stamp))
-                self.trace_worker(run).submit(memory_trace.TraceGrant(
+                self.trace_worker(run).start(memory_trace.TraceGrant(
                     "replacement", shape, service.reservation_row(record), fixture.clock.now(), fixture.clock.monotonic()))
 
             self.drive(fixture, run, 5, ((2, remove_scope), (4, submit_next)))
@@ -17629,7 +17889,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                                    claim_expiry: Callable[[memory_trace.TraceRelease], memory_trace.TraceRelease | None]
                                    ) -> None:
                     if fixture.clock.monotonic() == expiry:
-                        worker.submit({run.grant.reservation: 9 * GIB})
+                        worker.record_reserves({run.grant.reservation: 9 * GIB})
                         if queued_release:
                             worker.release(run.grant.reservation, fixture.clock.now(), 0)
                     sample_due(release_time, claim_expiry)
@@ -17798,7 +18058,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                     "reserve-append-failure", run.grant.reservation, 0)), [wire.Ok()])
 
             def reserve() -> None:
-                self.trace_worker(run).submit({run.grant.reservation: 3 * GIB})
+                self.trace_worker(run).record_reserves({run.grant.reservation: 3 * GIB})
 
             with mock.patch.object(memory_trace.TraceWriter, "append", autospec=True, side_effect=append):
                 self.drive(fixture, run, 4, ((2, lambda: self.append(run.log, "    Starting 1 test\n")),
@@ -18420,7 +18680,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
         for repository, step, scoped in (("other", "nextest", True), ("hana", "check", True), ("hana", "nextest", False)):
             with self.subTest(repository=repository, step=step, scoped=scoped), AdmissionFixture() as fixture:
                 _ = write_config_fixture(fixture.root / "build_targets.conf",
-                                         f"lanes.natedev.{repository}=unlimited\n")
+                                         f"lanes.natedev.{repository}=99\n")
                 run = self.grant(fixture, repository=repository, step=step, scoped=scoped)
                 self.drive(fixture, run, 3, ())
                 files = list(run.store.root.rglob("*.jsonl"))

@@ -13,6 +13,7 @@ from typing import cast
 from scripts.alerts import switch
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.message import send_result, session_send
+from scripts.production import duty_alert, staff
 
 
 def send_message(recipient: str, sender: str, message: str) -> None:
@@ -32,8 +33,10 @@ def send_message(recipient: str, sender: str, message: str) -> None:
 def message_outcome(recipient: str, sender: str, message: str, *options: str
                     ) -> tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, str]:
     """Return the confirmed transport result and its diagnostic."""
-    result = subprocess.run(session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *options),
-                            capture_output=True, text=True, check=False)
+    urgent = options[-1:] == ("--urgent",)
+    arguments = options[:-1] if urgent else options
+    command = session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *arguments, urgent=urgent)
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
     error = (result.stderr or result.stdout).strip() or "message delivery failed"
     if result.returncode == send_result.EXIT["refused"] and not result.stdout.strip():
         # send.py refuses a usage or roster fault on stderr alone, before transport.
@@ -46,7 +49,7 @@ UNROUTED_ALERT = 42
 
 
 def notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...], *,
-           still_unrouted: Callable[[], bool], instruction: str = "") -> None:
+           still_unrouted: Callable[[], bool | staff.StaffSnapshot], instruction: str = "") -> None:
     """Try one alert without waiting for another render's lock. A switched-off alert sends nothing."""
     if not switch.allowed(UNROUTED_ALERT):
         return
@@ -57,7 +60,7 @@ def notify(root: Path, listing: str, row: dict[str, str], reason: str, candidate
 
 
 def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...],
-            still_unrouted: Callable[[], bool], instruction: str) -> None:
+            still_unrouted: Callable[[], bool | staff.StaffSnapshot], instruction: str) -> None:
     key = hashlib.sha256(json.dumps([listing, row["#"], reason]).encode()).hexdigest()
     folder = root / ".review-link-unrouted"
     folder.mkdir(parents=True, exist_ok=True)
@@ -81,7 +84,8 @@ def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidat
         last = saved.get("last_try")
         if isinstance(last, (int, float)) and now - last < pause.value:
             return
-        if not still_unrouted():
+        route = still_unrouted()
+        if route is False:
             return
         atomic_file.write_text_atomic(path, json.dumps({"last_try": now, "sent": False}) + "\n")
         message = "\n".join(("Change review routing needs attention", f"List: {listing}", f"Row: {row['#']}",
@@ -89,8 +93,8 @@ def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidat
                               "Candidates: " + ", ".join(candidates)))
         if instruction:
             message += "\n" + instruction
-        recipient = settings.origin("unrouted_alert_recipient", str)
-        if isinstance(recipient, conf.UnavailableValue):
-            raise conf.Unusable(recipient.reason)
-        send_message(recipient.value, Path(__file__).stem, message)
+        record = route if isinstance(route, staff.StaffSnapshot) else None
+        with conf.diagnostics(report=False):
+            recipient = duty_alert.configured(settings, "unrouted_alert_recipient", record)
+        send_message(recipient.address, Path(__file__).stem, recipient.message(message))
         atomic_file.write_text_atomic(path, json.dumps({"last_try": now, "sent": True}) + "\n")

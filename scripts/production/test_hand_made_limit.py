@@ -8,13 +8,14 @@ import fcntl
 import glob
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Unpack, override
+from typing import Unpack, cast, override
 import unittest
 from unittest import mock
 
@@ -529,12 +530,18 @@ class NatedevRunTests(unittest.TestCase):
     def test_in_report_mode_an_unassigned_checkout_runs_with_a_note_and_no_lock(self) -> None:
         reason = f"{self.program.repo}: no build folder. Use worktrees.py make <repo> <unit> <short-name>"
         _ = self.assigned_cargo(cargo_folder.UnassignedWorkspace(reason), enforce=False)
+        buildlog = self.root / "buildlog"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(buildlog)})))
         locks = self.recorded_locks()
         note = io.StringIO()
         with contextlib.redirect_stderr(note):
             written, result = self.run_script(("cargo", "build"), "touch ran; ! grep -qs FLOCK /proc/self/fdinfo/*")
         self.assertEqual((result, note.getvalue(), locks), (0, f"cargo: {reason}\n", []), written)
         self.assertTrue((self.program.repo / "ran").exists())
+        rows = [cast(dict[str, object], json.loads(line))
+                for path in buildlog.rglob("*.jsonl") for line in path.read_text().splitlines()]
+        self.assertEqual([(row["kind"], row["reason"]) for row in rows if row["kind"] == "folder_check"],
+                         [("folder_check", reason)])
 
     def test_in_report_mode_the_attempt_start_check_and_the_run_give_the_note_once(self) -> None:
         reason = f"{self.program.repo}: no build folder. Use worktrees.py make <repo> <unit> <short-name>"

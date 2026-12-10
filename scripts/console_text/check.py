@@ -8,11 +8,13 @@ except FileNotFoundError:
 import argparse
 import re
 import sys
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from io import StringIO
 from pathlib import Path
-from typing import Literal, TypedDict, cast, get_args
+from typing import Literal, TypedDict, cast, get_args, override
 
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.notify import review
 
 Kind = Literal["question", "reply", "change", "proposal", "investigation answer",
@@ -20,6 +22,9 @@ Kind = Literal["question", "reply", "change", "proposal", "investigation answer"
                "investigation", "efficiency", "enhancement", "task", "scheduled"]
 
 _FAST_ONLY = frozenset(("efficiency candidate", "list field"))
+
+
+type RewritePreparation = Callable[[review.ConsoleDraft], review.ConsoleDraft] | Literal["as written"]
 
 
 class _ModelOptions(TypedDict, total=False):
@@ -190,38 +195,65 @@ def clear_draft_field_refusals(draft: review.QuestionKey) -> None:
             clear_refusal(review.QuestionKey(draft.name, digest, request_key=digest, refusal_scope=draft.text))
 
 
-def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None, title: str = "",
-          caption_layout: review.CaptionLayout | None = None,
+def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
+          title: str = "", caption_layout: review.CaptionLayout | None = None,
+          prepare_rewrite: RewritePreparation = "as written", keep_title: bool = False,
           runner: review.ProcessRunner | None = None) -> review.QuestionOutcome:
-    """Check fixed rules on every call. Allow one model refusal for a stable key."""
-    failures = fast_check(text, kind)
-    heading = f"## {title}"
-    lines = text.splitlines()
-    separate_title = bool(title) and title not in lines and heading not in lines
-    if separate_title:
-        failures += fast_check(title, "list field")
+    """Check a prepared draft and suggest one verified rewrite on failure.
+
+    A filing path can supply a function that raises ValueError for a rewrite it cannot file.
+    """
+    draft = review.ConsoleDraft(text, title)
+    context = review.QuestionReview(key or review.QuestionKey(kind, ""), kind, caption_layout)
+    result = _check_draft(draft, kind, context, key, runner=runner)
+    if isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
+        return _check_rewrite(draft, kind, context, result, prepare_rewrite, keep_title=keep_title)
+    return result
+
+
+def _draft_failures(draft: review.ConsoleDraft, kind: Kind) -> tuple[review.RuleFailure, ...]:
+    failures = fast_check(draft.text, kind)
+    if draft.has_separate_title:
+        failures += fast_check(draft.title, "list field")
+    return failures
+
+
+def _model_context(context: review.QuestionReview, draft: review.ConsoleDraft) -> review.QuestionReview:
+    if not draft.title:
+        return context
+    key = replace(context.key, console_draft_digest=review.question_part_digest((draft.title, draft.text)),
+                  console_title=draft.title)
+    return replace(context, key=key)
+
+
+def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
+                 key: review.QuestionKey | None, *, runner: review.ProcessRunner | None = None
+                 ) -> review.QuestionOutcome:
+    if kind not in _FAST_ONLY and review.accept_approved_console_rewrite(context, draft):
+        if key is not None:
+            clear_refusal(key)
+        return review.QuestionAccepted(draft.text)
+    failures = _draft_failures(draft, kind)
     if failures:
-        outcome = review.QuestionReviewFailed(text, (), failures, model_refusal=False)
+        outcome = review.QuestionReviewFailed(draft.text, (), failures, model_refusal=False)
         if key is not None:
             review.save_question_review(key, outcome)
         return outcome
     if kind in _FAST_ONLY and key is None:
-        return review.QuestionAccepted(text)
+        return review.QuestionAccepted(draft.text)
     marker = _refusal_path(key) if key is not None else None
     if marker is not None and marker.is_file():
-        return review.QuestionAccepted(text)
-    draft = f"{heading}\n\n{text}" if separate_title else text
-    model_key = key or review.QuestionKey(kind, draft)
-    if title:
-        model_key = replace(model_key, console_draft_digest=review.question_part_digest((title, text)),
-                            console_title=title)
+        return review.QuestionAccepted(draft.text)
+    words = draft.full_text
+    model_key = replace(key or review.QuestionKey(kind, words), console_filing=True)
+    model = _model_context(replace(context, key=model_key), draft)
     options: _ModelOptions = {"console_kind": kind}
-    if caption_layout is not None:
-        options["caption_layout"] = caption_layout
+    if model.caption_layout is not None:
+        options["caption_layout"] = model.caption_layout
     if runner is not None:
         options["runner"] = runner
-    result = review.review_question(model_key, draft, **options)
-    model_refused = (isinstance(result, review.QuestionAwaitingFacts)
+    result = review.review_question(model.key, words, **options)
+    model_refused = (isinstance(result, review.QuestionAwaitingFacts) and not result.model_unavailable
                      or isinstance(result, review.QuestionReviewFailed) and result.model_refusal)
     if marker is not None and model_refused:
         marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -229,36 +261,166 @@ def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None, title
             with marker.open("x", encoding="utf-8"):
                 pass
         except FileExistsError:
-            return review.QuestionAccepted(text)
-    return replace(result, question=text) if separate_title else result
+            return review.QuestionAccepted(draft.text)
+    return replace(result, question=draft.text) if draft.has_separate_title else result
+
+
+type HeldDraft = review.QuestionReviewFailed | review.QuestionAwaitingFacts
+
+
+def _check_rewrite(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
+                   held: HeldDraft, prepare_rewrite: RewritePreparation, *, keep_title: bool) -> HeldDraft:
+    if kind in _FAST_ONLY or (isinstance(held, review.QuestionReviewFailed) and not held.failures):
+        return held
+    rewritten = review.rewrite_console_text(context, draft, held, keep_title=keep_title)
+    if rewritten == "no rewrite":
+        return held
+    if prepare_rewrite != "as written":
+        try:
+            rewritten = prepare_rewrite(rewritten)
+        except ValueError:
+            return held
+    if rewritten == draft or _draft_failures(rewritten, kind):
+        return held
+    if rewritten.has_separate_title != draft.has_separate_title:
+        return held
+    if not review.console_rewrite_passes(_model_context(context, rewritten), rewritten.full_text, original=draft):
+        return held
+    if not review.save_approved_console_rewrite(context, rewritten, original=draft):
+        return held
+    details = held.questions if isinstance(held, review.QuestionAwaitingFacts) else held.details
+    return review.QuestionRewriteSuggested(held.question, details, held.failures, checked_rewrite=rewritten)
+
+
+@dataclass(frozen=True)
+class ConsoleRefusal:
+    findings: str
+    rewrite_block: str
+
+    @override
+    def __str__(self) -> str:
+        return f"{self.findings}\n\n{self.rewrite_block}" if self.rewrite_block else self.findings
+
+
+def format_console_refusal(held_drafts: Sequence[HeldDraft], *, finding_hint: str = "") -> ConsoleRefusal:
+    findings: list[str] = []
+    rewrite = ""
+    for held in held_drafts:
+        findings.extend(held.questions if isinstance(held, review.QuestionAwaitingFacts) else held.details)
+        findings.extend(f"{failure.rule}: {failure.quote}" for failure in held.failures)
+        if isinstance(held, review.QuestionRewriteSuggested):
+            rewrite = held.checked_rewrite.full_text
+    message = "; ".join(findings)
+    if finding_hint:
+        message += f". {finding_hint}"
+    block = ("The Console check rewrote the draft.\n\n"
+             f"{rewrite}\n\n"
+             "Send this text again as written only if it is clear and keeps the same facts. "
+             "Otherwise, send your own corrected text.") if rewrite else ""
+    return ConsoleRefusal(message, block)
 
 
 def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.QuestionKey = "", title: str = "",
-            refusal: type[Exception] = ValueError, caption_layout: review.CaptionLayout | None = None) -> None:
+            refusal: type[Exception] = ValueError, caption_layout: review.CaptionLayout | None = None,
+            prepare_rewrite: RewritePreparation = "as written", keep_title: bool = False) -> None:
     """Refuse a failed draft. Use a sequence for separate fields that need only the fast check."""
     if isinstance(identity, str):
         key = key_for_identity(kind, identity) if identity else None
     else:
         key = identity
     drafts = (text,) if isinstance(text, str) else text
-    reasons: list[str] = []
-    for draft in drafts:
-        if not draft.strip():
+    context = review.QuestionReview(key or review.QuestionKey(kind, ""), kind, caption_layout)
+    held_drafts: list[tuple[review.ConsoleDraft, HeldDraft]] = []
+    for words in drafts:
+        if not words.strip():
             continue
-        result = check(draft, kind, key=key, title=title, caption_layout=caption_layout)
-        if reason := refusal_reason(result, kind):
-            reasons.append(reason)
-    if reasons:
-        raise refusal(" ".join(reasons))
+        draft = review.ConsoleDraft(words, title)
+        result = _check_draft(draft, kind, context, key)
+        if isinstance(result, (review.QuestionReviewFailed, review.QuestionAwaitingFacts)):
+            held_drafts.append((draft, result))
+    for index, (draft, held) in enumerate(held_drafts):
+        if held.failures or isinstance(held, review.QuestionAwaitingFacts):
+            held_drafts[index] = draft, _check_rewrite(draft, kind, context, held, prepare_rewrite,
+                                                       keep_title=keep_title)
+            break
+    message = format_console_refusal(tuple(held for _, held in held_drafts))
+    if held_drafts:
+        raise refusal(f"Revise the {kind} draft. {str(message) or 'Clarify the draft.'}")
+
+
+def require_fast(text: str, kind: Kind, *, refusal: type[Exception]) -> None:
+    """Check text without the model or the approval cache."""
+    failures = fast_check(text, kind)
+    if failures:
+        message = format_console_refusal((review.QuestionReviewFailed(text, (), failures),))
+        raise refusal(f"Revise the {kind} draft. {message}")
+
+
+def _prepare_file_rewrite(draft: review.ConsoleDraft) -> review.ConsoleDraft:
+    with StringIO(draft.text, newline=None) as reader:
+        return replace(draft, text=reader.read())
+
+
+@dataclass(frozen=True)
+class Settled:
+    """The words to save, and the reason when the reader was unavailable."""
+    words: str
+    unavailable: str | None = None
+
+
+def _saved_form_path(text: str, key: review.QuestionKey) -> Path:
+    identity = review.question_part_digest((key.name, key.text, key.request_key, text.strip()))
+    return review.state_path() / "console-saved-forms" / identity
+
+
+def saved_form(text: str, key: review.QuestionKey) -> str:
+    """Return the words that an earlier settle saved for this text, else the text (List 2495).
+
+    Every answer path maps its words through this before it looks for a repeat.
+    So a repeat with the same original words is a success with no second save.
+    """
+    try:
+        return _saved_form_path(text, key).read_text(encoding="utf-8") or text
+    except (FileNotFoundError, NotADirectoryError):
+        return text
+    except OSError as error:
+        print(f"Could not read the saved form of an answer. {error}", file=sys.stderr)
+        return text
+
+
+def settle(text: str, kind: Kind, *, key: review.QuestionKey,
+           prepare_rewrite: RewritePreparation = "as written") -> Settled:
+    """Return the words to save at the first call. Never refuse them (List 2495).
+
+    Save a rewrite when the review confirms that it preserves the original facts.
+    Otherwise, save the original words.
+    """
+    earlier = saved_form(text, key)
+    if earlier != text:
+        return Settled(earlier)
+    result = check(text, kind, key=key, prepare_rewrite=prepare_rewrite)
+    if isinstance(result, review.QuestionReviewUnavailable):
+        return Settled(text, result.reason)
+    if not isinstance(result, review.QuestionRewriteSuggested):
+        return Settled(text)
+    rewrite = result.checked_rewrite.text.replace("\r\n", "\n").strip()
+    if not rewrite:
+        return Settled(text)
+    try:
+        path = _saved_form_path(text, key)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_text_atomic(path, rewrite, new_file_mode=0o600)
+    except OSError as error:
+        print(f"Could not save the rewritten answer form. {error}", file=sys.stderr)
+    return Settled(rewrite)
 
 
 def refusal_reason(result: review.QuestionOutcome, kind: Kind) -> str:
     """Return the feedback for a refused draft."""
     if not isinstance(result, (review.QuestionReviewFailed, review.QuestionAwaitingFacts)):
         return ""
-    details = result.questions if isinstance(result, review.QuestionAwaitingFacts) else result.details
-    reasons = (*details, *(f"{failure.rule}: {failure.quote}" for failure in result.failures))
-    return f"Revise the {kind} draft. " + (" ".join(reasons) or "Clarify the draft.")
+    message = str(format_console_refusal((result,)))
+    return f"Revise the {kind} draft. " + (message or "Clarify the draft.")
 
 
 def main(arguments: Sequence[str]) -> int:
@@ -269,11 +431,12 @@ def main(arguments: Sequence[str]) -> int:
     args = parser.parse_args(arguments)
     try:
         path = cast(Path, args.file).resolve()
-        draft = path.read_text(encoding="utf-8")
+        draft = path.read_text(encoding="utf-8", newline=None)
         if not draft.strip():
             raise ValueError("The draft is empty.")
         kind = cast(Kind, args.kind)
-        require(draft, kind, identity=review.QuestionKey(kind, str(path)))
+        require(draft, kind, identity=review.QuestionKey(kind, str(path), markdown_file=True),
+                prepare_rewrite=_prepare_file_rewrite)
     except (OSError, ValueError) as error:
         print(f"Console text: {error}", file=sys.stderr)
         return 1

@@ -50,4 +50,9 @@ if ! command -v cargo-berth >/dev/null 2>&1; then
     exit 2
 fi
 
+if [ "${UNIT_BERTH_BOUND:-}" = "1" ]; then
+    script_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+    exec "$script_root/lib/py" "$script_root/hooks/pre-tool-use-berth.py"
+fi
+
 exec cargo-berth hook pre-tool-use

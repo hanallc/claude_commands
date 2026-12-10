@@ -7,13 +7,14 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,8 +32,9 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 staff, the_list, update_registration)
+from scripts.review_links import list_question_delivery
 from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_cache, studio_page
-from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, page_question,
+from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox
@@ -67,9 +69,13 @@ def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
 
 
+def complete_studio_detail(markup: str) -> str:
+    return markup if markup.endswith(list_page.STUDIO_DETAIL_END) else markup + list_page.STUDIO_DETAIL_END
+
+
 class FixtureCardFields(TypedDict):
     parked: bool
-    visibility: the_list.WaitingForAnswer | the_list.QuestionAttention
+    visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention
     replies: list_page.UnreadItemReplies
     schedule: list_page.DisplayedSchedule
     mark: list_page.TopPriorityMark
@@ -263,7 +269,7 @@ class ListPageFixture(unittest.TestCase):
         cls._firefox = None
         config = cls.browser_root / "config"
         config.mkdir()
-        _ = (config / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        _ = write_config_fixture(config / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
         _ = write_config_fixture(config / "production.conf", "# whole: 20..\nquestion_title_max_chars=100\n")
         _ = (config / "statusline.conf").write_text(
             "role.showrunner=#a379fd\nrole.unit-director=#ffaf02\n"
@@ -1436,7 +1442,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
             snapshot = review_page.build_snapshot(root)
             page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
-            card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
+            card = complete_studio_detail(snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()).encode()
         return page, card
 
     def check_linked_response_with_later_words(self, *, readable: bool) -> None:
@@ -1503,7 +1509,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
 </script>'''
         page = page.replace(b"</body>", probe.replace(b"READABLE", json.dumps(readable).encode()) + b"</body>", 1)
         self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @contextmanager
     def studio_review_server(self) -> Generator[str]:
@@ -1512,13 +1518,29 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
               started_review_server(("127.0.0.1", 0), root, initialize_review=True) as server):
+            # Request threads are daemons, and shutdown() does not wait for them. A thread that
+            # outlives the test reads the next test's state folder from the shared environment.
+            requests: list[tuple[threading.Thread, socket.socket]] = []
+            serve_request = server.process_request_thread
+
+            def tracked(request: socket.socket, client_address: tuple[str, int]) -> None:
+                requests.append((threading.current_thread(), request))
+                serve_request(request, client_address)
+
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-            worker.start()
-            try:
-                yield f"http://127.0.0.1:{server.server_port}"
-            finally:
-                server.shutdown()
-                worker.join(5)
+            with patch.object(server, "process_request_thread", tracked):
+                worker.start()
+                try:
+                    yield f"http://127.0.0.1:{server.server_port}"
+                finally:
+                    server.shutdown()
+                    worker.join(5)
+                    for thread, request in requests:
+                        # An idle keep-alive connection reads the end and stops; a running request finishes.
+                        with suppress(OSError):
+                            request.shutdown(socket.SHUT_RD)
+                        thread.join(TEST_HANG_GUARD_SECS)
+                        self.assertFalse(thread.is_alive(), f"{thread.name} still runs after the server stopped")
 
     def open_studio_review_fixture(self, origin: str, fragment: str = "") -> None:
         browser = self.chrome()
@@ -1678,6 +1700,32 @@ window.fixtureRefreshList=async()=>{
                 {'name': 'prefers-color-scheme', 'value': 'dark'},
                 {'name': 'prefers-reduced-motion', 'value': 'reduce'}]}, browser.session)
             yield item, page, status, deliveries
+
+    @contextmanager
+    def delay_change_delivery_until_report(self, rows: tuple[str, ...]) -> Generator[None]:
+        reported = {row: threading.Event() for row in rows}
+        report = serve.ReviewLinksHandler.review_failure_post
+        deliver = change_page.deliver_with_outcome
+
+        def report_then_release(handler: serve.ReviewLinksHandler, query: str) -> None:
+            report(handler, query)
+            event = reported.get(handler.headers.get('X-Fixture-Change', ''))
+            if event is not None:
+                event.set()
+
+        def deliver_after_report(message: change_page.MessageDelivery | change_page.NoMessageDelivery,
+                                 status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
+            if isinstance(message, change_page.MessageDelivery) and (event := reported.get(message.row)) is not None:
+                self.assertTrue(event.wait(TEST_HANG_GUARD_SECS), f"No save report for {message.row}.")
+            return deliver(message, status)
+
+        with (patch.object(serve.ReviewLinksHandler, 'review_failure_post', report_then_release),
+              patch.object(change_page, 'deliver_with_outcome', deliver_after_report)):
+            try:
+                yield
+            finally:
+                for event in reported.values():
+                    event.set()
 
     def check_studio_linked_changes(self, steps: str) -> None:
         self.studio_review_check(r"""
@@ -1867,7 +1915,7 @@ window.fixtureRefreshList=async()=>{
         moment = NOW - timedelta(minutes=minutes_ago)
         clock = Mock(wraps=datetime)
         clock.configure_mock(**{"now.return_value": moment})
-        with (patch.object(page_question, "datetime", clock), patch.object(the_list, "now", return_value=moment),
+        with (patch.object(question_answers, "datetime", clock), patch.object(the_list, "now", return_value=moment),
               patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
             self.assertEqual(the_list.main(["answer", item.id, "--question", question_id, "--text", words]), 0)
 
@@ -2048,12 +2096,15 @@ window.fixtureRefreshList=async()=>{
  const updated=nextPage.querySelector('[data-feedback-form]');
  if(!ASK_AVAILABLE){
   updated.querySelector('[value="question"]').remove();
-  refreshMarkup='<!doctype html>'+nextPage.documentElement.outerHTML;
+  refreshMarkup='<!doctype html>'+studioFixtureMarkup(nextPage.documentElement);
  }
  const content=document.querySelector('[data-list]');
- await new Promise(resolve=>{
+ await new Promise((resolve,reject)=>{
+  const deadline=setTimeout(()=>{
+   observer.disconnect();reject(new Error('The new Studio page did not replace the list.'));
+  },3500);
   const observer=new MutationObserver(()=>{
-   if(!content.isConnected){observer.disconnect();resolve();}
+   if(!content.isConnected){observer.disconnect();clearTimeout(deadline);resolve();}
   });
   observer.observe(content.parentElement,{childList:true});
   document.dispatchEvent(new Event('visibilitychange'));
@@ -2214,7 +2265,7 @@ window.fixtureRefreshList=async()=>{
         _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={self.root / 'avatars'}\n")
         _ = write_config_fixture(config / "console.conf", f"page.list.owner={MORTY.id}\n")
         _ = (config / "change_review.conf").write_text(
-            f"lists_directory={changes}\nreview_links_directory={self.root / 'reviews'}\n")
+            f"lists_directory={changes}\nreview_links_directory={self.root / 'reviews'}\n# whole: 1..\ngit_step_timeout_seconds=300\n")
         environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         environment.update({"CONF_DIR": str(config), "CHANGE_REVIEW_DIR": str(changes),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "STAFF_FILE": str(self.root / "staff.json"),
@@ -2698,18 +2749,18 @@ window.fixtureRefreshList=async()=>{
                                include_detail=include_detail, accepted_hold=accepted_hold, top_priority=top_priority)
 
         def send(recipient: staff.StaffId, _sender: str, message: str, *,
-                 key: str, **_options: bool) -> Literal["pending", "skipped"] | None:
+                 key: str, **_options: bool) -> change_page.DeliveryOutcome:
             if tell_after_failure and message.endswith(tell_words):
                 self.assertEqual(recipient, DWIGHT.id)
                 tells.append(message)
-                return None
+                return change_page.DeliveryConfirmed()
             self.assertTrue(message.endswith(words))
             if recipient == OWNER.id and len(posted) == 1:
-                return "pending"
+                return change_page.DeliveryUnconfirmed()
             if (recipient, key) in accepted:
-                return "skipped"
+                return change_page.DeliveryConfirmed(already_accepted=True)
             accepted.add((recipient, key))
-            return None
+            return change_page.DeliveryConfirmed()
 
         script = r"""
 (async()=>{
@@ -2954,6 +3005,10 @@ const requests=[],wordsStatusRequests=[],itemSnapshots=new Map();
 const initialCards=new Map();
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
 let closedRowsMarkup=''' + json.dumps(closed_rows) + ''' ?? undefined,closedRowReads=0;
+function studioFixtureMarkup(node){
+ node.querySelector('meta[data-studio-detail-complete]')?.remove();
+ return node.outerHTML+''' + json.dumps(complete_studio_detail('')) + ''';
+}
 window.fetch=async(path,options={})=>{
  if(options.method!=='POST'){
   const query=new URL(path,location.href).searchParams;
@@ -2968,7 +3023,7 @@ window.fetch=async(path,options={})=>{
    const item=snapshot && rowIn(snapshot,key);
    const body=(item && recordDetails(item).innerHTML) || initialCards.get(key);
    if(!body) throw new Error('Fixture detail refused');
-   return {ok:true,text:async()=>'<div data-list-card-detail>'+body+'</div>'};
+   return {ok:true,text:async()=>'<div data-list-card-detail>'+body+''' + json.dumps(complete_studio_detail('</div>')) + '''};
   }
   if(query.has('words-status')){
    wordsStatusRequests.push(query);
@@ -3021,7 +3076,7 @@ window.fetch=async(path,options={})=>{
   const page=document.documentElement.cloneNode(true);
   const view=page.querySelector('[data-record-inline-view]');
   if(view) view.replaceWith(...view.querySelector('[data-record-inline-detail]').childNodes);
-  return page.outerHTML;
+  return studioFixtureMarkup(page);
  };
  const finishRowMotion=async()=>{
   const motions=document.querySelectorAll('[data-record-motion]');
@@ -3102,21 +3157,32 @@ window.fetch=async(path,options={})=>{
 const frame=document.querySelector('iframe'),errors=[],mode='PROBE_MODE';
 const progress=new EventTarget();
 const reportProgress=()=>progress.dispatchEvent(new Event('change'));
+// Page requests that have not answered yet. A handled check can still change the card while one runs.
+let inFlight=0;
 function until(condition,message,handled){
  document.title=message;
  return new Promise((resolve,reject)=>{
   const observer=new MutationObserver(check);
+  const watch=()=>observer.observe(frame.contentDocument,{childList:true,subtree:true,attributes:true,characterData:true});
+  let deadline;
+  function finish(){
+   observer.disconnect();
+   progress.removeEventListener('change',check);
+   clearTimeout(deadline);
+  }
   function check(){
    try{
     if(handled && !handled()) return;
-    if(condition()) resolve();
-    else if(handled) reject(new Error(message));
-    else return;
-   }catch(error){reject(error);}
-   observer.disconnect();
-   progress.removeEventListener('change',check);
+    if(condition()){finish();resolve();return;}
+    // A newer check of the same words can replace the handled one. Under load its requests can take long,
+    // so fail only after 5 s with no page request in flight.
+    if(!handled) return;
+    if(inFlight){clearTimeout(deadline);deadline=null;}
+    else if(!deadline) deadline=setTimeout(()=>{finish();reject(new Error(message));},5000);
+    watch();
+   }catch(error){finish();reject(error);}
   }
-  if(!handled) observer.observe(frame.contentDocument,{childList:true,subtree:true,attributes:true,characterData:true});
+  if(!handled) watch();
   progress.addEventListener('change',check);
   check();
  });
@@ -3206,8 +3272,14 @@ function until(condition,message,handled){
    }
    return fetch(path,options);
   };
+  const tracked=async(path,options)=>{
+   inFlight++;
+   reportProgress();
+   try{return await intercept(path,options);}
+   finally{inFlight--;reportProgress();}
+  };
   function watchWords(){
-   win.fetch=intercept;
+   win.fetch=tracked;
    win.addEventListener('fixture-words-handled',event=>{
     if(event.detail.retry) finishedRetries++;
     else checkedRequests.add(event.detail.request);

@@ -82,14 +82,13 @@ def scopes() -> tuple[RunScope, ...]:
             RunScope('test-affected', 'Targeted runs', 'targeted test', ('test-affected',)),
             RunScope('both', 'Both', 'run', KINDS))
 
-# AWS had no Spot box for this type and zone at this price.
-ZONE_REFUSALS = frozenset({'InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'})
 # The region has no Spot quota room.
 QUOTA_REFUSALS = frozenset({'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded'})
 
 
 # The launch row result of a box that reached its life with no final result.
 EXPIRED_RESULT: Final = 'expired'
+SPOT_INTERRUPTED_RESULT: Final = 'spot-interrupted'
 
 
 @dataclass(frozen=True)
@@ -259,19 +258,34 @@ def box_hours(book: ledger.CostLedger, start: datetime, end: datetime, home: str
     return _box_hours(book.read_snapshot(), start, end, home, builder)
 
 
+def counted_gate_running_interval(reservation: ledger.GateReservation) -> tuple[int, int] | None:
+    """Select the interval to compare with the settled bill."""
+    if not isinstance(reservation.state, ledger.GateTerminated):
+        return None
+    end = reservation.termination_observed_at
+    if end is None:
+        # Older records contain only the interval used to price the gate.
+        return reservation.at, reservation.state.at
+    start = reservation.running_started_at
+    if start is None:
+        start = reservation.guest_boot_at
+    return (start, end) if start is not None else None
+
+
 def _box_hours(snapshot: ledger.LedgerEvidence, start: datetime, end: datetime, home: str,
                builder: str) -> dict[DayKey, Decimal]:
     """The recorded box hours of each type, region and UTC day in [start, end).
 
-    A gate counts from its reservation to its confirmed end; open and absent gates do not count.
-    The builder box of type builder in the home region counts from each running observation to the next other state."""
+    Count each closed gate's running interval.
+    Count the builder from each running observation to the next other state."""
     hours: dict[DayKey, Decimal] = defaultdict(Decimal)
     def add(size: str, region: str, left: int, right: int) -> None:
         for day, duration in _utc_day_hours(left, right, start, end):
             hours[size, region, day] += duration
     for reservation in snapshot.gate_reservations:
-        if isinstance(reservation.state, ledger.GateTerminated) and reservation.instance_type:
-            add(reservation.instance_type, reservation.region or home, reservation.at, reservation.state.at)
+        interval = counted_gate_running_interval(reservation)
+        if interval is not None and reservation.instance_type:
+            add(reservation.instance_type, reservation.region or home, *interval)
     # A builder day bills Spot hours of the builder type, so its running time is box time too.
     running: int | None = None
     for observation in sorted(snapshot.observations, key=lambda row: row.at):
@@ -501,9 +515,16 @@ def current_zone_prices(directory: Path, now: float, max_age: int) -> dict[tuple
 
 
 @dataclass(frozen=True)
+class CapacityPause:
+    seconds: int
+    ends_at: float
+
+
+@dataclass(frozen=True)
 class PlacementRunHistory:
-    """Zone cooldowns and run evidence for placement."""
-    cooling_zones: frozenset[tuple[str, str, str]]
+    """Active pauses and run evidence for placement."""
+    capacity_pauses: Mapping[ledger.GateCapacityPair, CapacityPause]
+    interrupted_zones: frozenset[tuple[str, str]]
     run_history: GateRunHistory
 
 
@@ -534,27 +555,40 @@ def finished_runs_by_type(history: GateRunHistory, mode: str) -> Counter[str]:
     return Counter(run.instance_type for run in history.report.runs if run.mode == mode)
 
 
+def _capacity_pauses(journal: ledger.GateLaunchHistory, now: float, first: int, maximum: int
+                     ) -> dict[ledger.GateCapacityPair, CapacityPause]:
+    """Find active pauses without scanning older refusals."""
+    first = min(first, maximum)
+    max_doublings = ((maximum - 1) // first).bit_length()
+    pauses: dict[ledger.GateCapacityPair, CapacityPause] = {}
+    for pair, latest, count in journal.capacity_refusal_streaks(now - maximum, now, max_doublings + 1):
+        seconds = min(maximum, first << (count - 1))
+        ends_at = latest + seconds
+        if now < ends_at:
+            pauses[pair] = CapacityPause(seconds, ends_at)
+    return pauses
+
+
 def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: float, values: conf.ConfigRead,
                                policy: conf.ConfigRead, home: str) -> PlacementRunHistory:
     """Select recent rows and match their outcomes to launches from any time."""
-    cooldown_start = now - values.whole('capacity_cooldown_seconds')
     end = datetime.fromtimestamp(now, UTC)
     start = end - timedelta(days=policy.whole('run_cost_days'))
     journal = ledger.GateSpendingReader(source).read_launch_history() if isinstance(source, Path) else source
-    rows = journal.window(min(cooldown_start, start.timestamp()), max(now, end.timestamp()))
     span = journal.span(start.timestamp(), end.timestamp())
     saved = _run_history_cache.last
     if saved is not None and saved.journal is journal and saved.span == span and saved.home == home:
         history = saved.history
     else:
+        rows = journal.window(start.timestamp(), end.timestamp())
         history = _gate_history(rows, journal.launches, start, end, home)
         _run_history_cache.last = _RunHistoryRead(journal, span, home, history)
-    zones = frozenset(
-        (str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', '')))
-        for at, row in rows if cooldown_start <= at <= now
-        and row.get('result') == 'refused' and row.get('error_code') in ZONE_REFUSALS
-    )
-    return PlacementRunHistory(zones, history)
+    maximum = values.whole('capacity_pause.maximum_seconds')
+    pauses = _capacity_pauses(journal, now, values.whole('capacity_pause.initial_seconds'), maximum)
+    interrupted = frozenset((str(row.get('region', '')), str(row.get('availability_zone', '')))
+                            for _, row in journal.time_window(now - maximum, now)
+                            if row.get('result') == SPOT_INTERRUPTED_RESULT)
+    return PlacementRunHistory(pauses, interrupted, history)
 
 
 def deployed_gate_prices(
@@ -728,7 +762,7 @@ def _gate_history(rows: Iterable[tuple[float, Mapping[str, object]]],
                 by_region[outcome_key].append(box)
                 by_type[str(size), mode].append(box)
                 by_mode[mode].append(box)
-        elif result == 'refused' and row.get('error_code') in ZONE_REFUSALS | QUOTA_REFUSALS:
+        elif result == 'refused' and row.get('error_code') in ledger.GATE_ZONE_REFUSALS | QUOTA_REFUSALS:
             refused[key] += 1
     waits: list[Decimal] = []
     for events in attempts.values():

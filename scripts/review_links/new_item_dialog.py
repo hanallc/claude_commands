@@ -9,12 +9,13 @@ import json
 import re
 import sys
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import Enum, StrEnum
 from io import BytesIO
 from typing import Literal, cast
+from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
 from scripts.lib import conf
@@ -969,6 +970,21 @@ def read_submission(value: object) -> ReviewSubmission:
     data = read_evidence(row["page_state_data"]) if row.get("page_state_data") is not None else None
     if data is not None and not isinstance(data, PageDataEvidence):
         raise SubmissionError("Invalid page data in Review submission.")
+    revision = read_reply_wait_revision(row)
+    page_state: BugPageState | NoBugPageState = NoBugPageState()
+    if row.get("page_state") is not None:
+        url_chars = conf.read("review_links").whole_upper_bound("new_item.max_page_url_chars")
+        page_state = read_bug_page_state(row["page_state"], url_chars) or NoBugPageState()
+    return ReviewSubmission(
+        read_request_id(row.get("request_id")), _text(row.get("request_digest"), "Request digest", 64),
+        read_evidence(row.get("evidence")), images, page_state, data,
+        capture_intent=_read_capture_intent(row["capture_intent"]) if "capture_intent" in row else NoDeferredCapture.ABSENT,
+        reply_wait_revision=revision,
+        image_digests=tuple(image_digests),
+        notice=_read_notice(row.get("notice")), assignment=_read_assignment(row.get("assignee_id")))
+
+
+def read_reply_wait_revision(row: Mapping[str, object]) -> reply_proofs.ReplyWaitRevision:
     revision = row.get("reply_wait_revision", reply_proofs.INITIAL_REPLY_WAIT)
     if not isinstance(revision, str):
         raise SubmissionError("Invalid reply wait revision.")
@@ -978,17 +994,15 @@ def read_submission(value: object) -> ReviewSubmission:
                 raise ValueError
         except ValueError:
             raise SubmissionError("Invalid reply wait revision.") from None
-    page_state: BugPageState | NoBugPageState = NoBugPageState()
-    if row.get("page_state") is not None:
-        url_chars = conf.read("review_links").whole_upper_bound("new_item.max_page_url_chars")
-        page_state = read_bug_page_state(row["page_state"], url_chars) or NoBugPageState()
-    return ReviewSubmission(
-        read_request_id(row.get("request_id")), _text(row.get("request_digest"), "Request digest", 64),
-        read_evidence(row.get("evidence")), images, page_state, data,
-        capture_intent=_read_capture_intent(row["capture_intent"]) if "capture_intent" in row else NoDeferredCapture.ABSENT,
-        reply_wait_revision=reply_proofs.ReplyWaitRevision(revision),
-        image_digests=tuple(image_digests),
-        notice=_read_notice(row.get("notice")), assignment=_read_assignment(row.get("assignee_id")))
+    return reply_proofs.ReplyWaitRevision(revision)
+
+
+def saved_submission_proof_identity(value: str, number: str) -> reply_proofs.SubmissionIdentity | None:
+    """Find the proof path without reading the saved submission evidence."""
+    if not value:
+        return None
+    row = _mapping(cast(object, json.loads(value)), "Review submission")
+    return reply_proofs.SubmissionIdentity(number, read_request_id(row.get("request_id")), read_reply_wait_revision(row))
 
 
 def decode_submission(value: str) -> SubmissionOrigin:
@@ -1039,12 +1053,14 @@ MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item o
 NO_MOCKUP = "No mockup."
 
 
-def request_words(request: NewItemRequest, maximum: int) -> str:
+def request_words(request: NewItemRequest, maximum: int, *, nate_requested: bool = True) -> str:
     """Check the words, then add the Enhancement prefix and the mockup choice of a Bug or Enhancement."""
     words = read_words(request.words, "Your words", maximum, kind=request.kind)
     if request.kind != SubmissionKind.BUG and request.kind != "enhancement":
         return words
-    return f"{words.rstrip()}\n\n{MOCKUP_FIRST if request.mockup_first else NO_MOCKUP}"
+    if not request.mockup_first:
+        return f"{words.rstrip()}\n\n{NO_MOCKUP}"
+    return f"{words.rstrip()}\n\n{MOCKUP_FIRST}" if nate_requested else words
 
 
 def optional_feedback(words: str) -> str:
@@ -1118,21 +1134,47 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
 
 
 KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
-         (SubmissionKind.QUESTION, "Question", "circle-help"),
-         (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
-         (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
          ("enhancement", "Enhancement", "sparkles"),
-         ("task", "Task", "list-checks"),
-         (SCHEDULED_KIND, "Scheduled", "clock-alert"))
+         (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
+         (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
+         (SubmissionKind.QUESTION, "Question", "circle-help"),
+         (SCHEDULED_KIND, "Scheduled", "clock-alert"),
+         ("task", "Task", "list-checks"))
+
+
+NEW_ITEM_PATH = '/console/review/new-item'
+STUDIO_NEW_ITEM_PATH = '/console/studio/new-item'
+STUDIO_CARD_PATH = '/console/studio/card'
+CONSOLE_PLACE_PREFIX = 'at.'
+
+
+def console_place_query(identity: str, place: str) -> str:
+    return "?" + urlencode({"page": identity, CONSOLE_PLACE_PREFIX + identity: place})
+
+
+def console_place_url(identity: str, place: str) -> str:
+    return "/console/" + console_place_query(identity, place)
 
 
 def render() -> str:
+    return render_dialog(NEW_ITEM_PATH)
+
+
+def render_studio() -> str:
+    return render_dialog(STUDIO_NEW_ITEM_PATH)
+
+
+def render_unavailable_page() -> str:
+    return render_dialog(NEW_ITEM_PATH, studio_endpoint=STUDIO_NEW_ITEM_PATH)
+
+
+def render_dialog(endpoint: str, *, studio_endpoint: str = "") -> str:
     """Render the dialog for the page owner and Builds row buttons."""
     settings = read_new_item_limits()
     chips = "".join(
-        f'<label class="new-item-chip" data-kind="{kind}"><input type="radio" name="kind" value="{kind}">'
-        + f'<span data-button-face>{page_frame.icon_svg(icon)}'
-        + f'<span data-kind-label>{label}</span></span></label>'
+        f'<label class="new-item-chip" data-kind="{kind}" title="{label}">'
+        + f'<input type="radio" name="kind" value="{kind}" aria-label="{label}">'
+        + f'<span data-button-face>{page_frame.icon_svg(icon)}</span></label>'
         for kind, label, icon in KINDS)
     limits = json.dumps({"types": list(IMAGE_FORMATS), "images": settings.images,
                          "imageBytes": settings.image_bytes, "captureBytes": settings.capture.compressed_bytes,
@@ -1225,8 +1267,11 @@ def render() -> str:
 '''
     dialog = page_frame.console_dialog('review-new-item', 'new-item-title', 'New item', body,
                                        footer=footer, form=True, body_class='new-item-body')
+    script = (SCRIPT.replace("__LIMITS__", limits).replace("__NEW_ITEM_ENDPOINT__", json.dumps(endpoint))
+              .replace("__STUDIO_ENDPOINT__", json.dumps(studio_endpoint or endpoint))
+              .replace("__STUDIO_PLACE__", json.dumps(console_place_url("studio", ""))))
     return (f'<style>{STYLE}{PASTE_IMAGE_PREVIEW_STYLE}{PAGE_STATE_STYLE}</style>{dialog}'
-            f'<script>{page_frame.HELD_SEND_SCRIPT}{SCRIPT.replace("__LIMITS__", limits)}</script>')
+            f'<script>{page_frame.HELD_SEND_SCRIPT}{script}</script>')
 
 
 _ROUTE_ARROW = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
@@ -1263,6 +1308,7 @@ PASTE_IMAGE_PREVIEW_STYLE = '''
 STYLE = '''
 /* Keep the page at the same scroll position when a save adds a row. */
 :root[data-new-item-open] { overflow-anchor: none; }
+:is(#review-new-item,[data-new-item-draft]) { --console-dialog-width-limit: 700px; }
 :is(#review-new-item,[data-new-item-draft]) button:where(:not([data-close], .paste-image-remove)) { margin: 0; min-height: 0; font: inherit; cursor: pointer; }
 :is(#review-new-item,[data-new-item-draft]) button:disabled { opacity: .55; cursor: default; }
 :is(#review-new-item,[data-new-item-draft]) button:where(:not(.paste-image-remove)):focus-visible,
@@ -1286,6 +1332,13 @@ STYLE = '''
  display: flex; align-items: center; gap: 7px; padding: 7px 14px; border-radius: 999px;
  border: 1px solid var(--line, #34332f); color: var(--ink-2, #c3c2b7);
  font-size: 14px; overflow-wrap: anywhere; cursor: pointer;
+}
+:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind] > span { min-height: 36px; }
+:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind]:has(input:focus-visible)::after {
+ content: attr(title) / ""; position: absolute; z-index: 1; inset-block-start: calc(100% + 3px);
+ inset-inline-start: 50%; transform: translateX(-50%); pointer-events: none;
+ padding: 6px 10px; border: 1px solid #a0a0a0; white-space: nowrap;
+ background: light-dark(#fff, #000); color: light-dark(#000, #fff); font: 13px/19px system-ui, sans-serif;
 }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip input:checked + span,
 :is(#review-new-item,[data-new-item-draft]) button[type="submit"] {
@@ -1474,7 +1527,8 @@ STYLE = '''
 
 
 SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
- const endpoint = '/console/review/new-item';
+ const endpoint = __NEW_ITEM_ENDPOINT__;
+ const studioEndpoint = __STUDIO_ENDPOINT__;
  const limits = __LIMITS__;
  const original = document.querySelector('#review-new-item');
  const template = original.cloneNode(true);
@@ -1589,6 +1643,7 @@ function bindDraft(dialog, fresh = false) {
  let launcher, opening, token, recipients, images = [], sending = false;
  let draftId, keepDraft = false, ownerPage = '', launcherPage = '', rowRecipientPage = '';
  const isListPage = (page = ownerPage) => page === 'studio' || page === 'list';
+ const newItemEndpoint = (page = ownerPage) => isListPage(page) ? studioEndpoint : endpoint;
  // Null means the user must choose again. An empty string means the page has no default.
  let selectedRecipient = '';
  let pageOwner = '';
@@ -1960,7 +2015,8 @@ function bindDraft(dialog, fresh = false) {
  }
 
  async function loadOptions(signal, page = rowRecipientPage || ownerPage) {
-  const path = page ? endpoint + '?' + new URLSearchParams({page}) : endpoint;
+  const route = newItemEndpoint();
+  const path = page ? route + '?' + new URLSearchParams({page}) : route;
   const response = await fetch(path, {cache: 'no-store', signal, headers: {'X-New-Item-Route': 'producer'}});
   const data = await responseData(response, 'Could not load recipients.');
   if (!Array.isArray(data.recipients) || typeof data.token !== 'string' || (!data.token && !data.send_disabled)) {
@@ -1972,7 +2028,7 @@ function bindDraft(dialog, fresh = false) {
  async function draftIsFiled(id, signal) {
   if (!id) return false;
   try {
-   const path = endpoint + '?' + new URLSearchParams({request_id: id});
+   const path = newItemEndpoint() + '?' + new URLSearchParams({request_id: id});
    const deadline = AbortSignal.timeout(limits.requestTimeoutSeconds * 1000);
    const response = await fetch(path, {cache: 'no-store', signal: AbortSignal.any([signal, deadline]),
                                        headers: {'X-New-Item-Route': 'producer'}});
@@ -2009,19 +2065,47 @@ function bindDraft(dialog, fresh = false) {
   updateSend();
  }
 
- function listFilingReceipt({list_number: number, list_owner: owner, list_producer: producer}) {
+ function studioReceiptUrl(item) {
+  return typeof item?.list_url === 'string' &&
+   item.list_url.startsWith(''' + json.dumps(page_frame.STUDIO_PAGE_PATH + "#") + r''')
+   ? __STUDIO_PLACE__ + encodeURIComponent(item.list_url) : '';
+ }
+
+ function listFilingReceipt(item) {
+  const {list_number: number, list_owner: owner, list_producer: producer} = item;
   if (!Number.isInteger(number) || number < 1) return '';
-  const item = 'List item ' + number + '.';
-  return typeof owner === 'string' && typeof producer === 'string'
-   ? item + ' Owner ' + owner + '. Producer ' + producer + '.' : item;
+  const label = 'List item ' + number + '.';
+  const url = studioReceiptUrl(item);
+  const message = typeof owner === 'string' && typeof producer === 'string'
+   ? label + ' Owner ' + owner + '. Producer ' + producer + '.' : label;
+  if (url) {
+   let host = document;
+   try { host = window.top.document; } catch (_) {}
+   const earlier = new Set(host.querySelectorAll('[data-report-receipt]'));
+   // The send handler writes the toast before the microtask runs.
+   queueMicrotask(() => {
+    const toast = [...host.querySelectorAll('[data-report-receipt]')].find(entry =>
+     !earlier.has(entry) && entry.querySelector('span')?.textContent.endsWith(message));
+    const text = toast?.querySelector('span');
+    const start = text?.textContent.indexOf(message) ?? -1;
+    if (start < 0) return;
+    const link = host.createElement('a');
+    link.href = url;
+    link.target = '_top';
+    link.textContent = label;
+    text.replaceChildren(text.textContent.slice(0, start), link, text.textContent.slice(start + label.length));
+   });
+  }
+  return message;
  }
 
  async function post(payload, {keepalive = false, hold = false, receiver, signal, holdRequestId} = {}) {
   const options = {method: 'POST', headers: {'Content-Type': 'application/json'},
                    body: JSON.stringify(payload), keepalive, signal};
-  const response = await (hold ? heldFetch(endpoint, {...options, holdRequestId, filedReceipt: listFilingReceipt,
+  const route = newItemEndpoint();
+  const response = await (hold ? heldFetch(route, {...options, holdRequestId, filedReceipt: listFilingReceipt,
                                            requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver)
-                               : fetch(endpoint, options));
+                               : fetch(route, options));
   return responseData(response, 'Could not send this item.');
  }
 
@@ -2352,7 +2436,7 @@ function bindDraft(dialog, fresh = false) {
   const signal = session.controller.signal;
   void captureKey.then(async key => {
    if (!key) return null;
-   const path = endpoint + '?' + new URLSearchParams({capture_key: key});
+   const path = newItemEndpoint(session.page) + '?' + new URLSearchParams({capture_key: key});
    const getPreview = () => fetch(path, {cache: 'no-store',
     headers: {'X-Review-Token': session.token}, signal});
    let refreshToken = true;
@@ -2668,6 +2752,15 @@ function bindDraft(dialog, fresh = false) {
       ...(item.readback || []), item.notice_warning].filter(Boolean).join('\n')
    : missingListRow ? 'Saved ' + item.id + ' in Review. No List row was filed.'
    : saved ? ['Saved ' + item.id + '.', item.attachment_warning].filter(Boolean).join('\n') : '';
+  const url = studioReceiptUrl(item);
+  if (url) {
+   const text = confirmation.textContent;
+   const end = text.indexOf('.');
+   const link = node('a', text.slice(0, end + 1));
+   link.href = url;
+   link.target = '_top';
+   confirmation.replaceChildren(link, text.slice(end + 1));
+  }
   confirmation.hidden = savedControls.hidden = !saved;
   body.hidden = saved && !scheduled;
   sendControls.hidden = saved;

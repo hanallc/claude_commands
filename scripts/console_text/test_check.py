@@ -1,5 +1,6 @@
 """Check the filing patterns and the shared model review."""
 from contextlib import redirect_stderr
+from dataclasses import replace
 from io import StringIO
 import os
 from pathlib import Path
@@ -10,7 +11,9 @@ import unittest
 from unittest.mock import patch
 
 from scripts.console_text import check
+from scripts.console_text.test_support import rewriting_reader, unavailable_console_rewrite
 from scripts.notify import review
+from scripts.notify.user_action import NoActionRequired
 
 
 class ConsoleTextCheckTests(unittest.TestCase):
@@ -18,6 +21,7 @@ class ConsoleTextCheckTests(unittest.TestCase):
     def setUp(self) -> None:
         folder = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, {"NOTIFY_STATE_DIR": folder}))
+        self.enterContext(unavailable_console_rewrite())
 
     def test_model_refuses_once_and_a_save_clears_the_refusal(self) -> None:
         key = check.draft_key("test-reply", "4")
@@ -51,6 +55,42 @@ class ConsoleTextCheckTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "omit-file-path"):
                     check.require("Read /tmp/proof.", "reply", identity=key)
             check.require("The display check passed.", "reply", identity=key)
+            reader.assert_called_once()
+
+    def test_settle_saves_the_simple_form_and_never_refuses(self) -> None:
+        """List 2495: an answer saves at the first call; a failed answer saves in its simple form."""
+        key = check.draft_key("test-reply", "2495")
+        simple = "The display check passed."
+        with TemporaryDirectory() as folder, patch.object(review, "state_path", return_value=Path(folder)):
+            with rewriting_reader(simple) as seen:
+                self.assertEqual(check.settle("The check passed.", "reply", key=key), check.Settled(simple))
+                # The rewrite is checked once as a reply; a repeat reads the saved form with no reader call.
+                self.assertEqual(seen, ["The check passed.", simple])
+                self.assertEqual(check.settle("The check passed.", "reply", key=key), check.Settled(simple))
+                self.assertEqual(len(seen), 2)
+                self.assertEqual(check.saved_form("The check passed.", key), simple)
+                self.assertEqual(check.settle("Read /tmp/proof.", "reply", key=check.draft_key("test-reply", "2496")),
+                                 check.Settled(simple))
+        refused = review.QuestionAwaitingFacts("x", ("Name the check.",))
+        with patch.object(review, "review_question", return_value=refused):
+            words = "The check passed again."
+            self.assertEqual(check.settle(words, "reply", key=check.draft_key("test-reply", "2497")),
+                             check.Settled(words))
+        outage = review.QuestionReviewUnavailable("x", "timeout")
+        with patch.object(review, "review_question", return_value=outage):
+            self.assertEqual(check.settle("The run passed.", "reply", key=check.draft_key("test-reply", "2498")),
+                             check.Settled("The run passed.", "timeout"))
+
+    def test_settle_keeps_the_answer_when_the_first_review_gives_no_findings(self) -> None:
+        original = "Keep the current display."
+        draft = review.Draft("test-reply", "0", "", NoActionRequired(), original, False)
+        rewrite = replace(draft, body="Replace the current display.")
+        responses = [review.Failed(draft, ["The reviewer returned invalid verdict fields."]),
+                     review.Rewritten(rewrite, []), review.Approved(rewrite)]
+        key = check.draft_key("test-reply", "invalid-verdict")
+        with patch.object(review, "_review", side_effect=responses) as reader:
+            self.assertEqual(check.settle(original, "reply", key=key), check.Settled(original))
+            self.assertEqual(check.saved_form(original, key), original)
             reader.assert_called_once()
 
     def test_reviewer_outage_leaves_the_one_refusal_available(self) -> None:
@@ -159,7 +199,7 @@ class ConsoleTextCheckTests(unittest.TestCase):
             errors = StringIO()
             title = "Show the new layout"
             with (redirect_stderr(errors), patch.object(review, "review_question") as reader,
-                  patch.object(review, "state_path", return_value=Path(folder))):
+                  patch.object(review, "state_path", return_value=Path(folder)), unavailable_console_rewrite()):
                 _ = draft.write_text(f"## {title}\n\nRead ../notes/proof.")
                 self.assertEqual(check.main(arguments), 1)
                 self.assertIn("omit-file-path: ../notes/proof", errors.getvalue())
@@ -194,6 +234,24 @@ class ConsoleTextCheckTests(unittest.TestCase):
                 with self.subTest(kind=kind):
                     self.assertEqual(check.check(text, kind), review.QuestionAccepted(text))
             reviewer.assert_not_called()
+
+    def test_keyed_list_fields_and_efficiency_candidates_keep_the_original_refusal(self) -> None:
+        text = "Step B finished."
+        failure = review.RuleFailure("console-standard-5", "Step B")
+        held = review.QuestionReviewFailed(text, (), (failure,))
+        rewrite = review.ConsoleDraft("The step finished.")
+        for kind in ("list field", "efficiency candidate"):
+            with (self.subTest(kind=kind), patch.object(review, "review_question", return_value=held) as reader,
+                  patch.object(review, "rewrite_console_text", return_value=rewrite) as rewriter,
+                  patch.object(review, "console_rewrite_passes", return_value=True),
+                  patch.object(review, "accept_approved_console_rewrite", return_value=False) as approval):
+                key = check.draft_key("test-field", kind)
+                with self.assertRaises(ValueError) as refused:
+                    check.require(text, kind, identity=key)
+                self.assertEqual(str(refused.exception), f"Revise the {kind} draft. console-standard-5: Step B")
+                reader.assert_called_once()
+                rewriter.assert_not_called()
+                approval.assert_not_called()
 
     def test_cli_prints_the_full_quote_mismatch(self) -> None:
         text = "Retry the download?\n\n1. The download stopped.\n\nRecommended: Yes."
@@ -247,8 +305,8 @@ class ConsoleTextCheckTests(unittest.TestCase):
         draft = f"## {title}\n\n{text}"
         key = review.QuestionKey("example", title)
         failure = review.RuleFailure("console-standard-5", "Phase 15")
-        with patch.object(review, "review_question",
-                          return_value=review.QuestionReviewFailed(draft, (), (failure,))) as reader:
+        with (unavailable_console_rewrite(), patch.object(review, "review_question", side_effect=(
+                review.QuestionReviewFailed(draft, (), (failure,)), review.QuestionAccepted(draft))) as reader):
             self.assertEqual(check.check(text, "question", key=key, title=title),
                              review.QuestionReviewFailed(text, (), (failure,)))
             reader.assert_called_once_with(key, draft, console_kind="question")

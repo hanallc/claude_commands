@@ -117,7 +117,6 @@ OPEN_FILES = frozenset((
     "scripts/mac_test/offload.py",
     "scripts/maintenance/agent_notes_job.py",
     "scripts/message/notifier.sh",
-    "scripts/message/rca.py",
     "scripts/message/review_hold.py",
     "scripts/message/send.py",
     "scripts/message/send_later.py",

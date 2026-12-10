@@ -1646,8 +1646,15 @@ def gate_places(bounds: CleanupBounds) -> dict[Path, CleanupPlace]:
 
 def collect(machine: Machine, settings: conf.ConfigRead, bounds: CleanupBounds) -> tuple[Candidate, ...]:
     """Expand the configured places and skip missing or protected paths."""
+    def places_for(key: str, *, default: tuple[Path, ...] | conf.UseConfiguredValue) -> tuple[Path, ...]:
+        return settings.value(f"cleanup.{key}.{machine.value}", lambda value: patterns(value, bounds.home), default=default,
+                              recover_invalid=False, host_override=conf.HostOverride.IGNORED)
+
+    # A machine with no list-only folder has neither list-only key.
+    list_only = places_for("list_only", default=())
     reason = settings.value(f"cleanup.list_only_reason.{machine.value}", str,
-                            recover_invalid=False, host_override=conf.HostOverride.IGNORED)
+                            recover_invalid=False, host_override=conf.HostOverride.IGNORED) if list_only else ""
+    dead = places_for("dead", default=conf.UseConfiguredValue.CURRENT)
     assignments: dict[Path, Candidate] = {}
     expansions: dict[Path, tuple[Path, ...]] = {}
     try:
@@ -1666,11 +1673,9 @@ def collect(machine: Machine, settings: conf.ConfigRead, bounds: CleanupBounds) 
             expansions[pattern] = tuple(expand_places(pattern, bounds))
         return expansions[pattern]
 
-    for key, decision in (("dead", RemovalAssessment.PENDING),
-                          ("list_only", removal_guard.Kept(f"kept: {reason}, list only"))):
-        configured = settings.value(f"cleanup.{key}.{machine.value}", lambda value: patterns(value, bounds.home),
-                                    recover_invalid=False, host_override=conf.HostOverride.IGNORED)
-        for pattern in configured:
+    for places, decision in ((dead, RemovalAssessment.PENDING),
+                             (list_only, removal_guard.Kept(f"kept: {reason}, list only"))):
+        for pattern in places:
             if bounds.protects(pattern):
                 continue
             if bounds.is_gate_child(pattern):
@@ -2075,6 +2080,28 @@ def scan_cleanup_process(process: Path, scan: CleanupProcessScan, uid: int, igno
     return unreadable
 
 
+def caller_capabilities() -> int | None:
+    """The permitted capabilities of this process, or None when they cannot be read."""
+    try:
+        return tmp_sweep.permitted_capabilities((Path(PROC_ROOT) / "self/status").read_text(errors="replace").splitlines())
+    except (OSError, ValueError):
+        return None
+
+
+def kernel_hidden(process: Path, pid: int, uid: int, capabilities: int | None) -> bool:
+    """The kernel hides the paths of a process with capabilities that the caller lacks, or of a process that
+    is not dumpable. Desktop services such as systemd and kwin are such processes. The build folder sweep
+    does not count them, and this check uses the same rule."""
+    if capabilities is None:
+        return False
+    try:
+        status = (process / "status").read_text(errors="replace").splitlines()
+    except OSError:
+        return False
+    found = tmp_sweep.kernel_hidden_process(str(process), pid, status, uid, capabilities)
+    return isinstance(found, tmp_sweep.KernelHiddenProcess)
+
+
 class ProcessTableAbsent(Enum):
     ABSENT = "no local process table"
 
@@ -2102,16 +2129,17 @@ def scan_cleanup_processes(paths: Sequence[Path], gate_root: Path | GateRootNotS
                               gate_root, gate_device, gate_paths)
     unreadable: dict[int, str] = {}
     uid = os.geteuid()
+    capabilities = caller_capabilities()
     for process in processes:
         pid = int(process.name)
         ignored = ignored_fds if pid == os.getpid() else tmp_sweep.NO_IGNORED_FDS
         if isinstance(worker_fds, tmp_sweep.WorkerRemovalDescriptors) and pid == worker_fds.pid:
             ignored |= worker_fds.numbers
         try:
-            if scan_cleanup_process(process, scan, uid, ignored):
+            if scan_cleanup_process(process, scan, uid, ignored) and not kernel_hidden(process, pid, uid, capabilities):
                 unreadable[pid] = process_name(pid)
         except (OSError, ValueError, StopIteration, IndexError) as error:
-            if task_read_failed(process, error):
+            if task_read_failed(process, error) and not kernel_hidden(process, pid, uid, capabilities):
                 unreadable[pid] = process_name(pid)
     failures = tuple(sorted(unreadable.items()))
     reason = removal_guard.Kept(incomplete_scan_reason(failures)) if failures else NoUseFound.CLEAR

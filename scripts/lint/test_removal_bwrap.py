@@ -419,17 +419,18 @@ assert result.removed > 0, result
         self.assertIs(row.evidence, removal_guard.UnknownMaker.NO_EVIDENCE)
         digest = hashlib.sha256(approved).hexdigest()
         edited = plan.with_name("edited.jsonl")
-        forbidden = keep[0].parent
-        stamp = removal_guard.fingerprint(sandbox.host_path(forbidden))
-        changed = replace(row, path=forbidden, anchor=forbidden, fingerprint=stamp).line() + "\n"
-        _ = sandbox.host_path(edited).write_text(changed)
-        invalid = self.remove(sandbox, edited, digest, status=1)
-        self.assertIn("SHA-256 does not match", invalid.stderr)
-        refused = self.remove(sandbox, edited, hashlib.sha256(changed.encode()).hexdigest())
-        self.assertEqual(refused.stdout.splitlines(), [
-            f"kept {str(forbidden)!r}: {removal_guard.RefusalReason.OUTSIDE_ROOT.value}",
-        ])
-        self.assert_canaries(sandbox, (*keep, payload))
+        # One forbidden folder is in /build and one is under ~/rust, outside /build.
+        for forbidden in (keep[0].parent, keep[3].parent):
+            stamp = removal_guard.fingerprint(sandbox.host_path(forbidden))
+            changed = replace(row, path=forbidden, anchor=forbidden, fingerprint=stamp).line() + "\n"
+            _ = sandbox.host_path(edited).write_text(changed)
+            invalid = self.remove(sandbox, edited, digest, status=1)
+            self.assertIn("SHA-256 does not match", invalid.stderr)
+            refused = self.remove(sandbox, edited, hashlib.sha256(changed.encode()).hexdigest())
+            self.assertEqual(refused.stdout.splitlines(), [
+                f"kept {str(forbidden)!r}: {removal_guard.RefusalReason.OUTSIDE_ROOT.value}",
+            ])
+            self.assert_canaries(sandbox, (*keep, payload))
         removed = self.remove(sandbox, plan, digest)
         self.assertIn(f"removed {str(candidate)!r}", removed.stdout)
         self.assertFalse(sandbox.host_path(candidate).exists())
@@ -463,8 +464,8 @@ assert result.removed > 0, result
         paths = ", ".join(map(str, (candidate, hanadocs, model, model.parent.parent, worktree, bare.parent)))
         _ = sandbox.host_path(sandbox.home / "config/disks.conf").write_text(
             f"[cleanup]\ncleanup.dead.natedev={paths}\ncleanup.dead.mac={paths}\n"
-            + f"cleanup.list_only.natedev={sandbox.build / 'sccache'}\ncleanup.list_only.mac=~/build/slot\n"
-            + "cleanup.list_only_reason.natedev=shared tool cache\ncleanup.list_only_reason.mac=bob's hand step\n")
+            + f"cleanup.list_only.natedev={sandbox.build / 'sccache'}\ncleanup.list_only.mac=~/build/kept\n"
+            + "cleanup.list_only_reason.natedev=shared tool cache\ncleanup.list_only_reason.mac=kept by hand\n")
 
         proc = sandbox.home / "proc"
         if sys.platform == "linux":

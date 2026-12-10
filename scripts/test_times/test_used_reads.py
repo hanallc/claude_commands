@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from hashlib import sha256
 from inspect import getsource
 import json
 import os
@@ -14,6 +15,7 @@ import unittest
 from unittest import mock
 
 from scripts.lib.checkout_test_support import direct_test_fixture_environment
+from scripts.lib import conf_reads
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import gate
@@ -24,6 +26,13 @@ RUNNER = Path(__file__).with_name("module_run.py").resolve()
 
 
 class RepositoryPathTests(unittest.TestCase):
+    def test_used_reads_keep_direct_config_paths(self) -> None:
+        repository = str(REPOSITORY)
+        tracked = REPOSITORY / "config/review/code.md"
+        self.assertTrue(tracked.is_file())
+        self.assertEqual(used_reads.used_paths([f"f\t{tracked}"], [], repository, "/tmp/module"),
+                         ["config/review/code.md"])
+
     def test_a_path_in_a_copy_maps_to_the_longest_repository_path(self) -> None:
         temporary = "/build/module"
         repository = str(REPOSITORY)
@@ -43,7 +52,7 @@ class RepositoryPathTests(unittest.TestCase):
     def test_configuration_outside_paths_and_fixture_files_map_to_nothing(self) -> None:
         temporary = "/build/module"
         repository = str(REPOSITORY)
-        for path in (f"{repository}/config/machines.conf", f"{temporary}/home/.claude/config/machines.conf",
+        for path in (f"{temporary}/home/.claude/config/machines.conf",
                      f"{temporary}/fixture/only_in_the_fixture.txt", "/etc/hostname"):
             with self.subTest(path=path):
                 self.assertIsNone(used_reads.repository_path(path, repository, temporary, folder=False))
@@ -78,6 +87,21 @@ class ChildReadWatchTests(unittest.TestCase):
 
 
 class UsedReadLogTests(unittest.TestCase):
+    def test_path_with_carriage_return_or_line_feed_marks_reads_unknown(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for name in ("a\rb", "a\nb"):
+            with self.subTest(name=name):
+                payload, log = root / name, root / "used.log"
+                payload.touch()
+                log.unlink(missing_ok=True)
+                script = (f"import sys; sys.path.insert(0, {str(REPOSITORY)!r}); from pathlib import Path; "
+                          "from scripts.test_times.module_run import install_used_read_log; "
+                          f"install_used_read_log(({str(root)!r},), {str(log)!r}); "
+                          f"Path({str(payload)!r}).read_bytes()")
+                _ = subprocess.run([sys.executable, "-I", "-c", script], cwd=root, check=True,
+                                   capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertTrue(any(row.startswith("unknown\t") for row in log.read_text().splitlines()))
+
     def test_the_runner_passes_read_recording_to_children_through_the_startup_hook(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         log, payload = root / "used.log", root / "child-read"
@@ -136,15 +160,27 @@ class GateModuleRecordTests(unittest.TestCase):
         with ExitStack() as cleanup:
             root = Path(cleanup.enter_context(tempfile.TemporaryDirectory())).resolve()
             module = cleanup.enter_context(build_folders.tool_folder("module", root))
+            fixture_repository = root / "repository"
+            models = fixture_repository / "config" / "models.conf"
+            models.parent.mkdir(parents=True)
+            model_text = b"[assignments]\ndirect=codex\n"
+            _ = models.write_bytes(model_text)
             case = root / "test_reads.py"
-            _ = case.write_text(f"""import os, shutil, subprocess, unittest
+            _ = case.write_text(f"""import json, os, shutil, subprocess, unittest
 from pathlib import Path
+from unittest.mock import patch
+from scripts.lib import conf_reads
 
 REPOSITORY = Path({str(REPOSITORY)!r})
 
 class Reads(unittest.TestCase):
     def test_reads(self):
         _ = (REPOSITORY / "scripts/lib/conf.sh").read_text()
+        _ = (REPOSITORY / "config/review/code.md").read_text()
+        scope = json.loads(os.environ[conf_reads.CONF_INPUT_SCOPE])
+        scope[0] = {str(fixture_repository)!r}
+        with patch.dict(os.environ, {{conf_reads.CONF_INPUT_SCOPE: json.dumps(scope)}}):
+            _ = conf_reads.read_text(Path({str(models)!r}))
         copy = Path(os.environ["TMPDIR"]) / "home" / ".claude" / "scripts" / "lib"
         shutil.copy2(REPOSITORY / "scripts/lib/conf_record.sh", copy / "conf_record.sh")
         shutil.copy2(REPOSITORY / "scripts/lib/buildlog_run.sh", copy / "buildlog_run.sh")
@@ -156,7 +192,7 @@ class Reads(unittest.TestCase):
             environment = direct_test_fixture_environment(root)
             environment.update({**interpreter_cache_environment(root / "cache"), "HOME": str(root / "home"),
                                 "GATE_PARENT_PID": str(os.getpid()), "PYTHONPATH": str(root),
-                                used_reads.RECORD_USED_READS: "1"})
+                                used_reads.RECORD_USED_READS: "1", used_reads.RECORD_MODULE_INPUTS: "1"})
             environment = gate.test_module_environment(module, environment)
             result = subprocess.run([str(REPOSITORY / "scripts/lib/py"), str(RUNNER), str(root), case.name],
                                     cwd=REPOSITORY, env=environment, capture_output=True, text=True, check=False,
@@ -164,8 +200,15 @@ class Reads(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             times = cast(dict[str, object], json.loads((module / "test-times.json").read_text(encoding="utf-8")))
             used = set(cast(list[str], times["used_reads"]))
-            self.assertLessEqual({"scripts/lib/conf.sh", "scripts/lib/conf_record.sh"}, used)
+            self.assertLessEqual({"scripts/lib/conf.sh", "scripts/lib/conf_record.sh", "config/review/code.md"}, used)
             self.assertNotIn("scripts/lib/buildlog_run.sh", used)
+            self.assertNotIn("config/models.conf", used)
+            config = cast(list[str], times["config_reads"])
+            inputs = [conf_reads.parse_input(row) for row in config if row.startswith(conf_reads.INPUT_PREFIX)]
+            self.assertIn("models", config)
+            self.assertEqual([(source.location, source.path, source.digest) for source in inputs
+                              if source.stem == "models"],
+                             [("repository", "config/models.conf", sha256(model_text).hexdigest())])
 
 
 if __name__ == "__main__":

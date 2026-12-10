@@ -5,9 +5,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/models_config.sh"
 
-# Unique skill names (the functions in [assignments]), sorted.
+# List the functions configured by assignments or role profiles.
 list_skills() {
-    local assignment key seen=""
+    local assignment key task seen=""
     while IFS= read -r assignment; do
         key="${assignment%%=*}"
         key="${key%%.*}"
@@ -16,7 +16,12 @@ list_skills() {
         esac
         seen="$seen $key"
         echo "$key"
-    done < <(_models_config_section_values assignments) | sort
+    done < <(
+        _agents_operator_assignment_rows --include-roles
+        for task in $(_agents_shadowed_tasks); do
+            printf '%s\n' "$task"
+        done
+    ) | sort
 }
 
 # usage [function] — with a function, the examples use that function's real
@@ -24,7 +29,21 @@ list_skills() {
 usage() {
     local fn="${1:-}" switched="${2:-}"
     local ex_fn="direct" ex_other="claude" ex_row="direct.review"
-    local ex_pair="sol:max" family row_line
+    local ex_pair="sol:max" family row_line role_tasks family_help pair_help
+    family_help='                           — the only thing that changes which rows are live.'
+    pair_help="                           edit one row; the agent names its own family, so
+                           naming a dormant family's agent edits that row and
+                           says so rather than erroring. Omit :<effort> to use
+                           the agent CLI default"
+    role_tasks="$(_agents_shadowed_tasks) "
+    if [[ "$role_tasks" != " " && ( -z "$fn" || "$role_tasks" == *" $fn."* ) ]]; then
+        family_help='                           using the configured profiles for that family.'
+        pair_help='                           edit the agent and effort. Omit :<effort> to use
+                           the agent CLI default. A [roles] pair edit sets the
+                           active family, even for a pinned function. A legacy
+                           pair edit keeps the active family. A pinned legacy
+                           function refuses a pair from another family.'
+    fi
     if [[ -n "$switched" ]]; then
         [[ "$switched" == "codex" ]] && ex_other="claude" || ex_other="codex"
     fi
@@ -57,14 +76,11 @@ Usage: default_models.sh [skills | <function> | <family> | <agent> | <tier>] | <
                            effort; the agent names its family, so this also
                            switches every function to that family
   <function> <family>      switch a whole function to the codex or claude family
-                           — the only thing that changes which rows are live.
+$family_help
   <function> <agent>       put one function on one agent, keeping each row's
                            effort and switching it to the agent's family
   <function>.<subtask> <agent>[:<effort>]
-                           edit one row; the agent names its own family, so
-                           naming a dormant family's agent edits that row and
-                           says so rather than erroring. Omit :<effort> to use
-                           the agent CLI default
+$pair_help
   [<function>[.<subtask>]] <tier>
                            set the codex speed tier for every function, one
                            function, or one row: fast, flex, default, pace
@@ -125,8 +141,55 @@ tier_liveness() {
 
 # Set a tier and print the `#` line that reports it.
 set_tier() {
-    local tier="$1" scope="${2:-}" fn subtask="" dormant=""
+    local tier="$1" scope="${2:-}" fn subtask="" dormant="" role_key family saved_tier receipt
+    local edit planned_tier tier_differs=0 role_section role_suffix="" display_key
     agents_set_service_tier "$tier" "$scope"
+    if [[ -n "$AGENT_TIER_ROLE_EDITS" ]]; then
+        role_section="$AGENT_TIER_ROLE_SECTION"
+        [[ "$role_section" != role_service_tiers ]] || role_suffix=".service_tier"
+        [[ "${_models_approved_role_form:-0}" == 0 ]] || role_section=service_tiers
+        if [[ "$scope" != *.* ]]; then
+            while IFS= read -r edit; do
+                role_key="${edit%%=*}"
+                planned_tier=""
+                [[ "$edit" != *=* ]] || planned_tier="${edit#*=}"
+                saved_tier="$(_models_registry_get roles "$role_key$role_suffix")"
+                display_key="$role_key"
+                [[ "$role_section" != service_tiers ]] || display_key="$(_approved_role_display_key "${role_key%.service_tier}")"
+                [[ "$saved_tier" != "$planned_tier" ]] || continue
+                tier_differs=1
+                if [[ -n "$saved_tier" ]]; then
+                    printf '# kept [%s] %s=%s\n' "$role_section" "$display_key" "$saved_tier"
+                else
+                    printf '# no saved tier for [%s] %s\n' "$role_section" "$display_key"
+                fi
+            done <<< "$AGENT_TIER_ROLE_EDITS"
+            [[ "$tier_differs" == 0 ]] || return 0
+            if [[ "$tier" == inherit ]]; then
+                echo "# cleared Codex tiers for ${scope:-all functions}"
+            else
+                echo "# set codex_service_tier=$tier for ${scope:-all functions}"
+            fi
+        else
+            role_key="${AGENT_TIER_ROLE_EDITS%%=*}"
+            saved_tier="$(_models_registry_get roles "$role_key$role_suffix")"
+            [[ "$role_section" != service_tiers ]] || role_key="$(_approved_role_display_key "${role_key%.service_tier}")"
+            if [[ -z "$saved_tier" ]]; then
+                if [[ "$tier" == inherit ]]; then
+                    echo "# cleared [$role_section] $role_key"
+                else
+                    echo "# no saved tier for [$role_section] $role_key"
+                fi
+            else
+                family="$(_agents_active_family "${scope%%.*}" "${scope#*.}")"
+                [[ "$family" == codex ]] || dormant=" — dormant: $scope runs on $family"
+                receipt=kept
+                [[ "$saved_tier" != "$tier" ]] || receipt="set"
+                printf '# %s [%s] %s=%s%s\n' "$receipt" "$role_section" "$role_key" "$saved_tier" "$dormant"
+            fi
+        fi
+        return 0
+    fi
     if [[ -z "$scope" ]]; then
         for fn in $AGENT_TIER_FUNCTIONS; do
             [[ "$(_models_registry_get assignments "$fn")" == "claude" ]] && dormant="$dormant, $fn"
@@ -157,8 +220,20 @@ set_tier() {
     fi
 }
 
+print_kept_functions() {
+    local fn label role_tasks
+    role_tasks="$(_agents_shadowed_tasks) "
+    for fn in $AGENT_KEPT_FUNCTIONS; do
+        label="$fn"
+        if [[ "$role_tasks" == *" $fn."* ]]; then
+            label="legacy $fn assignments"
+        fi
+        echo "# kept $label on $(_agents_pinned_family "$fn"): its only set"
+    done
+}
+
 default_models_main() {
-local fn row role_key profile pair family
+local fn row role_key pair family
 if [[ "$#" -eq 0 ]]; then
     agents_list_assignments
     echo ""
@@ -181,11 +256,10 @@ elif [[ "$#" -eq 1 ]]; then
     fi
     # A bare family name switches everything; no function is ever named for one.
     if _models_config_has_section "$1.agents"; then
-        agents_set_all_assignments "$1"
+        agents_set_all_assignments "$1" --include-roles
         echo "# switched every function to $1"
-        for fn in $AGENT_KEPT_FUNCTIONS; do
-            echo "# kept $fn on $(_agents_pinned_family "$fn"): its only set"
-        done
+        print_kept_functions
+        printf '%s' "$AGENT_KEPT_ROLE_NOTICES"
         agents_list_assignments
         echo ""
         usage "" "$1"
@@ -195,9 +269,7 @@ elif [[ "$#" -eq 1 ]]; then
     if [[ -n "$(_agents_agent_families_inline "$1")" ]]; then
         agents_set_model "$1"
         echo "# switched every function to $1 ($AGENT_SWEEP_FAMILY), efforts kept"
-        for fn in $AGENT_KEPT_FUNCTIONS; do
-            echo "# kept $fn on $(_agents_pinned_family "$fn"): its only set"
-        done
+        print_kept_functions
         agents_list_assignments
         echo ""
         usage "" "$AGENT_SWEEP_FAMILY"
@@ -213,24 +285,27 @@ elif [[ "$#" -eq 2 ]]; then
     elif [[ "$1" == *.* ]]; then
         fn="${1%%.*}"
         role_key="$(agents_role_key "$fn" "${1#*.}")" || role_key=""
-        profile=""
-        [[ -z "$role_key" ]] || profile="$(_models_registry_get roles "$role_key")"
-        if [[ -n "$profile" ]]; then
+        if [[ -n "$role_key" ]] && _models_config_roles_configured; then
             pair="$2"
             family="$(_agents_agent_families_inline "${pair%%:*}")"
+            [[ "$pair" == *:* ]] || pair="$pair:"
             if [[ "$family" != claude && "$family" != codex ]]; then
                 printf 'ERROR: unknown or ambiguous model %s.\n' "${pair%%:*}" >&2
                 return 1
             fi
-            if [[ "${profile%%:*}" == "$family" ]]; then
-                [[ "$pair" == *:* ]] || pair="$pair:"
-                agents_set_role_profile "$role_key" "$family:$pair"
-                printf '# updated roles.%s\n' "$role_key"
+            if [[ "$family" == codex ]] && _agents_migrated_production "$fn" "${1#*.}" "${pair%%:*}"; then
+                _agents_pinned_error "$fn" claude
+                return 1
+            fi
+            if agents_set_role_profile "$role_key" "$family:$pair"; then
+                printf '# updated roles.%s\n' "$(_approved_role_display_key "$role_key")"
                 agents_list_function "$fn"
                 echo ""
                 usage "$fn"
                 return
             fi
+            printf 'ERROR: [roles] %s decides this profile. Use default_models.sh %s AGENT[:EFFORT].\n' "$role_key" "$1" >&2
+            return 1
         fi
         agents_set_row "$1" "$2"
         row="[$fn.$AGENT_ROW_FAMILY] $1"
@@ -248,7 +323,8 @@ elif [[ "$#" -eq 2 ]]; then
         fn="$1"
         echo "# switched $fn to $2 ($AGENT_SWEEP_FAMILY), efforts kept"
     else
-        agents_set_assignment "$1" "$2"
+        agents_set_assignment "$1" "$2" --include-roles
+        printf '%s' "$AGENT_KEPT_ROLE_NOTICES"
         fn="$1"
     fi
     agents_list_function "$fn"

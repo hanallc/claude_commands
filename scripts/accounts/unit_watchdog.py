@@ -17,20 +17,25 @@ from copy import deepcopy
 from collections.abc import Callable
 from dataclasses import dataclass
 from contextvars import ContextVar
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from importlib import import_module
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 from typing import NotRequired, TypedDict, Protocol, cast
 
-from scripts.accounts import outage_alerts, role_map
+from scripts.accounts import moves, outage_alerts, role_map
 from scripts.herdr import herdr_types
-from scripts.production import showrunners, staff
+from scripts.production import session_staff, showrunners, staff
+from scripts.production.development_roles import is_test_role
 from scripts.whoami import account
-from scripts.agents import stop_results
+from scripts.agents import shutdown_failures, stop_results
+from scripts.agents.shutdown_failures import RestartFailureNotice as RestartFailureNotice
+from scripts.lib import process_supervisor
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 RECOVERY_REASON = "unit watchdog recovery"
+RECOVERY_TIMEOUT = "detached restart did not finish within its time limit"
+MOVE_PENDING = "account move pending"
 
 from scripts.agents.remote import local_machine
 
@@ -52,14 +57,6 @@ class RecoveryOwner(TypedDict):
     unit: str
 
 
-class RestartFailureNotice(TypedDict):
-    account: str
-    generation: str
-    session: str
-    reference: str
-    delivered: NotRequired[bool]
-
-
 class InstantExitHold(TypedDict):
     account: str
     revision: NotRequired[str]
@@ -69,7 +66,8 @@ class DownOutage(TypedDict):
     first_seen: str
     job: NotRequired[RecoveryJob]
     alert_context: NotRequired[RecoveryOwner]
-    restart_notice: NotRequired[RestartFailureNotice]
+    restart_notices: NotRequired[dict[str, RestartFailureNotice]]
+    legacy_restart_notice: NotRequired[RestartFailureNotice]
     instant_exit_hold: NotRequired[InstantExitHold]
 
 
@@ -103,6 +101,12 @@ class RecoveryFinished:
     failure: str
     result_path: Path
     timed_out: bool = False
+    pending: bool = False
+
+
+@dataclass(frozen=True)
+class RecoveryPending:
+    reason: str = ""
 
 
 class RecoverableUnit(TypedDict):
@@ -119,6 +123,8 @@ class RecoverySource:
     session: RecoverableUnit
     label: str
     identity: str
+    generation: int = 0
+    family: staff.NativeFamily = "claude"
 
 
 @dataclass(frozen=True)
@@ -129,6 +135,42 @@ class NoRecovery:
 
 def _state_file() -> Path:
     return Path.home() / ".local/state/accounts/unit_watchdog.json"
+
+
+def _read_restart_notice(raw: object) -> RestartFailureNotice:
+    if not isinstance(raw, dict):
+        raise ValueError("invalid watchdog restart notice")
+    details = cast(dict[str, object], raw)
+    label, generation = details.get("account"), details.get("generation")
+    session, reference = details.get("session"), details.get("reference")
+    if not (isinstance(label, str) and isinstance(generation, str)
+            and isinstance(session, str) and isinstance(reference, str)):
+        raise ValueError("invalid watchdog restart notice")
+    notice = RestartFailureNotice(account=label, generation=generation,
+        session=session, reference=reference, delivered=details.get("delivered") is True)
+    if isinstance(failure_id := details.get("failure_id"), str) and failure_id:
+        notice["failure_id"] = failure_id
+    return notice
+
+
+def _read_restart_notices(outage: DownOutage, fields: dict[str, object]) -> None:
+    if "restart_notices" in fields:
+        raw = fields["restart_notices"]
+        if not isinstance(raw, dict):
+            raise ValueError("invalid watchdog restart notices")
+        notices = outage.setdefault("restart_notices", {})
+        for failure_id, entry in cast(dict[str, object], raw).items():
+            notice = _read_restart_notice(entry)
+            if not failure_id or notice.get("failure_id") != failure_id:
+                raise ValueError("invalid watchdog restart notice ID")
+            notices[failure_id] = notice
+    legacy = fields.get("legacy_restart_notice", fields.get("restart_notice"))
+    if isinstance(legacy, dict):
+        notice = _read_restart_notice(cast(dict[str, object], legacy))
+        if "failure_id" in notice:
+            _ = outage.setdefault("restart_notices", {}).setdefault(notice["failure_id"], notice)
+        else:
+            outage["legacy_restart_notice"] = notice
 
 
 def _read_state() -> dict[str, DownOutage]:
@@ -152,16 +194,7 @@ def _read_state() -> dict[str, DownOutage]:
                 if not isinstance(production, str) or not isinstance(unit, str):
                     raise ValueError("invalid watchdog recovery owner")
                 outage["alert_context"] = RecoveryOwner(production=production, unit=unit)
-            notice = fields.get("restart_notice")
-            if isinstance(notice, dict):
-                details = cast(dict[str, object], notice)
-                label, generation = details.get("account"), details.get("generation")
-                session, reference = details.get("session"), details.get("reference")
-                if not (isinstance(label, str) and isinstance(generation, str)
-                        and isinstance(session, str) and isinstance(reference, str)):
-                    raise ValueError("invalid watchdog restart notice")
-                outage["restart_notice"] = RestartFailureNotice(account=label, generation=generation,
-                    session=session, reference=reference, delivered=details.get("delivered") is True)
+            _read_restart_notices(outage, fields)
             hold = fields.get("instant_exit_hold")
             if isinstance(hold, dict):
                 details = cast(dict[str, object], hold)
@@ -207,35 +240,92 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None) -> d
     sources: dict[tuple[str, str], RecoverySource | NoRecovery] = {}
     label = ""
     for member in staff.active(record, "unit"):
-        if not isinstance(member.worktree, staff.PresentWorktree) or member.worktree.machine != local_machine():
+        if not isinstance(member.worktree, staff.PresentWorktree):
             continue
+        test_role = is_test_role(member.name)
+        if not test_role and member.worktree.machine != local_machine():
+            continue
+        generation = 0
+        family: staff.NativeFamily = "claude"
         parent = record.parent_of(member)
         production = parent.name if parent is not None else ""
+        ownership = staff.resolve_owner(record, member.id) if test_role else staff.LegacyOwner(member)
+        match ownership:
+            case staff.LegacyOwner():
+                if test_role and member.worktree.machine != local_machine():
+                    continue
+            case staff.StaffOwner() as owner:
+                if staff.worktree_host(owner.host) != staff.worktree_host(local_machine()):
+                    continue
+                generation, family = owner.generation, owner.family
+            case staff.OwnerStopped(owner=owner):
+                if staff.worktree_host(owner.host) == staff.worktree_host(local_machine()):
+                    sources[(production, member.name)] = NoRecovery(member.current_session)
+                continue
+            case staff.OwnerFenced() | staff.OwnerUnproved() as unavailable:
+                report_failure(f"watchdog: {production}/{member.name}: {unavailable.reason}")
+                continue
         try:
             entry = pane_record.launch_for_session(member.current_session)
         except (OSError, ValueError, herdr_types.HerdrFailure) as error:
             report_failure(f"watchdog: {production}/{member.name} session {member.current_session}: {error}")
             continue
         if entry is None or entry.get("ended", False):
-            sources[(production, member.name)] = NoRecovery(member.current_session)
+            target = ""
+            if generation:
+                try:
+                    claim = moves.read_member_move_claims(member.id).admitted
+                    if isinstance(claim, moves.MemberMoveClaim):
+                        target = claim.request.account
+                    else:
+                        shared = accounts.shared_recovery_move(member)
+                        if isinstance(shared, moves.PendingMoveRequest):
+                            target = shared.request.target
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    report_failure(f"watchdog: {production}/{member.name}: {error}")
+                    continue
+            if not target:
+                sources[(production, member.name)] = NoRecovery(member.current_session)
+                continue
+            session = RecoverableUnit(session_id=member.current_session, name=member.name,
+                cwd=str(member.worktree.path), unit=member.name, production=production)
+            sources[(production, member.name)] = RecoverySource(session, target, member.id, generation, family)
             continue
-        if not label:
+        if family == "claude" and not label:
             try:
                 label = accounts.role_account("unit").label
             except accounts.AccountsError as error:
                 report_failure(f"watchdog: {error}")
                 return {}
-        owner = RecoverableUnit(session_id=member.current_session, name=member.name,
+        session = RecoverableUnit(session_id=member.current_session, name=member.name,
             cwd=str(member.worktree.path), unit=member.name, production=production)
-        sources[(production, member.name)] = RecoverySource(owner, label, member.id)
+        sources[(production, member.name)] = RecoverySource(
+            session, label if family == "claude" else "Codex", member.id, generation, family)
     return sources
 
 
 class ResumeUnit(Protocol):
-    def __call__(self, session: str, *, why: str, to: str) -> stop_results.ResumeResult: ...
+    def __call__(self, session: str, *, why: str, to: str | None) -> stop_results.ResumeResult: ...
 
 
-def _restart(label: str, identity: str, source: str) -> str:
+class ResumeAdmittedMove(Protocol):
+    def __call__(self, sessions: list[str], target: str, *, why: str, request: moves.PendingMoveRequest,
+                 intent: moves.ExplicitMoveTarget, operation: str) -> list[stop_results.MoveResult]: ...
+
+
+def _restore_move_request(shared: moves.PendingMoveRequest) -> moves.PendingMoveRequest | moves.NoLatestMoveRequest:
+    identity = shared.member.reference
+    with moves.claim_lock():
+        request = moves.read_pending_move_request(identity)
+        if isinstance(request, moves.NoLatestMoveRequest):
+            moves.write_latest_request(identity, shared.request, name=shared.member.name, test_role=True)
+            request = moves.read_pending_move_request(identity)
+        if isinstance(request, moves.PendingMoveRequest) and request.request.request_id != shared.request.request_id:
+            return moves.NoLatestMoveRequest()
+        return request
+
+
+def _restart(label: str, identity: str, source: str, generation: int = 0) -> str | RecoveryPending:
     """Resolve the current session before the recovery starts."""
     try:
         record = staff.snapshot()
@@ -250,6 +340,17 @@ def _restart(label: str, identity: str, source: str) -> str:
             if current is None:
                 return "staff member no longer exists"
             member = current
+            test_role = is_test_role(member.name)
+            ownership = staff.resolve_owner(record, member.id) if test_role else staff.LegacyOwner(member)
+            if isinstance(ownership, (staff.OwnerFenced, staff.OwnerStopped, staff.OwnerUnproved)):
+                return ownership.reason
+            if isinstance(ownership, staff.StaffOwner):
+                if (ownership.generation != generation or identity not in (member.id, member.current_session)
+                        or staff.worktree_host(ownership.host) != staff.worktree_host(local_machine())):
+                    return f"{member.id}: recovery owner changed"
+                staff.require_current_owner(ownership)
+            elif generation and test_role:
+                return f"{member.id}: recovery owner proof is unavailable"
             identity = member.current_session
             parent = record.parent_of(member)
             if member.kind == "unit" and parent is not None:
@@ -260,27 +361,89 @@ def _restart(label: str, identity: str, source: str) -> str:
                         return reason
                     case unit_lookup.ProvedLiveUnit():
                         return ""
-            live = sessions.session_liveness(identity)
-            if isinstance(live, sessions.SessionLivenessUnknown):
-                return live.reason
-            if isinstance(live, sessions.LiveSessionProcess):
-                return ""  # Another recovery already brought this conversation back.
-            resume = cast(ResumeUnit, import_module("scripts.agents.stop_resume").resume)
-            result = resume(identity, why=RECOVERY_REASON, to=label)
-        if isinstance(result, stop_results.ClaudeUp):
-            return ""
-        return (result.reason
-                if isinstance(result, stop_results.ResumeFailed)
-                else f"{identity}: no pane launch")
-    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+            codex = isinstance(ownership, staff.StaffOwner) and ownership.family == "codex"
+            if codex:
+                observed = herdr.read_conversation(identity, "codex")
+                if isinstance(observed, herdr.UnknownConversation):
+                    return observed.reason
+                if not isinstance(observed, herdr.StoppedConversation):
+                    return ""
+            else:
+                live = sessions.session_liveness(identity)
+                if isinstance(live, sessions.SessionLivenessUnknown):
+                    return live.reason
+                if isinstance(live, sessions.LiveSessionProcess):
+                    return ""
+            native = import_module("scripts.agents.stop_resume")
+            from scripts.accounts import accounts
+
+            claim = moves.read_member_move_claims(member.id).admitted if test_role else moves.NoAdmittedMemberMove.NONE
+            recovery: tuple[str, moves.PendingMoveRequest] | None = None
+            if isinstance(claim, moves.MemberMoveClaim):
+                if claim.request.driver != moves.NativeGroupMove(member.id, identity):
+                    return RecoveryPending()
+                request = moves.read_pending_move_request(identity)
+                if isinstance(request, moves.PendingMoveRequest) and request.request.request_id == claim.request.operation:
+                    recovery = claim.request.account, request
+            if recovery is None and isinstance(ownership, staff.StaffOwner):
+                shared = accounts.shared_recovery_move(member)
+                if isinstance(shared, moves.PendingMoveRequest):
+                    request = _restore_move_request(shared)
+                    if not isinstance(request, moves.PendingMoveRequest):
+                        return RecoveryPending()
+                    recovery = shared.request.target, request
+            if recovery is None and isinstance(claim, moves.MemberMoveClaim):
+                return RecoveryPending()
+
+            now = datetime.now(timezone.utc)
+            family = ownership.family if isinstance(ownership, staff.StaffOwner) else "claude"
+            exhausted = (accounts.quota_stop_account(family, member.home.path, now)
+                         if recovery is None and isinstance(ownership, staff.StaffOwner)
+                         and isinstance(member.home, staff.SessionHome) else "")
+            if recovery is None and not exhausted:
+                resume = cast(ResumeUnit, native.resume)
+                result = resume(identity, why=RECOVERY_REASON, to=None if codex or test_role and generation else label)
+                if isinstance(result, stop_results.ClaudeUp):
+                    return ""
+                return (result.reason if isinstance(result, stop_results.ResumeFailed) else f"{identity}: no pane launch")
+
+        # The move controller acquires the staff row lock.
+        if recovery is not None:
+            target, request = recovery
+            resume_move = cast(ResumeAdmittedMove, native.move_sessions)
+            moved, = resume_move([identity], target, why=RECOVERY_REASON, request=request,
+                                 intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, operation=request.request.request_id)
+            if isinstance(moved, stop_results.ClaudeUp):
+                return ""
+            if isinstance(moved, (stop_results.ResumePending, moves.MoveWaitingForRow)):
+                return RecoveryPending(moved.reason)
+            if isinstance(moved, (stop_results.ResumeFailed, stop_results.StopFailed)):
+                return moved.reason
+            return RecoveryPending()
+        choice = accounts.quota_recovery_target(member, record, family, exhausted, now)
+        if not isinstance(choice, accounts.PickedAccount):
+            return RecoveryPending(f"{exhausted} has no eligible {family} recovery account")
+        scope = moves.ProfileMoveScope(member.kind, member.id)
+        target = moves.ProfileMoveTarget(account=choice.label)
+        request_id = uuid.uuid4().hex
+        preview = accounts.preview_move(scope, target, request_id)
+        if not preview["eligible"]:
+            return RecoveryPending(preview["reason"])
+        submission = accounts.apply_move(preview["preview_id"], request_id, scope=scope, target=target)
+        reason = submission.report["reason"]
+        if submission.report.get("status") == "pending":
+            return RecoveryPending(reason)
+        return reason if submission.exit_code else ""
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         return str(error)
 
 
-def _finish_recovery(label: str, identity: str, result: Path, source: str) -> None:
+def _finish_recovery(label: str, identity: str, result: Path, source: str, generation: int = 0) -> None:
     """Run outside the notes pass. Retain only a short status, never command output."""
-    failure = _restart(label, identity, source)
+    failure = _restart(label, identity, source, generation)
+    payload = {"pending": failure.reason} if isinstance(failure, RecoveryPending) else failure
     temporary = result.with_suffix(".tmp")
-    _ = temporary.write_text(json.dumps(failure), encoding="utf-8")
+    _ = temporary.write_text(json.dumps(payload), encoding="utf-8")
     os.replace(temporary, result)
 
 
@@ -289,16 +452,44 @@ def _recovery_seconds() -> float:
     return settings().recovery_seconds
 
 
-def _start_recovery(source: RecoverySource, job: RecoveryJob, timeout: float) -> None:
-    # The child resolves the staff reference before the start.
-    command = [os.environ.get("SHUTDOWN_SYSTEMD_RUN", "systemd-run"), "--user", "--collect", "--quiet", "--no-block",
-        "--property=RuntimeMaxSec=" + str(_recovery_seconds()), "--working-directory=" + str(SCRIPTS.parent),
-        "--", str(SCRIPTS / "lib/py"), "-m", "scripts.accounts.unit_watchdog", "--recover",
-        source.label, source.identity, job["result"], source.identity]
+def _supervise_mac_recovery(arguments: list[str]) -> int:
+    command = [sys.executable, "-m", "scripts.accounts.unit_watchdog", "--recover", *arguments]
     try:
-        child = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
-                               text=True, timeout=timeout, check=False)
-        failure = "" if child.returncode == 0 else f"could not detach restart (status {child.returncode})"
+        child = process_supervisor.run(command, timeout=_recovery_seconds(), stdin=subprocess.DEVNULL)
+        if child.returncode == 0:
+            return 0
+        failure = f"detached restart exited with status {child.returncode}"
+    except subprocess.TimeoutExpired:
+        failure = RECOVERY_TIMEOUT
+    except (OSError, subprocess.SubprocessError) as error:
+        failure = f"could not supervise restart: {type(error).__name__}"
+    result = Path(arguments[2])
+    temporary = result.with_suffix(".tmp")
+    _ = temporary.write_text(json.dumps(failure), encoding="utf-8")
+    os.replace(temporary, result)
+    return 0
+
+
+def _start_recovery(source: RecoverySource, job: RecoveryJob, timeout: float) -> None:
+    # The child checks ownership before recovery.
+    mac_recovery = bool(source.generation) and sys.platform == "darwin"
+    mode = "--recover-mac" if mac_recovery else "--recover"
+    child_command = [str(SCRIPTS / "lib/py"), "-m", "scripts.accounts.unit_watchdog", mode,
+        source.label, source.session["session_id"] if source.generation else source.identity, job["result"], source.identity]
+    if source.generation:
+        child_command.append(str(source.generation))
+    try:
+        if mac_recovery:
+            _ = subprocess.Popen(child_command, cwd=SCRIPTS.parent, start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            failure = ""
+        else:
+            command = [os.environ.get("SHUTDOWN_SYSTEMD_RUN", "systemd-run"), "--user", "--collect", "--quiet",
+                "--no-block", "--property=RuntimeMaxSec=" + str(_recovery_seconds()),
+                "--working-directory=" + str(SCRIPTS.parent), "--", *child_command]
+            child = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                                   text=True, timeout=timeout, check=False)
+            failure = "" if child.returncode == 0 else f"could not detach restart (status {child.returncode})"
     except (OSError, subprocess.SubprocessError) as error:
         failure = f"could not detach restart: {type(error).__name__}"
     if failure:
@@ -315,16 +506,32 @@ _recovery_observations: ContextVar[Callable[[], unit_lookup.LabeledProductions]]
     "watchdog_recovery_observations", default=_fresh_units)
 
 
-def _live_account(production_name: str, unit: str) -> str:
+def _live_restart_account(claude: unit_lookup.LiveClaude) -> str:
+    """Return the account of the live unit."""
+    from scripts.accounts import accounts
+
+    identity = account.process_config_dir(claude.pid)
+    if not isinstance(identity, account.ConfiguredClaudeFolder):
+        raise OSError("the restarted session's account is unreadable")
+    return accounts.claude_config_label(identity.path)
+
+
+def _live_account(production_name: str, unit: str, source: RecoverySource | None = None) -> str:
     from scripts.accounts import accounts
 
     observed = live_units.listing_in(production_name, _recovery_observations.get()())
-    match observed.checked_unit(unit):
-        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude(pid=pid))) | unit_lookup.ProvedLiveUnit(owner=unit_lookup.LiveClaude(pid=pid)):
-            identity = account.process_config_dir(pid)
-            if not isinstance(identity, account.ConfiguredClaudeFolder):
-                raise OSError("the restarted session's account is unreadable")
-            return accounts.claude_config_label(identity.path)
+    owner = observed.checked_unit(unit)
+    if source is not None and source.generation and not _live_recovery_session(owner, source):
+        return ""
+    match owner:
+        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude() as claude)) | unit_lookup.ProvedLiveUnit(owner=unit_lookup.LiveClaude() as claude):
+            return _live_restart_account(claude)
+        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(
+                process=session_staff.ProvedCodexPaneProcess(pid=pid))) if source is not None and source.family == "codex":
+            setting = account.process_codex_home(pid)
+            if isinstance(setting, account.ProcessEnvironmentUnread):
+                raise OSError(setting.reason)
+            return accounts.codex_home_label(setting.home if isinstance(setting, account.ProcessCodexHome) else Path.home() / ".codex")
         case unit_lookup.ProvedLiveUnit():
             raise OSError("the live owner is not Claude")
         case unit_lookup.ProvedAbsentUnit() | unit_lookup.NonAgentPaneHolders():
@@ -333,17 +540,42 @@ def _live_account(production_name: str, unit: str) -> str:
             raise OSError(reason)
 
 
+def _live_recovery_session(owner: unit_lookup.UnitOwner, source: RecoverySource) -> str:
+    match owner:
+        case unit_lookup.ProvedAbsentUnit() | unit_lookup.NonAgentPaneHolders():
+            return ""
+        case unit_lookup.UnknownUnit(reason=reason):
+            raise OSError(reason)
+        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude() as live)) | unit_lookup.ProvedLiveUnit(owner=unit_lookup.LiveClaude() as live):
+            if source.generation and (source.family != "claude" or source.session["session_id"] != live.session_id):
+                raise OSError("the live session differs from the current recovery owner")
+            return live.session_id
+        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(
+                identity=session_staff.LiveSession(id=identity), process=session_staff.ProvedCodexPaneProcess())):
+            if source.family == "codex" and source.session["session_id"] == identity:
+                return identity
+            if source.generation:
+                raise OSError("the live session differs from the current recovery owner")
+            raise OSError("the live owner is not Claude")
+        case unit_lookup.ProvedLiveUnit():
+            raise OSError("the live owner is not Claude")
+
+
 def _recovery_result(job: RecoveryJob, now: datetime) -> RecoveryStillRunning | RecoveryFinished:
     from scripts.maintenance.settings import settings
     result = Path(job["result"])
     if not result.exists() and now - datetime.fromisoformat(job["started"]) < timedelta(seconds=settings().recovery_result_seconds):
         return RecoveryStillRunning()
     if not result.exists():
-        return RecoveryFinished("detached restart did not finish within its time limit", result, timed_out=True)
+        return RecoveryFinished(RECOVERY_TIMEOUT, result, timed_out=True)
     failure = cast(object, json.loads(result.read_text(encoding="utf-8")))
+    if isinstance(failure, dict):
+        fields = cast(dict[str, object], failure)
+        if isinstance(reason := fields.get("pending"), str):
+            return RecoveryFinished(f"{MOVE_PENDING}: {reason}" if reason else MOVE_PENDING, result, pending=True)
     if not isinstance(failure, str):
         raise ValueError("invalid watchdog recovery result")
-    return RecoveryFinished(failure, result)
+    return RecoveryFinished(failure, result, timed_out=failure == RECOVERY_TIMEOUT)
 
 
 def run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) -> list[str]:
@@ -366,10 +598,32 @@ def run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) -> 
 
 
 def _retain_exit(exited: ExitRecovery, outage: DownOutage, state: dict[str, DownOutage]) -> None:
-    if exited.notice is not None and "restart_notice" not in outage:
-        outage["restart_notice"] = exited.notice
-        _write_state(state)
+    if exited.notice is not None:
+        notice = shutdown_failures.prepare(exited.identity, exited.notice)
+        active = shutdown_failures.active(exited.identity, notice["account"])
+        if isinstance(active, shutdown_failures.ActiveRestartFailure) and active.id == notice.get("failure_id"):
+            notices = outage.setdefault("restart_notices", {})
+            if active.id not in notices:
+                notices[active.id] = notice
+                _write_state(state)
     exited.managed = True
+
+
+def _deliver_restart_notices(identity: str, outage: DownOutage, state: dict[str, DownOutage]) -> None:
+    legacy = outage.get("legacy_restart_notice")
+    if legacy is not None and not legacy.get("delivered"):
+        notice = shutdown_failures.prepare(identity, legacy)
+        if "failure_id" in notice:
+            _ = outage.setdefault("restart_notices", {}).setdefault(notice["failure_id"], notice)
+            del outage["legacy_restart_notice"]
+            _write_state(state)
+    pending = [notice for notice in outage.get("restart_notices", {}).values() if not notice.get("delivered")]
+    if pending:
+        send = cast(Callable[[str, RestartFailureNotice], bool],
+                    import_module("scripts.agents.stop_resume").send_restart_failure)
+        for notice in pending:
+            if send(identity, notice):
+                notice["delivered"] = True
 
 
 def _code_revision() -> str:
@@ -446,31 +700,27 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                                 _ = state.pop(key, None)
                                 _ = retained.pop(key, None)
                             continue
-                        match owner:
-                            case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude() as live)) | unit_lookup.ProvedLiveUnit(owner=unit_lookup.LiveClaude() as live):
-                                claude = live
-                            case unit_lookup.ProvedLiveUnit():
-                                raise OSError("the live owner is not Claude")
-                            case unit_lookup.ProvedAbsentUnit() | unit_lookup.NonAgentPaneHolders():
-                                claude = unit_lookup.ClaudeNotRunning()
-                        if isinstance(claude, unit_lookup.LiveClaude):
-                            outage = state.get(claude.session_id)
+                        live_account = (partial(_live_account, runner["name"], unit, source) if source.generation
+                                        else partial(_live_account, runner["name"], unit))
+                        live_session = _live_recovery_session(owner, source)
+                        if live_session:
+                            outage = state.get(live_session)
                             restored = ""
                             if outage is not None and "job" in outage and not dry_run:
-                                restored = _live_account(runner["name"], unit)
+                                restored = live_account()
                                 if not restored:
-                                    claude = unit_lookup.ClaudeNotRunning()
-                            if isinstance(claude, unit_lookup.LiveClaude):
+                                    live_session = ""
+                            if live_session:
                                 if exited is not None and source.session["session_id"] == exited.identity:
                                     exited.managed = True
                                 if not dry_run:
-                                    _ = outage_alerts.clear(claude.session_id, observed_at)
+                                    _ = outage_alerts.clear(live_session, observed_at)
                                 if outage is not None and not dry_run:
                                     if "job" in outage:
                                         Path(outage["job"]["result"]).unlink(missing_ok=True)
                                         lines.append(f"watchdog: {unit}: restarted on {restored}")
-                                    _ = state.pop(claude.session_id, None)
-                                    _ = retained.pop(claude.session_id, None)
+                                    _ = state.pop(live_session, None)
+                                    _ = retained.pop(live_session, None)
                                     _write_state({**state, **retained})
                                 continue
                         key = source.session["session_id"]
@@ -506,13 +756,9 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                             if isinstance(outcome, RecoveryStillRunning):
                                 continue
                             failure = outcome.failure
-                            restored = _live_account(runner["name"], unit)
-                            notice = outage.get("restart_notice")
-                            if not restored and notice is not None and not notice.get("delivered"):
-                                send = cast(Callable[[str, RestartFailureNotice], bool],
-                                            import_module("scripts.agents.stop_resume").send_restart_failure)
-                                if send(key, notice):
-                                    notice["delivered"] = True
+                            restored = live_account()
+                            if not restored and not outcome.pending:
+                                _deliver_restart_notices(key, outage, {**state, **retained})
                             # Keep the result and job if the fresh read is unreadable.
                             outcome.result_path.unlink(missing_ok=True)
                             _ = outage.pop("job")
@@ -564,6 +810,9 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 6 or sys.argv[1] != "--recover":
+    if len(sys.argv) == 7 and sys.argv[1] == "--recover-mac":
+        raise SystemExit(_supervise_mac_recovery(sys.argv[2:]))
+    if len(sys.argv) not in (6, 7) or sys.argv[1] != "--recover":
         raise SystemExit("usage: unit_watchdog --recover <account> <session> <result> <source>")
-    _finish_recovery(sys.argv[2], sys.argv[3], Path(sys.argv[4]), sys.argv[5])
+    _finish_recovery(sys.argv[2], sys.argv[3], Path(sys.argv[4]), sys.argv[5],
+                     int(sys.argv[6]) if len(sys.argv) == 7 else 0)

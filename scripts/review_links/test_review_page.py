@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 import threading
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, tzinfo
 from functools import partial
@@ -48,12 +48,12 @@ from scripts.nightly_review import candidates
 from scripts.production.production_doc import read_production
 from scripts.production.issues import Issue
 from scripts.production import issues as issue_store
-from scripts.production import list_exchange
+from scripts.production import list_exchange, refused_actions
 from scripts.production.staff_test_support import fixture_member
 from scripts.production import change_review, change_routing, footer_counts, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
 from scripts.review_links import image_store, page_version, question_path, question_record, reply_proofs, review_link
-from scripts.review_links import decision_items, list_page, send_hold, test_change_page
+from scripts.review_links import decision_items, for_you_page, list_page, send_hold, staff_names, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
@@ -268,6 +268,13 @@ def snapshot_probe_page(page: str, snapshots: dict[str, dict[str, object]], step
             .replace('</body>', SNAPSHOT_PROBE.replace('STEPS', steps)+'</body>')).encode()
 
 
+def patch_snapshot_records(cards: list[review_items.ReviewItem]) -> AbstractContextManager[Mock]:
+    numbered = tuple(item for item in cards
+                     if item.type in (*review_items.QUESTION_TYPES, *review_items.INVESTIGATION_TYPES))
+    records = review_page.SnapshotReviewRecords(cards, numbered, review_page.ListReviewPublicationInputs.read())
+    return patch.object(review_page, 'snapshot_review_records', return_value=records)
+
+
 def browser_markup(root: Path, *, show: str = 'open') -> str:
     """Adapt the existing fake refresh responses to the snapshot protocol."""
     return browser_pages(review_page.build_snapshot(root), (show,))[show]
@@ -340,6 +347,23 @@ class ReviewPageTests(unittest.TestCase):
     root: Path = Path()
     status: change_page.DeliveryStatus = change_page.DeliveryStatus(Path())
 
+    def use_legacy_change_index(self) -> None:
+        """Supply Change rows to browser probes for an older Review tab."""
+        if 'id="filter-type-change"' in review_page.SHELL_FILTERS:
+            return
+
+        def listed(item: review_items.ReviewItem) -> bool:
+            return not review_items.on_list(item)
+
+        _ = self.enterContext(patch.object(review_page, 'listed_in_review', listed))
+        kind = review_items.ReviewType.CHANGE
+        chip = record_table.Chip(kind, review_page.icon(kind) + 'Changes')
+        for_you, *other = review_page.SHELL_TYPE_CHIPS
+        current = record_table.chip_row('Type', review_page.SHELL_TYPE_CHIPS, 'all')
+        legacy = record_table.chip_row('Type', (for_you, chip, *other), 'all')
+        _ = self.enterContext(patch.object(review_page, 'SHELL_FILTERS', review_page.SHELL_FILTERS.replace(
+            current, legacy, 1)))
+
     def test_review_ids_use_the_shared_no_wrap_cell(self) -> None:
         _ = self.question()
         body = review_page.render(self.root).decode()
@@ -349,20 +373,336 @@ class ReviewPageTests(unittest.TestCase):
         self.assertIn('.list-toggle{white-space:nowrap}', body)
         self.assertIn('<col style="width:17%">', body)
 
-    def file_refusal(self, unit: staff.StaffRow, tool: str = 'refusal') -> update_registration.QuestionRecord:
+    def refusal_studio_body(self, snapshot: review_page.ReviewSnapshot, key: str) -> tuple[bytes, str]:
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        studio_item = f'{destination.keeper}/L{destination.number}'
+        body = snapshot.body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=studio_item)
+        return body, page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
+            destination.keeper, destination.number, only_item=True)
+
+    def refusal_answer(self, snapshot: review_page.ReviewSnapshot, key: str, words: str) -> str:
+        body, _ = self.refusal_studio_body(snapshot, key)
+        self.assertIn(b'value="answer"', body)
+        revision = re.search(rb'name="revision" value="([^"]+)"', body)
+        assert revision is not None
+        return self.body(key, 'answer', words) + '&' + urlencode({'revision': revision[1].decode()})
+
+    def file_refusal(self, unit: staff.StaffRow, tool: str = 'refusal', *,
+                     command: str = 'mv old new') -> update_registration.QuestionRecord:
         draft = update_registration.RefusalQuestion(
-            f'{unit.id}/{unit.current_session}/{tool}', 'it cannot move the file', 'mv old new',
+            f'{unit.id}/{unit.current_session}/{tool}', 'it cannot move the file', command,
             'The permission check refused the command.', 'The archive needs the file.',
             (('Move it', 'The archive gets the file.'), ('Keep it', 'The file stays here.')))
         return update_registration.file_refusal_question(unit, datetime.now(user_zone()), draft)
 
-    def test_refusal_question_keeps_its_native_review_answer(self) -> None:
+    def test_refusal_question_has_one_native_studio_answer(self) -> None:
         question = self.file_refusal(self.fixture.unit)
         key = review_items.question_record_key(question)
         snapshot = review_page.build_snapshot(self.root)
-        self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
+        self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 0)
         self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
-        self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
+        body, _ = self.refusal_studio_body(snapshot, key)
+        self.assertEqual(body.count(b'value="answer"'), 1)
+
+    def test_refusal_command_with_a_question_mark_keeps_one_copy_block(self) -> None:
+        command = "cat 'example?.md'\n# ```"
+        for form in ('indented', 'fenced'):
+            with self.subTest(form=form):
+                with patch.object(update_registration, 'file_open_refusal_in_studio'):
+                    question = self.file_refusal(self.fixture.unit, form, command=command)
+                if form == 'fenced':
+                    text = question.item.get('question', '')
+                    indent = '\n'.join('    ' + line for line in command.splitlines())
+                    self.assertIn(indent, text)
+                    question.item['question'] = text.replace(indent, f'````sh\n{command}\n````', 1)
+                    update_registration.write_question_record(question)
+                update_registration.file_open_refusal_in_studio(question, staff.snapshot())
+                key = review_items.question_record_key(question)
+                snapshot = review_page.build_snapshot(self.root)
+                studio_body, _ = self.refusal_studio_body(snapshot, key)
+                row, = (row for row in for_you.read().open_rows if row.key == key)
+                with patch.object(for_you, 'read_for_console',
+                                  return_value=for_you.ForYouSnapshot((row,), (), members=snapshot.members)):
+                    for_you_body = for_you_page.render()
+
+                for page, body in (('Review', snapshot.body(key)), ('Studio', studio_body), ('For you', for_you_body)):
+                    with self.subTest(page=page):
+                        self.assertIn(page_frame.copy_code_block(command).encode(), body)
+                        self.assertEqual(body.count(b'<button type="button" data-copy-code'), 1)
+                        self.assertIn(b'The archive needs the file.', body)
+
+    def test_filed_question_uses_its_actual_studio_keeper_in_the_dialog(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        snapshot = review_page.build_snapshot(self.root)
+        href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
+        self.assertIn(f'data-review-item-link="" aria-haspopup="dialog" href="{href}"'.encode(), snapshot.body(key))
+
+    def test_refusal_text_opens_the_referenced_item_in_the_shared_dialog(self) -> None:
+        keeper = fixture_member('producer', name='morty').id
+        target = the_list.add(keeper, 'Verify the result', owner=self.fixture.unit.id,
+                              source='test', changes={}, number=2461)
+        unit = self.fixture.unit
+        draft = update_registration.RefusalQuestion(
+            f'{unit.id}/{unit.current_session}/verify', 'verify the result', 'verify',
+            'The permission check refused the command.', 'The evidence is on #2461.',
+            (('Allow', 'Verify the result.'), ('Skip', 'Keep the current result.')))
+        question = update_registration.file_refusal_question(unit, the_list.now(), draft)
+        key = review_items.question_record_key(question)
+        snapshot = review_page.build_snapshot(self.root)
+        row, = (row for row in for_you.read().open_rows if row.key == key)
+        with patch.object(for_you, 'read_for_console',
+                          return_value=for_you.ForYouSnapshot((row,), (), members=snapshot.members)):
+            for_you_body = for_you_page.render()
+        href = html.escape(page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, target.number, only_item=True))
+        anchor = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog" href="{href}"'
+                  ' title="Verify the result">#2461</a>').encode()
+        for body in (snapshot.body(key), snapshot.body(key, view=review_page.ReviewBodyView.CARD), for_you_body):
+            self.assertIn(anchor, body)
+
+    def test_for_you_hides_a_closed_studio_refusal_with_an_open_source(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        path = the_list.folder(destination.keeper) / f'L{destination.number}.md'
+        content = path.read_text()
+        self.assertIn('state: "New"', content)
+        _ = path.write_text(content.replace('state: "New"', 'state: "Closed"', 1)
+                            .replace('closed: ""', f'closed: "{the_list.now().isoformat()}"', 1)
+                            .replace('closing_words: ""', 'closing_words: "Closed in Studio."', 1)
+                            .replace('closed_by: ""', f'closed_by: "{the_list.PAGE_SOURCE}"', 1))
+        self.assertIs(the_list.load(destination.keeper, f'L{destination.number}').state, the_list.ItemState.CLOSED)
+
+        self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, 'open')
+        self.assertFalse(any(row.key == key for row in for_you.read().open_rows))
+        href = html.escape(page_frame.STUDIO_PAGE_PATH
+                           + page_frame.list_item_fragment(destination.keeper, destination.number) + '&reveal=1')
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(f'data-review-item-link="" aria-haspopup="dialog" href="{href}"'.encode(), snapshot.body(key))
+
+    def test_studio_actions_keep_or_close_the_native_refusal(self) -> None:
+        source = the_list.PAGE_SOURCE
+        now = the_list.now()
+        until = now + timedelta(days=1)
+        for action in ('Answer', 'Close', 'Mark read', 'Turn into', 'Later'):
+            with self.subTest(action=action):
+                question = self.file_refusal(self.fixture.unit, action.lower().replace(' ', '-'))
+                key = review_items.question_record_key(question)
+                route = the_list.exchange_reservation(key)
+                assert isinstance(route, the_list.ExchangeDestination)
+                keeper, identity = route.destination.keeper, f'L{route.destination.number}'
+                self.assertTrue(any(row.key == key for row in for_you.read().open_rows))
+
+                if action == 'Answer':
+                    snapshot = review_page.build_snapshot(self.root)
+                    _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, 'Keep the draft.'),
+                                           self.status, snapshot=snapshot)
+                elif action == 'Close':
+                    notice = the_list.PageItemNotice('close-refusal', 'Studio: nate closed the item.', 'remove', '')
+                    _ = the_list.close(keeper, identity, 'Closed in Studio.', source=source, notice=notice)
+                elif action == 'Mark read':
+                    _ = the_list.mark_read_edit(keeper, identity, source=source,
+                        update=the_list.ReadCurrentUpdate.CURRENT, page_request=the_list.NoPageRequest.ABSENT,
+                        prepare_reply_read=lambda _: the_list.PreparedReplyRead(now, True, False, lambda: None))
+                elif action == 'Turn into':
+                    _ = the_list.make_work_item(keeper, identity, the_list.WorkItemKind.BUG, source=source)
+                else:
+                    _ = the_list.park(keeper, identity, until, source=source)
+
+                saved = update_registration.read_question_record(question.path, question.owner)
+                stays_open = action in ('Mark read', 'Later')
+                self.assertEqual(saved.status, 'open' if stays_open else 'closed')
+                self.assertEqual(any(row.key == key for row in for_you.read().open_rows), action == 'Mark read')
+                item = the_list.load(keeper, identity)
+                self.assertEqual(the_list.has_open_question_to_nate(item), stays_open)
+                if action == 'Close':
+                    self.assertIs(item.state, the_list.ItemState.CLOSED)
+                elif action == 'Later':
+                    self.assertEqual(item.parked_until, until)
+                elif action == 'Turn into':
+                    self.assertIs(the_list.item_type(item), the_list.ItemType.BUG)
+
+    def test_studio_converts_a_refusal_with_a_missing_source_and_closes_its_prompt(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        keeper, identity = route.destination.keeper, f'L{route.destination.number}'
+        before = the_list.load(keeper, identity)
+        prompt, = before.filed_exchanges
+        self.assertTrue(the_list.has_open_question_to_nate(before))
+        question.path.unlink()
+
+        _ = the_list.make_work_item(keeper, identity, the_list.WorkItemKind.BUG, source=the_list.PAGE_SOURCE)
+
+        item = the_list.load(keeper, identity)
+        self.assertIs(item.state, the_list.ItemState.WORKING)
+        self.assertIs(the_list.item_type(item), the_list.ItemType.BUG)
+        self.assertFalse(the_list.has_open_question_to_nate(item))
+        self.assertEqual(item.filed_exchanges, (replace(prompt, answer=list_exchange.QuestionWithoutAnswer.CLOSED),))
+        self.assertFalse(question.path.exists())
+
+    def test_studio_refusal_stays_open_when_later_does_not_save(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        keeper, identity = route.destination.keeper, f'L{route.destination.number}'
+        before = the_list.load(keeper, identity)
+        with (patch('scripts.production.the_list._save', side_effect=OSError('Cannot save Later.')),
+              self.assertRaisesRegex(OSError, 'Cannot save Later')):
+            _ = the_list.park(keeper, identity, the_list.now() + timedelta(days=1), source=the_list.PAGE_SOURCE)
+        self.assertEqual(the_list.load(keeper, identity), before)
+        self.assertEqual(update_registration.read_question_record(question.path, question.owner), question)
+        self.assertTrue(any(row.key == key for row in for_you.read().open_rows))
+
+    def test_studio_can_close_a_refusal_after_later_expires(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        keeper, identity = route.destination.keeper, f'L{route.destination.number}'
+        until = the_list.now() + timedelta(days=1)
+        _ = the_list.park(keeper, identity, until, source=the_list.PAGE_SOURCE)
+        self.assertFalse(any(row.key == key for row in for_you.read().open_rows))
+        with patch.object(the_list, 'now', return_value=until):
+            self.assertTrue(any(row.key == key for row in for_you.read().open_rows))
+            notice = the_list.PageItemNotice('close-refusal', 'Studio: nate closed the item.', 'remove', '')
+            _ = the_list.close(keeper, identity, 'Closed in Studio.', source=the_list.PAGE_SOURCE, notice=notice)
+            self.assertFalse(any(row.key == key for row in for_you.read().open_rows))
+        self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, 'closed')
+        self.assertIs(the_list.load(keeper, identity).state, the_list.ItemState.CLOSED)
+
+    def test_refusal_scan_files_a_saved_studio_close_after_filing_fails(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        identity = f'L{destination.number}'
+        until = the_list.now() + timedelta(days=1)
+        _ = the_list.park(destination.keeper, identity, until, source=the_list.PAGE_SOURCE)
+        errors = io.StringIO()
+        with (patch('scripts.production.the_list._save_linked_exchanges', side_effect=OSError('Cannot file close.')),
+              redirect_stderr(errors)):
+            _ = the_list.make_work_item(destination.keeper, identity, the_list.WorkItemKind.BUG,
+                                        source=the_list.PAGE_SOURCE)
+        self.assertIn('Cannot file close.', errors.getvalue())
+        saved = update_registration.read_question_record(question.path, question.owner)
+        self.assertEqual(saved.status, 'closed')
+        item = the_list.load(destination.keeper, identity)
+        self.assertTrue(the_list.has_open_question_to_nate(item))
+        self.assertEqual(item.parked_until, until)
+
+        members = staff.snapshot()
+        update_registration.file_open_refusal_in_studio(saved, members)
+        item = the_list.load(destination.keeper, identity)
+        self.assertFalse(the_list.has_open_question_to_nate(item))
+        self.assertEqual(item.parked_until, until)
+        self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges),
+                         frozenset(item.filed_exchanges))
+        with patch.object(answer_sources, 'file_saved_question') as file_question:
+            update_registration.file_open_refusal_in_studio(saved, members)
+        file_question.assert_not_called()
+
+    def test_refusal_scan_files_a_saved_studio_answer_after_filing_fails(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        identity = f'L{destination.number}'
+        snapshot = review_page.build_snapshot(self.root)
+        words = 'Keep the draft.'
+        body = self.refusal_answer(snapshot, key, words)
+        with (patch('scripts.production.the_list._save_linked_exchanges', side_effect=OSError('Cannot file answer.')) as save,
+              redirect_stderr(io.StringIO()) as errors):
+            _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+        save.assert_called_once()
+        self.assertIn('Cannot file answer.', errors.getvalue())
+        saved = update_registration.read_question_record(question.path, question.owner)
+        self.assertEqual(saved.status, 'closed')
+        self.assertEqual(saved.item.get('closed_by'), 'nate')
+        self.assertTrue(the_list.has_open_question_to_nate(the_list.load(destination.keeper, identity)))
+
+        members = staff.snapshot()
+        scratch = self.fixture.temporary
+        job = refused_actions.RefusalScan(scratch / 'projects', scratch / 'refusals', scratch / 'send.py',
+                                         staff.OWNER_MACHINE, time.time(), time.monotonic() + 10, 10)
+        refused_actions.scan(job, members)
+
+        item = the_list.load(destination.keeper, identity)
+        self.assertFalse(the_list.has_open_question_to_nate(item))
+        exchange, = item.filed_exchanges
+        assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual(exchange.answer.text, words)
+        self.assertEqual(the_list.confirmed_exchanges(key, destination, (exchange,)), frozenset((exchange,)))
+        self.assertEqual(update_registration.read_question_record(question.path, question.owner), saved)
+        with patch.object(answer_sources, 'file_saved_question') as file_question:
+            refused_actions.scan(job, members)
+        file_question.assert_not_called()
+
+    def test_unfiled_refusal_stays_a_native_question_in_review(self) -> None:
+        members = staff.snapshot()
+        with patch.object(answer_sources, 'file_saved_question', return_value=None):
+            question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        row, = [row for row in for_you.read(members=members).open_rows if row.key == key]
+        self.assertEqual(row.question_href, '')
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
+        self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
+        self.assertFalse(any('Studio' in notice or question.path.name in notice for notice in snapshot.action_notices))
+
+    def test_refusal_link_waits_for_the_studio_receipt(self) -> None:
+        members = staff.snapshot()
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        item = the_list.load(destination.keeper, f'L{destination.number}')
+        sources: list[Path] = []
+        self.assertTrue(the_list.confirmed_exchanges(key, destination, item.filed_exchanges, sources=sources))
+        receipt, = [path for path in sources if path.suffix == '.saved']
+        receipt.unlink()
+
+        row, = [row for row in for_you.read(members=members).open_rows if row.key == key]
+        self.assertEqual(row.question_href, '')
+
+        update_registration.file_open_refusal_in_studio(question, members)
+        row, = [row for row in for_you.read(members=members).open_rows if row.key == key]
+        body, href = self.refusal_studio_body(review_page.build_snapshot(self.root), key)
+        self.assertEqual(row.question_href, href)
+        self.assertEqual(body.count(b'value="answer"'), 1)
+
+    def test_studio_opens_a_refusal_before_the_snapshot_sees_the_filing(self) -> None:
+        with patch.object(answer_sources, 'file_saved_question'):
+            question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        retained = cache.get()
+        update_registration.file_open_refusal_in_studio(question, staff.snapshot())
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        address = f'{route.destination.keeper}/L{route.destination.number}'
+        self.assertFalse(review_page.studio_question_open(retained.records[key]))
+
+        with self.assertRaises(LookupError):
+            _ = cache.studio_inline_body(retained, key, f'{route.destination.keeper}/L999')
+        body, version = cache.studio_inline_body(retained, key, address)
+
+        self.assertIn(b'value="answer"', body)
+        self.assertEqual(cache.get().version, version)
+        self.assertTrue(review_page.studio_question_at(cache.get().records[key], address))
 
     def test_refusal_question_answer_reaches_a_standalone_unit(self) -> None:
         producer = fixture_member('producer', name='standalone-producer')
@@ -374,9 +714,8 @@ class ReviewPageTests(unittest.TestCase):
             question = self.file_refusal(unit)
         key = review_items.question_record_key(question)
         snapshot = review_page.build_snapshot(self.root)
-        self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
         words = 'Keep both files.'
-        delivery, _ = review_page.submit(self.root, self.card_body(snapshot, key, 'answer', words),
+        delivery, _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, words),
                                          self.status, snapshot=snapshot)
         assert isinstance(delivery, change_page.MessageDelivery)
         self.assertEqual(delivery.recipients, (unit.id,))
@@ -394,8 +733,7 @@ class ReviewPageTests(unittest.TestCase):
         def answer(question: update_registration.QuestionRecord) -> None:
             key = review_items.question_record_key(question)
             snapshot = review_page.build_snapshot(self.root)
-            self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
-            delivery, _ = review_page.submit(self.root, self.card_body(snapshot, key, 'answer', words),
+            delivery, _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, words),
                                              self.status, snapshot=snapshot)
             assert isinstance(delivery, change_page.MessageDelivery)
             self.assertEqual(delivery.recipients, (unit.id,))
@@ -412,17 +750,159 @@ class ReviewPageTests(unittest.TestCase):
             _ = staff.move(unit.id, staff.ReportsTo(runner.id))
         current = staff.snapshot()
         second = self.file_refusal(unit, 'second')
+        second_key = review_items.question_record_key(second)
         self.assertEqual(second.owner, runner.id)
         self.assertNotEqual(second.item.get('review_id'), first.item.get('review_id'))
         self.assertEqual(update_registration.read_question_record(first.path, first.owner), closed)
 
         rows = for_you.read(members=current).open_rows
-        link, = [row.question_href for row in rows if row.question_href]
-        self.assertIn(runner.id, link)
-        self.assertIn(second.path.name, link)
+        refusal, = [row for row in rows if row.question_href]
+        self.assertEqual(refusal.key, f'question/{runner.id}/{second.path.name}')
+        _body, href = self.refusal_studio_body(review_page.build_snapshot(self.root), second_key)
+        self.assertEqual(refusal.question_href, href)
+        second_route = the_list.exchange_reservation(second_key)
+        assert isinstance(second_route, the_list.ExchangeDestination)
+        self.assertNotEqual(second_route, the_list.exchange_reservation(review_items.question_record_key(first)))
         answer(second)
         saved = update_registration.read_question_record(second.path, second.owner)
         self.assertIn('answer: ' + words, [event.words for event in review_events.decode(saved.item.get('review_log', ''))])
+        for question in (first, second):
+            key = review_items.question_record_key(question)
+            exchange, = the_list.exchange_history(key)
+            assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+            self.assertEqual(exchange.answer.text, words)
+
+    def reopen_legacy_refusal(self, record: update_registration.QuestionRecord) -> update_registration.QuestionRecord:
+        saved = update_registration.read_question_record(record.path, record.owner)
+        first = saved.item.get('permission_refusals', [])
+        identity = f'{self.fixture.unit.id}/{self.fixture.unit.current_session}/second'
+        item = replace(saved, status='open', item={
+            **saved.item, 'permission_refusals': [*first, identity], 'permission_refusals_settled': first,
+            'permission_refusal_reopened_by': identity,
+            'question': saved.item.get('question', '') + '\n\nThe work stopped again.',
+        })
+        update_registration.write_question_record(item)
+        answer_sources.file_saved_question(item, staff.snapshot())
+        return item
+
+    def test_reopen_recovers_a_saved_refusal_answer_after_filing_fails(self) -> None:
+        unit = self.fixture.unit
+        moment = datetime.now(user_zone())
+        first = self.file_refusal(unit, 'first')
+        key = review_items.question_record_key(first)
+        words = 'Keep the draft.'
+        event = update_registration.question_review_event(first.item, moment, 'nate', 'answer: ' + words)
+        answered = replace(first, status='closed', item={**first.item, 'review_log': review_events.encode((event,))})
+        update_registration.write_question_record(answered)
+        self.assertEqual(update_registration.read_question_record(first.path, first.owner).status, 'closed')
+        previous, = the_list.exchange_history(key)
+        self.assertIs(previous.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+
+        _ = self.reopen_legacy_refusal(first)
+        initial, current = the_list.exchange_history(key)
+        assert isinstance(initial.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual(initial.answer.text, words)
+        self.assertEqual(initial.question, previous.question)
+        self.assertIs(current.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+
+    def test_reopen_recovers_the_source_answer_without_a_prior_studio_item(self) -> None:
+        with patch.object(answer_sources, 'file_saved_question', return_value=None):
+            first = self.file_refusal(self.fixture.unit, 'first')
+        key = review_items.question_record_key(first)
+        self.assertEqual(the_list.exchange_history(key), ())
+        words = 'Keep the draft.'
+        event = update_registration.question_review_event(first.item, datetime.now(user_zone()), 'nate',
+                                                          'answer: ' + words)
+        answered = replace(first, status='closed', item={**first.item, 'review_log': review_events.encode((event,))})
+        update_registration.write_question_record(answered)
+
+        _ = self.reopen_legacy_refusal(first)
+
+        initial, current = the_list.exchange_history(key)
+        self.assertEqual(initial.exchange_id, 'initial')
+        self.assertEqual(initial.question, first.item.get('question', ''))
+        self.assertEqual(initial.answer, list_exchange.ExchangeAnswer(words, event.time,
+                                                                      list_exchange.AnswerRead.NOT_TRACKED))
+        self.assertIs(current.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+
+    def test_list_withdrawal_closes_the_reopened_refusal_and_keeps_the_first_answer(self) -> None:
+        unit = self.fixture.unit
+        moment = datetime.now(user_zone())
+        first = self.file_refusal(unit, 'first')
+        key = review_items.question_record_key(first)
+        snapshot = review_page.build_snapshot(self.root)
+        _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, 'Keep the draft.'),
+                               self.status, snapshot=snapshot)
+        reopened = self.reopen_legacy_refusal(first)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        words = 'The unit no longer needs an answer.'
+        with patch.object(the_list, 'now', return_value=moment + timedelta(minutes=1)):
+            closed = the_list.close(destination.keeper, f'L{destination.number}', words, source=unit.name,
+                                    assigned_to=the_list.ListCloseCaller(unit, False))
+            retried = the_list.close(destination.keeper, closed.id, words, source=unit.name,
+                                     assigned_to=the_list.ListCloseCaller(unit, False))
+        source = update_registration.read_question_record(reopened.path, reopened.owner)
+        self.assertEqual(source.status, 'closed')
+        withdrawal = update_registration.list_question_withdrawal(source)
+        assert isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
+        self.assertEqual(withdrawal.words, words)
+        self.assertEqual(closed.state, the_list.ItemState.CLOSED)
+        self.assertEqual(retried, closed)
+        initial, current = the_list.question_item_exchanges(closed)
+        assert isinstance(initial.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual(initial.answer.text, 'Keep the draft.')
+        self.assertIs(current.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
+        self.assertEqual(the_list.confirmed_exchanges(key, destination, (current,)), frozenset({current}))
+
+    def test_refiling_an_open_refusal_keeps_a_working_followup(self) -> None:
+        unit = self.fixture.unit
+        first = self.file_refusal(unit, 'first')
+        key = review_items.question_record_key(first)
+        snapshot = review_page.build_snapshot(self.root)
+        _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, 'Keep the draft.'),
+                               self.status, snapshot=snapshot)
+        reopened = self.reopen_legacy_refusal(first)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        snapshot = review_page.build_snapshot(self.root)
+        body = self.refusal_answer(snapshot, key, 'Which file failed?').replace('outcome=answer', 'outcome=question')
+        _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+        pending = update_registration.read_question_record(reopened.path, reopened.owner)
+        self.assertEqual(pending.item.get('followup', {}).get('text'), 'Which file failed?')
+        answer_sources.file_saved_question(pending, staff.snapshot())
+        waiting = the_list.load(destination.keeper, f'L{destination.number}')
+        self.assertIs(waiting.state, the_list.ItemState.WORKING)
+        self.assertTrue(the_list.has_open_followup(waiting))
+        answer_sources.file_saved_question(pending, staff.snapshot())
+        self.assertEqual(the_list.load(destination.keeper, waiting.id), waiting)
+
+    def test_refusal_answers_in_the_question_queue_keep_the_reopening_id(self) -> None:
+        unit = self.fixture.unit
+        words = 'Keep both files.'
+        second_id = f'{unit.id}/{unit.current_session}/second'
+        def answer(record: update_registration.QuestionRecord) -> change_browser.WaitingQuestion:
+            row = staff.snapshot().by_id(record.owner)
+            assert row is not None
+            question = change_browser.WaitingQuestion(change_browser.question_key(record), row.name, record, row,
+                                                      record.owner, unit.id)
+            delivery, _ = change_browser.submit_question(question, 'answer', words, self.status)
+            self.assertEqual(delivery.recipients, (unit.id,))
+            with patch.object(change_page, 'send_to_staff'):
+                change_page.deliver(delivery, self.status)
+            return question
+
+        first = self.file_refusal(unit, 'first')
+        _ = answer(first)
+        question = answer(self.reopen_legacy_refusal(first))
+        with self.assertRaises(change_page.QuestionAnswerRefused):
+            _ = change_browser.submit_question(question, 'answer', words, self.status)
+        saved = update_registration.read_question_record(question.record.path, question.owner)
+        events = review_events.decode(saved.item.get('review_log', ''))
+        answers = [event for event in events if event.words == 'answer: ' + words]
+        self.assertEqual([event.feedback_request_id for event in answers], ['', second_id])
 
     def test_staff_owners_sources_and_log_names_have_role_colors(self) -> None:
         _ = self.question()
@@ -937,6 +1417,7 @@ window.fetch=(url,options)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_words_require_explicit_save_confirmation(self) -> None:
+        self.use_legacy_change_index()
         ready = self.legacy_investigation()
         investigation_key = f'investigation/{ready.owner}/{ready.id}'
         question = self.question()
@@ -1066,6 +1547,7 @@ window.fetch=(url,options)=>{
         self.check_response_refusal_notice(retry=True)
 
     def check_response_refusal_notice(self, *, retry: bool) -> None:
+        self.use_legacy_change_index()
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         owner = self.ready_submission_recipient()
         _ = self.file_response(owner.id)
@@ -1138,7 +1620,7 @@ window.fetch=(url,options)=>{
         change = next(item for item in items if item.type == review_items.ReviewType.CHANGE)
         rows = [*items, *(replace(change, key=f'change-{number}', id=f'C{number}', title=f'Check layout change {number}')
                           for number in range(4, 85))]
-        with patch.object(review_items, 'read', return_value=rows):
+        with patch_snapshot_records(rows):
             return browser_markup(self.root)
 
     def change_with_unread_answer(self) -> str:
@@ -1152,6 +1634,7 @@ window.fetch=(url,options)=>{
         return key
 
     def check_not_saved_list(self, steps: str, *, card_key: str = '', listing: bytes | None = None) -> None:
+        self.use_legacy_change_index()
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,until}=fixtureUndo(),failures=[],content=document.querySelector('[data-review]');
@@ -1828,7 +2311,7 @@ function installCardTransport(view){
 """)
 
     def check_not_saved_snapshot_retry(self, page: str, initial: dict[str, object], fresh: dict[str, object],
-                                       steps: str) -> None:
+                                       steps: str, *, other_key: str = 'page-owner/C2') -> None:
         setup = r"""
   const fetchSnapshot=window.fetch,posts=[],replies=[];
   window.fetch=(url,options)=>{
@@ -1845,7 +2328,7 @@ function installCardTransport(view){
   const list=document.querySelector('#review-draft-list');
   const refuse=async key=>{
    await until(()=>posts.length===1,'the first POST');
-   await open('page-owner/C2');
+   await open(OTHER_KEY);
    shown='fresh';
    replies[0](Response.json({reason:'this item changed while Review was open.'},{status:409}));
    await until(()=>document.querySelector('[data-review]').dataset.version===snapshots.fresh.version,'the refreshed index');
@@ -1854,12 +2337,13 @@ function installCardTransport(view){
    await until(()=>entry && !entry.querySelector('button').disabled,'the list action');
    return entry;
   };
-"""
+""".replace('OTHER_KEY', json.dumps(other_key))
         self.assertEqual(firefox_probe_results(snapshot_probe_page(
             page, {'initial': initial, 'fresh': fresh}, setup+steps)), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_retries_the_original_later_deadline(self) -> None:
+        self.use_legacy_change_index()
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf',
                                  'undo_seconds=0\nlater_soon_minutes=30\n')
         key = 'page-owner/C1'
@@ -1895,6 +2379,7 @@ function installCardTransport(view){
     def test_not_saved_list_requires_a_new_choice_for_a_changed_approval_recipient(self) -> None:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=0\n')
         key, _ = self.decisions()
+        other = self.question()
         page, initial = self.browser_snapshot(review_items.read(self.root))
         doc = self.fixture.temporary / 'destination.md'
         _ = doc.write_text(self.fixture.production.read_text())
@@ -1935,7 +2420,7 @@ function installCardTransport(view){
         for assignee in ('', self.fixture.unit.id):
             with self.subTest(assignee=assignee):
                 self.check_not_saved_snapshot_retry(page, initial, fresh, steps.replace(
-                    'KEY', json.dumps(key)).replace('ASSIGNEE', json.dumps(assignee)))
+                    'KEY', json.dumps(key)).replace('ASSIGNEE', json.dumps(assignee)), other_key=other)
 
     def test_review_draft_retry_refuses_a_recipient_change_after_the_card_loads(self) -> None:
         key = 'page-owner/C1'
@@ -1957,6 +2442,7 @@ function installCardTransport(view){
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_requires_the_original_card_state_and_action(self) -> None:
+        self.use_legacy_change_index()
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=0\n')
         key = 'page-owner/C1'
         records = review_items.read(self.root)
@@ -2031,6 +2517,7 @@ function installCardTransport(view){
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_retries_an_offscreen_refusal_through_the_card(self) -> None:
+        self.use_legacy_change_index()
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch:fetchPage,until}=fixtureUndo(),failures=[],content=document.querySelector('[data-review]');
@@ -2403,7 +2890,8 @@ function installCardTransport(view){
         self.assertIn(words.encode(), snapshot.body(created.key))
 
     def assert_index_title(self, item: review_items.ReviewItem, title: str) -> None:
-        entry, = review_page.filter_index([item], staff.snapshot())
+        members = staff.snapshot()
+        entry = review_page.card_entry(item, members, staff_names.StaffNames(members), user_zone())
         self.assertEqual(entry['title'], title)
         self.assertEqual(unpack_index(review_page.index_json([entry]))[0]['title'], title)
 
@@ -2437,9 +2925,9 @@ function installCardTransport(view){
         snapshot = review_page.build_snapshot(self.root)
         with patch.object(the_list, 'load', side_effect=AssertionError('A Review body read a List item.')):
             body = snapshot.body(key).decode()
-        place = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, target.number)
-        href = html.escape('/console/?' + urlencode({'page': 'studio', 'at.studio': place}))
-        anchor = (f'<a class="list-number-reference" target="_top" href="{href}"'
+        place = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, target.number, only_item=True)
+        href = html.escape(place)
+        anchor = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog" href="{href}"'
                   ' title="Compare &lt;the&gt; results">2262</a>')
         self.assertIn(f'check item {anchor}?', body)
         self.assertIn(f'Use List {anchor} after 3 runs.', body)
@@ -2491,6 +2979,7 @@ function installCardTransport(view){
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_card_shows_the_title_ask_and_feedback_once(self) -> None:
+        self.use_legacy_change_index()
         long_title = 'W'*100
         equal = self.fixture.file_user_question(long_title, question=long_title)
         title, ask = 'Layout choice', 'Which width should the page use?'
@@ -2670,7 +3159,7 @@ function installCardTransport(view){
         lines = ledger.read_text().splitlines()
         self.assertTrue(lines[2].endswith(' — proposed'))
         self.assertEqual([(event.words, event.who) for event in efficiency_reviews.read(ledger)['E3'].log],
-                         [('moved to List item 3', 'nate'), ('Approve: List item 3 assigned to ledger-owner', 'nate')])
+                         [('moved to List item 3', 'nate'), ('Approve: #3 assigned to ledger-owner', 'nate')])
         self.assertIs(efficiency_reviews.read(ledger)['E3'].mark, review_events.ReviewMark.DONE)
         with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(decision_items.move('efficiency', write=True), 0)
@@ -2681,7 +3170,7 @@ function installCardTransport(view){
         _ = the_list.close(keeper.id, 'L1', 'Not now.', source=the_list.PAGE_SOURCE)
         self.assertTrue(ledger.read_text().splitlines()[0].endswith(' — declined'))
         self.assertEqual([event.words for event in efficiency_reviews.read(ledger)['E1'].log],
-                         ['moved to List item 1', 'Decline: List item 1 closed'])
+                         ['moved to List item 1', 'Decline: #1 closed'])
         done = the_list.load(keeper.id, 'L1')
         self.assertEqual((done.state, done.closing_words), (the_list.ItemState.CLOSED, 'Not now.'))
 
@@ -2703,7 +3192,7 @@ function installCardTransport(view){
             self.assertEqual((result.returncode, result.stderr), (0, ''), result.stderr)
             self.assertEqual(ledger.read_text().splitlines()[3], '- 2026-11-04 tests: Shorter checks — declined')
             self.assertEqual([event.words for event in efficiency_reviews.read(ledger)['E4'].log],
-                             ['moved to List item 4', 'Decline: List item 4 closed'])
+                             ['moved to List item 4', 'Decline: #4 closed'])
 
     def test_proposals_become_untagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")
@@ -2748,13 +3237,13 @@ function installCardTransport(view){
         issue = Issue(folder / 'Fewer checks.md', issue_store.frontmatter(folder / 'Fewer checks.md'))
         self.assertIsInstance(proposal_issue.proposal_progress(issue), proposal_issue.InProgress)
         self.assertEqual(issue.value('unit'), self.fixture.unit.id)
-        self.assertIn('Approve: List item 1 assigned to', proposal_issue.review_log(issue)[-1].words)
+        self.assertIn('Approve: #1 assigned to', proposal_issue.review_log(issue)[-1].words)
         self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.NEW)
         _ = the_list.close(keeper.id, 'L4', 'Not now.', source=the_list.PAGE_SOURCE)
         logs_issue = Issue(folder / 'Tidy logs.md', issue_store.frontmatter(folder / 'Tidy logs.md'))
         self.assertIsInstance(proposal_issue.decision_answer(logs_issue), proposal_issue.DeclinedDecision)
         self.assertEqual(logs_issue.value('style_answer_words'), 'Not now.')
-        self.assertEqual(proposal_issue.review_log(logs_issue)[-1].words, 'Decline: List item 4 closed')
+        self.assertEqual(proposal_issue.review_log(logs_issue)[-1].words, 'Decline: #4 closed')
         later_issue = folder / 'Some later idea.md'
         _ = later_issue.write_text(later_issue.read_text().replace('status: open', 'status: closed', 1))
         with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
@@ -2786,8 +3275,8 @@ function installCardTransport(view){
             item = review_items.read_current(self.root, retained, snapshot.members)
             normalized = review_items.normalize_times(item, snapshot.zone)
             self.assertEqual(normalized, snapshot.records[key])
-            self.assertEqual(review_page.filter_index([normalized], snapshot.members)[0],
-                             next(entry for entry in snapshot.entries if entry['key'] == key))
+            self.assertEqual(review_page.filter_index([normalized], snapshot.members),
+                             [entry for entry in snapshot.entries if entry['key'] == key])
 
         for key in (change, question, issue, backlog, investigation_key, efficiency):
             with self.subTest(source=key):
@@ -3253,9 +3742,16 @@ function installCardTransport(view){
                     return self.get()
 
         keeper, identity, key, path = self.completed_list_investigation()
+        unrelated = self.legacy_investigation()
+        _ = investigation.mark_read(unrelated.owner, unrelated.id)
+        unrelated_path = investigation.review_record_path(unrelated.owner, unrelated.id)
         row = the_list.folder(keeper) / f'{identity}.md'
-        cache = FixtureCache(self.root, start_worker=False, interval=0.02)
+        with patch.object(investigation, 'read_review_record', wraps=investigation.read_review_record) as read_body:
+            cache = FixtureCache(self.root, start_worker=False, interval=0.02)
         self.addCleanup(cache.close)
+        body_paths = [cast(Path, call.args[0]) for call in read_body.call_args_list]
+        self.assertIn(path, body_paths, 'The build reads the linked Investigation body.')
+        self.assertNotIn(unrelated_path, body_paths, 'The build skips the unrelated completed Investigation body.')
         status = change_page.DeliveryStatus(self.root)
 
         def detail(snapshot: review_page.ReviewSnapshot) -> bytes:
@@ -3275,9 +3771,11 @@ function installCardTransport(view){
         _ = the_list.unlink(keeper, identity, (key,), source='test')
         unlinked = cache.after_write(row)
         self.assertNotIn(b'Reviews done', detail(unlinked))
+        _ = path.write_bytes(original.replace(b'Original cause', b'Final cause'))
+        self.assertNotIn(key, cache.after_write(path).list_detail_records)
         _ = the_list.link(keeper, identity, (key,), source='test')
         relinked = cache.after_write(row)
-        self.assertEqual(relinked.list_detail_records[key].title, 'Updated cause')
+        self.assertEqual(relinked.list_detail_records[key].title, 'Final cause')
 
     def test_unreadable_list_only_investigation_has_the_disk_read_notice(self) -> None:
         _, _, key, path = self.completed_list_investigation()
@@ -3294,6 +3792,351 @@ function installCardTransport(view){
         notice = f'Could not load {path}.'
         self.assertIn(notice, sources.notices.values())
         self.assertIn(notice, snapshot.notices)
+
+    def test_malformed_linked_investigation_with_an_old_filename_keeps_the_notice(self) -> None:
+        _, _, key, current = self.completed_list_investigation()
+        archived = current.parent / 'archive' / 'old-report.md'
+        archived.parent.mkdir()
+        original = current.read_bytes()
+        invalid = re.sub(rb'(?m)^question_length: .*$', b'question_length: "invalid"', original)
+        self.assertNotEqual(invalid, original)
+        _ = archived.write_bytes(invalid)
+        sources = review_items.ReviewSourceStamps()
+        with patch.object(review_items, 'log_source_failure'):
+            disk = list_page.read_linked_reviews(self.root, members=staff.snapshot(), sources=sources)
+            snapshot = review_page.build_snapshot(self.root)
+        notice = f'Could not load {archived}.'
+        self.assertIn(notice, sources.notices.values())
+        self.assertIn(notice, snapshot.notices)
+        self.assertEqual(snapshot.list_detail_records[key], {item.key: item for item in disk}[key])
+
+    def linked_question_copies(self) -> tuple[staff.StaffId, str, str, update_registration.QuestionRecord, Path]:
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Follow up on the question', owner=self.fixture.unit.id, source='test', changes={})
+        key = self.question('Current question copy')
+        _ = the_list.link(keeper, item.id, (key,), source='test')
+        current = update_registration.read_question_record(self.question_path(key))
+        archive = current.path.parent / 'archive' / current.path.name
+        archive.parent.mkdir()
+        archived = replace(current, path=archive, status='closed',
+                           item={**current.item, 'text': 'Archived question copy', 'since': '2026-11-13T12:00'})
+        update_registration.write_question_record(archived)
+        return keeper, item.id, key, current, archive
+
+    def test_linked_question_uses_the_same_copy_as_the_full_read(self) -> None:
+        keeper, identity, key, current, archived = self.linked_question_copies()
+        path = the_list.folder(keeper) / f'{identity}.md'
+        with (patch.object(review_items, 'question_items', wraps=review_items.question_items) as questions,
+              patch.object(review_items, 'investigation_items', wraps=review_items.investigation_items) as reports):
+            snapshot = review_page.build_snapshot(self.root)
+            refreshed = review_page.refresh_list_handoffs(
+                snapshot, {path: review_page.source_stamp(path)}, review_root=self.root)
+        questions.assert_called_once()
+        reports.assert_called_once()
+        self.assertEqual(refreshed.list_detail_records[key], snapshot.list_detail_records[key])
+        self.assertEqual(review_items.source_path(snapshot.records[key]), current.path)
+        disk = {item.key: item for item in list_page.read_linked_reviews(self.root, members=snapshot.members)}
+        self.assertEqual(review_items.source_path(disk[key]), archived)
+        records = snapshot.records
+        assert isinstance(records, review_page.ReviewCardRecords)
+        entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+        with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+            self.assertEqual(review_items.source_path(
+                list_page.linked_reviews(self.root, snapshot.members, records, entry.item)[key]), current.path)
+            detail = list_page.render_item_detail(self.root, entry, status=self.status, review_records=records)
+        read.assert_not_called()
+        from_disk = list_page.render_item_detail(
+            self.root, entry, status=self.status, review_records=list_page.LinkedReviewRead.FROM_DISK)
+        marker = b'<div data-list-review-links>'
+        reviewed = detail.partition(marker)[2].partition(b'</div>')[0]
+        self.assertIn(b'1 review for you', reviewed)
+        self.assertEqual(reviewed, from_disk.partition(marker)[2].partition(b'</div>')[0])
+
+    def test_unlinked_question_can_change_the_linked_duplicate_choice(self) -> None:
+        _, _, key, current, archived = self.linked_question_copies()
+        update_registration.write_question_record(replace(current, status='closed'))
+        before = review_page.build_snapshot(self.root)
+        self.assertEqual(review_items.source_path(before.list_detail_records[key]), archived)
+        neighbor = self.question('An unlinked question follows the archived copy')
+        other = update_registration.read_question_record(current.path.with_name(neighbor.rsplit('/', 1)[-1]))
+        update_registration.write_question_record(replace(other, status='closed', item={
+            **other.item, 'since': '2026-11-11T12:00', 'follows': 'Archived question copy'}))
+        disk = {item.key: item for item in list_page.read_linked_reviews(self.root, members=staff.snapshot())}
+        self.assertEqual(review_items.source_path(disk[key]), current.path)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(snapshot.list_detail_records[key], disk[key])
+        self.assertNotIn(neighbor, snapshot.list_detail_records)
+
+    def test_two_open_question_copies_use_one_order_in_all_list_reads(self) -> None:
+        keeper, identity, key, current, archive = self.linked_question_copies()
+        update_registration.write_question_record(replace(
+            update_registration.read_question_record(archive), status='open'))
+        neighbor = self.question('An unlinked question follows the archived copy')
+        other = update_registration.read_question_record(current.path.with_name(neighbor.rsplit('/', 1)[-1]))
+        update_registration.write_question_record(replace(other, item={
+            **other.item, 'since': '2026-11-11T12:00', 'follows': 'Archived question copy'}))
+        item = the_list.link(keeper, identity, ('question/missing',), source='test')
+        entry = list_page.ListRecord(keeper, item)
+        snapshot = review_page.build_snapshot(self.root)
+        winner = snapshot.list_detail_records[key]
+        self.assertEqual(review_items.source_path(winner), archive)
+        copy = f'list-copy={review_page.list_review_copy(winner)}'.encode()
+        disk = list_page.LinkedReviewRead.FROM_DISK
+        updates = list_page.render_review_updates(
+            self.root, snapshot.members, disk, disk_cache=list_page.LinkedReviewCache())
+        self.assertIn(copy, updates.encode())
+        for records in (snapshot.records, disk):
+            detail = list_page.render_item_detail(self.root, entry, status=self.status, review_records=records)
+            self.assertIn(copy, detail)
+
+    def test_full_list_item_uses_the_retained_question_copy(self) -> None:
+        keeper, identity, key, current, archived = self.linked_question_copies()
+        entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+        marker = b'<div data-list-review-links>'
+        for source, summary in ((current.path, b'1 review for you'), (archived, b'Reviews done')):
+            with self.subTest(source=source):
+                if source == archived:
+                    current.path.unlink()
+                snapshot = review_page.build_snapshot(self.root)
+                selected = snapshot.list_detail_records[key]
+                self.assertEqual(review_items.source_path(selected), source)
+                self.assertEqual(key in snapshot.records, source == current.path)
+                with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+                    main = list_page.render(self.root, status=self.status, review_records=snapshot.records)
+                    updates = list_page.render_review_updates(self.root, snapshot.members, snapshot.records).encode()
+                    detail = list_page.render_item_detail(self.root, entry, status=self.status,
+                                                          review_records=snapshot.records)
+                read.assert_not_called()
+                row = main.split(f'data-key="{entry.key}"'.encode(), 1)[1].split(b'</tbody>', 1)[0]
+                links = detail.partition(marker)[2].partition(b'</div>')[0]
+                copy = f'list-copy={review_page.list_review_copy(selected)}'.encode()
+                for markup in (row, links):
+                    self.assertIn(summary, markup)
+                    self.assertIn(copy, markup)
+                self.assertEqual(updates.partition(marker)[2].partition(b'</div>')[0], links)
+
+    def test_saved_list_action_uses_the_retained_question_copy(self) -> None:
+        keeper, identity, key, current, archived = self.linked_question_copies()
+        for has_current in (True, False):
+            with self.subTest(has_current=has_current):
+                if not has_current:
+                    current.path.unlink()
+                snapshot = review_page.build_snapshot(self.root)
+                source = current.path if has_current else archived
+                self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), source)
+                summary = '1 review for you' if has_current else 'Reviews done'
+                entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+                request, token = list_page.signed_item_request(entry, list_page.form_secret(self.root))
+                body = urlencode(dict(keeper=keeper, id=identity, request=request, token=token,
+                                      action='read', words='', until=''))
+                with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+                    _, saved = list_page.save_action(self.root, body, self.status, include_detail=True,
+                                                     review_records=snapshot.records)
+                    recovered = list_page.saved_action_state(keeper, identity, status=self.status, include_detail=True,
+                                                             review_records=snapshot.records)
+                    updates = list_page.render_review_updates(self.root, snapshot.members, snapshot.records)
+                assert saved is not None
+                self.assertIn(summary, saved.get('detail_html', ''))
+                self.assertIn(summary, recovered.get('detail_html', ''))
+                self.assertIn(summary, updates)
+                read.assert_not_called()
+
+    def test_list_refresh_replaces_a_removed_archived_copy(self) -> None:
+        keeper, identity, key, current, archived = self.linked_question_copies()
+        update_registration.write_question_record(replace(current, status='closed'))
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archived)
+        archived.unlink()
+        item = the_list.link(keeper, identity, ('missing/C1',), source='test')
+        before = list_page.linked_reviews(self.root, snapshot.members, snapshot.records, item)
+        self.assertEqual(review_items.source_path(before[key]), archived)
+        refreshed = review_page.build_snapshot(self.root)
+        reviews = list_page.linked_reviews(self.root, refreshed.members, refreshed.records, item)
+        self.assertEqual(review_items.source_path(reviews[key]), current.path)
+
+    def test_publication_passes_both_question_copies_to_the_resolver(self) -> None:
+        _, _, key, current, archive = self.linked_question_copies()
+        resolve = review_page.resolve_list_reviews
+        paths: list[Path] = []
+
+        def track(records: list_page.ReviewRecords, request: review_page.ListReviewKeys,
+                  *, read: Callable[[frozenset[str]], Iterable[review_items.ReviewItem]],
+                  members: staff.StaffSnapshot, mode: review_page.ListReviewReadMode) -> Mapping[review_page.ListReviewKey, review_items.ReviewItem]:
+            def candidates(keys: frozenset[str]) -> Iterator[review_items.ReviewItem]:
+                for item in read(keys):
+                    if item.key == key:
+                        paths.append(review_items.source_path(item))
+                    yield item
+
+            return resolve(records, request, read=candidates, members=members, mode=mode)
+
+        with patch.object(review_page, 'resolve_list_reviews', side_effect=track):
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(paths, [current.path, archive], 'Publication must pass both ordered copies to the resolver.')
+        self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), current.path)
+
+    def test_list_review_cache_checks_only_the_missing_links(self) -> None:
+        keeper, identity, key, current, _ = self.linked_question_copies()
+        current.path.unlink()
+        item = the_list.link(keeper, identity, ('question/missing',), source='test')
+        snapshot = review_page.build_snapshot(self.root)
+        archived = snapshot.list_detail_records[key]
+        cache = list_page.LinkedReviewCache()
+
+        def read(_root: Path, _members: staff.StaffSnapshot, scope: record_store.HistoryScope,
+                 _sources: review_items.ReviewSourceStamps | None, keys: frozenset[str] | None
+                 ) -> tuple[tuple[review_items.ReviewItem, ...], dict[Path, record_store.FileStamp]]:
+            return (() if scope is record_store.HistoryScope.CHECKOUT or key not in (keys or ()) else (archived,)), {}
+
+        with patch.object(cache, '_read_disk', side_effect=read) as project:
+            for _ in range(2):
+                reviews = list_page.linked_reviews(self.root, snapshot.members, snapshot.records, item, disk_cache=cache)
+                self.assertEqual(reviews, {key: archived})
+        self.assertEqual([call.args[2] for call in project.call_args_list],
+                         [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.ALL])
+        self.assertEqual([call.args[4] for call in project.call_args_list], [frozenset({'question/missing'})] * 2)
+
+    def test_deferred_list_updates_use_question_checkout_before_history(self) -> None:
+        _, _, key, current, archive = self.linked_question_copies()
+        snapshot = review_page.build_snapshot(self.root)
+        card = snapshot.records[key]
+        self.assertEqual(review_items.source_path(card), current.path)
+        archived = next(item for item in list_page.read_linked_reviews(self.root, members=snapshot.members)
+                        if review_items.source_path(item) == archive)
+        cache = list_page.LinkedReviewCache()
+        disk = list_page.LinkedReviewRead.FROM_DISK
+
+        def read(_root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
+                 history_scope: record_store.HistoryScope, keys: frozenset[str] | None = None
+                 ) -> list[review_items.ReviewItem]:
+            del members, sources
+            self.assertEqual(keys, frozenset({key}))
+            if history_scope is record_store.HistoryScope.ALL:
+                return [archived]
+            return [card] if current.path.exists() else []
+
+        with patch.object(list_page, 'read_linked_reviews', side_effect=read) as project:
+            updates = list_page.render_review_updates(self.root, snapshot.members, disk, disk_cache=cache)
+            self.assertIn('1 review for you', updates)
+            self.assertIn(f'list-copy={review_page.list_review_copy(card)}', updates)
+            self.assertEqual([call.kwargs['history_scope'] for call in project.call_args_list],
+                             [record_store.HistoryScope.CHECKOUT])
+            current.path.unlink()
+            cache = list_page.LinkedReviewCache()
+            for _ in range(2):
+                updates = list_page.render_review_updates(self.root, snapshot.members, disk, disk_cache=cache)
+                self.assertIn('Reviews done', updates)
+                self.assertIn(f'list-copy={review_page.list_review_copy(archived)}', updates)
+        self.assertEqual([call.kwargs['history_scope'] for call in project.call_args_list],
+                         [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.CHECKOUT,
+                          record_store.HistoryScope.ALL])
+
+    def test_saved_question_publication_keeps_the_copy_after_an_edit_and_close_with_a_missing_link(self) -> None:
+        keeper, identity, key, current, archive = self.linked_question_copies()
+        _ = the_list.link(keeper, identity, ('question/missing',), source='test')
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        before = cache.get()
+        self.assertEqual(review_items.source_path(before.list_detail_records[key]), current.path)
+        self.assertEqual(before.list_detail_records[key].state, review_items.ReviewState.OPEN)
+        copy = review_page.list_review_copy(before.list_detail_records[key])
+        current = replace(current, item={**current.item, 'text': 'Edited question copy'})
+        update_registration.write_question_record(current)
+        edited, _ = cache.publish_record(before, key)
+        self.assertEqual(review_page.list_review_copy(edited.list_detail_records[key]), copy)
+        self.assertEqual(edited.list_detail_records[key].title, 'Edited question copy')
+        update_registration.write_question_record(replace(current, status='closed'))
+        partial, _ = cache.publish_record(edited, key)
+        self.assertTrue(partial.partial)
+        self.assertEqual(partial.list_detail_records[key].state, review_items.ReviewState.DONE)
+        self.assertEqual(partial.saved_list_records[key], partial.list_detail_records[key])
+        entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+        self.assertTrue(archive.is_file())
+        request, token = list_page.signed_item_request(entry, list_page.form_secret(self.root))
+        body = urlencode(dict(keeper=keeper, id=identity, request=request, token=token, action='read', words='', until=''))
+        _, saved = list_page.save_action(self.root, body, self.status, include_detail=True,
+                                         review_records=partial.records)
+        detail = list_page.render_item_detail(self.root, entry, status=self.status, review_records=partial.records)
+        assert saved is not None
+        for markup in (saved.get('detail_html', ''), detail.decode()):
+            self.assertIn(list_page.REVIEW_UNAVAILABLE, markup)
+            self.assertIn(f'list-copy={copy}', markup)
+            self.assertNotIn('1 review for you', markup)
+
+    def test_deferred_list_updates_find_an_open_question_in_history(self) -> None:
+        _, _, key, current, archive = self.linked_question_copies()
+        document = self.fixture.production
+
+        def git(*words: str) -> None:
+            _ = subprocess.run(['git', '-C', str(document.parent), '-c', 'user.name=Fixture',
+                                '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+                                *words], check=True, capture_output=True, text=True)
+
+        git('init', '-b', 'main')
+        git('add', '--', document.name)
+        git('commit', '-m', 'Add the production document')
+        former = self.fixture.temporary / 'former-questions'
+        former.mkdir()
+        git('switch', '-c', 'former')
+        _ = document.write_text(document.read_text() + f'- **Proposals:** `{former}`\n')
+        git('commit', '-am', 'Declare the former Question store')
+        git('switch', 'main')
+        history = former / current.path.name
+        update_registration.write_question_record(replace(current, path=history))
+        update_registration.write_question_record(replace(current, status='closed'))
+        archive.unlink()
+
+        snapshot = review_page.build_snapshot(self.root)
+        selected = snapshot.list_detail_records[key]
+        self.assertEqual(review_items.source_path(selected), history)
+        with patch.object(record_store, 'known_folders', wraps=record_store.known_folders) as folders:
+            updates = list_page.render_review_updates(self.root, snapshot.members, list_page.LinkedReviewRead.FROM_DISK,
+                                                     disk_cache=list_page.LinkedReviewCache())
+        self.assertIn('1 review for you', updates)
+        self.assertIn(f'list-copy={review_page.list_review_copy(selected)}', updates)
+        checkout = [call.args[:2] for call in folders.call_args_list
+                    if call.kwargs.get('history_scope') is record_store.HistoryScope.CHECKOUT]
+        self.assertEqual(checkout, [(record_store.RecordKind.QUESTION, current.owner)])
+        history_reads = [call.args[:2] for call in folders.call_args_list
+                         if call.kwargs.get('history_scope') is record_store.HistoryScope.ALL]
+        self.assertEqual(history_reads, [(record_store.RecordKind.QUESTION, current.owner)])
+
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        _ = cache.get()
+        update_registration.write_question_record(current)
+        fresh = review_page.build_snapshot(self.root)
+        active = fresh.records[key]
+        update_registration.write_question_record(replace(update_registration.read_question_record(
+            review_items.source_path(active)), status='closed'))
+        partial, _ = cache.publish_record(fresh, key)
+        remaining = current.path if review_items.source_path(active) == history else history
+        self.assertEqual(review_items.source_path(partial.list_detail_records[key]), remaining)
+        self.assertEqual(partial.list_detail_records[key].state, review_items.ReviewState.OPEN)
+        self.assertEqual(review_items.source_path(partial.records[key]), remaining)
+
+    def test_a_new_list_link_uses_the_full_question_copy_order(self) -> None:
+        keeper, identity, key, current, _ = self.linked_question_copies()
+        _ = the_list.unlink(keeper, identity, (key,), source='test')
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(review_items.source_path(snapshot.records[key]), current.path)
+        self.assertNotIn(key, snapshot.list_detail_records)
+        item = the_list.link(keeper, identity, (key,), source='test')
+        expected = list_page.linked_reviews(self.root, snapshot.members, list_page.LinkedReviewRead.FROM_DISK, item)
+        self.assertEqual(review_items.source_path(expected[key]), current.path)
+        actual = list_page.linked_reviews(self.root, snapshot.members, snapshot.records, item)
+        self.assertEqual(actual[key], expected[key])
+
+    def test_project_links_resolve_their_source_without_a_published_card(self) -> None:
+        proposal, efficiency = self.decisions()
+        snapshot = review_page.build_snapshot(self.root)
+        unpublished = replace(snapshot, records={})
+        for key in (proposal, efficiency):
+            with self.subTest(key=key):
+                item = snapshot.records[key]
+                link = review_page.ListReviewLink(key, review_page.list_review_copy(item))
+                selected = unpublished.resolve_list_link(self.root, link)
+                self.assertEqual(review_items.source_path(selected), review_items.source_path(item))
 
     def test_malformed_linked_question_keeps_the_full_read_notice_and_other_records(self) -> None:
         keeper, identity, report, _ = self.completed_list_investigation()
@@ -3331,6 +4174,35 @@ function installCardTransport(view){
         self.assertEqual([review_items.source_path(item) for item in matches], [archived, current])
         snapshot = review_page.build_snapshot(self.root)
         self.assertEqual(snapshot.list_detail_records[key], matches[-1])
+
+    def test_open_investigation_copy_wins_over_a_later_completed_copy(self) -> None:
+        owner = self.fixture.unit.id
+        report = investigation.file(owner, 'Original cause', 'Why did it stop?',
+                                    waiting_why='The owner must complete the investigation.')
+        _ = investigation.answer(owner, report.id, 'The cause is known.')
+        current = investigation.review_record_path(owner, report.id)
+        active = current.read_bytes()
+        _ = investigation.mark_read(owner, report.id)
+        archive = current.parent / 'archive' / 'earlier-copy.md'
+        archive.parent.mkdir()
+        self.assertFalse(report.submission_scope)
+        _ = archive.write_bytes(current.read_bytes().replace(report.filed.encode(), b'2027-01-01T12:00:00+00:00', 1))
+        _ = current.write_bytes(active)
+        keeper = fixture_member('producer', name='morty').id
+        key = review_items.investigation_record_key(report)
+        item = the_list.add(keeper, 'Follow up on the investigation', owner=owner, source='test', changes={})
+        before = review_page.build_snapshot(self.root)
+        item = the_list.link(keeper, item.id, (key,), source='test')
+        path = the_list.folder(keeper) / f'{item.id}.md'
+        snapshot = review_page.build_snapshot(self.root)
+        refreshed = review_page.refresh_list_handoffs(
+            before, {path: review_page.source_stamp(path)}, review_root=self.root)
+        disk = list_page.read_linked_reviews(self.root, members=snapshot.members)
+        self.assertEqual([review_items.source_path(review) for review in disk if review.key == key], [current, archive])
+        for records in (snapshot.records, refreshed.records, list_page.LinkedReviewRead.FROM_DISK):
+            selected = list_page.linked_reviews(self.root, snapshot.members, records, item)[key]
+            self.assertEqual(review_items.source_path(selected), current)
+            self.assertEqual(selected.state, review_items.ReviewState.OPEN)
 
     def test_list_only_review_does_not_change_the_browser_version(self) -> None:
         keeper, identity, key = self.done_change_and_list_item()
@@ -3393,21 +4265,22 @@ function installCardTransport(view){
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, report=report)
         build = review_page.build_snapshot
         previous = cache.get()
-        self.assertIn('page-owner/C1', {entry['key'] for entry in previous.entries})
+        self.assertIn('page-owner/C1', previous.records)
+        self.assertFalse(previous.entries)
         path = the_list.folder(keeper) / 'L2.md'
 
         def change_handoff() -> None:
             atomic_file.write_bytes_atomic(path, path.read_bytes().replace(b'page-owner/C1', b'page-owner/C2'))
 
-        updates = (('new', lambda: self.file_list_handoff(keeper), {'page-owner/C2', 'page-owner/C3'}),
-                   ('changed', change_handoff, {'page-owner/C1', 'page-owner/C3'}),
-                   ('removed', path.unlink, {'page-owner/C1', 'page-owner/C2', 'page-owner/C3'}))
+        updates = (('new', lambda: self.file_list_handoff(keeper), {'page-owner/C1'}),
+                   ('changed', change_handoff, {'page-owner/C2'}),
+                   ('removed', path.unlink, set[str]()))
         with (patch.object(cache, '_wake', ScanAfterWrite()),
               patch.object(review_page, 'build_snapshot', wraps=build) as full,
               ExitStack() as worker):
             _ = worker.callback(cache.close)
             cache.start()
-            for operation, write, visible in updates:
+            for operation, write, linked in updates:
                 with self.subTest(operation=operation):
                     reported.clear()
                     _ = write()
@@ -3431,7 +4304,8 @@ function installCardTransport(view){
                     self.assertIs(current.assets, previous.assets)
                     self.assertEqual(current.assets, expected.assets)
                     self.assertIs(current.records['page-owner/C3'], previous.records['page-owner/C3'])
-                    self.assertEqual({entry['key'] for entry in current.entries}, visible)
+                    self.assertFalse(current.entries)
+                    self.assertEqual({key for key, item in current.records.items() if review_items.on_list(item)}, linked)
                     self.assertEqual(json.loads(current.index_response())['index'],
                                      json.loads(expected.index_response())['index'])
                     previous = current
@@ -3461,7 +4335,9 @@ function installCardTransport(view){
             cache.synchronize()
             cheap.assert_called()
             full.assert_called()
-            self.assertIn('page-owner/C1', {entry['key'] for entry in cache.get().entries})
+            restored = cache.get()
+            self.assertNotIn('page-owner/C1', {entry['key'] for entry in restored.entries})
+            self.assertFalse(review_items.on_list(restored.records['page-owner/C1']))
 
     def assert_list_scan_failure_rebuilds_snapshot(self, *, unreadable_folder: bool) -> None:
         keeper = self.prepare_list_handoff('C1')
@@ -3771,7 +4647,7 @@ function installCardTransport(view){
         key = self.question('A question with a private body?')
         _ = review_page.submit(self.root, self.body('page-owner/C1', 'works'), self.status)
         snapshot = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', side_effect=AssertionError('A request read a store.')), patch.object(
+        with patch.object(review_page, 'snapshot_review_records', side_effect=AssertionError('A request read a store.')), patch.object(
                 staff, 'snapshot', side_effect=AssertionError('A request read staff.')):
             shell = snapshot.render(show='all').decode()
             card = snapshot.body(key).decode()
@@ -3812,7 +4688,7 @@ function installCardTransport(view){
             cache.invalidate()
             self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
             try:
-                with patch.object(review_items, 'read', side_effect=AssertionError('A request read a store.')):
+                with patch.object(review_page, 'snapshot_review_records', side_effect=AssertionError('A request read a store.')):
                     self.assertIs(cache.get(), previous, 'A request keeps the current snapshot during an update.')
                 _ = self.question('A newly filed question?')
             finally:
@@ -3953,7 +4829,7 @@ function installCardTransport(view){
         change = next(item for item in review_items.read(self.root) if isinstance(item.source, review_items.ChangeSource))
         assert isinstance(change.source, review_items.ChangeSource)
         image = replace(change, source=replace(change.source, row={**change.source.row, 'Image': 'fixture-image'}))
-        with patch.object(review_items, 'read', return_value=[image]), patch.object(
+        with patch_snapshot_records([image]), patch.object(
                 change_review, 'image_path', return_value='/fixture-image.svg'):
             snapshot = review_page.build_snapshot(self.root)
         # With a stamp on each input, the worker needs no timed full check.
@@ -4074,10 +4950,11 @@ function installCardTransport(view){
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_an_open_page_reloads_for_a_newer_script_after_a_visible_edit_or_save_ends(self) -> None:
+        self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'page-owner/C{number}', id=f'page-owner/C{number}',
                            state=review_items.ReviewState.OPEN) for number in range(1, 46)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             markup = browser_markup(self.root)
         self.assertEqual(markup.count(f'data-script-version="{review_page.SCRIPT_VERSION}"'), 1)
         # Review reads the snapshot version as JSON, so the newer script version comes in that answer.
@@ -4115,6 +4992,7 @@ function installCardTransport(view){
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_an_open_page_reloads_after_rollback_to_a_script_without_snapshot_order(self) -> None:
+        self.use_legacy_change_index()
         markup = browser_markup(self.root).replace('<body>', '<body style="min-height:1800px">', 1)
         older = r"""(url,options)=>{
  const query=new URL(url,location.href).searchParams;
@@ -4127,12 +5005,13 @@ function installCardTransport(view){
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_ask_keeps_later_edits_and_ignores_a_response_after_reopen(self) -> None:
+        self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         validating = replace(change, state=review_items.ReviewState.VALIDATING, actions=('question',))
-        with patch.object(review_items, 'read', return_value=[validating]):
+        with patch_snapshot_records([validating]):
             markup = browser_markup(self.root, show='all')
         rows = [replace(change, key=f'page-owner/C{number}', id=f'C{number}') for number in range(1, 61)]
-        with patch.object(review_items, 'read', return_value=rows):
+        with patch_snapshot_records(rows):
             open_markup = browser_markup(self.root)
         probe = r'''<script>
 (async()=>{
@@ -4215,9 +5094,10 @@ function installCardTransport(view){
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_retries_an_unavailable_body_with_the_same_version(self) -> None:
+        self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         validating = replace(change, state=review_items.ReviewState.VALIDATING, actions=('question',))
-        with patch.object(review_items, 'read', return_value=[validating]):
+        with patch_snapshot_records([validating]):
             markup = browser_markup(self.root, show='all')
         probe = r'''<script>
 (async()=>{
@@ -4236,8 +5116,8 @@ function installCardTransport(view){
   if(query.has('body')){
    const saved=query.has('saved');
    if(!saved) bodyReads++;
-   const body=unavailable || saved ? CARD_ERROR : fixtureBodies[query.get('body')]+
-    (recovered ? '<p>The saved question is now available.</p>' : '');
+   const body=unavailable || saved ? CARD_ERROR : fixtureBodies[query.get('body')].replace(studioDetailEnd,
+    (recovered ? '<p>The saved question is now available.</p>' : '')+studioDetailEnd);
    return Promise.resolve(new Response(body,{headers:{'X-Review-Version':version}}));
   }
   return Promise.resolve(Response.json({version,index,facts:pageRefreshFacts()}));
@@ -4294,6 +5174,7 @@ function installCardTransport(view){
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_shows_saved_actions_and_refreshes_until_delivery_ends(self) -> None:
+        self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         validating = replace(change, state=review_items.ReviewState.VALIDATING, actions=('question',))
         proposal, _ = self.decisions()
@@ -4383,7 +5264,7 @@ function installCardTransport(view){
                                                    (proposal_item, 'question', '#filter-show-open', False),
                                                    (proposal_item, 'feedback', '#filter-show-open', True)):
             with self.subTest(type=item.type, action=action):
-                with patch.object(review_items, 'read', return_value=[item]):
+                with patch_snapshot_records([item]):
                     markup = browser_markup(self.root)
                 script = (probe.replace('ACTION', json.dumps(action)).replace('FILTER', json.dumps(filter_id))
                           .replace('COMPLETED', json.dumps(completed)))
@@ -4391,6 +5272,7 @@ function installCardTransport(view){
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_closing_action_closes_when_the_saved_detail_is_unavailable(self) -> None:
+        self.use_legacy_change_index()
         markup = browser_markup(self.root)
         probe = r'''<script>
 (async()=>{
@@ -4427,11 +5309,12 @@ function installCardTransport(view){
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_history_opens_a_filtered_review_and_submits_only_its_own_form(self) -> None:
+        self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'page-owner/C{number}', id=f'page-owner/C{number}', title=title,
                            state=review_items.ReviewState.OPEN)
                    for number, title in ((1, 'Source task'), (2, 'Target task'))]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             markup = browser_markup(self.root)
         probe = r'''<script>
 (async()=>{
@@ -4507,6 +5390,7 @@ function installCardTransport(view){
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_windowed_rows_keep_open_cards_and_drafts_across_scroll_and_refresh(self) -> None:
+        self.use_legacy_change_index()
         _ = write_config_fixture(conf.path('review_links'), 'page_request_timeout_seconds=3\n')
         key = self.question()
         records = review_items.read(self.root)
@@ -4518,10 +5402,10 @@ function installCardTransport(view){
         records = [question]+[replace(change,key=f'page-owner/C{number}',id=f'page-owner/C{number}',
             title=f'Review change {number}', state=review_items.ReviewState.OPEN)
             for number in range(1,401)]
-        with patch.object(review_items,'read',return_value=records):
+        with patch_snapshot_records(records):
             initial = review_page.build_snapshot(self.root)
         changed = [replace(item,times=replace(item.times,updated=item.times.updated+timedelta(seconds=1))) for item in records]
-        with patch.object(review_items,'read',return_value=changed):
+        with patch_snapshot_records(changed):
             fresh = review_page.build_snapshot(self.root)
         fresh = replace(fresh,browser=change_page.ReviewBrowser('fresh-browser-token',''))
         expected_token = change_browser.row_token(fresh.browser,key)
@@ -4792,22 +5676,22 @@ function installCardTransport(view){
         requested_bodies: list[str] = []
         complete = threading.Event()
         current = [(initial, initial.sequence)]
-        with patch.object(review_items,'read',return_value=[
+        with patch_snapshot_records([
                 replace(item,title='A newer summary') if item.key=='page-owner/C4' else item
                 for item in changed]):
             newer = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', return_value=[
+        with patch_snapshot_records([
                 item for item in newer.records.values() if item.key != 'page-owner/C4']):
             accepted = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', return_value=[
+        with patch_snapshot_records([
                 replace(item, title='Which layout fits the release?') if item.key == key else item
                 for item in accepted.records.values()]):
             revised = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', return_value=[
+        with patch_snapshot_records([
                 replace(item, title='Which layout fits the next release?') if item.key == key else item
                 for item in revised.records.values()]):
             revised_again = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', return_value=[
+        with patch_snapshot_records([
                 item for item in revised_again.records.values() if item.key != 'page-owner/C6']):
             deleted = review_page.build_snapshot(self.root)
         transitions = {
@@ -4908,7 +5792,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
 
     def browser_snapshot(self, records: list[review_items.ReviewItem]) -> tuple[str, dict[str, object]]:
         """Render the page for these records, with the data its fetches read."""
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             built = review_page.build_snapshot(self.root)
         return built.render(show='all').decode(), {
             'version': built.version, 'facts': built.facts(), 'index': built.index_response().decode(),
@@ -4948,6 +5832,54 @@ STEPS
         probe = probe.replace("WAIT_FOR_BROWSER_STATE", WAIT_FOR_BROWSER_STATE).replace("STEPS", steps)
         probe = probe.replace("FRESH_CARD", json.dumps(fresh.decode()).replace('</', '<\\/'))
         self.assertEqual(self.firefox_probe_results(probe.encode(), reload_page=card), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_studio_refresh_rejects_a_cut_review_card(self) -> None:
+        self.studio_card_refresh_probe(r"""
+ const notice=doc.querySelector('[data-review-card-notice]');
+ const complete=await fresh().text();
+ let reads=0;
+ win.fetch=async()=>new win.Response(++reads===1 ? complete.slice(0,-1) : complete);
+ field.value='Keep the unsent words.';
+ field.dispatchEvent(new win.Event('input',{bubbles:true}));
+ refresh();
+ await until(()=>notice.textContent==='The card could not refresh. The card is unavailable.',
+  'the card refresh error',doc.body);
+ check(form()===original && field.value==='Keep the unsent words.' && reads===1,
+  'A cut response keeps the original card and its draft.');
+ refresh();
+ await until(()=>revision()==='fresh-revision','the complete card',doc.body);
+ check(form()!==original && form().elements.feedback.value==='Keep the unsent words.' && reads===2,
+  'The next refresh uses the complete response and keeps the draft.');
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_bookmarked_review_card_rejects_a_cut_body(self) -> None:
+        from scripts.review_links.test_page_frame import window_probe_results
+
+        key = self.change_with_unread_answer()
+        place = review_page.card_url(key)
+        card = review_page.build_snapshot(self.root).body(key, view=review_page.ReviewBodyView.CARD)
+        probe = br"""<iframe></iframe><script>
+const frame=document.querySelector('iframe');
+frame.addEventListener('load',()=>{
+ const failures=[];
+ const form=frame.contentDocument.querySelector('[data-review-form]');
+ const notice=frame.contentDocument.querySelector('[data-review-card-notice]');
+ if(CUT ? form || notice?.textContent!=='The card is unavailable.' || !notice.getClientRects().length
+        : !form || notice?.textContent)
+  failures.push('The bookmark shows a complete card or the existing failure notice.');
+ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+frame.src=PLACE;
+</script>"""
+        title = card.index(b'</title>') + len(b'</title>')
+        for end in (title, len(card) - 1, len(card)):
+            with self.subTest(end=end):
+                script = probe.replace(b'CUT', json.dumps(end < len(card)).encode())
+                script = script.replace(b'PLACE', json.dumps(place).encode())
+                self.assertEqual(window_probe_results(
+                    {review_page.PAGE_PATH: card[:end], '/probe': script}, '/probe', 'firefox'), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_refresh_keeps_the_pending_show_updates_action(self) -> None:
@@ -4997,9 +5929,11 @@ STEPS
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_defers_refresh_until_the_later_picker_closes(self) -> None:
         self.studio_card_refresh_probe(r"""
- const reply=Promise.withResolvers();
+ const reply=Promise.withResolvers(),url=win.location.href,realFetch=win.fetch.bind(win);
  let reads=0;
- win.fetch=()=>++reads===1 ? reply.promise : Promise.resolve(fresh());
+ // Count only card reads. The page can send other requests while the replacement shows.
+ win.fetch=(target,options)=>target!==url ? realFetch(target,options)
+  : ++reads===1 ? reply.promise : Promise.resolve(fresh());
  refresh();
  const toggle=original.querySelector('[data-later-toggle]');
  toggle.click();
@@ -5008,7 +5942,11 @@ STEPS
  const time=picker.querySelector('[data-later-time]');
  time.value='14:';
  time.dispatchEvent(new win.Event('input',{bubbles:true}));
- reply.resolve(fresh());
+ // The first read must end while the picker is open. Under load the body read can take more than two frames.
+ const first=fresh(),body=first.text.bind(first),bodyRead=Promise.withResolvers();
+ first.text=async()=>{const text=await body();bodyRead.resolve();return text;};
+ reply.resolve(first);
+ await bodyRead.promise;
  await frames();
  if(form()!==original || picker.hidden || time.value!=='14:')
   throw new Error('The refresh replaced the open picker or changed its partial time.');
@@ -5024,6 +5962,7 @@ STEPS
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_snapshot_sequence_accepts_a_clock_rollback(self) -> None:
+        self.use_legacy_change_index()
         key = self.change_with_unread_answer()
         record = replace(next(item for item in review_items.read(self.root) if item.key == key), key='change-1')
         page, initial = self.browser_snapshot([record])
@@ -5046,6 +5985,7 @@ STEPS
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_ignores_a_snapshot_older_than_the_saved_review(self) -> None:
+        self.use_legacy_change_index()
         key = self.change_with_unread_answer()
         record = next(item for item in review_items.read(self.root) if item.key == key)
         record = replace(record, key='change-1')
@@ -5077,7 +6017,56 @@ STEPS
             page, {'initial': initial, 'fresh': fresh}, steps)), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_answer_survives_an_older_index(self) -> None:
+        key = self.question()
+        question = next(item for item in review_items.read(self.root) if item.key == key)
+        question = replace(question, key='change-1')
+        page, initial = self.browser_snapshot([question])
+        older = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=1)))
+        current = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=2)))
+        _, stale = self.browser_snapshot([older])
+        _, card = self.browser_snapshot([current])
+        _, fresh = self.browser_snapshot([])
+        page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
+        steps = r"""
+ const content=document.querySelector('[data-review]'),fixtureFetch=window.fetch;
+ const pendingIndex=Promise.withResolvers();
+ let indexRequested=false;
+ window.fetch=async(url,options={})=>{
+  if(options.method==='POST'){
+   shown='stale';
+   return Response.json({answer:'Use the wide layout.',words_saved:true,state:'Done',detail_closed:true,
+    version:snapshots.fresh.version});
+  }
+  const query=new URL(url,location.href).searchParams;
+  if(query.has('body')) return new Response(snapshots.card.bodies[query.get('body')],
+   {headers:{'X-Review-Version':snapshots.card.version}});
+  if(query.has('index') && shown==='stale'){
+   indexRequested=true;return pendingIndex.promise;
+  }
+  return fixtureFetch(url,options);
+ };
+ row(1).querySelector('.list-toggle').click();
+ const form=await readyReviewCard(row(1));
+ const updated=JSON.parse(snapshots.card.index).index.r[0][8];
+ check(row(1).dataset.updated===updated,'The open card has the later question revision.');
+ check(content.dataset.version===snapshots.initial.version,'The index still shows the initial snapshot.');
+ form.elements.feedback.value='Use the wide layout.';
+ form.requestSubmit(form.querySelector('[value="answer"]'));
+ await until(()=>indexRequested && !row(1),'the refresh after the question leaves');
+ pendingIndex.resolve(new Response(snapshots.stale.index));
+ await until(()=>content.dataset.version===snapshots.stale.version,'the delayed index');
+ check(!row(1),'The delayed index must keep the answered question out.');
+ refresh();
+ await until(()=>content.dataset.version===snapshots.fresh.version,'the index that confirms the answer');
+ check(!row(1),'The confirmed index keeps the answered question out.');
+"""
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'stale': stale, 'card': card, 'fresh': fresh}, steps)), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_loads_the_new_card_before_or_after_the_index(self) -> None:
+        self.use_legacy_change_index()
         _ = self.question()
         items = review_items.read(self.root)
         question = next(item for item in items if item.type == review_items.ReviewType.QUESTION)
@@ -5097,7 +6086,7 @@ STEPS
         steps = r"""
   const requests=[],content=document.querySelector('[data-review]'),fixtureFetch=window.fetch;
   const response=(key,name)=>key in snapshots[name].bodies ? new Response(
-   snapshots[name].bodies[key]+'<span data-fixture-body="'+name+'"></span>',
+   snapshots[name].bodies[key].replace(studioDetailEnd,'<span data-fixture-body="'+name+'"></span>'+studioDetailEnd),
    {headers:{'X-Review-Version':snapshots[name].version}}) :
    new Response(null,{status:404,headers:{'X-Review-Version':snapshots[name].version}});
   let holdBody='',holdIndex=false,releaseBody,releaseIndex;
@@ -5245,6 +6234,7 @@ STEPS
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_loads_the_new_body_while_another_send_is_held(self) -> None:
+        self.use_legacy_change_index()
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         first = replace(change, key='change-1', id='C1')
@@ -5282,6 +6272,7 @@ STEPS
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_loads_a_saved_result_during_a_body_version_difference(self) -> None:
+        self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         first = replace(change, key='change-1', id='C1', state=review_items.ReviewState.OPEN)
         page, initial = self.browser_snapshot([first])
@@ -5297,7 +6288,8 @@ STEPS
      state:validating ? 'Validating' : 'Waiting',detail_revision:'saved',delivery_pending:false}));});
    if(query.has('saved')){
     reads.push(query.get('saved'));
-    const body=snapshots.fresh.bodies['change-1']+'<p data-saved-fixture>The saved result.</p>';
+    const body=snapshots.fresh.bodies['change-1'].replace(studioDetailEnd,
+     '<p data-saved-fixture>The saved result.</p>'+studioDetailEnd);
     return Promise.resolve(new Response(body,{headers:{'X-Review-Version':snapshots.fresh.version}}));
    }
    if(!query.has('body') && query.has('version')) return new Promise(()=>{});
@@ -5335,6 +6327,7 @@ STEPS
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_refresh_keeps_the_open_row_at_the_same_pixel(self) -> None:
+        self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         assert isinstance(change.source, review_items.ChangeSource)
         source = change.source
@@ -5420,6 +6413,7 @@ STEPS
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_review_log_scrolls_in_its_own_area(self) -> None:
+        self.use_legacy_change_index()
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'list_log_max_height_rem=9\n')
         page, initial = self.browser_snapshot(self.long_log_records())
         self.assertIn('style="--list-log-max-height:9rem"', page)
@@ -5447,6 +6441,7 @@ STEPS
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_review_refresh_keeps_the_open_log_position(self) -> None:
+        self.use_legacy_change_index()
         (page, initial), (_, fresh) = (self.browser_snapshot(self.long_log_records()),
                                        self.browser_snapshot(self.long_log_records(extra=1)))
         self.assertNotEqual(initial['version'], fresh['version'])
@@ -5477,6 +6472,7 @@ STEPS
                 self.assertEqual(self.firefox_probe_results(markup), [[]])
 
     def assert_saved_detail_keeps_the_open_log_position(self, reply: str) -> None:
+        self.use_legacy_change_index()
         """Save feedback on the open row with a scrolled log; the new detail has one more log entry."""
         (page, initial), (_, fresh) = (self.browser_snapshot(self.long_log_records()),
                                        self.browser_snapshot(self.long_log_records(extra=1)))
@@ -5545,6 +6541,7 @@ STEPS
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_saved_change_feedback_shows_its_state_and_keeps_its_detail(self) -> None:
         # 120 rows let the window drop the rows near the top while row 15 stays open.
+        self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'change-{number}', id=f'C{number}', title=f'Review change {number}',
                            state=review_items.ReviewState.OPEN) for number in range(1, 121)]
@@ -5604,6 +6601,7 @@ STEPS
         self.assertEqual(self.firefox_probe_results(markup), [[]])
 
     def assert_own_save_keeps_the_open_row(self, opener: str) -> None:
+        self.use_legacy_change_index()
         """Open change-15 with the opener, save feedback, and check the row stays open at the same pixel."""
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'change-{number}', id=f'C{number}', title=f'Review change {number}',
@@ -5648,6 +6646,7 @@ STEPS
         self.assert_own_save_keeps_the_open_row("row(15).querySelector('.list-toggle').click();")
 
     def handed_change_page(self, *, stale: bool = False) -> bytes:
+        self.use_legacy_change_index()
         """Return a probe page whose change-15 feedback save waits for finishSave().
 
         With stale, the page also serves a 'stale' snapshot: a new version that still shows change-15 Open.
@@ -5783,10 +6782,11 @@ STEPS
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_tab_reaches_adjacent_rows_after_a_distant_scroll(self) -> None:
+        self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'page-owner/C{number}', id=f'page-owner/C{number}')
                    for number in range(1, 401)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             page = self.fixture.temporary / 'tab-review.html'
             _ = page.write_bytes(review_page.build_snapshot(self.root).render())
         with self.firefox_commands(page.as_uri()) as command:
@@ -6291,7 +7291,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             (members, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER),
         ):
             with self.subTest(reference=reference, retained_collision=roster is shared_name):
-                item = review_items.for_you_item(replace(action, requester_reference=reference, requested_by=label),
+                item = for_you.review_item(replace(action, requester_reference=reference, requested_by=label),
                                                 roster)
                 self.assertEqual((item.owner, item.source_unit), (expected, expected))
 
@@ -6305,12 +7305,69 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                           requested_by=reference, reason='Confirm the folder.', waits='The release check',
                           concerns='Review', dedupe_key='check-path')
         with (staff.supplied_snapshot(staff.StaffSnapshot((owner,))),
-              patch.object(review_items, 'read', return_value=[])):
+              patch_snapshot_records([])):
             snapshot = review_page.build_snapshot(self.root)
         self.assertEqual([(entry['owner'], entry['ownerName']) for entry in snapshot.entries
                           if entry['type'] == 'for-you'],
                          [(owner.id, owner.name)] * 2)
         self.assertEqual(snapshot.page.count(b'data-owner-name="builds"'), 1)
+
+    def test_for_you_cards_keep_the_requester_when_no_chain_resolves(self) -> None:
+        first = replace(self.fixture.unit, name='Shared <name>')
+        second = replace(first, id=staff.StaffId(str(uuid4())), current_session=str(uuid4()))
+        service_collision = replace(second, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
+                                    current_session=str(uuid4()))
+        retired_unit_id = staff.StaffId(str(uuid4()))
+        orphan = staff.StaffRow(staff.StaffId(str(uuid4())), 'worker', 'Former worker',
+                                staff.ReportsTo(retired_unit_id), current_session=staff.StaffId(str(uuid4())))
+        members = staff.StaffSnapshot((first, second, service_collision, orphan))
+        missing_session = str(uuid4())
+        cases = (
+            (PRICE_READ_REQUESTER, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER),
+            (missing_session, missing_session, missing_session),
+            (first.name, first.name, 'Shared &lt;name&gt;'),
+            (retired_unit_id, 'Retired unit', 'Retired unit'),
+            (orphan.id, orphan.name, orphan.name),
+            ('', '', 'Not recorded'),
+        )
+        rows = tuple(for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
+            'natedev', '/fixture', name, 'Confirm the folder.', '', '', 'open', 'manual', '',
+            requester_reference=reference) for reference, name, _ in cases)
+        with (patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot(rows, (), members=members)),
+              patch.object(review_items, 'read', return_value=[])):
+            snapshot = review_page.build_snapshot(self.root)
+        for row, (_, _, expected) in zip(rows, cases, strict=True):
+            for page, card in (('Review', snapshot.body(row.key).decode()),
+                               ('For you', for_you_page.card(row, names=snapshot.names))):
+                with self.subTest(requester=row.requester_reference, page=page):
+                    self.assertEqual(card.count('<dt>Requester</dt>'), 1)
+                    self.assertIn(f'<dt>Requester</dt><dd>{expected}</dd>', card)
+                    self.assertNotIn('<dt>Unit</dt>', card)
+
+    def test_for_you_cards_show_the_units_chain_for_each_worker_role(self) -> None:
+        lead = fixture_member('showrunner', name='Release lead')
+        producer = fixture_member('producer', name='Console producer')
+        unit = replace(self.fixture.unit, name='Console unit', parent=staff.ReportsTo(lead.id))
+        roles: tuple[staff.WorkerRole, ...] = ('impl', 'astra-designer', 'astra-reviewer')
+        workers = tuple(staff.StaffRow(staff.StaffId(str(uuid4())), 'worker', role, staff.ReportsTo(unit.id),
+                                      current_session=staff.StaffId(str(uuid4())), role=staff.KnownWorkerRole(role))
+                        for role in roles)
+        members = staff.StaffSnapshot((unit, lead, producer, *workers))
+        _ = write_config_fixture(self.fixture.temporary / 'config' / 'producer_map.conf',
+                                 f'{unit.id}={producer.id}\n')
+        rows = tuple(for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
+            'natedev', '/fixture', worker.name, 'Confirm the folder.', '', '', 'open', 'manual', '',
+            requester_reference=worker.current_session) for worker in workers)
+        with (patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot(rows, (), members=members)),
+              patch.object(review_items, 'read', return_value=[])):
+            snapshot = review_page.build_snapshot(self.root)
+        for role, row in zip(roles, rows, strict=True):
+            for page, card in (('Review', snapshot.body(row.key).decode()),
+                               ('For you', for_you_page.card(row, names=snapshot.names))):
+                with self.subTest(role=role, page=page):
+                    fields = re.finditer(r'<dt>(Unit|Showrunner|Producer|Worker|Requester)</dt><dd>(.*?)</dd>', card)
+                    self.assertEqual([(field[1], re.sub('<[^>]+>', '', field[2])) for field in fields],
+                                     [('Unit', unit.name), ('Showrunner', lead.name), ('Producer', producer.name)])
 
     def test_for_you_owner_leaves_service_keys_and_combined_rebuild_labels_unresolved(self) -> None:
         cases: tuple[tuple[Literal['action', 'rebuild'], str], ...] = (('action', 'aws-unit'), ('rebuild', 'alice, bob'))
@@ -6321,7 +7378,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                 row = for_you.ForYouRow(f'{kind}/{uuid4()}', kind, 'Check the path', 'pwd',
                     'natedev', '/fixture', label, 'Confirm the folder.', 'The release check',
                     '2026-11-17T15:00:00+00:00', 'open', 'manual', '', requester_reference=requester)
-                item = review_items.for_you_item(row, staff.StaffSnapshot((member,)))
+                item = for_you.review_item(row, staff.StaffSnapshot((member,)))
                 self.assertEqual((item.owner, item.source_unit), (label, label))
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -6407,7 +7464,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         service_name = replace(same_name, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
                                current_session=staff.StaffId(str(uuid4())))
         # An open copy of the old action keeps its stored name; a withdrawn one never shows (nate, Nov 28).
-        action_item = review_items.for_you_item(
+        action_item = for_you.review_item(
             replace(for_you.action_row(store.get(action.key), owner.name), status='open'), members)
         other_id = self.fixture.unit.id
         keys = (question.key, action.key)
@@ -6456,6 +7513,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_for_you_navigation_and_review_actions_keep_the_review_draft(self) -> None:
+        self.use_legacy_change_index()
         _ = self.question()
         opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore GitHub access', 'cd /tmp\ngithub-warmup',
                                    'natedev', '/tmp', 'builder-unit', 'The login needs your browser.',
@@ -6682,7 +7740,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
             self.assertEqual(review_later.stored_times(review_later.path())[other], legacy_time.isoformat())
         review_later.save(key, until)
         snapshot = review_page.build_snapshot(self.root)
-        entry = next(item for item in snapshot.entries if item['key'] == key)
+        entry = review_page.card_entry(snapshot.records[key], snapshot.members, snapshot.names, snapshot.zone)
         self.assertEqual(entry['state'], review_items.ReviewState.VALIDATING)
         self.assertEqual(entry['hiddenUntil'], 0)
         self.assertEqual(entry['ownerName'], 'page-owner')
@@ -6698,7 +7756,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         _ = fields.pop('handed_at')
         _ = path.write_text(json.dumps(fields))
         snapshot = review_page.build_snapshot(self.root)
-        self.assertNotIn('handoff', next(item for item in snapshot.entries if item['key'] == key))
+        self.assertNotIn('handoff', review_page.card_entry(snapshot.records[key], snapshot.members,
+                                                          snapshot.names, snapshot.zone))
         card = snapshot.body(key).decode()
         self.assertIn('class="review-handoff">With ', card)
         self.assertNotIn('Validating for', card)
@@ -6723,7 +7782,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         self.addCleanup(cache.close)
         question = 'What is holding up validation?'
         current = cache.get()
-        self.assertEqual(next(entry['ownerName'] for entry in current.entries if entry['key'] == key), 'page-owner')
+        self.assertEqual(review_page.owner_name(current.records[key], current.members), 'page-owner')
         self.assertRegex(current.body(key).decode(), r'Sends to <span[^>]*data-color-text="role.showrunner"[^>]*>page-owner</span>')
         fields = self.card_body(current, key, 'question', question)
         sent = cache.save(fields, self.status)
@@ -6885,16 +7944,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
                              ['feedback: Adjust the spacing.', 'Answer: The spacing is adjusted.'])
         with self.subTest(state='read after Later'):
             snapshot = review_page.build_snapshot(self.root)
-            entries = unpack_index(review_page.index_json(snapshot.entries))
-            self.assertTrue(next(entry for entry in entries if entry['key'] == key).get('unreadAnswer'))
-            if shutil.which('firefox'):
-                proof = """<script>
-const row=document.querySelector('[data-list-item][data-key="'+KEY+'"]');
-const marked=row && !row.hidden && row.querySelector('[data-new-answer]')?.textContent==='New answer';
-void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Open Change needs a New answer mark.'])});
-</script>""".replace('KEY', json.dumps(key))
-                markup = snapshot.render().replace(b'</body>', proof.encode() + b'</body>')
-                self.assertEqual(self.firefox_probe_results(markup), [[]])
+            self.assertTrue(snapshot.records[key].unread_answer)
+            self.assertNotIn(key, {entry['key'] for entry in snapshot.entries})
             body = self.card_body(snapshot, key, 'read')
             _, result = review_page.submit(self.root, body, self.status, snapshot=snapshot)
             self.assertEqual(result, 'marked read')
@@ -7101,7 +8152,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Ope
         self.assertIn(record_table.SCRIPT,source)
         for label in review_page.HEADERS:
             self.assertIn(label+'<span data-sort-mark',source)
-        for kind in ('question','change','investigation'):
+        for kind in ('question', 'investigation'):
             self.assertIn(f'data-filter-value="{kind}"',source)
         cards = ''.join(review_page.build_snapshot(self.root).body(item.key).decode() for item in review_items.read(self.root))
         self.assertRegex(cards, r'<button[^>]*value="works"[^>]*>Works<template data-send-with-words')
@@ -7201,6 +8252,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Ope
                     self.assertIn('>'+label+' <b', group)
 
     def test_review_and_list_emit_the_same_owner_chip_markup_for_the_same_input(self) -> None:
+        _ = self.question()
         snapshot = review_page.build_snapshot(self.root)
         entry = snapshot.entries[0]
         owner = record_table.Chip(f'staff:{entry["owner"]}', entry['ownerHtml'] or html.escape(entry['ownerName']),
@@ -7222,7 +8274,8 @@ void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Ope
         records = review_items.read(self.root)
         members = staff.snapshot()
         entries = review_page.filter_index(records, members)
-        active = [item for item in records if item.state != review_items.ReviewState.DONE]
+        active = [item for item in records if item.state != review_items.ReviewState.DONE
+                  and item.type != review_items.ReviewType.CHANGE]
         self.assertEqual(len(entries), len(active))
         self.assertEqual({entry['state'] for entry in entries}, {'Open', 'Waiting'})
         self.assertIn(f'investigation/{waiting.owner}/{waiting.id}', {entry['key'] for entry in entries})
@@ -7243,7 +8296,8 @@ void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Ope
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_empty_state_filter_names_the_state_and_resets_to_all(self) -> None:
         deadline = datetime(2099, 1, 1, tzinfo=user_zone())
-        for key in ('page-owner/C1', 'page-owner/C2', 'page-owner/C3'):
+        for title in ('Which layout fits?', 'Which test passed?', 'Which color is visible?'):
+            key = self.question(title)
             review_later.save(key, deadline)
         markup = browser_markup(self.root)
         probe = r'''<script>
@@ -7288,6 +8342,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_show_chips_keep_counts_address_reload_and_refresh(self) -> None:
+        self.use_legacy_change_index()
         self.maxDiff: int | None = None
         proposals = self.decisions()
         question = self.question()
@@ -7624,6 +8679,7 @@ window.fetch=async(url,options)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_filter_counts_share_the_complete_index(self) -> None:
+        self.use_legacy_change_index()
         _ = self.question()
         _ = self.investigation(False)
         parked = investigation.file(self.fixture.unit.id, 'Later count fixture', 'Read the log.',
@@ -7752,7 +8808,7 @@ window.fetch=async(url,options)=>{
         other_question = self.fixture.file_user_question('Which label should the button use?', asker=other_source)
         records = [replace(item, owner=other_owner.id) if item.key == other_question else item
                    for item in review_items.read(self.root)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
             initial = cache.get()
             markup = browser_pages(initial, ('open',))['open']
@@ -7870,7 +8926,7 @@ window.fetch=async(url,options)=>{
         body = self.card_body(cache.get(), key, 'question', 'Can I use the wide layout on a phone?')
         _ = cache.save(body, self.status)
         records = [item for item in review_items.read(self.root) if item.key in (waiting_change, key)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             markup = browser_markup(self.root)
         probe = r'''<script>
 (async()=>{
@@ -7909,7 +8965,7 @@ window.fetch=async(url,options)=>{
         records = [replace(item, owner=other.id)
                    if item.key == other_question or item.type == review_items.ReviewType.CHANGE else item
                    for item in review_items.read(self.root)]
-        with (patch.object(review_items, 'read', return_value=records),
+        with (patch_snapshot_records(records),
               patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((opened, completed), (), members=staff.snapshot()))):
             markup = browser_markup(self.root, show='all')
         probe = r'''<script>
@@ -8000,12 +9056,12 @@ window.fetch=async(url,options)=>{
         owners = {fixture_member('showrunner', name=name).id: name
                   for name in ('natedev', 'second-owner', 'third-owner')}
         state_type = review_items.ReviewState
+        kinds = tuple(kind for kind in review_items.REVIEW_TYPES if kind != review_items.ReviewType.CHANGE)
         records: list[review_items.ReviewItem] = []
         for owner_index, owner in enumerate(owners):
-            for type_index, kind in enumerate(review_items.REVIEW_TYPES):
-                active = state_type.VALIDATING if kind == review_items.ReviewType.CHANGE else state_type.WAITING
+            for type_index, kind in enumerate(kinds):
                 states = ((state_type.OPEN, state_type.DONE) if kind == review_items.ReviewType.RESPONSE
-                          else (state_type.OPEN, active, state_type.DONE))
+                          else (state_type.OPEN, state_type.WAITING, state_type.DONE))
                 record_states = list(states)
                 for offset in range(owner_index + type_index):
                     record_states.append(states[(type_index + offset) % len(states)])
@@ -8014,26 +9070,22 @@ window.fetch=async(url,options)=>{
                     records.append(replace(examples[kind], key=key, id=key, owner=owner, source_unit=owner,
                                            state=state, actions=()))
 
-        validating = next(item for item in records if item.state == state_type.VALIDATING)
-        answered_key = 'change/validation-answer'
-        records.append(replace(validating, key=answered_key, id=answered_key, answer_time=datetime.now(user_zone())))
-
         show_states = {'open': (state_type.OPEN,),
                        'all': review_items.selected_states('active')}
         expected: dict[str, dict[str, dict[str, int]]] = {}
         for show, selected_states in show_states.items():
             expected[show] = {}
-            for kind in ('', *review_items.REVIEW_TYPES):
+            for kind in ('', *kinds):
                 if kind == review_items.ReviewType.BUG:
                     continue
                 counts = {str(owner): sum(item.owner == owner and
-                                          (item.state in selected_states or show == 'open' and item.key == answered_key) and
+                                          item.state in selected_states and
                                           (not kind or item.type == kind) for item in records)
                           for owner in owners}
                 expected[show][kind] = {'': sum(counts.values()), **counts}
 
         active = [item for item in records if item.state != state_type.DONE]
-        with patch.object(review_items, 'read', return_value=active):
+        with patch_snapshot_records(active):
             page = review_page.render(self.root).decode()
 
         setup = r"""<script>
@@ -8069,21 +9121,21 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
  };
  try{
   const beforeType=counts();
-  chip('type','change').click();
-  check(selected('type')==='change' && selected('show')==='open' && counts()!==beforeType,
+  chip('type','proposal').click();
+  check(selected('type')==='proposal' && selected('show')==='open' && counts()!==beforeType,
    'The Owner counts change when only Type changes.');
   const beforeShow=counts();
   changeShow('all');
-  check(selected('type')==='change' && selected('show')==='all' && counts()!==beforeShow,
+  check(selected('type')==='proposal' && selected('show')==='all' && counts()!==beforeShow,
    'The Owner counts change when only Show changes.');
-  checkCounts('all','change');
+  checkCounts('all','proposal');
   chip('type','').click();checkCounts('all','');
   const allTypes=counts();
-  chip('type','change').click();checkCounts('all','change');
+  chip('type','proposal').click();checkCounts('all','proposal');
   check(counts()!==allTypes,'Type alone changes the Owner counts in Show All.');
   const allStates=counts();
-  changeShow('open');checkCounts('open','change');
-  check(counts()!==allStates,'Show alone changes the Owner counts for Changes.');
+  changeShow('open');checkCounts('open','proposal');
+  check(counts()!==allStates,'Show alone changes the Owner counts for Proposals.');
   for(const [show,types] of Object.entries(expected)){
    if(selected('show')!==show) changeShow(show);
    for(const type of Object.keys(types)){
@@ -8147,6 +9199,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertTrue(any(entry["key"] == key for entry in review_page.build_snapshot(self.root).entries))
         save = investigation._save  # pyright: ignore[reportPrivateUsage]
 
+        def list_attachment(record: review_items.ReviewItem, image: new_item_dialog.ImageReference) -> str:
+            query = urlencode({"key": key, "id": image.id, "list-copy": review_page.list_review_copy(record)})
+            return html.escape("/console/review/attachment?" + query, quote=True)
+
         def fail_archive(store: investigation.Investigations, item: investigation.Investigation,
                          path: Path) -> investigation.Investigation:
             if isinstance(item.list_destination, investigation.ListDestination):
@@ -8168,7 +9224,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         origin = review_items.submission_origin(during.records[key])
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         picture, = origin.images
-        self.assertIn(review_page.attachment_url(key, picture), self.studio_item_detail(keeper.id, partial))
+        self.assertIn(list_attachment(during.records[key], picture), self.studio_item_detail(keeper.id, partial))
         self.assertEqual((review_submissions.image_folder(origin) / picture.id / picture.file).read_bytes(),
                          base64.b64decode(PNG))
         with patch.object(staff, "caller_identity", return_value=keeper.current_session):
@@ -8192,7 +9248,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             folder = review_submissions.image_folder(origin)
             self.assertEqual((folder / image.id / image.file).read_bytes(), base64.b64decode(PNG))
             page = self.studio_item_detail(keeper.id, moved)
-            self.assertIn(review_page.attachment_url(key, image), page)
+            self.assertIn(list_attachment(after.records[key], image), page)
             self.assertIn("The menu clips its final choice.", page)
             self.assertIn("Close it and open it again.", page)
             second = io.StringIO()
@@ -9243,7 +10299,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertEqual(results(), before, 'Counts, /next and The List keep the same results.')
         now = datetime.now(user_zone())
         expected_news = frozenset(item.key+'/'+item.times.updated.isoformat() for item in review_items.read(self.root)
-                                  if item.for_you(now))
+                                  if item.for_you(now) and item.type != review_items.ReviewType.CHANGE)
         self.assertEqual(review_page.waiting_items(console.NewsRequest(self.root)), expected_news,
                          'Console news and the nav new mark keep the same records and revisions.')
 
@@ -9361,7 +10417,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 pending = next(item for item in review_items.read(self.root) if item.key == key)
                 self.assertEqual(pending.state, review_items.ReviewState.WAITING)
                 snapshot = review_page.build_snapshot(self.root)
-                self.assertTrue(next(entry for entry in snapshot.entries if entry['key'] == key).get('answering'))
+                entry = review_page.card_entry(snapshot.records[key], snapshot.members, snapshot.names, snapshot.zone)
+                self.assertTrue(entry.get('answering'))
                 if item.type == review_items.ReviewType.CHANGE:
                     self.assertEqual(pending.actions, ())
                     self.assertNotIn('value="question"', snapshot.body(key).decode())
@@ -9799,7 +10856,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
     def test_recovery_alerts_the_showrunner_after_a_failed_send_and_completion_write(self) -> None:
         producer = fixture_member("producer", name="bob")
-        _ = write_config_fixture(conf.path('review_links'), 'unrouted_alert_recipient=page-owner\n')
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, self.fixture.showrunner_id)
+        _ = write_config_fixture(conf.path('review_links'), 'unrouted_alert_recipient=unrouted-alerts\n')
         question = self.file_sent_question(producer.id)
         open_record = investigation.file(producer.id, "Why did the gate stop?", "Read the gate log.",
                                          waiting_why="The producer checks the gate.")
@@ -10257,7 +11315,9 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             with self.subTest(record=item.title, key=key):
                 self.assertEqual(tuple(answers.findall(page_snapshot.body(key).decode())), words)
                 self.assertIs(item.queue_at(now), queue)
-                self.assertEqual(bool(entries[key].get('unreadAnswer')), unread)
+                entry = (review_page.card_entry(item, page_snapshot.members, page_snapshot.names, page_snapshot.zone)
+                         if item.type == review_items.ReviewType.CHANGE else entries[key])
+                self.assertEqual(bool(entry.get('unreadAnswer')), unread)
 
         for key, submission_snapshot in ((orphan, orphan_snapshot), (legacy_response, None), (cached_response, None)):
             record_type = 'Question' if key == orphan else 'Response'
@@ -11313,6 +12373,7 @@ window.fetch=async(url,options={})=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_title_fallback_checks_rendered_text_and_proposal_loads(self) -> None:
+        self.use_legacy_change_index()
         key = self.question()
         question = next(item for item in review_items.read(self.root) if item.key == key)
         _ = self.investigation()
@@ -11360,7 +12421,7 @@ window.fetch=async(url,options={})=>{
                      for name, title in (('with-title', 'P1'), ('without-title', 'Other proposal'),
                                          ('empty', 'Empty proposal'), ('failure', 'Failed proposal'))]
         cases = [equal, code, formatted, same, distinct, paragraphs, spaced, image, *proposals]
-        with patch.object(review_items, 'read', return_value=cases), patch.object(
+        with patch_snapshot_records(cases), patch.object(
                 change_review, 'image_path', return_value='/fixture-image.svg'):
             snapshot = review_page.build_snapshot(self.root)
         source = snapshot.render().decode()
@@ -11502,6 +12563,7 @@ window.fetch=async(url)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_clears_the_review_save_notice(self) -> None:
+        self.use_legacy_change_index()
         fixture = self.fixture
         _ = change_review.append_rows(fixture.review_list, pictured_changes([
             change_review.Visible(f'Change {number}', 'Read the diff', 'Check the result')
@@ -11511,6 +12573,7 @@ window.fetch=async(url)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_card_actions_fade_and_slide(self) -> None:
+        self.use_legacy_change_index()
         source = browser_markup(self.root)
         setup = r"""<script>
 const realFetch=fetch,posts=[];
@@ -11576,9 +12639,10 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_departing_card_keeps_its_place_in_the_scrolled_window(self) -> None:
+        self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'change-{number}', id=f'C{number}') for number in range(1, 181)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             source = browser_markup(self.root)
         self.check_card_motion(source, r"""
  document.querySelector('[data-sort="0"]').click();
@@ -11651,6 +12715,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
 """)
 
     def last_owner_card_markup(self) -> str:
+        self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         other = fixture_member('showrunner', name='builds')
         origin = change.source
@@ -11661,7 +12726,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
             replace(change, source_unit=change.owner, title='Review the console layout'),
             replace(change, key='builds/C1', id='builds/C1', owner=other.id, source_unit=other.id, title='Check the build'),
         ]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             return browser_markup(self.root)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -11697,6 +12762,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_card_submits_keep_every_filter(self) -> None:
+        self.use_legacy_change_index()
         _ = self.question('Keep this question')
         source = browser_markup(self.root)
         for kind, outcome, state in (
@@ -12016,6 +13082,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_undo_restores_later_and_validate_cards(self) -> None:
+        self.use_legacy_change_index()
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,posts,until,undo}=fixtureUndo();
@@ -12054,6 +13121,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_scroll_keeps_held_later_and_validate_cards_hidden(self) -> None:
+        self.use_legacy_change_index()
         _ = write_config_fixture(self.fixture.temporary / "config/review_links.conf", "undo_seconds=30\n")
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
@@ -12091,6 +13159,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_review_retry_preserves_newer_words(self) -> None:
+        self.use_legacy_change_index()
         _ = self.decisions()
         setup = r"""<script>
 const realFetch=fetch,posts=[];
@@ -12140,6 +13209,7 @@ window.fetch=async(url,options)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_undo_keeps_the_card_words_and_a_second_send_posts_again(self) -> None:
+        self.use_legacy_change_index()
         keeper = fixture_member('producer', name='morty')
         producer = fixture_member('producer', name='layout-producer')
         key = 'page-owner/C1'
@@ -12230,6 +13300,7 @@ window.fetch=async(url,options)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_held_review_question_and_feedback_hide_the_row(self) -> None:
+        self.use_legacy_change_index()
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,posts,until}=fixtureUndo(),failures=[];
@@ -12273,6 +13344,7 @@ window.fetch=async(url,options)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_refused_card_reverses_above_the_next_departing_card(self) -> None:
+        self.use_legacy_change_index()
         self.check_card_motion(browser_markup(self.root), r"""
  const [first,second,next]=rows(),firstPanel=motionKey(first),secondPanel=motionKey(second);
  const firstForm=await openCard(first);send(firstForm);
@@ -12295,6 +13367,7 @@ window.fetch=async(url,options)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_link_to_a_returning_card_waits_for_both_fades(self) -> None:
+        self.use_legacy_change_index()
         self.check_card_motion(browser_markup(self.root), r"""
  const [first,second]=rows(),firstPanel=motionKey(first),secondPanel=motionKey(second);
  const firstKey=first.dataset.key;
@@ -12324,11 +13397,12 @@ window.fetch=async(url,options)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_age_down_arrow_puts_the_largest_age_first(self) -> None:
+        self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         now = datetime.now(user_zone())
         records = [replace(change, key=f'change-{days}', id=f'C{days}',
                            times=replace(change.times, filed=now - timedelta(days=days))) for days in (2, 9, 5)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             markup = browser_markup(self.root)
         probe = r"""<script>
 (async()=>{
@@ -12352,6 +13426,7 @@ window.fetch=async(url,options)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_saved_card_keeps_its_place_when_sorted_by_state(self) -> None:
+        self.use_legacy_change_index()
         self.check_card_motion(browser_markup(self.root), r"""
  document.querySelector('[data-sort="4"]').click();
  const [first,row,next]=rows(),panel=motionKey(row);
@@ -12371,9 +13446,10 @@ window.fetch=async(url,options)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_completed_card_leaves_after_remount_during_save(self) -> None:
+        self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'change-{number}', id=f'C{number}') for number in range(1, 181)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             source = browser_markup(self.root)
         self.check_card_motion(source, r"""
  document.querySelector('[data-sort="0"]').click();
@@ -12450,6 +13526,7 @@ Element.prototype.animate=function(...args){
         self.check_review_address_cases('restored', 'copied', 'copied-row', 'appearance')
 
     def check_review_address_cases(self, *cases: str) -> None:
+        self.use_legacy_change_index()
         setup = r"""<script>
 const sendProbe=fetch;
 window.setInterval=()=>0;
@@ -12611,7 +13688,7 @@ window.fetch=(url,options)=>{
                 if shown_ids:
                     records = [replace(item, id=shown_ids[item.key]) if item.key in shown_ids else item
                                for item in review_items.read(self.root)]
-                    with patch.object(review_items, 'read', return_value=records):
+                    with patch_snapshot_records(records):
                         page = browser_markup(self.root)
                 else:
                     page = browser_markup(self.root)
@@ -12625,9 +13702,10 @@ window.fetch=(url,options)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_copied_review_filter_keeps_its_resolved_key(self) -> None:
+        self.use_legacy_change_index()
         shown_ids = {'page-owner/C1': 'builds/C1', 'page-owner/C2': 'page-owner/C1'}
         records = [replace(item, id=shown_ids.get(item.key, item.id)) for item in review_items.read(self.root)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             page = browser_markup(self.root)
         setup = r"""<script>
 window.setInterval=()=>0;
@@ -12662,9 +13740,10 @@ if(!copiedPlace && shown.join()==='page-owner/C1'){
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_links_retry_only_marked_displayed_ids(self) -> None:
+        self.use_legacy_change_index()
         records = [replace(item, id='builds/C2') if item.key == 'page-owner/C2' else item
                    for item in review_items.read(self.root)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             page = browser_markup(self.root)
         setup = r"""<script>
 window.setInterval=()=>0;
@@ -12732,6 +13811,7 @@ node.textContent=JSON.stringify(indexWithoutTarget);
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_back_during_a_save_keeps_the_link_for_a_change_and_question(self) -> None:
+        self.use_legacy_change_index()
         _ = self.question()
         setup = r"""<script>
 const sendProbe=fetch;
@@ -12808,6 +13888,7 @@ window.fetch=(url,options={})=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_back_and_forward_defer_the_link_to_its_own_pending_save(self) -> None:
+        self.use_legacy_change_index()
         _ = self.question()
         setup = r"""<script>
 const sendProbe=fetch,finishSave=new Map();
@@ -12908,6 +13989,7 @@ window.fetch=(url,options={})=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_console_reload_preserves_show_and_an_explicit_link_opens_the_card(self) -> None:
+        self.use_legacy_change_index()
         _ = change_review.record_verdict(self.fixture.review_list, 'C1', 'works',
                                          datetime.now(user_zone()).date(), self.fixture.production)
         review = browser_markup(self.root)
@@ -12959,6 +14041,7 @@ window.fetch=(url,options)=>String(url)==='/results' ? sendProbe(url,options) :
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_links_keep_completed_changes_and_questions_hidden(self) -> None:
+        self.use_legacy_change_index()
         _ = self.question()
         setup = r"""<script>
 const nativeFetch=fetch;
@@ -13109,6 +14192,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(hidden && review.datase
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_filters_single_card_refresh_drafts_and_saved_row_removal(self) -> None:
         # A red shows the full step and page state; the default diff limit cut them at 644 characters.
+        self.use_legacy_change_index()
         self.maxDiff = None
         question_key = self.question()
         question_item = next(item for item in review_items.read(self.root) if item.key == question_key)
@@ -13694,6 +14778,7 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_review_draws_the_same_body_as_the_single_card(self) -> None:
+        self.use_legacy_change_index()
         key = 'page-owner/C1'
         snapshot = review_page.build_snapshot(self.root)
         single = snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()

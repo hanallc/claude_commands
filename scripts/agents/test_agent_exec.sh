@@ -2,7 +2,13 @@
 
 set -euo pipefail
 if [[ "${1:-}" != --fixture-environment ]]; then
-    exec env -i PATH="$PATH" bash "$0" --fixture-environment "$@"
+    # Keep the test run marker and private roots, so no child uses the live session or build state.
+    kept=(PATH="$PATH")
+    for name in DEVTOOLS_TEST_RUN_FOLDER GATE_MODULE_TEMP_DIR DEVTOOLS_TEST_LIVE_BUILD_ROOT \
+            SESSION_TEMP_ROOT SESSION_FORMER_ROOT SHOWRUNNER_STATE_DIR TMPDIR; do
+        [[ -n "${!name:-}" ]] && kept+=("$name=${!name}")
+    done
+    exec env -i "${kept[@]}" bash "$0" --fixture-environment "$@"
 fi
 shift
 unset MODELS_CONFIG_FILE
@@ -72,7 +78,10 @@ run_exec_fixture() (
 
 export CONF_DIR="$TEST_DIR/config"
 mkdir -p "$CONF_DIR"
-cp "$SCRIPT_DIR/../../config/"*.conf "$CONF_DIR/"
+for config in "$SCRIPT_DIR/../../config/"*.conf; do
+    case "${config##*/}" in models.conf|cli.conf) continue ;; esac
+    cp "$config" "$CONF_DIR/"
+done
 export CODEX_CONFIG_FILE="$TEST_DIR/codex.toml"
 export CODEX_MODELS_CACHE_FILE="$TEST_DIR/models.json"
 export CODEX_CATALOG_SYNC_STATE_FILE="$TEST_DIR/last_success"
@@ -193,6 +202,25 @@ tier_claude_command="$(run_dry tier_case.claude_task readonly)"
 assert_equal "claude command carried a codex service tier" \
     "cd $WORKING_DIR && env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 $claude_command --print --permission-mode plan --disallowedTools Edit\\,Write\\,NotebookEdit --settings \\{\\\"sandbox\\\":\\{\\\"enabled\\\":false\\}\\} --verbose --output-format stream-json --model opus --effort max < $PROMPT_FILE > $LOG_FILE 2>&1" \
     "$tier_claude_command"
+
+(
+    CONF_DIR="$TEST_DIR/approved-config"
+    mkdir "$CONF_DIR"
+    cat > "$CONF_DIR/models.conf" <<'EOF'
+[roles]
+worker=claude:opus:high
+
+[compact_windows]
+worker=280000
+worker.test=320000
+
+[claude.agents]
+opus=high
+EOF
+    export CONF_DIR
+    command="$(AGENT_EXEC_CLAUDE_MODEL=opus run_dry direct.test readonly)"
+    [[ " $command " == *" --autocompact 320000 "* ]] || fail "the Claude print launch ignored the test window"
+)
 
 MISSING_PROMPT="$TEST_DIR/missing.txt"
 MISSING_LOG="$TEST_DIR/missing.log"

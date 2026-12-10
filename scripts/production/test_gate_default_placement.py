@@ -28,7 +28,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.queue_fixture import write_memory_config
 from scripts.build_targets import mac_linux
 from scripts.build_targets import target_config
-from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED, caller_gate_targets
+from scripts.build_targets.gate_targets import PARENT_RESERVATION, TARGET_NOT_CONFIGURED, caller_gate_targets
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.direct.wait_for_test_state import wait_until
@@ -281,7 +281,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(copies, "run_prepared_gate",
                                         return_value=subprocess.CompletedProcess(command, status)),
                       redirect_stderr(io.StringIO()) as errors):
-                    result = copies.main(["gate-step", "--repo", folder, "--targets", "mac-linux", "--", *command])
+                    result = copies.main(["gate-step", "--repo", folder, "--targets", "mac-linux",
+                                          "--item", "L2467", "--", *command])
                 self.assertEqual(result, status)
                 self.assertEqual(errors.getvalue(), "Gate cleanup failed. fixture queue unavailable\n")
                 cancel.assert_called_once()
@@ -425,6 +426,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             self.assertEqual(result, 0)
             admit.assert_called_once_with(expanded, source, targets=caller_gate_targets(("natedev",)))
             launch.assert_called_once_with(expanded, cwd=source, descriptors=(), environment={
+                "BUILDLOG_ITEM": "MISSING", "BUILDLOG_ITEM_SOURCE": "MISSING",
                 "BUILDLOG_PREPARED_COPY": str(source),
                 "BUILDLOG_PLACEMENT_FILE": str(admitted.assignment_file),
                 "BUILDLOG_PLACEMENT_EPISODE": grant.assignment.episode,
@@ -484,7 +486,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             write_memory_config(repo / "build_admission.conf", **{"program_first_peak_gib.gate": "4"})
             _ = (repo / "build_targets.conf").write_text(
                 "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
-                + "enabled.natedev=on\nlanes.natedev.claude_commands=unlimited\n"
+                + "enabled.natedev=on\nlanes.natedev.claude_commands=99\n"
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
 
             def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
@@ -586,8 +588,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
               mock.patch.object(copies, "caller_owner", return_value="fixture"),
               mock.patch("scripts.copies.copies._command_copy",
                          return_value=nullcontext(copies.DirectCommandCopy(tree)))):
-            return copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--targets", targets, "--",
-                                sys.executable, script, "--tests-only"])
+            return copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--targets", targets,
+                                "--item", "L2467", "--", sys.executable, script, "--tests-only"])
 
     def test_direct_affected_gate_prints_the_copy_command_and_stops(self) -> None:
         with TemporaryDirectory() as directory:
@@ -892,9 +894,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 "sendall": send,
                 "connect": connect,
             })
-            reason = "the gate uses its parent reservation"
             request = wire.ParentGateTargets(parent.reservation,
-                placement.GateTargets(("natedev",), (("mac-linux", reason), ("aws", reason))))
+                placement.GateTargets(("natedev",), (("mac-linux", PARENT_RESERVATION), ("aws", PARENT_RESERVATION))))
 
             def run(_args: gate.GateArguments, _mode: gate.SuiteMode, target: gate.GateTarget) -> int:
                 self.assertEqual(target, "natedev")
@@ -1200,7 +1201,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 ('mac-linux', 'natedev'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),)))
             self.assertEqual(run.call_args.args[0], clone)
             self.assertEqual(run.call_args.kwargs['target'], gate.MacLinuxAssignment(assignment.assignment))
-            publish.assert_called_once()
+            publish.assert_not_called()
+            self.assertFalse((repo / 'nightly-red').exists())
 
     def test_nightly_keeps_placement_status_through_cleanup(self) -> None:
         with TemporaryDirectory() as directory:

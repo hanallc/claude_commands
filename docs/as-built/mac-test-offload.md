@@ -31,6 +31,10 @@ For Mac places only, a lower step's newer free reading clears a higher step's bu
 The higher step can take the place in that pass.
 The queue keeps each step's other eligibility results.
 A step that needs evidence can hold the place for one waiting pass interval plus the probe time limit.
+A waiting Mac route or Mac pin also holds the Mac place for one probe after a blocked, backoff or unreachable result.
+An explicit `--mac-only` request keeps its refusal and holds no place.
+On the Mac, the oldest waiter decides: its probe answer ends the hold, and a younger waiter cannot start a new hold.
+A free probe that finishes during the pass gives the older step the place in that pass.
 The remote claim checks the place again before the step starts.
 
 ## Mac Linux gate type checks
@@ -219,8 +223,8 @@ The runner passes the identity of the host gate root, and the suite uses it for 
 The record of a tmpfs publication root names the boot. After a guest restart, the next hold records the new root.
 The guest reads its account build root before it changes `HOME` for the tests.
 It resolves the build root from the guest account's home.
-Each module runner uses the guest account's home for publication locks on its own folders.
-Test code and the gates that a test starts use their own fixture home.
+Each module runner uses the guest account's home, gate root and removal root for its own folders.
+Test code and the gates that a test starts run without them and use their own fixture state.
 The guest removes the tool folder when the suite returns.
 A forced stop can leave the tool folder in the fixed checkout.
 On a later allocation, the shared build folder allocator removes the folder if its lease owner has ended and the locks permit removal.
@@ -403,31 +407,28 @@ A free Mac, an idle claim or a disk exclusion with waiting steps sends no phone 
 The machine watch sends one message to bob and the builds showrunner 600 s after it first sees the waiting steps.
 A block sends no phone push.
 These states keep the message to builds.
-A Mac that the user turned off sends no phone push: a Mac block, `enabled.mac=off`.
-`mac_test.machine_off_on_purpose` holds this one rule for every outage notice and takes any target name.
-Each target reads `enabled.<machine>` in `build_targets.conf`.
-The local target also reads the `/build:hold` holds in force. An unreadable hold state counts as in use.
-An SSH target also reads its block.
-Only an explicit `off` counts. A missing `enabled.<machine>` key, an unusable value or an unreadable record counts as in use.
+The machine switch `enabled.<machine>` in `build_targets.conf` is the one switch for machine messages (List 2531).
+With `enabled.mac=off`, no sender sends a phone push or a message about the Mac.
+`mac_test.machine_switched_off` holds this one rule for every machine message and takes any target name.
+A block or a `/build:hold` hold stops work, not messages. A machine that does not answer while its switch is on is reported.
+Only an explicit `off` counts. A missing `enabled.<machine>` key, an unusable value or an unreadable record counts as on.
 If the live target settings file is missing, the reader uses the committed file.
-If both the live and committed settings lack the switch, the settings check counts the target as in use without a warning.
-A block is a lease that a showrunner gives to one session. It does not count when its holder asks.
-`mac.locked` in `send.py` asks with its `sender=` value, so the block holder still reaches the user.
-For a Mac that is off on purpose, `send.py` prints `SKIPPED: the Mac is off on purpose (<reason>)` and exits 0.
-A sent `mac.locked` push also stops when the user turns the Mac off.
-For a Mac in use at send time, `send.py` stores the clear check as `mac_test.py off-on-purpose --asking=<sender> || /bin/sh -c '<caller check>'`.
-`mac_test.py off-on-purpose [--asking SESSION]` exits 0 when `machine_off_on_purpose("mac")` gives off on purpose, and 1 otherwise.
+If both the live and committed settings lack the switch, the settings check counts the target as on without a warning.
+For a Mac with its switch off, `send.py` prints `SKIPPED: the Mac is off on purpose (enabled.mac=off)` and exits 0.
+A sent `mac.locked` push also stops when the Mac switch goes off.
+For a Mac with its switch on at send time, `send.py` stores the clear check as `mac_test.py off-on-purpose || /bin/sh -c '<caller check>'`.
+`mac_test.py off-on-purpose` exits 0 when `enabled.mac` is off, and 1 otherwise. It accepts and ignores `--asking SESSION`, which clear checks stored before List 2531 pass.
 A `--machine natedev` forward does not change the check: the sending host keeps the caller's check without the off-check.
 Only the host that delivers the push asks; a `--machine natedev` forward asks on natedev and reads that skip as confirmed.
 The saved alert, the `MAC UNREACHABLE` line and the builds message stay.
-When the Mac is in use again and still unreachable, the push goes on the next pass.
-`mac_idle.push_retired` is the clear-check rule: the Mac is off on purpose, the saved state is not unreachable, or no step waits.
+When the switch is on again and the Mac is still unreachable, the push goes on the next pass.
+`mac_idle.push_retired` is the clear-check rule: the Mac switch is off, the saved state is not unreachable, or no step waits.
 `mac_idle.py cleared` exits 0 on this rule, and the push stops its repeats.
-The machine watch removes its saved `sent` mark only for a Mac that is off on purpose, an outage that ended, or a change of notice kind.
+The machine watch removes its saved `sent` mark only for a machine whose switch is off, an outage that ended, or a change of notice kind.
 Otherwise one outage sends one phone push, also across a pass with no waiting steps.
 A free-Mac reading with waiting steps is a message outage, so a later unreachable reading starts a new push outage.
-The machine watch reads the off-on-purpose state once per pass.
-The clear check retires the key, so the same `mac-idle-<since>` key pushes again when the Mac is in use again.
+The machine watch reads the machine switch once per pass.
+The clear check retires the key, so the same `mac-idle-<since>` key pushes again when the Mac switch is on again.
 The title is "Mac tests stopped".
 The action is "Wake the Mac or check its network."
 The body gives the elapsed minutes and the number of waiting tests.

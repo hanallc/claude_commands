@@ -37,7 +37,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
-from scripts.aws_target import cloud_gate, deploy, gpu_size_trial as trial, hana_placement_adapter, ledger, machines
+from scripts.aws_target import cloud_gate, deploy, gpu_size_trial as trial, hana_placement_adapter, ledger, machines, run_cost
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
 from scripts.aws_target.controller_lock import control_lock
@@ -299,14 +299,14 @@ archive_mode = os.environ.get('FIXTURE_ARCHIVE_MODE')
 uploaded_result = Path(os.environ['FIXTURE_FINISHED'])
 child_ack = Path(os.environ['FIXTURE_CHILD_ACK'])
 
-def report_test_start():
+def report_test_start(at):
     config = tomllib.loads(Path(args[args.index('--config-file') + 1]).read_text())
     profile = args[args.index('--profile') + 1] if '--profile' in args else 'default'
     junit = config['profile'][profile]['junit']
     if profile == 'ci':
         assert not junit['store-failure-output']
         assert junit['store-success-output']
-    started = datetime.datetime.now(datetime.timezone.utc)
+    started = datetime.datetime.fromtimestamp(at, datetime.timezone.utc)
     if progress_mode == 'invalid JUnit time':
         started = datetime.datetime.fromtimestamp(1, datetime.timezone.utc)
     Path(junit['path']).write_text(f'<testsuites timestamp="{started.isoformat()}"/>')
@@ -314,15 +314,17 @@ def report_test_start():
 
 def wait_for_progress(step, message):
     log = Path(os.environ['FIXTURE_PROGRESS_LOG'])
-    deadline = time.monotonic() + 6
-    while time.monotonic() < deadline:
-        for line in log.read_text().splitlines(keepends=True):
-            if line.endswith('\n'):
-                record = json.loads(line)
-                if record['step'] == step and record['line'] == message:
-                    return
+    offset = log.stat().st_size
+    (Path(os.environ['CARGO_TARGET_DIR']).parent / 'fixture-progress-request').touch()
+    while True:
+        with log.open('rb') as stream:
+            stream.seek(offset)
+            line = stream.readline()
+        if line.endswith(b'\n'):
+            record = json.loads(line)
+            assert (record['step'], record['line']) == (step, message), record
+            return record['at']
         time.sleep(0.02)
-    raise AssertionError(f'The guest did not upload {step} with {message}')
 
 if name == 'vulkaninfo':
     assert not progress_mode.startswith('cpu '), 'The standard box must not probe Vulkan'
@@ -358,17 +360,11 @@ elif name == 'curl':
                 print(json.dumps(record), file=log)
             if progress_mode == 'fail':
                 sys.exit(1)
-            if archive_mode == 'slow progress' and record['step'] == 'build start' and not record['line']:
-                source.with_name('archive-build-started').write_text(str(time.monotonic()))
-            if archive_mode == 'slow progress' and record['line'] == os.environ['FIXTURE_COMPILE_LINE']:
-                ended = source.with_name('archive-build-ended')
-                deadline = time.monotonic() + 6
-                while not ended.is_file() and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                assert ended.is_file()
-                time.sleep(4)
-            if archive_mode == 'test deadline' and record['line'] == 'Waiting for the test deadline':
-                time.sleep(6)
+            if record['line'] == 'Waiting for the test deadline':
+                source.with_name('archive-progress-ready').touch()
+                if archive_mode == 'test deadline':
+                    sys.stdin.buffer.read(1)
+                    sys.exit(28)
         elif source.name == 'hana-tests.tar.zst' and archive_mode == 'upload fails':
             sys.exit(22)
         elif source.name == 'hana-tests.tar.zst' and archive_mode == 'multipart':
@@ -385,12 +381,8 @@ elif name == 'curl':
         else:
             shutil.copyfile(source, args[-1])
             if source.name == 'finished.json':
-                if archive_mode and archive_mode.endswith(' deadline'):
-                    source.with_name('archive-result-published').write_text(str(time.time()))
                 if progress_mode == 'lingering stderr':
-                    deadline = time.monotonic() + 2
                     while not child_ack.exists():
-                        assert time.monotonic() < deadline, 'The child closed stderr before the result'
                         time.sleep(.01)
     if '--write-out' in args:
         template = args[args.index('--write-out') + 1]
@@ -432,6 +424,7 @@ elif name == 'cargo':
                 def stop_test(signum, frame):
                     child.terminate()
                     signal.signal(signal.SIGTERM, kill_test)
+                    (target.parent / 'archive-first-term').touch()
 
                 signal.signal(signal.SIGTERM, stop_test)
             if archive_mode == 'discovery deadline':
@@ -441,10 +434,11 @@ elif name == 'cargo':
 
                 signal.signal(signal.SIGTERM, stop_discovery_parent)
             if archive_mode and archive_mode.endswith(' deadline'):
-                (target.parent / 'archive-nextest-pid').write_text(str(os.getpid()))
-                print('Waiting for the test deadline', file=sys.stderr, flush=True)
-                wait_for_progress('test start', 'Waiting for the test deadline')
-                time.sleep(4)
+                with open(os.environ['FIXTURE_ARCHIVE_LIFELINE'], 'rb') as control:
+                    (target.parent / 'archive-nextest-pid').write_text(str(os.getpid()))
+                    print('Waiting for the test deadline', file=sys.stderr, flush=True)
+                    (target.parent / 'fixture-progress-request').touch()
+                    control.read(1)
             print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr)
             if archive_mode == 'test counts':
                 retry, final = os.environ['FIXTURE_COUNT_LINES'].splitlines()
@@ -469,7 +463,6 @@ elif name == 'cargo':
                 compile_line = os.environ['FIXTURE_COMPILE_LINE']
                 print(compile_line, file=sys.stderr, flush=True)
                 wait_for_progress('build start', compile_line)
-                (target.parent / 'archive-build-ended').write_text(str(time.monotonic()))
             sys.exit(0)
         if progress_mode in ('cpu pass', 'cpu incomplete'):
             assert os.environ['HANA_FIXTURE_ENV'] == 'test value'
@@ -487,28 +480,31 @@ elif name == 'cargo':
             print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
             sys.exit(0)
         if progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr'):
-            report_test_start()
+            started = int(os.environ['FIXTURE_TEST_START'])
+            report_test_start(started)
             print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr, flush=True)
             if progress_mode == 'lingering stderr':
                 _ = subprocess.Popen([sys.executable, '-c', '''
 from pathlib import Path
-import sys, time
-deadline = time.monotonic() + 3
-while time.monotonic() < deadline:
+import os, sys, time
+while True:
     if Path(sys.argv[1]).exists():
         Path(sys.argv[2]).touch()
         break
+    try:
+        os.kill(int(sys.argv[3]), 0)
+    except ProcessLookupError:
+        break
     time.sleep(.01)
-''', str(uploaded_result), str(child_ack)], stdin=subprocess.DEVNULL)
-            Path('test-end').write_text(str(time.time()))
+''', str(uploaded_result), str(child_ack), str(os.getppid())], stdin=subprocess.DEVNULL)
+            Path('test-end').write_text(str(started + 1))
             print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
             sys.exit(0)
         if progress_mode in ('record', 'split start', 'test count', 'retry count'):
             compile_line = os.environ['FIXTURE_COMPILE_LINE']
             print(compile_line, file=sys.stderr, flush=True)
-            wait_for_progress('build start', compile_line)
             plan = os.environ['FIXTURE_NEXTEST_PLAN']
-            report_test_start()
+            report_test_start(wait_for_progress('build start', compile_line))
             if progress_mode == 'split start':
                 first, rest = plan.split(' across', 1)
                 print(first, end='', file=sys.stderr, flush=True)
@@ -537,16 +533,159 @@ while time.monotonic() < deadline:
         guest = folder / 'guest.py'
         meminfo = folder / 'meminfo'
         _ = meminfo.write_text('MemTotal: 8388608 kB\nMemAvailable: 1048576 kB\n')
-        generated = trial.guest_program().replace(
-            "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1)
-        generated = generated.replace("Path('/proc/meminfo')", f'Path({str(meminfo)!r})', 1)
-        generated = generated.replace("progress_seconds = int(str(links['progress_seconds']))",
-                                      "progress_seconds = float(str(links['progress_seconds']))", 1)
-        _ = guest.write_text(generated.replace("if sys.argv[1:] == ['--measure-output-sizes']:\n",
-            "if sys.argv[1:] == ['--measure-output-sizes']:\n"
-            + "    if os.environ['FIXTURE_PROGRESS_MODE'] == 'slow sizes':\n"
-            + "        assert Path(os.environ['FIXTURE_FINISHED']).exists()\n"
-            + "        time.sleep(30)\n", 1))
+        fixture_driver = '''
+archive_mode = os.environ.get('FIXTURE_ARCHIVE_MODE', '')
+progress_mode = os.environ.get('FIXTURE_PROGRESS_MODE', '')
+deadline_case = archive_mode.endswith(' deadline')
+short_test = progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr')
+measured_exit = archive_mode and not deadline_case and archive_mode not in ('slow progress', 'test counts')
+real_sleep = time.sleep
+nextest_waiting = Event()
+deadline_reached = Event()
+reporter_finished = Event()
+progress_request = root / 'fixture-progress-request'
+
+class FixtureClock:
+    elapsed = 0 if archive_mode else int(os.environ['FIXTURE_TEST_START']) - 1
+
+    def monotonic(self):
+        return self.elapsed
+
+    time = monotonic
+
+time = FixtureClock()
+
+def wait_for_tick(interval, stopped):
+    # Cargo asks for a progress tick after it writes the next frame.
+    while not stopped():
+        if progress_request.exists():
+            progress_request.unlink()
+            time.elapsed += interval
+            return False
+        real_sleep(0.01)
+    return True
+
+class FixtureFinished(Event):
+    def set(self):
+        super().set()
+        reporter_finished.set()
+
+    def wait(self, timeout=None):
+        if deadline_case:
+            nextest_waiting.wait()
+        return wait_for_tick(timeout, self.is_set)
+
+Event = FixtureFinished
+
+class FixtureFuture:
+    def __init__(self, future):
+        self.future = future
+        self.done = future.done
+
+    def result(self, timeout=None):
+        if not wait_for_tick(timeout, self.done):
+            raise TimeoutError
+        return self.future.result()
+
+class FixtureExecutor(ThreadPoolExecutor):
+    def submit(self, *args, **kwargs):
+        return FixtureFuture(super().submit(*args, **kwargs))
+
+ThreadPoolExecutor = FixtureExecutor
+
+class FixtureProcess(subprocess.Popen):
+    wait_count = 0
+    cargo_finished = False
+
+    def __init__(self, args, *options, **kwargs):
+        self.started = time.monotonic()
+        self.scan = args[1:] == [__file__, '--measure-output-sizes']
+        self.payload = Path(args[args.index('-T') + 1]) if '-T' in args else None
+        self.progress = self.payload is not None and self.payload.name == 'progress.json'
+        if (self.scan and progress_mode == 'slow sizes') or (self.progress and archive_mode == 'test deadline'):
+            # Hold the child until the guest kills it or communicate closes stdin.
+            kwargs['stdin'] = subprocess.PIPE
+        super().__init__(args, *options, **kwargs)
+
+    def reach(self, marker):
+        while not (root / marker).exists():
+            assert self.poll() is None, f'The fixture exited before {marker}'
+            real_sleep(0.01)
+
+    def expire_after(self, marker, timeout):
+        expires = time.monotonic() + timeout
+        nextest_waiting.set()
+        self.reach(marker)
+        time.elapsed = max(time.elapsed, expires)
+        deadline_reached.set()
+        raise subprocess.TimeoutExpired(self.args, timeout)
+
+    def communicate(self, input=None, timeout=None):
+        if self.scan and progress_mode == 'slow sizes':
+            assert timeout == 3, f'Expected a 3-second size scan timeout, got {timeout}'
+            self.reach('fixture-scan-ready')
+            time.elapsed += timeout
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        if timeout is not None and archive_mode == 'checksum deadline' and self.args[:2] == [sys.executable, '-c']:
+            self.expire_after('archive-checksum-pid', timeout)
+        if self.progress:
+            line = read_json(self.payload)['line']
+            if (archive_mode == 'test deadline' and line == 'Waiting for the test deadline'
+                    and timeout is not None):
+                self.reach('archive-progress-ready')
+                deadline_reached.wait()
+                time.elapsed = max(time.elapsed, self.started + timeout)
+                (root / 'fixture-progress-timeout').write_text(f'{self.started} {timeout}')
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            if archive_mode == 'slow progress' and line == os.environ['FIXTURE_COMPILE_LINE']:
+                result = super().communicate(input)
+                reporter_finished.wait()
+                time.elapsed += 4
+                return result
+        result = super().communicate(input)
+        if '--max-filesize' in self.args:
+            time.elapsed += 1
+        if self.payload is not None and self.payload.name == 'hana-tests.tar.zst':
+            time.elapsed += 1
+        if deadline_case and self.payload is not None and self.payload.name == 'finished.json':
+            time.elapsed += 1
+            (root / 'fixture-result-uploaded-at').write_text(str(time.time()))
+        return result
+
+    def wait(self, timeout=None):
+        if deadline_case and timeout is not None and self.args[1:3] == ['nextest', 'run']:
+            self.wait_count += 1
+            if self.wait_count == 1:
+                self.expire_after('archive-progress-ready', timeout)
+            if self.wait_count == 2 and archive_mode == 'test group deadline':
+                self.expire_after('archive-first-term', timeout)
+        status = super().wait()
+        if not self.cargo_finished and self.args[0] == os.environ['GPU_TRIAL_CARGO']:
+            self.cargo_finished = True
+            if short_test and self.args[1:3] == ['nextest', 'run']:
+                time.elapsed = float((root / 'source' / 'test-end').read_text())
+            if measured_exit and self.args[1:3] in (['nextest', 'run'], ['nextest', 'archive']):
+                time.elapsed += 1
+        return status
+
+subprocess.Popen = FixtureProcess
+'''
+
+        def guest_fixture(*, require_hardware_vulkan: bool = True) -> str:
+            generated = trial.guest_program(require_hardware_vulkan=require_hardware_vulkan).replace(
+                "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1)
+            generated = generated.replace("Path('/proc/meminfo')", f'Path({str(meminfo)!r})', 1)
+            generated = generated.replace('\nos.chdir(root)\n', fixture_driver + '\nos.chdir(root)\n', 1)
+            return generated.replace("if sys.argv[1:] == ['--measure-output-sizes']:\n",
+                "if sys.argv[1:] == ['--measure-output-sizes']:\n"
+                + "    assert Path(os.environ['FIXTURE_FINISHED']).exists()\n"
+                + "    if os.environ.get('FIXTURE_PROGRESS_MODE') == 'slow sizes':\n"
+                + "        (root / 'fixture-scan-ready').touch()\n"
+                + "        sys.stdin.buffer.read(1)\n", 1)
+
+        generated = guest_fixture()
+        standard_guest = guest_fixture(require_hardware_vulkan=False)
+        _ = guest.write_text(generated)
         compile_line = 'Compiling fixture v0.1.0'
         test_line = 'Running the fixture test'
         counted = 'PASS [   0.500s] (770/1395) fixture::shader_variants draws'
@@ -561,7 +700,7 @@ while time.monotonic() < deadline:
                        'FIXTURE_FINAL_PROGRESS': str(final_progress),
                        'FIXTURE_FINISHED': str(finished), 'FIXTURE_CHILD_ACK': str(child_ack),
                        'FIXTURE_NEXTEST_PLAN': NEXTEST_PLAN, 'FIXTURE_NEXTEST_PASSED': NEXTEST_PASSED,
-                       'FIXTURE_SLOW_LINE': slow}
+                       'FIXTURE_SLOW_LINE': slow, 'FIXTURE_TEST_START': '11'}
         hardware = 'PHYSICAL_DEVICE_TYPE_DISCRETE_GPU'
         for version, device, failure, progress_mode in (
                 ('0.9.142', hardware, 'does not match the Hana CI pin', 'ordinary'),
@@ -582,6 +721,7 @@ while time.monotonic() < deadline:
                 ('0.9.143', 'PHYSICAL_DEVICE_TYPE_CPU', '', 'cpu pass'),
                 ('0.9.143', 'PHYSICAL_DEVICE_TYPE_CPU', '', 'cpu incomplete')):
             with self.subTest(version=version, device=device, progress=progress_mode):
+                (folder / 'fixture-progress-request').unlink(missing_ok=True)
                 finished.unlink(missing_ok=True)
                 progress.unlink(missing_ok=True)
                 final_progress.unlink(missing_ok=True)
@@ -597,16 +737,10 @@ while time.monotonic() < deadline:
                     {'arguments': selection, 'instance_types': ['g6.2xlarge']})
                 trial.write_json(folder / 'manifest.json', manifest)
                 short_run = progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr')
-                interval = 30 if short_run else 1
-                if progress_mode in ('record', 'split start', 'test count', 'retry count'):
-                    interval = 0.2
-                elif progress_mode == 'final count':
-                    interval = TEST_HANG_GUARD_SECS + 1
-                trial.write_json(folder / 'links.json', {**links, 'progress_seconds': str(interval)})
+                trial.write_json(folder / 'links.json', {**links, 'progress_seconds': '1'})
                 count_lines = (retry_pass, retry_fail) if progress_mode == 'retry count' else (counted,)
                 if standard:
-                    _ = guest.write_text(trial.guest_program(require_hardware_vulkan=False).replace(
-                        "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
+                    _ = guest.write_text(standard_guest)
                 result = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                     timeout=TEST_HANG_GUARD_SECS,
                                         env={**environment, 'FIXTURE_VULKAN': device,
@@ -623,6 +757,7 @@ while time.monotonic() < deadline:
                     continue
                 self.assertNotIn('cargo_target_bytes', document)
                 if progress_mode == 'slow sizes':
+                    self.assertTrue((folder / 'fixture-scan-ready').is_file())
                     self.assertFalse(sizes.exists())
                 else:
                     size_report = trial.read_json(sizes)
@@ -713,8 +848,7 @@ while time.monotonic() < deadline:
                 cargo_manifest: dict[str, object] = {**manifest, 'hana_nextest': trial.HanaGpuRequest(
                     ('--workspace', '--', '-D', 'warnings'), (size,), step=trial.CargoStep('clippy')).fields()}
                 trial.write_json(folder / 'manifest.json', cargo_manifest)
-                _ = guest.write_text(trial.guest_program(require_hardware_vulkan=require_vulkan).replace(
-                    "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
+                _ = guest.write_text(generated if require_vulkan else standard_guest)
                 result = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                                         timeout=TEST_HANG_GUARD_SECS, env={**environment, 'FIXTURE_VULKAN': device,
                                             'FIXTURE_NEXTEST_VERSION': 'cargo-nextest 0.9.143'})
@@ -732,8 +866,7 @@ while time.monotonic() < deadline:
         archive_manifest: dict[str, object] = {**manifest, 'trial': 'fixture-trial', 'hana_nextest':
             trial.HanaGpuRequest((), ('c7a.4xlarge',), step=trial.ArchiveStep()).fields()}
         trial.write_json(folder / 'manifest.json', archive_manifest)
-        _ = guest.write_text(trial.guest_program(require_hardware_vulkan=False).replace(
-            "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
+        _ = guest.write_text(standard_guest)
         archive_path = folder / 'hana-tests.tar.zst'
         upload = self.root / 'uploaded-archive'
         report = self.root / 'published-archive-build.json'
@@ -750,7 +883,12 @@ while time.monotonic() < deadline:
             ('size mismatch', 1, 'The stored archive size differs from the local archive size', 15),
             ('slow progress', 0, '', 15),
         ):
-            with self.subTest(archive=mode):
+            with self.subTest(archive=mode), ExitStack() as cleanup:
+                calls = folder / 'cargo-invocations'
+                _ = cleanup.callback(calls.unlink, missing_ok=True)
+                _ = cleanup.callback(shutil.rmtree, folder / 'source', ignore_errors=True)
+                _ = cleanup.callback(shutil.rmtree, folder / 'target', ignore_errors=True)
+                _ = cleanup.callback((folder / 'fixture-progress-request').unlink, missing_ok=True)
                 upload.unlink(missing_ok=True)
                 report.unlink(missing_ok=True)
                 progress.unlink(missing_ok=True)
@@ -760,13 +898,12 @@ while time.monotonic() < deadline:
                     'archive_key': key, 'archive_bucket': 'fixture-bucket',
                     'archive_head': str(upload), 'archive_build': str(report),
                     'archive_region': 'fixture-region', 'archive_plan': 'fixture-plan', 'archive_plan_wait_seconds': '6',
-                    'archive_stop_at': str(int(time.time()) + TEST_HANG_GUARD_SECS)})
+                    'archive_stop_at': '20'})
                 completed = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                     timeout=TEST_HANG_GUARD_SECS, env={**environment, 'FIXTURE_NEXTEST_VERSION': 'cargo-nextest 0.9.143',
                          'FIXTURE_ARCHIVE_MODE': mode, 'FIXTURE_ARCHIVE_LOG': str(archive_log),
                          'FIXTURE_ARCHIVE_REPORT': str(report)})
                 self.assertEqual(completed.returncode, 0, completed.stderr)
-                calls = folder / 'cargo-invocations'
                 self.assertEqual(cast(object, json.loads(calls.read_text())), ['nextest', 'archive', '--workspace',
                     '--archive-file', str(archive_path), '--locked', '--offline', '--color', 'never'])
                 document = trial.read_json(finished)
@@ -782,9 +919,7 @@ while time.monotonic() < deadline:
                                       actual.archive_upload_error), (byte_count, key, 'fixture-region', error))
                     self.assertGreater(actual.archive_minutes, 0)
                     if mode == 'slow progress':
-                        began = float((folder / 'archive-build-started').read_text())
-                        ended = float((folder / 'archive-build-ended').read_text())
-                        self.assertLess(actual.archive_minutes * 60, ended - began + 2)
+                        self.assertAlmostEqual(actual.archive_minutes * 60, 1)
                 if mode in ('single PUT', 'slow progress'):
                     self.assertEqual(upload.read_bytes(), b'fixture archive')
                     assert isinstance(actual, trial.PublishedHanaArchiveResult)
@@ -796,9 +931,6 @@ while time.monotonic() < deadline:
                     self.assertFalse(upload.exists())
                 if mode == 'multipart':
                     self.assertEqual(archive_log.read_text().splitlines(), ['fixture-part', 'fixture-abort'])
-                shutil.rmtree(folder / 'source')
-                shutil.rmtree(folder / 'target')
-                calls.unlink()
 
         published = trial.nextest_result(trial.read_json(finished), archive_attempt, archive_manifest)
         stored = trial.StoredHanaArchive.from_fields(asdict(published))
@@ -807,13 +939,8 @@ while time.monotonic() < deadline:
             step=trial.ArchiveRunStep(stored),
             test_environment=(('FIXTURE_TEST_SETTING', 'enabled'), ('CARGO_BUILD_JOBS', '3'))).fields()}
         trial.write_json(folder / 'manifest.json', run_manifest)
-        archive_guest = generated.replace(
-            f'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = {trial.ARCHIVE_RUN_RESULT_PREPARE_SECONDS}\n',
-            'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = 1\n', 1).replace(
-            f'ARCHIVE_RUN_SIGNAL_GRACE_SECONDS = {trial.ARCHIVE_RUN_SIGNAL_GRACE_SECONDS}\n',
-            'ARCHIVE_RUN_SIGNAL_GRACE_SECONDS = 0.2\n', 1)
-        _ = guest.write_text(archive_guest)
-        _ = (tools / 'sitecustomize.py').write_text('''import hashlib, os, time
+        _ = guest.write_text(generated)
+        _ = (tools / 'sitecustomize.py').write_text('''import hashlib, os
 from pathlib import Path
 
 file_digest = hashlib.file_digest
@@ -821,8 +948,12 @@ file_digest = hashlib.file_digest
 def slow_archive_checksum(content, algorithm):
     archive = Path(os.environ['FIXTURE_ARCHIVE_PATH'])
     if archive.is_file() and os.path.samestat(archive.stat(), os.fstat(content.fileno())):
-        archive.with_name('archive-checksum-pid').write_text(str(os.getpid()))
-        time.sleep(6)
+        with open(os.environ['FIXTURE_ARCHIVE_LIFELINE'], 'rb') as control:
+            pid_file = archive.with_name('archive-checksum-pid')
+            pending = pid_file.with_suffix('.tmp')
+            pending.write_text(str(os.getpid()))
+            pending.rename(pid_file)
+            control.read(1)
     return file_digest(content, algorithm)
 
 hashlib.file_digest = slow_archive_checksum
@@ -842,6 +973,9 @@ hashlib.file_digest = slow_archive_checksum
                 _ = cleanup.callback(calls.unlink, missing_ok=True)
                 _ = cleanup.callback(shutil.rmtree, folder / 'source', ignore_errors=True)
                 _ = cleanup.callback(shutil.rmtree, folder / 'target', ignore_errors=True)
+                for marker in ('archive-progress-ready', 'archive-first-term', 'fixture-progress-request',
+                               'fixture-progress-timeout', 'fixture-result-uploaded-at'):
+                    _ = cleanup.callback((folder / marker).unlink, missing_ok=True)
                 lifeline = folder / f'archive-child-lifeline-{mode}'
                 cleanup.enter_context(fixture_process_lifeline(lifeline))
                 progress.unlink(missing_ok=True)
@@ -850,9 +984,8 @@ hashlib.file_digest = slow_archive_checksum
                 archive_path.unlink(missing_ok=True)
                 _ = upload.write_bytes(payload)
                 deadline_case = mode.endswith(' deadline')
-                stop_at = int(time.time()) + (4 if deadline_case else TEST_HANG_GUARD_SECS)
+                stop_at = 20
                 trial.write_json(folder / 'links.json', {**links, 'archive_get': str(upload),
-                    'progress_seconds': '0.2' if mode == 'test counts' else links['progress_seconds'],
                     'archive_stop_at': str(stop_at), 'archive_storage_cost_usd': '0.0042'})
                 slow_checksum = ({'PYTHONPATH': str(tools), 'FIXTURE_ARCHIVE_PATH': str(archive_path)}
                                  if mode == 'checksum deadline' else {})
@@ -862,18 +995,30 @@ hashlib.file_digest = slow_archive_checksum
                         'FIXTURE_COUNT_LINES': '\n'.join((retry_pass, retry_fail)),
                         'FIXTURE_ARCHIVE_LIFELINE': str(lifeline)})
                 self.assertEqual(completed.returncode, 0, completed.stderr)
-                actual = trial.nextest_result(trial.read_json(finished), 'fixture-attempt', run_manifest)
+                document = trial.read_json(finished)
+                actual = trial.nextest_result(document, 'fixture-attempt', run_manifest)
                 assert isinstance(actual, trial.HanaArchiveRunResult)
-                self.assertEqual(actual.exit_code, code)
+                self.assertEqual(actual.exit_code, code, actual.stderr)
                 self.assertGreater(actual.download_minutes, 0)
                 self.assertEqual(actual.storage_cost_usd, 0.0042)
                 if reason:
                     self.assertIn(reason, actual.stderr)
                 if deadline_case:
-                    self.assertLess(float((folder / 'archive-result-published').read_text()), stop_at)
+                    finished_at = stop_at - trial.ARCHIVE_RUN_RESULT_PREPARE_SECONDS
+                    if mode == 'test group deadline':
+                        finished_at += trial.ARCHIVE_RUN_SIGNAL_GRACE_SECONDS
+                    self.assertEqual(document['finished'], finished_at)
+                    uploaded_at = float((folder / 'fixture-result-uploaded-at').read_text())
+                    self.assertGreater(uploaded_at, finished_at)
+                    self.assertLess(uploaded_at, stop_at)
                 if mode == 'checksum deadline':
                     with self.assertRaises(ProcessLookupError):
                         os.kill(int((folder / 'archive-checksum-pid').read_text()), 0)
+                if mode == 'test deadline':
+                    started_at, timeout = map(float, (folder / 'fixture-progress-timeout').read_text().split())
+                    remaining = stop_at - trial.ARCHIVE_RUN_RESULT_PREPARE_SECONDS - started_at
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, remaining)
                 if code == 1:
                     self.assertFalse(calls.exists())
                     self.assertEqual(actual.test_minutes, 0)
@@ -908,7 +1053,7 @@ hashlib.file_digest = slow_archive_checksum
                         os.kill(pid, 0)
                 if mode == 'discovery deadline':
                     self.assertEqual((folder / 'archive-discovery-term').read_text(), 'SIGTERM\n')
-                    with exclusive_within(folder / 'archive-child.lock', 1) as status:
+                    with exclusive_within(folder / 'archive-child.lock', TEST_HANG_GUARD_SECS) as status:
                         self.assertIs(status, LockResult.ACQUIRED, 'The discovery child still holds its lock')
 
     def test_hana_nextest_uses_cargo_default_jobs(self) -> None:
@@ -1092,7 +1237,7 @@ hashlib.file_digest = slow_archive_checksum
             folder = self.root / str(status)
             result = subprocess.run([sys.executable, str(trial.WRAPPER), sys.executable, str(script), str(status)],
                                     env={**os.environ, 'GPU_TRIAL_SAMPLES': str(folder), 'NEXTEST_BINARY_ID': 'fixture'},
-                                    check=False, capture_output=True, timeout=10)
+                                    check=False, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(result.returncode, status, result.stderr)
             row = trial.read_json(next(folder.glob('*.json')))
             self.assertEqual(row['status'], status)
@@ -1104,7 +1249,8 @@ hashlib.file_digest = slow_archive_checksum
         _ = script.write_text('import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n')
         result = subprocess.run([sys.executable, str(trial.WRAPPER), sys.executable, str(script)],
                                 env={**os.environ, 'GPU_TRIAL_SAMPLES': str(self.root / 'samples'),
-                                     'NEXTEST_BINARY_ID': 'fixture'}, check=False, capture_output=True, timeout=10)
+                                     'NEXTEST_BINARY_ID': 'fixture'}, check=False, capture_output=True,
+                                timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
         row = trial.read_json(next((self.root / 'samples').glob('*.json')))
         self.assertEqual(row['status'], -signal.SIGTERM)
@@ -1115,7 +1261,7 @@ hashlib.file_digest = slow_archive_checksum
         folder = self.root / 'listing'
         result = subprocess.run([sys.executable, str(trial.WRAPPER), sys.executable, str(script), '--list'],
                                 env={**os.environ, 'GPU_TRIAL_SAMPLES': str(folder)},
-                                check=False, capture_output=True, timeout=10)
+                                check=False, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b'fixture: test\n')
         self.assertFalse(folder.exists())
@@ -1416,10 +1562,11 @@ hashlib.file_digest = slow_archive_checksum
         _ = (fixture_store / 'nix-cache-info').write_text(cache_info)
         key_file = self.root / 'fixture-key'
         nix = ['nix', '--extra-experimental-features', 'nix-command']
-        secret = subprocess.check_output([*nix, 'key', 'generate-secret', '--key-name', 'fixture-cache'], timeout=5)
+        secret = subprocess.check_output([*nix, 'key', 'generate-secret', '--key-name', 'fixture-cache'],
+                                         timeout=TEST_HANG_GUARD_SECS)
         _ = key_file.write_bytes(secret)
         key = subprocess.run([*nix, 'key', 'convert-secret-to-public'], input=secret, capture_output=True,
-                             check=True, timeout=5).stdout.decode().strip()
+                             check=True, timeout=TEST_HANG_GUARD_SECS).stdout.decode().strip()
         public_answers: dict[str, str] = {}
         for request, path in ((public_request, public), (other_request, other_public)):
             narinfo = fixture_store / request.removeprefix('/')
@@ -1427,7 +1574,7 @@ hashlib.file_digest = slow_archive_checksum
             _ = narinfo.write_text(f'StorePath: {path}\nURL: nar/fixture.nar\nCompression: none\n' +
                                    f'FileHash: {hash_field}\nFileSize: 32\nNarHash: {hash_field}\nNarSize: 32\n')
             _ = subprocess.run([*nix, 'store', 'sign', '--store', fixture_store.as_uri(), '--key-file',
-                                str(key_file), '--', path], capture_output=True, check=True, timeout=5)
+                                str(key_file), '--', path], capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
             public_answers[request] = narinfo.read_text()
         queries: list[str] = []
 
@@ -1996,7 +2143,7 @@ hashlib.file_digest = slow_archive_checksum
         _ = (repo / '.config/nextest.toml').write_text('[profile.ci]\ndefault-filter="all()"\n')
         for args in (['init', '-q'], ['add', '.'], ['-c', 'user.name=Fixture', '-c',
                      'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture source']):
-            _ = subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True, timeout=10)
+            _ = subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
         commit = trial.checked(['git', 'rev-parse', 'HEAD'], repo)
         folder = trial.trial_root() / 'trial'
         folder.mkdir(parents=True)
@@ -2218,6 +2365,7 @@ class FakeGpuAws:
         self.launch_timeout = False
         self.launch_seconds = 60
         self.launch_time: str | None = None
+        self.launch_state: ledger.InstanceState | None = None
         self.described_launch_times: list[str | None] = []
         self.launch_error = ''
         self.launch_errors: dict[tuple[str, str] | tuple[str, str, str], str] = {}
@@ -2570,6 +2718,8 @@ class FakeGpuAws:
                                           'Placement': {'AvailabilityZone': zone}}
             if self.launch_time is not None:
                 launched['LaunchTime'] = self.launch_time
+            if self.launch_state is not None:
+                launched['State'] = {'Name': self.launch_state}
             reply = {'Instances': [launched]}
             self.now += self.launch_seconds
         elif operation == 'terminate-instances':
@@ -2756,7 +2906,7 @@ gpu_size_trial_lifetime_minutes=60
             code = trial.main(['archive', '--repo', str(self.root), '--commit', 'a' * 40, '--instance-types', size])
         return code, output.getvalue(), errors.getvalue()
 
-    def archive_run_cli(self, size: str, archive: trial.StoredHanaArchive, *flags: str) -> tuple[int, str, str]:
+    def archive_run_cli(self, size: str, archive: trial.StoredHanaArchive) -> tuple[int, str, str]:
         receipt = self.root / 'archive-result.json'
         trial.write_json(receipt, {**asdict(archive), 'exit_code': 0, 'archive_upload_error': ''})
         output, errors = StringIO(), StringIO()
@@ -2764,7 +2914,7 @@ gpu_size_trial_lifetime_minutes=60
         with (self.hana_run_fixture((size,), arguments, step=trial.ArchiveRunStep(archive)),
               redirect_stdout(output), redirect_stderr(errors)):
             code = trial.main(['archive-run', '--repo', str(self.root), '--archive-result', str(receipt),
-                               '--instance-types', size, *flags])
+                               '--instance-types', size])
         return code, output.getvalue(), errors.getvalue()
 
     @contextmanager
@@ -2935,6 +3085,7 @@ gpu_size_trial_lifetime_minutes=60
         self.fake.on_put = update_price
         cases = (
             ('AWS launch time', zone, price),
+            ('terminated while pending', zone, price),
             ('first describe has the launch time', zone, price),
             ('later describe has the launch time', zone, price),
             ('AWS omits the launch time', zone, price),
@@ -2948,13 +3099,23 @@ gpu_size_trial_lifetime_minutes=60
         for case, launched_zone, launched_price in cases:
             with self.subTest(case=case):
                 failed_write = False
+                running_reads: list[int] = []
+
+                def track_runtime(_region: str, instance_id: str) -> None:
+                    if self.fake.instances[instance_id] == 'running':
+                        if case == 'terminated while pending':
+                            self.fake.instances[instance_id] = 'pending'
+                        else:
+                            running_reads.append(int(self.fake.clock()))
+
+                self.fake.on_instance_read = track_runtime
                 self.fake.zone_prices[region, size] = {region + 'a': Decimal(other_price), zone: Decimal(price)}
                 self.fake.subnet_zones['subnet-' + zone] = launched_zone
                 instance = f'i-fixture-{len(self.fake.launches) + 1}'
                 launched_at = self.fake.clock() + 2.5
                 aws_time = datetime.fromtimestamp(launched_at, UTC).isoformat()
                 later_aws_time = datetime.fromtimestamp(launched_at + 1, UTC).isoformat()
-                self.fake.launch_time = aws_time if case in ('AWS launch time', 'report write fails') else None
+                self.fake.launch_time = aws_time if case in ('AWS launch time', 'report write fails', 'terminated while pending') else None
                 self.fake.described_launch_times = []
                 if case in ('AWS launch time', 'first describe has the launch time'):
                     first_describe_time = later_aws_time if case == 'AWS launch time' else aws_time
@@ -2981,11 +3142,18 @@ gpu_size_trial_lifetime_minutes=60
                     expected['instance'] = instance
                     expected['instance_type'] = size
                 if case in ('AWS launch time', 'first describe has the launch time', 'later describe has the launch time',
-                            'describe time write retries'):
+                            'describe time write retries', 'terminated while pending'):
                     expected['launched_at'] = launched_at
                 if launched_price:
                     expected['spot_price'] = {'usd_per_hour': launched_price, 'zone': launched_zone}
                 self.assertEqual(trial.read_json(box / 'launch.json'), expected)
+                booking, = self.book.gate_claim_reservations(attempt)
+                assert isinstance(booking.state, ledger.GateTerminated)
+                self.assertEqual(booking.termination_observed_at, booking.state.at)
+                if case == 'terminated while pending':
+                    self.assertIsNone(booking.running_started_at)
+                else:
+                    self.assertEqual(booking.running_started_at, running_reads[0])
                 self.assertEqual(self.fake.events[start:].count('describe-spot-price-history'), 2)
                 self.assertEqual(sum(index >= start for index in self.fake.discoveries), 2)
 
@@ -3133,15 +3301,16 @@ print('\n200', end='')
                 measurements = upload / 'measurements.json'
                 _ = measurements.write_bytes(self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/archive-build.json'])
                 trial.write_json(upload / 'plan.json', plan)
-                deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                deadline = self.fake.clock() + TEST_HANG_GUARD_SECS
                 environment = {'PATH': str(upload) + os.pathsep + os.environ.get('PATH', ''),
                                'FIXTURE_MULTIPART_ROOT': str(upload)}
-                with (mock.patch.dict(os.environ, environment), mock.patch.object(trial, 'ARCHIVE_PART_BYTES', 1)):
+                with (mock.patch.dict(os.environ, environment), mock.patch.object(trial, 'ARCHIVE_PART_BYTES', 1),
+                      mock.patch.object(trial, 'time', mock.Mock(monotonic=self.fake.clock, time=self.fake.clock))):
                     _ = trial.archive_transfer('Publish archive measurements', deadline,
                                                '-T', str(measurements), 'fixture-report')
                     checksum = trial.upload_hana_archive_parts(payload, len(content), {
                         'progress': 'fixture-progress', 'archive_plan': 'fixture-plan',
-                        'archive_plan_wait_seconds': '6'}, deadline)
+                        'archive_plan_wait_seconds': str(TEST_HANG_GUARD_SECS)}, deadline)
                 self.assertEqual((upload / 'stored-archive').read_bytes(), content)
                 self.assertEqual(checksum, trial.digest(upload / 'stored-archive'))
                 archive_writes.extend((upload / 'writes').read_text().splitlines())
@@ -5781,13 +5950,11 @@ print('\n200', end='')
             first, 'd' * 64, 15, 7.5, 1.25)
         attempts = list(self.fake.launch_requests)
         bookings = self.book.read_snapshot().gate_reservations
-        for receipt, flags in ((archive, ('--region', second)), (replace(archive, archive_region=second), ())):
-            with self.subTest(archive_region=receipt.archive_region, gpu_flags=flags):
-                code, output, errors = self.archive_run_cli(size, receipt, *flags)
-                self.assertEqual((code, output), (1, ''))
-                self.assertIn('HanaArchiveRegionMismatch', errors)
-                self.assertEqual(self.fake.launch_requests, attempts)
-                self.assertEqual(self.book.read_snapshot().gate_reservations, bookings)
+        code, output, errors = self.archive_run_cli(size, replace(archive, archive_region=second))
+        self.assertEqual((code, output), (1, ''))
+        self.assertIn('HanaArchiveRegionMismatch', errors)
+        self.assertEqual(self.fake.launch_requests, attempts)
+        self.assertEqual(self.book.read_snapshot().gate_reservations, bookings)
 
     def test_hana_budget_includes_the_backstop_before_launch(self) -> None:
         size = 'g6.2xlarge'
@@ -6344,7 +6511,7 @@ print('\n200', end='')
             command.chmod(0o700)
         bootstrap = bootstrap.replace('export PATH=/run/current-system/sw/bin:$PATH', 'export PATH=' + str(tools) + ':$PATH')
         bootstrap = bootstrap.replace('/var/lib/gpu-size-trial', str(root))
-        result = subprocess.run(['sh'], input=bootstrap, capture_output=True, text=True, timeout=5)
+        result = subprocess.run(['sh'], input=bootstrap, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertFalse(root.exists())
         stop = next(int(line.removeprefix('--on-calendar=@')) for line in result.stdout.splitlines()
@@ -6444,7 +6611,7 @@ sys.exit(status)
                        'FIXTURE_PUBLIC_KEY': trial.PUBLIC_NIX_KEY}
         bootstrap = bootstrap.replace('/nix/store/fixture-system/bin/switch-to-configuration',
                                       shlex.quote(str(tools / 'switch-to-configuration')))
-        result = subprocess.run(['sh'], input=bootstrap, capture_output=True, text=True, timeout=5,
+        result = subprocess.run(['sh'], input=bootstrap, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
                                 env=environment)
         boot_log = root / 'boot.log'
         self.assertEqual(result.returncode, 0, result.stderr + (boot_log.read_text() if boot_log.is_file() else ''))
@@ -6477,7 +6644,7 @@ sys.exit(status)
                 _ = (root / 'guest.py').write_text(guest)
                 recorded = commands.read_text().splitlines()
                 result = subprocess.run(['bash'], input=run, capture_output=True, text=True,
-                                        timeout=5, env=environment)
+                                        timeout=TEST_HANG_GUARD_SECS, env=environment)
                 self.assertEqual(result.returncode, status, result.stderr)
                 events = commands.read_text().splitlines()[len(recorded):]
                 if failure_line:
@@ -6500,7 +6667,7 @@ sys.exit(status)
                 failed_root = self.root / f'guest-{failure}'
                 failed_commands = self.root / f'boot-commands-{failure}'
                 result = subprocess.run(['sh'], input=bootstrap.replace(str(root), str(failed_root)),
-                    capture_output=True, text=True, timeout=5, env={**environment,
+                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, env={**environment,
                         'FIXTURE_BOOT_LOG': str(failed_commands), 'FIXTURE_BOOT_FAILURE': failure,
                         'FIXTURE_CHECKSUM_FAILURE': checksum_failure})
                 self.assertEqual(result.returncode, status, result.stderr)
@@ -6522,7 +6689,7 @@ sys.exit(status)
                 failed_root = self.root / f'corrupt-{artifact}'
                 failed_commands = self.root / f'boot-commands-{artifact}'
                 result = subprocess.run(['sh'], input=bootstrap.replace(str(root), str(failed_root)),
-                    capture_output=True, text=True, timeout=5, env={**environment,
+                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, env={**environment,
                         'FIXTURE_BOOT_LOG': str(failed_commands), 'FIXTURE_BOOT_FAILURE': artifact})
                 self.assertEqual(result.returncode, 1, result.stderr)
                 events = failed_commands.read_text().splitlines()
@@ -6559,7 +6726,8 @@ sys.exit(status)
                 _ = (root / 'guest.py').write_text(guest)
                 start = len(commands.read_text().splitlines())
                 fixture = {**environment, 'FIXTURE_BOOT_FAILURE': upload_failure}
-                result = subprocess.run(['bash'], input=run, capture_output=True, text=True, timeout=5, env=fixture)
+                result = subprocess.run(['bash'], input=run, capture_output=True, text=True,
+                                        timeout=TEST_HANG_GUARD_SECS, env=fixture)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(commands.read_text().splitlines()[start:], events, result.stderr)
                 progress = trial.read_json(root / 'progress.json')
@@ -7416,6 +7584,61 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
                 if expensive == self.fake.types:
                     self.assertEqual(self.fake.put_keys[upload_start:], [])
 
+    def test_comparison_uses_guest_boot_when_the_state_read_fails(self) -> None:
+        starts: dict[str, int] = {}
+        reads: dict[str, int] = {}
+        ended_at: dict[str, int] = {}
+        original_results = self.fake.results
+
+        def configure_launch(_attempt: str) -> None:
+            self.fake.launch_state = 'running' if self.fake.launches else 'pending'
+
+        def publish_result(attempt: str, size: str) -> None:
+            original_results(attempt, size)
+            starts[attempt] = int(self.fake.clock())
+            key = trial.GPU_TRIAL_ARTIFACT_PREFIX + attempt + '/finished.json'
+            self.fake.objects[key] = json.dumps({
+                'status': 'complete', 'setup': {'boot': starts[attempt] + 5}, 'finished': starts[attempt] + 30.5,
+            }).encode()
+
+        def read_state(_region: str, instance: str) -> None:
+            self.assertEqual(self.fake.instances[instance], 'terminated')
+            reads[instance] = reads.get(instance, 0) + 1
+            if instance == 'i-fixture-1' and reads[instance] == 1:
+                raise subprocess.TimeoutExpired('describe-instances', 1)
+            self.fake.pause(25)
+            ended_at[instance] = int(self.fake.clock())
+
+        self.fake.on_launch = configure_launch
+        self.fake.on_instance_read = read_state
+        with (mock.patch.object(self.fake, 'results', side_effect=publish_result),
+              redirect_stderr(StringIO()) as errors):
+            self.execute()
+
+        self.assertIn('describe-instances: GpuAwsTimeout', errors.getvalue())
+        self.assertEqual(reads, {'i-fixture-1': 2, 'i-fixture-2': 1})
+        rows = self.book.read_snapshot().gate_reservations
+        self.assertEqual(len(rows), len(self.fake.types))
+        day = datetime.fromtimestamp(min(starts.values()), UTC).replace(hour=0, minute=0, second=0)
+        hours = run_cost.box_hours(self.book, day, day + timedelta(days=1), self.fake.region, 'm7a.4xlarge')
+        for booking in rows:
+            assert isinstance(booking.state, ledger.GateTerminated)
+            instance = booking.state.instance_id
+            box = self.folder / 'boxes' / booking.instance_type
+            self.assertEqual(trial.read_json(box / 'result.json')['status'], 'complete')
+            launch_at = starts[booking.attempt]
+            self.assertEqual(booking.guest_boot_at, launch_at + 5)
+            if instance == 'i-fixture-1':
+                self.assertIsNone(booking.running_started_at)
+                start = launch_at + 5
+            else:
+                start = launch_at + self.fake.launch_seconds
+                self.assertEqual(booking.running_started_at, start)
+            self.assertEqual(booking.termination_observed_at, ended_at[instance])
+            duration = ended_at[instance] - start
+            self.assertGreater(duration, 0)
+            self.assertEqual(hours[booking.instance_type, booking.region, day.date().isoformat()], Decimal(duration) / 3600)
+
     def test_results_and_resolution_precede_next_launch(self) -> None:
         override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_gp3_usd_per_gib_month_by_region='
                                   + json.dumps({self.fake.region: 0.12}))
@@ -7674,7 +7897,8 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
 
         with mock.patch.object(self.worker.gates, 'pause', side_effect=publish) as pause:
             self.worker.collect(self.folder, box, request,
-                                {'bucket': 'fixture-bucket', 'bucket_region': self.fake.region}, 10)
+                                {'bucket': 'fixture-bucket', 'bucket_region': self.fake.region}, 10,
+                                instance='i-fixture')
 
         self.assertEqual(trial.read_json(box / 'result.json')['status'], 'complete')
         pause.assert_called_once_with(7)
@@ -8349,7 +8573,7 @@ CMD=test
         for command, status in (('forward_mac_runner_signal TERM 143', 143), ('cancel_tree_run', 77)):
             with self.subTest(command=command):
                 result = subprocess.run(['bash', '-c', cancel + command, 'verify.sh', str(self.root)],
-                                        capture_output=True, text=True, timeout=5)
+                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertNotIn('command not found', result.stderr)
                 self.assertEqual(result.stdout.splitlines(),

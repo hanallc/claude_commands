@@ -4,32 +4,37 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, time as day_time, timedelta
 from decimal import Decimal
 from enum import Enum
 import fcntl
+from functools import partial
 from hashlib import sha256
 import json
 from math import ceil, inf, isfinite, isnan
 import os
 from pathlib import Path
+from shutil import rmtree
+import sqlite3
 import subprocess
 import sys
+from tempfile import mkdtemp
 from threading import Event, local, Lock
 import time
 from types import MappingProxyType
 from uuid import uuid4
-from typing import Literal, Protocol, cast, override
+from typing import BinaryIO, Literal, Protocol, cast, override
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib import conf, machines, process_start, user_zone
-from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
+from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive
 from scripts.alerts import active, switch
 from scripts.aws_target import machines as aws_machines, remote
 from scripts.message import send_result, session_send
@@ -37,6 +42,7 @@ from scripts.aws_target.config import (
     LimitSettingEvidence, MeasurementUnavailable, SpotPolicy, SpendingConfigurationUnavailable, SpendingSettings, gate_spot_policy, money,
     read_settings,
 )
+from scripts.production import duty_alert
 
 InstanceState = Literal["pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"]
 SpendingPurpose = Literal["deployment", "start", "admission"]
@@ -44,7 +50,10 @@ ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation", "transfe
 
 LEDGER_VERSION = 2
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
+GATE_ZONE_REFUSALS = frozenset({'InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'})
 
+type GateCapacityPair = tuple[str, str, str]
+type _CapacityStamp = tuple[float, int]
 
 @dataclass(frozen=True)
 class RunEndUnconfirmed:
@@ -301,6 +310,19 @@ class GpuClosureCopy:
 
 
 @dataclass(frozen=True)
+class GateRuntimeObservation:
+    at: int
+    state: InstanceState
+    reason_code: str = ''
+
+
+@dataclass(frozen=True)
+class GateGuestRuntime:
+    boot_at: int
+    last_seen_at: int
+
+
+@dataclass(frozen=True)
 class GateReservation:
     attempt: str
     at: int
@@ -321,6 +343,33 @@ class GateReservation:
     cleanup: GateCleanupNotStarted | GateCleanupPending = GATE_CLEANUP_NOT_STARTED
     daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
     gpu_bundle_transfer: GpuBundleTransfer | NoGpuBundleTransfer = NoGpuBundleTransfer()
+    running_started_at: int | None = None
+    termination_observed_at: int | None = None
+    termination_reason_code: str = ''
+    instance_last_seen_at: int | None = None
+    guest_boot_at: int | None = None
+
+    def with_runtime_observation(self, observation: GateRuntimeObservation | GateGuestRuntime) -> GateReservation:
+        if isinstance(observation, GateGuestRuntime):
+            boot_at = observation.boot_at if self.guest_boot_at is None else min(self.guest_boot_at, observation.boot_at)
+            last_seen_at = max(self.instance_last_seen_at or 0, observation.last_seen_at)
+            return replace(self, guest_boot_at=boot_at, instance_last_seen_at=last_seen_at)
+        start = self.running_started_at
+        end = self.termination_observed_at
+        at = observation.at
+        if observation.state == 'running':
+            start = at if start is None else min(start, at)
+        if observation.state == 'terminated':
+            end = at if end is None else min(end, at)
+        reason = self.termination_reason_code
+        if observation.reason_code and (observation.state == 'terminated'
+                or self.termination_observed_at is None and observation.state in ('stopping', 'stopped', 'shutting-down')):
+            reason = observation.reason_code
+        last_seen = self.instance_last_seen_at
+        if observation.state != 'unknown':
+            last_seen = at if last_seen is None else max(last_seen, at)
+        return replace(self, running_started_at=start, termination_observed_at=end,
+                       termination_reason_code=reason, instance_last_seen_at=last_seen)
 
 
 def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int, *,
@@ -695,8 +744,8 @@ class GateQuotaRefusal:
     live_vcpus_at_refusal: int
     at: int
 
-    def within_cooldown(self, now: float, cooldown: float) -> bool:
-        return now < self.at + cooldown
+    def within_pause(self, now: float, pause_seconds: float) -> bool:
+        return now < self.at + pause_seconds
 
 
 @dataclass(frozen=True)
@@ -767,6 +816,7 @@ GATE_CLI_CALLS_FIELD = 'aws_cli_calls'
 GATE_ATTEMPT_STARTED_FIELD = 'attempt_started_at'
 # The named local steps of the attempt before its box starts (List 781).
 GATE_LOCAL_STEPS_FIELD = 'local_steps'
+GATE_COST_LEDGER_LOCKS_FIELD = 'cost_ledger_locks'
 
 
 @dataclass(frozen=True)
@@ -782,6 +832,13 @@ class GateLocalStep:
     name: str
     started_at: float
     ended_at: float
+
+
+@dataclass(frozen=True)
+class GateCostLedgerLock:
+    step: str
+    wait_s: float
+    hold_s: float
 
 
 @dataclass(frozen=True)
@@ -826,6 +883,7 @@ def _strip_gate_timings(row: dict[str, object]) -> dict[str, object]:
     _ = row.pop(GATE_CLI_CALLS_FIELD, None)
     _ = row.pop(GATE_ATTEMPT_STARTED_FIELD, None)
     _ = row.pop(GATE_LOCAL_STEPS_FIELD, None)
+    _ = row.pop(GATE_COST_LEDGER_LOCKS_FIELD, None)
     return row
 
 
@@ -856,6 +914,30 @@ def offline_gate_aws_cli_calls(directory: Path) -> Iterator[GateAwsCliCallBatch]
                 yield GateAwsCliCallBatch(text(row, 'attempt'), calls, started, steps)
         except (ValueError, KeyError, TypeError, ArithmeticError):
             continue
+
+
+def gate_cost_ledger_locks(directory: Path, since: float, until: float) -> Iterator[GateCostLedgerLock]:
+    """Read lock samples from launch rows in the time window."""
+    for at, row in _gate_launch_journal_newest_first(directory):
+        if not isfinite(at):
+            continue
+        if at < since:
+            break
+        if at > until or GATE_COST_LEDGER_LOCKS_FIELD not in row:
+            continue
+        try:
+            samples = rows(row, GATE_COST_LEDGER_LOCKS_FIELD)
+        except (ValueError, TypeError):
+            continue
+        for sample in samples:
+            try:
+                step = text(sample, 'step')
+                wait_s = float(str(sample['wait_s']))
+                hold_s = float(str(sample['hold_s']))
+            except (ValueError, KeyError, TypeError):
+                continue
+            if 0 <= wait_s < inf and 0 <= hold_s < inf:
+                yield GateCostLedgerLock(step, wait_s, hold_s)
 
 
 def recent_gate_launches(directory: Path, since: float) -> tuple[dict[str, object], ...]:
@@ -1205,8 +1287,8 @@ class LedgerEvidence:
             counts[pool] = counts.get(pool, 0) + gate_vcpus(row.instance_type, values)
         return counts
 
-    def clear_expired_quota_refusals(self, now: float, cooldown: float) -> None:
-        self.gate_quota_refusals = [row for row in self.gate_quota_refusals if row.within_cooldown(now, cooldown)]
+    def clear_expired_quota_refusals(self, now: float, pause_seconds: float) -> None:
+        self.gate_quota_refusals = [row for row in self.gate_quota_refusals if row.within_pause(now, pause_seconds)]
 
 
 class ObservationRejected(ValueError):
@@ -1215,6 +1297,10 @@ class ObservationRejected(ValueError):
 
 class LedgerUnavailable(ValueError):
     """Evidence cannot establish a safe spending decision."""
+
+
+class _GateBookingExpired(LedgerUnavailable):
+    """The booking expired before the launch cap check."""
 
 
 class SpendingInputsChanged(LedgerUnavailable):
@@ -1277,6 +1363,7 @@ class GateCleanupTransaction:
     def mark(
         self, attempt: str, owner: GateWorkerOwner | GateOwnerUnknown,
         targets: GateCleanupTargets, *, result_seen_at: int | GateResultNotReceived = GATE_RESULT_NOT_RECEIVED,
+        observation: GateRuntimeObservation | None = None,
     ) -> GateCleanupPending | GateTerminated:
         """Stage pending cleanup or return an exact confirmed end."""
         state = self._state
@@ -1288,12 +1375,16 @@ class GateCleanupTransaction:
         if isinstance(booking.cleanup, GateCleanupPending) and booking.cleanup.targets != targets:
             raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
         self.has_pending_cleanup = True
+        index = state.gate_reservations.index(booking)
+        if (observation is not None and len(targets.instances) == 1
+                and (isinstance(booking.state, GateLaunchPending) or booking.state == GateRunning(targets.instances[0]))):
+            booking = booking.with_runtime_observation(observation)
+            state.gate_reservations[index] = booking
         if isinstance(booking.cleanup, GateCleanupPending):
             if isinstance(booking.cleanup.result_seen_at, int) or isinstance(result_seen_at, GateResultNotReceived):
                 return booking.cleanup
         pending = GateCleanupPending(targets, result_seen_at)
-        state.gate_reservations[state.gate_reservations.index(booking)] = replace(
-            booking, region=targets.region, cleanup=pending)
+        state.gate_reservations[index] = replace(booking, region=targets.region, cleanup=pending)
         return pending
 
 
@@ -1303,7 +1394,7 @@ def mapping(value: object) -> dict[str, object]:
     return cast(dict[str, object], value)
 
 
-def text(row: dict[str, object], key: str) -> str:
+def text(row: Mapping[str, object], key: str) -> str:
     value = row.get(key)
     if not isinstance(value, str) or not value:
         raise LedgerUnavailable(f"{key}: expected nonempty text")
@@ -1475,7 +1566,12 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
             if item.get('trial') else NoGateTrial(), int(str(item.get('root_gib', 0))),
             text(item, 'placement_claim') if 'placement_claim' in item else '', cleanup,
             daily_limit_scope(text(item, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in item else COUNTED_IN_DAILY_LIMIT,
-            transfer)
+            transfer,
+            running_started_at=instant(item, 'running_started_at') if 'running_started_at' in item else None,
+            termination_observed_at=instant(item, 'termination_observed_at') if 'termination_observed_at' in item else None,
+            termination_reason_code=text(item, 'termination_reason_code') if 'termination_reason_code' in item else '',
+            instance_last_seen_at=instant(item, 'instance_last_seen_at') if 'instance_last_seen_at' in item else None,
+            guest_boot_at=instant(item, 'guest_boot_at') if 'guest_boot_at' in item else None)
         evidence.gate_reservations.append(reservation)
         if reuse is not None:
             reservations[attempt] = (signature, reservation)
@@ -1617,6 +1713,11 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
             {'attempt': r.attempt, 'at': r.at, 'expires': r.expires, 'usd_per_hour': str(r.usd_per_hour),
              'allowance_usd': str(r.allowance_usd), 'instance_type': r.instance_type, 'region': r.region,
              'mode': r.mode, 'root_gib': r.root_gib,
+             **({'running_started_at': r.running_started_at} if r.running_started_at is not None else {}),
+             **({'termination_observed_at': r.termination_observed_at} if r.termination_observed_at is not None else {}),
+             **({'termination_reason_code': r.termination_reason_code} if r.termination_reason_code else {}),
+             **({'instance_last_seen_at': r.instance_last_seen_at} if r.instance_last_seen_at is not None else {}),
+             **({'guest_boot_at': r.guest_boot_at} if r.guest_boot_at is not None else {}),
              **({'gpu_bundle_transfer': {'size_bytes': r.gpu_bundle_transfer.size_bytes, 'usd': str(r.gpu_bundle_transfer.usd)}}
                 if isinstance(r.gpu_bundle_transfer, GpuBundleTransfer) else {}),
              **({'placement_claim': r.placement_claim} if r.placement_claim else {}),
@@ -2139,10 +2240,14 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
     message = '\n'.join(notice.change.display_line(notice.day) for notice in changes)
     try:
+        recipient = duty_alert.recipient(settings.cost_explorer_change_recipient)
         result = subprocess.run(session_send.send_argv(
-            '--to', settings.cost_explorer_change_recipient, '--from', 'aws-settled-watch',
-            '--key', key, '--repeat-minutes', str(repeat_minutes), '--text', message),
+            '--to', recipient.address, '--from', 'aws-settled-watch',
+            '--key', key, '--repeat-minutes', str(repeat_minutes), '--text', recipient.message(message), urgent=False),
             capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
+    except conf.Unusable as error:
+        print(f"ledger: {error}", file=sys.stderr)
+        return False
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0 and result.stdout.startswith(('SENT:', 'SKIPPED:'))
@@ -2163,10 +2268,15 @@ def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
     else:
         message += '.'
     try:
+        recipient = duty_alert.recipient(settings.cost_explorer_change_recipient)
         result = subprocess.run(session_send.send_argv(
-            '--to', settings.cost_explorer_change_recipient, '--from', 'aws-paid-calls',
-            '--key', f'aws-paid-calls-limit:{day}', '--repeat-minutes', str(repeat_minutes), '--text', message),
+            '--to', recipient.address, '--from', 'aws-paid-calls',
+            '--key', f'aws-paid-calls-limit:{day}', '--repeat-minutes', str(repeat_minutes),
+            '--text', recipient.message(message), urgent=False),
             capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
+    except conf.Unusable as error:
+        print(f"ledger: {error}", file=sys.stderr)
+        return False
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0 and result.stdout.startswith(('SENT:', 'SKIPPED:'))
@@ -2999,12 +3109,19 @@ def send_limit_event(event: LimitEvent) -> bool:
     if not switch.allowed(SPENDING_ALERT):
         record_limit_alert(event, notice)
         return True
-    result = subprocess.run(session_send.send_argv("--to", event.recipient, "--from", "aws-spending-guard",
+    try:
+        recipient = duty_alert.recipient(duty_alert.parse("notification_recipient", event.recipient))
+    except conf.Unusable as error:
+        print(f"ledger: {error}", file=sys.stderr)
+        return False
+    notice = recipient.message(notice)
+    result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "aws-spending-guard",
                              "--key", f"aws-limit:{event.event_id}", "--repeat-minutes", str(repeat_minutes), "--text",
-                             notice), capture_output=True, text=True, timeout=event.timeout_s, check=False)
+                             notice,
+                             urgent=False), capture_output=True, text=True, timeout=event.timeout_s, check=False)
     delivered = send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
     if delivered:
-        record_limit_alert(event, notice)
+        record_limit_alert(replace(event, recipient=recipient.address), notice)
     return delivered
 
 
@@ -3243,6 +3360,36 @@ def _gpu_recorded_lock(path: Path, label: str, clock: Callable[[], float], trial
             record.unlink(missing_ok=True)
 
 
+_gate_lock_measurement: ContextVar[tuple[CostLedger, str, list[GateCostLedgerLock]] | None] = ContextVar(
+    'gate_lock_measurement', default=None)
+_locked_gate_index_updates: ContextVar[dict[Path, Callable[[], bool]] | None] = ContextVar(
+    'locked_gate_index_updates', default=None)
+
+
+@dataclass(frozen=True)
+class GateLaunchTransaction:
+    """Check or close a launch booking under the ledger lock."""
+
+    close_gate: Callable[[str, int], None]
+    _recheck_gate_booking: Callable[[Path, str, int], str]
+
+    def check_launch_booking(self, settings_path: Path, attempt: str, now: int) -> str:
+        reason = self._recheck_gate_booking(settings_path, attempt, now)
+        if reason:
+            self.close_gate(attempt, now)
+        return reason
+
+
+@dataclass(frozen=True)
+class GateBookingTransaction:
+    """Run local booking steps with the ledger lock already held."""
+
+    saved_charges: Callable[[Path], None]
+    reserve_gate: Callable[[Path, GateReservation], GateReserved | GateCapReached | GateAttemptEnded]
+    gate_owner: Callable[[str, GateWorkerOwner, float], None]
+    check_launch_booking: Callable[[Path, str, int], str]
+
+
 class CostLedger:
     def __init__(self, directory: Path) -> None:
         self.directory: Path = directory
@@ -3262,37 +3409,51 @@ class CostLedger:
         """Read the published evidence without creating coordination files."""
         return self._read()
 
-    def close_hana_storage(self, now: int) -> None:
-        """Close the open storage row of the removed Hana machine after AWS reports its disk deleted."""
-        with self.transaction() as state:
-            if any(isinstance(row.state, HanaExposureOpen) for row in state.hana_compute):
-                raise ValueError('Confirm the stop before storage deletion')
-            if any(now < row.at for row in state.hana_storage):
-                raise ValueError('Storage deletion precedes its creation')
-            state.hana_storage = [replace(row, state=HanaExposureClosed(now))
-                if isinstance(row.state, HanaExposureOpen) else row for row in state.hana_storage]
-
     def gate_claim_reservations(self, claim_id: str) -> tuple[GateReservation, ...]:
         """Read the reservations for a placement claim without the account lock."""
         state = _decode(mapping(cast(object, json.loads(self.path.read_text()))))
         return tuple(row for row in state.gate_reservations if row.placement_claim == claim_id or row.attempt == claim_id)
 
     @contextmanager
+    def measure_gate_locks(self, step: str, samples: list[GateCostLedgerLock]) -> Generator[None]:
+        """Record this step's lock acquisitions in the current context."""
+        token = _gate_lock_measurement.set((self, step, samples))
+        try:
+            yield
+        finally:
+            _gate_lock_measurement.reset(token)
+
+    @contextmanager
     def _locked(self, *, lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available'
                 ) -> Generator[LedgerEvidence]:
         self.directory.mkdir(parents=True, exist_ok=True)
         with (self.directory / "cost-ledger.lock").open("a") as lock:
+            measurement = _gate_lock_measurement.get()
+            measure = measurement is not None and measurement[0] is self
+            waiting_at = time.monotonic() if measure else 0.0
             if isinstance(lock_wait, LedgerLockDeadline):
                 lock_wait.acquire(lock.fileno())
             else:
                 fcntl.flock(lock, fcntl.LOCK_EX)
+            acquired_at = time.monotonic() if measure else 0.0
+            outer_updates = _locked_gate_index_updates.get()
+            updates = {} if outer_updates is None else outer_updates
+            token = _locked_gate_index_updates.set(updates)
             try:
                 state = self._read() if self.path.exists() else LedgerEvidence()
                 yield state
             except (KeyError, TypeError, ArithmeticError, UnicodeError) as error:
                 raise LedgerUnavailable(f"ledger evidence is invalid: {error}") from error
             finally:
+                _locked_gate_index_updates.reset(token)
                 fcntl.flock(lock, fcntl.LOCK_UN)
+                if measurement is not None and measure:
+                    released_at = time.monotonic()
+                    measurement[2].append(GateCostLedgerLock(
+                        measurement[1], acquired_at - waiting_at, released_at - acquired_at))
+                if outer_updates is None:
+                    for update in updates.values():
+                        _ = update()
 
     def _save(self, state: LedgerEvidence) -> None:
         document = _encode(state)
@@ -3354,9 +3515,13 @@ class CostLedger:
         return tuple(_ordinary_launch_rows(path.read_text())) if path.exists() else ()
 
     def price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int,
-                    *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None) -> None:
-        index = _launch_index(self.launches()) if launch_index is None else launch_index
-        launches, gate_counts = index.rows, index.counts
+                    *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None,
+                    publish_index: bool = False) -> None:
+        if launch_index is None:
+            reader = GateSpendingReader(self.directory)
+            history = reader.read_pricing_launch_history() if publish_index else reader.read_launch_history()
+            launch_index = history.index
+        launches, gate_counts = launch_index.rows, launch_index.counts
         needs_root = (any(isinstance(row.state, GateTerminated) for row in state.gate_reservations)
                       and any(row.usage_type.endswith('EBS:VolumeUsage.gp3') and row.quantity > 0
                               for reading in readings for row in reading.usage_types))
@@ -3687,40 +3852,46 @@ class CostLedger:
     def _reserve_gate_locked(self, settings_path: Path, request: GateReservation
                              ) -> GateReserved | GateCapReached | GateAttemptEnded:
         with self._locked() as state:
-            if self.reconcile_gpu_closure_copies(state, request.at):
-                self._save(state)
-            for previous in state.gate_reservations:
-                if previous.attempt == request.attempt:
-                    if isinstance(previous.state, (GateAbsent, GateTerminated)):
-                        return GateAttemptEnded()
-                    return GateReserved(previous, created=False)
-            settings = read_settings(settings_path)
-            if isinstance(request.trial, GateTrialBudget):
-                if request.mode != 'gpu-size-trial' or not request.trial.trial_id or request.trial.limit_usd <= 0:
-                    raise LedgerUnavailable('The GPU trial budget is invalid')
-                self.price_gates(state, self.read_bills(), request.at)
-                limit, total = _gpu_trial_budget(state, request.trial, settings.box_minimum_seconds)
-                request = replace(request, trial=GateTrialBudget(request.trial.trial_id, limit))
-                if total + trial_gate_cost(request, settings.box_minimum_seconds) > limit:
-                    return GateCapReached('gpu_size_trial_limit_usd')
-            breach = self._book_gate(state, settings, request)
-            if isinstance(breach, LimitBreach):
-                record_limit_event(state, settings, breach.period, breach.key, breach.count, breach.limit, request.at)
+            return self._reserve_gate(state, settings_path, request)
+
+    def _reserve_gate(self, state: LedgerEvidence, settings_path: Path, request: GateReservation
+                      ) -> GateReserved | GateCapReached | GateAttemptEnded:
+        if self.reconcile_gpu_closure_copies(state, request.at):
             self._save(state)
-            if isinstance(breach, LimitBreach):
-                return GateCapReached(breach.reason)
-            return GateReserved(state.gate_reservations[-1])
+        for previous in state.gate_reservations:
+            if previous.attempt == request.attempt:
+                if isinstance(previous.state, (GateAbsent, GateTerminated)):
+                    return GateAttemptEnded()
+                return GateReserved(previous, created=False)
+        settings = read_settings(settings_path)
+        if isinstance(request.trial, GateTrialBudget):
+            if request.mode != 'gpu-size-trial' or not request.trial.trial_id or request.trial.limit_usd <= 0:
+                raise LedgerUnavailable('The GPU trial budget is invalid')
+            self.price_gates(state, self.read_bills(), request.at, publish_index=True)
+            limit, total = _gpu_trial_budget(state, request.trial, settings.box_minimum_seconds)
+            request = replace(request, trial=GateTrialBudget(request.trial.trial_id, limit))
+            if total + trial_gate_cost(request, settings.box_minimum_seconds) > limit:
+                return GateCapReached('gpu_size_trial_limit_usd')
+        breach = self._book_gate(state, settings, request, publish_index=True)
+        if isinstance(breach, LimitBreach):
+            record_limit_event(state, settings, breach.period, breach.key, breach.count, breach.limit, request.at)
+        self._save(state)
+        if isinstance(breach, LimitBreach):
+            return GateCapReached(breach.reason)
+        return GateReserved(state.gate_reservations[-1])
 
     def gate_booking_refusal(self, snapshot: LedgerEvidence, settings_path: Path, request: GateReservation) -> str:
         """Project the booking against local account evidence without changing the ledger."""
         _ = self.reconcile_gpu_closure_copies(snapshot, request.at)
         return breach_reason(self._book_gate(snapshot, read_settings(settings_path), request))
 
-    def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation
+    def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation, *,
+                   publish_index: bool = False,
                    ) -> LimitBreach | WithinLimits:
         costs = _charges(state, settings, request.at, current_window=True, require_fresh=False)
         state.gate_reservations.append(request)
-        breach = self.reservation_breach(state, settings, request.at, costs, daily_limit=request.daily_limit)
+        breach = self.reservation_breach(state, settings, request.at, costs, daily_limit=request.daily_limit,
+                                         publish_index=publish_index)
         if isinstance(breach, LimitBreach):
             _ = state.gate_reservations.pop()
         return breach
@@ -3728,15 +3899,58 @@ class CostLedger:
     def recheck_gate_booking(self, settings_path: Path, attempt: str, now: int) -> str:
         """Check the pending booking against the current account bill."""
         with self._locked() as state:
-            if self.reconcile_gpu_closure_copies(state, now):
-                self._save(state)
-            booking = self._launchable_gate(state, attempt)
-            if not isinstance(booking.state, GateLaunchPending) or booking.expires <= now:
-                raise LedgerUnavailable('The gate booking cannot launch a box')
-            settings = read_settings(settings_path)
-            prior = replace(state, gate_reservations=[row for row in state.gate_reservations if row is not booking])
-            costs = _charges(prior, settings, now, current_window=True, require_fresh=False)
-            return self.reservation_cap(state, settings, now, costs, daily_limit=booking.daily_limit)
+            return self._recheck_gate_booking(state, settings_path, attempt, now)
+
+    def _recheck_gate_booking(self, state: LedgerEvidence, settings_path: Path, attempt: str, now: int) -> str:
+        if self.reconcile_gpu_closure_copies(state, now):
+            self._save(state)
+        return self._gate_booking_cap(state, settings_path, attempt, now)
+
+    def _gate_booking_cap(self, state: LedgerEvidence, settings_path: Path, attempt: str, now: int) -> str:
+        booking = self._launchable_gate(state, attempt)
+        if not isinstance(booking.state, GateLaunchPending):
+            raise LedgerUnavailable('The gate booking cannot launch a box')
+        if booking.expires <= now:
+            raise _GateBookingExpired('The gate booking cannot launch a box')
+        settings = read_settings(settings_path)
+        prior = replace(state, gate_reservations=[row for row in state.gate_reservations if row is not booking])
+        costs = _charges(prior, settings, now, current_window=True, require_fresh=False)
+        return breach_reason(self.reservation_breach(replace(state), settings, now, costs,
+                                                     daily_limit=booking.daily_limit, publish_index=True))
+
+    @contextmanager
+    def gate_booking_transaction(self) -> Generator[GateBookingTransaction]:
+        """Share one ledger lock across local steps before a gate launch."""
+        with self._locked() as state:
+            def saved_charges(settings_path: Path) -> None:
+                _ = self._recover_saved_bills(state, read_settings(conf.read(settings_path)))
+
+            def close_gate(attempt: str, now: int) -> None:
+                if self._update_gate_resolution(state, attempt, GateAbsent(now)):
+                    self._save(state)
+
+            launch = GateLaunchTransaction(close_gate, partial(self._recheck_gate_booking, state))
+            yield GateBookingTransaction(saved_charges, partial(self._reserve_gate, state),
+                partial(self._set_gate_owner, state), launch.check_launch_booking)
+
+    @contextmanager
+    def gate_launch_transaction(self, attempt: str, region: str) -> Generator[GateLaunchTransaction]:
+        """Save the launch region and any cap check updates together."""
+        with self.transaction() as state:
+            self._set_gate_region(state, attempt, region)
+
+            def close_gate(attempt: str, now: int) -> None:
+                _ = self._update_gate_resolution(state, attempt, GateAbsent(now))
+
+            def recheck_gate_booking(settings_path: Path, attempt: str, now: int) -> str:
+                _ = self.reconcile_gpu_closure_copies(state, now)
+                try:
+                    return self._gate_booking_cap(state, settings_path, attempt, now)
+                except _GateBookingExpired as error:
+                    # Close the booking and save the copy settlements together.
+                    return str(error)
+
+            yield GateLaunchTransaction(close_gate, recheck_gate_booking)
 
     @contextmanager
     def locked_snapshot(self) -> Generator[LedgerEvidence]:
@@ -3787,9 +4001,10 @@ class CostLedger:
         return breach_reason(self.reservation_breach(state, settings, now, costs, daily_limit=daily_limit))
 
     def reservation_breach(self, state: LedgerEvidence, settings: SpendingSettings, now: int, costs: CostEstimate, *,
-                           daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> LimitBreach | WithinLimits:
+                           daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                           publish_index: bool = False) -> LimitBreach | WithinLimits:
         readings = self.read_bills()
-        self.price_gates(state, readings, now)
+        self.price_gates(state, readings, now, publish_index=publish_index)
         complete_days = self.read_complete_day_amounts(settings, now)
         return self.priced_reservation_breach(state, settings, now, _fixed_reserve(state, settings, costs, readings, now),
                                               readings, complete_days, daily_limit=daily_limit)
@@ -3855,18 +4070,24 @@ class CostLedger:
     def gate_region(self, attempt: str, region: str) -> None:
         """Retain the region before AWS can accept a launch."""
         with self._locked() as state:
-            booking = self._launchable_gate(state, attempt)
-            state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, region=region)
+            self._set_gate_region(state, attempt, region)
             self._save(state)
+
+    def _set_gate_region(self, state: LedgerEvidence, attempt: str, region: str) -> None:
+        booking = self._launchable_gate(state, attempt)
+        state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, region=region)
 
     def gate_owner(self, attempt: str, owner: GateWorkerOwner, *, now: float = 0) -> None:
         """Save the worker identity before an attempt can launch a box."""
         with self._locked() as state:
-            booking = self._launchable_gate(state, attempt)
-            if booking.placement_claim and booking.expires <= now:
-                raise LedgerUnavailable('The gate booking cannot take a worker')
-            state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, owner=owner)
-            self._save(state)
+            self._set_gate_owner(state, attempt, owner, now)
+
+    def _set_gate_owner(self, state: LedgerEvidence, attempt: str, owner: GateWorkerOwner, now: float) -> None:
+        booking = self._launchable_gate(state, attempt)
+        if booking.placement_claim and booking.expires <= now:
+            raise LedgerUnavailable('The gate booking cannot take a worker')
+        state.gate_reservations[state.gate_reservations.index(booking)] = replace(booking, owner=owner)
+        self._save(state)
 
     def record_gate_quota_refusal(self, pool: SpotQuotaPool, now: float) -> None:
         """Save the latest refusal time and live vCPU count for the pool."""
@@ -3878,53 +4099,109 @@ class CostLedger:
             state.gate_quota_refusals.append(GateQuotaRefusal(pool, state.live_gate_vcpus(now).get(pool, 0), at))
             self._save(state)
 
+    def record_gate_runtime(self, attempt: str, instance: str,
+                            observation: GateRuntimeObservation | GateGuestRuntime) -> None:
+        """Record the runtime evidence for the selected instance."""
+        with self._locked() as state:
+            for index, booking in enumerate(state.gate_reservations):
+                if booking.attempt != attempt or not (
+                        booking.state == GateRunning(instance) or isinstance(booking.state, GateLaunchPending)
+                        and isinstance(booking.cleanup, GateCleanupPending)
+                        and booking.cleanup.targets.instances == (instance,)):
+                    continue
+                updated = booking.with_runtime_observation(observation)
+                if updated != booking:
+                    state.gate_reservations[index] = updated
+                    self._save(state)
+                return
+
     def resolve_gate(self, attempt: str, outcome: GateRunning | GateAbsent | GateTerminated, *, instance_type: str = '',
                      expected_owner: GateWorkerOwner | GateOwnerUnknown | NoGateCleanupOwnerCheck = NO_GATE_CLEANUP_OWNER_CHECK,
                      cleanup: GateCleanupTargets | GateCleanupNotStarted = GATE_CLEANUP_NOT_STARTED,
                      launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND,
+                     observation: GateRuntimeObservation | None = None,
+                     instance_not_found: bool = False,
                      lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available') -> None:
         """Preserve termination and clear quota refusals only with a later launch send."""
         with self._locked(lock_wait=lock_wait) as state:
-            if isinstance(expected_owner, NoGateCleanupOwnerCheck):
-                booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)
-            else:
-                booking = require_gate_cleanup_owner(state, attempt, expected_owner)
-            if booking is not None and isinstance(booking.state, GateTerminated):
-                if isinstance(cleanup, GateCleanupTargets) and (booking.region != cleanup.region
-                        or not booking.state.confirms(cleanup.instances)):
-                    raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
-                return
-            if isinstance(cleanup, GateCleanupTargets):
-                if (booking is None or not isinstance(booking.cleanup, GateCleanupPending)
-                        or booking.cleanup.targets != cleanup or not isinstance(outcome, GateTerminated)
-                        or outcome.instance_id not in cleanup.instances):
-                    raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
-                if isinstance(booking.cleanup.result_seen_at, int):
-                    outcome = replace(outcome, at=booking.cleanup.result_seen_at)
-                outcome = replace(outcome, additional_instances=tuple(
-                    sorted(set(cleanup.instances) - {outcome.instance_id})))
-            elif booking is not None and isinstance(booking.cleanup, GateCleanupPending):
-                raise GateCleanupInProgress('The gate booking is in cleanup')
-            now = int(time.time()) if isinstance(outcome, GateRunning) else outcome.at
-            cooldown = inf
-            if state.gate_quota_refusals:
-                try:
-                    cooldown = conf.read_or_repository('cloud_gate').whole('capacity_cooldown_seconds')
-                except conf.Unusable:
-                    # Keep refusal marks when the cooldown is unavailable.
-                    pass
-            state.gate_reservations = [replace(row, state=outcome, instance_type=instance_type or row.instance_type,
-                                               cleanup=GATE_CLEANUP_NOT_STARTED)
-                                       if row.attempt == attempt else row for row in state.gate_reservations]
-            if (isinstance(outcome, GateRunning) and booking is not None
-                and not isinstance(launch_sent_at, NoGateLaunchSend) and isfinite(launch_sent_at)):
-                pool = SpotQuotaPool(booking.region, spot_quota_class(instance_type or booking.instance_type))
-                # An integer refusal time cannot establish order within the same second.
-                state.gate_quota_refusals = [row for row in state.gate_quota_refusals
-                                            if row.pool != pool or launch_sent_at < row.at + 1]
-            state.clear_expired_quota_refusals(now, cooldown)
-            self.price_gates(state, self.read_bills(), now)
-            self._save(state)
+            if self._update_gate_resolution(state, attempt, outcome, instance_type=instance_type,
+                    expected_owner=expected_owner, cleanup=cleanup, launch_sent_at=launch_sent_at,
+                    observation=observation, instance_not_found=instance_not_found):
+                self._save(state)
+
+    def _update_gate_resolution(self, state: LedgerEvidence, attempt: str,
+                                outcome: GateRunning | GateAbsent | GateTerminated, *, instance_type: str = '',
+                                expected_owner: GateWorkerOwner | GateOwnerUnknown | NoGateCleanupOwnerCheck = NO_GATE_CLEANUP_OWNER_CHECK,
+                                cleanup: GateCleanupTargets | GateCleanupNotStarted = GATE_CLEANUP_NOT_STARTED,
+                                launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND,
+                                observation: GateRuntimeObservation | None = None, instance_not_found: bool = False) -> bool:
+        if isinstance(expected_owner, NoGateCleanupOwnerCheck):
+            booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)
+        else:
+            booking = require_gate_cleanup_owner(state, attempt, expected_owner)
+        if booking is not None and isinstance(booking.state, GateTerminated):
+            if isinstance(cleanup, GateCleanupTargets) and (booking.region != cleanup.region
+                    or not booking.state.confirms(cleanup.instances)):
+                raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
+            return False
+        termination_observed_at = outcome.at if isinstance(outcome, GateTerminated) else None
+        running_started_at: int | None = None
+        instance_last_seen_at: int | None = None
+        guest_boot_at: int | None = None
+        termination_reason_code = ''
+        if isinstance(cleanup, GateCleanupTargets):
+            if (booking is None or not isinstance(booking.cleanup, GateCleanupPending)
+                    or booking.cleanup.targets != cleanup or not isinstance(outcome, GateTerminated)
+                    or outcome.instance_id not in cleanup.instances):
+                raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
+            if isinstance(booking.cleanup.result_seen_at, int):
+                outcome = replace(outcome, at=booking.cleanup.result_seen_at)
+            outcome = replace(outcome, additional_instances=tuple(
+                sorted(set(cleanup.instances) - {outcome.instance_id})))
+        elif booking is not None and isinstance(booking.cleanup, GateCleanupPending):
+            raise GateCleanupInProgress('The gate booking is in cleanup')
+        if booking is not None:
+            same_instance = (outcome == booking.state or
+                             isinstance(booking.state, GateRunning) and isinstance(outcome, GateTerminated)
+                             and booking.state.instance_id in (outcome.instance_id, *outcome.additional_instances)
+                             or isinstance(booking.state, GateLaunchPending) and isinstance(cleanup, GateCleanupTargets))
+            if same_instance or isinstance(outcome, GateRunning) and isinstance(booking.state, GateLaunchPending):
+                if observation is not None:
+                    booking = booking.with_runtime_observation(observation)
+                running_started_at = booking.running_started_at
+                instance_last_seen_at = booking.instance_last_seen_at
+                guest_boot_at = booking.guest_boot_at
+                termination_reason_code = booking.termination_reason_code
+                if booking.termination_observed_at is not None:
+                    termination_observed_at = booking.termination_observed_at
+                elif instance_not_found:
+                    termination_observed_at = next(at for at in (
+                        instance_last_seen_at, running_started_at, booking.at) if at is not None)
+        now = int(time.time()) if isinstance(outcome, GateRunning) else outcome.at
+        quota_pause_seconds = inf
+        if state.gate_quota_refusals:
+            try:
+                quota_pause_seconds = conf.read_or_repository('cloud_gate').whole('capacity_pause.maximum_seconds')
+            except conf.Unusable:
+                # Keep refusal marks when the pause duration is unavailable.
+                pass
+        state.gate_reservations = [replace(row, state=outcome, instance_type=instance_type or row.instance_type,
+                                           running_started_at=running_started_at,
+                                           termination_observed_at=termination_observed_at,
+                                           termination_reason_code=termination_reason_code,
+                                           instance_last_seen_at=instance_last_seen_at,
+                                           guest_boot_at=guest_boot_at,
+                                           cleanup=GATE_CLEANUP_NOT_STARTED)
+                                   if row.attempt == attempt else row for row in state.gate_reservations]
+        if (isinstance(outcome, GateRunning) and booking is not None
+            and not isinstance(launch_sent_at, NoGateLaunchSend) and isfinite(launch_sent_at)):
+            pool = SpotQuotaPool(booking.region, spot_quota_class(instance_type or booking.instance_type))
+            # An integer refusal time cannot establish order within the same second.
+            state.gate_quota_refusals = [row for row in state.gate_quota_refusals
+                                        if row.pool != pool or launch_sent_at < row.at + 1]
+        state.clear_expired_quota_refusals(now, quota_pause_seconds)
+        self.price_gates(state, self.read_bills(), now)
+        return True
 
     def observe(self, observation: InstanceObservation, *, confirms_transition: bool = False) -> None:
         if observation.state == "unknown":
@@ -4497,6 +4774,49 @@ class _LaunchRowView(Mapping[str, object]):
 
 
 @dataclass(frozen=True, slots=True)
+class _GateCapacityStreak:
+    last_launch: _CapacityStamp | None = None
+    refusals: tuple[_CapacityStamp, ...] = ()
+
+    def launched(self, stamp: _CapacityStamp) -> _GateCapacityStreak:
+        if self.last_launch is not None and self.last_launch >= stamp:
+            return self
+        return _GateCapacityStreak(stamp, self.refusals[bisect_right(self.refusals, stamp):])
+
+    def refused(self, stamp: _CapacityStamp, limit: int) -> _GateCapacityStreak:
+        if self.last_launch is not None and stamp <= self.last_launch:
+            return self
+        # A late launch can clear part of this suffix.
+        return replace(self, refusals=tuple(sorted((*self.refusals, stamp))[-limit:]))
+
+    def through(self, at: float) -> bool:
+        return ((self.last_launch is None or self.last_launch[0] <= at)
+                and (not self.refusals or self.refusals[-1][0] <= at))
+
+
+def _apply_capacity_row(streaks: dict[GateCapacityPair, _GateCapacityStreak], row: Mapping[str, object],
+                        stamp: _CapacityStamp, duplicate_launch: bool, limit: int, through: float = inf) -> None:
+    result = row.get('result')
+    launched = result == 'launched' and not duplicate_launch
+    refused = result == 'refused' and isinstance(code := row.get('error_code'), str) and code in GATE_ZONE_REFUSALS
+    if not (launched or refused):
+        return
+    pair = str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', ''))
+    at, position = stamp
+    if launched and isinstance(launched_at := row.get('launched_at'), (int, float)) and isfinite(launched_at):
+        at = launched_at
+    if all(pair) and isfinite(at) and at <= through:
+        recent = streaks.get(pair, _GateCapacityStreak())
+        streaks[pair] = recent.launched((at, position)) if launched else recent.refused((at, position), limit)
+
+
+@dataclass(frozen=True, slots=True)
+class _GateCapacityHistory:
+    limit: int
+    streaks: dict[GateCapacityPair, _GateCapacityStreak]
+
+
+@dataclass(frozen=True, slots=True)
 class GateLaunchHistory:
     """One journal version for spending and outcome-time reports."""
 
@@ -4504,6 +4824,7 @@ class GateLaunchHistory:
     records: tuple[Mapping[str, object], ...]
     launches: Mapping[str, Mapping[str, object]]
     _by_time: tuple[tuple[float, int], ...]
+    _capacity: _GateCapacityHistory | None = field(default=None, compare=False, repr=False)
 
     def window(self, since: float, through: float) -> list[tuple[float, Mapping[str, object]]]:
         """Return the closed time window in journal order."""
@@ -4512,9 +4833,48 @@ class GateLaunchHistory:
         ordered = sorted(self._by_time[first:end], key=lambda entry: entry[1])
         return [(at, self.records[position]) for at, position in ordered]
 
+    def time_window(self, since: float, through: float) -> Iterator[tuple[float, Mapping[str, object]]]:
+        """Read the closed window in time order. Keep journal order for equal times."""
+        first = bisect_left(self._by_time, (since, 0))
+        end = bisect_right(self._by_time, (through, len(self.records)))
+        for index in range(first, end):
+            at, position = self._by_time[index]
+            yield at, self.records[position]
+
     def span(self, since: float, before: float) -> tuple[int, int]:
         """Return the time index bounds of the rows timed in [since, before). Equal bounds mean the same rows."""
         return bisect_left(self._by_time, (since, -1)), bisect_left(self._by_time, (before, -1))
+
+    def capacity_refusal_streaks(self, since: float, through: float, limit: int
+                                ) -> Iterator[tuple[GateCapacityPair, float, int]]:
+        """Return active refusal counts, up to the limit for the configured pause."""
+        capacity = self._capacity
+        if capacity is None or capacity.limit < limit:
+            capacity = _GateCapacityHistory(limit, self._replay_capacity(limit))
+            object.__setattr__(self, '_capacity', capacity)
+        streaks = capacity.streaks
+        if any(not streak.through(through) for streak in streaks.values()):
+            streaks = self._replay_capacity(limit, through)
+        for pair, streak in streaks.items():
+            if streak.refusals and (last := streak.refusals[-1][0]) >= since:
+                yield pair, last, min(len(streak.refusals), limit)
+
+    def _replay_capacity(self, limit: int, through: float = inf) -> dict[GateCapacityPair, _GateCapacityStreak]:
+        streaks: dict[GateCapacityPair, _GateCapacityStreak] = {}
+        attempts: set[str] = set()
+        for position, row in enumerate(self.records):
+            result = row.get('result')
+            if result not in ('launched', 'refused'):
+                continue
+            try:
+                at = float(str(row['time']))
+            except (ValueError, KeyError):
+                continue
+            attempt = str(row.get('attempt', ''))
+            _apply_capacity_row(streaks, row, (at, position), attempt in attempts, limit, through)
+            if attempt and result == 'launched':
+                attempts.add(attempt)
+        return streaks
 
     def with_appended_rows(self, rows: tuple[dict[str, object], ...]) -> GateLaunchHistory:
         """Index the new rows and keep the original snapshot available."""
@@ -4522,6 +4882,9 @@ class GateLaunchHistory:
         launches = dict(self.launches)
         records: list[Mapping[str, object]] = []
         by_time: list[tuple[float, int]] = []
+        capacity = self._capacity
+        if capacity is not None:
+            capacity = replace(capacity, streaks=capacity.streaks.copy())
         for position, row in enumerate(rows, len(self.records)):
             view = _LaunchRowView.from_row(row)
             records.append(view)
@@ -4529,27 +4892,162 @@ class GateLaunchHistory:
                 at = float(str(row['time']))
             except (ValueError, KeyError):
                 continue
-            if row.get('result') == 'launched':
-                launches[str(row.get('attempt', ''))] = view
+            result = row.get('result')
+            attempt = str(row.get('attempt', ''))
+            if capacity is not None:
+                _apply_capacity_row(capacity.streaks, row, (at, position), bool(attempt) and attempt in launches,
+                                    capacity.limit)
+            if result == 'launched':
+                launches[attempt] = view
             if not isnan(at):
                 by_time.append((at, position))
         return GateLaunchHistory(indexed, (*self.records, *records), MappingProxyType(launches),
-                                 tuple(sorted((*self._by_time, *by_time))))
+                                 tuple(sorted((*self._by_time, *by_time))), capacity)
 
 
 _EMPTY_GATE_HISTORY = GateLaunchHistory(_EMPTY_LAUNCH_INDEX, (), MappingProxyType({}), ())
-_GATE_JOURNAL_TAIL_BYTES = 4096
+
+
+@dataclass(frozen=True)
+class _GateJournalMark:
+    version: _SpendingFileVersion
+    last_row_offset: int
+    last_row_digest: bytes
+
+    @classmethod
+    def from_read(cls, version: _SpendingFileVersion, start: int, content: bytes) -> _GateJournalMark:
+        if not content.endswith(b'\n'):
+            return cls(version, -1, b'')
+        offset = content.rfind(b'\n', 0, -1) + 1
+        return cls(version, start + offset, sha256(memoryview(content)[offset:]).digest())
+
+    def append_matches(self, stream: BinaryIO, version: _SpendingFileVersion) -> bool:
+        # migrate_gate_words uses a staged file and atomic replacement, which changes the file identity.
+        if not 0 <= self.last_row_offset < self.version.size or not version.grew_from(self.version):
+            return False
+        _ = stream.seek(self.last_row_offset)
+        return sha256(stream.read(self.version.size - self.last_row_offset)).digest() == self.last_row_digest
+
+    def digest(self) -> bytes:
+        return sha256(repr((self.version, self.last_row_offset)).encode() + self.last_row_digest).digest()
 
 
 @dataclass(frozen=True)
 class _CachedGateJournal:
     history: _SpendingFileRead[GateLaunchHistory]
-    tail: bytes
+    mark: _GateJournalMark
+    needs_publication: bool = False
 
-    def append_tail(self, version: _SpendingFileVersion) -> bytes:
-        if version.grew_from(self.history.version) and self.tail.endswith(b'\n'):
-            return self.tail
-        return b''
+
+class _GateJournalIndex:
+    """Share stripped journal rows and their source offsets in SQLite."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.connection: sqlite3.Connection = connection
+
+    def create(self) -> None:
+        _ = self.connection.execute('CREATE TABLE source (id INTEGER PRIMARY KEY CHECK (id = 1), '
+            + 'device INTEGER, inode INTEGER, size INTEGER, mtime INTEGER, ctime INTEGER, '
+            + 'last_row_offset INTEGER, last_row_digest BLOB, digest BLOB) STRICT')
+        _ = self.connection.execute('CREATE TABLE segments (start INTEGER PRIMARY KEY, end INTEGER, '
+            + 'rows BLOB, digest BLOB) STRICT')
+
+    def mark(self) -> _GateJournalMark | None:
+        row = cast(tuple[int, int, int, int, int, int, bytes, bytes] | None, self.connection.execute(
+            'SELECT device, inode, size, mtime, ctime, last_row_offset, last_row_digest, digest FROM source').fetchone())
+        if row is None:
+            return None
+        device, inode, size, mtime, ctime, offset, row_digest, digest = row
+        mark = _GateJournalMark(_SpendingFileVersion(device, inode, size, mtime, ctime), offset, row_digest)
+        if mark.digest() != digest:
+            raise ValueError('Invalid launch index source mark')
+        return mark
+
+    def history(self, mark: _GateJournalMark) -> GateLaunchHistory:
+        rows: list[dict[str, object]] = []
+        position = 0
+        segments = cast(Iterable[tuple[int, int, bytes, bytes]], self.connection.execute(
+            'SELECT start, end, rows, digest FROM segments ORDER BY start'))
+        for start, end, content, digest in segments:
+            if start != position or end <= start or end > mark.version.size or sha256(content).digest() != digest:
+                raise ValueError('Invalid launch index segment')
+            rows.extend(_ordinary_launch_rows(content.decode()))
+            position = end
+        if position != mark.version.size:
+            raise ValueError('Incomplete launch index')
+        return _EMPTY_GATE_HISTORY.with_appended_rows(tuple(rows))
+
+    def save(self, mark: _GateJournalMark, start: int, rows: Iterable[Mapping[str, object]]) -> None:
+        version = mark.version
+        with self.connection:
+            if start < version.size:
+                content = ''.join(json.dumps(dict(row)) + '\n' for row in rows).encode()
+                _ = self.connection.execute('INSERT INTO segments VALUES (?, ?, ?, ?)',
+                    (start, version.size, content, sha256(content).digest()))
+            _ = self.connection.execute('INSERT OR REPLACE INTO source VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (version.device, version.inode, version.size, version.modified_ns, version.changed_ns,
+                 mark.last_row_offset, mark.last_row_digest, mark.digest()))
+
+
+def _gate_index_needs_rebuild(error: sqlite3.DatabaseError) -> bool:
+    return (error.sqlite_errorcode & 0xff) in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_ERROR)
+
+
+_GATE_INDEX_GENERATION_PREFIX = '.launch-index-'
+
+
+def _rebuild_gate_journal(index_path: Path, current: _CachedGateJournal) -> None:
+    parent = index_path.parent.resolve()
+    previous = index_path.resolve()
+    generation = Path(mkdtemp(prefix=_GATE_INDEX_GENERATION_PREFIX, dir=parent))
+    try:
+        database = generation / index_path.name
+        with closing(sqlite3.connect(database, timeout=0)) as connection:
+            mode = cast(tuple[str], connection.execute('PRAGMA journal_mode = WAL').fetchone())[0]
+            if mode != 'wal':
+                raise OSError('Cannot enable WAL for the launch index')
+            index = _GateJournalIndex(connection)
+            index.create()
+            index.save(current.mark, 0, current.history.value.records)
+        # Each database has its own WAL files. Switch the link only after the rebuild commits.
+        link = generation / 'next'
+        link.symlink_to(database.relative_to(parent))
+        _ = link.replace(index_path)
+    except BaseException:
+        rmtree(generation, ignore_errors=True)
+        raise
+    if (previous.name == index_path.name and previous.parent.parent == parent
+            and previous.parent.name.startswith(_GATE_INDEX_GENERATION_PREFIX)):
+        rmtree(previous.parent, ignore_errors=True)
+
+
+def _publish_gate_journal(path: Path, index_path: Path, current: _CachedGateJournal,
+                          base: _GateJournalMark | None, rows: tuple[dict[str, object], ...]) -> bool:
+    """Publish the read result if the index and journal still permit the update."""
+    updates = _locked_gate_index_updates.get()
+    if updates is not None:
+        updates[path] = partial(_publish_gate_journal, path, index_path, current, base, rows)
+        return False
+    try:
+        with exclusive(path.with_suffix('.index.lock'), wait=False) as lock:
+            if lock is LockResult.BUSY or _spending_file_version(path) != current.mark.version:
+                return False
+            if base is not None:
+                try:
+                    with closing(sqlite3.connect(index_path.resolve(), timeout=0)) as connection:
+                        index = _GateJournalIndex(connection)
+                        if index.mark() == base:
+                            index.save(current.mark, base.version.size, rows)
+                            return True
+                    return False
+                except sqlite3.DatabaseError as error:
+                    if not _gate_index_needs_rebuild(error):
+                        return False
+            _rebuild_gate_journal(index_path, current)
+            return True
+    except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
+        # Keep the journal result if publication fails.
+        return False
 
 
 class _GateLaunchCache(local):
@@ -4615,15 +5113,20 @@ class GateSpendingReader:
             raise LedgerUnavailable(f"ledger evidence is unavailable: {error}") from error
 
     def read_launch_history(self) -> GateLaunchHistory:
-        """Read the journal for reports that need no cost ledger snapshot."""
+        """Read the journal without publishing its index."""
         saved = self._read_launch_history()
+        return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
+
+    def read_pricing_launch_history(self) -> GateLaunchHistory:
+        """Read the journal and prepare an index update for launch pricing."""
+        saved = self._read_launch_history(publish_index=True)
         return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
 
     def read_ranking_launch_history(self, expires: int, clock: Callable[[], float]) -> GateLaunchHistory:
         """Read the journal again after growth until the gate request expires."""
         while True:
             try:
-                saved = self._read_launch_history(for_ranking=True)
+                saved = self._read_launch_history(for_ranking=True, publish_index=True)
             except _GateLaunchJournalGrew:
                 if clock() >= expires:
                     raise
@@ -4645,7 +5148,7 @@ class GateSpendingReader:
             yield from reversed(saved.value.window(since, through))
 
     def _read_launch_history(
-        self, *, keep_snapshot_on_append: bool = False, for_ranking: bool = False,
+        self, *, keep_snapshot_on_append: bool = False, for_ranking: bool = False, publish_index: bool = False,
     ) -> _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing:
         path = self._book.launch_history_path.absolute()
         versions = _gate_launch_cache.versions
@@ -4654,37 +5157,90 @@ class GateSpendingReader:
             _ = versions.pop(path, None)
             return version
         saved = versions.get(path)
-        if saved is not None and saved.history.version == version:
+        updates = _locked_gate_index_updates.get()
+        if (saved is not None and saved.history.version == version
+                and (not publish_index or not saved.needs_publication or (updates is not None and path in updates))):
             return saved.history
-        prior, start, tail = _EMPTY_GATE_HISTORY, 0, b''
-        with path.open('rb') as stream:
-            if saved is not None and (old_tail := saved.append_tail(version)):
-                old_size = saved.history.version.size
-                _ = stream.seek(old_size - len(old_tail))
-                if stream.read(len(old_tail)) == old_tail:
-                    prior, start, tail = saved.history.value, old_size, old_tail
-                else:
-                    _ = stream.seek(0)
-            content = stream.read()
-            after = _SpendingFileVersion.from_stat(os.fstat(stream.fileno()))
-            changed = f'{path.name} changed during the spending check'
-            if for_ranking:
-                current_path = _spending_file_version(path)
-                if current_path != after:
-                    if isinstance(current_path, _SpendingFileMissing) or not current_path.grew_from(after):
-                        raise SpendingInputsChanged(changed)
-                    after = current_path
-            if len(content) != version.size - start or after != version:
-                if after.grew_from(version):
-                    if keep_snapshot_on_append and saved is not None and start > 0:
-                        return saved.history
-                    if for_ranking:
-                        raise _GateLaunchJournalGrew(changed)
-                raise SpendingInputsChanged(changed)
-        current = _SpendingFileRead(version, prior.with_appended_rows(tuple(_ordinary_launch_rows(content.decode()))))
+        current = self._refresh_launch_history(path, version, saved,
+            keep_snapshot_on_append=keep_snapshot_on_append, for_ranking=for_ranking, publish_index=publish_index)
         if saved is None and len(versions) == 4:
             del versions[next(iter(versions))]
-        versions[path] = _CachedGateJournal(current, (tail + content[-_GATE_JOURNAL_TAIL_BYTES:])[-_GATE_JOURNAL_TAIL_BYTES:])
+        versions[path] = current
+        return current.history
+
+    @staticmethod
+    def _refresh_launch_history(path: Path, version: _SpendingFileVersion, saved: _CachedGateJournal | None, *,
+                                keep_snapshot_on_append: bool, for_ranking: bool, publish_index: bool) -> _CachedGateJournal:
+        index_path = path.with_suffix('.index.sqlite')
+        base = None
+        publish = publish_index
+        prior, start = _EMPTY_GATE_HISTORY, 0
+        changed = f'{path.name} changed during the spending check'
+        with path.open('rb') as stream:
+            try:
+                database = index_path.resolve()
+                options = '?mode=ro' if publish_index else '?mode=ro&immutable=1'
+                index_version = None if publish_index else _spending_file_version(database)
+                with closing(sqlite3.connect(database.as_uri() + options, uri=True, timeout=0)) as connection:
+                    # Read the mark and segments from the same committed version.
+                    _ = connection.execute('BEGIN')
+                    index = _GateJournalIndex(connection)
+                    mark = index.mark()
+                    if mark is not None and (mark.version == version or mark.append_matches(stream, version)):
+                        history = (saved.history.value if saved is not None and saved.mark == mark
+                                   else index.history(mark))
+                        # Immutable reads use the checkpoint without creating WAL files. Discard a concurrent checkpoint.
+                        if index_version is None or index_version == _spending_file_version(database):
+                            saved = _CachedGateJournal(_SpendingFileRead(mark.version, history), mark)
+                            base = mark
+            except OSError:
+                pass
+            except sqlite3.DatabaseError as error:
+                publish = publish and (_gate_index_needs_rebuild(error) or error.sqlite_errorcode
+                                       in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY_ROLLBACK))
+            except (ValueError, TypeError, KeyError, ArithmeticError):
+                # Rebuild a damaged index from the journal.
+                pass
+            if saved is not None:
+                if saved.mark.version == version:
+                    current_path = _spending_file_version(path)
+                    if current_path == version:
+                        if publish and base is None:
+                            written = _publish_gate_journal(path, index_path, saved, None, ())
+                            return replace(saved, needs_publication=not written)
+                        return saved
+                    if isinstance(current_path, _SpendingFileVersion) and current_path.grew_from(version):
+                        if for_ranking:
+                            raise _GateLaunchJournalGrew(changed)
+                        return saved
+                    raise SpendingInputsChanged(changed)
+                if base is not None or saved.mark.append_matches(stream, version):
+                    prior, start = saved.history.value, saved.mark.version.size
+            _ = stream.seek(start)
+            content = stream.read(version.size - start)
+            after = _SpendingFileVersion.from_stat(os.fstat(stream.fileno()))
+            current_path = _spending_file_version(path)
+            if current_path != after:
+                if isinstance(current_path, _SpendingFileMissing) or not current_path.grew_from(after):
+                    raise SpendingInputsChanged(changed)
+                after = current_path
+            if after != version:
+                if after.grew_from(version):
+                    if keep_snapshot_on_append and saved is not None and start > 0:
+                        return saved
+                    if for_ranking:
+                        raise _GateLaunchJournalGrew(changed)
+                    if not content.endswith(b'\n'):
+                        raise SpendingInputsChanged(changed)
+                else:
+                    raise SpendingInputsChanged(changed)
+            if len(content) != version.size - start:
+                raise SpendingInputsChanged(changed)
+        rows = tuple(_ordinary_launch_rows(content.decode()))
+        current = _CachedGateJournal(_SpendingFileRead(version, prior.with_appended_rows(rows)),
+                                    _GateJournalMark.from_read(version, start, content), needs_publication=True)
+        if publish and _publish_gate_journal(path, index_path, current, base, rows):
+            return replace(current, needs_publication=False)
         return current
 
     def _read_bills(self) -> tuple[tuple[ChargeRead, ...], tuple[tuple[str, _ChargeReadHistory], ...]]:

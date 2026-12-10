@@ -35,7 +35,7 @@ from scripts.direct.wait_for_test_state import wait_for_file
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lint import prebuild
 from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS,
-                                              write_config_fixture,
+                                              mac_on_configuration, write_config_fixture,
                                               write_config_fault, commit_config_fixture)
 
 from scripts.mac_test import (claim_state, eligibility, fix_return, floor_claims, linux_runner, mac_queue_run, mac_queue_worker,
@@ -4612,6 +4612,24 @@ select.select([], [], [], 2)
         self.assertLess(remote_words.index("MACOSX_DEPLOYMENT_TARGET=14.0"), lint_index)
         self.assertEqual(remote_words[lint_index + 1 :], ["nextest", *words])
 
+    def test_native_mac_nextest_keeps_the_item_from_the_verify_assignment(self) -> None:
+        options = self.assignment_options(self.repository, "nextest", eligibility.DEFAULT_MAC_SETTINGS, ())
+        assignment_file = Path(options[1])
+        reply = admission_client.read_assignment(assignment_file)
+        assert isinstance(reply, wire.Assignment)
+        item = admission_records.ItemRecord("L2467", "PHASE")
+        admission_client.write_assignment(assignment_file, replace(reply, item=item))
+
+        result = self.command("unit_case", runner_options=tuple(options))
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assert_wire("passed", "")
+        remote_words, _ = split_mac_run_command(self.remote_lint_event()["args"][-1])
+        lint_index = remote_words.index("~/.claude/scripts/lint/lint")
+        self.assertIn("BUILDLOG_ITEM=L2467", remote_words[:lint_index])
+        self.assertIn("BUILDLOG_ITEM_SOURCE=PHASE", remote_words[:lint_index])
+        self.assertEqual(remote_words[lint_index + 1 :], ["nextest", "unit_case"])
+
     def test_offload_refuses_the_mirror_descriptor_environment_variable(self) -> None:
         name = "COPIES_MIRROR_LEASE_FDS"
         self.environment[name] = ""
@@ -4887,6 +4905,10 @@ class MirrorExcludeTests(unittest.TestCase):
 
 
 class BackoffReadTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(mac_on_configuration("lanes.mac.hana=1\n"))
+
     def test_strict_read_names_an_unreadable_backoff_and_the_default_read_ignores_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "unreachable_until"
@@ -4916,6 +4938,29 @@ class BackoffReadTests(unittest.TestCase):
                 with self.subTest(backoff=type(backoff).__name__):
                     self.assertEqual(eligibility.mac_step_eligibility(config, root, "hana", "nextest",
                                                                   backoff=backoff, mac_repository=mirror), expected)
+
+    def test_a_backoff_written_just_after_a_probe_starts_survives_its_good_answer(self) -> None:
+        """A record written after the probe start is newer than the start, so the good answer keeps it."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "unreachable_until"
+            with mock.patch.object(eligibility, "backoff_path", return_value=path):
+                for attempt in range(500):
+                    started = offload.probe_start_ns()
+                    offload.write_backoff(time.time() + 60)
+                    offload.record_reachable("mac", probe_started_ns=started)
+                    self.assertTrue(path.exists(), f"attempt {attempt} lost the newer backoff")
+                    path.unlink()
+
+    def test_a_backoff_written_just_before_a_probe_starts_ends_at_its_good_answer(self) -> None:
+        """A file time can lead every clock reading by one tick; the good answer still ends the older backoff (List 2628)."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "unreachable_until"
+            with mock.patch.object(eligibility, "backoff_path", return_value=path):
+                for attempt in range(500):
+                    offload.write_backoff(time.time() + 60)
+                    started = offload.probe_start_ns()
+                    offload.record_reachable("mac", probe_started_ns=started)
+                    self.assertFalse(path.exists(), f"attempt {attempt} kept the older backoff")
 
 if __name__ == "__main__":
     _ = unittest.main()

@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import IO, cast, final, override
 from unittest import mock
 from zoneinfo import ZoneInfo
+from uuid import uuid4
 
 from scripts.production import session_staff, staff, showrunners
 from scripts.production.production_doc import read_production
@@ -27,7 +28,7 @@ from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.cli_fixture import production_paths
 from scripts.production.staff_test_support import fixture_member, showrunner_relationship
 from scripts.production.update_registration_test_support import RegistrationFixture, review, registration
-from scripts.console_text.test_support import real_review_question
+from scripts.console_text.test_support import ConsoleEditingReviewer, real_review_question, rewriting_reader, using_console_reviewer
 
 from scripts.production import footer_counts
 from scripts.production import next_item
@@ -240,7 +241,8 @@ class ProducerQuestionTests(RegistrationFixture):
         runner = staff.snapshot().by_id(self.owner_id)
         assert runner is not None
         settings = self.root / "config" / "review_links.conf"
-        _ = write_config_fixture(settings, f"unrouted_alert_recipient={runner.name}\n")
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, runner.id)
+        _ = write_config_fixture(settings, "unrouted_alert_recipient=unrouted-alerts\n")
         self.file_question()
         status = change_page.DeliveryStatus(self.root / "links")
         browser = change_page.ReviewBrowser("producer-test", kind="questions")
@@ -377,6 +379,32 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual(self.notifier_calls(), [])
         self.assertFalse(self.config.exists())
         self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")
+
+    def test_legacy_registration_requires_a_claude_session_even_with_a_codex_thread(self) -> None:
+        owner = staff.snapshot().by_id(self.owner_id)
+        assert owner is not None
+        environment = {**self.env, "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": owner.current_session}
+        result = self.run_command("register", env=environment)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("CLAUDE_CODE_SESSION_ID is required", result.stdout + result.stderr)
+        self.assertEqual(self.notifier_calls(), [])
+        self.assertFalse(self.config.exists())
+        self.assertEqual(staff.resolve_owner(staff.snapshot(), owner.id), staff.LegacyOwner(owner))
+
+    def test_test_role_registration_uses_the_codex_thread_without_a_claude_session(self) -> None:
+        owner = staff.rename(self.owner_id, f"i1716-{uuid4().hex[:8]}-1-showrunner")
+        environment = {**self.env, "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": owner.current_session}
+        result = self.run_command("register", env=environment)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        current = staff.resolve_owner(staff.snapshot(), owner.id)
+        assert isinstance(current, staff.StaffOwner)
+        self.assertEqual(current.native_address, f"codex:{owner.current_session}")
+        self.assertEqual(current.host, remote.local_machine())
+        calls = self.notifier_calls()
+        updates = next(call for call in calls if call[:2] == ["new", f"showrunner-{owner.id}"])
+        self.assertEqual(updates[updates.index("--to") + 1], f"session:{owner.id}")
+        self.assertEqual(updates[updates.index("--test-role") + 1], owner.name)
+        self.assertIn(["stop", f"showrunner-{owner.id}"], calls)
 
     def test_register_refuses_dirty_production_doc_without_side_effects(self) -> None:
         with self.doc.open("a", encoding="utf-8") as output:
@@ -779,20 +807,16 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertIn("0 due, 0 deferred, 1 waiting for a reply", waiting.stdout)
         self.assertNotIn("Keep the layout?", self.run_command("next").stdout)
 
-        with mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(self.state / "notify")}):
-            with mock.patch.object(review, "review_question") as reviewer:
-                held = self.run_command("reply", "--item", "Choose the layout", "--text", "Use /tmp/layout.toml.")
-        self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
-        self.assertIn("reply held for review: omit-file-path: /tmp/layout.toml", held.stdout)
-        reviewer.assert_not_called()
-        self.assertIn("waiting for the asker's reply", self.run_command("open").stdout)
-
+        # List 2495: a failed reply saves at the first call, in the reader's simple form.
         words = "Use the layout settings."
-        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(words)) as reviewer:
-            replied = self.run_command("reply", "--item", "Choose the layout", "--text", words)
-        self.assertEqual(reviewer.call_args.kwargs["console_kind"], "reply")
+        with mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(self.state / "notify")}):
+            with rewriting_reader(words):
+                replied = self.run_command("reply", "--item", "Choose the layout", "--text", "Use /tmp/layout.toml.")
+                # A repeat with the same original words is a success with no second save.
+                repeated = self.run_command("reply", "--item", "Choose the layout", "--text", "Use /tmp/layout.toml.")
         self.assertEqual(replied.returncode, 0, replied.stdout + replied.stderr)
         self.assertIn("reply: ok", replied.stdout)
+        self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         again = self.run_command("reply", "--item", "Choose the layout", "--text", "Again")
         self.assertNotEqual(again.returncode, 0)
         listed = self.run_command("open")
@@ -868,23 +892,18 @@ class QuestionIdentityTests(RegistrationFixture):
                     self.assertEqual(path.read_bytes(), broken)
                     reader.assert_called_once()
 
-    def test_reply_saves_an_edit_after_one_model_refusal(self) -> None:
+    def test_reply_saves_the_words_when_the_reader_gives_no_rewrite(self) -> None:
+        """List 2495: a model refusal with no rewrite saves the words as given, at the first call."""
         self.file_question()
         with mock.patch.dict(os.environ, self.env), production_paths(self.env):
             _ = registration.followup(read_production("example"), "Choose the layout", "Where is the setting?")
         first = "Use the layout settings."
-        revised = "Use the layout settings in the design panel."
         with mock.patch.object(review, "review_question",
-                               return_value=review.QuestionReviewFailed(first, ("Name the panel.",))) as reader:
-            refused = self.run_command("reply", "--item", "Choose the layout", "--text", first)
-            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-            self.assertIn("Name the panel.", refused.stdout)
-            self.assertNotIn("followups", self.question_rows()[-1])
-            saved = self.run_command("reply", "--item", "Choose the layout", "--text", revised)
-            self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
-            exchanges = cast(list[registration.FollowupExchange], self.question_rows()[-1]["followups"])
-            self.assertEqual(exchanges[-1]["reply"], revised)
-            reader.assert_called_once()
+                               return_value=review.QuestionReviewFailed(first, ("Name the panel.",))):
+            saved = self.run_command("reply", "--item", "Choose the layout", "--text", first)
+        self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+        exchanges = cast(list[registration.FollowupExchange], self.question_rows()[-1]["followups"])
+        self.assertEqual(exchanges[-1]["reply"], first)
 
     def test_reply_saves_the_reason_when_the_console_reviewer_times_out(self) -> None:
         self.file_question()
@@ -1059,6 +1078,244 @@ class QuestionIdentityTests(RegistrationFixture):
             "slug": key.name, "text": title, "question": title + "\n\n" + context,
             "details": ["omit-file-path: ~/nixos"],
         })
+
+        revised = f"{title}\n\nRun this command: `git -C ~/nixos pull`\n\nThen type rebuild on the Mac."
+        runner = ConsoleEditingReviewer((
+            {"title": title, "text": revised},
+            {"verdict": "send", "title": "", "action": None, "body": revised, "questions": [],
+             "failed_rules": [], "preserves_original": True},
+        ))
+        with (mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(notify)}),
+              mock.patch.object(review, "review_question") as reviewer,
+              mock.patch.object(review, "GUIDE", self.root),
+              mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+              mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(Path("claude"))),
+              mock.patch.object(review, "run_process", new=runner)):
+            result = self.run_command("ask", "--ask", title, "--context", context, "--unit", "alpha")
+        reviewer.assert_not_called()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(len(runner.prompts), 2, result.stdout + result.stderr)
+        finding = result.stdout.index(f"{reason} {hint}")
+        rewrite = result.stdout.index("The Console check rewrote the draft.")
+        checked_command = result.stdout.index("Run this command: `git -C ~/nixos pull`")
+        resend = result.stdout.index("Send this text again as written")
+        self.assertLess(finding, rewrite)
+        self.assertLess(rewrite, checked_command)
+        self.assertLess(checked_command, resend)
+        self.assertEqual(result.stdout.count("omit-file-path: ~/nixos"), 1)
+
+        _, _, after_heading = result.stdout.partition("The Console check rewrote the draft.\n\n")
+        printed, _, _ = after_heading.partition("\n\nSend this text again as written")
+        self.assertEqual(printed, revised)
+        copied_title, _, copied_context = printed.partition("\n\n")
+        with (mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(notify)}),
+              mock.patch.object(review, "review_question", side_effect=AssertionError("The resend uses the approval"))
+              as reviewer):
+            filed = self.run_command("ask", "--ask", copied_title, "--context", copied_context, "--unit", "alpha")
+        reviewer.assert_not_called()
+        self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
+        self.assertEqual([row["question"] for row in self.question_rows()], [printed])
+
+    def test_ask_does_not_offer_a_rewrite_with_a_new_title(self) -> None:
+        title, body = "Keep the layout?", "The panel uses phase 4."
+        new_title = "Keep the panel?"
+        runner = ConsoleEditingReviewer((
+            {"verdict": "rewrite", "title": "", "action": None, "body": f"{title}\n\n{body}", "questions": [],
+             "failed_rules": [{"rule": "console-standard-5", "quote": "phase 4"}]},
+            {"title": new_title, "text": f"{new_title}\n\nThe panel is ready."},
+        ))
+        with (mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(self.state / "notify")}),
+              using_console_reviewer(runner, self.root)):
+            held = self.run_command("ask", "--ask", title, "--context", body, "--unit", "alpha")
+        self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
+        self.assertIn("console-standard-5: phase 4", held.stdout)
+        self.assertNotIn("The Console check rewrote the draft.", held.stdout)
+        self.assertEqual(self.question_rows(), [])
+        self.assertEqual(len(runner.prompts), 2)
+
+    def test_questions_resend_uses_the_prepared_title_and_body(self) -> None:
+        notify = self.state / "notify"
+        body = "The panel opens.\n\nBoth labels fit."
+
+        def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
+            return real_review_question(key, text, runner=runner, console_kind=console_kind)
+
+        for title, revised_title, indent in (("Open the panel?", "Open the panel?", "    "),
+                                             ("Open the settings?", "Keep the labels?", "")):
+            full_rewrite = f"## {revised_title}\n\n{body}"
+            edited = f"## {revised_title}\n\n{indent}{body}"
+            accepted: dict[str, object] = {"verdict": "send", "title": "", "action": None,
+                                           "questions": [], "failed_rules": []}
+            runner = ConsoleEditingReviewer((
+                {"title": revised_title, "text": body},
+                {**accepted, "body": full_rewrite, "preserves_original": True},
+                {**accepted, "body": edited},
+            ))
+            with (self.subTest(indent=indent), mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(notify)}),
+                  mock.patch.object(review, "review_question", new=run),
+                  mock.patch.object(review, "GUIDE", self.root),
+                  mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+                  mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(Path("claude"))),
+                  mock.patch.object(review, "run_process", new=runner)):
+                state = self.question_state([{"text": title, "question": "Open /tmp/layout.toml. Both labels fit."}])
+                held = self.run_command("questions", "--state", str(state))
+                self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
+                self.assertEqual(len(runner.prompts), 2)
+                report, _, after_heading = held.stdout.partition("\n\nThe Console check rewrote the draft.\n\n")
+                self.assertIn("omit-file-path: /tmp/layout.toml", report)
+                self.assertEqual(len(report.splitlines()), 1)
+                printed, _, _ = after_heading.partition("\n\nSend this text again as written")
+                self.assertEqual(printed, full_rewrite)
+                heading, _, copied_body = printed.partition("\n\n")
+                copied_title = heading.removeprefix("## ")
+                state = self.question_state([{"text": copied_title, "question": indent + copied_body}])
+                filed = self.run_command("questions", "--state", str(state))
+                self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
+                self.assertEqual(len(runner.prompts), 3 if indent else 2)
+                if indent:
+                    self.assertTrue(runner.prompts[2].endswith(f"\nDraft:\n{edited}"))
+                self.assertIn(indent + copied_body, [row["question"] for row in self.question_rows()])
+
+    def test_questions_holds_rewrites_with_occupied_titles(self) -> None:
+        question_title = "Choose the layout"
+        reminder_title = "Review the labels"
+        legacy_title = "Keep the panel"
+        self.file_question(question_title, "Keep the current layout?")
+        seeded = self.run_command("questions", "--state", str(self.question_state([reminder_title])))
+        self.assertEqual(seeded.returncode, 0, seeded.stdout + seeded.stderr)
+        rows = self.question_rows()
+        outstanding = self.outstanding()
+        saved = cast(list[dict[str, str]], json.loads(outstanding.read_text(encoding="utf-8")))
+        saved.append({"since": "2026-10-06T08:00", "text": legacy_title, "question": "Keep the old panel?"})
+        _ = outstanding.write_text(json.dumps(saved), encoding="utf-8")
+        before = outstanding.read_bytes()
+        notify = self.state / "notify"
+        body = "Both labels fit."
+
+        for title, siblings in ((question_title, []), (reminder_title, []), (f" {legacy_title}", []),
+                                ("Check the panel", ["Check the panel"])):
+            runner = ConsoleEditingReviewer(({"title": title, "text": body},))
+            with (self.subTest(title=title), mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(notify)}),
+                  mock.patch.object(review, "review_question") as reader,
+                  mock.patch.object(review, "GUIDE", self.root),
+                  mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+                  mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(Path("claude"))),
+                  mock.patch.object(review, "run_process", new=runner)):
+                state = self.question_state([{"text": "Open the panel", "question": "Read /tmp/layout.toml."}, *siblings])
+                held = self.run_command("questions", "--state", str(state))
+                self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
+                self.assertIn("omit-file-path: /tmp/layout.toml", held.stdout)
+                self.assertNotIn("The Console check rewrote the draft.", held.stdout)
+                self.assertEqual(len(runner.prompts), 1)
+                reader.assert_not_called()
+                self.assertEqual(self.question_rows(), rows)
+                self.assertEqual(outstanding.read_bytes(), before)
+                self.assertFalse(list((notify / "question-verdicts").glob("*.json")))
+
+    def test_questions_reuses_the_title_of_a_closed_legacy_question(self) -> None:
+        title = "Check the panel"
+        old_body = "Keep the old panel?"
+        self.file_question(title, old_body)
+        legacy = self.question_rows()[0]
+        closed = self.run_command("answer", "--item", title)
+        self.assertEqual(closed.returncode, 0, closed.stdout + closed.stderr)
+        self.assertEqual(self.question_rows(), [])
+        outstanding = self.outstanding()
+        _ = outstanding.write_text(json.dumps([legacy]), encoding="utf-8")
+        before = outstanding.read_bytes()
+        body = "Both labels fit."
+        full_rewrite = f"## {title}\n\n{body}"
+        runner = ConsoleEditingReviewer((
+            {"title": title, "text": body},
+            {"verdict": "send", "title": "", "action": None, "body": full_rewrite,
+             "questions": [], "failed_rules": [], "preserves_original": True},
+        ))
+        initial = self.question_state([{"text": "Open the panel", "question": "Read /tmp/layout.toml. Both labels fit."}])
+        with (mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(self.state / "notify")}),
+              mock.patch.object(review, "review_question", side_effect=AssertionError("Use the saved approval")) as reader,
+              mock.patch.object(review, "GUIDE", self.root),
+              mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+              mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(Path("claude"))),
+              mock.patch.object(review, "run_process", new=runner)):
+            held = self.run_command("questions", "--state", str(initial))
+            self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
+            self.assertIn(full_rewrite, held.stdout)
+            self.assertEqual(outstanding.read_bytes(), before)
+            retry = self.question_state([{"text": title, "question": body}])
+            filed = self.run_command("questions", "--state", str(retry))
+        self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
+        self.assertEqual([(row["text"], row["question"]) for row in self.question_rows()], [(title, body)])
+        self.assertEqual(json.loads(outstanding.read_text(encoding="utf-8")), [])
+        self.assertEqual(len(runner.prompts), 2)
+        reader.assert_not_called()
+
+    def test_questions_reviews_a_submitted_legacy_body_before_filing(self) -> None:
+        title, body = "Choose the layout", "Keep the layout?"
+        outstanding = self.outstanding()
+        legacy = {"since": "2026-10-06T08:00", "text": title, "question": body}
+        _ = outstanding.write_text(json.dumps([legacy]), encoding="utf-8")
+        before = outstanding.read_bytes()
+        state = self.question_state([{"text": title, "question": body}, "Review the labels"])
+        with mock.patch.object(review, "review_question", return_value=review.QuestionAwaitingFacts(
+                body, ("Which layout?",))) as reader:
+            held = self.run_command("questions", "--state", str(state))
+        reader.assert_called_once()
+        self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
+        self.assertIn("Which layout?", held.stdout)
+        self.assertEqual(outstanding.read_bytes(), before)
+        self.assertEqual(self.question_rows(), [])
+
+        with mock.patch.object(review, "review_question") as reader:
+            filed = self.run_command("questions", "--state", str(state))
+        reader.assert_not_called()
+        self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
+        row, = self.question_rows()
+        self.assertEqual((row["text"], row["question"], row["reviewed"]), (title, body, body))
+
+    def test_questions_keeps_the_existing_question_and_reminder_fields(self) -> None:
+        title, body = "Choose the layout", "Keep the current layout?"
+        reminder = "Review the labels"
+        self.file_question(title, body)
+        seeded = self.run_command("questions", "--state", str(self.question_state([reminder])))
+        self.assertEqual(seeded.returncode, 0, seeded.stdout + seeded.stderr)
+        rows, reminders = self.question_rows(), self.outstanding().read_bytes()
+        state = self.question_state([{"text": title, "question": "Remove the layout?"},
+                                     {"text": reminder, "question": body}])
+        with mock.patch.object(review, "review_question") as reader:
+            saved = self.run_command("questions", "--state", str(state))
+        reader.assert_not_called()
+        self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+        self.assertEqual(self.question_rows(), rows)
+        self.assertEqual(self.outstanding().read_bytes(), reminders)
+
+    def test_questions_reserves_the_titles_of_approved_rewrites(self) -> None:
+        title = "Check the panel"
+        body = "Both labels fit."
+        runner = ConsoleEditingReviewer((
+            {"title": title, "text": body},
+            {"verdict": "send", "title": "", "action": None, "body": f"## {title}\n\n{body}",
+             "questions": [], "failed_rules": [], "preserves_original": True},
+            {"title": title, "text": "The left label fits."},
+        ))
+        state = self.question_state([
+            {"text": "Check both labels", "question": "Read /tmp/labels.toml."},
+            {"text": "Check one label", "question": "Read /tmp/label.toml."},
+        ])
+        with (mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(self.state / "notify")}),
+              mock.patch.object(review, "review_question") as reader,
+              mock.patch.object(review, "GUIDE", self.root),
+              mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+              mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(Path("claude"))),
+              mock.patch.object(review, "run_process", new=runner)):
+            held = self.run_command("questions", "--state", str(state))
+        self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
+        self.assertIn("omit-file-path: /tmp/label.toml", held.stdout)
+        self.assertEqual(held.stdout.count("The Console check rewrote the draft."), 1)
+        self.assertIn(f"## {title}\n\n{body}", held.stdout)
+        self.assertNotIn("The left label fits.", held.stdout)
+        self.assertEqual(len(runner.prompts), 3)
+        reader.assert_not_called()
+        self.assertEqual(self.question_rows(), [])
 
     def test_question_review_and_defer_keep_the_fixed_asker(self) -> None:
         unavailable = review.QuestionReviewUnavailable("Keep the layout?", "fixture timeout")

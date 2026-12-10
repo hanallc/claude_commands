@@ -26,10 +26,10 @@ from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStor
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib import atomic_file
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import staff, update_registration
+from scripts.production import refused_actions, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.rebuild import need
-from scripts.review_links import change_browser, change_page, console, for_you, for_you_page, review_items, review_page, staff_names
+from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, for_you_page, page_frame, review_items, review_page, staff_names
 from scripts.statusline import for_you_count, rebuild_row
 from scripts.whoami import github_unlock
 
@@ -73,6 +73,10 @@ class ForYouTests(unittest.TestCase):
             f"rebuild.generations={self.root / 'generations.log'}",
             f"rebuild.cache={self.cache}")), encoding="utf-8")
         self.write_comparison()
+        timer = self.root / "notifier/refused-actions/conf"
+        timer.parent.mkdir(parents=True)
+        _ = timer.write_text("EVERY=1\n", encoding="utf-8")
+        _ = timer.with_name("state").write_text("ENABLED=1\n", encoding="utf-8")
         self.store = ActionStore(self.root / "actions")
         self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.store.folder),
                                                "REBUILD_NEEDS_DIR": str(self.root / "needs"),
@@ -93,35 +97,163 @@ class ForYouTests(unittest.TestCase):
             "The archive needs the file.", (("Move it", "The archive gets the file."), ("Keep it", "The file stays here.")))
         return update_registration.file_refusal_question(unit, now, draft)
 
-    def test_refusal_question_supplies_the_link_until_it_closes(self) -> None:
+    def refusal_members(self) -> tuple[staff.StaffSnapshot, staff.StaffRow]:
         owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("owner")), "showrunner", "release", staff.StaffRoot(),
                                current_session=staff.StaffId(fixture_runtime_id("owner-session")))
         unit = staff.StaffRow(staff.StaffId(fixture_runtime_id("unit")), "unit", "report", staff.ReportsTo(owner.id),
                               current_session=staff.StaffId(fixture_runtime_id("unit-session")),
                               unit_type=staff.UnitDetails("direct"))
-        members = staff.StaffSnapshot((owner, unit))
+        keeper = staff.StaffRow(staff.StaffId(fixture_runtime_id("keeper")), "producer", "keeper", staff.StaffRoot(),
+                                current_session=staff.StaffId(fixture_runtime_id("keeper-session")))
+        members = staff.StaffSnapshot((owner, unit, keeper))
+        _ = write_config_fixture(self.root / "console.conf", f"page.list.owner={keeper.id}\n")
+        staff_file = self.root / "staff.json"
+        _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [member.to_json() for member in members.rows]}))
+        return members, unit
+
+    def test_refusal_question_supplies_the_link_until_it_closes(self) -> None:
+        members, unit = self.refusal_members()
         now = datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles"))
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch.object(answer_sources, "file_saved_question")):
+            old = self.file_refusal(unit, now)
+        waiting = for_you.read(self.config, members=members, include_running_revision=False)
+        self.assertEqual(waiting.open_count, for_you.KnownOpenCount(1))
+        self.assertEqual(waiting.unavailable, ())
+        markup = for_you_page._render(waiting, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
+        self.assertIn('data-count="1" data-count-confirmed', markup)
+        self.assertIn('This question is not ready to answer yet. It is tried again each minute.', markup)
+        self.assertIn('<time datetime="2026-12-05T09:00:00-08:00">Dec 05, 2026, 09:00 PST</time>', markup)
+        self.assertNotIn('data-review-item-link=""', markup)
+        self.assertIn('data-for-you-partial role="status" hidden', markup)
+        self.assertIn('data-for-you-sources role="status" hidden', markup)
         with patch.object(staff, "snapshot", return_value=members):
             question = self.file_refusal(unit, now)
+        self.assertEqual(question, old)
         snapshot = for_you.read(self.config, members=members, include_running_revision=False)
         row, = snapshot.open_rows
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))
-        self.assertIn(question.path.name, row.question_href)
+        self.assertEqual(row.key, review_items.question_record_key(question))
+        route = the_list.exchange_reservation(row.key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        self.assertEqual(row.question_href, page_frame.STUDIO_PAGE_PATH
+                         + page_frame.list_item_fragment(route.destination.keeper, route.destination.number, only_item=True))
         self.assertEqual(self.store.list(), ())
         with self.assertRaisesRegex(ValueError, "Answer the question"):
             for_you.clear_card(row.clear_id)
-        self.assertTrue(update_registration.close_refusal_questions(unit, now))
+        with patch.object(staff, "snapshot", return_value=members):
+            self.assertIs(update_registration.close_refusal_questions(unit, now),
+                          update_registration.RefusalQuestionClose.CLOSED)
         self.assertEqual(for_you.read(self.config, members=members, include_running_revision=False).open_rows, ())
+        item = the_list.load(route.destination.keeper, f"L{route.destination.number}")
+        self.assertIs(item.state, the_list.ItemState.CLOSED)
+
+    def test_unfiled_refusal_shows_the_notifier_interval(self) -> None:
+        members, unit = self.refusal_members()
+        timer = self.root / "notifier/refused-actions/conf"
+        _ = timer.write_text("EVERY=3\n", encoding="utf-8")
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch.object(answer_sources, "file_saved_question")):
+            _ = self.file_refusal(unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")))
+        row, = for_you.read(self.config, members=members, include_running_revision=False).open_rows
+
+        self.assertIn("This question is not ready to answer yet. It is tried again every 3 minutes.",
+                      for_you_page.card(row))
+
+    def test_unfiled_refusal_says_retry_is_off_when_the_scan_stops(self) -> None:
+        members, unit = self.refusal_members()
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch.object(answer_sources, "file_saved_question")):
+            _ = self.file_refusal(unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")))
+        row, = for_you.read(self.config, members=members, include_running_revision=False).open_rows
+        timer = self.root / "notifier/refused-actions/state"
+        for state in ("ENABLED=0\n", "ENABLED=0\nPAUSED=1\n"):
+            with self.subTest(state=state):
+                _ = timer.write_text(state, encoding="utf-8")
+                markup = for_you_page.card(row)
+                self.assertIn("The retry is off.", markup)
+                self.assertNotIn("It is tried again", markup)
+        timer.unlink()
+        self.assertIn("Ask the showrunner to check the refusal scan.", for_you_page.card(row))
+
+    def test_legacy_refusal_parked_until_delivered_still_appears_in_for_you(self) -> None:
+        members, unit = self.refusal_members()
+        with patch.object(staff, "snapshot", return_value=members):
+            record = self.file_refusal(unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")))
+        saved = the_list.refusal_studio_item(record)
+        assert saved is not None
+        destination, item = saved
+        parked = replace(item, parked_until=the_list.ParkUntilDelivered.DELIVERED)
+        with patch.object(the_list, "refusal_studio_item", return_value=(destination, parked)):
+            row, = self.read().open_rows
+        self.assertTrue(row.question_href)
+
+    def test_unfiled_refusal_shows_a_fault_at_the_configured_scan_count(self) -> None:
+        members, unit = self.refusal_members()
+        _ = write_config_fixture(self.root / "the_list.conf", "# whole: 1..\nrefusal_repair.failed_scans=2\n")
+        now = datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles"))
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch.object(answer_sources, "file_saved_question")):
+            record = self.file_refusal(unit, now)
+        job = refused_actions.RefusalScan(self.root / "projects", self.root / "watch", self.root / "send",
+                                          staff.OWNER_MACHINE, now.timestamp(), 0, 10)
+        no_members = staff.StaffSnapshot(())
+        with (patch.object(answer_sources, "file_saved_question", side_effect=OSError("Studio cannot save.")),
+              redirect_stderr(StringIO())):
+            for failures in (1, 2):
+                refused_actions.scan(job, no_members)
+                row, = for_you.read(self.config, members=members, include_running_revision=False).open_rows
+                self.assertEqual(row.filing_failures, failures)
+                markup = for_you_page.card(row)
+                if failures < 2:
+                    self.assertIn("It is tried again each minute.", markup)
+                else:
+                    self.assertIn("This question cannot be filed in Studio.", markup)
+                    self.assertIn("Ask the showrunner to check the refusal scan, or close this item.", markup)
+        with patch.object(staff, "snapshot", return_value=members):
+            refused_actions.scan(job, members)
+        self.assertEqual(refused_actions.filing_failures(record), 0)
+        row, = for_you.read(self.config, members=members, include_running_revision=False).open_rows
+        self.assertIn("Open question", for_you_page.card(row))
+
+    def test_parked_refusal_returns_to_for_you_at_its_deadline(self) -> None:
+        members, unit = self.refusal_members()
+        now = datetime(2026, 12, 5, 12, tzinfo=ZoneInfo("America/New_York"))
+        until = now + timedelta(hours=1)
+        with patch.object(staff, "snapshot", return_value=members):
+            question = self.file_refusal(unit, now)
+            route = the_list.exchange_reservation(update_registration.staff_question_source_key(question))
+            assert isinstance(route, the_list.ExchangeDestination)
+            destination = route.destination
+            with patch.object(the_list, "now", return_value=now):
+                _ = the_list.park(destination.keeper, f"L{destination.number}", until, source=the_list.PAGE_SOURCE)
+                parked = for_you.read(self.config, members=members, include_running_revision=False)
+            self.assertEqual(parked.open_rows, ())
+            self.assertEqual(parked.open_count, for_you.KnownOpenCount(0))
+            self.assertEqual(update_registration.read_question_record(question.path, question.owner), question)
+            with patch.object(the_list, "now", return_value=until):
+                due = for_you.read(self.config, members=members, include_running_revision=False)
+            row, = due.open_rows
+            self.assertEqual(row.key, update_registration.staff_question_source_key(question))
+            self.assertEqual(due.open_count, for_you.KnownOpenCount(1))
 
     def test_unreadable_refusal_source_marks_the_badge_partial(self) -> None:
         owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("review-owner")), "showrunner", "release",
-                               staff.StaffRoot(), current_session=staff.StaffId(""))
+                               staff.StaffRoot(), current_session=staff.StaffId(fixture_runtime_id("review-owner-session")))
         unit = staff.StaffRow(staff.StaffId(fixture_runtime_id("review-unit")), "unit", "report",
-                              staff.ReportsTo(owner.id), current_session=staff.StaffId(""),
+                              staff.ReportsTo(owner.id), current_session=staff.StaffId(fixture_runtime_id("review-unit-session")),
                               unit_type=staff.UnitDetails("direct"))
-        members = staff.StaffSnapshot((owner, unit))
+        keeper = staff.StaffRow(staff.StaffId(fixture_runtime_id("keeper")), "producer", "keeper", staff.StaffRoot(),
+                                current_session=staff.StaffId(fixture_runtime_id("keeper-session")))
+        members = staff.StaffSnapshot((owner, unit, keeper))
+        _ = write_config_fixture(self.root / "console.conf", f"page.list.owner={keeper.id}\n")
+        staff_file = self.root / "staff.json"
+        _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [member.to_json() for member in members.rows]}))
         with patch.object(staff, "snapshot", return_value=members):
             question = self.file_refusal(unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")))
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
         unreadable = question.path.parent.parent.parent / "second-owner" / "questions"
         unreadable.mkdir(parents=True)
         damaged = unreadable / "question-second-refusal-damaged.md"
@@ -142,9 +274,11 @@ class ForYouTests(unittest.TestCase):
         for target, method, failure in ((Path, "iterdir", entries),
                                         (update_registration, "read_question_record", read_record)):
             with self.subTest(method=method), patch.object(target, method, autospec=True, side_effect=failure):
-                snapshot = for_you.read(self.config, members=staff.StaffSnapshot((owner, unit)))
+                snapshot = for_you.read(self.config, members=members)
                 row, = snapshot.open_rows
-                self.assertIn(question.path.name, row.question_href)
+                self.assertEqual(row.key, key)
+                self.assertEqual(row.question_href, page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
+                    route.destination.keeper, route.destination.number, only_item=True))
                 self.assertEqual(snapshot.open_count, for_you.PartialOpenCount(
                     1, (for_you.ForYouCountPart.REFUSAL_QUESTIONS,)))
                 markup = for_you_page._render(snapshot, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
@@ -331,6 +465,40 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(row.card_kind.direction, "Type in the hana tab.")
         self.assertEqual(row.card_kind.close_line(row.machine), "You clear this card when it is done.")
 
+    def test_card_shows_the_original_request_time_in_the_users_zone(self) -> None:
+        key = self.add_action()
+        saved = replace(self.store.get(key), created_at="2026-11-19T01:00:00+00:00",
+                        updated_at="2026-11-20T01:00:00+00:00")
+        path = self.store.folder / f"{key.removeprefix('action/')}.json"
+        _ = path.write_text(json.dumps(saved.record_fields()), encoding="utf-8")
+        row, = self.read().open_rows
+
+        markup = for_you_page.card(row)
+
+        self.assertIn("<dt>Requested</dt>", markup)
+        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>', markup)
+
+    def test_stored_action_with_a_bad_creation_time_shows_not_recorded(self) -> None:
+        key = self.add_action("github-access")
+        other = self.add_action("other")
+        saved = self.store.get(key)
+        path = self.store.folder / f"{key.removeprefix('action/')}.json"
+        for value in ("bad time", "2026-11-19T01:00:00", None):
+            with self.subTest(value=value):
+                _ = path.write_text(json.dumps({**saved.record_fields(), "created_at": value}), encoding="utf-8")
+                with patch.object(github_unlock, "has_warm_observation_after") as observation:
+                    snapshot = for_you.read_for_console()
+                observation.assert_not_called()
+                self.assertEqual(snapshot.unavailable, ())
+                self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(2))
+                rows = {row.key: row for row in snapshot.open_rows}
+                self.assertEqual(set(rows), {key, other})
+                self.assertIn("<dt>Requested</dt><dd>Not recorded</dd>", for_you_page.card(rows[key]))
+                self.assertIn('<dt>Requested</dt><dd><time datetime="', for_you_page.card(rows[other]))
+                status = for_you.read_for_status_line(self.config)
+                self.assertEqual(status.open_count, for_you.UnavailableOpenCount())
+                self.assertIs(status.status_line_actions().other_count, for_you.OtherActionCountUnavailable.UNAVAILABLE)
+
     def complete_need(self, machine: need.Machine = "natedev", *, commit: str = "c" * 40,
                       reason: str = "Apply completed settings.", at: str = "2026-11-17T12:00:00Z") -> Path:
         need.add_need(machine, commit, reason, "console", "staff-a")
@@ -414,6 +582,7 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(snapshot.rows[0].requests, ())
         self.assertEqual(snapshot.rows[0].reason, "Update the editor · Update the shell")
         self.assertEqual(snapshot.rows[0].created_at, "")
+        self.assertIn("<dt>Requested</dt><dd>Not recorded</dd>", for_you_page.card(snapshot.rows[0]))
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))
 
     def test_completed_needs_leave_for_you_and_do_not_set_the_age(self) -> None:
@@ -435,7 +604,7 @@ class ForYouTests(unittest.TestCase):
                          ["Apply the oldest open request.", "Apply new settings."])
         self.assertEqual(row.requested_by, "Alice")
         self.assertEqual(row.created_at, oldest)
-        self.assertEqual(review_items.for_you_item(row, staff.snapshot()).times.filed,
+        self.assertEqual(for_you.review_item(row, staff.snapshot()).times.filed,
                          datetime.fromisoformat(oldest))
 
     def test_rebuild_card_shows_why_and_a_legacy_request_without_a_reason(self) -> None:
@@ -449,7 +618,7 @@ class ForYouTests(unittest.TestCase):
         members = staff.snapshot()
         inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), members, 4,
                                               {}, ZoneInfo("America/Los_Angeles"), staff_names.StaffNames(members))
-        markup = review_page.details(review_items.for_you_item(row, members), inputs)
+        markup = review_page.details(for_you.review_item(row, members), inputs)
         self.assertIn("<h3>Why</h3>", markup)
         self.assertIn('<span class="rebuild-secondary">No reason given</span>', markup)
         self.assertIn("Let you see when the &lt;toolchain&gt; test fails.", markup)
@@ -499,6 +668,9 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(row.created_at, "2026-11-19T01:00:00+00:00")
         self.assertEqual([request.created_at for request in row.requests],
                          ["2026-11-19T01:00:00+00:00", "2026-11-19T00:00:00-02:00"])
+        markup = for_you_page.card(row)
+        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>', markup)
+        self.assertEqual(markup.count("<time "), 1)
 
     def test_damaged_open_record_keeps_valid_requests_and_marks_the_count(self) -> None:
         _ = self.add_action()
@@ -683,7 +855,7 @@ class ForYouTests(unittest.TestCase):
         names = staff.snapshot()
         inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), names, 4,
                                               {}, ZoneInfo("America/Los_Angeles"), staff_names.StaffNames(names))
-        markup = review_page.details(review_items.for_you_item(row, names), inputs)
+        markup = review_page.details(for_you.review_item(row, names), inputs)
         self.assertIn("The running revision is unknown.", markup)
 
     def test_a_damaged_observation_keeps_the_other_machines_running_revision(self) -> None:

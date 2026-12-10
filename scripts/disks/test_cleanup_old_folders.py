@@ -70,8 +70,8 @@ class CleanupTests(unittest.TestCase):
         _ = self.configuration.write_text(
             f"[cleanup]\ncleanup.dead.natedev={dead}\ncleanup.dead.mac={dead}\n"
             + f"cleanup.list_only.natedev={self.build / 'sccache'}\n"
-            + "cleanup.list_only.mac=~/build/slot\ncleanup.list_only_reason.natedev=shared tool cache\n"
-            + "cleanup.list_only_reason.mac=bob's hand step\n")
+            + "cleanup.list_only.mac=~/build/kept\ncleanup.list_only_reason.natedev=shared tool cache\n"
+            + "cleanup.list_only_reason.mac=kept by hand\n")
         _ = (self.configuration.parent / "mac_test.conf").write_text("# range: 5e-324..\nfloor_sweep_timeout_s=17\n")
 
     def candidate(self, name: str = "old", *, home: Path | None = None) -> Path:
@@ -1080,6 +1080,31 @@ assert not loaded, sorted(loaded)
             self.assertIn(f"removed {str(path)!r}", output)
             lsof.assert_not_called()
         self.assertFalse(path.exists())
+
+    def test_a_process_with_more_capabilities_than_the_caller_does_not_keep_a_folder(self) -> None:
+        # The kernel hides the paths of such a process, as of systemd and kwin. The sweep does not count it.
+        path = self.candidate()
+        self.write_settings(str(path))
+        proc, pid = self.proc_fixture()
+        uid = os.geteuid()
+        _ = (pid / "status").write_text(
+            f"Uid: {uid} {uid} {uid} {uid}\nState: S\nThreads: 1\nCapPrm: 0000000800000000\n")
+        _ = (pid / "comm").write_text("fixture-capable\n")
+        (pid / "cwd").symlink_to(self.home, target_is_directory=True)
+        readlink = os.readlink
+
+        def read_cwd(path: bytes | str | Path) -> bytes | str:
+            name = os.fsdecode(path)
+            if name == str(pid / "cwd"):
+                raise PermissionError(errno.EACCES, "denied", path)
+            return readlink(path) if isinstance(path, bytes) else readlink(name)
+
+        with (mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc)),
+              mock.patch.object(os, "readlink", side_effect=read_cwd)):
+            status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertNotIn("open file scan is incomplete", output)
+        self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
 
     def test_missing_environ_keeps_the_row_until_the_process_exits(self) -> None:
         path = self.candidate()
@@ -2572,7 +2597,7 @@ assert not loaded, sorted(loaded)
 
     def test_list_only_takes_priority_over_dead_config(self) -> None:
         cases = (
-            (cleanup_old_folders.Machine.MAC, self.home / "build/slot", "bob's hand step"),
+            (cleanup_old_folders.Machine.MAC, self.home / "build/kept", "kept by hand"),
             (cleanup_old_folders.Machine.NATEDEV, self.build / "sccache", "shared tool cache"),
         )
         for machine, path, reason in cases:
@@ -2592,6 +2617,17 @@ assert not loaded, sorted(loaded)
                     self.assertEqual((status, errors), (0, ""))
                     self.assertIn(f"{str(path)!r}\tunknown\tkept: {reason}, list only; ", output)
                     self.assertIn(removal_guard.RefusalReason.MOUNT.value, output)
+
+    def test_a_machine_without_list_only_keys_keeps_no_folder_by_setting(self) -> None:
+        path = self.candidate("kept", home=self.home / "build")
+        _ = self.configuration.write_text(f"[cleanup]\ncleanup.dead.natedev={path}\ncleanup.dead.mac={path}\n"
+                                          + f"cleanup.list_only.natedev={self.build / 'sccache'}\n"
+                                          + "cleanup.list_only_reason.natedev=shared tool cache\n")
+        with mock.patch.object(cleanup_old_folders, "local_machine", return_value=cleanup_old_folders.Machine.MAC):
+            status, output, errors = self.command()
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn(f"{str(path)!r}", output)
+        self.assertNotIn("list only", output)
 
     def test_list_only_cache_preserves_the_scan_error(self) -> None:
         cache = self.candidate("sccache", home=self.build)

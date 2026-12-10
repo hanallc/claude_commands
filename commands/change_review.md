@@ -57,6 +57,13 @@ Every action runs:
 
 On exit 1 report its one line.
 
+## Commit lines
+
+The merge gate requires a `Change-Review:` line on each incoming non-merge commit, regardless of its subject.
+A commit can omit the line if every changed file is Markdown or matches a test path.
+Use `Change-Review: none — <reason>` when the commit has no visible result.
+Every supplied line must follow the format.
+
 ## Find the list
 
 Every action finds the list from its production, written `[--production <name>]` below:
@@ -89,9 +96,8 @@ A row requires a change the user can check now, merged where they run it and liv
 Until then, add no row.
 `add --merged` refuses a hash that is not on `origin/main`.
 
-For a change the user should check that no checkpoint `Change-Review:` line
-carries: a showrunner's own change, a fix outside a run, or a change nobody
-sees in the app, such as a table's columns or a status line.
+Use this action for a ready change without a commit review line.
+This includes a change to a command's output, such as a table column or a status line.
 
 ```sh
 … add [--production <name>] --change "<what changed for you>" --check "<how to try it: where and what to type>" --see "<what you see>" [--merged <hash>] [--urgency <level>] [--due <ISO>] [--after C<n>] [--image <png> | --output <text file>]
@@ -176,7 +182,7 @@ Use `edit --row <id> --image <png>` to attach or replace an image on an existing
 Use `add --output <text file>` or `edit --row <id> --output <text file>` to attach rendered text.
 Pass one of `--image` and `--output`. Other actions refuse these options except `image`.
 An image replacement deletes the old image after the row is written.
-For a checkpoint, register the image first:
+Register the image before you write the commit line.
 
 ```sh
 … image --image <png>
@@ -233,6 +239,38 @@ It adds only that merge's lines that wait for the named step, after the merge re
 A step with no matching line gives an error.
 A repeated call adds nothing.
 A hash outside `origin/main` takes the same refusal as `add --merged`.
+
+## add-changes
+
+Each merge tool adds the entries of its main push.
+This command adds them again by hand, for example after a withdraw with `--off-item`:
+
+```sh
+… add-changes --repo <checkout> --production <showrunner> --merged <tip>
+```
+
+It fetches `origin main`, then adds an entry for each recorded merge in `origin/main..<tip>` that has none.
+A merge with a change for an item stops the push when the production has no change list.
+The refusal names the fix: the `- **Change review:**` line and a root showrunner on staff.
+A repeated call adds nothing.
+Each git step of the add stops after `git_step_timeout_seconds` in `config/change_review.conf`.
+The push then stops, and the main push lock is free again.
+
+## Backfill delivery records
+
+A merge to main from before the delivery records has no record, so it gets no entry.
+Rehearse the backfill first. It lists each record it would save and saves nothing:
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/merge_records.py backfill --since <date> --repo <checkout>
+```
+
+Each line gives the kind, the commit, its subject, the items and the commit count.
+`foreign:` names a commit whose own item trailer names another item.
+`fast-track:` names a fast-track commit inside another delivery; the fast track is also its own delivery.
+`refused:` names a delivery that names no List item, or an item that is not on the List.
+Read the flagged lines, then run the same command with `--write` to save the records.
+A delivery that already has a record is not listed.
 
 ## edit
 
@@ -491,7 +529,7 @@ refused; it still ends the row's scratch folders.
 Use this action when the user withdraws an open or reviewed change.
 
 ```sh
-… withdraw [--production <name>] --row <id> --reason "<the user's words>"
+… withdraw [--production <name>] --row <id> --reason "<the user's words>" [--off-item]
 ```
 
 Pass the displayed ID, such as `hana/C386`.
@@ -499,7 +537,13 @@ The row moves to Reviewed with the verdict `withdrawn`.
 The Review log keeps the user's words, the withdrawal time and any previous verdict.
 A repeat with the same words leaves the history unchanged.
 Like a verdict, it ends the row's scratch task and sends the row's try folder to removal.
+The row stays on its List item as withdrawn.
 Wait for any pending verdict message before you withdraw the row.
+
+An entry that a merge added from its delivery record can be on the wrong item.
+move-item refuses such an entry, so withdraw it with `--off-item` to repair it.
+`--off-item` also takes the row's link off its List item.
+The delivery record keeps its item, so add-changes for that merge adds the entry to the same item again.
 
 ## Validate
 

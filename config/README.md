@@ -25,11 +25,11 @@
    - Use one value for all machines that need the same setting.
      Add a machine part only when the machines need different values.
      Put a comment above the row to explain the difference.
-   - Use the lowercase machine or host name, as in `enabled.mac-linux` and `slots.nates-macbook-pro-2023.hana.max`.
+   - Use the lowercase machine or host name, as in `enabled.mac-linux` and `cleanup.dead.natedev`.
      Keep the host override form `<key>.<short-host>`.
    - Use the name that the code looks up for a repository, program, build step, path, model, or ID.
      Write it in lowercase.
-   - Approved examples include `machines.window_days`, `enabled.mac`, and `slots.<host>.<repo>.max`.
+   - Approved examples include `machines.window_days`, `enabled.mac`, and `cleanup.dead.<machine>`.
 
 5. **Groups.** Use dots in keys and a plain comment to name a group of keys.
    Omit `[section]` lines.
@@ -190,10 +190,11 @@ Example configuration for the `/blender:bake_textures` command. Copy and modify 
 
 ## models.conf
 
-Global agent registry with three layers: `[assignments]` maps each function to
-an agent family; `[<function>.<family>]` maps each subtask to an
-`agent[:effort]` row; and `[<family>.agents]` catalogs each valid agent and its
-allowed efforts. Omit `:effort` to use the agent CLI's default.
+The shared registry stores role profiles, compact windows, service tiers, and model catalogs.
+In `[roles]`, use `role=family:model:effort` for a default.
+Use `role.name` for a named instance and `worker.staff-id` for a staff worker.
+Add the other family's entry after a comma to keep it available.
+The first entry is active. An empty effort uses the native client default.
 
 Each `[section]` line comes before the comment of its first key block.
 A registry write adds the first row of a section below that comment.
@@ -221,7 +222,13 @@ five minutes, and when a source is newer than the last successful sync. The
 Claude catalog is hand-maintained; the sync warns when the Claude CLI
 advertises a model alias that `[claude.agents]` does not yet list.
 
-`[compact_windows]` sets the Claude auto-compact window for producer, showrunner, unit, or worker at launch.
+Use the same key in `[compact_windows]` for a Claude window or in `[service_tiers]` for a Codex tier.
+Use `unit.east/duplicate` for a namesake unit. Encode the parent and unit name separately.
+A named row inherits the role default when the named row is absent.
+A worker checks its staff ID, its kind, then `worker`.
+Use `worker.implement`, `worker.test`, `worker.fix`, or `worker.review` only when the kind needs a different value.
+Use `designer` and `design_reviewer` for the two design roles.
+The installed file keeps its old form until the configuration migration publishes.
 
 `[claude.context]` sets the windows for the auto-compaction trigger.
 It contains `default=<window>` and one `<family>=<first version>:<window>` row per Claude family.
@@ -234,7 +241,8 @@ The per-call message uses `context_usage.conf`.
 
 Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
 Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
-`[assignments]` in `models.conf` selects the active family.
+Use `<tool>.family=claude|codex` to select the family for a tool with model rows.
+Before publication, the CLI can inherit its family from the old assignments.
 `/default_models` puts CLI rows on the `/tune` waiting list; the next merge push or the notes timer adds them to main.
 Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
 
@@ -509,8 +517,12 @@ The gate reads `needs.claude-aws.claude_commands` and `cap.claude-aws.claude_com
 Hana routes read `needs.hana-gpu.*` and `cap.hana-gpu.*` from the same file.
 If the live file lacks one of these keys, the reader uses the value from the tested checkout.
 This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
-If `CONF_DIR` selects a fixture file, a missing key in that file causes a refusal.
+If `CONF_DIR` selects a fixture file, any key without repository fallback must exist in that fixture.
 An invalid live value also causes a refusal.
+The gate increases its slow-history runtime estimate by `estimate_headroom_percent`.
+If no plan fits in time, the gate checks again without headroom.
+A capacity or API refusal in the first pass prevents the second pass.
+The gate uses the checkout value when the installed file lacks this key.
 It uses the cheapest live Spot offer within the cap.
 List order breaks an exact price tie.
 Test machine trials use `test_machines` and `cap.trial=1.00`.
@@ -732,8 +744,8 @@ The Build limits table shows one row for each repository in this list.
 `enabled.<target>` controls new work on one target.
 `lanes.<target>.<repository>` sets the concurrent run limit.
 A missing lane or zero disables new work for that repository.
-The value `unlimited` permits any count.
-The native Mac, Mac Linux, and Hana AWS lanes accept zero or one.
+Each lane is 0 or a positive whole number.
+The native Mac and Mac Linux lanes accept zero or one.
 The Mac Linux lane and native Mac lane use separate claims.
 `lanes.natedev.hana.gpu_tests` limits the local Hana test steps.
 `lanes.exempt_unit` permits one unit to exceed a positive local run limit.
@@ -748,8 +760,7 @@ The Hana gpu-gate wrapper uses the same rule.
 `gpu_test_targets` lists the targets that Verify can use with `--gpu-tests only`.
 Verify keeps the routing order from `targets`. Separate entries with spaces.
 
-`notices.<machine>` controls the phone push when that machine does not answer.
-Set `notices.mac=off` to disable the Mac push.
+`enabled.<machine>` is the one switch for a machine. Off: the queue sends it no work, and no watch sends a message about it. On: a machine that does not answer is an error, and the machine watch reports it.
 The allowed values are `on` and `off`.
 The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.

@@ -629,7 +629,7 @@ def blocker_fields(blocker: Blocker) -> dict[str, str]:
 class UsableAdmissionConfiguration:
     config: MemoryConfig
     cloud_gate_lane: target_config.LaneLimit | target_config.MissingLane
-    hana_gpu_slots: int | None
+    hana_gpu_lane_count: int
     cloud_gate_stale_pushes: int
     progress_profile_rank: int
     peak_history_share_percent: int
@@ -637,7 +637,7 @@ class UsableAdmissionConfiguration:
     remote_start_hold_seconds: int
 
     @property
-    def cloud_gate_slots(self) -> int | None:
+    def cloud_gate_lane_count(self) -> int:
         lane = self.cloud_gate_lane
         return 0 if isinstance(lane, target_config.MissingLane) else target_config.lane_count(lane)
 
@@ -657,7 +657,7 @@ def read_admission_configuration() -> UsableAdmissionConfiguration | UnusableAdm
             cloud_key = target_config.lane_key("claude-aws", "claude_commands")
             cloud_gate_lane = (target_config.MissingLane(cloud_key) if target_config.lane_key_is_missing(registry, cloud_key)
                                else cloud_limit)
-            hana_gpu_slots = target_config.lane_count(target_config.enabled_lane_limit(registry, "hana-gpu", "hana"))
+            hana_gpu_lane_count = target_config.lane_count(target_config.enabled_lane_limit(registry, "hana-gpu", "hana"))
             cloud_gate_stale_pushes = settings.whole("cloud_gate_stale_pushes")
             progress_profile_rank = settings.whole("progress_profile_rank")
             peak_history_share_percent = settings.whole("peak_history_share_percent")
@@ -666,7 +666,7 @@ def read_admission_configuration() -> UsableAdmissionConfiguration | UnusableAdm
         config = records.read_memory_config(report=False, settings=settings, registry=registry)
         return UsableAdmissionConfiguration(replace(config,
             diagnostics=(*config.diagnostics, *records.configuration_diagnostics(messages))),
-            cloud_gate_lane, hana_gpu_slots, cloud_gate_stale_pushes, progress_profile_rank, peak_history_share_percent,
+            cloud_gate_lane, hana_gpu_lane_count, cloud_gate_stale_pushes, progress_profile_rank, peak_history_share_percent,
             progress_profile_sweep_seconds, remote_start_hold_seconds)
     except conf.Unusable as error:
         return UnusableAdmissionConfiguration(str(error))
@@ -1502,6 +1502,8 @@ def read_reservation(path: Path) -> Reservation:
     row["call_id"] = CallRecord(call) if isinstance(call, str) else NoCallRecord()
     if "job" in row:
         row["job"] = codec.parse_snapshot_value(row["job"], StepJob)
+    if "item" in row:
+        row["item"] = codec.parse_snapshot_value(row["item"], records.ItemRecord)
     return cast(Reservation, cast(object, row))
 
 
@@ -1992,7 +1994,7 @@ def ended_step_slot(row: Reservation, ended_at: float,
         row.get("package") or waiter.get("package") or PackageNotRecorded(),
         step_project(waiter.get("repository_name", ""), row["repo"]) or absent,
         identity["folder"] or absent, row.get("slot_staff", records.NoEndedStepStaff()), job=job,
-        caller_name=identity["session_name"] or absent)
+        caller_name=identity["session_name"] or absent, item=row.get("item") or waiter.get("item"))
     finalization = row.get("finalization")
     return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"], lifetime, facts,
                             ended_peak=finalization["peak"] if finalization is not None else 0,
@@ -2160,7 +2162,8 @@ def progress_memory(row: Reservation, reading: MeasuredMemory, attributed: Attri
         if row["step"] == "nextest" and isinstance(reading.peak_history, TestPhaseStarted):
             phase = reading.peak_history
             if isinstance(counter, progress.ProgressCounter) and counter.phase == "test:1":
-                need = test_phase_charge(replace(phase, need=replace(phase.need, bytes=window.bytes)))
+                # The window peak of the tests that remain replaces the test peak so far, the same rule as a check step.
+                need = math.ceil(window.bytes * phase.need.margin)
             else:
                 window = progress.NoMatchingProfile("test phase reset or unmatched phase")
                 need = full_need
@@ -2461,9 +2464,12 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         released = (folder_slot_bytes.get(folder, 0) - held
                     if folder is not None and not folder_busy and isinstance(earlier, NoWaiter) else 0)
         checked_room = remaining + released
-        alone = local and not memory_head_seen and not inputs.reservations and all(
-            isinstance(slot, ContinuationSlot) and slot.owner == owner for slot in active_slots)
         fits = extra <= checked_room
+        # A step alone starts without room only when it can never fit; otherwise it waits for room (List 2671).
+        alone = local and not memory_head_seen and not inputs.reservations and all(
+            isinstance(slot, ContinuationSlot) and slot.owner == owner for slot in active_slots
+        ) and isinstance(inputs.host, HostMemory) and isinstance(inputs.host.total, int) and (
+            extra > inputs.host.total - safety)
         basis: StartBasis = (WithinSlot() if within else Fits() if fits else
                              StartsAlone() if alone else DoesNotFit())
         room_passes = not isinstance(basis, DoesNotFit)
@@ -2474,7 +2480,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         gpu_step = gpu.holds(row.get("repository_name", ""), row.get("step", ""))
         gpu_key, gpu_limit = gpu.count_key(repository), gpu.limit(repository)
         gpu_wait = (GpuSlotWait(gpu_used[gpu_key], gpu_limit)
-                    if gpu_step and gpu_limit is not None and gpu_used[gpu_key] >= gpu_limit
+                    if gpu_step and gpu_used[gpu_key] >= gpu_limit
                     else GpuSlotFree())
         order_hold: NoOrderHold | HeldBehindHead = NoOrderHold()
         ahead = first_held_other_than_gpu if GPU_WAIT_MAY_PASS and not gpu_step else first_held
@@ -2852,7 +2858,7 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                            job=row.get("job", GATE_JOB_NOT_RECORDED),
                            route=records.waiter_route(row), ci_runner=row.get("ci_runner", ""),
                            ci_job_start=records.waiter_job_start(row), what=row.get("what", ""),
-                           gate_targets=row.get("gate_targets"))
+                           gate_targets=row.get("gate_targets"), item=row.get("item"))
         waiting.append(step)
         if isinstance(candidate, QueuedHead) and records.waiter_owner(row) == records.waiter_owner(candidate.waiter):
             width = row.get("test_threads")
@@ -3189,18 +3195,19 @@ def build_queue_inputs(ordered: list[tuple[Path, RankedWaiter]],
         if isinstance(memory, GoneMemory):
             continue
         identity = reservation_identity(row)
+        waiter = row.get("queue_waiter", {})
         running.append(RunningStep(identity["session_id"], identity["session_name"],
                                    identity["step"], identity["folder"], row["need"], memory,
                                    run=row.get("build_run", NoLiveBuildRun()), started_at=step_estimator.epoch(row["admitted_at"]),
                                    unit=identity.get("unit", ""), pid=row["pid"],
-                                   project=step_project(row.get("queue_waiter", {}).get("repository_name", ""), row["repo"]),
+                                   project=step_project(waiter.get("repository_name", ""), row["repo"]),
                                    package=row["package"] if "package" in row else PackageNotRecorded(),
                                    job=row.get("job", GATE_JOB_NOT_RECORDED),
-                                   ci_runner=row.get("queue_waiter", {}).get("ci_runner", ""),
+                                   ci_runner=waiter.get("ci_runner", ""),
                                    route=(records.waiter_route(row["queue_waiter"]) if "queue_waiter" in row
                                           else ANY_ELIGIBLE_TARGET),
-                                   what=row.get("queue_waiter", {}).get("what", ""),
-                                   gate_targets=row.get("queue_waiter", {}).get("gate_targets")))
+                                   what=waiter.get("what", ""), gate_targets=waiter.get("gate_targets"),
+                                   item=row.get("item") or waiter.get("item")))
         rows.append(row)
     running.extend(RunningStep("", "sccache.service", "compile", "builds.slice", 0, value,
                    pid=value.pid if isinstance(value, CompilerServiceMemory) else PidNotRecorded())

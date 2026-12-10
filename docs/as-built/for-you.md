@@ -57,9 +57,29 @@ Run the following command from the staff session.
 ```
 
 Each card gives the command, the permission check reason, the unit's reason, and the effects of the answers.
-For you links to each open card.
-Review sends the answer to the unit.
+Each open card has an Open question link that opens its Studio item in a dialog.
+Escape closes the dialog and restores focus to the link.
+Studio sends the answer to the unit.
 The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
+
+### Unreadable refusal questions
+
+Filing stops when it cannot read the saved question or an older question that can cover the refusal.
+The showrunner gets a refusal notice with the file path.
+The filing command also prints the path and the read error to stderr.
+
+On natedev, the default folder is `~/.local/state/showrunner/<owner-id>/questions/`.
+If set, `SHOWRUNNER_STATE_DIR` replaces `~/.local/state/showrunner/`.
+Check `questions/archive/` and `<owner-id>/archive/` for archived questions.
+The file name starts with `question-<asker-id>-refusal-`.
+
+1. Use the path and read error to identify the file.
+2. Check that the file is a regular file or has a readable link target.
+3. Restore read access to the file and search access to its parent directories if permissions are the cause.
+4. Restore a damaged file from backup, or move a known obsolete file outside the question and archive folders.
+5. Run the same `refused_actions file` command again from the staff session.
+
+### Refusal scan state
 
 The watch starts when the job or a command first reads a member state without a cutoff.
 The scan reads local Claude main and helper transcripts.

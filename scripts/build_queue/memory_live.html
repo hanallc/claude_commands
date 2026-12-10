@@ -15,6 +15,7 @@ html { overflow-anchor: none; }
   --remote-memory: var(--remote-memory-light); --machine-natedev: var(--machine-natedev-light);
   --machine-mac: var(--machine-mac-light); --machine-aws: var(--machine-aws-light);
   --machine-icon-width: 28px; --machine-badge-outset: 7px;
+  --merge-amber: #7f5100; --merge-ring: #a97217; --merge-chip: #fff2d7;
   --other: #a3a19b; --free: #e7e5df; --floor: #eda100;
   --agents: #7f6fc4; --desktop: #78756e;
   --tools: #7a9cc4; --programs: #8796ab; --kernel: #3e4a5c; --cache: #d6d4ce; --unattributed: #b9b7b1;
@@ -25,6 +26,10 @@ html { overflow-anchor: none; }
     --building: #4d9bff; --testing: #f2913a; --done-dim: #6b6b6b; --dur-shift: 0%;
     --remote-memory: var(--remote-memory-dark); --machine-natedev: var(--machine-natedev-dark);
     --machine-mac: var(--machine-mac-dark); --machine-aws: var(--machine-aws-dark);
+    --merge-amber: #ffd27a; --merge-ring: #ffd27a; --merge-chip: #3a2c10;
+    --merge-dialog-bg: #1d1d1d; --merge-dialog-ink: #e6e6e6; --merge-dialog-border: #3a3a3a;
+    --merge-dialog-line: #2a2a2a; --merge-dialog-muted: #9a9a9a; --merge-context: #b8b8b8;
+    --merge-item-link: #8ab4f8; --merge-pending: #777;
     --other: #5c5b57; --free: #2a2a28; --floor: #c98500;
     --agents: #9585e0; --desktop: #8a877f;
     --tools: #4a6f99; --programs: #5a6a80; --kernel: #2b3442; --cache: #3c3c39; --unattributed: #6c6b66;
@@ -35,6 +40,10 @@ html { overflow-anchor: none; }
   --building: #4d9bff; --testing: #f2913a; --done-dim: #6b6b6b; --dur-shift: 0%;
   --remote-memory: var(--remote-memory-dark); --machine-natedev: var(--machine-natedev-dark);
   --machine-mac: var(--machine-mac-dark); --machine-aws: var(--machine-aws-dark);
+  --merge-amber: #ffd27a; --merge-ring: #ffd27a; --merge-chip: #3a2c10;
+  --merge-dialog-bg: #1d1d1d; --merge-dialog-ink: #e6e6e6; --merge-dialog-border: #3a3a3a;
+  --merge-dialog-line: #2a2a2a; --merge-dialog-muted: #9a9a9a; --merge-context: #b8b8b8;
+  --merge-item-link: #8ab4f8; --merge-pending: #777;
   --other: #5c5b57; --free: #2a2a28; --floor: #c98500;
   --agents: #9585e0; --desktop: #8a877f;
   --tools: #4a6f99; --programs: #5a6a80; --kernel: #2b3442; --cache: #3c3c39; --unattributed: #6c6b66;
@@ -583,6 +592,41 @@ body:not(:has(#review-new-item)) .walk-table .row-action { display: none; }
 .walk-table tr.wait .step .cell-text { width: 0; min-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .walk-table tr.wait .step .word { display: inline-block; max-width: 100%; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; vertical-align: top; }
+.merge-step { display: flex; justify-content: space-between; align-items: start; gap: 8px; }
+.walk-table tr.wait .step .merge-step .cell-text { min-width: 0; width: auto; }
+.merge-group-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 3px; min-width: 45px;
+  height: 27px; margin-block: -3px; padding: 0 6px; border: 3px solid var(--merge-ring); border-radius: 10px;
+  color: var(--merge-amber); background: var(--merge-chip); font: 700 12px/1 system-ui, sans-serif; cursor: pointer; }
+.merge-group-icon svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+.merge-group-icon:is(:hover, :focus-visible) { outline: 1px solid var(--merge-ring); outline-offset: 2px; }
+#merge-group-dialog { position: fixed; inset: auto; margin: 0; width: min(700px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px); overflow: auto; padding: 14px 18px 16px;
+  border: 1px solid var(--merge-dialog-border, var(--line)); border-radius: 11px;
+  background: var(--merge-dialog-bg, var(--card)); color: var(--merge-dialog-ink, var(--ink));
+  box-shadow: 0 14px 32px #0006; font-size: 14px; line-height: 1.45; }
+#merge-group-dialog::backdrop { background: #0008;
+  mask: linear-gradient(#000 0 0), linear-gradient(#000 0 0) var(--merge-icon-offset, 0 0) /
+    var(--merge-icon-size, 0 0) no-repeat; mask-composite: exclude; }
+#merge-group-dialog h2 { margin: 0; padding-right: 45px; font-size: 18px; line-height: 1.4; }
+#merge-group-close { position: absolute; top: 12px; right: 14px; padding: 1px 6px;
+  border: 1px solid var(--merge-dialog-border, var(--line)); border-radius: 7px; background: transparent;
+  color: var(--merge-dialog-muted, var(--ink-2));
+  font: 12px/16px system-ui, sans-serif; cursor: pointer; }
+#merge-group-round { margin: 2px 0 0; color: var(--merge-amber); font-weight: 700; }
+#merge-group-context { margin: 11px 0 9px; color: var(--merge-context, var(--ink-2)); font-size: 13px; }
+#merge-group-dialog table { width: 100%; margin: 0; border-collapse: collapse; }
+#merge-group-dialog :is(th, td) { padding: 7px 8px 7px 0; border-bottom: 1px solid var(--merge-dialog-line, var(--line)); text-align: left; }
+#merge-group-dialog th { color: var(--merge-dialog-muted, var(--ink-2)); font-size: 13px; padding-block: 6px; }
+#merge-group-dialog th:first-child { width: 57px; }
+#merge-group-dialog th:last-child { width: 28%; }
+#merge-group-dialog tbody tr:has(a) { cursor: pointer; }
+#merge-group-dialog tbody tr:has(a):is(:hover, :focus-within) { background: color-mix(in srgb, var(--ink) 5%, transparent); }
+#merge-group-dialog a { color: var(--merge-item-link, var(--accent)); text-decoration: none; }
+#merge-group-dialog a:is(:hover, :focus-visible) { text-decoration: underline; }
+#merge-group-dialog td[data-state="active"] { color: var(--merge-amber); }
+#merge-group-dialog td[data-state="pending"] { color: var(--merge-pending, var(--ink-3)); }
+#merge-group-hint { margin: 9px 0 0; color: var(--merge-dialog-muted, var(--ink-2)); font-size: 12.5px; }
 .walk.beside .walk-table { position: absolute; top: 0; left: var(--table-left); }
 .walk.beside .walk-chart .queue-head .queue-title { max-width: calc(var(--table-left) - var(--queue-heading-gap)); }
 .walk.beside .walk-table :is(tr.wait-first, tr.queue-head) > * { border-top: 0; border-bottom: 0; }
@@ -933,9 +977,9 @@ small .aws-point { cursor: help; }
     <div id="kill-results" role="status" aria-live="polite"></div>
     <div class="walk-head">
       <div class="walk-title-row">
-        <span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span>
+        <span class="section-head" id="walk-title" data-tip="walkhead" tabindex="-1">Running, in start order</span>
         <div class="filter machine-filter" id="machine-filter" role="group" aria-label="Filter running and waiting by machine">
-          <button type="button" data-machine-filter="linux" aria-pressed="false" aria-label="Linux" title="Linux">
+          <button type="button" data-machine-filter="natedev" aria-pressed="false" aria-label="natedev" title="natedev">
             <svg aria-hidden="true"><use href="#machine-linux"></use></svg>
           </button>
           <button type="button" data-machine-filter="mac" aria-pressed="false" aria-label="Mac" title="Mac and Mac Linux">
@@ -976,6 +1020,17 @@ small .aws-point { cursor: help; }
 </main>
 __BUILDS_PAGE_DIALOGS__
 <div id="tip" role="tooltip"></div>
+<dialog id="merge-group-dialog" aria-labelledby="merge-group-title">
+  <button id="merge-group-close" type="button" aria-label="Close change list" autofocus>Esc</button>
+  <h2 id="merge-group-title"></h2>
+  <p id="merge-group-round" hidden></p>
+  <p id="merge-group-context"></p>
+  <table>
+    <thead><tr><th scope="col">Item</th><th scope="col">Description</th><th scope="col">State</th></tr></thead>
+    <tbody id="merge-group-members"></tbody>
+  </table>
+  <p id="merge-group-hint"></p>
+</dialog>
 <dialog id="kill-dialog" aria-labelledby="kill-heading">
   <form id="kill-form">
     <h2 id="kill-heading">Kill this run?</h2>
@@ -2221,7 +2276,7 @@ function doneText(row) {
 function durationColor(minutes) {
   const m = Math.max(0, Math.min(60, minutes));
   if (m < 20) return [135 - m / 20 * 30, 60, 55];
-  if (m < 40) return [58 - (m - 20) / 20 * 12, 88, 57];
+  if (m <= 40) return [58 - (m - 20) / 20 * 12, 88, 57];
   const t = (m - 40) / 20;
   return [4, 55 + 37 * t, 64 - 8 * t];
 }
@@ -2287,7 +2342,7 @@ function hasGateReasons(row) {
 }
 function routeFields(row) {
   return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
-    ...(row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row) ? [] : routeReasonFields(row))];
+    ...(row.wait_lines?.length || (row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row)) ? [] : routeReasonFields(row))];
 }
 function runFolderFields(folder) {
   if (!folder) return [];
@@ -2313,11 +2368,22 @@ function progressRows(row, data) {
   return groupRows([field(sentence(stage), `${progress.done} of ${progress.total} ${progress.unit} · ${done}`),
     ...(progress.unit === 'modules' ? [field('Order', 'slowest first')] : [])]);
 }
+function bisectingGroup(group) {
+  return Boolean(group.subset && (group.round > 1 || group.active < group.changes));
+}
+function mergeGroupTip(group) {
+  return bisectingGroup(group)
+    ? `Bisecting ${group.active} of ${group.changes} changes: ${group.merged} merged, ${group.sent_back} sent back`
+    : `Merge group of ${group.changes} changes`;
+}
 function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const row = stepRow(key, data);
   if (!row) return [];
   const waiting = key.startsWith('wait:');
-  const candidateReasons = detailRows('Waits for', row.candidate_reasons);
+  // nate, Dec 9 15:38: a Claude gate that waits for AWS says so in two sentences.
+  const candidateReasons = row.wait_lines?.length
+    ? [...detailRows('Waits for', row.wait_lines[0].replace(/^Waits for /, '')), ...detailRows('Because', row.wait_lines[1])]
+    : detailRows('Waits for', row.candidate_reasons);
   const duration = tipDuration(key, row, data);
   const state = waiting ? 'waiting' : row.between_steps ? 'between steps' : 'running';
   const verify = row.verify;
@@ -2350,6 +2416,7 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const title = group ? field(row.name, group.text, 'title')
     : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
+  if (row.merge_group) rows.push(field('', mergeGroupTip(row.merge_group), 'caption'));
   // Each gate job carries a changes value. It is empty when the job only tests, and then the Changes line stays hidden.
   const gateJob = typeof row.changes === 'string';
   if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
@@ -2591,7 +2658,9 @@ function callTooltipHtml(key, data) {
       `<dd class="items">${itemLinesHtml(values)}</dd>`;
   });
   return `<dl class="tip call-tip"><dt class="title">${esc(verify?.step || queueRowLabels(row).step || row.name)}</dt>` +
-    `<dd class="title">${state}</dd><dt class="section">Command</dt>` +
+    `<dd class="title">${state}</dd>` +
+    (row.merge_group ? `<dd class="caption">${esc(mergeGroupTip(row.merge_group))}</dd>` : "") +
+    '<dt class="section">Command</dt>' +
     fields.map(([label, value]) => cells(label, value)).join("") + lists.join("") + "</dl>";
 }
 // Use the same owner and step layout for all Running rows.
@@ -2628,7 +2697,7 @@ function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = "
   return `<span class="row-label"><span class="row-heading"><span class="name">${unit ? unitName(unit) : staffName(name)}${esc(nameSuffix)}</span></span>` +
     `<span class="owner">${owner ? staffName(owner) : esc(failureNote)}</span>` +
     (waitReason ? `<span class="wait-note" data-inline-wait-reason="">${esc(waitReason)}</span>` : "") +
-    (candidateReasons ? `<span class="wait-note" data-candidate-reasons="">${esc(candidateReasons)}</span>` : "") +
+    candidateReasons.split("\n").filter(Boolean).map(line => `<span class="wait-note" data-candidate-reasons="">${esc(line)}</span>`).join("") +
     (note ? `<span class="wait-note">${esc(note)}</span>` : "") + '</span>';
 }
 function rowMemory(tip, note = "") {
@@ -3190,7 +3259,7 @@ function laneControl(value, setting, label) {
     ${pending ? 'aria-disabled="true"' : ""}>${text}</button>`;
   return `<span class="build-limit-control"${setting ? ` data-lane-key="${esc(setting.key)}" data-value="${value}"` : ""}>
     ${step(-1, "−", "Decrease", setting?.minimum != null && BigInt(value) <= BigInt(setting.minimum))}
-    <span class="build-limit-value" aria-label="${esc(label + " " + (value === "∞" ? "unlimited" : value))}">${value}</span>
+    <span class="build-limit-value" aria-label="${esc(label + " " + value)}">${value}</span>
     ${step(1, "+", "Increase", setting?.maximum != null && BigInt(value) >= BigInt(setting.maximum))}
   </span>`;
 }
@@ -3203,7 +3272,7 @@ function configuredLaneValue(cell, setting, saved) {
   return cell.parent_lane_closed ? 0 : saved?.value ?? setting?.value ?? cell.limit;
 }
 function laneValue(cell, setting, saved) {
-  return configuredLaneValue(cell, setting, saved) ?? (cell.policy === "no_limit" ? "∞" : "—");
+  return configuredLaneValue(cell, setting, saved) ?? "—";
 }
 function limitCell(cell, words, machine, label = words[machine] ?? machine, setting = null, saved = null, route = "") {
   const {used, other_used = 0, kept = 0, merge_above = [], waits = {}, note, show_marks = true} = cell;
@@ -3287,7 +3356,7 @@ function limitTooltipRows(key, limits) {
   const limit = configuredLaneValue(cell, setting, saved);
   const shared = sharesAwsGate(limits, machine, identity);
   const policyText = limit != null ? (used == null || shared ? limit : limitWords(words, "count", {used, limit}))
-    : cell.policy === "no_limit" ? words.no_limit : cell.policy === "configured" && !shared ? words.limit_set : "";
+    : cell.policy === "configured" && !shared ? words.limit_set : "";
   const count = machine === "mac" ? field("Places", limit == null || kept ? macClaimText(words, used ?? 0, kept) : "")
     : field("Run count", limit == null ? used || "" : "");
   const limitLabel = shared ? "Shared AWS gate limit" : machine === "aws" && identity === "hana" ? "CPU limit" : "Limit";
@@ -3757,6 +3826,12 @@ new ResizeObserver(placeLimitLabels).observe($("gauges"));
 function rowAdd(name) {
   return `<button type="button" class="row-add" aria-label="New item for ${esc(name)}"><svg class="lucide lucide-plus" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg></button>`;
 }
+function mergeGroupButton(group) {
+  return `<button type="button" class="merge-group-icon" data-merge-group="${esc(group.id)}"
+    aria-haspopup="dialog" aria-controls="merge-group-dialog" aria-label="${esc(mergeGroupTip(group))}">
+    <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
+    <circle cx="18" cy="18" r="3"/><path d="M6 9v6m0-6c0 6 7 9 9 9"/></svg>${esc(group.changes)}</button>`;
+}
 function buildStepEvidence(key, data, row, cells, tooltip, limits) {
   const gib = bytes => recorded(bytes) ? bytes / GIB : null;
   const clip = (text, limit) => text.length <= limit ? text : [...text].slice(0, limit).join('');
@@ -3900,6 +3975,8 @@ function showWalk(d) {
   const before = beginCapUpdate();
   displayedQueue = d;
   const focusedMove = document.activeElement?.dataset.moveId;
+  const focusedMerge = document.activeElement?.closest?.(".merge-group-icon");
+  const focusedMergeRow = document.activeElement === mergeGroupReturnRow?.element ? mergeGroupReturnRow : null;
   renderWalk({...d, queueControls:{
     canMove:Boolean(d.move_revision && d.queueReady !== false && queueAccess?.token),
     lifted:queueDrag?.row.move.row_id,
@@ -3908,6 +3985,120 @@ function showWalk(d) {
   showKillResults();
   fitLabels(before);
   if (focusedMove) $("walk").querySelector(`.queue-grip[data-move-id="${CSS.escape(focusedMove)}"]`)?.focus({preventScroll:true});
+  if (focusedMerge) focusMergeGroupQueue(focusedMerge.dataset.mergeGroup, focusedMerge.closest("tr").dataset.tip);
+  else if (focusedMergeRow) focusMergeGroupQueue(focusedMergeRow.id, focusedMergeRow.key);
+  if (openMergeGroup) refreshMergeGroup();
+}
+
+let openMergeGroup = null;
+let mergeGroupReturnRow = null;
+
+function mergeGroupIconFor(id, key) {
+  const buttons = [...$("walk").querySelectorAll(`[data-merge-group="${CSS.escape(id)}"]`)];
+  return buttons.find(button => button.closest("tr").dataset.tip === key) ?? buttons[0];
+}
+
+function focusMergeGroupQueue(id, key) {
+  const icon = mergeGroupIconFor(id, key);
+  const row = stepRow(key, displayedQueue);
+  const sameRow = row && (!row.merge_group || row.merge_group.id === id);
+  const element = sameRow ? $("walk").querySelector(`tr[data-tip="${CSS.escape(key)}"]`) : null;
+  mergeGroupReturnRow = !icon && element ? {element, id, key} : null;
+  (icon ?? element ?? $("walk-title")).focus({preventScroll:true});
+}
+
+function focusMergeMember(id) {
+  const link = $("merge-group-members").querySelector(`[data-merge-member="${CSS.escape(id)}"]`);
+  (link ?? $("merge-group-close")).focus({preventScroll:true});
+}
+
+function mergeMemberState(group, member, outcomes) {
+  const saved = {merged:"Merged", "sent-back":"Sent back", "needs-rebase":"Needs rebase",
+    "held-with-ancestor":"Held with an ancestor"};
+  const outcome = outcomes?.[member.row_id] ?? member.outcome;
+  if (outcome !== "pending") return ["", saved[outcome] ?? outcome];
+  if (outcomes) return ["pending", "Pending"];
+  if (member.active) return ["active", "In this test"];
+  if (bisectingGroup(group)) return ["pending", "Waits for the next round"];
+  return ["pending", "Pending"];
+}
+
+function renderMergeGroup(row, key, firstRunning, outcomes) {
+  const group = row.merge_group, labels = queueRowLabels(row);
+  const bisect = !outcomes && bisectingGroup(group);
+  const round = `Bisect round ${group.round}`;
+  $("merge-group-title").textContent = `Merge group: ${group.changes} ${group.changes === 1 ? "change" : "changes"}`;
+  $("merge-group-round").hidden = !bisect;
+  $("merge-group-round").textContent = bisect ? `${round}: this test has ${group.active} of ${group.changes} changes.` : "";
+  const name = labels.unit || labels.name;
+  const source = [name, labels.step].filter(Boolean).join(" · ");
+  const place = firstRunning ? ", the first running row" : "";
+  const context = [outcomes ? "The merge group finished." : group.waiting ? "The merge group waits to run."
+    : key.startsWith("wait:land-group:") ? "The merge group starts." : source + place + "."];
+  const rounds = group.rounds ?? [];
+  const firstFailed = rounds[0]?.round === 1 && rounds[0].purpose === "bisect" && rounds[0].result === "failed";
+  if (firstFailed) context.push(`Round 1 tested all ${group.changes} changes and failed.`);
+  const earlier = firstFailed ? rounds.slice(1) : rounds;
+  if (earlier.length) {
+    const results = earlier.map(run => `round ${run.round} ${run.result === "no verdict" ? "had no verdict" : run.result}`);
+    context.push(`Earlier tests: ${results.join(", ")}.`);
+  }
+  $("merge-group-context").textContent = context.join(" ");
+  const hint = "Click a change to open it. Esc goes back to the Builds page.";
+  $("merge-group-hint").textContent = outcomes ? hint : `Opened by the merge icon on the ${name} row (ringed). ${hint}`;
+  const body = $("merge-group-members");
+  const rows = group.members.map(member => {
+    const [state, label] = mergeMemberState(group, member, outcomes);
+    const number = member.item.split("/").at(-1);
+    const item = member.item_url
+      ? `<a href="${esc(member.item_url)}" target="_top" data-merge-item="${esc(member.item_key)}" data-merge-member="${esc(member.row_id ?? member.item_key)}">${esc(number)}</a>`
+      : esc(number || "—");
+    return `<tr><td>${item}</td><td>${esc(member.title)}</td><td data-state="${state}">${esc(label)}</td></tr>`;
+  }).join("");
+  if (rows !== openMergeGroup.rows) {
+    const focusedMember = document.activeElement?.dataset.mergeMember;
+    body.innerHTML = rows;
+    openMergeGroup.rows = rows;
+    if (focusedMember) focusMergeMember(focusedMember);
+  }
+}
+
+function placeMergeGroup(anchor) {
+  const bounds = anchor.getBoundingClientRect();
+  const maxLeft = innerWidth - mergeGroupDialog.offsetWidth - 12;
+  const maxTop = innerHeight - mergeGroupDialog.offsetHeight - 12;
+  mergeGroupDialog.style.left = `${Math.max(12, Math.min(maxLeft, bounds.right - mergeGroupDialog.offsetWidth - 4))}px`;
+  mergeGroupDialog.style.top = `${Math.max(12, Math.min(maxTop, bounds.bottom + 11))}px`;
+  mergeGroupDialog.style.setProperty("--merge-icon-offset", `${bounds.x}px ${bounds.y}px`);
+  mergeGroupDialog.style.setProperty("--merge-icon-size", `${bounds.width}px ${bounds.height}px`);
+}
+
+function refreshMergeGroup() {
+  const group = openMergeGroup;
+  if (!group) return;
+  const button = mergeGroupIconFor(group.id, group.key);
+  if (button) {
+    const tableRow = button.closest("tr"), key = tableRow.dataset.tip;
+    const row = stepRow(key, displayedQueue);
+    if (row?.merge_group) {
+      group.row = row;
+      group.key = key;
+      group.firstRunning = tableRow === tableRow.parentElement.firstElementChild && key.startsWith("row:");
+    }
+  }
+  group.outcomes = displayedQueue.finished_merge_groups?.[group.id] ?? group.outcomes;
+  if (group.row) renderMergeGroup(group.row, group.key, group.firstRunning, group.outcomes);
+  if (button) placeMergeGroup(button);
+  else mergeGroupDialog.style.removeProperty("--merge-icon-size");
+}
+
+function closeMergeGroup() {
+  if (!openMergeGroup) return;
+  const {id, key} = openMergeGroup;
+  openMergeGroup = null;
+  mergeGroupDialog.close();
+  window.studioCard?.release();
+  focusMergeGroupQueue(id, key);
 }
 
 function beginQueueDrag(id, pointer) {
@@ -4091,6 +4282,43 @@ async function sendQueueMove(move, row, revision, request, drop) {
 }
 
 $("queue-action").addEventListener("click", () => queueAction?.run());
+
+const mergeGroupDialog = $("merge-group-dialog");
+$("walk").addEventListener("click", event => {
+  const button = event.target.closest(".merge-group-icon");
+  if (!button || openMergeGroup) return;
+  event.stopPropagation();
+  hideTip();
+  openMergeGroup = {id:button.dataset.mergeGroup, key:button.closest("tr").dataset.tip};
+  window.studioCard?.prepare();
+  // Set the title before the browser moves focus to the dialog.
+  refreshMergeGroup();
+  mergeGroupDialog.showModal();
+  placeMergeGroup(button);
+});
+$("merge-group-close").addEventListener("click", () => closeMergeGroup());
+mergeGroupDialog.addEventListener("cancel", event => {
+  event.preventDefault();
+  closeMergeGroup();
+});
+$("merge-group-members").addEventListener("click", event => {
+  const link = event.target.closest("tr")?.querySelector("[data-merge-item]");
+  if (!link || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  const host = window.studioCard;
+  if (!host) {
+    if (link.contains(event.target)) closeMergeGroup();
+    else link.click();
+    return;
+  }
+  event.preventDefault();
+  const group = openMergeGroup;
+  // Track the queue row while the item card is open.
+  mergeGroupDialog.close();
+  focusMergeGroupQueue(group.id, group.key);
+  host.open(link.dataset.mergeItem, {focus:closeMergeGroup});
+});
+window.addEventListener("resize", () => { if (openMergeGroup) requestAnimationFrame(refreshMergeGroup); });
+window.addEventListener("scroll", () => { if (openMergeGroup) refreshMergeGroup(); }, {passive:true});
 $("walk").addEventListener("pointerdown", event => {
   const button = event.target.closest(".queue-grip");
   if (event.button !== 0 || !button || queueDrag || !beginQueueDrag(button.dataset.moveId, event.pointerId)) return;
@@ -4565,7 +4793,7 @@ function showRunningDisplays() {
 }
 
 function renderWalk(d) {
-  const ordered = d.walk.filter(row => shownInRunningTable(row) && machineMatches(row.machine));
+  const ordered = d.walk.filter(row => (shownInRunningTable(row) || (row.merge_group && row.state !== "done")) && machineMatches(row.machine));
   const scale = d.total;
   const pct = (v) => `${v / scale * 100}%`;
   const tableRows = [];
@@ -4593,13 +4821,15 @@ function renderWalk(d) {
     ? step.split(" ").map(word => word.includes("-") ? `<span class="word">${esc(word)}</span>` : esc(word)).join(" ")
     : esc(step);
   const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", actionName = "", killRef = "",
-                 cpu = "—", look = {}) => {
+                 cpu = "—", look = {}, mergeGroup) => {
     const kept = className.startsWith("held"), waiting = kept || className.startsWith("wait");
     const hint = tip ? ` data-tip="${esc(tip)}" tabindex="0"` : "";
     const kill = (killRef ? ` data-kill-ref="${esc(killRef)}"` : "") +
       (!waiting && typeof pid === "number" ? ' title="Kill is not available for this run yet"' : "");
+    const step = `<span class="cell-text">${stepText(labels.step, waiting)}</span>`;
     tableRows.push(`<tr class="${className}"${hint}><td class="place"${look.stage ?? ""}>${esc(place)}</td><td class="done"${look.done ?? ""}>${esc(done)}</td>` +
-      `<td class="duration"${look.duration ?? ""}>${esc(duration || "—")}</td><th scope="row" class="step"${labels.command && tip ? ` data-tip="call:${esc(tip)}"` : ""}><span class="cell-text">${stepText(labels.step, waiting)}</span></th>` +
+      `<td class="duration"${look.duration ?? ""}>${esc(duration || "—")}</td><th scope="row" class="step"${labels.command && tip ? ` data-tip="call:${esc(tip)}"` : ""}>` +
+      (mergeGroup ? `<div class="merge-step">${step}${mergeGroupButton(mergeGroup)}</div>` : step) + "</th>" +
       target + (waiting ? "" : `<td class="vcpus">${typeof vcpus === "number" ? vcpus : "—"}</td>` +
         `<td class="cpu">${cpu}</td>`) +
       `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td>` +
@@ -4616,7 +4846,7 @@ function renderWalk(d) {
       ? `step ${r.next_step} of ${r.step_count}` : stageText(r);
     cells(stage, labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
       r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
-      cpuShareText(r.cpu_share), runningRowLook(r, d.read_at));
+      cpuShareText(r.cpu_share), runningRowLook(r, d.read_at), r.merge_group);
     const memoryNote = !recorded(r.used) ? unsampledState(r) : "";
     const trialWait = r.trial_wait?.text || "";
     const rowClass = r.kind === "cloud" ? " cloud-work" : trialWait ? " trial-wait" : "";
@@ -4661,12 +4891,12 @@ function renderWalk(d) {
     const target = waitingTargetCell(w.targets?.length ? w.targets : w.machine ? [w.machine] : [],
       w.machine_waits?.length ? `machine:${tip}` : "", w.target_machine_kinds);
     const labels = queueRowLabels(w);
-    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
+    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name, "", "—", {}, w.merge_group);
     const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
-    const candidateReasons = w.candidate_reasons || "";
-    const reason = showReason && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
+    const candidateReasons = w.wait_lines?.join("\n") || w.candidate_reasons || "";
+    const reason = showReason && !w.wait_lines && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason, candidateReasons)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
@@ -4692,7 +4922,7 @@ function renderWalk(d) {
 }
 
 const machineFilterTargets = {
-  linux: new Set(["natedev"]),
+  natedev: new Set(["natedev"]),
   mac: new Set(["mac", "mac-linux"]),
 };
 let machineFilter = "all";
@@ -4703,6 +4933,7 @@ function machineMatches(machine) {
 }
 
 function queueRowMatches(row) {
+  if (machineFilter === "natedev" && /(^| · )natedev: /.test(row.because ?? "")) return false;
   const targets = row.targets?.length ? row.targets : [row.machine];
   return targets.some(machineMatches);
 }
@@ -4875,7 +5106,16 @@ function fitWalkDetails(reading) {
   function textWidths(name) {
     const rows = name === "step" ? "tr:not(.wait)" : "tr";
     const widths = [...table.querySelectorAll(`${rows} > .${name}`)]
-      .map(cell => textWidthWithPadding(cell, cell.textContent));
+      .map(cell => {
+        const step = cell.querySelector(".merge-step");
+        return step ? textWidthWithPadding(cell, step.firstElementChild.textContent)
+          + step.lastElementChild.offsetWidth + parseFloat(getComputedStyle(step).columnGap)
+          : textWidthWithPadding(cell, cell.textContent);
+      });
+    if (name === "step") {
+      widths.push(...[...table.querySelectorAll("tr.wait .merge-step .merge-group-icon")]
+        .map(button => textWidthWithPadding(button.closest(".step"), "") + button.offsetWidth + 8));
+    }
     if (name === "duration") {
       widths.push(textWidthWithPadding(table.querySelector("th.duration"), STEP_TABLE_HEADERS.waiting));
     }
