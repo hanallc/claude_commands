@@ -4884,16 +4884,9 @@ def move_target_sign_in(destination: NamedAccount, now: datetime, *,
         expected = _account_note(destination.label)
         if isinstance(expected, UnreadableAccountNote) and expected.read_failed:
             return MoveTargetNoteReadFailed(expected.problem.partition("\n")[0])
-        if not isinstance(expected, ExpectedAccountLogin):
-            return refusal
-        login = agent_accounts.claude_on_disk(destination.dir).email
-        if login is None or login.casefold() != expected.login.casefold():
-            return refusal
-        identity = agent_accounts.NumberedAccount(destination.label, destination.dir, login)
-    else:
-        identity = account_identity(destination.dir)
-        if not isinstance(identity, agent_accounts.NumberedAccount) or identity.label != destination.label:
-            return refusal
+    identity = account_identity(destination.dir)
+    if not isinstance(identity, agent_accounts.NumberedAccount) or identity.label != destination.label:
+        return refusal
     try:
         login_end = _move_target_login_end(destination.dir)
     except (agent_accounts.ClaudeCredentialsUnavailable, ValueError):

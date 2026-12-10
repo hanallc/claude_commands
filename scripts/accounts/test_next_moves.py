@@ -614,6 +614,24 @@ class NextMovesTests(unittest.TestCase):
                     self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason=reason),))
             self.assertEqual(launch.call_count, 2)
 
+    def test_profile_sign_in_refuses_a_login_that_resolves_to_another_account(self) -> None:
+        login = "fixture@example.invalid"
+        note_file.notes_dir().mkdir()
+        for label in ("claude2", "claude4"):
+            _ = note_file.note_path(label).write_text(f"---\nlogin: {login}\n---\n", encoding="utf-8")
+        directory = accounts.account_dir("claude4")
+        directory.mkdir()
+        _ = agent_accounts.claude_config_file(directory).write_text(
+            json.dumps({"oauthAccount": {"emailAddress": login}}), encoding="utf-8")
+        destination = accounts.NamedAccount("claude4", directory)
+        self.assertEqual(accounts.account_identity(directory), agent_accounts.NumberedAccount("claude2", directory, login))
+        with patch.object(accounts, "_move_target_login_end", return_value=agent_accounts.LoginEndKnown(NOW + timedelta(days=1))) as token:
+            live = accounts.move_target_sign_in(destination, NOW)
+            profile = accounts.move_target_sign_in(destination, NOW, profile_move=True)
+        self.assertIsInstance(live, accounts.MoveRefused)
+        self.assertEqual(profile, live)
+        token.assert_not_called()
+
     def test_remote_profile_edits_go_to_the_queue_host(self) -> None:
         entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), registry_host="registry-fixture")
 

@@ -1401,7 +1401,8 @@ A lack of capacity or a busy staff row leaves the move pending for retry.
 This includes quota loss at the launch check.
 The profile queue uses the account queue's destination checks.
 An account note read error leaves the move pending for retry.
-A Claude profile move checks the selected note again during sign-in validation.
+A Claude profile move checks the selected note again for read errors during sign-in validation.
+Sign-in validation refuses a destination when the login resolves to a different account.
 A lasting destination error, such as a removed account note, ends the move before it starts.
 **Queued profile moves** shows the pending reason or final refusal. **Cancel move** is available before the controller accepts the request.
 The queue saves the last nonempty line from a failed pass.
