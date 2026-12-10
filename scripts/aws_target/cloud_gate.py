@@ -2177,6 +2177,7 @@ class GateWorker:
                     with self._cli_timing.step('launch_switch'):
                         permission = self.launch_switch(request)
                     if isinstance(permission, CloudDeclined):
+                        stack.close()
                         self.settle_unlaunched(folder, request, owner)
                         return permission
                     uploads = [(gate_source.object_key(request), gate_source.archive_path(folder, request))]
