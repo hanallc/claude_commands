@@ -1154,6 +1154,9 @@ print("placement image", flush=True)
             (("--mac-only",), placement.TemporaryExclusion("off"), 2),
             (("--mac-only",), placement.FixedExclusion("repo"), 2),
             (("--mac-only",), placement.FixedExclusion("linux_only"), 2),
+            # List 2602: the step fact "needs macOS" places like --mac-only, with no machine name.
+            (("--needs", "macos"), placement.TemporaryExclusion("busy"), 78),
+            (("--needs", "macos"), placement.FixedExclusion("repo"), 2),
             (("--target", "mac"), placement.TemporaryExclusion("busy"), 78),
             (("--target", "mac"), placement.TemporaryExclusion("blocked"), 78),
             (("--target", "mac"), placement.TemporaryExclusion("unreachable"), 78),
@@ -1293,7 +1296,7 @@ print("placement image", flush=True)
                     offload.report_placement_result(controller, runner, result)
                     self.assertEqual([type(reply) for reply in replies], [wire.PlacementWait, wire.Assignment])
                     self.assertEqual(client.main(arguments), 0)
-                    self.assertEqual(replies[-1], wire.Assignment(assignment))
+                    self.assertEqual(replies[-1], wire.Assignment(assignment, item=records.MISSING_ITEM))
 
                     # The next report can finish after the start operation ends. The kept claim remains.
                     controller.pending = offload.SettledDispatchOperations()
