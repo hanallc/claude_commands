@@ -1805,6 +1805,7 @@ class LedgerTests(CostFixture):
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
         staging = self.root / 'staging'
+
         def change_bill_revision(directory: Path) -> None:
             sync_folder(directory)
             if directory == staging:
@@ -1816,6 +1817,46 @@ class LedgerTests(CostFixture):
                 self.book.stage_gate_start(staging, self.settings, self.start + 1)
         self.assertFalse((staging / self.book.path.name).exists())
         self.assertEqual(self.book.path.read_bytes(), previous)
+
+    def test_staged_close_retries_after_the_history_write_and_reprices_with_the_new_bill(self) -> None:
+        midnight = self.start + 86400
+        now = midnight + 120
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        open_row = ledger.GateReservation('open', midnight - 3600, midnight + 600, Decimal('.25'), Decimal(0),
+            ledger.GateRunning('i-fixture'), instance_type='m7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(open_row)
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, now)
+        path = staging / self.book.path.name
+        previous = path.read_bytes()
+        outcome = ledger.GateTerminated(midnight, 'i-fixture')
+        with mock.patch.object(ledger, 'write_text_atomic', side_effect=OSError('fixture interrupted the close')):
+            with self.assertRaisesRegex(OSError, 'interrupted the close'):
+                self.book.close_staged_gate(staging, self.settings, open_row.attempt, outcome, now)
+        self.assertEqual(path.read_bytes(), previous)
+
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', now, self.start, midnight,
+            Decimal(10), Decimal(0), Decimal(0), (
+                ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', Decimal(10), Decimal(1)),)))
+        self.book.close_staged_gate(staging, self.settings, open_row.attempt, outcome, now)
+        saved = path.read_bytes()
+        self.book.close_staged_gate(staging, self.settings, open_row.attempt, outcome, now)
+        self.assertEqual(path.read_bytes(), saved)
+        final = ledger.mapping(cast(object, json.loads(saved)))
+        self.assertEqual(final['revision'], 1)
+        self.assertEqual(ledger.rows(final, 'gate_reservations'), ())
+        with closing(sqlite3.connect(staging / 'cost-ledger-history.sqlite')) as db:
+            with closing(db.execute('SELECT booking_number, usage_end, outcome FROM bookings')) as result:
+                self.assertEqual(result.fetchall(), [(1, midnight, 'terminated')])
+
+        self.book.resolve_gate(open_row.attempt, outcome)
+        reference = self.root / 'reference'
+        self.book.stage_gate_start(reference, self.settings, now)
+        expected = ledger.mapping(cast(object, json.loads((reference / path.name).read_text())))
+        self.assertEqual(final['spending_totals'], expected['spending_totals'])
 
     def test_price_refresh_uses_the_configured_interval_across_restart(self) -> None:
         calls: list[int] = []
