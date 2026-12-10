@@ -14,8 +14,20 @@ from unittest.mock import patch
 from scripts.lib import build_folders
 from scripts.lib.socket_test_support import (
     PARENT, ShortSocketDirectory, ShortUnixSocket, browser_socket_environment, short_socket_directory, socket_address,
+    socket_parent,
 )
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
+
+
+def leave_browser_folder(system_root: Path) -> Path:
+    allocate = (
+        "import os, sys\nfrom pathlib import Path\n"
+        "from scripts.lib.socket_test_support import ShortSocketDirectory\n"
+        "folder = ShortSocketDirectory('browser-', system_root=Path(sys.argv[1]))\n"
+        "print(folder.name, flush=True)\nos._exit(0)\n"
+    )
+    return Path(subprocess.run([sys.executable, "-c", allocate, str(system_root)], check=True, capture_output=True,
+                               text=True, cwd=Path(__file__).resolve().parents[2]).stdout.strip())
 
 
 class ShortSocketDirectoryTests(unittest.TestCase):
@@ -123,23 +135,29 @@ class ShortSocketDirectoryTests(unittest.TestCase):
             config = fixture / "config"
             _ = config_environment(config)
             _ = write_config_fixture(config / "build_folders.conf", f"roots.system={fixture}\n")
-            allocate = (
-                "import os, sys\nfrom pathlib import Path\n"
-                "from scripts.lib.socket_test_support import ShortSocketDirectory\n"
-                "folder = ShortSocketDirectory('browser-', system_root=Path(sys.argv[1]))\n"
-                "print(folder.name, flush=True)\nos._exit(0)\n"
-            )
             with (patch.dict(os.environ, {"CONF_DIR": str(config), "TMPDIR": str(fixture)}),
                   patch.object(tempfile, "tempdir", None)):
-                left = Path(subprocess.run([sys.executable, "-c", allocate, str(system)], check=True,
-                                           capture_output=True, text=True,
-                                           cwd=Path(__file__).resolve().parents[2]).stdout.strip())
+                left = leave_browser_folder(system)
                 self.assertTrue(left.is_dir())
                 with ShortSocketDirectory("browser-", system_root=system) as held:
                     self.assertEqual(Path(held).parent, system / PARENT)
                     self.assertFalse(left.exists())
                     self.assertFalse(left.with_name(left.name + ".lease.json").exists())
                     self.assertTrue(Path(held).is_dir())
+
+    def test_socket_sweep_does_not_follow_a_parent_symlink(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            root = Path(directory)
+            system = root / "system"
+            other = root / "other"
+            system.mkdir()
+            other.mkdir()
+            left = leave_browser_folder(other)
+            self.assertTrue(left.is_dir())
+            (system / PARENT).symlink_to(left.parent, target_is_directory=True)
+            _ = socket_parent(system)
+            self.assertTrue(left.is_dir())
+            self.assertTrue(left.with_name(left.name + ".lease.json").is_file())
 
     def test_one_process_sweeps_a_parent_once(self) -> None:
         with tempfile.TemporaryDirectory(dir="/tmp") as directory:
@@ -152,7 +170,7 @@ class ShortSocketDirectoryTests(unittest.TestCase):
                 for _ in range(3):
                     with short_socket_directory():
                         pass
-            sweep.assert_called_once_with(root / PARENT, wait=False, root=root / PARENT)
+            sweep.assert_called_once_with(root / PARENT, wait=False, root=root)
 
 
 if __name__ == "__main__":

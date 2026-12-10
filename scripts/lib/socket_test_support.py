@@ -66,7 +66,7 @@ def socket_parent(system_root: Path | None = None) -> Path:
     parent.mkdir(mode=0o700, exist_ok=True)
     if parent not in _swept:
         _swept.add(parent)
-        build_folders.sweep_temporary_build_folders(parent, wait=False, root=parent)
+        build_folders.sweep_temporary_build_folders(parent, wait=False, root=system_root)
     return parent
 
 

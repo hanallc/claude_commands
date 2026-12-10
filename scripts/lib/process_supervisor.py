@@ -222,16 +222,20 @@ class ManagedProcess[Output: (str, bytes)]:
         if self._closed or os.getpid() != self._owner.owner:
             return
         self._owner.close()
-        # Keep the status pipe open if this wait is interrupted.
-        status = self._guardian.wait(timeout=CLEANUP_SECONDS)
+        interrupted = False
         try:
+            status = self._guardian.wait(timeout=CLEANUP_SECONDS)
             if status:
                 raise ChildProcessError(f"The guardian exited with status {status}.")
             _ = self.wait(0)
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
         finally:
-            self._closed = True
-            os.close(self._status.descriptor)
-            _close_streams(self._guardian)
+            if not interrupted:
+                self._closed = True
+                os.close(self._status.descriptor)
+                _close_streams(self._guardian)
 
 
 def _exited(_timeout: float) -> None:
