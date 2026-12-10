@@ -1110,8 +1110,9 @@ The card uses the regional snapshot's `requested_types` list to classify missing
 A requested type with no offer in a current regional snapshot shows `Not sold here`.
 If the current regional snapshot has no request record for a type, the card says `price not read yet`.
 The user approved the combined table on 2026-11-18.
-1. The sticky filter area shows Geography, Regions, Show, Types, Rows, and Runs in that order.
-   Geography shows one chip per configured geography. Regions includes the `all` and `none` chips.
+1. The first row of the sticky filter area shows Geography, Regions, and Types.
+   The second row shows Show, Rows, and Runs.
+   Geography shows one chip per configured geography.
    Show starts with Spot price, Cost per gate, and Quota on.
    Each Show chip toggles its columns.
    Types selects Standard or GPU, with Standard on the first view.
@@ -1169,10 +1170,15 @@ When the filters hide every price row, the table names the filters.
 It names Runs only when the price table has run-cost columns.
 **Show all items** restores all regions and the default Show, Types and Runs choices.
 It focuses the first geography chip.
-1. A chip for each region toggles it. `All` shows every region again.
-   The chips show the groups `us`, `eu`, `ap`, `ca` and `sa` in that order, each A to Z; a region outside them comes last.
-   `aws_page.region_filter_key` sets the order; the user asked for it on 2026-11-15 through sdlc and builds.
-   `None` at the end clears every region, so one click then shows only that region; the user asked for it on 2026-11-15 through builds.
+1. The Regions button shows the selection count and opens a popup with a chip for each region.
+   Each chip toggles its region.
+   Use Escape or click outside to close the popup.
+   The popup also closes when focus leaves the button and popup.
+   In a short window, scroll the chips to reach more regions.
+   The footer shows the selection count.
+   **All** selects every region. **None** clears the selection.
+   `aws_page.region_filter_key` sorts the chips by group in the order `us`, `eu`, `ap`, `ca`, and `sa`.
+   It sorts each group from A to Z and puts other groups last.
    With no region chosen, the empty price table names Regions when the snapshot has price rows.
    Other tables with rows can still say `No region chosen.`
    A reload with no region saved shows every region.
@@ -1256,6 +1262,15 @@ Failed or slow regions retain their hourly rows.
 The live read never writes `spot-prices.json`.
 `launch.json` saves `spot_price_reads`, with `region`, `seconds`, and `used` for each regional call.
 Launch and refusal rows copy this evidence into `cloud-gate-launches.jsonl`.
+Every fallback row includes `spot_price_reads` and `dropped_offers`.
+An empty list means the worker supplied no evidence for that field.
+Each dropped offer has one entry with its region, type, zone, and reason.
+The reason can come from the offer ranking, the launch deadline, or an EC2 refusal.
+A ranking entry records an active zone refusal cooldown when it applies.
+The worker saves offer refusals with the next offer index in `launch.json`.
+On restart, the worker skips saved offer records that lack a valid reason.
+The worker ignores invalid Spot price evidence when it resumes a box.
+A fallback records the offer in `launch_unknown` if an inconclusive EC2 reply prevents a retry before the deadline.
 Every launch, refusal, fallback, and finish row in this file includes `gate_job`.
 It uses the queue's tagged `StepJob` record with `step`, `unit`, `branch`, and `modules`.
 When the job is unknown, the field contains `{"kind":"GateJobNotRecorded"}`.
@@ -1266,14 +1281,30 @@ An attempt uses `GateJobNotRecorded` if its saved job is missing or unreadable.
 A resumed launch checks live offers before it sends a new request.
 An uncertain earlier send uses the saved token to find the instance.
 Placement skips a type and region when the median box time, including boot, exceeds `max_gate_minutes=20`.
+For the gate mode, the median uses `test-all` and `test-nightly` only. The affected mode uses `test-affected`.
+Rows without a recorded step supply no placement time evidence.
 The user, 2026-11-14: a slow type costs more gate time than its lower price saves.
 The median uses the type's runs in that region, or its runs in all regions when the region has none.
-Placement can try a type without run history.A box that expires without a final result writes an `expired` launch history row.
-Placement skips a type, region, and mode if its latest outcome in the history window is an expiry.
+Placement can try a type without run history.
+The live offer policy ranks eligible offers by price within the cap.
+A box that expires without a final result writes an `expired` launch history row.
+Placement skips a type and region if the latest outcome for the sampled step is an expiry.
 A later finish restores eligibility when the median box time meets the limit.
 Pricing and reports use measured box times from launch to finish or expiry.
 The run window includes a finish or expiry even when its launch is before the window.
-The break-even report and the run table use the same run history for each page.
+The Spend card lists finished runs by size for the last `run_cost_days` days.
+The table shows Test all, Test affected, Test named, and Total. Test all includes nightly runs.
+Each group shows its count, median box time, and the cost of that time at the cheapest deployed Spot price.
+The cell tooltips show the totals for the window. The Test all indicator turns green at `min_runs_per_instance_type`.
+The Machine sizes table marks the first choice for the next gate with **gate now**.
+The publisher applies the gate placement rules to saved Spot prices.
+The gate uses fresh Spot prices when it launches.
+The mark is absent when the gate is disabled or the saved prices give no eligible offer.
+Runs without a recorded step supply no table data.
+Gate price estimates, the break-even report, and placement use the same full-run box times.
+Only `test-all` and `test-nightly` supply those times. The Both scope adds the targeted run times.
+Named runs and runs without a recorded step supply no full-run box time.
+The gate run table uses those same times for its median and count.
 The billed run list keeps only finished runs.
 The worker excludes regions with a recent quota refusal or insufficient quota room.
 The quota check adds the new box to known live gate vCPUs.
@@ -1329,7 +1360,7 @@ After the first run in a region, its own median box time replaces the borrowed t
 `gate_wait_usd_per_minute=0` disables the wait cost until the delay trial and builds review set it.
 It also includes the expected refusals: refused requests per launch for the type and region, times the median wait of one refusal, times `gate_wait_usd_per_minute`.
 Refusals count the zone and quota codes below over the last `run_cost_days` days; `UnauthorizedOperation` does not count.
-Expected box time is the median measured box time for the type, region, and mode over the last `run_cost_days` days.
+Expected box time is the median measured box time for the type, region, and selected runs over the last `run_cost_days` days.
 A region without its own runs uses the type's runs in all regions.
 A type without runs uses the runs of the types with its vCPU count, so m7a.8xlarge uses the c7a.8xlarge runs.
 The user, 2026-11-16: "it should be entirley based on who has the lowest price per run".

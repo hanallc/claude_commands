@@ -168,12 +168,33 @@ class LateBillData(TypedDict):
 NO_LATE_BILL: LateBillData = {'summary': '', 'rows': []}
 
 
+class MachineSizeRunGroup(TypedDict):
+    runs: int
+    time: str
+    cost: str
+    total_time: str
+    total_cost: str
+
+
+class MachineSizeRow(TypedDict):
+    size: str
+    next_gate: bool
+    groups: list[MachineSizeRunGroup]
+
+
+class MachineSizesData(TypedDict):
+    days: int
+    minimum: int
+    rows: list[MachineSizeRow]
+
+
 class SpendData(TypedDict):
     # Empty when the spend is available.
     unavailable: str
     # Today, yesterday and the month to date, in that order.
     tiles: list[SpendTile]
     forecast: str
+    machine_sizes: NotRequired[MachineSizesData]
 
 
 class NormalLaunchRefusal(StrEnum):
@@ -558,8 +579,8 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     limit = aws_spend.highest_daily_limit(limit_changes, spend.daily_limit, day) if past else spend.daily_limit
     of_limit = f'{source} the ${limit:.2f} daily limit' + (' (the highest limit that day)' if past else '')
     outside = found.outside_daily_limit
-    runs = (f'{found.runs} gate runs.' if not outside.runs
-            else f'{found.runs - outside.runs} gate runs inside the limit, {outside.runs} outside.')
+    runs = (f'{found.runs} runs.' if not outside.runs
+            else f'{found.runs - outside.runs} runs inside the limit, {outside.runs} outside.')
     unrounded = aws_spend.day_card(found, bill_so_far=past)
     card = unrounded.rounded()
     tile = card_tile(label, card, f'UTC {day}, {of_limit}. {runs}', outside.words)
@@ -957,6 +978,65 @@ def waiting_quota_requests(directory: Path, *, configured_regions: Set[str]) -> 
             + '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div></section>')
 
 
+def machine_size_group(seconds: list[Decimal], price: Decimal | run_cost.NoPricedGateVariant) -> MachineSizeRunGroup:
+    total = sum(seconds, Decimal(0))
+    middle = median(seconds) if seconds else Decimal(0)
+    minutes, secs = divmod(round(middle), 60)
+    return {
+        'runs': len(seconds),
+        'time': f'{minutes}m {secs:02d}s' if seconds else '—',
+        'cost': f'${price * middle / 3600:.4f}' if seconds and isinstance(price, Decimal) else '—',
+        'total_time': f'{total / 3600:.1f} h' if total >= 3600 else f'{round(total / 60)} min',
+        'total_cost': f'${price * total / 3600:.2f}' if isinstance(price, Decimal) else '—',
+    }
+
+
+def next_gate_size(directory: Path, inputs: run_cost.GatePricingInputs, now: int,
+                   values: conf.ConfigRead, policy: conf.ConfigRead) -> str | None:
+    """Use saved prices to estimate the first offer for the next gate."""
+    if not inputs.prices:
+        return None
+    timing = run_cost.read_gate_timing(inputs.journal, now, policy)
+    eligibility = run_cost.gate_variant_eligibility(inputs.deployed, timing.evidence, 'gate',
+                                                   max_gate_minutes=values.whole('max_gate_minutes'))
+    placement = run_cost.read_placement_run_history(inputs.journal, now, values, policy, policy.text('region'))
+    try:
+        snapshot = ledger.CostLedger(directory).read_snapshot()
+    except ledger.LedgerUnavailable:
+        snapshot = ledger.LedgerEvidence()
+    quotas = cloud_gate.gate_quota_capacity(directory, snapshot, now, max_age=policy.whole('price_max_age_seconds'),
+                                          pause_seconds=values.whole('capacity_pause.maximum_seconds'))
+    ranked = cloud_gate.rank_live_gate_offers(inputs.deployed, inputs.prices, aws_config.gate_spot_policy(values),
+                                             eligibility, placement, quotas, values)
+    return ranked[0].instance_type if ranked else None
+
+
+def machine_sizes_data(journal: ledger.GateLaunchHistory, prices: Mapping[run_cost.GateLaunchVariant, Decimal],
+                       now: int, values: conf.ConfigRead, policy: conf.ConfigRead,
+                       next_size: str | None) -> MachineSizesData:
+    """Summarize finished runs across regions at the cheapest deployed Spot price for each size."""
+    days = policy.whole('run_cost_days')
+    start = now - days * 86400
+    sizes = sorted(aws_config.default_gate_types(values), key=lambda size: (ledger.gate_vcpus(size), size))
+    step_order = ('test-all', 'test-affected', 'test-modules')
+    by_size: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
+    for run in run_cost.recorded_gate_outcomes(journal, start, now, policy.text('region')):
+        if run.finished and isinstance(run.box_s, Decimal):
+            by_size[run.instance_type, run.step].append(run.box_s)
+    cheapest: dict[str, Decimal] = {}
+    for variant, price in prices.items():
+        size = variant.instance_type
+        cheapest[size] = min(cheapest.get(size, price), price)
+    rows: list[MachineSizeRow] = []
+    for size in sizes:
+        groups = [by_size[size, step] for step in step_order]
+        price = cheapest[size] if size in cheapest else run_cost.NoPricedGateVariant()
+        rows.append({'size': size, 'next_gate': size == next_size,
+                     'groups': [machine_size_group(records, price)
+                                for records in (*groups, [at for group in groups for at in group])]})
+    return {'days': days, 'minimum': values.whole('min_runs_per_instance_type'), 'rows': rows}
+
+
 def _image_record(path: Path) -> dict[str, object]:
     try:
         return remote.read_record(path)
@@ -1224,6 +1304,11 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     region_list = tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
     configured_regions = frozenset(region_list)
     gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, gate_configuration, configuration)
+    gate_switch = aws_config.cloud_gate_launch_switch()
+    next_size = (next_gate_size(directory, gate_pricing, now, gate_configuration, configuration)
+                 if isinstance(gate_switch, aws_config.AwsOn) else None)
+    spend['machine_sizes'] = machine_sizes_data(gate_pricing.journal, gate_pricing.prices,
+                                               now, gate_configuration, configuration, next_size)
     tables = spot_table.spot_tables(directory, now, gate_configuration, configured_regions=region_list,
                                    settings_path=settings_path, gate_pricing=gate_pricing)
     try:
@@ -1232,9 +1317,9 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
         print(f'aws_page: saved quota request amounts unavailable: {error}', file=sys.stderr)
         saved_amounts = None
     data = page_data(tables, spend, now, placement, configured_regions=configured_regions,
-                     launch_records=gate_pricing.launch_records,
+                     launch_records=gate_pricing.journal.records,
                      limit_notes=limit_notes, late_bill=late_bill_data(watched),
-                     gate_switch=aws_config.cloud_gate_launch_switch(),
+                     gate_switch=gate_switch,
                      saved_amounts=saved_amounts)
     if image_api is not None:
         data['image_storage'] = image_storage(directory, now, region_list, configuration, image_api, force=force_image_read)

@@ -565,7 +565,8 @@ region_transfer_usd={"us-west-1":0.00015}
         home, other = self.regions
         events: list[dict[str, object]] = []
         for attempt, size, region, box_s in (('fast', fast, home, 360), ('slow', slow, home, 720)):
-            row: dict[str, object] = {'attempt': attempt, 'instance_type': size, 'mode': 'gate', 'region': region}
+            row: dict[str, object] = {'attempt': attempt, 'instance_type': size, 'mode': 'gate', 'region': region,
+                                      'gate_job': {'step': 'test-all'}}
             events.extend(({**row, 'time': self.clock.now - 3600 - box_s, 'result': 'launched'},
                            {**row, 'time': self.clock.now - 3600, 'result': 'finished', 'gate_s': box_s - 60}))
         events.append({'attempt': 'fast', 'instance_type': fast, 'mode': 'gate', 'region': home, 'result': 'refused',
@@ -612,10 +613,17 @@ region_transfer_usd={"us-west-1":0.00015}
         book.record_inventory(ledger.ResourceInventory(now - 900,
             (ledger.PricedResource('fixture-fixed', Decimal(0)),), 'fixture'))
         gate_job = {'kind': 'StepJob', 'step': 'test-all', 'unit': '', 'branch': '', 'modules': 0}
-        job_fields: tuple[dict[str, object], ...] = ({}, {'gate_job': gate_job},
-            {'gate_job': {'kind': 'GateJobNotRecorded'}}, {'gate_job': {'kind': 'FutureGateJob'}},
-            {'gate_job': {**gate_job, 'modules': []}})
-        for job_field in job_fields:
+        # List 1254 excludes rows without a recorded step from full-run timing evidence.
+        no_measurement = [region, '—', '0']
+        measured = [region, '6.0', '1']
+        cases: tuple[tuple[dict[str, object], list[str]], ...] = (
+            ({}, no_measurement),
+            ({'gate_job': gate_job}, measured),
+            ({'gate_job': {'kind': 'GateJobNotRecorded'}}, no_measurement),
+            ({'gate_job': {'kind': 'FutureGateJob'}}, no_measurement),
+            ({'gate_job': {**gate_job, 'modules': []}}, measured),
+        )
+        for job_field, expected in cases:
             with self.subTest(job_field=job_field):
                 rows = ({**launched, **job_field}, {**finished, **job_field})
                 _ = book.launch_history_path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
@@ -631,7 +639,7 @@ region_transfer_usd={"us-west-1":0.00015}
                 payload = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
                 data = cast(aws_page.PageData, json.loads(payload.split('</script>', 1)[0]))
                 table = next(table for table in data['runs'][0]['tables'] if table.get('title') == size)
-                self.assertEqual(table['rows'][0][:3], [region, '6.0', '1'])
+                self.assertEqual(table['rows'][0][:3], expected)
 
     def test_paid_run_cell_counts_the_runs_whose_bill_is_still_due(self) -> None:
         self.assertEqual(self.snapshot(), 0)
@@ -668,6 +676,8 @@ region_transfer_usd={"us-west-1":0.00015}
         events: list[dict[str, object]] = []
         for attempt, mode, box_s in (('gate', 'gate', 360), ('targeted', 'test-affected', 120)):
             row: dict[str, object] = {'attempt': attempt, 'instance_type': size, 'mode': mode, 'region': home}
+            if mode == 'gate':
+                row['gate_job'] = {'step': 'test-all'}
             events.extend(({**row, 'time': self.clock.now - 3600 - box_s, 'result': 'launched'},
                            {**row, 'time': self.clock.now - 3600, 'result': 'finished', 'gate_s': box_s - 60}))
         refusal: dict[str, object] = {'instance_type': size, 'region': home, 'result': 'refused',
@@ -795,9 +805,9 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertEqual(data['unavailable'], '')
         self.assertEqual([(tile['label'], tile['usd']) for tile in data['tiles']],
                          [('Today', '$2.00'), ('Yesterday', '$4.00'), ('Month to date', '$8.00')])
-        self.assertEqual(data['tiles'][0]['note'], 'UTC 2026-01-15, estimate of the $35.00 daily limit. 5 gate runs.')
+        self.assertEqual(data['tiles'][0]['note'], 'UTC 2026-01-15, estimate of the $35.00 daily limit. 5 runs.')
         self.assertEqual(data['tiles'][1]['note'], 'UTC 2026-01-14, AWS bill so far (it can still change), of the $35.00'
-                         + ' daily limit (the highest limit that day). 7 gate runs.')
+                         + ' daily limit (the highest limit that day). 7 runs.')
         self.assertEqual(data['tiles'][2]['note'], 'UTC 2026-01, of the $400.00 monthly limit. The monthly limit counts both amounts.')
         # The page and the buildlog report share one month calculation.
         self.assertEqual(data['forecast'], 'Month forecast: $57.00 at $3.00 a day, the average of the last 2 days with a bill. '
@@ -833,6 +843,8 @@ region_transfer_usd={"us-west-1":0.00015}
         # The ledger contains a short targeted run of a type outside the deployment.
         for attempt, kind, mode, box_s in (('a', self.standard[0], 'gate', 360), ('b', size, 'test-affected', 60)):
             row: dict[str, object] = {'attempt': attempt, 'instance_type': kind, 'mode': mode, 'region': home}
+            if mode == 'gate':
+                row['gate_job'] = {'step': 'test-all'}
             events.extend(({**row, 'time': self.clock.now - 3600 - box_s, 'result': 'launched'},
                            {**row, 'time': self.clock.now - 3600, 'result': 'finished', 'gate_s': box_s - 60}))
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in events))

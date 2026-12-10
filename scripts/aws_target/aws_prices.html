@@ -93,19 +93,45 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .filter button[aria-pressed="true"] { background: var(--accent); color: #fff; }
 .filter button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* The filter stays below the frozen top. */
-.regions { position: sticky; top: var(--page-top-height, 0px); z-index: 3; display: grid; grid-template-columns: max-content minmax(0, 1fr);
-  align-items: baseline; gap: 6px 8px; background: var(--bg); padding: 8px 0 12px; margin: 0 0 4px; border-bottom: 1px solid var(--line); }
+.regions { position: sticky; top: var(--page-top-height, 0px); z-index: 3; display: flex; flex-direction: column;
+  gap: 8px; background: var(--bg); padding: 8px 0 12px; margin: 0 0 4px; border-bottom: 1px solid var(--line); }
 .regions ~ section[id], .regions ~ section [id] { scroll-margin-top: var(--region-filter-height, 0px); }
 .regions, #prices-quotas { margin-inline: min(0px, calc((1124px - 100cqw) / 2)); }
-.regions-label { color: var(--ink-2); font-size: 0.86rem; font-weight: 600; }
-/* The Regions row fits All, the 11 regions and None at a 1920 px window. */
+.filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 22px; }
+.filter-group { display: flex; align-items: center; gap: 8px; }
+.filter-group:has(> .regions-label[hidden]) { display: none; }
+.regions-label { color: var(--ink-2); font-size: 0.86rem; font-weight: 600; white-space: nowrap; }
+.region-picker { position: relative; }
+.region-toggle { font: inherit; font-size: 0.84rem; color: var(--ink); background: var(--card);
+  border: 1px solid var(--accent); border-radius: 999px; padding: 3px 12px; cursor: pointer; white-space: nowrap; }
+.region-caret { color: var(--ink-2); margin-inline-start: 6px; }
+.region-popup { --region-popup-gap: 6px; position: absolute; inset-block-start: calc(100% + var(--region-popup-gap));
+  inset-inline-start: 0; z-index: 4; display: flex; flex-direction: column; gap: 10px; width: max-content;
+  max-block-size: calc(var(--region-popup-room, 100dvh) - var(--region-popup-gap)); padding: 12px 14px;
+  background: var(--card); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 30px rgb(0 0 0 / 0.45); }
+.region-popup.above { inset-block-start: auto; inset-block-end: calc(100% + var(--region-popup-gap)); }
+.region-popup[hidden] { display: none; }
+.region-popup h3 { flex: none; margin: 0; font-size: 0.78rem; font-weight: 600; color: var(--ink-2); }
+.region-footer { flex: none; display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--line);
+  padding-top: 8px; font-size: 0.8rem; color: var(--ink-2); }
+.region-footer button { font: inherit; color: var(--accent); background: none; border: 0; padding: 0 4px; cursor: pointer; }
+.region-toggle:focus-visible, .region-footer button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.region-popup .chips { display: grid; grid-template-columns: repeat(4, max-content); gap: 5px;
+  min-block-size: 0; overflow-y: auto; padding: 3px; margin: -3px; scroll-padding: 3px; }
+@media (max-width: 920px) {
+  .filter-row { position: relative; }
+  .region-picker { position: static; }
+  .region-popup { max-width: 100%; }
+}
+@media (max-width: 510px) { .region-popup .chips { grid-template-columns: repeat(2, max-content); } }
 .chips button { font: inherit; font-size: 0.84rem; color: var(--ink-2); background: var(--card); border: 1px solid var(--line);
   border-radius: 999px; padding: 3px 5px; cursor: pointer; }
 .chips button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
 /* A geography with some of its regions chosen. */
 .chips button[aria-pressed="mixed"] { background: color-mix(in srgb, var(--accent) 22%, var(--card)); border-color: var(--accent); color: var(--ink); }
 .chips button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.region-popup .chips button:focus-visible { outline-color: var(--ink); outline-offset: 1px; }
 .chips .all { font-weight: 600; }
 /* Stack the tiles when the amount labels need more room. */
 .tiles { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1.25fr) minmax(0, .75fr);
@@ -138,6 +164,18 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .spend-chart-forecast { color: var(--ink-2); font-size: 0.82rem; font-weight: 600; margin-bottom: 2px; }
 .spend-chart-forecast.over { color: var(--warning); }
 #spend .note { margin-top: 12px; }
+#machine-sizes h3 { margin: 14px 0 6px; font-size: 1rem; }
+#machine-sizes table { margin-top: 0; }
+#machine-sizes th, #machine-sizes td { padding: 5px 8px; white-space: nowrap; }
+#machine-sizes tbody th { color: var(--ink); font-weight: 400; }
+#machine-sizes thead tr:first-child th { border-bottom: 0; text-align: center; color: var(--ink); }
+#machine-sizes .run-group { border-inline-start: 1px solid var(--line); }
+#machine-sizes .run-group:first-child { position: static; box-shadow: none; }
+#machine-sizes .evidence { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+  margin-inline-start: 6px; vertical-align: middle; background: #e0453a; }
+#machine-sizes .evidence.enough { background: #1baf7a; }
+#machine-sizes .latest { margin-inline-start: 6px; padding: 1px 7px; border-radius: 999px;
+  background: var(--accent); color: #fff; font-size: 0.75rem; font-weight: 700; }
 #quota-help, #hours details { margin-top: 10px; font-size: 0.86rem; }
 #quota-help summary, #hours summary { font-weight: 600; cursor: pointer; }
 #late-bill summary { cursor: pointer; margin-top: 6px; }
@@ -172,6 +210,7 @@ __PAGE_TITLE__
   <div class="tiles" id="spend-tiles"></div>
   <p class="note" id="spend-note"></p>
   <div id="limit-notes"></div>
+  <section id="machine-sizes" aria-labelledby="machine-sizes-title" hidden></section>
 </section>
 <section class="card" id="image-storage" aria-labelledby="image-storage-heading" hidden>
   <div class="card-head">
@@ -199,18 +238,45 @@ __PAGE_TITLE__
   </div>
 </section>
 <nav class="regions" data-page-top-offset aria-label="AWS table filters">
-  <span class="regions-label" id="geographies-label">Geography</span>
-  <div class="chips" role="group" aria-labelledby="geographies-label" id="geographies"></div>
-  <span class="regions-label" id="regions-label">Regions</span>
-  <div class="chips" role="group" aria-labelledby="regions-label" id="regions"></div>
-  <span class="regions-label" id="show-label">Show</span>
-  <div class="chips" role="group" aria-labelledby="show-label" id="show"></div>
-  <span class="regions-label" id="types-label">Types</span>
-  <div class="chips" role="group" aria-labelledby="types-label" id="types"></div>
-  <span class="regions-label" id="offers-label">Rows</span>
-  <div class="chips" role="group" aria-labelledby="offers-label" id="offers"></div>
-  <span class="regions-label" id="runs-label">Runs</span>
-  <div class="chips" role="group" aria-labelledby="runs-label" id="runs-chips"></div>
+  <div class="filter-row">
+    <div class="filter-group">
+      <span class="regions-label" id="geographies-label">Geography</span>
+      <div class="chips" role="group" aria-labelledby="geographies-label" id="geographies"></div>
+    </div>
+    <div class="filter-group">
+      <span class="regions-label" id="regions-label">Regions</span>
+      <div class="region-picker" id="region-picker">
+        <button class="region-toggle" id="region-toggle" type="button" aria-controls="regions" aria-expanded="false"
+                aria-labelledby="regions-label region-summary"><span id="region-summary"></span><span class="region-caret" aria-hidden="true">▾</span></button>
+        <div class="region-popup" id="regions" role="group" aria-labelledby="regions-heading" tabindex="-1" hidden>
+          <h3 id="regions-heading">Regions</h3>
+          <div class="chips" id="region-chips"></div>
+          <div class="region-footer">
+            <span id="region-count"></span>
+            <span id="region-actions"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="filter-group">
+      <span class="regions-label" id="types-label">Types</span>
+      <div class="chips" role="group" aria-labelledby="types-label" id="types"></div>
+    </div>
+  </div>
+  <div class="filter-row">
+    <div class="filter-group">
+      <span class="regions-label" id="show-label">Show</span>
+      <div class="chips" role="group" aria-labelledby="show-label" id="show"></div>
+    </div>
+    <div class="filter-group">
+      <span class="regions-label" id="offers-label">Rows</span>
+      <div class="chips" role="group" aria-labelledby="offers-label" id="offers"></div>
+    </div>
+    <div class="filter-group">
+      <span class="regions-label" id="runs-label">Runs</span>
+      <div class="chips" role="group" aria-labelledby="runs-label" id="runs-chips"></div>
+    </div>
+  </div>
 </nav>
 <script>
 (() => {
@@ -575,7 +641,66 @@ function drawSpend() {
   note.hidden = !note.textContent;
   const limits = (data.limit_notes ?? []).map(note => element("p", note, "note"));
   document.getElementById("limit-notes").replaceChildren(...limits);
+  drawMachineSizes();
   drawLateBill();
+}
+
+function drawMachineSizes() {
+  const section = document.getElementById("machine-sizes");
+  const table = data.spend.machine_sizes;
+  section.hidden = !table?.rows.length;
+  if (section.hidden) return;
+  const heading = element("h3", `Machine sizes, last ${table.days} days`);
+  heading.id = "machine-sizes-title";
+  const grid = element("table");
+  grid.setAttribute("aria-labelledby", heading.id);
+  const head = grid.createTHead();
+  const groups = head.insertRow();
+  groups.append(element("th"));
+  const columns = head.insertRow();
+  columns.append(element("th", "Size"));
+  for (const label of ["Test all", "Test affected", "Test named", "Total"]) {
+    const group = element("th", label, "run-group");
+    group.colSpan = 3;
+    group.scope = "colgroup";
+    groups.append(group);
+    columns.append(element("th", "Runs", "n run-group"), element("th", "Time", "n"), element("th", "Cost", "n"));
+  }
+  for (const column of columns.children) column.scope = "col";
+  const body = grid.createTBody();
+  for (const row of table.rows) {
+    const line = body.insertRow();
+    const size = element("th", row.size);
+    size.scope = "row";
+    if (row.next_gate) {
+      const mark = element("span", "gate now", "latest");
+      mark.title = "First choice for the next gate at saved Spot prices";
+      size.append(mark);
+    }
+    line.append(size);
+    row.groups.forEach((group, index) => {
+      const runs = element("td", String(group.runs), "n run-group");
+      runs.title = `${table.days} days: ${group.runs} runs`;
+      if (index === 0) {
+        const ball = element("span", undefined, group.runs >= table.minimum ? "evidence enough" : "evidence");
+        ball.title = `${group.runs} test all runs. ${table.minimum} are needed to judge this size.`;
+        ball.setAttribute("role", "img");
+        ball.setAttribute("aria-label", ball.title);
+        runs.append(ball);
+      }
+      const time = element("td", group.time, "n");
+      time.title = `${table.days} days: ${group.total_time}`;
+      const cost = element("td", group.cost, "n");
+      cost.title = `${table.days} days: ${group.total_cost}`;
+      line.append(runs, time, cost);
+    });
+  }
+  const scroll = element("div", undefined, "scroll");
+  scroll.append(grid);
+  const note = element("p", `All regions together. Time is the median box time of one run, boot included; `
+    + `cost is one run at the cheapest region Spot price; point at a cell for its ${table.days}-day sum. `
+    + `The ball is green at ${table.minimum} or more test all runs, red below.`, "note");
+  section.replaceChildren(heading, scroll, note);
 }
 
 function drawLateBill() {
@@ -1177,8 +1302,42 @@ for (const group of scopeFilters) {
   for (const costs of data.runs) group.appendChild(button(costs.label, "scope", costs.scope, showScope));
 }
 
-// The region filter: all regions by default, any combination. "none" clears every region, so one click then shows only that one.
-// The geography row above it groups the regions by the first word of their names, in the order of the region list.
+const regionPicker = document.getElementById("region-picker");
+const regionToggle = document.getElementById("region-toggle");
+const regionPopup = document.getElementById("regions");
+const regionChips = document.getElementById("region-chips");
+function fitRegionPopup() {
+  if (regionPopup.hidden) return;
+  const anchor = regionPopup.offsetParent.getBoundingClientRect();
+  const root = document.documentElement;
+  const headerBottom = parseFloat(getComputedStyle(root).getPropertyValue("--page-top-height")) || 0;
+  const below = root.clientHeight - anchor.bottom;
+  const above = anchor.top - headerBottom;
+  const fullHeight = regionPopup.offsetHeight + regionChips.scrollHeight - regionChips.clientHeight;
+  const openAbove = below < fullHeight && above > below;
+  regionPopup.classList.toggle("above", openAbove);
+  regionPopup.style.setProperty("--region-popup-room", `${Math.max(0, openAbove ? above : below)}px`);
+}
+function setRegionPopup(open) {
+  regionPopup.hidden = !open;
+  regionToggle.setAttribute("aria-expanded", String(open));
+  if (open) fitRegionPopup();
+}
+regionToggle.addEventListener("click", () => setRegionPopup(regionPopup.hidden));
+regionPicker.addEventListener("focusout", event => {
+  if (!regionPopup.hidden && event.relatedTarget && !regionPicker.contains(event.relatedTarget)) setRegionPopup(false);
+});
+addEventListener("page-top-resize", fitRegionPopup);
+addEventListener("scroll", fitRegionPopup);
+addEventListener("click", event => {
+  if (!regionPopup.hidden && !regionPicker.contains(event.target)) setRegionPopup(false);
+});
+addEventListener("keydown", event => {
+  if (event.key !== "Escape" || regionPopup.hidden) return;
+  setRegionPopup(false);
+  regionToggle.focus();
+});
+
 function chipRow(id, labels) {
   const chips = labels.map(label => {
     const button = element("button", label);
@@ -1207,10 +1366,15 @@ function showRegions(next) {
 function configureRegionFilter() {
   const geographies = [...new Set(data.regions.map(geographyOf))];
   const geographyChips = chipRow("geographies", geographies);
-  const [all, ...regionChips] = chipRow("regions", ["all", ...data.regions, "none"]);
-  const none = regionChips.pop();
-  all.classList.add("all");
-  none.classList.add("all");
+  const chips = chipRow("region-chips", data.regions);
+  const action = label => {
+    const button = element("button", label);
+    button.type = "button";
+    return button;
+  };
+  const all = action("All");
+  const none = action("None");
+  document.getElementById("region-actions").replaceChildren(all, "·", none);
   all.addEventListener("click", () => showRegions(new Set(data.regions)));
   none.addEventListener("click", () => showRegions(new Set()));
   geographyChips.forEach((chip, index) => chip.addEventListener("click", () => {
@@ -1220,7 +1384,7 @@ function configureRegionFilter() {
     for (const region of data.regions) if (geographyOf(region) === geography) { if (choose) next.add(region); else next.delete(region); }
     showRegions(next);
   }));
-  regionChips.forEach((chip, index) => {
+  chips.forEach((chip, index) => {
     const region = data.regions[index];
     chip.dataset.region = region;
     chip.addEventListener("click", () => {
@@ -1230,10 +1394,15 @@ function configureRegionFilter() {
     });
   });
   return () => {
-    all.setAttribute("aria-pressed", String(shown.size === data.regions.length));
-    none.setAttribute("aria-pressed", String(shown.size === 0));
+    const total = data.regions.length;
+    const count = shown.size;
+    const allChosen = count === total;
+    document.getElementById("region-summary").textContent = allChosen ? `All ${total} regions` : `${count} of ${total} regions`;
+    document.getElementById("region-count").textContent = `${count} of ${total} chosen`;
+    all.setAttribute("aria-pressed", String(allChosen));
+    none.setAttribute("aria-pressed", String(count === 0));
     geographyChips.forEach((chip, index) => chip.setAttribute("aria-pressed", geographyState(geographies[index])));
-    for (const chip of regionChips) chip.setAttribute("aria-pressed", String(shown.has(chip.dataset.region)));
+    for (const chip of chips) chip.setAttribute("aria-pressed", String(shown.has(chip.dataset.region)));
   };
 }
 
@@ -1258,9 +1427,15 @@ async function loadAws(supersede = false, current = () => true) {
         showAmountStatus("");
       }
     }
+    const focusedRegion = document.activeElement?.dataset.region;
     shown = new Set(allShown ? data.regions : data.regions.filter(region => shown.has(region)));
     markRegions = configureRegionFilter();
     markRegions();
+    fitRegionPopup();
+    if (!regionPopup.hidden && focusedRegion !== undefined) {
+      const chip = regionChips.querySelector(`[data-region="${CSS.escape(focusedRegion)}"]`);
+      (chip ?? regionPopup).focus();
+    }
   }
   const requests = page.getElementById("quota-requests");
   const displayed = document.getElementById("quota-requests");
