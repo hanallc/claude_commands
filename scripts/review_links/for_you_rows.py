@@ -6,7 +6,7 @@ from datetime import datetime, tzinfo
 from typing import Literal
 
 from scripts.for_you.action import ActionListItem, NoActionListItem, WordDecision
-from scripts.production import staff
+from scripts.production import staff, update_registration
 from scripts.rebuild import need
 
 
@@ -83,6 +83,7 @@ class ForYouRow:
     item: ActionListItem | NoActionListItem = NoActionListItem.ABSENT
     requester_chain: tuple[ActionRequesterName, ...] = ()
     question_href: str = ""
+    studio_filing_error: update_registration.StudioFilingReason = update_registration.StudioFilingReason.NONE
     refusal_episode: str = ""
     filing_failures: int = 0
 
