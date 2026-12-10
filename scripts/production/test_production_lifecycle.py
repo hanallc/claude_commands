@@ -285,6 +285,42 @@ class LifecycleTests(LifecycleFixture):
         for row in (runner, alpha, beta, child):
             self.assertEqual(staff.by_id(row.id), row)
 
+    def test_wrap_checks_duties_before_removing_any_worktree(self) -> None:
+        runner, _, beta, _ = self.staff_tree()
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        for holder in (beta, runner):
+            with self.subTest(holder=holder.name):
+                _ = staff.move_duty(duty, holder.id)
+                record = staff.snapshot()
+                member = record.by_id(holder.id)
+                assert member is not None
+                with self.assertRaises(staff.StaffRefused) as refusal:
+                    _ = staff.hand_over_retirement_duties(record, member, None)
+                before = self.doc.read_bytes(), self.staff.staff_file.read_bytes(), self.calls()
+                with mock.patch.object(showrunners, "tell_others") as tell:
+                    result = self.run_lifecycle("wrap", "--no-ci")
+                tell.assert_not_called()
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(f"retire: held — {refusal.exception}", result.stdout)
+                self.assertTrue(self.alpha.is_dir())
+                self.assertTrue(self.beta.is_dir())
+                self.assertEqual((self.doc.read_bytes(), self.staff.staff_file.read_bytes(), self.calls()), before)
+
+    def test_wrap_checks_for_duties_assigned_during_ci_before_cleanup(self) -> None:
+        _, _, beta, _ = self.staff_tree()
+
+        def assign_duty(*_arguments: object) -> None:
+            _ = staff.move_duty(staff.Duty.SCRATCH_FOLDER_CLEANER, beta.id)
+
+        with (mock.patch.object(production_lifecycle, "ci_steps", side_effect=assign_duty),
+              mock.patch.object(showrunners, "tell_others") as tell):
+            result = self.run_lifecycle("wrap", "--no-ci")
+        tell.assert_not_called()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(f"{beta.name} holds scratch-folder-cleaner.", result.stdout)
+        self.assertTrue(self.alpha.is_dir())
+        self.assertTrue(self.beta.is_dir())
+
     def test_open_excludes_the_log_once_and_rerun_keeps_the_shared_exclude_file(self) -> None:
         result = self.run_lifecycle("open", "--no-ci", "--session", "test-showrunner")
         self.assert_step(result, "ok")
@@ -1919,7 +1955,8 @@ esac
 
                         with (mock.patch.dict(os.environ, self.env),
                               mock.patch.object(log_backup, "run_process_group", run_backup_command)):
-                            self.assertEqual(log_backup.backup_all(backups, state, staff.snapshot(), backup_mirror, 10), 1)
+                            # The Mac mirror is missing: the local backup is saved, and that failure alone sends no alert.
+                            self.assertEqual(log_backup.backup_all(backups, state, staff.snapshot(), backup_mirror, 10), 0)
                         tip = self.git("rev-parse", "HEAD", cwd=repository)
                         self.assertFalse(mirror.exists())
                         edit = b"\r\nAdded during CI.\r\n"
