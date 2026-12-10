@@ -154,6 +154,7 @@ class SavedPlacementAssignment:
     guest_start: execution_identity.GuestExecution | GuestStartNotReported = GuestStartNotReported()
     guest_settlement_requested_by_coordinator: bool = False
     aws_refusal: Literal["none", "worker", "caller"] = "none"
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 # Historical multiplier for saved dev bases from the Phase 24 replay.
 DEV_HEADROOM = 4.2034275337646125
@@ -481,6 +482,49 @@ class StepPlan:
             raise ValueError("the step number must be within the plan")
 
 
+ItemSource = Literal["SUBMITTED", "DELIVERY_RECORD", "PHASE", "STANDING", "MISSING"]
+
+
+class ItemPayload(TypedDict):
+    """The List item fields sent to a guest."""
+
+    item: str
+    source: ItemSource
+
+
+@dataclass(frozen=True)
+class ItemRecord:
+    """The List item and its source in a saved job record."""
+
+    item: str
+    source: ItemSource
+
+    def __post_init__(self) -> None:
+        if self.source == "STANDING" and not self.item:
+            return
+        if self.source == "MISSING":
+            if self.item:
+                raise ValueError("A List item with source MISSING must be empty.")
+        elif re.fullmatch(r"L[1-9][0-9]*", self.item) is None:
+            raise ValueError("Use --item L<number> to name the List item.")
+
+    @classmethod
+    def from_source(cls, item: str, source: str) -> ItemRecord:
+        """Read the List item and source sent by the submitting process."""
+        if item == "MISSING" and source in ("STANDING", "MISSING"):
+            return cls("", source)
+        if source in ("SUBMITTED", "DELIVERY_RECORD", "PHASE", "STANDING"):
+            return cls(item, source)
+        raise ValueError("The List item source is invalid.")
+
+    def payload(self) -> ItemPayload:
+        """Send the List item to a guest."""
+        return {"item": self.item, "source": self.source}
+
+
+MISSING_ITEM = ItemRecord("", "MISSING")
+
+
 class Reservation(TypedDict):
     pid: int
     start_time: str
@@ -513,6 +557,7 @@ class Reservation(TypedDict):
     step_plan: NotRequired[StepPlan]
     step_plan_ended: NotRequired[bool]
     job: NotRequired[StepJob]
+    item: NotRequired[ItemRecord]
 
 
 @dataclass(frozen=True)
@@ -819,6 +864,7 @@ class Waiter(TypedDict):
     gate_targets: NotRequired[placement.GateTargets]
     # The caller's own text for the work, such as the mac_queue_run --what text.
     what: NotRequired[str]
+    item: NotRequired[ItemRecord]
 
 
 @dataclass(frozen=True)
@@ -1005,6 +1051,7 @@ class EndedStepFacts:
     staff_id: StaffId | NoEndedStepStaff
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     caller_name: str | EndedStepFactNotRecorded = field(default_factory=EndedStepFactNotRecorded, kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 class HoldPredatesStepFacts(_FieldlessTag):
@@ -1519,6 +1566,7 @@ class WaitingStep:
     took_place: str = field(default="", kw_only=True)
     what: str = field(default="", kw_only=True)
     aws_gate_refusal: AwsGateRefusal = field(default=NoAwsGateRefusal(), kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 GUEST_MEMORY_INTERVAL_SECONDS = 5
@@ -1682,6 +1730,7 @@ class RunningStep:
         default_factory=placement.NoProviderClaim, kw_only=True)
     # The copies.py run that owns a remote step; the Builds page stops the run through it (List 1010).
     owner_run: LiveBuildRun | NoLiveBuildRun = field(default=NoLiveBuildRun(), kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 def execution_host(step: RunningStep, local_host: str) -> str:

@@ -138,10 +138,16 @@ class AssignedCloudGate:
     binding: gate_dispatch.GateDispatchBinding
     holder: placement.ClaimHolderIdentity
     outcome: CloudRunIncomplete | CloudDeclined | CloudCompleted = CloudRunIncomplete()
+    item: admission_records.ItemRecord = admission_records.MISSING_ITEM
 
     @property
     def journal(self) -> gate_dispatch.GateDispatchJournal:
         return gate_dispatch.GateDispatchJournal(self.binding.journal)
+
+    def bind_request(self, request: dict[str, object]) -> None:
+        """Add the coordinator's claim and List item to the guest request."""
+        request['placement_claim'] = self.binding.claim.claim_id
+        request['item'] = self.item.payload()
 
 
 @dataclass
@@ -3233,7 +3239,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                         # The Builds page tooltip shows the run time on each machine; this is when the new one began.
                         _ = request.setdefault('box_started_at', time.time())
                     if isinstance(dispatch, AssignedCloudGate):
-                        request['placement_claim'] = dispatch.binding.claim.claim_id
+                        dispatch.bind_request(request)
                     if isinstance(attempt.daily_limit, OutsideDailyLimit):
                         request[OUTSIDE_DAILY_LIMIT] = attempt.daily_limit.words
                     for key in (BOX_TYPE_PIN, REGION_PIN):
@@ -3578,6 +3584,7 @@ def authorize_assigned_gate(assignment: placement.PlacementAssignment, dispatch:
         raise gate.AwsGateTookNoRun(f'The queue refused AWS launch permission. {authorization.reason}')
     if (authorization.assignment, authorization.claim) != (assignment, claim):
         raise gate.AwsGateTookNoRun('The AWS launch permission differs from the request')
+    dispatch.item = authorization.item or admission_records.MISSING_ITEM
 
 
 def alert_unknown_verdict(dispatch: AssignedCloudGate) -> None:
