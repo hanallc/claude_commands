@@ -103,7 +103,8 @@ def alert_gate_fault(key: str, message: str) -> None:
     """Send bob one alert for this AWS gate fault."""
     try:
         values = conf.read_or_repository('lint')
-        command = session_send.session_send_argv('bob', sender='AWS gate', lint_settings=values, once_key=key)
+        command = session_send.session_send_argv('bob', sender='AWS gate', lint_settings=values, once_key=key,
+                                                urgent=False)
         result = subprocess.run(command, input=message, capture_output=True, text=True, check=False,
                                 timeout=send_budget.seconds(values.number('sweep_sender_timeout_seconds')))
         outcome = send_result.send_outcome(result.returncode, result.stdout)

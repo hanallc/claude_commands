@@ -2243,7 +2243,7 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
         recipient = duty_alert.recipient(settings.cost_explorer_change_recipient)
         result = subprocess.run(session_send.send_argv(
             '--to', recipient.address, '--from', 'aws-settled-watch',
-            '--key', key, '--repeat-minutes', str(repeat_minutes), '--text', recipient.message(message)),
+            '--key', key, '--repeat-minutes', str(repeat_minutes), '--text', recipient.message(message), urgent=False),
             capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
     except conf.Unusable as error:
         print(f"ledger: {error}", file=sys.stderr)
@@ -2272,7 +2272,7 @@ def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
         result = subprocess.run(session_send.send_argv(
             '--to', recipient.address, '--from', 'aws-paid-calls',
             '--key', f'aws-paid-calls-limit:{day}', '--repeat-minutes', str(repeat_minutes),
-            '--text', recipient.message(message)),
+            '--text', recipient.message(message), urgent=False),
             capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
     except conf.Unusable as error:
         print(f"ledger: {error}", file=sys.stderr)
@@ -3117,7 +3117,8 @@ def send_limit_event(event: LimitEvent) -> bool:
     notice = recipient.message(notice)
     result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "aws-spending-guard",
                              "--key", f"aws-limit:{event.event_id}", "--repeat-minutes", str(repeat_minutes), "--text",
-                             notice), capture_output=True, text=True, timeout=event.timeout_s, check=False)
+                             notice,
+                             urgent=False), capture_output=True, text=True, timeout=event.timeout_s, check=False)
     delivered = send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
     if delivered:
         record_limit_alert(replace(event, recipient=recipient.address), notice)

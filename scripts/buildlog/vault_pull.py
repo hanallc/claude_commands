@@ -23,6 +23,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.buildlog import store
 from scripts.buildlog import sync
 from scripts.lib import conf
+from scripts.message import session_send
 from scripts.production import showrunners, staff
 
 STATE_NAME = "vault_pull.json"
@@ -528,8 +529,10 @@ def tell_owner(key: str, text: str) -> Done | Refused:
     """Send the owner one message for each key; a refused or failed send repeats on the next hour."""
     if isinstance(receiver := owner(), Refused):
         return receiver
-    result = run(["python3", str(SEND), "--to", receiver, "--from", "vault sync", "--key", key, "--once-per-key",
-                  "--text", text], COMMAND_TIMEOUT_S)
+    result = run(session_send.send_argv(
+        "--to", receiver, "--from", "vault sync", "--key", key, "--once-per-key", "--text", text,
+        urgent=False, send_script=SEND, python_interpreter="python3",
+    ), COMMAND_TIMEOUT_S)
     return outcome_of(result, SEND_ACCEPTED)
 
 
