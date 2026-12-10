@@ -89,8 +89,7 @@ from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.herdr.pane_launch import BERTH_SESSION_ENV, CODE_MODE_ENV
-from scripts.lib import (build_folders, cancellation, conf, git_files, land_main, session_folder,
-                         test_container, unit_runs, waiting_rows)
+from scripts.lib import build_folders, cancellation, conf, git_files, land_main, session_folder, unit_runs, waiting_rows
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, TYPE_CHECK_BRANCH, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
@@ -1536,6 +1535,8 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
     with ExitStack() as launch:
         proof = None
         if container and kind is GateJobKind.TEST_MODULE:
+            from scripts.lib import test_container
+
             proof = BwrapLaunchProof(launch)
             try:
                 argv = test_container.wrap(argv, log.parent, checkout=repo, ready_fd=proof.ready_fd)
