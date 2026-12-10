@@ -1114,23 +1114,19 @@ class GateWorker:
             state = target_config.build_targets_state_root()
             state.mkdir(parents=True, exist_ok=True)
             deadline = read_deadline()
+            now = self.clock()
             refusal = 'The gate request expired before the source pack upload'
-            while deadline.allows(now := self.clock()):
-                wait_until = min(deadline.expires, deadline.latest_launch)
-                # Take the host lock before the shared stack lock. Small inputs only take the stack lock.
-                with exclusive_within(state / GATE_SOURCE_UPLOAD_LOCK, wait_until - now) as access:
-                    if access is LockResult.ACQUIRED:
-                        with self._launch_access(request, deployment):
-                            if not read_deadline().allows(self.clock()):
-                                raise ValueError(refusal)
-                            self._put_launch_input(bucket, key, path, timeout)
-                        return
-                if self.clock() >= deadline.expires:
-                    break
-                deadline = read_deadline()
-                if min(deadline.expires, deadline.latest_launch) <= wait_until:
-                    break
-            raise ValueError(refusal)
+            if not deadline.allows(now):
+                raise ValueError(refusal)
+            remaining = min(deadline.expires, deadline.latest_launch) - now
+            # Take the host lock before the shared stack lock. Small inputs only take the stack lock.
+            with exclusive_within(state / GATE_SOURCE_UPLOAD_LOCK, remaining) as access:
+                if access is LockResult.BUSY:
+                    raise ValueError(refusal)
+                with self._launch_access(request, deployment):
+                    if not read_deadline().allows(self.clock()):
+                        raise ValueError(refusal)
+                    self._put_launch_input(bucket, key, path, timeout)
 
         with ThreadPoolExecutor(max_workers=len(uploads) + callable(source_deadline)) as pool:
             writes = [pool.submit(upload_input, key, path) for key, path in uploads]
@@ -1776,13 +1772,13 @@ class GateWorker:
             return GateLaunchBudget(GateLaunchDeadline(expires, latest), budget.seconds, budget.history_factor)
 
         if upload_current_files and not resuming:
+            _, history = self._read_placement_history(values, conf.read(self.settings_path), expires)
+            eligibility = run_cost.gate_variant_eligibility(candidates, history.run_history.evidence, history_mode,
+                                                           max_gate_minutes=values.whole('max_gate_minutes'))
+            vcpu_counts = {ledger.gate_vcpus(row.instance_type, values) or CPU_TRIAL_VCPUS.get(row.instance_type, 0)
+                           for row in eligibility.variants if row.instance_type not in unauthorized}
+
             def source_deadline() -> GateLaunchDeadline:
-                current = settings()
-                _, history = self._read_placement_history(current, conf.read(self.settings_path), expires)
-                eligibility = run_cost.gate_variant_eligibility(candidates, history.run_history.evidence, history_mode,
-                                                               max_gate_minutes=current.whole('max_gate_minutes'))
-                vcpu_counts = {ledger.gate_vcpus(row.instance_type, values) or CPU_TRIAL_VCPUS.get(row.instance_type, 0)
-                               for row in eligibility.variants if row.instance_type not in unauthorized}
                 deadlines = (launch_budget(vcpus).deadline.latest_launch for vcpus in vcpu_counts)
                 return GateLaunchDeadline(expires, max(deadlines, default=float('-inf')))
 
