@@ -18,7 +18,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast, override
+from typing import TYPE_CHECKING, cast, override
 from unittest.mock import call, patch
 
 from scripts.agents import (
@@ -37,6 +37,9 @@ from scripts.production import (
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.production.test_production_doc import enrolled_document
 from scripts.whoami import quota_state
+
+if TYPE_CHECKING:
+    from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
 
 NATIVE_PROCESS = herdr.native_process
@@ -707,12 +710,25 @@ class ProfileResumeTests(StaffTestCase):
     def setUp(self) -> None:
         from scripts.accounts.test_accounts import write_pane_move_staff_settings
         from scripts.lib import testing_folders
+        from scripts.lib.test_models_registry import write_registry
 
         config = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        environment = testing_folders.run_environment() | write_pane_move_staff_settings(config)
-        with (patch.dict(os.environ, {"CONF_DIR": str(config)}),
-              patch.object(testing_folders, "run_environment", return_value=environment)):
+        private = write_pane_move_staff_settings(config)
+        private["MODELS_CONFIG_FILE"] = str(write_registry(config / "models.conf"))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, private)))
+        environment = testing_folders.run_environment() | private
+        with patch.object(testing_folders, "run_environment", return_value=environment):
             super().setUp()
+
+    def private_pane_move(self) -> PaneWorkerMoveTests:
+        from scripts.agents.test_set_model import set_up_pane_move
+
+        fixture = set_up_pane_move(self, self.root / "move-templates")
+        config = fixture.root / "conf"
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(config / "models.conf"),
+        })))
+        return fixture
 
     def test_resume_publishes_the_staged_profile_before_starting_a_worker(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=False)
@@ -723,7 +739,7 @@ class ProfileResumeTests(StaffTestCase):
     def test_resume_refuses_a_receipt_from_another_registry(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=False, alternate_registry=True)
 
-    def test_resume_finishes_publication_on_the_receipts_host(self) -> None:
+    def test_resume_refuses_a_receipt_from_another_host(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=False, remote_receipt=True)
 
     def assert_resume_publishes_the_staged_profile(self, *, legacy_group: bool, alternate_registry: bool = False,
@@ -733,10 +749,9 @@ class ProfileResumeTests(StaffTestCase):
         from scripts.accounts import accounts, moves, role_map
         from scripts.accounts.test_moves import ProfileWorkerGroupTests
         from scripts.agents import member_launch
-        from scripts.agents.test_set_model import set_up_pane_move
-        from scripts.lib import machines, models_registry
+        from scripts.lib import models_registry
 
-        fixture = set_up_pane_move(self, self.root / "move-templates")
+        fixture = self.private_pane_move()
         member = fixture.worker("i1716-fixture-paused-publication", live=False)
         fixture.dispatch(member, status="completed")
         registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
@@ -776,10 +791,15 @@ class ProfileResumeTests(StaffTestCase):
             assert saved is not None
             self.assertIsNone(saved.pilot)
 
-        receipt_store = moves.store_file()
         other_registry = self.root / "other-models.conf"
         _ = other_registry.write_bytes(before)
-        peer = "registry-fixture"
+        if remote_receipt:
+            groups = role_map.groups_file()
+            data = cast(dict[str, object], json.loads(groups.read_text()))
+            pins = cast(dict[str, dict[str, object]], data["paused_profile_pins"])
+            pins[member.id]["registry_host"] = "registry-fixture"
+            _ = groups.write_text(json.dumps(data))
+            marker = replace(marker, registry_host="registry-fixture")
 
         def start(_identity: str, **_options: object) -> stop_resume.ClaudeUp:
             self.assertEqual(moves.paused_profile_operation(member.id, "showrunners"), "")
@@ -789,23 +809,8 @@ class ProfileResumeTests(StaffTestCase):
             self.assertEqual(launch.arguments(), ["--model", "sonnet", "--effort", "medium"])
             return stop_resume.ClaudeUp(member.current_session, "w1:p0", "claude2")
 
-        def authority(arguments: tuple[str, ...], **_options: object) -> str:
-            with (patch.object(role_map, "is_role_map_host", return_value=True),
-                  redirect_stdout(io.StringIO()) as output):
-                self.assertEqual(accounts.main(list(arguments)), 0)
-            return output.getvalue()
-
-        def run_on_peer(host: str, *arguments: str) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(host, peer)
-            self.assertEqual(arguments, ("resume-paused-profile", member.id, "showrunners", marker.operation,
-                                         str(models_registry.registry_path().resolve())))
-            with (patch.object(moves, "store_file", return_value=receipt_store),
-                  patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
-                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
-                status = accounts.main(list(arguments))
-            return subprocess.CompletedProcess(arguments, status, output.getvalue(), errors.getvalue())
-
         with (ExitStack() as stack,
+              patch.object(accounts, "run_profile_on_registry_host", side_effect=AssertionError("Resume contacted a peer.")),
               patch.object(stop_resume, "member_machine", return_value=remote.local_machine()),
               patch.object(shutdown, "unit_machine_is_local", return_value=True),
               patch.object(herdr, "reboot_lock", side_effect=ExitStack),
@@ -817,7 +822,7 @@ class ProfileResumeTests(StaffTestCase):
               redirect_stderr(io.StringIO()) as errors):
             if alternate_registry:
                 _ = cast(object, stack.enter_context(patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(other_registry)})))
-            if alternate_registry or legacy_group:
+            if alternate_registry or legacy_group or remote_receipt:
                 self.assertEqual(shutdown.main(["resume", member.name]), 1, errors.getvalue())
                 resume.assert_not_called()
                 self.assertIn(moves.PAUSED_PROFILE_PUBLICATION_PENDING, errors.getvalue())
@@ -826,32 +831,6 @@ class ProfileResumeTests(StaffTestCase):
                 self.assertEqual(other_registry.read_bytes(), before)
                 self.assertEqual(moves.paused_profile_publication(member.id, "showrunners"), marker)
                 return
-            if remote_receipt:
-                groups = role_map.groups_file()
-                data = cast(dict[str, object], json.loads(groups.read_text()))
-                pins = cast(dict[str, dict[str, object]], data["paused_profile_pins"])
-                pins[member.id]["registry_host"] = peer
-                _ = groups.write_text(json.dumps(data))
-                _ = stack.enter_context(patch.object(role_map, "is_role_map_host", return_value=False))
-                _ = stack.enter_context(patch.object(machines, "this_machine", return_value="member-fixture"))
-                _ = stack.enter_context(patch.object(role_map, "ssh_role_map", side_effect=authority))
-                _ = stack.enter_context(patch.object(moves, "store_file", return_value=self.root / "member-host/moves.jsonl"))
-                routed = stack.enter_context(patch.object(accounts, "run_profile_on_registry_host", side_effect=run_on_peer))
-                self.assertIsNone(moves.profile_submission_for_request(request))
-                routed.side_effect = None
-                routed.return_value = subprocess.CompletedProcess([], 255, "", "The registry host is unavailable.")
-                self.assertEqual(shutdown.main(["resume", member.name]), 1, errors.getvalue())
-                resume.assert_not_called()
-                self.assertIn("The registry host is unavailable.", errors.getvalue())
-                current = staff.by_id(member.id)
-                assert current is not None
-                self.assertIsInstance(current.paused, staff.Paused)
-                routed.side_effect = run_on_peer
-                with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(other_registry)}):
-                    self.assertEqual(shutdown.main(["resume", member.name]), 1, errors.getvalue())
-                resume.assert_not_called()
-                self.assertIn(moves.PAUSED_PROFILE_PUBLICATION_PENDING, errors.getvalue())
-                self.assertEqual(registry.read_bytes(), before)
             self.assertEqual(shutdown.main(["resume", member.name]), 0, errors.getvalue())
             self.assertEqual(other_registry.read_bytes(), before)
         resume.assert_called_once()
@@ -864,9 +843,8 @@ class ProfileResumeTests(StaffTestCase):
 
         from scripts.accounts import accounts, moves, next_moves, role_map
         from scripts.accounts.test_moves import ProfileWorkerGroupTests
-        from scripts.agents.test_set_model import set_up_pane_move
 
-        fixture = set_up_pane_move(self, self.root / "move-templates")
+        fixture = self.private_pane_move()
         worker = fixture.worker("i1716-fixture-queued-launch-check")
         fixture.dispatch(worker, status="active")
         registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")

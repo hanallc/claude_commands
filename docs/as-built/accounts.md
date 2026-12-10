@@ -1387,10 +1387,9 @@ The `profile_publication.peer_timeout_seconds` setting limits that read to five 
 **Save** checks the same request if the move or schedule result is unavailable.
 After an immediate family switch, the next pilot form waits for fresh data and shows the current profile.
 Move results stay pending until the controller can verify the destination or record a final result.
-**Resume** finishes publication on the host that saved the receipt.
-The registry in the receipt must match the registry that **Resume** uses.
+**Resume** finishes publication when the receipt is on the local host and names the same registry.
 **Resume** uses the action in the staged pin and starts the member with the new profile after publication.
-If the host, receipt, or registry match is unavailable, the member stays paused.
+If the receipt is missing, is on another host, or names a different registry, the member stays paused.
 
 The queue saves the registry host and path with each scheduled profile move.
 The registry host uses the same controller as **Now** when the move is due.

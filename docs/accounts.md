@@ -117,9 +117,9 @@ If the move or schedule result is unavailable, select **Save** to check the same
 For a same-family move, the controller verifies the destination account before it publishes the new profile.
 If publication is interrupted, the same request resumes from the verified account.
 A paused member stays paused while the controller publishes the profile and account pin.
-**Resume** finishes publication on the host that saved the receipt and starts the member with the new profile.
-The receipt must name the same registry that **Resume** uses.
-If the host, receipt, or registry match is unavailable, the member stays paused.
+**Resume** finishes publication when the receipt is on the local host and names the same registry.
+After publication, **Resume** starts the member with the new profile.
+If the receipt is missing, is on another host, or names a different registry, the member stays paused.
 If you restore the original profile, the form restores your account and timing choices.
 Review the test members and select **Save**.
 The role preview also lists live members of the selected role. The profile move applies to test members.

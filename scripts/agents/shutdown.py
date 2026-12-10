@@ -76,7 +76,6 @@ from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib import process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders, waiting_rows
 from scripts.lib.file_lock import exclusive
-from scripts.lib import models_registry
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import review_hold, sessions, session_send, send_budget, send_result
 from scripts.production import (
@@ -677,21 +676,9 @@ def _finish_paused_profile_publication(row: staff.StaffRow) -> None:
     pending = moves.paused_profile_publication(row.id, group)
     if pending is None:
         return
-    registry = models_registry.registry_path().resolve()
-    here = next_moves.profile_registry_host()
-    host = pending.registry_host
-    if not host or host == here:
-        if accounts.replay_paused_profile(row.id, group, pending, registry):
-            return
-        if host:
-            raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
-        host = other_machine()
-    result = accounts.run_profile_on_registry_host(
-        host, "resume-paused-profile", row.id, group, pending.operation, str(registry))
-    if result.returncode:
-        raise ValueError(result.stderr.strip() or moves.PAUSED_PROFILE_PUBLICATION_PENDING)
-    if moves.paused_profile_operation(row.id, group):
+    if pending.registry_host and pending.registry_host != next_moves.profile_registry_host():
         raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
+    accounts.replay_paused_profile(row.id, group, pending)
 
 
 def _lifecycle(options: CommandLine) -> int:

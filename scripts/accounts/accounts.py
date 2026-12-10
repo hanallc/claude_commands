@@ -2131,33 +2131,29 @@ def apply_move(preview_id: str, request_id: str, *, scope: moves.ProfileMoveScop
 
 
 def replay_paused_profile(member: staff.StaffId, group: role_map.Role,
-                          publication: moves.PausedProfilePublication, registry: Path) -> bool:
-    """Finish the staged publication from the receipt on this host."""
+                          publication: moves.PausedProfilePublication) -> None:
+    """Finish publication from a local receipt for the current registry."""
     saved = next((receipt for receipt in moves.profile_submissions()
                   if receipt.operation_id == publication.operation and not receipt.result), None)
-    if saved is None:
-        return False
-    if not saved.registry or Path(saved.registry).resolve() != registry:
+    registry = models_registry.registry_path().resolve()
+    if saved is None or not saved.registry or Path(saved.registry).resolve() != registry:
         raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
     scope, target = saved.request_target()
     pilot = (publication.action is moves.MemberPinAction.PROFILE if publication.action is not None
              else saved.pilot if saved.pilot is not None else moves.is_profile_pilot_registry(registry))
-    keys = ("MODELS_CONFIG_FILE", moves.PROFILE_PILOT_REGISTRY_ENV)
-    previous = {key: os.environ.get(key) for key in keys}
+    key = moves.PROFILE_PILOT_REGISTRY_ENV
+    previous = os.environ.get(key)
     try:
-        os.environ["MODELS_CONFIG_FILE"] = str(registry)
         if pilot:
-            os.environ[moves.PROFILE_PILOT_REGISTRY_ENV] = str(registry)
+            os.environ[key] = str(registry)
         _ = apply_move(saved.preview_id, saved.request_id, scope=scope, target=target, pilot=pilot)
     finally:
-        for key, value in previous.items():
-            if value is None:
-                _ = os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+        if previous is None:
+            _ = os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
     if moves.paused_profile_operation(member, group):
         raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
-    return True
 
 
 def queued_profile_due(entry: next_moves.ProfileNextMove, now: datetime, rows: Iterable[StatusRow],
@@ -10323,36 +10319,9 @@ def _run_one_queued_profile(argv: list[str]) -> int:
         return 1
 
 
-def _resume_paused_profile(argv: list[str]) -> int:
-    from scripts.production import staff
-
-    match argv:
-        case [identity, "units" | "showrunners" | "producers" as group, operation, registry]:
-            member = staff.StaffId(identity)
-            pending = moves.paused_profile_publication(member, group)
-            if pending is None:
-                return 0
-            if pending.operation == operation:
-                row = staff.initial_snapshot().by_id(member)
-                if (row is not None and moves.is_test_profile_member(row, row.kind)
-                        and replay_paused_profile(member, group, pending, Path(registry))):
-                    return 0
-        case _:
-            pass
-    raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
-
-
 @role_map.role_map_command
 def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
-    if argv[:1] == ["resume-paused-profile"]:
-        from scripts.production import staff
-
-        try:
-            return _resume_paused_profile(argv[1:])
-        except (OSError, ValueError, staff.StaffRefused, subprocess.TimeoutExpired) as error:
-            print(str(error), file=sys.stderr)
-            return 1
     if argv[:1] in (["next-profile-read"], ["next-profile-write"], ["next-profile-cancel"], ["next-profile-admit"]):
         return _profile_queue_command(argv)
     if argv[:1] == ["run-queued-profiles"]:
