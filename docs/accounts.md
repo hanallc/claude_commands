@@ -117,6 +117,7 @@ A paused member stays paused while the controller publishes the profile and acco
 If publication is interrupted, Resume completes the saved publication before it clears the pause or sends the continuation.
 If you restore the original profile, the form restores your account and timing choices.
 Review the test members and select **Save**.
+The role preview also lists live members. The profile move applies to test members.
 For a scoped account move, each member keeps its own profile.
 Accounts marks a saved override on its member line and shows **Remove** on that line.
 A saved profile supplies settings for the next start.

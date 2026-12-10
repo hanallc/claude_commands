@@ -813,6 +813,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_pilot_model_disables_incompatible_accounts.__name__,
             self.test_pilot_move_without_model_edit_keeps_the_account_request.__name__,
             self.test_queued_profile_row_shows_the_pending_reason.__name__,
+            self.test_pilot_preview_lists_live_members_of_the_role.__name__,
             self.test_changed_profile_submits_each_when_choice.__name__,
             self.test_lost_now_result_blocks_scheduling_until_the_same_request_returns.__name__,
             self.test_workers_next_schedules_a_test_group_profile_change.__name__,
@@ -5325,6 +5326,8 @@ const roles=ROLES, members=Array.from({length:14},(_,i)=>({
  id:'test-unit-'+i,name:MEMBER_NAMES[i] ?? 'test unit '+i,role:'unit',group:'units',role_label:'unit director',
  profile:'claude:opus:high',family:'claude',account:'claude1',override:false,
 }));
+if(MIXED_SHOWRUNNERS) members.push({id:'test-showrunner',name:'i1716-fixture-showrunner',role:'showrunner',
+ group:'showrunners',profile:'claude:opus:high',family:'claude',account:'claude3',override:false});
 members.push({id:'test-worker',name:'test worker',role:'impl',group:'workers',role_label:'implementation worker',
  profile:'codex:sol:high',family:'codex',account:'codex1',override:false});
 const profiles=['claude:opus:high','claude:opus:medium','claude:sonnet:xhigh','claude:fable:medium',
@@ -5392,7 +5395,8 @@ window.fetch=async(path,options)=>{
 };
 </script>""".replace("ROLES", json.dumps(roles)).replace(
             "MEMBER_NAMES", json.dumps(["report", "report" if duplicate_names else "release"])
-        ).replace("DELAY_MOVE_DATA", json.dumps(delay_move_data)).replace("PAGE", json.dumps(html).replace("</", "<\\/"))
+        ).replace("MIXED_SHOWRUNNERS", json.dumps(mixed_showrunners)).replace(
+            "DELAY_MOVE_DATA", json.dumps(delay_move_data)).replace("PAGE", json.dumps(html).replace("</", "<\\/"))
         return html.replace("<script>", script + "<script>", 1)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
@@ -5409,6 +5413,32 @@ window.fetch=async(path,options)=>{
 })();
 </script>"""
         page = self.pilot_form_fixture(delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_pilot_preview_lists_live_members_of_the_role(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ try{
+  await flush();
+  document.querySelector('[data-pilot-role=showrunner] [data-move-profile-entry]').click();
+  const names=()=>[...field('[data-move-preview-rows]').children].map(row=>row.textContent);
+  check(names().join(',')==='i1716-fixture-showrunner,live-showrunner · live member',
+   'The preview lists the test and live members.');
+  field('[name=target][value=codex1]').click();await flush();
+  check(names().join(',')==='i1716-fixture-showrunner,live-showrunner · live member',
+   'The live member stays in the preview after a destination is selected.');
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && submits.length===1 && submits[0].scope.role==='showrunner' && !accountPosts.length,
+   'Save uses the test profile request.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(mixed_showrunners=True)
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")

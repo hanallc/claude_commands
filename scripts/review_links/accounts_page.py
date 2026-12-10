@@ -2274,6 +2274,14 @@ def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.Re
     return tuple(ready)
 
 
+def _pilot_live_members(record: staff.StaffSnapshot) -> str:
+    groups: tuple[tuple[staff.Kind, str], ...] = (
+        ("unit", "units"), ("showrunner", "showrunners"), ("producer", "producers"), ("worker", "workers"))
+    names = {group: [row.name for row in staff.active(record, kind) if not moves.is_test_profile_member(row, kind)]
+             for kind, group in groups}
+    return '<div hidden data-pilot-live-members="' + html.escape(json.dumps(names), quote=True) + '"></div>'
+
+
 def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | DocumentJobDisplay = DocumentJobDisplay.LIVE_ROLES,
          profile_revision: int | NextJobProfileRevision = NextJobProfileRevision.UNVERSIONED,
          serve_move_form: bool = False) -> bytes:
@@ -2288,8 +2296,8 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     private_move = serve_move_form or not isinstance(document_jobs, DocumentJobDisplay) or isinstance(profile_revision, int)
     record = document_jobs if isinstance(document_jobs, staff.StaffSnapshot) else None
     pilot_enabled = serve_move_form and moves.is_profile_pilot_registry(snapshot.path)
-    pilot_groups = (_pilot_next_groups(record if record is not None else staff.initial_snapshot(), snapshot)
-                    if pilot_enabled else ())
+    pilot_record = (record if record is not None else staff.initial_snapshot()) if pilot_enabled else None
+    pilot_groups = _pilot_next_groups(pilot_record, snapshot) if pilot_record is not None else ()
     if record is not None:
         document_jobs = _move_form_document_jobs(reading, record)
     if isinstance(document_jobs, accounts.LocalRoleSessions):
@@ -2324,6 +2332,8 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
         resets = {row.label: (reset.isoformat(), _reset_text(reset, reading.zone))
                   for row in reading.rows if (reset := accounts.profile_account_reset(row, reading.checked_at)) is not None}
         body += f'<div hidden data-profile-resets="{html.escape(json.dumps(resets), quote=True)}"></div>'
+    if pilot_record is not None:
+        body += _pilot_live_members(pilot_record)
     return page_frame.complete_detail(('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts</title>'
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
@@ -3714,10 +3724,21 @@ function renderPilotMembers(rows,label){
   const row=document.createElement('li');
   row.textContent=member.name;row.dataset.moveMemberId=member.id;
   return row;
- }));
+ }),...pilotLiveMemberRows());
  movePreview.hidden=false;
  movePreviewRows.scrollTop=0;
  updateMoveScrollCue();
+}
+function pilotLiveMemberRows(){
+ if(!pilotEntry.scope.role || pilotEntry.member || pilotEntry.scope.profile_key) return [];
+ const source=view.querySelector('[data-pilot-live-members]');
+ const names=source ? JSON.parse(source.dataset.pilotLiveMembers)[pilotEntry.role.group] ?? [] : [];
+ return names.map(name=>{
+  const row=document.createElement('li');
+  row.className='next-muted';row.dataset.moveLiveMember='';
+  row.textContent=name+' · live member';
+  return row;
+ });
 }
 function showMoveCapacityNote(message=''){
  const note=moveForm.querySelector('[data-move-capacity-note]');
@@ -3935,7 +3956,7 @@ async function previewMove(){
     row.append(profile);
    }
    return row;
-  }));
+  }),...pilotLiveMemberRows());
   describePilotMove(preview);
   if(pilotEntry.scope.profile_key){
    count.textContent='Next job';
