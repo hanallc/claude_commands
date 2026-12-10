@@ -136,22 +136,25 @@ def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> Cle
         return ClearIdentityResult.UNSTAFFED
     proof = prove(payload, environment)
     if payload.get("hook_event_name") != "SessionEnd":
-        owner = record.by_current_session(proof.old_id)
-        try:
-            if owner is not None and proof.old_id != proof.new_id:
-                from scripts.message import review_hold
+        from scripts.message import review_hold
 
-                review_hold.remember_legacy_hold_owner(owner.id, proof.old_id)
+        owner = record.by_current_session(proof.old_id)
+        recorded = (owner is None or proof.old_id == proof.new_id
+                    or review_hold.remember_legacy_hold_owner(owner.id, proof.old_id))
+        try:
             if owner is not None and isinstance(owner.ownership, staff.RecordedOwnership):
                 start = staff.NativeOwnerStart("claude", remote.local_machine(), datetime.now(timezone.utc))
-                _ = staff.update_current_session(proof.old_id, proof.new_id, expected_owner=owner, owner_start=start)
+                current_owner = staff.update_current_session(proof.old_id, proof.new_id,
+                                                             expected_owner=owner, owner_start=start)
             else:
-                _ = staff.update_current_session(proof.old_id, proof.new_id)
+                current_owner = staff.update_current_session(proof.old_id, proof.new_id)
         except staff.StaffNotFound:
             current = staff.initial_snapshot()
             if current.by_current_session(proof.old_id) is None and current.by_current_session(proof.new_id) is None:
                 return ClearIdentityResult.UNSTAFFED
             raise
+        if not recorded:
+            review_hold.release_after_unrecorded_clear(current_owner, proof.old_id)
     return ClearIdentityResult.STAFFED
 
 

@@ -217,6 +217,34 @@ class StaffSessionIdentityTests(StaffTestCase):
         write.assert_not_called()
         self.assertEqual((self.staff_file.read_bytes(), self.fixture.panes.read_bytes()), before)
 
+    def test_clear_releases_the_old_hold_even_if_its_marker_cannot_be_written(self) -> None:
+        owner = self.fixture.worker.id
+        previous = staff.native_id(fixture_runtime_id("clear-without-hold-marker"))
+        _ = staff.update_current_session(owner, previous)
+        hold = review_hold.LegacyReviewHoldKey(previous).state_path
+        hold.parent.mkdir(parents=True)
+        saved = json.dumps({"messages": [{"sender": "impl", "sent": 10, "text": "Report before clear."}]})
+        _ = hold.write_text(saved, encoding="utf-8")
+        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": previous}),
+              mock.patch("sys.argv", ["adhoc_items.py", "67"])):
+            adhoc_items.main()
+
+        with (mock.patch.object(review_hold, "write_text_atomic", side_effect=PermissionError("marker denied")),
+              mock.patch.object(review_hold, "_start_release") as release,
+              redirect_stderr(io.StringIO()) as errors):
+            self.record_start()
+
+        current = staff.local_by_current_session(self.fixture.new_id)
+        assert current is not None
+        self.assertEqual(current.id, owner)
+        self.assertEqual(adhoc_items.row(current.current_session), "67 adhoc items")
+        release.assert_called_once()
+        command = cast(list[str], release.call_args.args[0])
+        self.assertEqual(command[2:], ["release-legacy-review", current.current_session,
+                                      "--previous-session", previous])
+        self.assertIn("marker denied", errors.getvalue())
+        self.assertEqual(hold.read_text(encoding="utf-8"), saved)
+
     def test_clear_row_removed_during_publication_records_new_launch_without_adopting_another_row(self) -> None:
         remaining: list[bytes] = []
 

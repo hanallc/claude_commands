@@ -7075,7 +7075,8 @@ def finish_pause_delivery(options: Options, files: review_hold.PauseFiles, resul
             if files.sealed_path.exists():
                 at = now().timestamp()
                 review_hold.record_resumed_producer_batches(review_hold.BatchRecipientKey(str(files.identity)), at, STATE)
-                for key in review_hold.legacy_pause_transfers(files):
+                legacy, _ = review_hold.legacy_pause_transfers(files)
+                for key in legacy:
                     try:
                         with review_hold.read_and_format_review(key.state_path):
                             review_hold.record_resumed_producer_batches(key, at, STATE, schedule=False, pause=files)

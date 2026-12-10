@@ -6,9 +6,11 @@ except FileNotFoundError:
     pass
 
 import io
+import json
 import os
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest import mock
 
 from scripts.adhoc_review import migrate_legacy
@@ -55,7 +57,7 @@ class MigrateLegacyTests(StaffTestCase):
         self.assertEqual(self.migrate(), "")
         self.assertEqual(key.state_path.read_bytes(), saved)
 
-    def test_keeps_newer_files_and_skips_unmatched_and_bad_holds(self) -> None:
+    def test_keeps_newer_count_merges_batches_and_skips_unmatched_and_bad_holds(self) -> None:
         member = fixture_member("showrunner", name="review")
         session = staff.native_id(fixture_runtime_id("legacy-review-collision"))
         _ = staff.update_current_session(member.id, session)
@@ -67,9 +69,9 @@ class MigrateLegacyTests(StaffTestCase):
         os.utime(source, ns=(2, 2))
         os.utime(target, ns=(1, 1))
         saved = review_hold.BatchRecipientKey(member.id).state_path
-        _ = write_legacy_hold(saved, 20.0)
+        staff_reports = write_legacy_hold(saved, 20.0)
         old = review_hold.BatchRecipientKey(session).state_path
-        _ = write_legacy_hold(old, 10.0)
+        legacy_reports = write_legacy_hold(old, 10.0)
         os.utime(saved, ns=(2, 2))
         os.utime(old, ns=(1, 1))
         bad = source.parent / ".holds" / f"{member.id}.json"
@@ -78,18 +80,90 @@ class MigrateLegacyTests(StaffTestCase):
         unmatched = source.with_name("unmatched")
         _ = unmatched.write_text("9", encoding="utf-8")
 
-        contents = saved.read_bytes()
+        contents = saved.read_bytes(), old.read_bytes()
+        self.assertIn(f"Would merge {old} -> {saved}", self.migrate("--dry-run"))
+        self.assertEqual((saved.read_bytes(), old.read_bytes()), contents)
         result = self.migrate()
-        self.assertIn(f"Skipped {old}: kept {saved}", result)
+        self.assertIn(f"Merged {old} -> {saved}", result)
         self.assertIn(f"Skipped {bad}:", result)
         self.assertIn(f"Skipped {unmatched}:", result)
         self.assertFalse(source.exists())
         self.assertFalse(old.exists())
         self.assertEqual(target.read_text(encoding="utf-8"), "0")
         self.assertEqual(target.stat().st_mtime_ns, 2)
-        self.assertEqual(saved.read_bytes(), contents)
         self.assertEqual(bad.read_text(encoding="utf-8"), "{invalid")
         self.assertEqual(unmatched.read_text(encoding="utf-8"), "9")
+        self.assertNotIn("Merged ", self.migrate())
+        with review_hold.pause_lock(member.id):
+            batch = review_hold.reserve_producer_batch(
+                review_hold.BatchRecipientKey(member.id), 30.0, force=True, schedule=False)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertCountEqual([message.text for message in batch.messages], (*staff_reports, *legacy_reports))
+
+    def test_merge_keeps_both_files_when_they_have_different_reservations(self) -> None:
+        member = fixture_member("showrunner", name="reserved-review")
+        session = staff.native_id(fixture_runtime_id("reserved-review"))
+        _ = staff.update_current_session(member.id, session)
+        target = review_hold.BatchRecipientKey(member.id)
+        source = review_hold.BatchRecipientKey(session)
+        for key in (target, source):
+            _ = write_legacy_hold(key.state_path, 10.0)
+            with review_hold.pause_lock(staff.StaffId(key.value)):
+                batch = review_hold.reserve_producer_batch(key, 20.0, force=True, schedule=False)
+            assert isinstance(batch, review_hold.ReservedMessageBatch)
+
+        saved = target.state_path.read_bytes(), source.state_path.read_bytes()
+        self.assertIn("different release reservations", self.migrate())
+        self.assertEqual((target.state_path.read_bytes(), source.state_path.read_bytes()), saved)
+
+    def test_merge_retry_keeps_identical_messages_from_both_batches(self) -> None:
+        member = fixture_member("showrunner", name="retry-review")
+        session = staff.native_id(fixture_runtime_id("retry-review"))
+        _ = staff.update_current_session(member.id, session)
+        target = review_hold.BatchRecipientKey(member.id)
+        source = review_hold.BatchRecipientKey(session).state_path
+        source.parent.mkdir(parents=True)
+        body = "Two reports have the same text."
+        state = json.dumps({"typed_at": None, "messages": [{"sender": "impl", "sent": 10, "text": body}]})
+        _ = source.write_text(state, encoding="utf-8")
+        _ = target.state_path.write_text(state, encoding="utf-8")
+        unlink = Path.unlink
+
+        def interrupt(path: Path, missing_ok: bool = False) -> None:
+            if path == source:
+                raise OSError("could not remove the source")
+            unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", new=interrupt):
+            self.assertIn("could not remove the source", self.migrate())
+        self.assertEqual(source.read_text(encoding="utf-8"), state)
+        self.assertIn(f"Merged {source} -> {target.state_path}", self.migrate())
+        self.assertFalse(source.exists())
+        with review_hold.pause_lock(member.id):
+            batch = review_hold.reserve_producer_batch(target, 20.0, force=True, schedule=False)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertEqual(tuple(message.text for message in batch.messages), (body, body))
+
+    def test_moves_a_former_sessions_hold_to_the_staff_batch(self) -> None:
+        member = fixture_member("showrunner", name="previous-review")
+        previous = staff.native_id(fixture_runtime_id("previous-review"))
+        _ = staff.update_current_session(member.id, previous)
+        source = review_hold.LegacyReviewHoldKey(previous).state_path
+        reports = write_legacy_hold(source, 10.0)
+        self.assertTrue(review_hold.remember_legacy_hold_owner(member.id, previous))
+        session = staff.native_id(fixture_runtime_id("current-review"))
+        _ = staff.update_current_session(previous, session)
+        target = review_hold.BatchRecipientKey(member.id)
+
+        self.assertIn(f"Would move {source} -> {target.state_path}", self.migrate("--dry-run"))
+        self.assertTrue(source.exists())
+        self.assertIn(f"Moved {source} -> {target.state_path}", self.migrate())
+        self.assertFalse(source.exists())
+        self.assertFalse(review_hold.BatchRecipientKey(previous).state_path.exists())
+        with review_hold.pause_lock(member.id):
+            batch = review_hold.reserve_producer_batch(target, 15.0, force=True, schedule=False)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertEqual(tuple(message.text for message in batch.messages), reports)
 
     def test_leaves_the_staff_hold_beside_the_batch(self) -> None:
         member = fixture_member("showrunner", name="cleared-review")

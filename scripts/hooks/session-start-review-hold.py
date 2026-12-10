@@ -58,7 +58,7 @@ def main() -> None:
     previous = previous_session_for_clear(payload, record, session)
     member = row or (record.by_current_session(previous) if previous else None)
     if previous and member is not None:
-        review_hold.remember_legacy_hold_owner(member.id, previous)
+        _ = review_hold.remember_legacy_hold_owner(member.id, previous)
     key = review_hold_delivery.key_in(record, member.current_session if member is not None else session)
     if isinstance(key, review_hold.BatchRecipientKey):
         review_hold.deliver_at_session_start(key, session=session, previous_session=previous)

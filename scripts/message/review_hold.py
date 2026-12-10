@@ -217,13 +217,29 @@ def _legacy_hold_owner_directory(identity: str) -> Path:
     return _legacy_hold_directory() / ".staff" / BatchRecipientKey(identity).value
 
 
-def remember_legacy_hold_owner(identity: StaffId, session: str) -> None:
-    """Keep the source of a legacy hold under its fixed staff ID."""
-    if identity == session or not LegacyReviewHoldKey(session).state_path.exists():
-        return
-    source = _legacy_hold_owner_directory(identity) / session
-    if not source.exists():
-        write_text_atomic(source, "", new_file_mode=0o600)
+def legacy_hold_owners(session: str) -> tuple[str, ...]:
+    """Find the staff IDs that recorded this legacy hold."""
+    directory = _legacy_hold_owner_directory(session).parent
+    try:
+        return tuple(sorted(path.name for path in directory.iterdir()
+                            if not path.name.startswith(".") and (path / session).is_file()))
+    except FileNotFoundError:
+        return ()
+
+
+def remember_legacy_hold_owner(identity: StaffId, session: str) -> bool:
+    """Record the source of a legacy hold when it needs a marker."""
+    hold = LegacyReviewHoldKey(session).state_path
+    try:
+        if identity != session and hold.exists():
+            source = _legacy_hold_owner_directory(identity) / session
+            if not source.exists():
+                write_text_atomic(source, "", new_file_mode=0o600)
+    except OSError as error:
+        print(f"Could not record the legacy review hold {str(hold)!r} for staff ID {identity}. {error}",
+              file=sys.stderr)
+        return False
+    return True
 
 
 def staff_legacy_review_keys(identity: str, *sessions: str) -> tuple[LegacyReviewHoldKey, ...]:
@@ -482,9 +498,7 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
     if _is_legacy_review(value):
         if isinstance(typed_at, float):
             _ = datetime.fromtimestamp(typed_at, timezone.utc)
-        saved = tuple(item if item.message_id else replace(item, message_id=hashlib.sha256(
-            f"{path.parent.name}/{path.name}:{index}:{json.dumps(asdict(item), sort_keys=True)}".encode()).hexdigest())
-            for index, item in enumerate(saved))
+        saved = _identify_review_messages(path, saved)
     generation = cast(dict[str, object], value.get("generation") or {})
     pid, started = generation.get("pid"), generation.get("started")
     return RecipientBatchState(typed_at, saved, releasing,
@@ -536,6 +550,12 @@ def _is_legacy_review(record: dict[str, object]) -> bool:
     return "typed_at" not in record and "messages" in record
 
 
+def _identify_review_messages(path: Path, messages: tuple[ReviewMessage, ...]) -> tuple[ReviewMessage, ...]:
+    return tuple(item if item.message_id else replace(item, message_id=hashlib.sha256(
+        f"{path.parent.name}/{path.name}:{index}:{json.dumps(asdict(item), sort_keys=True)}".encode()).hexdigest())
+        for index, item in enumerate(messages))
+
+
 def _migration_batch_state(path: Path) -> RecipientBatchState:
     state = _read_state(path)
     for message in state.saved:
@@ -551,18 +571,22 @@ def merge_legacy_hold(source: Path, target: Path, *, dry_run: bool) -> None:
     """Combine pending review messages under the migration command's locks."""
     incoming = _migration_batch_state(source)
     current = _migration_batch_state(target)
-    if dry_run:
-        return
-
     releasing = current.releasing
     if isinstance(releasing, NoReservedMessageBatch):
         releasing = incoming.releasing
-    paused_receipts = {transfer.receipt for transfer in current.paused}
-    paused = (*current.paused, *(transfer for transfer in incoming.paused if transfer.receipt not in paused_receipts))
-    staged = replace(current, releasing=releasing, paused=paused)
+    elif isinstance(incoming.releasing, ReservedMessageBatch) and releasing != incoming.releasing:
+        raise ValueError("the batches have different release reservations")
+    paused: dict[str, SavedBatchPauseTransfer] = {}
+    for transfer in (*current.paused, *incoming.paused):
+        if paused.setdefault(transfer.receipt, transfer) != transfer:
+            raise ValueError("the batches have different pause transfers for the same receipt")
+    if dry_run:
+        return
+
+    staged = replace(current, releasing=releasing, paused=tuple(paused.values()))
     saved = Counter(json.dumps(asdict(message), sort_keys=True) for message in staged.saved)
     messages = list(staged.messages)
-    for message in incoming.saved:
+    for message in _identify_review_messages(source, incoming.messages):
         identity = json.dumps(asdict(message), sort_keys=True)
         if saved[identity]:
             saved[identity] -= 1
@@ -1236,6 +1260,15 @@ def start_legacy_review_release(session: str, *, previous_session: str = "") -> 
     _start_release(command)
 
 
+def release_after_unrecorded_clear(row: StaffRow, previous_session: str) -> None:
+    """Release the hold with the session ID that the clear proved."""
+    if isinstance(batch_wait(row.kind), BatchWait):
+        command = _release_command(BatchRecipientKey(row.id))
+        _start_release([*command, "--previous-session", previous_session])
+    else:
+        start_legacy_review_release(row.current_session, previous_session=previous_session)
+
+
 def record_user_prompt(key: BatchRecipientKey, at: float) -> None:
     path = key.state_path
     with _locked(path):
@@ -1596,7 +1629,8 @@ def complete_pause_transfers(files: PauseFiles, resume_key: str, at: float, dire
         return
     hold = DirectorPauseHold(files.identity, files.continuation_key, SealedContinuation())
     keys = read_message_keys(directory, require_readable=True)
-    transfers = [transfer for saved in legacy_pause_transfers(files).values() for transfer in saved]
+    legacy, unreadable = legacy_pause_transfers(files)
+    transfers = [transfer for saved in legacy.values() for transfer in saved]
     for key in (BatchRecipientKey(files.identity), *pause_director_batch_keys(files.identity)):
         path = key.state_path
         if path.exists():
@@ -1607,11 +1641,25 @@ def complete_pause_transfers(files: PauseFiles, resume_key: str, at: float, dire
                 and (transfer.resume_key == resume_key or resume_key == files.followup_key)
                 and not _pause_transfer_was_accepted(transfer, keys)):
             hold.keep_review(transfer.messages, at, batch_receipt=transfer.receipt)
+    if unreadable:
+        hold.restore_legacy()
+        try:
+            report = hold.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            report = ""
+        notes = [f"Could not read the legacy review hold {str(path)!r}." for path in unreadable]
+        existing = set(report.splitlines())
+        missing = [note for note in notes if note not in existing]
+        if missing:
+            write_text_atomic(hold.path, report + ("\n" if report else "") + "\n".join(missing) + "\n",
+                              new_file_mode=0o600)
 
 
-def legacy_pause_transfers(files: PauseFiles) -> dict[LegacyReviewHoldKey, tuple[SavedBatchPauseTransfer, ...]]:
+def legacy_pause_transfers(files: PauseFiles
+                           ) -> tuple[dict[LegacyReviewHoldKey, tuple[SavedBatchPauseTransfer, ...]], list[Path]]:
     """Find transfers owned by this pause, including holds named for former sessions."""
     transfers: dict[LegacyReviewHoldKey, tuple[SavedBatchPauseTransfer, ...]] = {}
+    unreadable: list[Path] = []
     for path in sorted(_legacy_hold_directory().glob("*.json")):
         if path.stem.startswith("."):
             continue
@@ -1620,10 +1668,11 @@ def legacy_pause_transfers(files: PauseFiles) -> dict[LegacyReviewHoldKey, tuple
                 saved = tuple(transfer for transfer in _read_state(path).paused if files.owns_transfer(transfer.resume_key))
         except ReviewFileError as error:
             report_review_error(error)
+            unreadable.append(error.path)
             continue
         if saved:
             transfers[LegacyReviewHoldKey(path.stem)] = saved
-    return transfers
+    return transfers, unreadable
 
 
 def pause_director_batch_keys(identity: StaffId) -> tuple[BatchRecipientKey, ...]:

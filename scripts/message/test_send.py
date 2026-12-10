@@ -1585,6 +1585,22 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.send(resume).outcome, "skipped")
         self.assertEqual(len(self.relayed), 1)
 
+    def test_resume_report_names_an_unreadable_legacy_hold(self) -> None:
+        row = self.pause_recipient()
+        self.paused_message("impl", "A readable report.")
+        broken = review_hold.LegacyReviewHoldKey(row.current_session).state_path
+        broken.parent.mkdir(parents=True)
+        _ = broken.write_text("{invalid", encoding="utf-8")
+        resume = self.resume_recipient(row)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(send.send(resume).outcome, "sent")
+            self.assertEqual(send.send(resume).outcome, "skipped")
+
+        report = self.continuation_file().read_text(encoding="utf-8")
+        self.assertIn("A readable report.", report)
+        self.assertEqual(report.count(f"Could not read the legacy review hold {str(broken)!r}."), 1)
+        self.assertEqual(broken.read_text(encoding="utf-8"), "{invalid")
+
     def test_failed_continuation_keeps_messages_after_pause_is_restored(self) -> None:
         row = self.pause_recipient()
         path = self.paused_message("impl", "Report before resume.")

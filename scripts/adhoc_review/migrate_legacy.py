@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Move local review files from current session IDs to staff IDs."""
+"""Move local review files from session IDs to staff IDs."""
 from __future__ import annotations
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -49,6 +49,22 @@ def _validate_session_pair(batch: Path, hold: Path) -> None:
     review_hold.validate_batch_file(batch)
 
 
+def _pending_hold_owner(record: staff.StaffSnapshot, session: str) -> staff.StaffId:
+    member = record.by_member_reference(session)
+    if member is not None:
+        return member.id
+    owners = review_hold.legacy_hold_owners(session)
+    if not owners:
+        return staff.StaffId(session)
+    if len(owners) != 1:
+        raise ValueError("more than one staff marker names this hold")
+    owner, = owners
+    member = record.by_id(staff.StaffId(owner))
+    if member is None:
+        raise ValueError(f"the hold marker names missing staff ID {owner}")
+    return member.id
+
+
 def _move(source: Path, target: Path, locks: set[Path], kind: LegacyFileKind,
           preview: dict[Path, int] | None) -> None:
     with ExitStack() as scope:
@@ -68,6 +84,13 @@ def _move(source: Path, target: Path, locks: set[Path], kind: LegacyFileKind,
                 saved = None
         if kind is LegacyFileKind.PENDING_HOLD and saved is not None:
             print(f"Skipped {source}: {target} exists")
+            return
+        if kind is LegacyFileKind.BATCH and saved is not None:
+            review_hold.merge_legacy_hold(source, target, dry_run=preview is not None)
+            if preview is None:
+                source.unlink()
+            action = "Merged" if preview is None else "Would merge"
+            print(f"{action} {source} -> {target}")
             return
 
         _validate_file(source, kind)
@@ -115,21 +138,20 @@ def main() -> None:
                 continue
             if directory == batches and identity.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
                 continue
-            if kind is LegacyFileKind.PENDING_HOLD:
-                member = record.by_member_reference(identity)
-                owner = staff.StaffId(identity) if member is None else member.id
-            else:
-                if identity in record.rows_by_id:
-                    continue
-                member = record.by_current_session(identity)
-                if member is None:
-                    print(f"Skipped {source}: no matching legacy session")
-                    continue
-                owner = member.id
-            target = destination / (owner + suffix)
-            locks = ({root / ".counts.lock"} if directory == root else
-                     {directory / (identity + ".lock"), destination / (owner + ".lock")})
             try:
+                if kind is LegacyFileKind.PENDING_HOLD:
+                    owner = _pending_hold_owner(record, identity)
+                else:
+                    if identity in record.rows_by_id:
+                        continue
+                    member = record.by_current_session(identity)
+                    if member is None:
+                        print(f"Skipped {source}: no matching legacy session")
+                        continue
+                    owner = member.id
+                target = destination / (owner + suffix)
+                locks = ({root / ".counts.lock"} if directory == root else
+                         {directory / (identity + ".lock"), destination / (owner + ".lock")})
                 if kind is LegacyFileKind.BATCH:
                     try:
                         _validate_session_pair(source, holds / source.name)
@@ -137,7 +159,7 @@ def main() -> None:
                         skipped_session_pairs.add(identity)
                         raise
                 with ExitStack() as scope:
-                    if preview is None and kind is LegacyFileKind.PENDING_HOLD:
+                    if preview is None and kind in (LegacyFileKind.BATCH, LegacyFileKind.PENDING_HOLD):
                         for recipient in sorted({staff.StaffId(identity), owner}):
                             _ = scope.enter_context(review_hold.pause_lock(recipient))
                     _move(source, target, locks, kind, preview)
