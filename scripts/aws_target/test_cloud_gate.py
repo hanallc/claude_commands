@@ -1736,6 +1736,22 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                              ['m7a.8xlarge', 'c7a.8xlarge', 'm7a.4xlarge'])
             self.assertEqual(args[args.index('--product-descriptions') + 1], 'Linux/UNIX')
 
+    def test_live_launch_records_the_interrupted_cheapest_zone(self) -> None:
+        worker, variants = self.live_price_fixture()
+        cheapest, selected = [row for row in variants if row.region == 'eu-south-2'][:2]
+        cloud_gate.append_launch(self.state, {'attempt': 'earlier', 'time': self.now - 1,
+            'result': run_cost.SPOT_INTERRUPTED_RESULT, 'region': cheapest.region,
+            'instance_type': cheapest.instance_type, 'availability_zone': cheapest.zone,
+            'error_code': 'Server.SpotInstanceTermination'}, gate_job=GATE_JOB_NOT_RECORDED)
+
+        self.assertEqual(worker.launch(self.folder, self.request, self.deployment), 'i-fixture')
+
+        launched, = (row for row in self.book.launches() if row.get('result') == 'launched')
+        self.assertEqual((launched['cheapest_zone'], launched['availability_zone']), (cheapest.zone, selected.zone))
+        saved = cloud_gate.read(self.folder / 'launch.json')
+        self.assertIn({'region': cheapest.region, 'instance_type': cheapest.instance_type,
+            'zone': cheapest.zone, 'reason': 'interrupted_zone'}, ledger.rows(saved, 'dropped_offers'))
+
     def test_launch_saves_the_aws_launch_time_from_the_reply(self) -> None:
         worker, _ = self.live_price_fixture()
         launch_time = '2026-01-15T00:01:00Z'

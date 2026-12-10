@@ -1654,7 +1654,7 @@ class GateWorker:
                         reason = 'expired_run'
                     elif (size, region) in eligibility.slow_box_seconds:
                         reason = 'slow_median'
-                    elif (region, zone) in history.interrupted_zones:
+                    elif (region, zone) in placement_history.interrupted_zones:
                         reason = 'interrupted_zone'
                     elif variant not in prices:
                         reason = 'no_live_price'
