@@ -2082,7 +2082,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         def sync(folder: Path) -> None:
             nonlocal settings_syncs
-            if folder == self.root:
+            if folder == self.server.store_folder:
                 settings_syncs += 1
                 if settings_syncs <= 2:
                     raise OSError("Directory sync failed.")
