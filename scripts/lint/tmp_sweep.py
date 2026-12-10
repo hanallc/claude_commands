@@ -998,6 +998,7 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                 with suppress(OSError, ValueError, IndexError):
                     start_ticks = linux_process_stat(task.path).start_ticks
             first_path = len(found)
+            unreadable_before = pid in unreadable
             read_errors = _read_process_paths(task.path, pid, path_prefix, strict=strict, ignored_fds=task_ignored_fds,
                                              found=found, unreadable=unreadable, read_shared_paths=read_shared_paths,
                                              stop_after_first_use=stop_after_first_use,
@@ -1014,10 +1015,12 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
             read_errors.discard(ENOENT)
             if not threaded:
                 read_errors.discard(MissingProcessData.TASK_LINK)
-            missing = {MissingProcessData.DESCRIPTOR, MissingProcessData.TASK_LINK}
-            if not read_errors.isdisjoint(missing):
-                if not _task_still_exists(task.path):
-                    read_errors.difference_update(missing)
+            ended = {MissingProcessData.DESCRIPTOR, MissingProcessData.TASK_LINK, EACCES}
+            if not read_errors.isdisjoint(ended) and not _task_still_exists(task.path):
+                # A task that ends during the scan fails its reads with EACCES or a missing entry.
+                read_errors.difference_update(ended)
+                if not unreadable_before:
+                    unreadable.discard(pid)
             if read_errors:
                 # A thread can hold a capability that its leader lacks, so the kernel can hide one thread alone.
                 capabilities = caller_capabilities() if owned_only and read_errors == {EACCES} else None

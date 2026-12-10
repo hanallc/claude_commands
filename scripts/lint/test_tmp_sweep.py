@@ -1249,6 +1249,24 @@ class ProcessUseTests(TmpSweepCase):
         assert isinstance(used, tmp_sweep.ProcessUsesKnown)
         self.assertEqual(used.unreadable_process_pids, (17,))
 
+    def test_a_process_that_ends_during_the_scan_keeps_the_scan_complete(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17, cwd=str(self.tmp))
+        process = self.proc / "17"
+        fake_process_status(process, "S")
+
+        def ended(_path: AnyStr) -> AnyStr:
+            if process.exists():
+                _ = process.rename(self.proc.parent / "ended")
+            raise PermissionError(EACCES, "denied")
+
+        with mock.patch.object(os, "readlink", side_effect=ended):
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), user_processes_only=True)
+        self.assertIsInstance(used, tmp_sweep.ProcessUsesKnown)
+        assert isinstance(used, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual((used.unreadable_cwd_pids, used.unreadable_process_pids, used.paths), ((), (), []))
+        self.assertEqual(tmp_sweep.user_process_scan_failure(used), "")
+
     def test_missing_descriptor_data_keeps_a_live_process_incomplete(self) -> None:
         fake_caller_capabilities(self.proc)
         fake_process(self.proc, 17)
