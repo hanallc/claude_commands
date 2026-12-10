@@ -4553,8 +4553,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         print(f"review-links Accounts profile queue: {error}", file=sys.stderr)
                     else:
                         payload["queued_profiles"] = [
-                            {key: value for key, value in next_moves.encode_profile_next_move(entry).items()
-                             if key not in ("registry", "registry_host")}
+                            {**{key: value for key, value in next_moves.encode_profile_next_move(entry).items()
+                                if key not in ("registry", "registry_host", "scoped_receipt")},
+                             "cancel_id": entry.controller_request}
                             for entry in queued
                             if (entry.registry_host, entry.registry) == (host, registry.resolve())
                             and entry.outcome in ("", "refused")]
