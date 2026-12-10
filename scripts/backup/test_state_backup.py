@@ -378,6 +378,24 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.assertEqual(result.returncode, 1)
         self.assertFalse(missing_history.exists())
 
+    def test_unreadable_ledger_cannot_hide_history_or_enter_a_restore(self) -> None:
+        book = ledger.CostLedger(self.source)
+        history = self.source / ledger.GATE_BOOKING_HISTORY_NAME
+        self.put(book.path.name, b'{"version": 3,')
+        with closing(sqlite3.connect(history)) as db:
+            db.execute("CREATE TABLE fixture(id INTEGER)").close()
+        result = self.command("run")
+        self.check_run_failed(result, "the cost ledger is unreadable")
+        archive = self.root / "unreadable.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(book.path, arcname=book.path.name)
+        self.write_checksum(archive)
+        destination = self.root / "restore"
+        result = self.command("restore", str(archive), "--into", str(destination))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("the cost ledger is unreadable", result.stderr)
+        self.assertFalse(destination.exists())
+
     def test_second_run_is_unchanged_and_status_lists_last_copy(self) -> None:
         # The empty status starts the script itself, so the command line start keeps its test.
         empty = self.command_line("status")
@@ -594,7 +612,7 @@ os.execvp("mv", sys.argv)
         self.assertEqual(list(self.source.iterdir()), [])
 
     def test_restore_round_trip_matches_manifest_and_keeps_files_private(self) -> None:
-        self.put("cost-ledger.json", b"ledger data")
+        ledger.CostLedger(self.source).record_inventory(ledger.ResourceInventory(0, (), "fixture"))
         self.put("charges/2026-01-15.json", b"\x00line\n")
         last = self.backup()
         archive = self.mac_folder / last["archive"]

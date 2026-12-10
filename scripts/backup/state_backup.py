@@ -230,7 +230,7 @@ def stage_gate_history(source: Path, source_fd: int, target: Path) -> str:
         return stage_file(snapshot_file, None, relative)
 
 
-def check_gate_pair(folder: Path) -> None:
+def check_gate_pair(folder: Path, *, restore: bool = False) -> None:
     book = CostLedger(folder)
     if book.requires_gate_history():
         try:
@@ -239,6 +239,8 @@ def check_gate_pair(folder: Path) -> None:
             raise BackupRefused(f"the gate ledger and history do not match: {error}") from error
     elif (folder / GATE_BOOKING_HISTORY_NAME).exists():
         raise BackupRefused("the gate history requires a version 3 cost ledger")
+    elif restore and book.path.exists():
+        _ = book.read_snapshot()
 
 
 def snapshot(settings: BackupSettings, staged_files: Path) -> BackupManifest:
@@ -273,7 +275,16 @@ def snapshot(settings: BackupSettings, staged_files: Path) -> BackupManifest:
                     with private_file(staged) as output:
                         manifest["files"][relative.as_posix()] = stage_file(file, output, relative)
         # History commits before the ledger. Read the ledger first and validate the pair.
-        if (CostLedger(staged_files).requires_gate_history()
+        book = CostLedger(staged_files)
+        try:
+            requires_history = book.requires_gate_history()
+        except LedgerUnavailable:
+            if os.path.lexists(settings.source / GATE_BOOKING_HISTORY_NAME):
+                raise
+            return manifest
+        if not book.path.is_file() and os.path.lexists(settings.source / GATE_BOOKING_HISTORY_NAME):
+            raise BackupRefused("the gate history requires a readable cost ledger")
+        if (requires_history
                 and any(matches(history, pattern) for pattern in settings.include)
                 and not any(matches(history, pattern) for pattern in settings.exclude)):
             manifest["files"][GATE_BOOKING_HISTORY_NAME] = stage_gate_history(
@@ -451,7 +462,7 @@ def restore(archive: Path, destination: Path, source: Path) -> None:
             stage = Path(temporary) / "files"
             stage.mkdir(mode=0o700)
             extract_archive(data, stage)
-            check_gate_pair(stage)
+            check_gate_pair(stage, restore=True)
             os.rename(stage, destination)
 
 

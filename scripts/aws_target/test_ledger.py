@@ -1905,7 +1905,78 @@ class LedgerTests(CostFixture):
             return ledger.mapping(document['spending_totals'])['monthly']
 
         self.assertEqual(monthly(migrated), monthly(legacy))
-        self.assertNotEqual(monthly(grouped), monthly(legacy))
+        self.assertEqual(monthly(grouped), monthly(legacy))
+
+    def test_migrated_admission_does_not_read_past_bookings(self) -> None:
+        now = self.start + 3600
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        request = ledger.GateReservation('request', now, now + 60, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        recent = replace(request, attempt='recent', at=now - 60, state=ledger.GateTerminated(now, 'i-recent'))
+        old = replace(recent, attempt='old', at=instant('2025-12-31T10:00:00+00:00'),
+                      state=ledger.GateTerminated(instant('2025-12-31T11:00:00+00:00'), 'i-old'))
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((old, recent))
+        migrated = self.root / 'migrated'
+        ledger.CostLedger.migrate_gate_start_copy(self.state, migrated, self.settings, now)
+        book = ledger.CostLedger(migrated)
+        reader = ledger.GateSpendingReader(migrated)
+        with mock.patch('scripts.aws_target.ledger._GateBookingHistory.read',
+                        side_effect=AssertionError('Admission read the ended history')):
+            self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, request), '')
+            self.costs({'daily_limit_usd': '200'})
+            book.refresh_gate_start(self.settings, now)
+            self.assertIsInstance(book.reserve_gate(self.settings, request), ledger.GateReserved)
+            self.assertEqual(book.recheck_gate_booking(self.settings, request.attempt, now), '')
+
+    def test_migrated_launch_recheck_keeps_the_booking_charge_position(self) -> None:
+        now = self.start + 3600
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '1.033333333333333333333333334', 'monthly_limit_usd': '100'})
+        pending = ledger.GateReservation('pending', now, now + 3600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        ended = replace(pending, at=now - 60, state=ledger.GateTerminated(now, 'i-ended'))
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((pending, replace(ended, attempt='ended-1'), replace(ended, attempt='ended-2')))
+        migrated = self.root / 'migrated'
+        ledger.CostLedger.migrate_gate_start_copy(self.state, migrated, self.settings, now)
+        self.assertEqual(self.book.recheck_gate_booking(self.settings, pending.attempt, now), 'daily_limit')
+        self.assertEqual(ledger.CostLedger(migrated).recheck_gate_booking(self.settings, pending.attempt, now), 'daily_limit')
+
+    def test_migrated_active_trial_keeps_gate_and_transfer_addition_order(self) -> None:
+        now = self.start + 3600
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        full = ledger.GateTrialBudget('active', Decimal(10))
+        cap = ledger.GateTrialBudget('transfer', Decimal('1.033333333333333333333333333'))
+        active = ledger.GateReservation('active', now, now + 3600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2',
+                                         mode='gpu-size-trial', trial=full)
+        ended = replace(active, at=now - 60, state=ledger.GateTerminated(now, 'i-ended'))
+        prior = replace(active, trial=cap, attempt='prior', expires=now + 60)
+        copy = ledger.GpuClosureCopy('copy', cap, 'bucket', 'key', ledger.GpuBundleTransfer(100, Decimal(1)),
+                                     now, COUNTED_IN_DAILY_LIMIT, state=ledger.GpuClosureCopyCompleted(now))
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((active, replace(ended, attempt='ended-1'), replace(ended, attempt='ended-2'),
+                                            prior))
+            state.gpu_closure_copies.append(copy)
+        migrated = self.root / 'migrated'
+        ledger.CostLedger.migrate_gate_start_copy(self.state, migrated, self.settings, now)
+        book = ledger.CostLedger(migrated)
+        document = ledger.mapping(cast(object, json.loads(book.path.read_text())))
+        saved = ledger.mapping(ledger.mapping(document['spending_totals'])['trials'])
+        state = self.book.priced_snapshot(now)
+        minimum = config.read_settings(self.settings).box_minimum_seconds
+        for budget in (full, cap):
+            limit, usd = ledger._gpu_trial_budget(state, budget, minimum)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(saved[budget.trial_id], {'limit_usd': str(limit), 'usd': str(usd)})
+        proposal = replace(prior, attempt='proposal')
+        refusal = ledger.GateCapReached('gpu_size_trial_limit_usd')
+        self.assertEqual(self.book.reserve_gate(self.settings, proposal), refusal)
+        self.assertEqual(book.reserve_gate(self.settings, proposal), refusal)
 
     def test_migration_leaves_no_output_if_the_bills_change(self) -> None:
         self.inventory(self.start)
