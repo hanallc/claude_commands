@@ -1984,10 +1984,12 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 """}, session)
             self.assertNotIn("exceptionDetails", result, result)
-            screenshot.assert_called_once()
-            capture = cast(new_item_dialog.LivePageCapture, screenshot.call_args.args[2])
-            self.assertEqual(capture.request.place, settings_page.PAGE_PATH)
-            self.assertIn("<title>Settings</title>", capture.document)
+            # The patch is shared by every server in the process; keep only the Settings page captures.
+            captures = [call.args[2] for call in screenshot.call_args_list
+                        if isinstance(call.args[2], new_item_dialog.LivePageCapture)
+                        and call.args[2].request.place == settings_page.PAGE_PATH]
+            self.assertEqual(len(captures), 1, screenshot.call_args_list)
+            self.assertIn("<title>Settings</title>", captures[0].document)
 
     def test_settings_saves_at_once_and_changes_the_send_hold_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
