@@ -2383,16 +2383,18 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   After the build folder sweep, it calls `tmp_sweep.run_if_due` on natedev (List 749).
   `sweep.py --floor-only` calls `tmp_sweep.run_if_due` before `hold_floor`.
   The tmp sweep lists eligible entries for vetted manual removal.
-  It runs when `tmp-sweep.stamp` in the lint-sweep state folder is at least `RUN_INTERVAL_SECONDS` old (20 hours).
+  It runs when `tmp-sweep.stamp` in the lint-sweep state folder is at least `RUN_INTERVAL_SECONDS` old (one hour).
+  It updates the stamp before each run, so a failed run also waits an hour.
+  A list with rows from the nightly call goes to the staff row that holds the `scratch-folder-cleaner` duty (`staff.duty_holder`).
+  The notice has its own stamp, `tmp-sweep-notice.stamp`, and goes at most once in `NOTICE_INTERVAL_SECONDS` (20 hours).
   A daily timer can start a little early, so the wait is less than a full day.
-  It updates the stamp before each run, so a failed run also waits.
-  A nightly list with rows goes to the staff row that holds the `scratch-folder-cleaner` duty (`staff.duty_holder`).
+  A due notice runs the sweep even when `tmp-sweep.stamp` is less than one hour old.
   That unit removes the folders of ended sessions by `docs/as-built/removal-by-hand.md`. Folders of a running session stay.
-  A failed notice is a failed sweep entry, and the temporary sweep failure notice reports it.
+  No holder, two holders and a failed send are each a failed sweep entry, and the temporary sweep failure notice reports it.
   Run `tmp_sweep.py [--dry-run]` to start an assessment now.
   Run `tmp_sweep.py --plan <new-plan.json>` to save each candidate with `keep` or `remove` and a reason.
   The diagnostic plan requires end evidence from ended workers, an expired scratch task, or a stopped Verify run.
-  Review the daily run's `removal_guard.py` list before manual removal.
+  Review the hourly run's `removal_guard.py` list before manual removal.
   `removal_guard.py remove --list <list.jsonl> --sha256 <hash>` removes only approved build rows.
   On 2026-11-21, nixos 03c7c81 removed the Mac's scheduled `tmp-sweep` job.
   The same change removed the disk-floor jobs on both machines.

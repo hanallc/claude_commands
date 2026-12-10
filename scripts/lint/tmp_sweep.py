@@ -5,10 +5,10 @@ Agents leave shots, traces, gate copies and scratch builds in /tmp/claude and in
 Claude Code's own /tmp/claude-<uid>/<project>/ folders, and nothing removed
 them: on 2026-10-25 the two held 122 GiB and 86 GiB. The nightly job runs
 `sweep.py --unused-folders --all-machines` on natedev once a day. It calls run_if_due,
-which runs this sweep when its last run started RUN_INTERVAL_SECONDS (20 hours) or more ago.
+which runs this sweep when its last run started RUN_INTERVAL_SECONDS (one hour) or more ago.
 `sweep.py --floor-only` calls run_if_due too. No timer runs the sweep on the Mac.
-A daily list with rows goes to the staff row that holds the
-scratch-folder-cleaner duty. That unit removes the folders of ended sessions by
+A list with rows from the nightly call goes to the staff row that holds the
+scratch-folder-cleaner duty, at most once in NOTICE_INTERVAL_SECONDS (20 hours). That unit removes the folders of ended sessions by
 docs/as-built/removal-by-hand.md. Folders of a running session stay.
 `tmp_sweep.py [--dry-run]` runs it at once and sends no notice.
 For hand cleanup use `tmp_sweep.py --plan <new-plan.json>` first; it lists every
@@ -132,8 +132,9 @@ delete_tree = delete_sweep_tree
 GIB = 1 << 30
 HOUR_SECONDS = 3600
 IDLE_SECONDS = 4 * HOUR_SECONDS
-# Daily (List 749). A daily timer can start a little early, so the wait is less than a full day.
-RUN_INTERVAL_SECONDS = 20 * HOUR_SECONDS
+RUN_INTERVAL_SECONDS = HOUR_SECONDS
+# Daily cleaner notice (List 749). A daily timer can start a little early, so the wait is less than a full day.
+NOTICE_INTERVAL_SECONDS = 20 * HOUR_SECONDS
 SCRATCH_CLEANER = "scratch-folder-cleaner"
 CLEANER_SENDER = "scratch sweep"
 LOG_KEEP_SECONDS = 7 * 24 * HOUR_SECONDS
@@ -206,6 +207,7 @@ DELETED_SUFFIX = " (deleted)"
 STATE_ENV = SWEEP_STATE_ENV
 LOG_NAME = "tmp-sweep.jsonl"
 STAMP_NAME = "tmp-sweep.stamp"
+NOTICE_STAMP_NAME = "tmp-sweep-notice.stamp"
 TARGET_DELETES_NAME = "target-deletes.json"
 DRY_RUN_FLAG = "--dry-run"
 
@@ -2150,7 +2152,9 @@ def scratch_cleaners() -> tuple[tuple[str, ...], list[FailedEntry]]:
         holder = staff.duty_holder(staff.local_snapshot(), staff.Duty.SCRATCH_FOLDER_CLEANER)
     except staff.StaffRefused as error:
         return (), [FailedEntry(path=f"{SCRATCH_CLEANER} holder", error=str(error))]
-    return ((), []) if isinstance(holder, staff.NoDutyHolder) else ((holder.name,), [])
+    if isinstance(holder, staff.NoDutyHolder):
+        return (), [FailedEntry(path=f"{SCRATCH_CLEANER} holder", error="no staff row holds the duty")]
+    return (holder.name,), []
 
 
 def notify_scratch_cleaners(listing: Path, count: int, lint_settings: conf.ConfigRead) -> list[FailedEntry]:
@@ -2239,20 +2243,32 @@ def run_if_due(dry_run: bool, now: float | None = None, *,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     notify_cleaners: bool = False,
 ) -> SweepAssessment:
-    """Assess only a due sweep. Move the stamp before the attempt."""
+    """Assess only a due sweep. Move the stamps before the attempt.
+
+    The sweep is due each RUN_INTERVAL_SECONDS. A cleaner notice is due each NOTICE_INTERVAL_SECONDS,
+    and a due notice runs the sweep even when the sweep stamp is new.
+    """
     moment = time.time() if now is None else now
     stamp = state_dir() / STAMP_NAME
-    try:
-        if stamp.stat().st_mtime > moment - RUN_INTERVAL_SECONDS:
-            return SkippedSweepAssessment()
-    except FileNotFoundError:
-        pass
+    notice_stamp = state_dir() / NOTICE_STAMP_NAME
+    notify = notify_cleaners and not stamp_is_recent(notice_stamp, moment, NOTICE_INTERVAL_SECONDS)
+    if not notify and stamp_is_recent(stamp, moment, RUN_INTERVAL_SECONDS):
+        return SkippedSweepAssessment()
     if not dry_run:
-        stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp.touch()
-        os.utime(stamp, (moment, moment))
+        for path in (stamp, notice_stamp) if notify else (stamp,):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            os.utime(path, (moment, moment))
     return CompletedSweepAssessment(run(dry_run, moment, lint_settings=lint_settings, scratch_settings=scratch_settings,
-                                        notify_cleaners=notify_cleaners))
+                                        notify_cleaners=notify))
+
+
+def stamp_is_recent(stamp: Path, moment: float, interval: float) -> bool:
+    """Tell if the stamp moved less than interval seconds before moment."""
+    try:
+        return stamp.stat().st_mtime > moment - interval
+    except FileNotFoundError:
+        return False
 
 
 def main(argv: list[str]) -> int:

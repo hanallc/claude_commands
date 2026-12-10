@@ -2053,7 +2053,7 @@ class LogTests(TmpSweepCase):
         self.assertEqual(status, 0, output)
         self.assert_reviewed(payload)
 
-    def test_a_run_waits_the_daily_interval_after_the_last(self) -> None:
+    def test_a_run_waits_the_run_interval_after_the_last(self) -> None:
         self.now = time.time() + 8 * DAY
         idle = write(self.tmp / "shots" / "1.png")
         run = tmp_sweep.run
@@ -2076,6 +2076,30 @@ class LogTests(TmpSweepCase):
                              tmp_sweep.CompletedSweepAssessment(0))
             self.assertTrue(idle.exists())
         self.assertEqual(len(list((Path.home() / removal_guard.LIST_DIRECTORY).iterdir())), 2)
+
+    def test_the_cleaner_notice_waits_its_own_interval(self) -> None:
+        self.now = time.time() + 8 * DAY
+        notices: list[bool] = []
+
+        def fixture_run(dry_run: bool, now: float, *, lint_settings: conf.ConfigRead,
+                        scratch_settings: conf.ConfigRead, notify_cleaners: bool) -> int:
+            del dry_run, now, lint_settings, scratch_settings
+            notices.append(notify_cleaners)
+            return 0
+
+        def due(moment: float, notify: bool) -> tmp_sweep.SweepAssessment:
+            return tmp_sweep.run_if_due(False, moment, notify_cleaners=notify)
+
+        hour = tmp_sweep.RUN_INTERVAL_SECONDS
+        with mock.patch.object(tmp_sweep, "run", side_effect=fixture_run):
+            self.assertEqual(due(self.now, False), tmp_sweep.CompletedSweepAssessment(0))
+            self.assertEqual(due(self.now + 1, True), tmp_sweep.CompletedSweepAssessment(0))
+            self.assertEqual(due(self.now + 2, True), tmp_sweep.SkippedSweepAssessment())
+            self.assertEqual(due(self.now + hour + 2, True), tmp_sweep.CompletedSweepAssessment(0))
+            self.assertEqual(due(self.now + tmp_sweep.NOTICE_INTERVAL_SECONDS + 1, True),
+                             tmp_sweep.CompletedSweepAssessment(0))
+        self.assertEqual(hour, tmp_sweep.HOUR_SECONDS)
+        self.assertEqual(notices, [False, True, False, True])
 
 
 class ScratchCleanerTests(TmpSweepCase):
@@ -2108,10 +2132,17 @@ class ScratchCleanerTests(TmpSweepCase):
         self.assertIn(self.listing, text)
         self.assertIn("removal-by-hand.md", text)
 
-    def test_no_holder_gets_no_notice(self) -> None:
-        status, calls = self.notified_run(())
-        self.assertEqual(status, 0)
-        self.assertEqual(calls, [])
+    def test_no_holder_fails_the_notice(self) -> None:
+        self.now = self.now + 6 * DAY
+        _ = write(self.tmp / "shots" / "1.png")
+        other = self.unit_row("builds")
+        with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((other,))),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            status = tmp_sweep.run(False, self.now, self.roots(), str(self.proc), notify_cleaners=True)
+        self.assertEqual(status, 1)
+        sender.assert_not_called()
+        self.assertIn(f"{tmp_sweep.SCRATCH_CLEANER} holder", errors.getvalue())
 
     def test_a_failed_notice_fails_the_run(self) -> None:
         self.now = self.now + 6 * DAY
@@ -2129,7 +2160,9 @@ class ScratchCleanerTests(TmpSweepCase):
         with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((holder, other))):
             self.assertEqual(tmp_sweep.scratch_cleaners(), (("resources",), []))
         with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((other,))):
-            self.assertEqual(tmp_sweep.scratch_cleaners(), ((), []))
+            holders, failed = tmp_sweep.scratch_cleaners()
+        self.assertEqual(holders, ())
+        self.assertEqual([entry["path"] for entry in failed], [f"{tmp_sweep.SCRATCH_CLEANER} holder"])
 
     def test_two_holders_fail_the_notice(self) -> None:
         first = self.unit_row("resources", (staff.Duty.SCRATCH_FOLDER_CLEANER,))
