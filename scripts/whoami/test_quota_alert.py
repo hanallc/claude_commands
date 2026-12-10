@@ -914,7 +914,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
 threshold_percent=7
 # range: 0..
 stall_minutes=9
-faults_to=fault-handler
+faults_to=showrunner-faults
 always=always-there
 """), encoding="utf-8")
 
