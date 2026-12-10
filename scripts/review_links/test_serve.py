@@ -21808,6 +21808,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         from scripts.accounts import accounts, next_moves, role_map
         from scripts.agents import member_launch, pane_record, restart, stop_resume
 
+        _ = write_config_fixture(conf.path("machines"))
         directory = self.root / ".claude2"
         registry = self.root / "models.conf"
         usage_file = self.root / "usage.json"
@@ -21826,30 +21827,51 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
               patch.object(next_moves, "read_next_moves", return_value=()),
               patch.object(stop_resume, "detach", return_value=self.root / "move.log") as detach,
               redirect_stderr(StringIO())):
-            producer = fixture_member("producer", name="active-producer")
-            for group, model, left, reason in (
-                ("showrunners", "opus", 0, "claude2 has 0% left this week. The showrunners cannot move to it now."),
-                ("producers", "opus", 60, "claude2 has no Fable capacity left (0%). The producers run on Fable and cannot move to it now."),
-                ("showrunners", "fable", 60, "claude2 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now."),
+            model_catalog = "[claude.families]\nfable=fable\nopus=opus\n[claude.agents]\nfable=high\nopus=high\n"
+            for model, left, reason in (
+                ("opus", 0, "claude2 has 0% left this week. The showrunners cannot move to it now."),
+                ("fable", 60, "claude2 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now."),
             ):
-                with self.subTest(group=group, model=model, left=left):
-                    _ = registry.write_text(
-                        "[claude.families]\nfable=fable\nopus=opus\n[claude.agents]\nfable=medium,high\nopus=high\n"
-                        + "[producer_defaults]\nmodel=claude:fable:medium\n[roles]\n"
-                        + f"producer.active-producer=claude:opus:high\nshowrunner=claude:{model}:high\n")
-                    if group == "producers":
-                        entry = pane_record.launch("w1:p1", str(producer.current_session), str(self.root), {},
-                                                   ["claude", "--model", "opus"])
-                        _, _, arguments = restart.producer_resume(producer, entry, mode=pane_record.NORMAL_CLAUDE_RESUME)
-                        self.assertEqual(arguments[arguments.index("--model") + 1], "fable")
+                with self.subTest(group="showrunners", model=model, left=left):
+                    _ = registry.write_text(model_catalog + f"[roles]\nshowrunner=claude:{model}:high\n")
                     usage_store.write({store_key: {"weekly": {**weekly, "left": left},
                                                    "weekly_fable": {**weekly, "left": 0}}})
-                    status, body = self.post(accounts_page.PAGE_PATH, f"group={group}&move_now=claude2", origin=origin)
+                    status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
                     self.assertEqual((status, json.loads(body)), (400, {"state": "capacity-refused", "reason": reason}))
             detach.assert_not_called()
 
-            _ = registry.write_text("[claude.families]\nfable=fable\nopus=opus\n[claude.agents]\nopus=high\n"
-                                    + "[roles]\nshowrunner=claude:opus:high\n")
+            usage_store.write({store_key: {"weekly": weekly, "weekly_fable": {**weekly, "left": 0}}})
+            producer = fixture_member("producer", name="active-producer")
+            entry = pane_record.launch("w1:p1", str(producer.current_session), str(self.root), {},
+                                       ["claude", "--model", "opus"])
+            fable_refusal = {"state": "capacity-refused", "reason":
+                "claude2 has no Fable capacity left (0%). The producers run on Fable and cannot move to it now."}
+            for model_rows, resumed_model, expected in (
+                ("[roles]\nproducer=claude:fable:high\nproducer.active-producer=claude:opus:high\n",
+                 "opus", (200, {"state": "saved"})),
+                ("[roles]\nproducer=claude:opus:high\nproducer.active-producer=claude:fable:high\n",
+                 "fable", (400, fable_refusal)),
+                ("[producer_defaults]\nmodel=claude:fable:high\n",
+                 "fable", (400, fable_refusal)),
+            ):
+                with self.subTest(group="producers", model_rows=model_rows):
+                    _ = registry.write_text(model_catalog + model_rows)
+                    _, _, arguments = restart.producer_resume(producer, entry, mode=pane_record.NORMAL_CLAUDE_RESUME)
+                    self.assertEqual(arguments[arguments.index("--model") + 1], resumed_model)
+                    detach.reset_mock()
+                    status, body = self.post(accounts_page.PAGE_PATH, "group=producers&move_now=claude2", origin=origin)
+                    self.assertEqual((status, json.loads(body)), expected)
+                    self.assertEqual(detach.call_count, int(status == 200))
+
+            _ = fixture_member("producer", name="default-producer")
+            _ = registry.write_text(model_catalog + "[roles]\nproducer=claude:fable:high\n"
+                                    + "producer.active-producer=claude:opus:high\n")
+            status, body = self.post(accounts_page.PAGE_PATH, "group=producers&move_now=claude2", origin=origin)
+            self.assertEqual((status, json.loads(body)), (400, fable_refusal))
+            detach.assert_not_called()
+
+            detach.reset_mock()
+            _ = registry.write_text(model_catalog + "[roles]\nshowrunner=claude:opus:high\n")
             status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
             self.assertEqual((status, json.loads(body)), (200, {"state": "saved"}))
             detach.assert_called_once()
@@ -21859,8 +21881,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             for model, override, expected_status in (("fable", "opus", 400), ("opus", "fable", 200)):
                 with self.subTest(model=model, override=override):
                     _ = registry.write_text(
-                        "[claude.families]\nfable=fable\nopus=opus\n[claude.agents]\nfable=high\nopus=high\n"
-                        + f"[roles]\nshowrunner=claude:{model}:high\nshowrunner.active-runner=claude:{override}:high\n")
+                        model_catalog + f"[roles]\nshowrunner=claude:{model}:high\nshowrunner.active-runner=claude:{override}:high\n")
                     with role_map.supplied_role_map(routes):
                         self.assertEqual(member_launch.director_launch("showrunner").model, model)
                     detach.reset_mock()

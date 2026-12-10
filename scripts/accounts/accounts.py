@@ -3798,24 +3798,43 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
     return frozenset(families)
 
 
+def _hand_move_producer_settings(configuration: models_registry.LaunchModelConfiguration
+                                 ) -> Generator[models_registry.LaunchSettings]:
+    """Read the resume settings for each producer in the move."""
+    from scripts.production import staff
+
+    names: tuple[str, ...] = ()
+    if registry_rows.approved_role_form(configuration.text):
+        try:
+            with settings_report_scope():
+                members = eligible_producers(staff.local_snapshot(), "claude")
+            names = tuple(dict.fromkeys(row.name for row in members))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    for name in names or ("",):
+        try:
+            yield models_registry.producer_launch_settings(name=name, configuration=configuration)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+
+
 def hand_move_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily | refusals.UnknownFamily]:
-    """Read the model family from the group's launch settings."""
+    """Read the Claude model families the group will use after the move."""
     try:
         if group == "producers":
             configuration = models_registry.launch_snapshot()
-            settings = models_registry.producer_launch_settings(configuration=configuration)
+            settings = _hand_move_producer_settings(configuration)
         else:
             configuration = models_registry.current_launch_snapshot()
             role = "unit" if group == "units" else "showrunner"
-            settings = member_launch.director_launch_settings(role, configuration)
+            settings = (member_launch.director_launch_settings(role, configuration),)
         sections = registry_rows.parse_registry(configuration.text)
     except (OSError, ValueError, subprocess.SubprocessError):
         return frozenset()
-    if settings.kind != "claude":
-        return frozenset()
     aliases = sections.get("claude.families", {})
-    model = aliases.get(settings.model, settings.model)
-    return frozenset({refusals.model_family(model, refusals.registry_families(sections))})
+    known = refusals.registry_families(sections)
+    return frozenset(refusals.model_family(aliases.get(profile.model, profile.model), known)
+                     for profile in settings if profile.kind == "claude")
 
 
 def hand_move_capacity_refusal(group: ClaudeGroup, target: str, weekly_empty: bool,
