@@ -3309,33 +3309,42 @@ BACKFILL_CLOSER = "List 2649 backfill"
 
 def close_backfilled_entries(keys: Collection[tuple[str, str]], verdict: str, production: Path, day: date, *,
                              write: bool = True) -> list[str]:
-    """List 2649: move each open entry row of keys to Reviewed as the backfill tool, not as nate.
+    """Move matching open entries to Reviewed as the backfill tool.
 
-    keys holds (item, short merge) pairs. Only a row with the check words of a record entry and no verdict moves.
-    No verdict exchange runs, so no verdict message goes to a unit or a showrunner. Return the closed row ids;
-    without write, return the ids that would close and change nothing.
+    The keys contain item and short merge pairs.
+    A row must have the check words of a record entry and have no saved verdict.
+    Return the row IDs that close. In preview mode, return the IDs that would close.
     """
     folder = lists_directory()
     closed: list[str] = []
     for path in sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []:
         for row in review_snapshot(path).pending:
-            found = _HASH.search(row.get("Merged", ""))
-            if (found is None or (_plain(row.get(ITEM, "")), found[0][:SHORT]) not in keys
-                    or row.get("Verdict") or not record_entry(row.get(CHECK, ""))):
+            if not _backfill_candidate(row, keys):
                 continue
-            if not write or _edit(path, production, day, _backfill_close(path, row["#"], verdict, day),
+            if not write or _edit(path, production, day, _backfill_close(path, row["#"], keys, verdict, day),
                                   lambda _: f"backfill close {row['#']}"):
                 closed.append(f"{_owner(path)}/{row['#']}")
     return closed
 
 
-def _backfill_close(path: Path, row: str, verdict: str, day: date) -> Callable[[list[str]], bool]:
+def _backfill_candidate(row: Mapping[str, str], keys: Collection[tuple[str, str]]) -> bool:
+    found = _HASH.search(row.get("Merged", ""))
+    return (found is not None and (row.get(ITEM, ""), found[0][:SHORT]) in keys
+            and record_entry(row.get(CHECK, "")) and not row.get("Verdict")
+            and not any(_is_linked_verdict(event) for event in review_events.decode(row.get("Review log", ""))))
+
+
+def _backfill_close(path: Path, row: str, keys: Collection[tuple[str, str]], verdict: str,
+                    day: date) -> Callable[[list[str]], bool]:
     def write(lines: list[str]) -> bool:
         columns, first, end = _table(path, lines, SECTION)
         index = next((index for index in range(first, end) if lines[index].startswith(f"| {row} |")), None)
         if index is None:
             return False
-        cells = dict(zip(columns, _table_cells(lines.pop(index), columns)))
+        cells = dict(zip(columns, _table_cells(lines[index], columns)))
+        if not _backfill_candidate({column: _plain(value) for column, value in cells.items()}, keys):
+            return False
+        _ = lines.pop(index)
         append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), BACKFILL_CLOSER, f"closed: {verdict}"))
         _move_to_reviewed(path, lines, cells, verdict, day)
         return True
@@ -4659,21 +4668,42 @@ def row_merge(cells: dict[str, str]) -> RecordedMerge | MergeNotRecorded:
 LIST_VERDICT_MARK = 'list-verdict:'
 
 
+def _is_linked_verdict(event: review_events.ReviewLog) -> bool:
+    return event.feedback_request_id.startswith(LIST_VERDICT_MARK)
+
+
+def _has_backfill_closure(events: Sequence[review_events.ReviewLog]) -> bool:
+    """Check for a backfill marker after the last withdrawal."""
+    for event in reversed(events):
+        if event.words.startswith(WITHDRAWAL_PREFIX):
+            return False
+        if event.who == BACKFILL_CLOSER:
+            return True
+    return False
+
+
+def closed_by_backfill(events: Sequence[review_events.ReviewLog]) -> bool:
+    """Count a backfill closure only when the Review log has no saved verdict."""
+    return _has_backfill_closure(events) and not any(_is_linked_verdict(event) for event in events)
+
+
 def linked_verdict(row: Mapping[str, str], *, attempt: str = '') -> str:
     """Read the verdict of a linked change, including an open fault."""
-    for event in reversed(review_events.decode(row.get('Review log', ''))):
-        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
+    events = review_events.decode(row.get('Review log', ''))
+    cell = row.get('Verdict', '')
+    for event in reversed(events):
+        if _is_linked_verdict(event):
             if attempt:
                 return event.words if event.feedback_request_id == LIST_VERDICT_MARK + attempt else ''
-            if row.get('Verdict'):
+            if cell and (cell == WITHDRAWN or not _has_backfill_closure(events)):
                 break
             return event.words
-    return '' if attempt else row.get('Verdict', '')
+    return '' if attempt else cell
 
 
 def linked_reviewed_fault(row: Mapping[str, str]) -> bool:
     """Check if a linked row has a failed verdict in the Reviewed table."""
-    verdict = row.get('Verdict', '')
+    verdict = linked_verdict(row) if row.get('Verdict') else ''
     return bool(row.get(ITEM) and verdict and verdict != WITHDRAWN and not lands(verdict))
 
 
@@ -4682,7 +4712,9 @@ def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime)
     marker = LIST_VERDICT_MARK + 'standalone-' + uuid4().hex
     for index in range(len(events) - 1, -1, -1):
         event = events[index]
-        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
+        if _is_linked_verdict(event):
+            if event.words == verdict:
+                return
             break
         if event.words == verdict and event.who == 'nate' and not event.feedback_request_id:
             events[index] = replace(event, feedback_request_id=marker)
@@ -4737,7 +4769,7 @@ def reopen_linked_fault(path: Path, row: Mapping[str, str], production: Path) ->
     day = today()
     local_row = row['#']
     _ = _edit(path, production, day,
-              lambda lines: _write_linked_verdict(path, lines, local_row, row['Verdict'], day, None),
+              lambda lines: _write_linked_verdict(path, lines, local_row, linked_verdict(row), day, None),
               lambda _: f'reopen {local_row}')
 
 

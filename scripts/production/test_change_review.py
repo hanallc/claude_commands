@@ -5549,6 +5549,38 @@ class ActionTest(unittest.TestCase):
                 self.assertEqual(run(*args, "--item", item), (0, f"change-review/{row}: the Item cell is already empty\n", ""))
                 self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), (expected, modified))
 
+    def test_backfill_close_skips_a_verdict_in_the_review_log(self) -> None:
+        from scripts.production import delivery_store, merge_records
+
+        path = change_review.list_file("demo")
+        production = self.path.parent / "production.md"
+        merge = "1234567890"
+        _ = path.write_text(
+            "## To review\n\n| # | Change | Merged | How to check | Item |\n| --- | --- | --- | --- | --- |\n"
+            + f"| C1 | Keep the filter | {merge} | {delivery_store.HIDDEN_CHECK} | L1 |\n"
+            + f"| C2 | Keep the selection | {merge} | {delivery_store.HIDDEN_CHECK} | L2 |\n"
+        )
+        with mock.patch.object(change_review, "_commit"):
+            change_review.record_review_log(
+                path, "C1", "not works: The filter resets.", production,
+                feedback_request_id=change_review.LIST_VERDICT_MARK + "fault",
+            )
+        before = path.read_bytes()
+        keys = {(item, merge[:change_review.SHORT]) for item in ("L1", "L2")}
+        selected = change_review.close_backfilled_entries(
+            keys, merge_records.EARLIER_VERDICT, production, change_review.today(), write=False,
+        )
+        self.assertEqual(selected, ["demo/C2"])
+        snapshot = change_review.review_snapshot(path)
+        stale = replace(snapshot, pending=[{**row, "Review log": ""} for row in snapshot.pending])
+        with (mock.patch.object(change_review, "review_snapshot", return_value=stale),
+              mock.patch.object(change_review, "_commit")):
+            closed = change_review.close_backfilled_entries(
+                {("L1", merge[:change_review.SHORT])}, merge_records.EARLIER_VERDICT, production, change_review.today(),
+            )
+        self.assertEqual(closed, [])
+        self.assertEqual(path.read_bytes(), before)
+
     def test_backfill_skips_the_internal_review_verdict(self) -> None:
         closed = "| C43 | Test timing | showrunner vet: closed as internal | 2026-10-29 |\n"
         _ = self.path.write_text(LIST + closed)

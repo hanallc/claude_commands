@@ -1725,7 +1725,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
                           if action == page_frame.VerdictAction.WORKS else page_frame.SendWithoutName.UNAVAILABLE)
             button = page_frame.verdict_button(
                 page_frame.VerdictItemType.CHANGE, page_frame.VerdictAction(action), primary=primary,
-                selected=linked is not None and linked_change_verdict(item) == action,
+                selected=linked is not None and linked_change_verdict(item).action == action,
                 receiver=receiver, with_words=with_words)
         else:
             style = ' class="primary"' if primary else ''
@@ -2049,13 +2049,25 @@ def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot
     return found
 
 
-def linked_change_verdict(item: ReviewItem) -> str:
+class NoMatchingVerdictAction(Enum):
+    ABSENT = 'no matching verdict action'
+
+
+@dataclass(frozen=True)
+class LinkedChangeVerdict:
+    words: str
+    action: page_frame.VerdictAction | NoMatchingVerdictAction
+
+
+def linked_change_verdict(item: ReviewItem) -> LinkedChangeVerdict:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
     verdict = change_review.linked_verdict(source.row)
     if change_review.lands(verdict):
-        return 'works'
-    return 'not works' if re.match(r'^not works(?:\s|:|$)', verdict, re.IGNORECASE) else ''
+        return LinkedChangeVerdict(verdict, page_frame.VerdictAction.WORKS)
+    if re.match(r'^not works(?:\s|:|$)', verdict, re.IGNORECASE):
+        return LinkedChangeVerdict(verdict, page_frame.VerdictAction.NOT_FIXED)
+    return LinkedChangeVerdict(verdict, NoMatchingVerdictAction.ABSENT)
 
 
 def linked_change_state(item: ReviewItem) -> ReviewState:
