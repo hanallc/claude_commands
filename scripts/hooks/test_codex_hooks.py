@@ -726,7 +726,7 @@ raise SystemExit(codex_hooks.main())
         configuration = Path(self.environment["CONF_DIR"])
         _ = write_config_fixture(configuration / "compaction_marker.conf", "retention_hours=24\n")
         _ = write_config_fixture(configuration / "idle_update.conf")
-        models = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}})
+        models = write_registry(configuration / "models.conf", {'roles': {'producer': 'codex:gpt-test:high'}})
         for family in ("claude", "codex"):
             names = ("producer", "showrunner", "unit", "worker", "designer", "reviewer")
             ids = {role: staff.native_id(fixture_runtime_id(f"{self.root.name}-{family}-{role}")) for role in names}

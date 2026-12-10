@@ -60,11 +60,15 @@ def admission_policy_fixture() -> AdmissionPolicy:
 
 # The committed configuration folder; each fixture copy reads its templates here.
 _CONFIG_ROOT = Path(__file__).resolve().parents[2] / "config"
+_ROLE_CONFIG_FIXTURES = Path(conf_fixture.__file__).with_name("fixtures") / "role_migration" / "migrated"
+_ROLE_CONFIG_NAMES = frozenset(("models.conf", "cli.conf"))
 
 
 def _template(name: str) -> Path:
     if name == ADMISSION_CONFIG_FIXTURE.name:
         return ADMISSION_CONFIG_FIXTURE
+    if name in _ROLE_CONFIG_NAMES:
+        return _ROLE_CONFIG_FIXTURES / f"{name}.fixture"
     return _CONFIG_ROOT / name
 
 
@@ -84,7 +88,7 @@ UNREACHABLE_WAIT_FIXTURE = UNREACHABLE_WAIT_LINES + stall_timeout_lines()
 
 def fixture_config_lines(source: Path, existing: str, overrides: str) -> list[str]:
     text = source.read_text(encoding="utf-8") if source.exists() else ""
-    return conf_fixture.config_lines(source.name, text, existing, overrides,
+    return conf_fixture.config_lines(source.name.removesuffix(".fixture"), text, existing, overrides,
                                      settings=conf.settings, decimal=conf.decimal,
                                      explicit=source == ADMISSION_CONFIG_FIXTURE)
 
@@ -124,7 +128,8 @@ def write_main_checkout_fixture(directory: Path, word: str, checkout: Path) -> N
 
 def copy_config_file_fixture(source: Path, destination: Path) -> Path:
     """Copy one config with shifted numbers and pinned words."""
-    text = _copied_config_text(source.name, _template_text(source), source == ADMISSION_CONFIG_FIXTURE)
+    text = _copied_config_text(source.name.removesuffix(".fixture"), _template_text(source),
+                               source == ADMISSION_CONFIG_FIXTURE)
     _ = destination.write_text(text, encoding="utf-8")
     return destination
 
@@ -184,7 +189,8 @@ def copy_config_fixture(source: Path, destination: Path) -> Path:
     def copy_file(original: str, target: str) -> str:
         path = Path(original)
         if path.name.endswith(".conf"):
-            return str(copy_config_file_fixture(path, Path(target)))
+            fixture = _template(path.name) if path.parent == _CONFIG_ROOT and path.name in _ROLE_CONFIG_NAMES else path
+            return str(copy_config_file_fixture(fixture, Path(target)))
         return shutil.copy2(original, target)
 
     return shutil.copytree(source, destination, copy_function=copy_file)

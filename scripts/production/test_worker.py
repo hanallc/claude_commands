@@ -951,7 +951,9 @@ class WorkerCommandTests(unittest.TestCase):
                     saved = worker_panes.checked_role_policy("impl", "codex")
                     assert isinstance(saved, worker_panes.CheckedRolePolicy)
                     policies[row.current_session] = saved
-                    _ = write_registry(case.fixture.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+                    _ = write_registry(case.fixture.root / "conf/models.conf", {
+                        'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+                    })
                     self.assertEqual(worker_panes.launch_policy("impl").settings.kind, "claude")
 
                 target = agent_accounts.CodexHomeHoldingLogin("codex2", case.fixture.root / ".codex2", "fixture")
@@ -6278,7 +6280,9 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(status.read_text(), "done\n")
 
     def test_answer_keeps_prompt_for_a_blocked_claude_worker(self) -> None:
-        _ = write_registry(self.fixture.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+        _ = write_registry(self.fixture.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        })
         opened = self.opened()
         self.agent.finish_after = 1
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
@@ -6294,7 +6298,9 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn("DONE ", self.agent.answers[0][1])
 
     def test_claude_without_a_transcript_receives_its_first_dispatch_prompt(self) -> None:
-        _ = write_registry(self.fixture.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+        _ = write_registry(self.fixture.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        })
         opened = self.opened()
         backend = staff.backend(opened.row)
         self.assertIsInstance(backend, staff.ClaudeBackend)
@@ -6358,7 +6364,9 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(len([entry for entry in world.commands if entry[:2] == ("agent", "wait")]), 1)
 
     def test_claude_delivery_returns_before_its_prompt_enters_the_transcript(self) -> None:
-        _ = write_registry(self.fixture.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+        _ = write_registry(self.fixture.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        })
         self.agent.defer_prompt_transcript = True
         identities: list[staff.StaffId] = []
         threads: list[str] = []
@@ -6528,7 +6536,7 @@ class WorkerCommandTests(unittest.TestCase):
         for effort, hook_ran in (("high", True), ("low", True), ("high", False), ("low", False)):
             with self.subTest(fix_effort=effort, hook_ran=hook_ran):
                 _ = write_registry(self.fixture.root / "conf/models.conf", {
-                    "direct.codex": {"fix": f"gpt-test:{effort}"},
+                    'roles': {'worker.fix': 'codex:' + f'gpt-test:{effort}' + ', ' + 'claude:opus:high'},
                 }, update=True)
                 submitted = len(self.agent.submitted)
                 self.assertEqual(self.dispatch(), worker.ExitCode.OK)
@@ -6811,7 +6819,9 @@ class WorkerCommandTests(unittest.TestCase):
             with self.subTest(family=family):
                 with ExitStack() as cleanup:
                     case = set_up_fixture(cleanup.callback, WorkerCommandTests("runTest"))
-                    _ = write_registry(case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+                    _ = write_registry(case.fixture.root / "conf/models.conf", {
+                        'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                    })
                     rows: list[staff.StaffRow] = []
                     targets: list[str] = []
                     close = case.fixture.world.close_tab_confirmed
@@ -7436,7 +7446,7 @@ class WorkerCommandTests(unittest.TestCase):
                     hold_id = ""
                     if after_hold:
                         _ = write_registry(case.fixture.root / "conf/models.conf", {
-                            "assignments": {"direct": "codex", "direct.review": "claude"},
+                            'roles': {'worker.implement': 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
                         })
                         until = datetime.now(timezone.utc) + timedelta(hours=1)
                         added = test_holds.add_fixture_hold("account:claude2", case.prompt, until)
@@ -7507,6 +7517,9 @@ class WorkerCommandTests(unittest.TestCase):
                         case.assertEqual(ended.returncode, 0, ended.stdout + ended.stderr)
                         requests = case.fixture.world.requests
                         if after_hold == "use_requested_review_policy":
+                            _ = write_registry(case.fixture.root / "conf/models.conf", {
+                                "roles": {"worker.review": "codex:gpt-test:high, claude:opus:xhigh"},
+                            }, update=True)
                             before = len(requests)
                             policy = worker_panes.LaunchPolicy(
                                 models_registry.LaunchSettings("codex", "fixture-review", "low", ""), "read-only", "plan")
@@ -7596,14 +7609,14 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_configured_model_uses_the_selected_account_catalog(self) -> None:
         _ = write_registry(self.fixture.root / "conf/models.conf", {
-            "assignments": {"direct": "claude"}, "direct.claude": {"impl": "sonnet:high"},
+            'roles': {'worker.implement': 'claude:sonnet:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
         })
         environment = claude_catalog_environment(self.fixture.root / "caller-account", {
             "opus": "claude-opus-caller-fixture", "sonnet": "claude-sonnet-caller-fixture",
         })
         selected = accounts.claude_account_dir("claude2")
         _ = claude_catalog_environment(selected, {"sonnet": "claude-sonnet-role-fixture"})
-        for index, model in enumerate(("opus", "claude-opus-saved-fixture")):
+        for index, model in enumerate(("sonnet", "claude-sonnet-role-fixture")):
             name = f"override-{index}"
             with (self.subTest(model=model), patch.dict(os.environ, environment),
                   patch.object(herdr, "launch_prepared_agent", side_effect=self.fixture.world.launch_through_herdr)):
@@ -7749,6 +7762,9 @@ class WorkerCommandTests(unittest.TestCase):
         _ = self.prompt.write_text(f"Read {source.name} in main and return the design verdict.")
         self.agent.finish_after = 1
         families: dict[staff.WorkerRole, Literal["claude", "codex"]] = {"review": "claude", "astra-reviewer": "codex"}
+        _ = write_registry(self.fixture.root / "conf/models.conf", {
+            "roles": {"worker.review": "claude:opus:high", "design_reviewer": "codex:gpt-test:high"},
+        }, update=True)
 
         def launch_policy(role: staff.WorkerRole,
                           family: Literal["claude", "codex", "assigned"] = "assigned",
@@ -8252,8 +8268,7 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_role_changes_read_completion_before_recording_the_new_pass(self) -> None:
         _ = write_registry(self.fixture.root / "conf/models.conf", {
-            "design_roles.claude": {"designer": "sonnet:high"},
-            "design_roles.codex": {"designer": "gpt-test:low"},
+            'roles': {'designer': 'codex:gpt-test:low, claude:sonnet:high'},
         }, update=True)
         for role in ("review", "astra-designer"):
             with self.subTest(role=role):
@@ -8950,7 +8965,7 @@ class WorkerCommandTests(unittest.TestCase):
         for family, name in (("codex", "impl"), ("claude", "claude-impl")):
             with self.subTest(family=family):
                 _ = write_registry(self.fixture.root / "conf/models.conf", {
-                    "assignments": {"direct": family}, "direct.claude": {"impl": "sonnet:high"},
+                    'roles': {'worker.implement': 'claude:sonnet:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:sonnet:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
                 })
                 opened = self.opened(name)
                 _ = staff.set_worker_role(opened.row.id, staff.KnownWorkerRole("impl"))
@@ -9272,7 +9287,9 @@ class WorkerCommandTests(unittest.TestCase):
                     case.assertEqual(added.returncode, 0, added.stdout + added.stderr)
                     hold_id = added.stdout.strip()
                 if scope == "account:claude2":
-                    _ = write_registry(case.fixture.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+                    _ = write_registry(case.fixture.root / "conf/models.conf", {
+                        'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+                    })
                     route = role_map.RoleMap({}, "codex1", role_map.NamedWorkersClaudeAccount("claude2", until))
                     directory = case.fixture.root / ".claude2"
                     _ = cleanup.enter_context(patch.object(accounts, "read_role_map", return_value=route))
@@ -9285,7 +9302,9 @@ class WorkerCommandTests(unittest.TestCase):
                       patch.object(accounts, "prepare_claude_launch") as prepare):
                     for arguments in commands:
                         with self.subTest(command=arguments[0]):
-                            case.assertEqual(case.command(*arguments), (2, "", f"worker.py: {reason}\n"))
+                            code, output, error = case.command(*arguments)
+                            case.assertEqual((code, output), (worker.ExitCode.REFUSED, ""))
+                            case.assertIn(reason, error)
                 prepare.assert_not_called()
                 case.assertEqual(len(case.fixture.world.launches), launches)
                 case.assertEqual(case.agent.submitted, [])
@@ -9323,26 +9342,27 @@ class WorkerCommandTests(unittest.TestCase):
         _ = staff.set_worker_role(claude.id, staff.KnownWorkerRole("impl"))
         _ = staff.set_worker_role(codex.id, staff.KnownWorkerRole("test"))
         registry = self.fixture.root / "conf/models.conf"
-        roles = {f"worker.{claude.id}.model": "claude:opus:high", f"worker.{codex.id}.model": "codex:gpt-fixture:high"}
+        roles = {f"worker.{claude.id}": "claude:opus:high", f"worker.{codex.id}": "codex:gpt-fixture:high"}
         catalog = {"codex.agents": {"gpt-fixture": "high"}, "claude.agents": {"opus": "high"}}
         until = datetime.now(timezone.utc) + timedelta(hours=1)
         hold = test_holds.add_fixture_hold("codex", self.prompt, until)
         self.assertEqual(hold.returncode, 0, hold.stdout + hold.stderr)
         before = len(self.fixture.world.launches)
-        _ = write_registry(registry, catalog | {"assignments": {"direct": "codex", "direct.impl": None},
-                            "direct.codex": {"impl": "gpt-fixture:high"}}, update=True)
+        _ = write_registry(registry, catalog | {
+            'roles': {'worker.implement': 'codex:gpt-fixture:high, claude:opus:high', 'worker.test': 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'codex:gpt-test:high, claude:opus:xhigh'},
+        }, update=True)
         for row in (claude, codex):
-            with self.subTest(legacy_worker=row.name):
+            with self.subTest(default_worker=row.name):
                 code, _, errors = self.command("add", "impl", "--name", row.name)
                 self.assertEqual(code, worker.ExitCode.REFUSED, errors)
                 self.assertIn(test_holds.WORKER_HOLD_QUOTE, errors)
         self.assertEqual(len(self.fixture.world.launches), before)
-        _ = write_registry(registry, {"roles": roles | {"worker.implement.model": "codex:gpt-fixture:high"}}, update=True)
+        _ = write_registry(registry, {"roles": roles | {"worker.implement": "codex:gpt-fixture:high"}}, update=True)
         code, _, errors = self.command("add", "impl", "--name", claude.name)
         self.assertEqual(code, worker.ExitCode.OK, errors)
         self.assertEqual(len(self.fixture.world.launches), before + 1)
         self.assertEqual(self.fixture.world.requests[-1][0], "claude")
-        _ = write_registry(registry, {"roles": roles | {"worker.implement.model": "claude:opus:high"}}, update=True)
+        _ = write_registry(registry, {"roles": roles | {"worker.implement": "claude:opus:high"}}, update=True)
         state = self.run_dir / "progress_history_state.json"
         command = ("assign", "impl", str(self.prompt), "--session-dir", str(self.run_dir), "--slot", codex.name,
                    "--phase", "8", "--kind", "impl", "--launcher-command", '["assign.sh"]', "--to", codex.id)
@@ -9375,7 +9395,7 @@ class WorkerCommandTests(unittest.TestCase):
         current = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
         self.fixture.world.add(current, "w1:p1", family="codex", live=False)
         _ = write_registry(self.fixture.root / "conf/models.conf", {
-            "roles": {"worker.implement.model": "claude:opus:high", f"worker.{current.id}.model": "codex:gpt-fixture:high"},
+            "roles": {"worker.implement": "claude:opus:high", f"worker.{current.id}": "codex:gpt-fixture:high"},
             "codex.agents": {"gpt-fixture": "high", "gpt-explicit": "medium"},
         }, update=True)
         with patch.object(pane_record, "RECORD_DIR", pane_launch.record_directory()):

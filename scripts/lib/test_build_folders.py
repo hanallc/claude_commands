@@ -5418,9 +5418,12 @@ assert not loaded, loaded
         sources = Path(__file__).resolve().parents[2] / "config"
         admission = config.parent / ADMISSION_CONFIG_FIXTURE.name
         self.assertEqual(conf.read(admission).values(), conf.read(ADMISSION_CONFIG_FIXTURE).values())
+        private_profiles = sources.parent / "scripts/lib/fixtures/role_migration/migrated"
         for source in sources.glob("*.conf"):
             if source.name != ADMISSION_CONFIG_FIXTURE.name:
-                expected = source.read_bytes()
+                template = (private_profiles / f"{source.name}.fixture"
+                            if source.name in ("models.conf", "cli.conf") else source)
+                expected = template.read_bytes()
                 if source.name == config.name:
                     private = os.fsencode(copied.resolve() / "build")
                     expected = expected.replace(b"roots.build=~/build", b"roots.build=" + private)

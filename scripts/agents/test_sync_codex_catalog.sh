@@ -64,9 +64,8 @@ effective_registry() {
 
 
 test_registry_comments() (
-    local_format="$1"
-    fixtures="$SCRIPT_DIR/../lib/fixtures/role_migration/$local_format"
-    directory="$TEST_DIR/$local_format"
+    fixtures="$SCRIPT_DIR/../lib/fixtures/role_migration/migrated"
+    directory="$TEST_DIR/comments"
     AGENTS="$directory/models.conf"
     CODEX_CONFIG="$directory/config.toml"
     MODELS_CACHE="$directory/models_cache.json"
@@ -87,9 +86,9 @@ models = [{"slug": slug, "visibility": "list",
           for slug, efforts in agents.items()]
 Path(sys.argv[2]).write_text(json.dumps({"models": models}), encoding="utf-8")
 PYTHON
-    run_sync >/dev/null 2>"$STDERR_FILE" || fail "sync failed on the $local_format registry: $(<"$STDERR_FILE")"
+    run_sync >/dev/null 2>"$STDERR_FILE" || fail "sync failed on the fixture registry: $(<"$STDERR_FILE")"
     grep -q '^gpt-6.3-sol=low,medium,high$' "$AGENTS" \
-        || fail "sync did not add the new model to the $local_format registry"
+        || fail "sync did not add the new model to the fixture registry"
     "$SCRIPT_DIR/../lib/py" - "$AGENTS" <<'PYTHON' || fail "sync left a registry row outside a comment block"
 import sys
 from pathlib import Path
@@ -101,8 +100,7 @@ for violation in violations:
 raise SystemExit(1 if violations else 0)
 PYTHON
 )
-test_registry_comments legacy
-test_registry_comments migrated
+test_registry_comments
 
 test_model_families() (
     AGENTS="$TEST_DIR/families/models.conf"
@@ -110,9 +108,8 @@ test_model_families() (
     MODELS_CACHE="$TEST_DIR/families.json"
     SYNC_STATE="$TEST_DIR/family-state/last_success"
     write_test_registry "$AGENTS" --replace-provided-sections \
-        assignments/direct=codex \
-        direct.codex/impl=sol:xhigh \
-        direct.codex/review=astra:high \
+        roles/worker.implement=codex:sol:xhigh \
+        roles/worker.review=codex:astra:high \
         codex.agents/gpt-9-sol=high \
         codex.agents/gpt-6.9-sol=high,xhigh \
         codex.agents/gpt-6.10-sol=high,xhigh \
@@ -137,7 +134,7 @@ import re
 import sys
 path = Path(sys.argv[1])
 text = path.read_text().replace("\n\n[codex.families]", "\n[codex.families]")
-path.write_text(re.sub(r"^(direct|gpt-[^=\n]*)=", r"\1 = ", text, flags=re.MULTILINE))
+path.write_text(re.sub(r"^(worker\.implement|gpt-[^=\n]*)=", r"\1 = ", text, flags=re.MULTILINE))
 PYTHON
     printf '%s\n' 'model = "gpt-9-sol"' > "$CODEX_CONFIG"
     cat > "$MODELS_CACHE" <<'EOF'
@@ -223,8 +220,7 @@ test_family_repairs() (
     MODELS_CACHE="$TEST_DIR/family-repairs.json"
     SYNC_STATE="$TEST_DIR/family-repairs-state/last_success"
     write_test_registry "$AGENTS" --replace-provided-sections \
-        assignments/direct=codex \
-        direct.codex/impl=sol:high \
+        roles/worker.implement=codex:sol:high \
         codex.agents/gpt-6.1-sol=high \
         codex.agents/gpt-6-luna=high \
         codex.families/luna=gpt-6-luna \
@@ -306,24 +302,23 @@ EOF
         grep -q '^sol=gpt-6.1-sol$' <(effective_registry) \
             || fail "generated family version tie depended on cache order: $slug_order"
     done
-    grep -q '^impl=sol:high$' "$AGENTS" || fail "family repairs changed the assignment"
+    grep -q '^worker.implement=codex:sol:high$' "$AGENTS" || fail "family repairs changed the assignment"
     echo "sync_codex_catalog family repair tests passed"
 )
 
 test_family_repairs
 
-legacy_rows=(--bare-row unmanaged.models/gpt-legacy
+unmanaged_rows=(--bare-row unmanaged.models/gpt-legacy
              --bare-row unmanaged.efforts/medium --bare-row unmanaged.efforts/high)
-write_test_registry "$AGENTS" "${legacy_rows[@]}" --replace-provided-sections --replace-section codex.families \
+write_test_registry "$AGENTS" "${unmanaged_rows[@]}" --replace-provided-sections --replace-section codex.families \
     unmanaged.defaults/model=gpt-legacy \
     unmanaged.defaults/effort=medium \
-    assignments/direct=codex \
-    direct.codex/impl=gpt-new:high \
+    roles/worker.implement=codex:gpt-new:high \
     codex.agents/gpt-legacy=medium \
     codex.agents/gpt-new=low,medium,high \
     claude.agents/fable=low,medium,high,max \
     claude.agents/sonnet=low,medium,high,max
-cp "$AGENTS" "$TEST_DIR/legacy-before.conf"
+cp "$AGENTS" "$TEST_DIR/registry-before.conf"
 
 printf '%s\n' 'model = "gpt-selected"' 'model_reasoning_effort = "high"' > "$CODEX_CONFIG"
 cat > "$MODELS_CACHE" <<'EOF'
@@ -360,11 +355,10 @@ assert_contains "$stderr_text" "leaving it out of [codex.agents]" \
     || fail "an incomplete catalog closed the freshness gate"
 
 expected="$TEST_DIR/expected.conf"
-write_test_registry "$expected" "${legacy_rows[@]}" --replace-provided-sections --replace-section codex.families \
+write_test_registry "$expected" "${unmanaged_rows[@]}" --replace-provided-sections --replace-section codex.families \
     unmanaged.defaults/model=gpt-legacy \
     unmanaged.defaults/effort=medium \
-    assignments/direct=codex \
-    direct.codex/impl=gpt-new:high \
+    roles/worker.implement=codex:gpt-new:high \
     codex.agents/gpt-selected=low,high \
     codex.agents/gpt-legacy=medium \
     codex.agents/gpt-new=low,medium,high,xhigh \
@@ -372,11 +366,11 @@ write_test_registry "$expected" "${legacy_rows[@]}" --replace-provided-sections 
     claude.agents/sonnet=low,medium,high,max
 diff -u <(registry_records < "$expected") <(effective_registry | registry_records) || fail "sync wrote the wrong [codex.agents] output"
 
-before_legacy="$TEST_DIR/legacy-prefix-before"
-after_legacy="$TEST_DIR/legacy-prefix-after"
-sed -n '1,/^\[codex.agents\]$/p' "$TEST_DIR/legacy-before.conf" | sed '$d' > "$before_legacy"
-sed -n '1,/^\[codex.agents\]$/p' "$AGENTS" | sed '$d' > "$after_legacy"
-cmp "$before_legacy" "$after_legacy" || fail "sync changed a legacy registry section"
+before_catalog="$TEST_DIR/registry-prefix-before"
+after_catalog="$TEST_DIR/registry-prefix-after"
+sed -n '1,/^\[codex.agents\]$/p' "$TEST_DIR/registry-before.conf" | sed '$d' > "$before_catalog"
+sed -n '1,/^\[codex.agents\]$/p' "$AGENTS" | sed '$d' > "$after_catalog"
+cmp "$before_catalog" "$after_catalog" || fail "sync changed a section before the catalog"
 
 run_sync --check >/dev/null 2>"$STDERR_FILE" \
     || fail "--check rejected a current catalog"
@@ -388,18 +382,17 @@ stderr_text="$(<"$STDERR_FILE")"
     || fail "unparseable Claude help produced an alias warning"
 
 write_test_registry "$AGENTS" --replace-provided-sections \
-    assignments/direct=codex \
-    direct.codex/impl=gpt-new:high \
+    roles/worker.implement=codex:gpt-new:high \
     codex.agents/gpt-new=high \
     claude.agents/fable=low,medium,high,max \
     claude.agents/opus=low,medium,high,max \
     claude.agents/sonnet=low,medium,high,max
 printf '%s\n' 'model = "gpt-uncached"' > "$CODEX_CONFIG"
 run_sync >/dev/null 2>"$STDERR_FILE" \
-    || fail "sync required a legacy section"
+    || fail "sync rejected the role and catalog sections"
 stderr_text="$(<"$STDERR_FILE")"
 [[ "$stderr_text" != *"Claude model alias"* && "$stderr_text" != *"is assigned to"* ]] \
-    || fail "new-sections-only sync produced an unexpected registry warning"
+    || fail "role catalog sync produced an unexpected registry warning"
 if grep -q '^gpt-empty' <(effective_registry); then
     fail "model without reasoning levels was written to [codex.agents]"
 fi
@@ -412,9 +405,8 @@ if grep -q '^bad:slug=' <(effective_registry); then
 fi
 
 write_test_registry "$AGENTS" --replace-provided-sections \
-    assignments/direct=codex \
-    direct.codex/impl=gpt-retired:high \
-    direct.codex/test=gpt-retired:medium \
+    roles/worker.implement=codex:gpt-retired:high \
+    roles/worker.test=codex:gpt-retired:medium \
     codex.agents/gpt-retired=low,medium,high,xhigh \
     codex.agents/gpt-current=medium,high \
     claude.agents/fable=low,medium,high,max \
@@ -428,13 +420,11 @@ cat > "$MODELS_CACHE" <<'EOF'
 EOF
 run_sync >/dev/null 2>"$STDERR_FILE"
 stderr_text="$(<"$STDERR_FILE")"
-assert_contains "$stderr_text" "direct.impl is assigned to 'gpt-retired'" \
+assert_contains "$stderr_text" "worker.implement.model is assigned to 'gpt-retired'" \
     "stale impl row warning did not name the row"
 assert_contains "$stderr_text" "/default_models direct.impl <agent>[:<effort>]" \
     "stale row warning did not name the task reconfiguration command"
-assert_contains "$stderr_text" "/default_models direct <family>" \
-    "stale row warning did not name the family reconfiguration command"
-assert_contains "$stderr_text" "direct.test is assigned to 'gpt-retired'" \
+assert_contains "$stderr_text" "worker.test.model is assigned to 'gpt-retired'" \
     "sync did not warn once for each stale assigned row"
 [[ "$(grep -c "is assigned to 'gpt-retired'" "$STDERR_FILE")" -eq 2 ]] \
     || fail "sync emitted the wrong number of stale-row warnings"
@@ -445,7 +435,7 @@ test_approved_role_pins() (
     AGENTS="$TEST_DIR/approved/models.conf"
     MODELS_CACHE="$TEST_DIR/approved-cache.json"
     SYNC_STATE="$TEST_DIR/approved-state/last_success"
-    write_test_registry "$AGENTS" --replace-provided-sections --replace-section assignments \
+    write_test_registry "$AGENTS" --replace-provided-sections \
         roles/producer=claude:opus:high \
         roles/showrunner=claude:opus:high \
         roles/unit=claude:opus:high \
@@ -462,7 +452,8 @@ test_approved_role_pins() (
         codex.agents/gpt-retired=low,medium,high,xhigh \
         codex.agents/gpt-9-sol=medium,high \
         claude.agents/opus=low,medium,high,max
-    printf '%s\n' 'family=claude' 'interactive.claude.model=opus:high' \
+    printf '%s\n' 'interactive.family=claude' 'merge_branch.family=claude' \
+        'interactive.claude.model=opus:high' \
         'merge_branch.claude.model=opus:high' > "$(dirname "$AGENTS")/cli.conf"
     printf '%s\n' '{"models":[{"slug":"gpt-9-sol","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}' \
         > "$MODELS_CACHE"
@@ -484,24 +475,23 @@ test_approved_role_pins() (
 )
 test_approved_role_pins
 
-test_legacy_sync_uses_only_the_loaded_registry_table() (
-    AGENTS="$TEST_DIR/legacy-table/models.conf"
-    CODEX_CONFIG="$TEST_DIR/legacy-table.toml"
-    MODELS_CACHE="$TEST_DIR/legacy-table.json"
-    SYNC_STATE="$TEST_DIR/legacy-table-state/last_success"
+test_sync_uses_the_loaded_registry_for_model_pins() (
+    AGENTS="$TEST_DIR/catalog-table/models.conf"
+    CODEX_CONFIG="$TEST_DIR/catalog-table.toml"
+    MODELS_CACHE="$TEST_DIR/catalog-table.json"
+    SYNC_STATE="$TEST_DIR/catalog-table-state/last_success"
     mkdir -p "$(dirname "$AGENTS")"
-    write_test_registry "$AGENTS" --replace-provided-sections --replace-section cli.codex \
-        assignments/direct=codex \
-        direct.codex/impl=gpt-current:high \
+    write_test_registry "$AGENTS" --replace-provided-sections \
+        roles/worker.implement=codex:gpt-current:high \
         codex.agents/gpt-current=high
     printf '%s\n' 'model = "gpt-current"' > "$CODEX_CONFIG"
     printf '%s\n' '{"models":[{"slug":"gpt-current","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}' \
         > "$MODELS_CACHE"
-    run_sync >/dev/null 2>"$STDERR_FILE" || fail "could not seed the legacy catalog: $(<"$STDERR_FILE")"
+    run_sync >/dev/null 2>"$STDERR_FILE" || fail "could not seed the catalog: $(<"$STDERR_FILE")"
     export TEST_PYTHON_EXECUTABLE TEST_PYTHON_CALLS
     TEST_PYTHON_EXECUTABLE="$("$SCRIPT_DIR/../lib/py" -c 'import sys; print(sys.executable)')"
-    TEST_PYTHON_CALLS="$TEST_DIR/legacy-table-python-calls"
-    export CLAUDE_PYTHON="$TEST_DIR/legacy-table-python"
+    TEST_PYTHON_CALLS="$TEST_DIR/catalog-table-python-calls"
+    export CLAUDE_PYTHON="$TEST_DIR/catalog-table-python"
     cat > "$CLAUDE_PYTHON" <<'EOF'
 #!/usr/bin/env bash
 if [[ "${1##*/}" == models_registry.py ]]; then
@@ -510,15 +500,14 @@ fi
 exec "$TEST_PYTHON_EXECUTABLE" "$@"
 EOF
     chmod +x "$CLAUDE_PYTHON"
-    run_sync --check >/dev/null 2>"$STDERR_FILE" || fail "legacy catalog check failed: $(<"$STDERR_FILE")"
+    run_sync --check >/dev/null 2>"$STDERR_FILE" || fail "catalog check failed: $(<"$STDERR_FILE")"
     registry_calls="$(<"$TEST_PYTHON_CALLS")"
-    [[ "$registry_calls" == $'shell\ncatalog\nshell' ]] || fail "legacy catalog registry calls changed: $registry_calls"
+    [[ "$registry_calls" == $'shell\ncodex-pins\ncatalog\nshell' ]] || fail "catalog check used an unexpected registry command: $registry_calls"
 )
-test_legacy_sync_uses_only_the_loaded_registry_table
+test_sync_uses_the_loaded_registry_for_model_pins
 
 write_test_registry "$AGENTS" --replace-provided-sections \
-    assignments/direct=codex \
-    direct.codex/impl=gpt-current:high \
+    roles/worker.implement=codex:gpt-current:high \
     codex.agents/gpt-current=medium,high \
     claude.agents/fable=low,medium,high,max \
     claude.agents/opus=low,medium,high,max \
@@ -589,8 +578,7 @@ cmp "$before" "$AGENTS" || fail "invalid cache changed the registry"
 # Updating the shared catalog must keep the registry and its mode
 # intact, without passing non-mode diagnostics from stat into chmod.
 write_test_registry "$AGENTS" --replace-provided-sections \
-    assignments/direct=codex \
-    direct.codex/impl=gpt-current:high \
+    roles/worker.implement=codex:gpt-current:high \
     codex.agents/gpt-stale=medium \
     claude.agents/fable=low,medium,high,max \
     claude.agents/sonnet=low,medium,high,max

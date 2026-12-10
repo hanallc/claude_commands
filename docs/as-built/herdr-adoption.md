@@ -357,7 +357,7 @@ It keeps foreign panes and live agents.
 herdr removes a tab when its last pane closes.
 Retirement cannot find an idle shell whose launch record was lost before this fix.
 
-Producers use the current `producer_defaults.model` profile through the shared launch code.
+Producers use the current producer profile through the shared launch code.
 Codex producers select the workers account; Claude producers select the producers account, or the showrunners account while the producers group has no selection.
 An explicit target account overrides that selection.
 The [producer admission contract](shutdown-and-restart.md#producer-launch-and-admission) defines first start and interrupted admission recovery.

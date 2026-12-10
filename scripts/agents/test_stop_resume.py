@@ -398,7 +398,7 @@ class ProducerAdmissionWorld:
 
 def set_producer_profile(profile: str) -> None:
     """Write the one producer profile of the test configuration."""
-    _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producer_defaults": {"model": profile}}, update=True)
+    _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {'roles': {'producer': profile}}, update=True)
 
 
 def resume_dwight() -> stop_resume.ResumeResult:
@@ -422,7 +422,9 @@ def producer_first_fixture(kind: Literal["claude", "codex"], *,
         staff_configuration = case.root / "configuration/staff.conf"
         _ = write_config_fixture(staff_configuration, f"producer_folder_root={world.folder.parent}\n")
         registry = case.root / "configuration/models.conf"
-        _ = write_registry(registry, {"producer_defaults": {"model": kind + (":opus:high" if kind == "claude" else ":gpt-test:high")}}, update=True)
+        _ = write_registry(registry, {
+            'roles': {'producer': kind + (':opus:high' if kind == 'claude' else ':gpt-test:high')},
+        }, update=True)
         result = case.client.result
         command = case.client.run
         program = herdr.run_program
@@ -575,8 +577,8 @@ worker.stop_attempts=2
 worker.stop_parallel=4
 """)
     _ = write_registry(configuration / "models.conf", {
-        "producer_defaults": {"model": "claude:opus:max"},
-        "codex.agents": {"gpt-test": "low,medium,high,xhigh,max,ultra"},
+        'codex.agents': {'gpt-test': 'low,medium,high,xhigh,max,ultra'},
+        'roles': {'producer': 'claude:opus:max'},
     },
                        base_text=TEST_CONFIG_DEFAULTS["models.conf"])
 
@@ -596,7 +598,7 @@ def write_stop_resume_configuration(configuration: Path) -> None:
     write_machine_config(configuration)
     _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
     _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
-    _ = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
+    _ = write_registry(configuration / "models.conf", {'roles': {'producer': 'claude:opus:max'}})
 
 
 @cache
@@ -615,7 +617,9 @@ class WorkerResumeTests(unittest.TestCase):
         case = test_worker.WorkerCommandTests("runTest")
         case.setUp()
         self.addCleanup(case.doCleanups)
-        _ = write_registry(case.fixture.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+        _ = write_registry(case.fixture.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        })
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/shutdown.conf",
                                      case.fixture.root / "conf/shutdown.conf")
         opened = case.opened()
@@ -867,7 +871,7 @@ class StopResumeTests(unittest.TestCase):
                     registry = root / "configuration/models.conf"
                     if previous != configured:
                         setting = "claude:opus:high" if configured == "claude" else "codex:gpt-test:high"
-                        _ = write_registry(registry, {"producer_defaults": {"model": setting}}, update=True)
+                        _ = write_registry(registry, {'roles': {'producer': setting}}, update=True)
                     if previous == configured:
                         repeated = resume_dwight()
                         self.assertIsInstance(repeated, stop_resume.ClaudeUp, repeated)
@@ -916,12 +920,15 @@ class StopResumeTests(unittest.TestCase):
                         _ = write_registry(registry, {"compact_windows": {"producer": "300000"}}, update=True)
                         launch_settings = models_registry.producer_launch_settings
 
-                        def change_registry(*, configuration: models_registry.LaunchModelConfiguration
+                        def change_registry(*, name: str = "", staff_id: str = "",
+                                            configuration: models_registry.LaunchModelConfiguration
                                             | models_registry.FreshLaunchConfiguration = models_registry.FRESH_LAUNCH_CONFIGURATION
                                             ) -> models_registry.LaunchSettings:
-                            selected = launch_settings(configuration=configuration)
-                            _ = write_registry(registry, {"producer_defaults": {"model": "codex:gpt-test:high"},
-                                                         "compact_windows": {"producer": "100000"}}, update=True)
+                            selected = launch_settings(name=name, staff_id=staff_id, configuration=configuration)
+                            _ = write_registry(registry, {
+                                'compact_windows': {'producer': '100000'},
+                                'roles': {'producer': 'codex:gpt-test:high'},
+                            }, update=True)
                             return selected
 
                         with (patch.object(models_registry, "producer_launch_settings", side_effect=change_registry),
@@ -1069,8 +1076,10 @@ class StopResumeTests(unittest.TestCase):
                        ) -> herdr.PromptSubmissionNotRequired:
                 outcome = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
                                             claude_pane=claude_pane)
-                _ = write_registry(registry, {"producer_defaults": {"model": "codex:gpt-test:high"},
-                                             "compact_windows": {"producer": "100000"}}, update=True)
+                _ = write_registry(registry, {
+                    'compact_windows': {'producer': '100000'},
+                    'roles': {'producer': 'codex:gpt-test:high'},
+                }, update=True)
                 return outcome
 
             with (patch.object(world.case.client, "start_agent", side_effect=launch),
@@ -1959,7 +1968,9 @@ class StopResumeTests(unittest.TestCase):
                            outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted = NO_PROMPT_SUBMISSION,
                            ) -> tuple[stop_resume.ResumeResult, Mock, Mock, Mock, str]:
         identity = self.entry["session_id"]
-        _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(self.root / "configuration/models.conf", {
+            'roles': {'producer': 'codex:gpt-test:high'},
+        }, update=True)
         row = staff.StaffRow(staff.StaffId("codex-holder"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity), home=staff.SessionHome(self.root / ".codex2"))
         self.entry["kind"] = "codex"
@@ -2658,7 +2669,9 @@ class StopResumeTests(unittest.TestCase):
         self.start.assert_called_once()
 
     def test_codex_record_uses_workers_home_without_claude_trust(self) -> None:
-        _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(self.root / "configuration/models.conf", {
+            'roles': {'producer': 'codex:gpt-test:high'},
+        }, update=True)
         identity = self.entry["session_id"]
         row = staff.StaffRow(staff.StaffId("saved-codex-owner"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity))
@@ -2700,7 +2713,9 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(current.home, staff.SessionHome(target))
 
     def test_codex_own_pane_exec_has_no_prompt_and_uses_workers_home(self) -> None:
-        _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(self.root / "configuration/models.conf", {
+            'roles': {'producer': 'codex:gpt-test:high'},
+        }, update=True)
         identity = self.entry["session_id"]
         row = staff.StaffRow(staff.StaffId("saved-codex-owner"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity))
@@ -2771,13 +2786,12 @@ class StopResumeTests(unittest.TestCase):
         pane_record.write("agents", self.entry)
         registry = self.root / "configuration/models.conf"
         cases = (
-            ("alpha", "codex:gpt-test:high", "claude:opus:high", False),
+            ("alpha", "codex:gpt-test:high", None, False),
             ("i1716-resume-5-producer", "claude:opus:high", "codex:gpt-test:medium", True),
         )
         for name, default, named, bound in cases:
             with self.subTest(producer=name):
-                _ = write_registry(registry, {"producer_defaults": {"model": default},
-                    "roles": {f"producer.{name}.model": named}}, update=True)
+                _ = write_registry(registry, {"roles": {"producer": default, f"producer.{name}": named}}, update=True)
                 row = staff.StaffRow(staff.StaffId(f"{name}-owner"), "producer", name, staff.STAFF_ROOT,
                                      current_session=staff.StaffId(identity))
                 self.tab_titles["w1:t9"] = name
@@ -2835,7 +2849,9 @@ class StopResumeTests(unittest.TestCase):
         for family in families:
             with self.subTest(family=family, stale_contract=True):
                 row = fixture_member("producer", name="row-name", runtime_id=self.entry["session_id"])
-                _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high" if family == "codex" else "claude:opus:max"}}, update=True)
+                _ = write_registry(self.root / "configuration/models.conf", {
+                    'roles': {'producer': 'codex:gpt-test:high' if family == 'codex' else 'claude:opus:max'},
+                }, update=True)
                 variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
                 source = self.root / (".codex1" if family == "codex" else ".claude3")
                 target = self.root / (".codex2" if family == "codex" else ".claude4")
@@ -3077,8 +3093,10 @@ class StopResumeTests(unittest.TestCase):
         ):
             with self.subTest(family=family, saved_model=saved_model, turn_model=turn_model, turn_effort=turn_effort):
                 _ = write_registry(self.root / "configuration/models.conf", {
-                    "assignments": {"direct": family},
-                    "direct.claude": {"impl": "sonnet:high" if family == "claude" else None},
+                    "roles": {
+                        "worker.implement": "claude:sonnet:high, codex:gpt-test:high"
+                        if family == "claude" else "codex:gpt-test:high",
+                    },
                 }, update=True)
                 turn: dict[str, object] = {"type": "assistant", "message": {"model": turn_model}}
                 if turn_effort:
@@ -3158,7 +3176,9 @@ class StopResumeTests(unittest.TestCase):
             exiting = case == len(cases) - 1
             with self.subTest(workspace=workspace, shared=shared, commands=commands, refuse_close=refuse_close,
                               family=family, stale=stale, caller=caller):
-                _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high" if family == "codex" else "claude:opus:max"}}, update=True)
+                _ = write_registry(self.root / "configuration/models.conf", {
+                    'roles': {'producer': 'codex:gpt-test:high' if family == 'codex' else 'claude:opus:max'},
+                }, update=True)
                 foreign_source = workspace == "morty" and shell and not cross
                 foreign_live = foreign_source
                 operation_record = staff.StaffSnapshot((row, foreign)) if foreign_live else staff.StaffSnapshot((row,))
@@ -4850,7 +4870,7 @@ class StopResumeTests(unittest.TestCase):
         pass_record.write_state(run, {"run_id": str(uuid4()), unit_runs.OWNER_FIELD: unit.id, "open_phases": []})
         unit = staff.set_run(unit.id, staff.OpenRun(run))
         registry = models_registry.registry_path()
-        _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:high"}},
+        _ = write_registry(registry, {'roles': {'unit': 'claude:opus:high'}},
                            base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
         self.select_launch_account("workers", "codex1")
         account = accounts.CodexWorkersAccount("codex1", self.root / ".codex1")
@@ -5698,9 +5718,9 @@ class StopResumeTests(unittest.TestCase):
         from scripts.agents import set_model
 
         registry = models_registry.registry_path()
-        key = f"producer.{member.name}.model"
-        profiles = {"producer.other.model": "claude:sonnet:medium"}
-        profiles["producer.model" if failure == "checkpoint-inherited" else key] = "claude:opus:high"
+        key = f"producer.{member.name}"
+        profiles = {"producer.other": "claude:sonnet:medium"}
+        profiles["producer" if failure == "checkpoint-inherited" else key] = "claude:opus:high"
         _ = write_registry(registry, {"roles": profiles},
                            base_text=registry.read_text() + approved_profiles)
         before = models_registry.parse_registry(registry.read_text())["roles"]
@@ -5714,7 +5734,8 @@ class StopResumeTests(unittest.TestCase):
         if failure.startswith("checkpoint-"):
             with self.assertRaisesRegex(SystemExit, "Fixture checkpoint after profile publication"):
                 _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
-            self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key], "codex:gpt-test:high")
+            self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key],
+                             "codex:gpt-test:high, claude:opus:high")
             request_key = sha256(request.encode()).hexdigest()
             submission = moves.store_file().parent / "profile-move-requests" / f"{request_key}.json"
             fields = cast(dict[str, object], json.loads(submission.read_text()))
@@ -8357,7 +8378,7 @@ class StopResumeTests(unittest.TestCase):
             write_codex_account(home, self.root / "notes", source)
             fixture_session(row.current_session, staff.CodexBackend(home))
             _ = write_registry(self.root / "configuration/models.conf",
-                {"production.codex": {"showrunner" if row.kind == "showrunner" else "director": "gpt-test:high"}}, update=True)
+                {"roles": {"showrunner" if row.kind == "showrunner" else "unit": "codex:gpt-test:high"}}, update=True)
             self.entry.update(kind="codex", environment={"CODEX_HOME": str(home)})
             pane_record.write("agents", self.entry)
             if route == "transcript":
@@ -9127,7 +9148,7 @@ class StopResumeTests(unittest.TestCase):
                 if family == "codex":
                     set_producer_profile("codex:gpt-test:high")
                     registry = self.root / "configuration/models.conf"
-                    _ = write_registry(registry, {"roles": {"producer.own-codex.model": "claude:opus:high"}}, update=True)
+                    _ = write_registry(registry, {'roles': {'producer.own-codex': 'claude:opus:high'}}, update=True)
                     _ = fixture_member("producer", name="own-codex", runtime_id=identity,
                                        backend=staff.CodexBackend(self.root / f".{source}"))
                     entry = self.entry.copy()
@@ -9185,10 +9206,9 @@ class StopResumeTests(unittest.TestCase):
 
     def test_producer_move_source_uses_the_default_for_live_roles(self) -> None:
         registry = self.root / "configuration/models.conf"
-        _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:high"}, "roles": {
-            "producer.fixture-move-producer.model": "codex:gpt-test:high",
-            "producer.i1716-move-5-producer.model": "codex:gpt-test:high",
-        }}, update=True)
+        _ = write_registry(registry, {
+            'roles': {'producer': 'claude:opus:high', 'producer.fixture-move-producer': 'codex:gpt-test:high', 'producer.i1716-move-5-producer': 'codex:gpt-test:high'},
+        }, update=True)
         for name, kind, probes in (("fixture-move-producer", "claude", 0), ("i1716-move-5-producer", "codex", 1)):
             with self.subTest(producer=name):
                 identity = staff.StaffId(fixture_runtime_id(name))
@@ -9511,7 +9531,9 @@ class StopResumeTests(unittest.TestCase):
                 home = self.root / f".{target}"
                 if member_kind == "producer":
                     row = staff.by_id(staff.StaffId(self.entry["session_id"])) or row
-                    _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high" if family == "codex" else "claude:opus:max"}}, update=True)
+                    _ = write_registry(self.root / "configuration/models.conf", {
+                        'roles': {'producer': 'codex:gpt-test:high' if family == 'codex' else 'claude:opus:max'},
+                    }, update=True)
                     identity = row.current_session
                 else:
                     row = fixture_member(member_kind, name=f"{member_kind}-{family}",

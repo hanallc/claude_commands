@@ -267,7 +267,7 @@ class TurnEndTests(unittest.TestCase):
 
     def parked_worker_with_run(self) -> tuple[staff.StaffRow, Path, detached_runs.RunRecord]:
         self.case.agent.finish_after = 1
-        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": "codex"}}, update=True)
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'codex:gpt-test:high, claude:opus:xhigh'}}, update=True)
         self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
         pane = self.case.agent.submitted[-1][0]
         row = self.case.agent.row(pane)
@@ -557,7 +557,7 @@ class TurnEndTests(unittest.TestCase):
         cases.append(("codex", "send-unlocked", "current"))
         for family, close, transcript in cases:
             with self.subTest(family=family, close=close, transcript=transcript):
-                _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+                _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'}})
                 name = "impl-" + family + "-" + close + "-" + transcript.replace(" ", "-")
                 self.case.agent.finish_after = int(transcript != "current" or close == "scratch")
                 self.assertIs(self.case.dispatch(name), worker.DispatchSubmission.SUBMITTED)
@@ -694,7 +694,7 @@ class TurnEndTests(unittest.TestCase):
     def test_a_codex_quota_refusal_is_reported_once_with_its_stopped_command(self) -> None:
         for shared_sessions in (False, True):
             with self.subTest(shared_sessions=shared_sessions):
-                _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": "codex"}})
+                _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'codex:gpt-test:high, claude:opus:xhigh'}})
                 _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
                                              self.case.fixture.root / "conf/accounts.conf")
                 self.case.agent.finish_after = 1
@@ -749,7 +749,7 @@ class TurnEndTests(unittest.TestCase):
     def test_manual_quota_refusal_retries_the_same_entry_until_relay_accepts(self) -> None:
         root = self.case.fixture.root
         name = f"i1716-{uuid4().hex[:8]}-1-impl"
-        _ = write_registry(root / "conf/models.conf", {"assignments": {"direct": "codex"}})
+        _ = write_registry(root / "conf/models.conf", {'roles': {'worker': 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'codex:gpt-test:high, claude:opus:xhigh'}})
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
                                      root / "conf/accounts.conf")
         self.case.agent.finish_after = 1
@@ -811,7 +811,7 @@ class TurnEndTests(unittest.TestCase):
 
     def test_a_codex_worker_fable_weekly_refusal_keeps_its_window(self) -> None:
         root = self.case.fixture.root
-        _ = write_registry(root / "conf/models.conf", {"assignments": {"direct": "codex"}})
+        _ = write_registry(root / "conf/models.conf", {'roles': {'worker': 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'codex:gpt-test:high, claude:opus:xhigh'}})
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
                                      root / "conf/accounts.conf")
         self.case.agent.finish_after = 1
@@ -878,7 +878,7 @@ class TurnEndTests(unittest.TestCase):
                     atomic_file.write_text_atomic(prompt, "Read the source and preserve its behavior.\n")
                     self.case.prompt = prompt
                     self.case.fixture.world.unknown.clear()
-                    _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+                    _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'}})
                     submitted = len(self.case.agent.submitted)
                     self.assertIs(self.case.dispatch(name), worker.DispatchSubmission.SUBMITTED)
                     pane = self.case.agent.submitted[-1][0]
@@ -1525,7 +1525,7 @@ class TurnEndTests(unittest.TestCase):
     def test_ready_hook_waits_from_publication_through_dispatch(self) -> None:
         for family in ("codex", "claude"):
             with self.subTest(family=family), ThreadPoolExecutor(max_workers=1) as hooks:
-                _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+                _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'}})
                 name = "launching-" + family
                 launcher = current_thread()
                 hook_started = Event()
@@ -1725,7 +1725,7 @@ class TurnEndTests(unittest.TestCase):
         self.case.reply = self.case.run_dir / f"{name}.md"
         self.case.agent.finish_after = 1
         registry = self.case.fixture.root / "conf/models.conf"
-        _ = write_registry(registry, {"assignments": {"direct": "codex"}}, update=True)
+        _ = write_registry(registry, {'roles': {'worker': 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'codex:gpt-test:high, claude:opus:xhigh'}}, update=True)
         role: staff.WorkerRole = "review" if case == "stage-one" else "impl"
         launched = worker.dispatch(self.case.fixture.parent.id, staff.WorkerName.parse(name), role, self.case.prompt,
             session_dir=run, slot=name, phase="8", kind=role, launcher_command=[name],
@@ -1801,7 +1801,7 @@ class TurnEndTests(unittest.TestCase):
             return result
 
         if case == "role-change":
-            _ = write_registry(registry, {"assignments": {"direct": "claude"}}, update=True)
+            _ = write_registry(registry, {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'}}, update=True)
         with patch.object(self.case.fixture.world, "run", side_effect=submit):
             if done:
                 self.assertEqual(detached_runs.reap_orphans(str(self.case.run_dir)), [])
@@ -2065,13 +2065,13 @@ class TurnEndTests(unittest.TestCase):
                 active = progress_history.active_dispatch(row.id, self.case.run_dir)
                 event = turn_end.EventKind.TURN_END
                 if name == "question":
-                    _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+                    _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'}})
                     with patch.dict(os.environ, {"HERDR_PANE_ID": pane, "CODEX_THREAD_ID": str(row.current_session)}):
                         unrelated = side_pane.open("unrelated", worker_panes.launch_policy("impl"), cwd=self.case.fixture.root)
                     self.assertIsInstance(unrelated, side_pane.OpenSidePane)
                     assert isinstance(unrelated, side_pane.OpenSidePane)
                     self.case.fixture.world.locations[unrelated.pane]["agent_status"] = "working"
-                    _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": "codex"}})
+                    _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'codex:gpt-test:high, claude:opus:xhigh'}})
                 if name == "subagent":
                     assert isinstance(active, progress_history.ActiveDispatch)
                     backend = staff.backend(row)
@@ -2116,7 +2116,7 @@ class TurnEndTests(unittest.TestCase):
         self.assertEqual(delivered.to, "session:" + current)
 
     def check_native_stop_notifies_while_pending(self, family: str, case: str) -> None:
-        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'}})
         self.write_result_retry_config()
         self.case.agent.finish_after = 1
         run = self.case.run_dir
@@ -2213,7 +2213,7 @@ class TurnEndTests(unittest.TestCase):
             _ = stream.write(json.dumps(record) + "\n")
 
     def check_transcript_notice_order(self, family: str, case: str) -> None:
-        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'}})
         self.write_result_retry_config()
         self.case.agent.finish_after = 1
         name = f"{family}-notice-{case}"
@@ -2921,7 +2921,7 @@ class TurnEndTests(unittest.TestCase):
                     self.check_repeated_done_after_native_outage(family, order)
 
     def check_native_done_after_notice(self, family: str, case: str) -> None:
-        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'}})
         self.case.agent.finish_after = 1
         name = f"{family}-{case.replace(' ', '-')}"
         notices = len(self.case.agent.notices)
@@ -2980,7 +2980,7 @@ class TurnEndTests(unittest.TestCase):
             self.assertEqual(turn_end.main(["--handle-hook"]), 0)
 
     def check_done_recovery_after_transcript_outage(self, family: str, order: str, *, stop_text: str | None = None) -> None:
-        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'}})
         self.write_result_retry_config()
         name = f"{family}-{order.replace('_', '-')}"
         self.case.agent.finish_after = 1
@@ -3047,7 +3047,7 @@ class TurnEndTests(unittest.TestCase):
         self.assertEqual(sum(": done; reply " in message for message in self.case.agent.notices[notices:]), 1)
 
     def check_pending_verification_allows_finished_result(self, family: str, source: str) -> None:
-        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'}})
         self.write_result_retry_config()
         self.case.agent.finish_after = 1
         name = f"{family}-verify-result-{source}"
@@ -3146,7 +3146,7 @@ class TurnEndTests(unittest.TestCase):
         _ = shutil.copyfile(source, self.case.fixture.root / "conf/detached_runs.conf")
 
     def check_repeated_done_after_native_outage(self, family: str, order: str) -> None:
-        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'}})
         self.write_result_retry_config()
         failed_retry = order == "same_reply_after_delayed_stop_failed_retry_and_live_run"
         name = f"{family}-{order.replace('_', '-')}"
@@ -3344,7 +3344,7 @@ class TurnEndTests(unittest.TestCase):
                     self.check_notice_stream_change(family, change)
 
     def check_notice_stream_change(self, family: str, change: str) -> None:
-        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'}})
         self.write_result_retry_config()
         self.case.agent.finish_after = 1
         run = self.case.run_dir

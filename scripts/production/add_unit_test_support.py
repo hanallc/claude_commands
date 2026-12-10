@@ -604,13 +604,13 @@ def submit_command(argv):
 
     def write_agent_config(self, *, family: str = "claude", director: str = "opus:xhigh",
                            claude_set: bool = True) -> None:
-        overrides: dict[str, dict[str, str | None]] = {
-            "assignments": {"production": family},
-            "production.claude": {"director": director} if claude_set else {"director": None, "showrunner": None},
-        }
-        if family == "codex":
-            overrides["production.codex"] = {"director": "gpt-test:high"}
-        _ = write_registry(self.agent_config, overrides)
+        claude = f"claude:{director}" if claude_set else ""
+        unit = ", ".join(profile for profile in ("codex:gpt-test:high" if family == "codex" else "", claude)
+                         if profile)
+        roles = {"unit": unit or None}
+        if not claude_set:
+            roles["showrunner"] = None
+        _ = write_registry(self.agent_config, {"roles": roles})
 
     def production_doc(self, merge_branch: str = "build-followups") -> str:
         return ("# Production\n\n"

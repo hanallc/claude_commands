@@ -59,7 +59,7 @@ Send messages to the clone by its new name.
 ## Create a producer
 
 Use `agents add-producer NAME [--job TEXT]` to create a producer.
-Each producer starts with `producer_defaults.model` in `config/models.conf`. `agents set-model producers` writes it.
+Each producer starts with its profile from `[roles]` in `config/models.conf`. `agents set-model producers` writes the default.
 
 The creation command creates the README if needed and prints the staff ID, account and tab.
 Repeat the command with the same options after an interruption.
@@ -75,7 +75,7 @@ Recovery adopts a different proved live session and removes the pending admissio
 Stop selects the producer row's `current_session` when several tabs have the same label.
 The Claude session registry proves a plain start without a session ID in its arguments.
 
-After `producer_defaults.model` changes family, run `agents resume NAME` for each producer.
+After the producer default changes family, run `agents resume NAME` for each producer.
 The command stops the old conversation and closes its pane.
 It starts a fresh conversation in a new tab and binds it to the producer's row.
 Claude uses the producers account. Codex uses the workers account. `--to ACCOUNT` selects a different account.
@@ -200,7 +200,7 @@ See `docs/accounts.md` for account checks and refusals.
 Transfer runs in a session that has no staff row, on the producer's machine.
 It stops the old conversation and closes its tab. It keeps the row id, the document, and the message queue.
 It sets the row's session, account home, and launch folder, then restarts the caller as the producer.
-The caller's family must match `producer_defaults.model`.
+The caller's family must match the producer profile.
 A Claude caller must use the producers account, or the showrunners account while the producers group has no selection. The refusal gives the `agents move` command.
 After a failure, run the same command again.
 

@@ -260,10 +260,8 @@ Claude groups can share an account.
 Codex producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
-Until the 6b publication, `[producer_defaults] model` selects the producer default.
-After publication, `[roles] producer.model` selects the producer default.
-When an account move starts a Claude session, it uses the role window from `[compact_windows]` until publication.
-After publication, it uses the role's `.compact_window` setting in `[roles]`.
+The `producer` row in `[roles]` sets the producer default.
+When an account move starts a Claude session, it uses the role window from `[compact_windows]`.
 The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
 The pencil opens the max context editor.
@@ -327,10 +325,8 @@ Recorded provider refusals block a destination until the refusal resolves.
 A refusal for one model family blocks only work of that family.
 When the family is not known, any unresolved family refusal blocks the destination.
 `group_family()` reads a group's family from the staff model setting in `config/models.conf`.
-Until the 6b publication, it reads `[producer_defaults] model` for producers.
-It reads `[production.claude] director` for units and `[production.claude] showrunner` for showrunners.
-After publication, it reads `producer.model`, `unit.model`, and `showrunner.model` in `[roles]`.
-A named model row in `[roles]` uses `role.instance.model`.
+It reads the `producer`, `unit`, and `showrunner` rows in `[roles]`.
+A named role row uses `role.name`.
 An unreadable setting gives an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
 This rule also applies to a group that launches Fable and other models.

@@ -71,21 +71,12 @@ worker.test=flex
 
 In `cli.conf`, `<tool>.family` selects the active family for each tool with model rows.
 
-Options sections hold launch flags.
-Before migration, `[<function>.options]` can set `codex_service_tier` and `codex_service_tier.<subtask>`.
-`claude_account` and `claude_account.<subtask>` select the Claude launch account.
-The default is `workers`. `agent_exec.sh` runs a `caller` task on the caller's account.
-The editor excludes options sections from family enumeration.
+The `claude_account` launch option selects the Claude account for a task.
+Use `claude_account.<subtask>` for a task override.
+The default is `workers`. A `caller` task uses the caller's account.
 
-A family is `codex` or `claude`.
-An agent is a model within that family.
-A function names a consumer; a task has exactly two segments, `<function>.<subtask>`.
-
-A function normally has complete task sets for both families.
-A single-family function stays pinned to that family.
-A global family change keeps pinned functions and prints their names.
-In the approved form, a family change without a model keeps each role or CLI tool that lacks a target model.
-The writer reports each role or tool that it keeps.
+A function names a consumer. A task has the form `<function>.<subtask>`.
+A family change keeps each role that lacks a model entry for that family.
 
 | Function | Sub-tasks |
 | --- | --- |
@@ -98,7 +89,6 @@ The writer reports each role or tool that it keeps.
 Family aliases such as `sol` resolve to a concrete model from `[codex.families]`.
 The Claude catalog and family aliases are hand-maintained. Each `[claude.families]` value is the family word itself (`fable=fable`).
 A Claude launch turns that word into the newest model of the family; see [Claude family resolution](#claude-family-resolution).
-In the legacy form, `production` has only a Claude set and `design_roles` has only a Codex set.
 
 ### Registry publication
 
@@ -232,15 +222,13 @@ An empty effort or tier omits its corresponding flag.
 The resolver applies these rules:
 
 1. Split the task into two nonempty segments.
-2. Select the exact-task assignment before the function assignment.
-3. Read the task row from `<function>.<family>`.
-4. Resolve a model alias through the family catalog.
+2. Select the role's model entry. A worker checks its staff ID, pass, and default in that order.
+3. For a CLI tool, read its family and model from `cli.conf`.
+4. Resolve the model alias through the family catalog.
 5. Validate the model and effort against `<family>.agents`.
-6. Select the task-specific service tier before the function tier.
+6. Read the role tier or the CLI tool tier for Codex.
 
-A trailing colon with no effort is invalid.
-A model with an empty effort catalog accepts only a bare model name.
-A row edit leaves the active family unchanged.
+An empty effort uses the native client default.
 
 Codex tiers are `fast`, `flex`, `default`, or `pace`.
 `pace` uses the recent `codex_pacer.py` value and defaults to `default` when unavailable or older than ten minutes.
@@ -387,19 +375,18 @@ No-mode `shell` reads and `store` bypass the gate, so synchronization cannot cal
 | None | Lists active assignments and usage. |
 | `skills` | Lists function names. |
 | `<function>` | Lists both family sets. |
-| `<family>` | Changes supported function assignments. |
+| `<family>` | Selects the family for roles with a matching entry. |
 | `<agent>` | Changes supported model rows and keeps their efforts. |
 | `<function> <family or agent>` | Changes one function. |
 | `<function>.<subtask> <agent>[:<effort>]` | Changes one task row. |
 | A tier, alone or after a function or task | Changes the matching service-tier override. |
 
-The output names preserved pinned functions and marks inactive rows.
+The output lists roles that keep their family and marks inactive entries.
 Invalid argument counts print usage and return 1.
 `commands/default_models.md` relays the script output and renders resolved rows as a table.
 
 `agents set-model ROLE MODEL [EFFORT]` saves a role default.
-Before publication, the command writes the installed sections.
-In the approved form, `agents set-model astra-designer astra xhigh` writes `designer=codex:astra:xhigh` in `[roles]`.
+`agents set-model astra-designer astra xhigh` writes `designer=codex:astra:xhigh` in `[roles]`.
 With plain `astra-designer` and `astra-reviewer` commands, it also updates live sessions for that role.
 The command reports each session that it cannot update.
 

@@ -2181,21 +2181,16 @@ class NextJobProfileRevision(StrEnum):
 def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str:
     snapshot = models_registry.ConfigurationSources(
         models_registry.registry_path(), registry, registry_rows.configuration_rows(registry))
-    settings = {(row.section, row.key): row.value for row in snapshot.rows}
     jobs: list[str] = []
     for role in DOCUMENT_ROLES:
         setting = models_registry.role_setting(snapshot, role, "", "model")
         if isinstance(setting, models_registry.RoleSettingValue):
             profile = models_registry.parse_role_profiles(setting.value)[0].value()
-            section, key = registry_rows.role_write_address(registry_rows.parse_role_key(setting.key), role_first=True,
-                approved=registry_rows.approved_role_form(registry))
+            section, key = registry_rows.role_write_address(registry_rows.parse_role_key(setting.key))
             source = f"{section}.{key}"
         else:
-            family = settings.get(("assignments", "design_roles"), "codex")
-            section = f"design_roles.{family}"
-            pair = settings.get((section, role), "")
-            profile = f"{family}:{pair}" if pair else "Unavailable"
-            source = f"{section}.{role}"
+            profile = "Unavailable"
+            source = "roles.design_reviewer" if role == "reviewer" else f"roles.{role}"
         version = f' data-job-revision="{revision}"' if isinstance(revision, int) else ""
         jobs.append(f'<li data-job-profile="{role}"{version}><strong>{role}</strong> '
                     + f'<span data-job-setting title="{html.escape(source, quote=True)}">{html.escape(profile)}</span>'

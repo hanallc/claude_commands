@@ -244,9 +244,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         config = Path(os.environ["CONF_DIR"])
         _ = write_config_fixture(config / "direct.conf", "worker_split_ratio=0.5\npane_agent_start_seconds=1\n")
-        _ = write_registry(config / "models.conf", {"roles": {
-            "designer.model": "claude:opus:high", "reviewer.model": "codex:gpt-test:high",
-        }})
+        _ = write_registry(config / "models.conf", {'roles': {'designer': 'claude:opus:high', 'design_reviewer': 'codex:gpt-test:high'}})
         checkout = self.root / "checkout"
         checkout.mkdir()
         plan = checkout / "plan.md"
@@ -421,10 +419,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         paths = checkout / "paths"
         _ = paths.write_text("plan.md\n")
         registry = Path(os.environ["CONF_DIR"]) / "models.conf"
-        _ = write_registry(registry, {"roles": {
-            "designer.model": "claude:opus:high", "designer.layout%20%231.model": "codex:gpt-test:high",
-            "reviewer.model": "codex:gpt-test:high", "reviewer.layout%20%231.model": "claude:opus:high",
-        }})
+        _ = write_registry(registry, {'roles': {'designer': 'claude:opus:high', 'designer.layout%20%231': 'codex:gpt-test:high', 'design_reviewer': 'codex:gpt-test:high', 'design_reviewer.layout%20%231': 'claude:opus:high'}})
         config = Path(os.environ["CONF_DIR"])
         _ = write_config_fixture(config / "direct.conf", "worker_split_ratio=0.5\npane_agent_start_seconds=1\n")
         launches: list[Path] = []

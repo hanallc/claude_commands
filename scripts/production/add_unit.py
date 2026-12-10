@@ -1532,9 +1532,7 @@ def launch_session(
         arguments.extend(["--resume", session_id])
     else:
         session_id = ""
-    window_owner = None
-    if registry_rows.approved_role_form(configuration.text):
-        window_owner = unit_profile_owner(request, staff.initial_snapshot(), "compact-window")
+    window_owner = unit_profile_owner(request, staff.initial_snapshot(), "compact-window")
     arguments.extend(models_registry.compact_window_arguments(
         "unit", configuration=configuration, unit_window=autocompact_window, profile_owner=window_owner))
     saved_name = request.identity.session

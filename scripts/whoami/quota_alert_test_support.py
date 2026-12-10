@@ -52,16 +52,14 @@ from scripts.notify.user_action import ActionRequired, UserAction, parse_user_ac
 Notes = list[quota_alert.AgentNote]
 
 REGISTRY = registry_text({
-    'assignments': ExactRows({'direct': 'codex', 'cli': 'claude',
-                              'design_roles': 'codex   # a trailing comment'}),
-    'direct.codex': ExactRows({'impl': 'gpt-6-sol:high'}),
-    'direct.claude': ExactRows({'impl': 'opus:high'}),
-    'cli.codex': ExactRows({}),
-    'cli.claude': ExactRows({}),
-    'design_roles.codex': ExactRows({'reviewer': 'gpt-6-sol:xhigh'}),
-    'design_roles.claude': ExactRows({'reviewer': 'opus:max'}),
     'codex.agents': ExactRows({'gpt-6-sol': 'low,medium,high,xhigh,max'}),
     'claude.agents': ExactRows({'opus': 'low,medium,high,xhigh,max', 'sonnet': 'low,medium,high'}),
+    'roles': ExactRows({
+        'worker': 'codex:gpt-6-sol:high, claude:opus:high',
+        'worker.review': 'codex:gpt-6-sol:high, claude:opus:xhigh',
+        'designer': 'codex:gpt-6-sol:high',
+        'design_reviewer': 'codex:gpt-6-sol:xhigh',
+    }),
 })
 
 REAL_RECIPIENTS = quota_alert.recipients

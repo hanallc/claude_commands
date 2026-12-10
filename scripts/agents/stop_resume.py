@@ -43,7 +43,7 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, registry_rows, session_folder
+from scripts.lib import agent_program, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -773,13 +773,8 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         configured = (member_launch.configured_launch(member.id, configuration=configuration)
                       if isinstance(member, staff.StaffRow)
                       else member_launch.producer_launch(request.name, configuration=configuration))
-        if registry_rows.approved_role_form(configuration.text):
-            tier = configured.service_tier
-        else:
-            legacy = (models_registry.producer_launch_settings(name=request.name, configuration=configuration)
-                      if test_role else models_registry.producer_launch_settings(configuration=configuration))
-            tier = legacy.service_tier
-        settings = models_registry.LaunchSettings(configured.account.tool, configured.model, configured.effort, tier)
+        settings = models_registry.LaunchSettings(
+            configured.account.tool, configured.model, configured.effort, configured.service_tier)
         kind = settings.kind
         selected = accounts.configured_launch_account(configured)
         configured_home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home

@@ -61,9 +61,7 @@ class ReviewLauncherPassTests(support.ReviewLauncherFixture):
                             "oauthAccount": {"emailAddress": "review@example.invalid"}}))
                     environment.update(claude_catalog_environment(self.root / ".claude2", {"opus": expected_model}))
                 registry = (Path(environment["CONF_DIR"]) / "models.conf")
-                _ = write_registry(registry, {"assignments": {"direct": "claude"},
-                    "direct.claude": {"review": "opus:high"},
-                    "claude.agents": {"opus": "high", "sonnet": "low"}})
+                _ = write_registry(registry, {'claude.agents': {'opus': 'high', 'sonnet': 'low'}, 'roles': {'worker.review': 'claude:opus:high'}})
                 backend = self.root / "bin/claude"
                 backend.parent.mkdir(exist_ok=True)
                 _ = backend.write_text("#!" + sys.executable + '''
@@ -94,7 +92,7 @@ exec bash "''' + str(agent_exec) + '''" "$@"
                 environment.update(PATH=str(backend.parent) + os.pathsep + environment["PATH"], REVIEW_AGENT=str(recorded),
                     CLAUDE_CONFIG_DIR=environment["CLAUDE_CONFIG_DIR"] if catalog else "",
                     CODEX_CATALOG_SYNC_STATE_FILE=str(registry),
-                    NEXT_REVIEW_REGISTRY=registry.read_text().replace("review=opus:high", "review=sonnet:low"))
+                    NEXT_REVIEW_REGISTRY=registry.read_text().replace("worker.review=claude:opus:high", "worker.review=claude:sonnet:low"))
                 probe = RegistryReadProbe(self.root, registry)
                 result = subprocess.run(self.review_command(session, "contract", ""), env=probe.environment(environment),
                     capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
@@ -106,7 +104,7 @@ exec bash "''' + str(agent_exec) + '''" "$@"
                 self.assertEqual(arguments[arguments.index("--effort") + 1], "high")
                 self.assertNotIn("MODELS_LAUNCH_CONFIGURATION", cast(dict[str, str], launched["environment"]))
                 self.assertNotIn("MODELS_REGISTRY_EDIT_BASE", cast(dict[str, str], launched["environment"]))
-                self.assertIn("review=sonnet:low", registry.read_text())
+                self.assertIn("worker.review=claude:sonnet:low", registry.read_text())
                 self.assertEqual(len(probe.reads()), 1, probe.reads())
                 self.assertIn("agent=" + expected_model, (session / "review_agent_contract").read_text())
                 started, = [event for event in self.pass_events(session.name)
@@ -396,7 +394,7 @@ exec bash "''' + str(agent_exec) + '''" "$@"
         session = self.start_implementation("codex-refused")
         self.finish_implementation(session)
         registry = self.root / "models.conf"
-        _ = registry.write_text(registry.read_text().replace("direct=claude", "direct=codex"))
+        _ = write_registry(registry, {"roles": {"worker.review": "codex:gpt-test:high"}}, update=True)
         phase = session / "phases/3"
         phase.mkdir(parents=True, exist_ok=True)
         for name in ("review_slot_contract", "review_agent_1_contract.log"):

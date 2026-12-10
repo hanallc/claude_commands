@@ -61,7 +61,7 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
   A saved pane without a staff row uses its saved identity, account, and folder.
   Both routes send no opening prompt.
   They preserve the saved Remote Control setting and `disableAgentView`.
-  Producers use the current `producer_defaults.model` profile.
+  Producers use the current producer profile.
   Other Claude resumes use the model and effort from the latest real assistant turn.
   A saved-pane resume or worker account move uses the saved model when there is no usable turn.
   A worker account move uses the role model if the saved model is empty.
@@ -157,7 +157,7 @@ One `accounts.settings_report_scope()` covers the operation.
 Invalid producer settings exclude each producer and produce one warning per operation.
 
 Each producer has its own tab in the configured `producer_workspace`, normally `producers`.
-Resume uses its current conversation, the current `producer_defaults.model` profile, and family account.
+Resume uses its current conversation, the current producer profile, and family account.
 A live producer starts nothing.
 A paused producer stays stopped.
 The resume path checks exit and pause holds under the producer's row lock.

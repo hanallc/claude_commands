@@ -220,9 +220,10 @@ The queue survives a unit rename because its key is the fixed staff id.
 
 Use `/set_model` to update a role's live sessions during a turn or while idle.
 
-- `[assignments]` has `production=claude`; `[production.claude]` has `director=opus:xhigh`. There is no `[production.codex]`: unit directors launch only on Claude, and the showrunner is whichever session runs `/showrunner:produce`. The header Consumers list names `production unit directors (add_unit.py)`.
-- `director_agent(request) -> DirectorAgent(model, effort: DefaultEffort | Effort(value))` runs `bash -c 'source "$1" && agents_resolve production.director && printf …'` with the `models_config.sh` from the script's own checkout (`Path(__file__).resolve().parents[1] / "agents/models_config.sh"`); `MODELS_CONFIG_FILE` comes from the caller (default `~/.claude/config/models.conf`). A resolver failure is exit 2 with its first `ERROR:` line; a family other than `claude` is exit 2 with `unit directors launch only on claude; production.director resolves to <family> (<model>)`. Both happen in `preflight`, so `--check` refuses too. `--effort` is passed only for `Effort(value)`.
-- **One-family pinning** (`scripts/agents/models_config.sh`): a function with exactly one family set is pinned to it (`_agents_pinned_family`). Every-function switches (`agents_set_all_assignments <family>`, `agents_set_model <agent>` with no function) leave it as it is and add it to `AGENT_KEPT_FUNCTIONS`; `default_models.sh` prints `# kept production on claude: its only set`. A switch aimed at it (`agents_set_assignment production codex`, `agents_set_model <codex agent> production`, `agents_set_row production.director <codex agent>`) prints `ERROR: 'production' runs only on claude: [production.claude] is its only set.`, returns 1 and leaves the file untouched. `/default_models production.director <model>:<effort>` changes the row.
+- The `unit` row in `[roles]` sets the unit director default. Unit directors launch on Claude.
+- `director_agent` resolves the unit profile and adds the model and effort to the launch. `--check` also validates the profile.
+- `/default_models production.director <model>:<effort>` updates the unit director default.
+
 - **Resume** in `<LaunchUnits/>` uses `add_unit.py` and checks the live session and pane launch.
   It uses the model and effort from the latest real assistant turn.
   An explicit `--model` overrides the turn's model.
@@ -1609,7 +1610,7 @@ Copied pane marks do not select rows.
   Unrelated unit names are excluded because common names can hide the unit's own work.
   A common-word sibling name can still defer a bump.
 
-- Unit directors launch only on Claude. `production` has only `[production.claude]`; `claude --resume` never runs without resolved flags.
+- Unit directors launch on Claude. `claude --resume` uses the resolved model and effort.
 
 - `models_config.sh` is bash only (call it through `bash -c`) and must keep working under `/bin/bash` 3.2 (no associative arrays, no `${var,,}`).
 

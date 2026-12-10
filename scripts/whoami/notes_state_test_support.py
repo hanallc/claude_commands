@@ -19,7 +19,7 @@ def private_notes_state(root: Path) -> Generator[None]:
     pacer = root / "codex-pacer"
     with ExitStack() as stack:
         config = stack.enter_context(scratch_accounts_config())
-        _ = (config / "models.conf").write_text("[direct.options]\n", encoding="utf-8")
+        _ = (config / "models.conf").write_text("[roles]\n", encoding="utf-8")
         _ = write_config_fixture(config / "codex_pacer.conf")
         _ = write_config_fixture(config / "machines.conf")
         _ = cast(object, stack.enter_context(patch.dict(os.environ, {"MODELS_CONFIG_FILE": ""})))

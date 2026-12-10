@@ -21,9 +21,9 @@ class SavedFamilyQuotaTests(unittest.TestCase):
     def check_saved_family(self, family: Literal["claude", "codex"]) -> None:
         model = "opus" if family == "claude" else "gpt-6-sol"
         for host in ("natedev", "mac"):
-            for format_name in ("installed", "roles"):
+            for role_key in ("worker", "worker.implement"):
                 for legacy_change in ("switch", "restoration"):
-                    with self.subTest(host=host, format=format_name, legacy_change=legacy_change), ExitStack() as scope:
+                    with self.subTest(host=host, role=role_key, legacy_change=legacy_change), ExitStack() as scope:
                         case = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
                         role_name = support.manual_role_name("fixture")
                         _ = scope.enter_context(support.manual_quota_role(role_name))
@@ -32,11 +32,8 @@ class SavedFamilyQuotaTests(unittest.TestCase):
                         owner = readings.selected_account
                         assert isinstance(owner, agent_accounts.KnownCodexAccount)
                         support.seed_legacy_family_change(owner, case.now - timedelta(minutes=1), legacy_change)
-                        if format_name == "roles":
-                            _ = write_registry(path, {"roles": {"worker.implement": f"{family}:{model}:high"}},
-                                               replace_sections=("assignments",), base_text=support.REGISTRY)
-                        else:
-                            _ = write_registry(path, {"assignments": {"direct": family}}, base_text=support.REGISTRY)
+                        _ = write_registry(path, {"roles": {role_key: f"{family}:{model}:high"}},
+                                           base_text=support.REGISTRY)
                         before = (path.read_bytes(), path.stat().st_mtime_ns)
                         _ = case.note(1, "off")
                         if legacy_change == "restoration":
@@ -73,10 +70,10 @@ class SavedFamilyQuotaTests(unittest.TestCase):
                         self.assertEqual(native, family)
                         self.assertIn(model, arguments)
 
-    def test_saved_codex_survives_quota_in_both_registry_formats_and_host_fixtures(self) -> None:
+    def test_saved_codex_survives_quota_for_defaults_and_worker_kinds_on_both_hosts(self) -> None:
         self.check_saved_family("codex")
 
-    def test_saved_claude_survives_quota_in_both_registry_formats_and_host_fixtures(self) -> None:
+    def test_saved_claude_survives_quota_for_defaults_and_worker_kinds_on_both_hosts(self) -> None:
         self.check_saved_family("claude")
 
 

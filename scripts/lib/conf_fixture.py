@@ -54,20 +54,20 @@ def host_account_home(home: Path) -> Generator[None]:
 
 APPROVED_MODEL_PROFILES = """
 [roles]
-producer.model=claude:fable:high
-showrunner.model=claude:opus:high
-unit.model=claude:opus:xhigh
-worker.implement.model=codex:sol:high
-worker.test.model=codex:sol:high
-worker.fix.model=codex:sol:high
-worker.review.model=codex:sol:high
-designer.model=codex:astra:xhigh
-reviewer.model=codex:astra:xhigh
+producer=claude:fable:high
+showrunner=claude:opus:high
+unit=claude:opus:xhigh
+worker.implement=codex:sol:high
+worker.test=codex:sol:high
+worker.fix=codex:sol:high
+worker.review=codex:sol:high
+designer=codex:astra:xhigh
+design_reviewer=codex:astra:xhigh
 """
 
 APPROVED_CLI_CHOICES = """
 # one of: claude, codex
-family=claude
+interactive.family=claude
 
 # one of: claude, codex
 merge_branch.family=codex
@@ -638,27 +638,15 @@ TEST_CONFIG_DEFAULTS = {
         "machine_aws_dark=dbaa7d\n"
     ),
     "models.conf": (
-        "[assignments]\n"
-        "direct=codex\n"
-        "cli=codex\n"
-        "production=claude\n"
-        "design_roles=codex\n\n"
-        "[producer_defaults]\n"
-        "model=claude:fable:high\n\n"
+        "[roles]\n"
+        "producer=claude:fable:high\n"
+        "unit=claude:opus:xhigh\n"
+        "showrunner=claude:opus:high\n"
+        "designer=codex:astra:xhigh\n"
+        "design_reviewer=codex:astra:xhigh\n"
+        "worker=codex:sol:high\n\n"
         "[compact_windows]\n"
         "producer=300000\n\n"
-        "[production.claude]\n"
-        "director=opus:xhigh\n"
-        "showrunner=opus:high\n\n"
-        "[production.codex]\n\n"
-        "[design_roles.codex]\n"
-        "designer=astra:xhigh\n"
-        "reviewer=astra:xhigh\n\n"
-        "[direct.codex]\n"
-        "impl=sol:high\n"
-        "test=sol:high\n"
-        "fix=sol:high\n"
-        "review=sol:high\n\n"
         "[codex.agents]\n"
         "gpt-6.1-sol=low,medium,high,xhigh,max,ultra\n"
         "gpt-6-astra=low,medium,high,xhigh,max,ultra\n"

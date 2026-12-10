@@ -626,6 +626,9 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
                     os.environ, {"MODELS_CONFIG_FILE": str(folder / "models.conf")})))
             _ = config_environment(folder)
         configuration = Path(configured) / "staff.conf"
+        models = configuration.with_name("models.conf")
+        if not models.exists():
+            _ = write_registry(models)
         if not configuration.exists():
             _ = write_config_fixture(configuration, "producer_workspace=producers\n")
             build_settings = configuration.with_name("build_folders.conf")

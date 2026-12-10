@@ -57,6 +57,7 @@ class ImagesFixture(unittest.TestCase):
         self.temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="images-test-")))
         configuration = self.temporary / "config"
         configuration.mkdir()
+        _ = write_config_fixture(configuration / "models.conf")
         _ = write_config_fixture(configuration / "change_review.conf")
         _ = write_config_fixture(configuration / "console.conf",
             "page.images.url=python:scripts.review_links.images:page_url\n"

@@ -1341,7 +1341,7 @@ class AccountsTests(unittest.TestCase):
         runner = fixture_member("showrunner", name="fixture-runner")
         membership = staff.StaffSnapshot((codex, paused, stopped, remote_member, unmapped, runner))
         registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
-                                  {"producer_defaults": {"model": "codex:gpt-test:high"}})
+                                  {'roles': {'producer': 'codex:gpt-test:high'}})
         live = [sessions.SessionRecord(pid=990902, sessionId=runner.current_session,
             name=runner.name, messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="busy")]
         before = Path(os.environ["STAFF_FILE"]).read_bytes()
@@ -1402,7 +1402,7 @@ class AccountsTests(unittest.TestCase):
         for kind, group, family, missing_settings, state in cases:
             with self.subTest(kind=kind, family=family, missing_settings=missing_settings, state=state):
                 profile = "claude:opus:max" if family == "claude" else "codex:gpt-test:high"
-                _ = write_registry(registry, {"producer_defaults": {} if missing_settings else {"model": profile}})
+                _ = write_registry(registry, {"roles": {"producer": None if missing_settings else profile}})
                 member = (unit_membership("fixture", "models") if kind == "unit" else
                     fixture_member(kind, name=kind + "-" + family))
                 if state == "paused":
@@ -1454,7 +1454,7 @@ class AccountsTests(unittest.TestCase):
                             unproved = accounts.move_group(group, "claude2", dry_run=True)
                 if missing_settings:
                     self.assertEqual(len(errors.getvalue().splitlines()), 1)
-                    self.assertIn("producers: invalid launch settings for producer_defaults.model:", errors.getvalue())
+                    self.assertIn("producers: producer_defaults.model: no configured assigned model", errors.getvalue())
                 else:
                     self.assertEqual(errors.getvalue(), "")
                 document = cast(accounts.StatusDocument, json.loads(accounts.render_status_json(reading)))
@@ -9377,7 +9377,9 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(source),
             doc=staff.LiveDoc(machine, self.root / "codex-producer/plan.md"),
             worktree=staff.PresentWorktree(machine, self.root / "codex-producer"))
-        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}})
+        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {
+            'roles': {'producer': 'codex:gpt-test:high'},
+        })
         identity = str(producer.current_session)
 
         with (patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH}),
@@ -9419,7 +9421,9 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(source),
             doc=staff.LiveDoc(machine, self.root / "codex-producer/plan.md"),
             worktree=staff.PresentWorktree(machine, self.root / "codex-producer"))
-        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}})
+        registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {
+            'roles': {'producer': 'codex:gpt-test:high'},
+        })
 
         with (patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH}),
               patch.object(stop_resume, "move_sessions", return_value=[stop_results.ResumePending(
@@ -9472,7 +9476,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             if paused:
                 _ = staff.set_hold(str(excluded.id), staff.Paused("now", "user", "hold"))
         registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
-                                  {"producer_defaults": {"model": "codex:gpt-test:high"}})
+                                  {'roles': {'producer': 'codex:gpt-test:high'}})
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH})))
         before = Path(os.environ["STAFF_FILE"]).read_bytes()
 
@@ -9974,7 +9978,9 @@ class PaneWorkerMoveTests(unittest.TestCase):
     def worker(self, name: str = "implementer", *, family: Literal["claude", "codex"] = "claude", live: bool = True) -> staff.StaffRow:
         from scripts.lib.test_models_registry import write_registry
 
-        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+        })
         row = fixture_worker(name, self.owner.id, backend=staff.ClaudeBackend() if family == "claude" else staff.CodexBackend(self.root / ".codex1"))
         pane = "w1:p" + str(len(self.world.locations))
         self.world.add(row, pane, family=family, live=live)
@@ -10097,7 +10103,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
                     entry["model"] = saved_model
                     pane_launch.write(records, entry)
                     _ = write_registry(self.root / "conf/models.conf", {
-                        "assignments": {"direct": "claude"}, "direct.claude": {"impl": f"sonnet:{role_effort}"},
+                        'roles': {'worker.implement': 'claude:' + f'sonnet:{role_effort}' + ', ' + 'codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
                     })
                     final_turn = {"type": "assistant", "message": {"model": turn_model}}
                     if turn_effort:
@@ -10235,7 +10241,9 @@ class PaneWorkerMoveTests(unittest.TestCase):
     def test_closed_worker_move_completes_without_starting_a_pane_or_recording_a_target(self) -> None:
         from scripts.lib.test_models_registry import write_registry
 
-        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        })
         row = fixture_worker("closed", self.owner.id, backend=staff.ClaudeBackend())
         before = self.fixture.staff_state()
         with patch.object(moves, "append_move") as append:
@@ -10253,7 +10261,9 @@ class PaneWorkerMoveTests(unittest.TestCase):
     def test_closed_worker_without_a_conversation_has_nothing_to_move(self) -> None:
         from scripts.lib.test_models_registry import write_registry
 
-        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        })
         row = fixture_worker("closed", self.owner.id, backend=staff.ClaudeBackend())
         empty = replace(row, current_session=staff.StaffId(""))
         record = staff.local_snapshot()
@@ -10314,7 +10324,9 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.assertEqual(self.world.stops, [])
         self.assertEqual(self.world.launches, [])
         self.assertEqual(self.world.requests, [])
-        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": "codex"}}, update=True)
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'codex:gpt-test:high, claude:opus:xhigh'},
+        }, update=True)
         pane = next(pane for pane, process in self.world.foreground.items()
                     if self.world.processes[process[0]].current_identity == kept.current_session)
         with live_detached_run(self.run_dir, kept):
@@ -10370,7 +10382,9 @@ class PaneWorkerMoveTests(unittest.TestCase):
                             closed = worker.park_waiting_worker(row, hold, park, delivery, receipt)
                         self.assertIsInstance(closed, worker_panes.Closed)
                         _ = write_registry(self.root / "conf/models.conf",
-                                           {"direct.claude": {"impl": "sonnet:low"}}, update=True)
+                                           {
+                                               'roles': {'worker.implement': 'codex:gpt-test:high, claude:sonnet:low'},
+                                           }, update=True)
                     if name == "parked-launch-unavailable":
                         state_path = self.run_dir / unit_runs.STATE_FILE
                         state = cast(dict[str, object], json.loads(state_path.read_text()))
@@ -10395,8 +10409,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
                         self.assertEqual(kind, "claude")
                         self.assertEqual(arguments[:2], ["--resume", row.current_session])
                         model = arguments.index("--model")
-                        expected = ["--model", "sonnet", "--permission-mode", "bypassPermissions", "--effort", "low"]
-                        self.assertEqual(arguments[model:model + len(expected)], expected)
+                        self.assertEqual(arguments[model:model + len(saved_options)], saved_options)
                         self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["instance_id"], "dispatch-" + name)
                     prompt = next(command[-1] for command in reversed(self.world.commands)
                                   if command[:2] == ("agent", "prompt"))
@@ -10750,9 +10763,10 @@ class PaneWorkerMoveLaunchTests(unittest.TestCase):
                 fixture.world.add(row, "w1:p1", family="claude", live=True)
                 dispatch_role = "astra-designer" if role == "designer" else "astra-reviewer"
                 fixture.dispatch(row, role=dispatch_role)
+                role_key = "designer" if role == "designer" else "design_reviewer"
                 _ = write_registry(fixture.root / "conf/models.conf", {
-                    "roles": {"worker.implement.model": "codex:gpt-test:high", f"{role}.model": "codex:gpt-test:high"},
-                    "design_roles.claude": {role: "opus:high"},
+                    "roles": {"worker.implement": "codex:gpt-test:high",
+                              role_key: "codex:gpt-test:high, claude:opus:high"},
                 }, update=True)
                 source = {"CLAUDE_CONFIG_DIR": str(fixture.root / ".claude1")}
                 saved = ["--model", "sonnet", "--effort", "medium"]
@@ -11355,7 +11369,7 @@ class PickerTests(unittest.TestCase):
         self.store_fable("claude3", 0)
         self.store_fable("claude1", 60)
         registry = conf.path("models")
-        _ = registry.write_text("[claude.families]\nfable=fable\n[production.claude]\ndirector=fable:high\n")
+        _ = registry.write_text("[claude.families]\nfable=fable\n[roles]\nunit=claude:fable:high\n")
         with patch.object(agent_accounts, "claude_live", side_effect=AssertionError("unexpected live usage read")):
             picked = accounts.pick("claude", self.now, family=refusals.FABLE_FAMILY)
             assert isinstance(picked, accounts.PickedAccount)
@@ -11381,12 +11395,12 @@ class PickerTests(unittest.TestCase):
 
     def test_group_family_reads_the_staff_model_setting(self) -> None:
         registry = conf.path("models")
-        for producers, expected in (("[producer_defaults]\nmodel=claude:fable:high\n", refusals.ModelFamily("fable")),
-                                    ("[producers]\nmorty=claude:fable:high\n", refusals.UNKNOWN_FAMILY)):
+        for producers, expected in (("producer=claude:fable:high\n", refusals.ModelFamily("fable")),
+                                    ("", refusals.UNKNOWN_FAMILY)):
             with self.subTest(producers=producers):
                 families = "[claude.families]\nfable=fable\nopus=opus\nsonnet=sonnet\n"
-                staff = "[production.claude]\ndirector=opus:xhigh\nshowrunner=sonnet:high\n"
-                _ = registry.write_text(f"{families}\n{producers}\n{staff}")
+                staff = "[roles]\nunit=claude:opus:xhigh\nshowrunner=claude:sonnet:high\n"
+                _ = registry.write_text(f"{families}\n{staff}{producers}")
                 self.assertEqual(accounts.group_family("producers"), expected)
                 self.assertEqual(accounts.group_family("units"), refusals.ModelFamily("opus"))
                 self.assertEqual(accounts.group_family("showrunners"), refusals.ModelFamily("sonnet"))
@@ -11766,7 +11780,7 @@ class PickerTests(unittest.TestCase):
                     quota.assert_not_called()
 
     def test_pinned_fable_recovery_requires_fable_capacity(self) -> None:
-        _ = write_registry(conf.path("models"), {"production.claude": {"director": "fable:high"}})
+        _ = write_registry(conf.path("models"), {'roles': {'unit': 'claude:fable:high'}})
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
         unit = staff.StaffRow(identity, "unit", "i1716-fixture-1-director", staff.STAFF_ROOT,
                              current_session=identity)

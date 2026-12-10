@@ -31,7 +31,7 @@ from scripts.production.staff_test_support import fixture_member, isolated_staff
 from scripts.production.test_production_doc import enrolled_document
 
 SETTINGS = "# whole: 1..\namount=2\n# whole: 1..\nlimit=5\n"
-REGISTRY = "[assignments]\ndirect=codex\nreview=gpt-a:high\n"
+REGISTRY = "[roles]\nworker=codex:gpt-a:high\nworker.review=codex:gpt-a:high\n"
 STATUSLINE = "account.claude1=brown\n"
 
 
@@ -998,20 +998,20 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
                 self.assertEqual((self.checkout / path).read_text(), text)
 
     def test_a_waiting_registry_row_stays_live_through_a_main_change_to_the_registry(self) -> None:
-        self.edit("config/models.conf", "direct=codex", "direct=claude")
-        target = self.peer_change("config/models.conf", "review=gpt-a:high", "review=gpt-b:max")
+        self.edit("config/models.conf", "worker=codex:gpt-a:high", "worker=claude:opus:high")
+        target = self.peer_change("config/models.conf", "worker.review=codex:gpt-a:high", "worker.review=codex:gpt-b:max")
         waiting_rows.move_to(self.checkout, "origin/main")
         self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
         self.assertEqual((self.checkout / "config/models.conf").read_text(),
-                         REGISTRY.replace("direct=codex", "direct=claude").replace("gpt-a:high", "gpt-b:max"))
+                         REGISTRY.replace("worker=codex:gpt-a:high", "worker=claude:opus:high").replace("worker.review=codex:gpt-a:high", "worker.review=codex:gpt-b:max"))
         self.assertEqual(self.output("diff", "--cached", "--name-only", "HEAD"), "")
 
     def test_a_failed_models_restore_finishes_on_a_same_tip_pull(self) -> None:
         relative = "config/models.conf"
         path = self.checkout / relative
-        local = REGISTRY.replace("direct=codex", "direct=claude")
+        local = REGISTRY.replace("worker=codex:gpt-a:high", "worker=claude:opus:high")
         _ = path.write_text(local)
-        target = self.peer_change(relative, "gpt-a:high", "gpt-b:max")
+        target = self.peer_change(relative, "worker.review=codex:gpt-a:high", "worker.review=codex:gpt-b:max")
 
         def fail_restore(file: Path, text: str, *, new_file_mode: int | None = None) -> None:
             if file == path:
@@ -1024,7 +1024,7 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
         self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
         self.assertEqual(path.read_text(), local)
         waiting_rows.move_to(self.checkout, target)
-        self.assertEqual(path.read_text(), local.replace("gpt-a:high", "gpt-b:max"))
+        self.assertEqual(path.read_text(), local.replace("worker.review=codex:gpt-a:high", "worker.review=codex:gpt-b:max"))
         self.assertFalse(waiting_rows.move_marker(self.checkout).exists())
 
     def test_a_local_edit_that_is_not_a_value_refuses_the_move_and_changes_nothing(self) -> None:

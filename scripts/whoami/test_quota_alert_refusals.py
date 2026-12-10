@@ -210,7 +210,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                                                                   f"quota-alert: Codex worker stop failed: {detail}"])
                 self.assertEqual(start.call_count, 4)
                 self.assertIn("codex1 refused work for quota. Codex workers are paused.", log)
-                self.assertEqual(self.assignments()["direct"], "codex")
+                self.assertEqual(self.assignments()["worker"], "codex")
                 with quota_alert.state_file() as state:
                     self.assertTrue(state.get("no_worker_mode", False))
 
@@ -238,12 +238,13 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         log = self.alert([self.note("codex1.md", "active", "1")], self.now)
         self.assertEqual([line for line in log if "switch" in line], [])
         self.assertEqual(self.assignments(),
-                         {"direct": "codex", "cli": "claude", "design_roles": "codex"})
+                         {"worker": "codex", "worker.review": "codex",
+                          "designer": "codex", "design_reviewer": "codex"})
         self.assertEqual(self.sent, [])
         self.assertEqual([push.id for push in self.noted], ["quota.codex_next_move"])
 
     def test_failed_refusal_push_retries_on_the_next_refusal_then_stops(self) -> None:
-        _ = write_registry(conf.path("models"), {"direct.claude": {"impl": "opus:ultra"}}, base_text=REGISTRY)
+        _ = write_registry(conf.path("models"), {"roles": {"worker.implement": "codex:gpt-6-sol:high, claude:opus:ultra"}}, base_text=REGISTRY)
         notes: Notes = [self.note("codex1.md", "active", "0")]
         _ = self.alert(notes, self.now)
         self.pushed.clear()
@@ -257,7 +258,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertEqual(len(self.pushed), 2)
 
     def test_unmarked_refusal_remains_pending_when_the_phone_push_fails(self) -> None:
-        _ = write_registry(conf.path("models"), {"direct.claude": {"impl": "opus:ultra"}}, base_text=REGISTRY)
+        _ = write_registry(conf.path("models"), {"roles": {"worker.implement": "codex:gpt-6-sol:high, claude:opus:ultra"}}, base_text=REGISTRY)
         notes: Notes = [self.note("codex1.md", "active", "0")]
         _ = self.alert(notes, self.now)
         self.pushed.clear()

@@ -247,8 +247,11 @@ class AddShowrunnerFixture(unittest.TestCase):
         pane_shell = Path(os.environ["STUB_STATE"]) / "pane-shell"
         shell = int(pane_shell.read_text()) if pane_shell.exists() else 998040
         pane = argv[4]
+        calls = [json.loads(line) for line in Path(os.environ["FAKE_HERDR_LOG"]).read_text().splitlines()]
+        config = next(value.split("=", 1)[1] for row in reversed(calls) for value in row
+                      if row[:2] == argv[:2] and value.startswith("CLAUDE_CONFIG_DIR="))
         process(os.environ, pid, shell, ["claude", *arguments],
-                {"HERDR_SESSION": argv[1], "HERDR_PANE_ID": pane},
+                {"HERDR_SESSION": argv[1], "HERDR_PANE_ID": pane, "CLAUDE_CONFIG_DIR": config},
                 started=sessions.process_start(pid) or "1")
         with private_process_registry():
             record_fixture_claude_start(arguments)

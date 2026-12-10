@@ -32,7 +32,7 @@ class FixtureModelDefaultsTests(unittest.TestCase):
                 self.assertEqual(defaults(args, configuration), ("gpt-test", "high"))
                 self.assertEqual(defaults(args, configuration), ("gpt-test", "high"))
                 self.assertEqual(resolve.call_count, 1)
-                registry = write_registry(registry, {"direct.codex": {"impl": "gpt-test:max"}}, update=True)
+                registry = write_registry(registry, {"roles": {"worker.implement": "codex:gpt-test:max"}}, update=True)
                 resolve.return_value = ("gpt-test", "max")
                 self.assertEqual(defaults(args, configuration), ("gpt-test", "max"))
                 self.assertEqual(defaults(args, configuration), ("gpt-test", "max"))

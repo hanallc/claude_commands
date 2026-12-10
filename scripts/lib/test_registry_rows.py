@@ -24,7 +24,7 @@ class RoleAddressTests(unittest.TestCase):
             with self.subTest(section=section, key=key):
                 parsed = registry_rows.parse_role_address(key, setting)
                 self.assertEqual(parsed.components, components)
-                self.assertEqual(registry_rows.role_write_address(parsed, role_first=True, approved=True), (section, key))
+                self.assertEqual(registry_rows.role_write_address(parsed), (section, key))
 
     def test_moving_a_named_role_moves_each_approved_row(self) -> None:
         source = """\
@@ -40,8 +40,8 @@ unit.parent/old=300000
 """
         old = registry_rows.parse_role_address("unit.parent/old")
         new = registry_rows.parse_role_address("unit.parent/new")
-        changes = registry_rows.move_role_rows(source, old, new, role_first=True)
-        moved = registry_rows.replay_role_edits(source, changes)
+        changes = registry_rows.move_role_rows(source, old, new)
+        moved = registry_rows.replay(source, changes, False)
         self.assertEqual(registry_rows.values(moved), {
             ("roles", "unit"): "claude:opus:medium",
             ("roles", "unit.parent/new"): "codex:sol:high, claude:opus:high",

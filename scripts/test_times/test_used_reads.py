@@ -163,7 +163,7 @@ class GateModuleRecordTests(unittest.TestCase):
             fixture_repository = root / "repository"
             models = fixture_repository / "config" / "models.conf"
             models.parent.mkdir(parents=True)
-            model_text = b"[assignments]\ndirect=codex\n"
+            model_text = b"[roles]\nworker=codex:gpt-fixture:high\n"
             _ = models.write_bytes(model_text)
             case = root / "test_reads.py"
             _ = case.write_text(f"""import json, os, shutil, subprocess, unittest

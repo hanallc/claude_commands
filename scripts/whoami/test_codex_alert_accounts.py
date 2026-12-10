@@ -268,13 +268,13 @@ always=director
     def test_queued_move_returns_from_claude_to_the_mapped_codex_account(self) -> None:
         source = self.account(1)
         readings = self.readings(source, self.report(source, 1))
-        _ = write_registry(conf.path("models"), {"assignments": {"direct": "claude"}}, base_text=REGISTRY)
+        _ = write_registry(conf.path("models"), {"roles": {"worker": "claude:opus:high, codex:gpt-6-sol:high"}}, base_text=REGISTRY)
         entry = next_moves.add_next_move("workers", 1, source.label)
 
         _ = quota_alert.run_workers_next_moves(readings, self.now)
         _ = complete_worker_moves(readings, self.now)
 
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.assertEqual(agent_accounts.workers_home(), source.home)
         self.assertEqual(next_moves.read_next_moves(), ())
         request, = (row for row in moves.read_moves() if row["kind"] == "requested")
@@ -329,8 +329,9 @@ always=director
 
         with patch.object(moves, "append_move", side_effect=append_or_fail):
             _ = quota_alert.run_workers_next_moves(readings, self.now)
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
-        self.assertEqual(registry_view(), before.replace("direct=codex\n", "direct=claude\n"))
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
+        self.assertEqual(registry_view(), before.replace("worker=codex:gpt-6-sol:high, claude:opus:high\n",
+                                                       "worker=claude:opus:high, codex:gpt-6-sol:high\n"))
         self.assertEqual(next_moves.read_next_moves(), (entry,))
         with quota_alert.state_file() as state:
             pending = state.get("pending_claude_workers_move")
@@ -350,7 +351,7 @@ always=director
     def test_operator_codex_move_sets_family_selects_account_and_records_its_initiator(self) -> None:
         source, target = self.account(1), self.account(2)
         _ = self.readings(source, self.report(source), self.report(target, 80))
-        _ = write_registry(conf.path("models"), {"assignments": {"direct": "claude"}}, base_text=REGISTRY)
+        _ = write_registry(conf.path("models"), {"roles": {"worker": "claude:opus:high, codex:gpt-6-sol:high"}}, base_text=REGISTRY)
         before = registry_view()
         role_map.write_role_map(role_map.WorkersClaudeRouteChange(
             role_map.NamedWorkersClaudeAccount("claude4", quota_alert.OPERATOR_CLAUDE_ROUTE_END), "fixture",
@@ -358,8 +359,9 @@ always=director
 
         quota_alert.move_workers_now("codex2", "nate")
 
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
-        self.assertEqual(registry_view(), before.replace("direct=claude\n", "direct=codex\n"))
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+        self.assertEqual(registry_view(), before.replace("worker=claude:opus:high, codex:gpt-6-sol:high\n",
+                                                       "worker=codex:gpt-6-sol:high, claude:opus:high\n"))
         routes = role_map.read_role_map()
         self.assertEqual(routes.workers, "codex2")
         self.assertEqual(routes.workers_claude, role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT)
@@ -571,7 +573,7 @@ always=director
             _ = quota_alert.alert([note], self.now, codex_readings=readings)
         self.assertEqual(swap.call_count, 1)
         self.assertEqual(agent_accounts.workers_home(), target.home)
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
 
     def test_unreadable_next_list_reports_an_anomaly_without_losing_its_entry(self) -> None:
         entry = next_moves.add_next_move("workers", 1, "codex2")
@@ -611,7 +613,7 @@ always=director
                     _ = quota_alert.alert([self.note(1, "active", left, "20")], self.now, codex_readings=readings)
                 self.assertTrue(zero.called)
                 self.assertEqual(agent_accounts.workers_home(), source.home)
-                self.assertIn("direct=codex", registry_view())
+                self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
                 self.assertEqual(next_moves.read_next_moves(), (entry,))
                 self.assertEqual(journal.read_bytes(), original)
                 self.assertEqual(len([line for line in output.getvalue().splitlines()
@@ -775,7 +777,7 @@ always=director
         self.assertEqual(waited["reset"], reset.isoformat())
         self.assertEqual(next_moves.read_next_moves(), (head,))
         self.assertEqual(agent_accounts.workers_home(), source.home)
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
 
     def test_unknown_weekly_reset_keeps_a_claude_entry_without_routing(self) -> None:
         source = self.account(1)
@@ -785,7 +787,7 @@ always=director
         entry = next_moves.add_next_move("workers", 1, "claude")
         _ = quota_alert.alert([self.note(1, "active", 1)], self.now, codex_readings=readings)
         self.assertEqual(next_moves.read_next_moves(), (entry,))
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.assertEqual(moves.read_journal(), [])
 
     def assert_queued_workers_wait_for_known_reset(self, window: Literal["five_hour", "weekly"]) -> None:
@@ -820,7 +822,7 @@ always=director
             self.assertEqual(ends[0]["move_id"], waited["move_id"])
         self.assertEqual(agent_accounts.workers_home(), source.home)
         self.assertEqual(next_moves.read_next_moves(), (head,))
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.assertEqual([row["kind"] for row in moves.read_moves()], ["waited", "wait ended"])
         self.assertEqual(self.pushes, [])
 
@@ -858,7 +860,7 @@ always=director
         _ = quota_alert.blocked([self.note(1, "active", 0)], source, self.now,
             selection=readings, window=refusals.KnownWindow("weekly"))
         self.assertEqual(agent_accounts.workers_home(), soon.home)
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
 
     def test_each_stopped_worker_refusal_tells_only_its_director(self) -> None:
         source = self.account(1)
@@ -980,7 +982,7 @@ always=director
                 editor.assert_not_called()
                 self.assertEqual(agent_accounts.workers_home(), current.home)
                 self.assertEqual(moves.read_moves(), [])
-                self.assertIn("direct=codex", registry_view())
+                self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
 
     def test_usage_store_write_failure_does_not_prevent_low_quota_alert(self) -> None:
         old, target = self.account(1), self.account(2)
@@ -1052,7 +1054,7 @@ always=director
         with patch.object(accounts, "swap", side_effect=accounts.AccountsError("destination unavailable")):
             log = quota_alert.blocked([self.note(1, "active", 0)], old, self.now, selection=readings).lines
         self.assertEqual(agent_accounts.workers_home(), old.home)
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.assertTrue(any("workers could not move" in text and "destination unavailable" in text for text in log))
         entries = moves.read_moves()
         self.assertEqual([entry["kind"] for entry in entries], ["requested", "failed"])
@@ -1074,7 +1076,7 @@ always=director
         swap.assert_called_once()
         self.assertEqual(swap.call_args.args[:2], ("workers", "codex2"))
         self.assertEqual(agent_accounts.workers_home(), target.home)
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.assertEqual(sum(text.startswith("workers moved from codex1 to codex2:")
                              for text in log), 1)
         held = refusals.load()[refusals.key("codex", old.login)]
@@ -1122,7 +1124,7 @@ always=director
         waits = quota_alert.stopped_worker_relay("impl", quota_alert.WorkersWaitForReset(quota_alert.reset_display(refusals.KnownReset(reset))))
         self.assertEqual(self.relayed, [waits, waits])
         self.assertEqual(agent_accounts.workers_home(), old.home)
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.assertEqual(sum(text.startswith("workers wait for codex1's 5-hour reset at ")
                              for text in log), 1)
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["waited"])
@@ -1204,7 +1206,7 @@ always=director
             _ = quota_alert.alert([self.note(1, "active", 0)], self.now, codex_readings=readings)
         swap.assert_called_once()
         self.assertEqual(agent_accounts.workers_home(), target.home)
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.assertTrue(any(entry["kind"] == "requested" for entry in moves.read_moves()))
         self.assertEqual(self.pushes, [])
 
@@ -1248,7 +1250,7 @@ always=director
         failed = entries[1]
         assert failed["kind"] == "failed"
         self.assertIn("fixture workers role write failed", failed["reason"])
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
 
     def test_low_account_phone_reminder_does_not_repeat_after_swap_away_and_back(self) -> None:
         a, b = self.account(1), self.account(2)
@@ -1387,7 +1389,7 @@ always=director
                 lines = quota_alert.blocked([self.note(1, "inactive", 0), self.note(2, "active", 90)],
                     refusing, self.now, selection=readings).lines
                 self.assertIn("codex", " ".join(lines).lower())
-                self.assertIn("direct=codex", registry_view())
+                self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
 
     def test_shared_account_identity_matches_logins_without_regard_to_case(self) -> None:
         a = self.account(1)
@@ -1501,7 +1503,7 @@ always=director
         self.now += timedelta(days=3)
         funded = self.readings(a, self.report(a, 0, "19", five_left=0))
         _ = quota_alert.alert([note], self.now, codex_readings=funded)
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.sent.clear()
         low = self.readings(a, self.report(a, 0))
         with patch.object(quota_alert, "relay", wraps=self.relay) as relay, patch.object(
@@ -1513,13 +1515,13 @@ always=director
             relay.assert_not_called()
             push.assert_called_once()
             self.assertEqual(cast(RenderedPush, push.call_args.args[0]).id, "quota.codex_refused")
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
 
     def test_outgoing_refusal_does_not_silence_a_later_selected_move(self) -> None:
         a, b = self.account(1), self.account(2)
         _ = quota_alert.blocked([self.note(1, "inactive", 80)], a, self.now,
             selection=self.readings(b, self.report(a, 80), self.report(b, 80)))
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         selected = self.readings(a, self.report(a, 0), self.report(b, 80))
         note = self.note(1, "active", 0)
         _ = quota_alert.alert([note], self.now, codex_readings=selected)
@@ -1531,7 +1533,7 @@ always=director
             _ = quota_alert.blocked([note], a, self.now, selection=selected)
             relay.assert_not_called()
             push.assert_not_called()
-        self.assertIn("direct=codex", registry_view())
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.assertEqual(agent_accounts.workers_home(), b.home)
 
     def test_consumers_share_the_one_account_module(self) -> None:

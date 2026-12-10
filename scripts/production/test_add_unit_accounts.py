@@ -66,7 +66,7 @@ def prepare_pilot_launch(case: AddUnitTestCase) -> PilotLaunchFixture:
     case.production_name = parent_name
 
     registry = ImmutableGitSeed.create(case.root / "pilot-models", "main", "Pilot Test", "pilot@example.invalid", {
-        "config/models.conf": registry_text({"roles": {"unit.model": "claude:opus:high"}},
+        "config/models.conf": registry_text({'roles': {'unit': 'claude:opus:high'}},
                                             base_text=case.agent_config.read_text()),
     })
     model_file = registry.checkout / "config/models.conf"
@@ -253,7 +253,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
 
     def test_new_named_unit_passes_selected_account_variables(self) -> None:
         self.write_agent_config()
-        _ = write_registry(self.agent_config, {"roles": {"unit.compact_window": "250k"}}, update=True)
+        _ = write_registry(self.agent_config, {"compact_windows": {"unit": "250k"}}, update=True)
         directory = self.prepare_unit_account("claude3")
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
@@ -262,10 +262,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertEqual(arguments[arguments.index("--autocompact") + 1], "250k")
 
     def test_explicit_unit_account_move_passes_prepared_account_variables(self) -> None:
-        _ = write_registry(self.agent_config, {
-            "production.claude": {"director": "sonnet:high"},
-            "roles": {"unit.alpha.model": "codex:gpt-test:medium"},
-        })
+        _ = write_registry(self.agent_config, {'roles': {'unit.alpha': 'codex:gpt-test:medium', 'unit': 'claude:sonnet:high'}})
         directory = self.prepare_unit_account("claude3")
         prior = self.root / "prior-session"
         prior.mkdir()
@@ -288,7 +285,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
 
     def test_resume_autocompact_is_recorded_and_passed_to_claude(self) -> None:
         self.write_agent_config()
-        _ = write_registry(self.agent_config, {"roles": {"unit.compact_window": "250k"}}, update=True)
+        _ = write_registry(self.agent_config, {"compact_windows": {"unit": "250k"}}, update=True)
         prior = self.root / "prior-session"
         prior.mkdir()
         _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
@@ -456,10 +453,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
 
     def test_unit_accepts_explicit_account_matching_configured_units(self) -> None:
         """F004: matching --account selects no alternative account."""
-        _ = write_registry(self.agent_config, {
-            "production.claude": {"director": "sonnet:high"},
-            "roles": {"unit.alpha.model": "codex:gpt-test:medium"},
-        })
+        _ = write_registry(self.agent_config, {'roles': {'unit.alpha': 'codex:gpt-test:medium', 'unit': 'claude:sonnet:high'}})
         directory = self.prepare_unit_account("claude1")
         flags = ["alpha", "--plan", "docs/plans/given.md", "--account", "claude1"]
         arguments = ["--production", self.production_name, *flags, "--profile", "codex:gpt-test:medium"]
@@ -494,7 +488,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         head = self.git("rev-parse", "HEAD")
         result = self.cli("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(result.returncode, 2)
-        self.assertEqual(result.stderr.strip(), f"add_unit: ERROR: {self.agent_config}: production.director: missing effort")
+        self.assertEqual(result.stderr.strip(), "add_unit: ERROR: expected <family>:<model>:<effort>")
         self.assert_no_launch_change(document, head)
 
     def test_codex_director_refused_before_any_change(self) -> None:
@@ -567,9 +561,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def test_named_codex_unit_reuses_its_pending_account_after_authority_returns(self) -> None:
         name = "i1716-00e4a339-5-codex-director"
         identity = fixture_runtime_id(name)
-        _ = write_registry(self.agent_config, {
-            "roles": {"unit.model": "claude:opus:high", f"unit.{name}.model": "codex:gpt-test:high"},
-        })
+        _ = write_registry(self.agent_config, {'roles': {'unit': 'claude:opus:high', f'unit.{name}': 'codex:gpt-test:high'}})
         home = Path(self.env["HOME"])
         codex = home / ".codex2"
         codex.mkdir()
@@ -705,7 +697,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr.strip().splitlines(), [
-            f"add_unit: ERROR: [production.director] missing set section [production.claude] in {self.agent_config}."])
+            "add_unit: ERROR: production.director: no configured assigned model"])
         self.assert_no_launch_change(document, head)
 
     def test_names_without_table_rows_keep_the_staff_name_across_productions(self) -> None:

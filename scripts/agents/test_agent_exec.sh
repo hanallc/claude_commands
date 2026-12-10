@@ -90,20 +90,15 @@ unset AGENT_EXEC_DRY_RUN AGENT_EXEC_EXTRA_ARGS || true
 touch "$CODEX_CATALOG_SYNC_STATE_FILE"
 
 write_test_registry "$CONF_DIR/models.conf" \
-    assignments/codex_case=codex \
-    assignments/claude_case=claude \
-    assignments/account_case=claude \
-    account_case.claude/task=opus:max \
-    account_case.options/claude_account=caller \
-    assignments/bare_case=codex \
-    assignments/tier_case=codex \
-    assignments/tier_case.claude_task=claude \
-    codex_case.codex/task=gpt-test:high \
-    claude_case.claude/task=opus:max \
-    bare_case.codex/task=gpt-bare \
-    tier_case.codex/task=gpt-test:high \
-    tier_case.claude/claude_task=opus:max \
-    tier_case.options/codex_service_tier=fast \
+    roles/worker.implement=codex:gpt-test:high \
+    roles/worker.review=claude:opus:max \
+    roles/showrunner=claude:opus:max \
+    roles/worker.fix=codex:gpt-bare: \
+    roles/worker.test=codex:gpt-test:high \
+    roles/unit=claude:opus:max \
+    production.options/claude_account.showrunner=caller \
+    service_tiers/worker.test=fast \
+    service_tiers/unit=fast \
     codex.agents/gpt-test=low,medium,high \
     codex.agents/gpt-bare= \
     claude.agents/opus=low,medium,high,max
@@ -141,22 +136,22 @@ codex_command="cd $WORKING_DIR && $SCRIPT_DIR/../lib/py $SCRIPT_DIR/../lib/nix_e
 
 test_codex_dry_runs() {
     local codex_write codex_readonly bare_command tier_command
-    codex_write="$(run_dry codex_case.task write)"
+    codex_write="$(run_dry direct.impl write)"
     assert_equal "codex write command is wrong" \
         "$codex_command exec -m gpt-test -c model_reasoning_effort=\\\"high\\\" --ephemeral --sandbox danger-full-access -C $WORKING_DIR -o $OUTPUT_FILE - < $PROMPT_FILE > $LOG_FILE 2>&1" \
         "$codex_write"
 
-    codex_readonly="$(AGENT_EXEC_EXTRA_ARGS='--add-dir /tmp/extra' run_dry codex_case.task readonly)"
+    codex_readonly="$(AGENT_EXEC_EXTRA_ARGS='--add-dir /tmp/extra' run_dry direct.impl readonly)"
     assert_equal "codex readonly command with extra arguments is wrong" \
         "$codex_command exec -m gpt-test -c model_reasoning_effort=\\\"high\\\" --add-dir /tmp/extra --ephemeral --sandbox read-only -C $WORKING_DIR -o $OUTPUT_FILE - < $PROMPT_FILE > $LOG_FILE 2>&1" \
         "$codex_readonly"
 
-    bare_command="$(run_dry bare_case.task write)"
+    bare_command="$(run_dry direct.fix write)"
     assert_equal "bare pair did not omit the effort flag" \
         "$codex_command exec -m gpt-bare --ephemeral --sandbox danger-full-access -C $WORKING_DIR -o $OUTPUT_FILE - < $PROMPT_FILE > $LOG_FILE 2>&1" \
         "$bare_command"
 
-    tier_command="$(run_dry tier_case.task readonly)"
+    tier_command="$(run_dry direct.test readonly)"
     assert_equal "codex command did not carry the function's service tier" \
         "$codex_command exec -m gpt-test -c model_reasoning_effort=\\\"high\\\" -c service_tier=\\\"fast\\\" --ephemeral --sandbox read-only -C $WORKING_DIR -o $OUTPUT_FILE - < $PROMPT_FILE > $LOG_FILE 2>&1" \
         "$tier_command"
@@ -167,18 +162,18 @@ if [[ "${1:-}" == test_codex_dry_runs ]]; then
     exit
 fi
 
-claude_write="$(run_dry claude_case.task write)"
+claude_write="$(run_dry direct.review write)"
 assert_equal "claude write command is wrong" \
     "cd $WORKING_DIR && env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 $claude_command --print --dangerously-skip-permissions --settings \\{\\\"sandbox\\\":\\{\\\"enabled\\\":false\\}\\} --verbose --output-format stream-json --model opus --effort max < $PROMPT_FILE > $LOG_FILE 2>&1" \
     "$claude_write"
 
-claude_readonly="$(run_dry claude_case.task readonly)"
+claude_readonly="$(run_dry direct.review readonly)"
 assert_equal "claude readonly command is wrong" \
     "cd $WORKING_DIR && env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 $claude_command --print --permission-mode plan --disallowedTools Edit\\,Write\\,NotebookEdit --settings \\{\\\"sandbox\\\":\\{\\\"enabled\\\":false\\}\\} --verbose --output-format stream-json --model opus --effort max < $PROMPT_FILE > $LOG_FILE 2>&1" \
     "$claude_readonly"
 
 # A caller account run can pass a session ID.
-caller_readonly="$(AGENT_EXEC_EXTRA_ARGS='--session-id abcdef12-0000-4000-8000-000000000001' run_dry account_case.task readonly)"
+caller_readonly="$(AGENT_EXEC_EXTRA_ARGS='--session-id abcdef12-0000-4000-8000-000000000001' run_dry production.showrunner readonly)"
 "${BASH_SOURCE[0]%/*}/../lib/py" - "$caller_readonly" <<'PYTHON'
 import shlex
 import sys
@@ -198,7 +193,7 @@ PYTHON
 [[ ! -e "$LOG_FILE" ]] || fail "the caller account dry run wrote a log"
 [[ ! -e "${LOG_FILE}.session" ]] || fail "the agent launcher wrote a private session file"
 
-tier_claude_command="$(run_dry tier_case.claude_task readonly)"
+tier_claude_command="$(run_dry production.director readonly)"
 assert_equal "claude command carried a codex service tier" \
     "cd $WORKING_DIR && env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 $claude_command --print --permission-mode plan --disallowedTools Edit\\,Write\\,NotebookEdit --settings \\{\\\"sandbox\\\":\\{\\\"enabled\\\":false\\}\\} --verbose --output-format stream-json --model opus --effort max < $PROMPT_FILE > $LOG_FILE 2>&1" \
     "$tier_claude_command"
@@ -225,7 +220,7 @@ EOF
 MISSING_PROMPT="$TEST_DIR/missing.txt"
 MISSING_LOG="$TEST_DIR/missing.log"
 if AGENT_EXEC_DRY_RUN=1 run_exec_fixture \
-    codex_case.task write "$WORKING_DIR" "$MISSING_PROMPT" "$OUTPUT_FILE" "$MISSING_LOG" \
+    direct.impl write "$WORKING_DIR" "$MISSING_PROMPT" "$OUTPUT_FILE" "$MISSING_LOG" \
     > "$TEST_DIR/missing.stdout" 2> "$TEST_DIR/missing.stderr"; then
     fail "missing prompt unexpectedly succeeded"
 fi
@@ -246,7 +241,7 @@ export PATH="$TEST_DIR/bin:$PATH"
 export AGENT_NOTES_DIR="$TEST_DIR/notes"
 
 CODEX_HOME="$TEST_DIR/caller" run_exec_fixture \
-    codex_case.task write "$WORKING_DIR" "$PROMPT_FILE" "$OUTPUT_FILE" "$LOG_FILE"
+    direct.impl write "$WORKING_DIR" "$PROMPT_FILE" "$OUTPUT_FILE" "$LOG_FILE"
 assert_equal "fallback followed its caller instead of the workers role" "$HOME/.codex1" "$(cat "$TEST_CODEX_HOME_FILE")"
 
 # A named Claude route applies only to worker launches and lasts until it closes.
@@ -293,7 +288,7 @@ export TEST_CLAUDE_ARGUMENTS_FILE="$TEST_DIR/claude-arguments"
 recorded_claude_model() {
     awk 'previous == "--model" { print; exit } { previous = $0 }' "$TEST_CLAUDE_ARGUMENTS_FILE"
 }
-run_exec_fixture claude_case.task write "$WORKING_DIR" "$PROMPT_FILE" "$OUTPUT_FILE" "$LOG_FILE"
+run_exec_fixture direct.review write "$WORKING_DIR" "$PROMPT_FILE" "$OUTPUT_FILE" "$LOG_FILE"
 assert_equal "workers ignored the named Claude account" "$HOME/.claude4" "$(cat "$TEST_CLAUDE_HOME_FILE")"
 assert_equal "Claude worker lost its prompt" "test prompt" "$(cat "$TEST_CLAUDE_PROMPT_FILE")"
 assert_equal "print worker used the caller catalog" "claude-opus-claude4-fixture" "$(recorded_claude_model)"
@@ -311,8 +306,8 @@ test_extraction_failure_preserves_the_task_exit_policy() {
             || fail "the launcher did not reach the output write failure"
         assert_equal "$task changed exit $claude_exit after extraction failed" "$expected" "$actual"
     done <<'CASES'
-claude_case.task 0 0
-account_case.task 7 7
+direct.review 0 0
+production.showrunner 7 7
 CASES
 }
 
@@ -333,15 +328,15 @@ test_every_claude_print_launch_keeps_agents_and_reports_errors() {
         [[ "$(cat "$TEST_DIR/print-error.stderr")" != *"$expected"* ]] \
             || fail "$task printed the output error on stderr"
     done <<'CASES'
-claude_case.task	{"type":"result","is_error":true,"result":"weekly limit"}	ERROR: weekly limit
-account_case.task	{"type":"result","errors":["credentials expired"],"result":"Pass"}	ERROR: credentials expired
+direct.review	{"type":"result","is_error":true,"result":"weekly limit"}	ERROR: weekly limit
+production.showrunner	{"type":"result","errors":["credentials expired"],"result":"Pass"}	ERROR: credentials expired
 CASES
 }
 
 test_every_claude_print_launch_keeps_agents_and_reports_errors
 
 export CLAUDE_CONFIG_DIR="$HOME/.claude2"
-run_exec_fixture account_case.task readonly "$WORKING_DIR" "$PROMPT_FILE" "$OUTPUT_FILE" "$LOG_FILE"
+run_exec_fixture production.showrunner readonly "$WORKING_DIR" "$PROMPT_FILE" "$OUTPUT_FILE" "$LOG_FILE"
 assert_equal "a claude_account=caller row did not keep the caller account" "$HOME/.claude2" "$(cat "$TEST_CLAUDE_HOME_FILE")"
 assert_equal "the caller account used the wrong catalog" "claude-opus-claude2-fixture" "$(recorded_claude_model)"
 
@@ -409,10 +404,9 @@ assert_equal "background worker ignored the named Claude account" "$HOME/.claude
 assert_equal "background worker did not launch" "$FAKE_CLAUDE_SESSION_ID" "$(recorded_worker_session fixture-worker)"
 assert_equal "background worker used the caller catalog" "claude-opus-claude4-fixture" "$(recorded_claude_model)"
 
-# The registry selects the family. cli.conf supplies the model.
+# The CLI file selects the family and model.
 cp -R "$CONF_DIR" "$TEST_DIR/cli"
-write_test_registry "$TEST_DIR/cli/models.conf" --update assignments/cli.merge_branch=claude
-printf '# agent: claude\nmerge_branch.claude.model=opus:max\n' > "$TEST_DIR/cli/cli.conf"
+printf 'merge_branch.family=claude\n# agent: claude\nmerge_branch.claude.model=opus:max\n' > "$TEST_DIR/cli/cli.conf"
 CONF_DIR="$TEST_DIR/cli" bash "$SCRIPT_DIR/../cli_agent/cli_agent.sh" merge_branch < /dev/null > "$TEST_DIR/cli-output"
 assert_equal "CLI worker ignored the named Claude account" "$HOME/.claude4" "$(cat "$TEST_CLAUDE_HOME_FILE")"
 assert_equal "CLI worker used the caller catalog" "claude-opus-claude4-fixture" "$(recorded_claude_model)"
@@ -424,7 +418,7 @@ from datetime import datetime, timezone
 role_map.write_role_map(role_map.WorkersClaudeRouteChange(
     role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, "Codex recovered", datetime.now(timezone.utc).isoformat()))
 PYTHON
-run_exec_fixture claude_case.task write "$WORKING_DIR" "$PROMPT_FILE" "$OUTPUT_FILE" "$LOG_FILE"
+run_exec_fixture direct.review write "$WORKING_DIR" "$PROMPT_FILE" "$OUTPUT_FILE" "$LOG_FILE"
 assert_equal "a closed route still replaced the caller account" "$HOME/.claude2" "$(cat "$TEST_CLAUDE_HOME_FILE")"
 assert_equal "the closed route kept the worker catalog" "claude-opus-claude2-fixture" "$(recorded_claude_model)"
 

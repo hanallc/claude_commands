@@ -100,8 +100,7 @@ table|json|csv`. Beyond those:
 
 **`--skill unit-history`** — the value is the store directory name under
 `~/.local/state/`, not the user-facing skill name. The command is `/unit:direct`
-and its config section is `[direct.codex]`, but `--skill direct` matches no
-store. `unit-history` is the only one.
+and its worker profiles are in `[roles]`. Use `--skill unit-history` for this store.
 
 ## Reading
 

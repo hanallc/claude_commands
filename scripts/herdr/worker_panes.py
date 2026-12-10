@@ -30,12 +30,12 @@ from datetime import datetime, timezone
 from enum import Enum, IntEnum
 from functools import cache, partial
 from importlib import import_module
-from typing import TYPE_CHECKING, NamedTuple, Protocol, Literal, cast, final
+from typing import TYPE_CHECKING, Protocol, Literal, cast, final
 
 from scripts.accounts import moves, role_map, session_state
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr import herdr_types
-from scripts.lib import conf, file_lock, models_registry, nix_env, registry_rows, unit_runs
+from scripts.lib import conf, file_lock, models_registry, nix_env, unit_runs
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.transcripts import uncompressed_path
 from scripts.whoami import note_file, quota_state
@@ -545,7 +545,7 @@ class WorkerLaunchBinding:
 
 class BaseWorkerLaunch(Enum):
     CURRENT = "use the base worker launch"
-    LEGACY = "use the legacy worker launch"
+    ASTRA = "use the Astra worker launch"
 
 
 _checked_resume_policies: ContextVar[Mapping[StaffId, CheckedRolePolicy]] = ContextVar("checked_resume_policies")
@@ -1602,7 +1602,7 @@ def launch_policy(role: WorkerRole, family: Literal["claude", "codex", "assigned
     """Read the launch policy for the selected worker role and family."""
     from scripts.astra import design_roles
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
-    if member is not None and registry_rows.approved_role_form(configuration.text) and not role.startswith("astra-"):
+    if member is not None and not role.startswith("astra-"):
         settings = models_registry.resolve_profile(
             "worker", member.name, "", member.id, role, configuration, requested_family=family).settings
     else:
@@ -1652,26 +1652,30 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
                        models_registry.FRESH_LAUNCH_CONFIGURATION,
                        ) -> WorkerLaunchBinding | BaseWorkerLaunch | StartRefused:
     if role.startswith("astra-"):
-        return BaseWorkerLaunch.LEGACY
+        return BaseWorkerLaunch.ASTRA
     try:
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.launch_snapshot()
-        if not models_registry.roles_configured(configuration):
-            return BaseWorkerLaunch.LEGACY
         row = worker_admission.find_worker(record, owner.id, name.value)
+        named_profile = False
         if row is not None:
-            settings = models_registry.resolve_profile(role, row.name, owner.name, row.id, "", configuration).settings
+            profile = models_registry.resolve_profile(role, row.name, owner.name, row.id, "", configuration)
+            settings = profile.settings
+            named_profile = profile.key == f"worker.{row.id}.model"
         else:
             settings = role_launch_settings(role, "assigned", configuration)
+        configured = _configured_worker_profile(row, settings)
         if model_override is not None:
             settings = model_override(settings)
-        configured = _configured_worker_profile(row, settings)
+            if named_profile:
+                configured = replace(configured, model=member_launch.ModelId(settings.model),
+                                     effort=member_launch.Effort(settings.effort))
         if configured.account.tool != settings.kind:
             raise ValueError("the worker launch family changed")
         if isinstance(policy, UseRolePolicy):
             sandbox = READ_ONLY_SANDBOX if role in REVIEW_ROLES else WORKER_SANDBOX
             policy = _launch_policy(settings, sandbox, configuration, member=row, role=role)
-        elif registry_rows.approved_role_form(configuration.text):
+        else:
             resolved = _launch_policy(settings, policy.sandbox, configuration, member=row, role=role)
             policy = replace(policy, compact_window=resolved.compact_window)
         policy = replace(policy, settings=settings, configuration=configuration)
@@ -1685,36 +1689,16 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
 
 
 def _configured_worker_profile(row: staff.StaffRow | None,
-                               settings: models_registry.LaunchSettings, *,
-                               local_only: bool = False) -> member_launch.ConfiguredLaunch:
+                               settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
     if row is not None:
         group = "workers" if settings.kind == "codex" else "showrunners"
         test_pin = development_roles.is_test_role(row.name)
-        if local_only:
-            if not role_map.is_role_map_host():
-                raise ValueError(f"{row.id}: worker account pins are unavailable locally")
         pin = moves.member_pin(row.id, group, test_pin=test_pin)
         if isinstance(pin, note_file.NumberedAccountLabel):
             return member_launch.ConfiguredLaunch(pin, member_launch.ModelId(settings.model),
                                                   member_launch.Effort(settings.effort))
     return member_launch._launch_settings(  # pyright: ignore[reportPrivateUsage]
         settings, role_map.read_role_map(), "showrunners", claude_worker=True)
-
-
-def _worker_profile_for_preview(row: staff.StaffRow | None,
-                               settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
-    """Resolve a worker profile from local account data."""
-    with role_map.stored_role_map():
-        return _configured_worker_profile(row, settings, local_only=True)
-
-
-def _claude_member_pin_for_preview(row: staff.StaffRow) -> str:
-    """Read the Claude member pin from local data."""
-    if not role_map.is_role_map_host():
-        raise ValueError(f"{row.id}: member account pins are unavailable locally")
-    pin = moves.member_pin(
-        row.id, moves.member_group(row), test_pin=development_roles.is_test_role(row.name))
-    return pin.label if isinstance(pin, note_file.NumberedAccountLabel) else ""
 
 
 def parked_launch_policy(row: staff.StaffRow, passed: dict[str, object]
@@ -1842,44 +1826,23 @@ def _read_launch_role_map() -> role_map.RoleMap:
             return accounts.read_role_map()
 
 
-def _configured_claude_label(now: datetime, *, workers: bool, caller_home: Path | None = None,
-                             local_only: bool = False) -> str:
+def _configured_claude_label(now: datetime, *, workers: bool) -> str:
     """Read the Claude account that the launcher will use."""
     from scripts.accounts import accounts
     from scripts.whoami import account as account_reader, agent_accounts
 
-    read_routes = role_map.read_role_map if local_only else _read_launch_role_map
-    routes = read_routes() if workers else None
+    routes = _read_launch_role_map() if workers else None
     if routes is not None:
         target = routes.workers_claude
         if isinstance(target, role_map.NamedWorkersClaudeAccount) and now < target.until:
             return target.label
-    if caller_home is None and (configured := os.environ.get("CLAUDE_CONFIG_DIR")):
-        caller_home = Path(configured).expanduser()
-    if caller_home is not None:
-        identity = accounts.account_identity(caller_home)
+    if configured := os.environ.get("CLAUDE_CONFIG_DIR"):
+        identity = accounts.account_identity(Path(configured).expanduser())
         return identity.label if isinstance(identity, agent_accounts.NumberedAccount) else ""
     if account_reader.claude_account(accounts.main_config_dir()) is not None:
         return accounts.home_account_label("claude")
-    with role_map.supplied_role_map(routes if routes is not None else read_routes()):
+    with role_map.supplied_role_map(routes if routes is not None else _read_launch_role_map()):
         return accounts.role_account("showrunner").label
-
-
-def _worker_hold_claude_label_for_preview(director: staff.StaffRow | None, now: datetime) -> str:
-    """Read the legacy hold account from local data."""
-    home = director.home.path if director is not None and isinstance(director.home, staff.SessionHome) else None
-    with role_map.stored_role_map():
-        return _configured_claude_label(now, workers=True, caller_home=home, local_only=True)
-
-
-class _MigrationWorkerAccounts(NamedTuple):
-    worker_profile: Callable[[staff.StaffRow | None, models_registry.LaunchSettings], member_launch.ConfiguredLaunch]
-    claude_hold_label: Callable[[staff.StaffRow | None, datetime], str]
-    claude_member_pin: Callable[[staff.StaffRow], str]
-
-
-_migration_worker_accounts = _MigrationWorkerAccounts(
-    _worker_profile_for_preview, _worker_hold_claude_label_for_preview, _claude_member_pin_for_preview)
 
 
 def start_hold(
@@ -2403,11 +2366,10 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     context = role if isinstance(policy, UseRolePolicy) else name.value
                     return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, f"{context}: {error}")
-                if models_registry.roles_configured(configuration):
-                    selected_launch = bind_worker_launch(record, owner, name, role, policy, configuration=configuration)
-                    if isinstance(selected_launch, StartRefused):
-                        return selected_launch
-                    binding = selected_launch
+                selected_launch = bind_worker_launch(record, owner, name, role, policy, configuration=configuration)
+                if isinstance(selected_launch, StartRefused):
+                    return selected_launch
+                binding = selected_launch
             if isinstance(binding, WorkerLaunchBinding):
                 if (binding.parent, binding.name, binding.role) != (parent, name, role) or not binding.matches(existing):
                     return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the selected worker changed before startup")
@@ -2645,6 +2607,9 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                          else models_registry.FRESH_LAUNCH_CONFIGURATION)
         if isinstance(binding, WorkerLaunchBinding):
             configured = binding.configured
+            if row is None or switching:
+                configured = replace(configured, model=member_launch.ModelId(policy.settings.model),
+                                     effort=member_launch.Effort(policy.settings.effort))
         elif row is not None and row.role == staff.KnownWorkerRole(role):
             configured = member_launch.configured_launch(row.id, worker_family=policy.settings.kind, configuration=configuration)
         else:
@@ -2657,7 +2622,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                 return StartRefused(StartRefusal.ACCOUNT_UNAVAILABLE,
                     f"{account.label} is not the configured worker account {configured.account.label}")
             selected = account
-            if isinstance(configuration, models_registry.LaunchModelConfiguration) and models_registry.roles_configured(configuration):
+            if isinstance(configuration, models_registry.LaunchModelConfiguration):
                 configured = replace(configured, model=member_launch.ModelId(policy.settings.model),
                                      effort=member_launch.Effort(policy.settings.effort))
         else:
@@ -3250,13 +3215,10 @@ def main(arguments: list[str] | None = None) -> int:
             if role.startswith("astra-"):
                 return resume_launch_kind(role, existing)
             try:
-                snapshot = models_registry.launch_snapshot()
+                configuration = models_registry.launch_snapshot()
             except (OSError, ValueError, subprocess.SubprocessError):
-                return None
-            if models_registry.roles_configured(snapshot):
-                configuration = snapshot
-                return None
-            return resume_launch_kind(role, existing, configuration=snapshot)
+                pass
+            return None
 
         if held := start_hold(preflight_kind, account):
             print(f"worker_panes.py: {held.refusal()}", file=sys.stderr)

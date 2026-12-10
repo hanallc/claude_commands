@@ -1084,8 +1084,10 @@ class StandaloneLaunchTests(unittest.TestCase):
     def test_resume_uses_the_registered_window_unless_the_caller_supplies_one(self) -> None:
         identity = fixture_runtime_id("registered-producer")
         _ = fixture_member("producer", name="producer", runtime_id=identity)
-        registry = write_registry(self.root / "models.conf", {"compact_windows": {"producer": "300000"},
-                                                              "producer_defaults": {"model": "claude:opus:high"}})
+        registry = write_registry(self.root / "models.conf", {
+            'compact_windows': {'producer': '300000'},
+            'roles': {'producer': 'claude:opus:high'},
+        })
         for explicit, expected in (((), ["--autocompact", "300000"]),
                                    (("--autocompact", "auto"), ["--autocompact", "auto"]),
                                    (("--autocompact=200000",), ["--autocompact=200000"])):
@@ -1192,7 +1194,8 @@ class StandaloneLaunchTests(unittest.TestCase):
     def test_resume_uses_the_configured_model_and_the_loaded_window(self) -> None:
         unit = unit_membership("sdlc", "resume-window")
         caller_registry = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {
-            "production.claude": {"director": "sonnet:high"}, "compact_windows": {"unit": "200000"},
+            'compact_windows': {'unit': '200000'},
+            'roles': {'unit': 'claude:sonnet:high'},
         })
         target_registry = write_registry(self.root / "target-models.conf", {
             "compact_windows": {"unit": "300000"},

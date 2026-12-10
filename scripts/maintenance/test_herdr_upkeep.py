@@ -184,7 +184,7 @@ class UpkeepTests(unittest.TestCase):
                     for name, folder in folders.items()}
         _ = staff.set_hold(str(rows["paused"].id), staff.Paused("now", "user", "keep stopped"))
         _ = staff.set_hold(str(rows["exited"].id), staff.Exited("now", "user", "keep stopped"))
-        _ = write_registry(case.root / "configuration/models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
+        _ = write_registry(case.root / "configuration/models.conf", {'roles': {'producer': 'claude:opus:max'}})
         ready = False
         restores: list[str] = []
         attempts: list[str] = []

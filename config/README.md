@@ -228,7 +228,6 @@ A named row inherits the role default when the named row is absent.
 A worker checks its staff ID, its kind, then `worker`.
 Use `worker.implement`, `worker.test`, `worker.fix`, or `worker.review` only when the kind needs a different value.
 Use `designer` and `design_reviewer` for the two design roles.
-The installed file keeps its old form until the configuration migration publishes.
 
 `[claude.context]` sets the windows for the auto-compaction trigger.
 It contains `default=<window>` and one `<family>=<first version>:<window>` row per Claude family.
@@ -242,7 +241,6 @@ The per-call message uses `context_usage.conf`.
 Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
 Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
 Use `<tool>.family=claude|codex` to select the family for a tool with model rows.
-Before publication, the CLI can inherit its family from the old assignments.
 `/default_models` puts CLI rows on the `/tune` waiting list; the next merge push or the notes timer adds them to main.
 Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
 

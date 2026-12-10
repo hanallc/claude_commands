@@ -310,24 +310,10 @@ families_text="$(
     ' <<< "$cache_text"
 )" || fail "invalid Codex model cache: $CODEX_MODELS_CACHE_FILE"
 
-if _models_config_roles_configured; then
-    # Read model pins through the shared parser. Keep all role settings in place.
-    assigned_rows="$(
-        MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
-            "$cache_reader/py" "$cache_reader/models_registry.py" codex-pins
-    )" || fail "cannot read active Codex assignments"
-else
-    assigned_rows="$(
-        for index in "${!_models_table_sections[@]}"; do
-            section="${_models_table_sections[index]}"
-            [[ "$section" == *.codex && -n "${_models_table_keys[index]}" ]] || continue
-            function="${section%.codex}"
-            task="$function.${_models_table_keys[index]}"
-            family="$(_agents_active_family_from_table "$function" "${_models_table_keys[index]}")"
-            [[ "$family" != codex ]] || printf '%s\t%s\n' "$task" "${_models_table_values[index]}"
-        done
-    )"
-fi
+assigned_rows="$(
+    MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
+        "$cache_reader/py" "$cache_reader/models_registry.py" codex-pins
+)" || fail "cannot read configured Codex models"
 
 while IFS=$'\t' read -r task pair correction; do
     [[ -n "$task" ]] || continue

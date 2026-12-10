@@ -963,23 +963,19 @@ def close_recovered(state: State, notes: list[AgentNote], threshold: float,
 
 
 def registry_assignments(text: str | None = None) -> dict[str, str]:
-    """Read the family for each assignment and canonical role profile."""
+    """Read the active family for each role profile."""
     if text is None:
         text = models_registry.registry_text()
     rows = registry_rows.configuration_rows(text)
-    approved = registry_rows.approved_role_form(text)
-    assignments = {row.key: row.value for row in rows if row.section == "assignments" and row.key}
+    assignments: dict[str, str] = {}
     for row in rows:
         if row.section != "roles" or not row.key:
             continue
         role = registry_rows.parse_role_key(row.key)
         if role.setting != "model":
             continue
-        if approved:
-            _, name = registry_rows.role_write_address(role, role_first=True, approved=True)
-            assignments[name] = models_registry.parse_role_profiles(row.value)[0].family
-        else:
-            assignments[role.encoded().removesuffix(".model")] = row.value.partition(":")[0]
+        _, name = registry_rows.role_write_address(role)
+        assignments[name] = models_registry.parse_role_profiles(row.value)[0].family
     return assignments
 
 
@@ -1448,12 +1444,7 @@ type WorkersMoveTarget = next_moves.CodexWorkersTarget | next_moves.ClaudeWorker
 def _worker_family() -> str:
     path = models_registry.registry_path()
     text = models_registry.registry_text(path)
-    if registry_rows.approved_role_form(text):
-        snapshot = models_registry.ConfigurationSources(path, text, registry_rows.configuration_rows(text))
-        setting = models_registry.role_setting(snapshot, "worker", "", "model")
-        return models_registry.parse_role_profiles(setting.value)[0].family if isinstance(setting, models_registry.RoleSettingValue) else ""
-    assignments = registry_assignments(text)
-    return assignments.get("direct", assignments.get("worker.implement", ""))
+    return registry_assignments(text).get("worker", "")
 
 
 def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
@@ -1469,7 +1460,7 @@ def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept |
 
 def _worker_default_kept(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
     text = models_registry.registry_text()
-    if registry_rows.approved_role_form(text) and (row := registry_rows.rows(text).get(("roles", "worker"))) is not None:
+    if (row := registry_rows.rows(text).get(("roles", "worker"))) is not None:
         profiles = models_registry.parse_role_profiles(row.value)
         if all(profile.family != family for profile in profiles):
             return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for direct.impl")

@@ -85,7 +85,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
         model_path = case.root / "models.conf"
         text = conf_fixture.TEST_CONFIG_DEFAULTS["models.conf"]
         write_text_atomic(model_path, text + conf_fixture.APPROVED_MODEL_PROFILES
-                          + f"unit.{case.parent.name}/{name}.model={profile}\nunit.{other.name}/{name}.model={other_profile}\n")
+                          + f"unit.{case.parent.name}/{name}={profile}\nunit.{other.name}/{name}={other_profile}\n")
         models_cache = case.root / "models_cache.json"
         write_text_atomic(models_cache, json.dumps({"models": [{"slug": "gpt-6.2-sol", "visibility": "list",
                                                                "supported_reasoning_levels": [{"effort": "high"}]}]}))

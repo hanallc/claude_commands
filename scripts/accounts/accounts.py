@@ -3545,19 +3545,7 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
             if profile.family == "claude":
                 families.add(refusals.model_family(profile.model, known))
     if ("roles", f"{role}.model") not in roles:
-        if group == "producers":
-            section, key = models_registry.PRODUCER_PROFILE_ROW
-            try:
-                profile = models_registry.parse_producer_profile(sections.get(section, {}).get(key, ""))
-            except ValueError:
-                families.add(refusals.UNKNOWN_FAMILY)
-            else:
-                if profile.family == "claude":
-                    families.add(refusals.model_family(profile.model, known))
-        else:
-            key = "director" if group == "units" else "showrunner"
-            model = sections.get("production.claude", {}).get(key, "").partition(":")[0]
-            families.add(refusals.model_family(model, known))
+        families.add(refusals.UNKNOWN_FAMILY)
     return frozenset(families)
 
 

@@ -421,8 +421,7 @@ class HeldRolePaneFixture:
         for family, client in clients.items():
             model = "sonnet" if family == "claude" else "gpt-test"
             _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {
-                "assignments": {"design_roles": family},
-                "design_roles." + family: {"designer": model + ":high", "reviewer": model + ":high"},
+                "roles": {"designer": f"{family}:{model}:high", "design_reviewer": f"{family}:{model}:high"},
             })
             for role in ("designer", "reviewer"):
                 with case.subTest(family=family, role=role):

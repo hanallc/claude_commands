@@ -65,8 +65,6 @@ LOGIN_CARD_SETTINGS = (
 
 
 DOCUMENT_JOB_PROFILES = (
-    ("design_roles.codex.{role}", "[assignments]\ndesign_roles=codex\n"
-     + "[design_roles.codex]\ndesigner=astra:{effort}\nreviewer=astra:xhigh\n"),
     ("roles.{role}", "[roles]\ndesigner=codex:astra:{effort}\ndesign_reviewer=codex:astra:xhigh\n"),
 )
 
@@ -2732,8 +2730,8 @@ window.fetch=(url,options)=>{
         for source, expected in (
             (installed, {"compact_windows": {"unit": "284000", "producer": "300000"}}),
             (installed + "[roles]\nunit=claude:opus:high\n", {
-                "compact_windows": {"unit": "284000", "producer": "300000"},
-                "roles": {"unit": "claude:opus:high"},
+                'compact_windows': {'unit': '284000', 'producer': '300000'},
+                'roles': {'unit': 'claude:opus:high'},
             }),
         ):
             with self.subTest(source=source), patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"}):

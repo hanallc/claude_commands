@@ -185,7 +185,7 @@ class LaunchEnvironmentTests(unittest.TestCase):
                     default = f"{kind}:{model}:high"
                     if case == "live request differs from default":
                         default = "codex:gpt-test:high" if kind == "claude" else "claude:opus:high"
-                    registry = write_registry(root / "models.conf", {"producer_defaults": {"model": default}})
+                    registry = write_registry(root / "models.conf", {'roles': {'producer': default}})
                     source = root / "source.json"
                     destination = root / "destination.json" if case in ("different records", "interrupted records", "interrupted then unit write") else source
                     observation = pane_launch.launch("old", owner.id, str(root), {}, [kind], kind=kind)

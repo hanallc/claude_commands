@@ -40,6 +40,7 @@ class RegistrationTests(RegistrationFixture):
         config.mkdir()
         _ = (config / "production.conf").write_text("# whole: 20..\nquestion_title_max_chars=100\n")
         _ = write_config_fixture(config / "notify.conf")
+        _ = write_config_fixture(config / "models.conf")
         self.env["CONF_DIR"] = str(config)
         self.env["REVIEW_LINKS_ROOT"] = str(self.root / "review-links")
         self.env["XDG_STATE_HOME"] = str(self.root / "key-state")

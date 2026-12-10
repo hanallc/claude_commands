@@ -14,7 +14,7 @@ from typing import final, override
 from unittest.mock import Mock, patch
 
 from scripts.lib.codex_models_cache import ModelsCacheUnreadable, read_models_cache
-from scripts.lib.test_models_registry import ExactRows, write_registry
+from scripts.lib.test_models_registry import write_registry
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -103,8 +103,7 @@ class ModelsCacheTests(unittest.TestCase):
 
     def environment(self) -> dict[str, str]:
         registry = write_registry(self.root / "models.conf", {
-            "assignments": ExactRows({"direct": "codex"}),
-            "direct.codex": {"impl": "sol:high"},
+            "roles": {"worker": "codex:sol:high"},
             "codex.agents": {"gpt-6.1-sol": "high"},
             "codex.families": {"sol": "gpt-6.1-sol"},
         })

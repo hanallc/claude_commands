@@ -5027,7 +5027,6 @@ class ProfileRowTransition(NamedTuple):
 class _ProfileRegistry(Protocol):
     def registry_path(self) -> Path: ...
     def registry_text(self, registry: Path | None = None) -> str: ...
-    def roles_configured(self, configuration: str) -> bool: ...
     def member_profile_keys(self, record: StaffSnapshot, row: StaffRow) -> tuple[str, ...]: ...
     def matches_profile_ownership(self, path: Path, transitions: Sequence[ProfileRowTransition], *, after: bool) -> bool: ...
     def publish_profile_ownership(self, path: Path, transitions: tuple[ProfileRowTransition, ...],
@@ -5306,7 +5305,6 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
     from scripts.lib import registry_rows
 
     saved = registry_rows.role_values(text)
-    role_first = _profile_registry().roles_configured(text)
     edits: list[registry_rows.RowChange] = []
     targets: set[tuple[str, str]] = set()
     keys = sorted({setting for member in members for key in (*member.old_keys, *member.new_keys)
@@ -5342,10 +5340,9 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
                 if ("roles", new_key) in targets:
                     raise StaffRefused(f"{member.before.id}: destination profile {new_key} already has a [roles] row")
                 targets.add(("roles", new_key))
-            edits.extend(registry_rows.move_role_rows(text, old_role, new_role, role_first=role_first))
-    wanted = registry_rows.role_values(registry_rows.replay_role_edits(text, edits))
-    return tuple(ProfileRowTransition(*registry_rows.role_write_address(registry_rows.parse_role_key(key),
-            role_first=role_first, approved=registry_rows.approved_role_form(text)),
+            edits.extend(registry_rows.move_role_rows(text, old_role, new_role))
+    wanted = registry_rows.role_values(registry_rows.replay(text, edits, False))
+    return tuple(ProfileRowTransition(*registry_rows.role_write_address(registry_rows.parse_role_key(key)),
                                       profile_row_presence(saved.get(("roles", key))),
                                       profile_row_presence(wanted.get(("roles", key)))) for key in keys)
 
@@ -5477,7 +5474,7 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
         nonlocal legacy
         before = _required(rows, identity)
         named_role = before.kind in ("unit", "showrunner", "producer")
-        approved_rename = named_role and isinstance(destination, ProfileRename) and _approved_registry_profiles()
+        approved_rename = named_role and isinstance(destination, ProfileRename)
         if not named_role or (not approved_rename and not is_test_role(before.name)):
             legacy = True
             return edit(rows)
@@ -5544,20 +5541,7 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
     return _recover_profile_operation(result, publication) if isinstance(result, ProfileOperationReceipt) else result
 
 
-def _approved_registry_profiles() -> bool:
-    from scripts.lib.registry_rows import approved_role_form
-
-    try:
-        return approved_role_form(_profile_registry().registry_text())
-    except (OSError, UnicodeError):
-        return False
-
-
 def _find_profile_rename(old: str, new: str, *, recover: bool) -> StaffRow | None:
-    from scripts.production.development_roles import is_test_role
-
-    if not is_test_role(new) and not _approved_registry_profiles():
-        return None
     if not is_owner():
         result = _remote(["profile-operation", "recover-rename" if recover else "pending-rename"],
                          input_text=json.dumps([old, new]))

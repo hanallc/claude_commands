@@ -113,7 +113,7 @@ class AssignReuseTests(launcher_fixture.FirstDispatchFixture):
     def test_changed_model_config_takes_effect_on_the_next_launch(self) -> None:
         self.first_assignment()
         name, original = next(iter(self.assignment_records().items()))
-        _ = write_registry(self.registry, {"direct.codex": {"impl": "gpt-other-sol:max"}}, update=True)
+        _ = write_registry(self.registry, {'roles': {'worker.implement': 'codex:gpt-other-sol:max'}}, update=True)
         row = staff.by_id(staff.StaffId(str(original["staff_id"])))
         assert row is not None
         _ = self.native.fixture.world.stop(row, self.native.fixture.world)

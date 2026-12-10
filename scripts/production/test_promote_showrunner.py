@@ -23,7 +23,7 @@ from typing import Callable, cast, final, override
 from unittest import mock
 
 
-from scripts.production import add_showrunner
+from scripts.production import add_showrunner, add_unit
 from scripts.production import promote_showrunner
 from scripts.production import showrunners, worker
 from scripts.lint.memory_test_support import write_config_fixture
@@ -529,6 +529,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         with (mock.patch.object(add_showrunner, "main", START_SHOWRUNNER),
               mock.patch("scripts.message.sessions.live_sessions", return_value=[]),
               mock.patch.object(add_showrunner, "launch", side_effect=start_child) as started,
+              mock.patch.object(add_unit, "prove_claude_director"),
               mock.patch.object(add_showrunner, "showrunner_appeared", side_effect=RuntimeError("stopped before timer"))):
             with self.assertRaisesRegex(RuntimeError, "stopped before timer"):
                 _ = self.run_main()

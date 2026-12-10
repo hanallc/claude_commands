@@ -487,7 +487,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         command = worker_command("fresh-impl", self.fixture.run_dir, self.fixture.work, self.fixture.prompt,
                                  self.root / "summary", self.root / "log", model="fable", role="impl")
         registry = Path(self.fixture.environment["CONF_DIR"]) / "models.conf"
-        _ = write_registry(registry, {"direct.claude": {"impl": "opus:xhigh"}}, update=True)
+        _ = write_registry(registry, {'roles': {'worker.implement': 'claude:opus:xhigh'}}, update=True)
         result = subprocess.run(command, cwd=self.fixture.work,
                                 env={**self.fixture.environment, "TEST_WORKER_EFFORT": "high"},
                                 capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)

@@ -237,6 +237,6 @@ class AccountRefusalTests(unittest.TestCase):
     def test_claude_families_are_the_registry_family_keys(self) -> None:
         self.assertEqual(refusals.claude_families(), frozenset())
         registry = conf.path("models")
-        _ = registry.write_text("[claude.families]\nfable=fable\nOpus=opus\n\n[producer_defaults]\nmodel=claude:fable:high\n")
+        _ = registry.write_text("[claude.families]\nfable=fable\nOpus=opus\n\n[roles]\nproducer=claude:fable:high\n")
         self.assertEqual(refusals.claude_families(), frozenset({"fable", "opus"}))
         self.assertEqual(refusals.model_family("claude-sonnet-5-5", refusals.claude_families()), refusals.UNKNOWN_FAMILY)

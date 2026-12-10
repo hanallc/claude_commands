@@ -821,12 +821,12 @@ class WorkersNextMoveTests(unittest.TestCase):
         with patch.dict(os.environ, {"QUOTA_TEST_ROLE": "", "MODELS_CONFIG_PUBLISH": "0"}):
             _ = quota_alert.run_workers_next_moves(fixture.readings(fixture.now, left=2), fixture.now)
             self.assertEqual(next_moves.read_next_moves(), (entry,))
-            self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+            self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
             self.assertEqual(moves.read_moves(), [])
 
             _ = quota_alert.run_workers_next_moves(fixture.readings(fixture.now, left=1), fixture.now)
             self.assertEqual(next_moves.read_next_moves(), ())
-            self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+            self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
             self.assertEqual(role_map.read_role_map().workers_claude,
                              role_map.NamedWorkersClaudeAccount("claude2", quota_alert.OPERATOR_CLAUDE_ROUTE_END))
 

@@ -1037,18 +1037,18 @@ class ProfileDemotionTests(unittest.TestCase):
                 neighbor = fixture_member("showrunner", name=case.child_name + "-neighbor")
                 namesake = fixture_member("unit", name=names[0], parent=neighbor.id)
                 control = fixture_member("unit", name="retained-control", parent=neighbor.id)
-                old_keys = tuple(f"unit.{case.child_name}/{name}.model" for name in names)
-                new_keys = tuple(f"unit.{case.parent_name}/{name}.model" for name in names)
-                neighbor_key = f"unit.{neighbor.name}/{names[0]}.model"
-                worker_key = f"worker.{case.worker.id}.model"
+                old_keys = tuple(f"unit.{case.child_name}/{name}" for name in names)
+                new_keys = tuple(f"unit.{case.parent_name}/{name}" for name in names)
+                neighbor_key = f"unit.{neighbor.name}/{names[0]}"
+                worker_key = f"worker.{case.worker.id}"
                 triples = ("claude:sonnet:medium", "claude:opus:high")
                 models = models_registry.registry_path()
-                baseline = models.read_text() + "\n[roles]\nunit.model=claude:opus:high\n"
+                baseline = models.read_text() + "\n[roles]\nunit=claude:opus:high\n"
                 if stop_at not in ("legacy destination", "no registry change"):
                     for key, value in zip(old_keys, triples, strict=True):
                         baseline += f"{key}={value}\n"
                 baseline += f"{neighbor_key}=claude:opus:low\n{worker_key}=codex:sol:medium\n"
-                baseline += f"unit.{neighbor.name}/{control.name}.model=claude:sonnet:high\n"
+                baseline += f"unit.{neighbor.name}/{control.name}=claude:sonnet:high\n"
                 if stop_at == "collision":
                     baseline += f"{new_keys[1]}=claude:opus:high\n"
                 write_text_atomic(models, baseline)
@@ -1195,13 +1195,13 @@ class ProfileDemotionTests(unittest.TestCase):
                 saved = registry_rows.values(models.read_text())
                 self.assertEqual(saved[("roles", neighbor_key)], "claude:opus:low")
                 self.assertEqual(saved[("roles", worker_key)], "codex:sol:medium")
-                self.assertNotIn(("roles", f"showrunner.{case.child_name}.model"), saved)
-                self.assertNotIn(("roles", f"unit.{case.child_name}.model"), saved)
+                self.assertNotIn(("roles", f"showrunner.{case.child_name}"), saved)
+                self.assertNotIn(("roles", f"unit.{case.child_name}"), saved)
 
         with self.fixture(named=False) as case:
             child = case.retired_unit("retained", "missing-retained")
             models = models_registry.registry_path()
-            text = models.read_text() + f"\n[roles]\nunit.{case.child_name}/{child.name}.model=claude:sonnet:medium\n"
+            text = models.read_text() + f"\n[roles]\nunit.{case.child_name}/{child.name}=claude:sonnet:medium\n"
             write_text_atomic(models, text)
             self.assertEqual(case.run_command()[0], 0)
             self.assertEqual(staff.by_id(child.id), replace(child, parent=staff.ReportsTo(case.parent.id)))
@@ -1214,7 +1214,7 @@ class ProfileDemotionTests(unittest.TestCase):
                 candidate = fixture_member("unit", name=name, parent=case.parent.id)
                 worker = fixture_member("worker", name="review", parent=candidate.id)
                 path = models_registry.registry_path()
-                old, new = f"unit.{case.parent_name}/{name}.model", f"showrunner.{name}.model"
+                old, new = f"unit.{case.parent_name}/{name}", f"showrunner.{name}"
                 value = "claude:sonnet:medium"
                 text = path.read_text() + f"\n[roles]\n{old}={value}\n"
                 write_text_atomic(path, text)
@@ -1230,7 +1230,7 @@ class ProfileDemotionTests(unittest.TestCase):
                     self.assertNotIn(("roles", old), rows)
                     owner = models_registry.resolve_profile_owner("showrunner", candidate.id, staff.snapshot())
                     profile = models_registry.resolve_owned_profile(owner, models_registry.launch_snapshot())
-                    self.assertEqual((profile.key, profile.triple.value()), (new, value))
+                    self.assertEqual((profile.key.removesuffix(".model"), profile.triple.value()), (new, value))
                 else:
                     self.assertEqual(path.read_text(), text)
 
@@ -1329,7 +1329,7 @@ class ProfileDemotionTests(unittest.TestCase):
              "import json, sys; from scripts.lib import models_registry as m; from scripts.production import staff; "
              + "record, config = staff.snapshot(), m.launch_snapshot(); "
              + "profiles = [m.resolve_owned_profile(m.resolve_profile_owner('unit', identity, record), config) "
-             + "for identity in sys.argv[1:]]; print(json.dumps([[p.key, p.triple.value()] for p in profiles]))",
+             + "for identity in sys.argv[1:]]; print(json.dumps([[p.key.removesuffix('.model'), p.triple.value()] for p in profiles]))",
              *(row.id for row in children)], cwd=root, text=True, capture_output=True, check=True, timeout=15)
         self.assertEqual(json.loads(result.stdout), [list(pair) for pair in zip(keys, triples, strict=True)])
         found = registry_rows.values(models_registry.registry_path().read_text())

@@ -336,6 +336,7 @@ with build_folders.hold_publication_names((name,)):
         def rename_owner(row: staff.StaffRow, name: str) -> staff.StaffRow:
             return staff.rename(row.id, name)
 
+        _ = write_config_fixture(config / "models.conf")
         with (patch.dict(os.environ, {"CONF_DIR": str(config)}),
               patch.object(shutdown, "rename_owner", side_effect=rename_owner),
               patch.object(shutdown, "rename_repair_displays", return_value=False),

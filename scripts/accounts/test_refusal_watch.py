@@ -3018,8 +3018,8 @@ class RefusalWatchTests(unittest.TestCase):
         registry = conf.path("models")
         _ = registry.write_text("\n".join((
             "[claude.families]", *(f"{name}={name}" for name in sorted(CLAUDE_FAMILIES)), "",
-            "[producer_defaults]", "model=claude:fable:high", "",
-            "[production.claude]", f"director={director}:xhigh", "showrunner=opus:high", "")))
+            "[roles]", "producer=claude:fable:high",
+            f"unit=claude:{director}:xhigh", "showrunner=claude:opus:high", "")))
 
     def test_group_model_families_use_role_defaults_and_named_profiles(self) -> None:
         self.write_models()

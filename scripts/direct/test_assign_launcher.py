@@ -215,8 +215,7 @@ class FailedLaunchRunTests(HookAssignmentFixture):
                     _ = staff_file.write_bytes(original)
 
     def test_a_sole_claude_implementation_failure_ends_its_pass_and_keeps_the_run(self) -> None:
-        _ = write_registry(self.registry, {"assignments": {"direct": "claude"},
-                                          "direct.claude": {"impl": "opus:high"}}, update=True)
+        _ = write_registry(self.registry, {'roles': {'worker.implement': 'claude:opus:high'}}, update=True)
 
         def fail_after_pane_exit() -> None:
             pane = self.native.agent.submitted[-1][0]
@@ -235,8 +234,7 @@ class FailedLaunchRunTests(HookAssignmentFixture):
 
 
     def test_a_claude_slot_refusal_before_its_pass_starts_keeps_the_run(self) -> None:
-        _ = write_registry(self.registry, {"assignments": {"direct": "claude"},
-                                          "direct.claude": {"impl": "opus:high"}}, update=True)
+        _ = write_registry(self.registry, {'roles': {'worker.implement': 'claude:opus:high'}}, update=True)
         calls = self.failing_worker()
         result = self.launch("implement", "--new-worker", "invalid/name")
         self.assert_run_active(result)
@@ -413,7 +411,8 @@ def worker_call(command, env, **options):
     return subprocess.CompletedProcess(command, code, output, errors)
 
 def enter(frame, event, argument):
-    if event == "call" and frame.f_code.co_filename == sys.argv[0] and frame.f_code.co_name == "main":
+    if (event == "call" and frame.f_code.co_filename == sys.argv[0]
+            and frame.f_code.co_name == "main" and sys.argv[0].endswith("/assign.py")):
         sys.setprofile(None)
         owner = frame.f_globals
         owner["require_live_director"] = lambda: None
@@ -863,7 +862,7 @@ with ExitStack() as cleanup:
         prefix = f"i1716-{uuid4().hex[:8]}-3"
         director = fixture_unit_saved_name(self.fixture.fixture.parent, f"{prefix}-director")
         reviewer = f"{prefix}-review"
-        _ = write_registry(self.fixture.fixture.root / "conf/models.conf", {"assignments": {"direct": family}}, update=True)
+        _ = write_registry(self.fixture.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'}}, update=True)
         source = self.fixture.run_dir
         source_state = pass_record.state_path(source)
         state = read_object(source_state)
@@ -1125,12 +1124,11 @@ with ExitStack() as cleanup:
         subdirectory = new_checkout / "package"
         subdirectory.mkdir()
         requested, expected = (subdirectory, subdirectory) if use_subdirectory else (old_checkout, new_checkout)
+        launch_role = "implement" if role == "impl" else role
         _ = write_registry(self.fixture.fixture.root / "conf/models.conf", {
             "codex.agents": {"gpt-restore-sol": "low,high"},
-            "assignments": {"direct": "codex"},
-            "direct.codex": {role: "gpt-restore-sol:low"},
+            "roles": {f"worker.{launch_role}": "codex:gpt-restore-sol:low"},
         }, update=True)
-        launch_role = "implement" if role == "impl" else role
         launcher = ["bash", str(ASSIGN), "--role", launch_role, "--cwd", str(requested),
                     "--prompt", str(prompt), "--model=gpt-restore-sol", "--effort", "high"]
         cause = "Repair the saved dispatch." if role == "fix" else ""
@@ -1324,9 +1322,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         _ = staff.set_worker_role(target.id, staff.KnownWorkerRole("impl"))
         directory = self.native.fixture.root / "conf"
         registry = directory / "models.conf"
-        _ = write_registry(registry, {"roles": {"worker.implement.model": "claude:opus:high",
-                            f"worker.{target.id}.model": "codex:gpt-fixture:high"},
-                            "codex.agents": {"gpt-fixture": "high"}}, update=True)
+        _ = write_registry(registry, {'codex.agents': {'gpt-fixture': 'high'}, 'roles': {'worker.implement': 'claude:opus:high', f'worker.{target.id}': 'codex:gpt-fixture:high'}}, update=True)
         added = test_holds.add_fixture_hold("codex", self.prompt, datetime.now(timezone.utc) + timedelta(hours=1))
         self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
         arguments = ["--role", "implement", "--cwd", str(self.project), "--phase", "7", "--prompt", str(self.prompt),
@@ -1341,9 +1337,7 @@ class AssignLauncherTests(HookAssignmentFixture):
                 self.assertIn(test_holds.WORKER_HOLD_QUOTE, result.stderr)
                 self.assertEqual(state.read_bytes(), initial)
                 self.assertEqual(len(self.native.fixture.world.launches), before)
-        _ = write_registry(registry, {"roles": {"worker.implement.model": "codex:gpt-fixture:high",
-                            f"worker.{target.id}.model": "claude:opus:high"},
-                            "claude.agents": {"opus": "medium,high"}}, update=True)
+        _ = write_registry(registry, {'claude.agents': {'opus': 'medium,high'}, 'roles': {'worker.implement': 'codex:gpt-fixture:high', f'worker.{target.id}': 'claude:opus:high'}}, update=True)
         result = invoke_assignment(arguments + ["--to", target.name, "--effort", "medium"], os.environ.copy())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         family, native, _ = self.native.fixture.world.requests[-1]
@@ -1493,20 +1487,19 @@ class AssignLauncherTests(HookAssignmentFixture):
         _ = self.successful("implement", "--new-worker", "first")
         first = self.native.fixture.world.requests[-1][1]
         self.assertEqual(first[first.index("--model") + 1], "gpt-kept-sol")
-        _ = write_registry(self.registry, {"direct.codex": {"impl": "gpt-other-sol:max"}}, update=True)
+        _ = write_registry(self.registry, {'roles': {'worker.implement': 'codex:gpt-other-sol:max'}}, update=True)
         _ = self.successful("implement", "--new-worker", "second")
         second = self.native.fixture.world.requests[-1][1]
         self.assertEqual(second[second.index("--model") + 1], "gpt-other-sol")
         self.assertIn('model_reasoning_effort="max"', second)
         self.assertEqual(self.turn_starts, 2)
 
-    def test_legacy_worker_start_reads_the_registry_as_on_main(self) -> None:
+    def test_worker_start_reads_one_registry_snapshot(self) -> None:
         with patch.object(models_registry, "registry_text", wraps=models_registry.registry_text) as read:
             _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-read-count")
-        # The base reads the launch policy, the member account settings, and the pass digest.
-        self.assertEqual([call.args for call in read.call_args_list], [(self.registry,), (self.registry,), ()])
+        read.assert_called_once_with(self.registry)
 
-    def test_legacy_codex_hold_refuses_explicit_effort_before_catalog_refresh(self) -> None:
+    def test_codex_hold_refuses_explicit_effort_before_catalog_refresh(self) -> None:
         added = test_holds.add_fixture_hold("codex", self.prompt, datetime.now(timezone.utc) + timedelta(hours=1))
         self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
         with (patch.object(models_registry, "_sync_catalog") as sync,
@@ -1517,26 +1510,22 @@ class AssignLauncherTests(HookAssignmentFixture):
         sync.assert_not_called()
         read.assert_called_once_with(self.registry)
 
-    def test_legacy_assignment_refreshes_the_catalog_once_for_explicit_options(self) -> None:
+    def test_assignment_refreshes_the_catalog_once_for_explicit_options(self) -> None:
         def refresh(path: Path, _environment: dict[str, str]) -> None:
             self.assertEqual(path, self.registry)
             _ = write_registry(path, {"codex.agents": {"gpt-refreshed-sol": "high"}}, update=True)
 
-        with (patch.object(models_registry, "_sync_catalog", side_effect=refresh) as sync,
-              patch.object(worker, "assign", wraps=worker.assign) as dispatch):
+        with patch.object(models_registry, "_sync_catalog", side_effect=refresh) as sync:
             _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-refresh-model",
                                 "--model", "gpt-refreshed-sol")
             sync.assert_called_once()
+            model = self.native.fixture.world.requests[-1][1]
+            self.assertEqual(model[model.index("--model") + 1], "gpt-refreshed-sol")
             sync.reset_mock()
             _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-refresh-effort", "--effort", "medium")
             sync.assert_called_once()
-        model_call, effort_call = dispatch.call_args_list
-        model_policy = cast(object, model_call.kwargs["policy"])
-        effort_policy = cast(object, effort_call.kwargs["policy"])
-        assert isinstance(model_policy, worker_panes.LaunchPolicy)
-        assert isinstance(effort_policy, worker_panes.LaunchPolicy)
-        self.assertEqual(model_policy.settings.model, "gpt-refreshed-sol")
-        self.assertEqual(effort_policy.settings.effort, "medium")
+            effort = self.native.fixture.world.requests[-1][1]
+            self.assertIn('model_reasoning_effort="medium"', effort)
 
     def test_native_assignment_retains_unknown_workers(self) -> None:
         self.commit_project()

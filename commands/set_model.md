@@ -7,7 +7,7 @@ Run `agents set-model $ARGUMENTS`. Relay its output.
 
 `/set_model producers fable high` saves the producer default and updates each live producer that inherits it.
 Use a model name from `models.conf`.
-In `[roles]`, the command writes `role` or `role.name` as `family:model:effort`.
+The command saves `family:model:effort` under `role` or `role.name` in `[roles]`.
 A staff worker uses `worker.staff-id`. The command puts the requested family first and keeps the other family entry.
 `/set_model astra-designer astra xhigh` saves the design default and updates live design sessions.
 `astra-reviewer` saves the review default and updates live review sessions.

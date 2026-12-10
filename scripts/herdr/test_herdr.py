@@ -3829,7 +3829,7 @@ class LaunchDestinationTests(StaffTestCase):
     def test_a_member_claude_launch_starts_in_the_member_session_folder(self) -> None:
         member = fixture_member("showrunner", name="boss")
         registry = self.root / "models.conf"
-        _ = registry.write_text("[production.claude]\nshowrunner=opus:high\n[claude.agents]\nopus=high\n")
+        _ = registry.write_text("[roles]\nshowrunner=claude:opus:high\n[claude.agents]\nopus=high\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "AGENT_NOTES_DIR": str(Path.home() / "launch-notes"), "MODELS_CONFIG_FILE": str(registry),
         })))

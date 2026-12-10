@@ -75,7 +75,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                     quota_alert.move_workers_now("claude", "nate")
             self.assertTrue(select.select([ready], [], [], TEST_HANG_GUARD_SECS)[0])
             self.assertEqual(ready.read(), b"", "an editor descendant can still change the registry")
-        self.assertEqual(self.assignments()["direct"], "codex")
+        self.assertEqual(self.assignments()["worker"], "codex")
         self.assertEqual([path.name for path in conf.directory().glob("models.conf.*")], [])
 
 

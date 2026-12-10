@@ -58,7 +58,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         _ = self.enterContext(patch.object(agent_accounts, "codex_email_on_disk", side_effect=pilot_login))
         self.env.update(config_environment(self.root / "config"))
         registry = write_registry(self.root / "pilot-models.conf", {
-            "roles": {f"showrunner.{prefix}-{case}.model": PILOT_PROFILE for case in cases},
+            "roles": {f"showrunner.{prefix}-{case}": PILOT_PROFILE for case in cases},
         })
         cache = self.root / "pilot-models-cache.json"
         _ = cache.write_text(json.dumps({"models": [{"slug": "gpt-6-astra", "visibility": "list",
@@ -385,7 +385,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                 self.assertEqual(role_map.read_role_map(fresh=True).workers, "codex2")
         intent = add_unit.unit_intent_path(production, pilot.name)
         opening = add_unit.opening_record(production, pilot.name)
-        profile_key = f"unit.{pilot.name}.model"
+        profile_key = f"unit.{pilot.name}"
         registry_checkout = pilot.registry.parent.parent
         staff_before = self.staff.staff_file.read_bytes()
 
@@ -420,7 +420,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                          (pilot.parent.id, pilot.name, "codex2", PILOT_PROFILE, commit))
         self.assertIs(saved["pilot_expected_absent"], True)
         self.assertEqual(saved["pilot_publication"], "confirmed")
-        self.assertEqual(saved["key"], profile_key)
+        self.assertEqual(saved["key"], profile_key + ".model")
         self.assertIn(f"{profile_key}={PILOT_PROFILE}",
                       self.git("--git-dir", str(pilot.remote), "show", f"{commit}:config/models.conf"))
         self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
@@ -573,7 +573,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             self.assertIn(["roles", "unit.model", "claude:opus:high"], cast(list[object], fields["pilot_preconditions"]))
             self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), commit)
 
-            _ = write_registry(pilot.registry, {"roles": {"unit.model": "claude:sonnet:high"}}, update=True)
+            _ = write_registry(pilot.registry, {'roles': {'unit': 'claude:sonnet:high'}}, update=True)
             _ = self.git("commit", "-qam", "Change the shared unit default", cwd=registry_checkout)
             _ = self.git("push", "origin", "main", cwd=registry_checkout)
             changed_default = pilot.registry.read_bytes()

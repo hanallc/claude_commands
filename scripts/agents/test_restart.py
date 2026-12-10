@@ -230,7 +230,7 @@ def restart_command_configuration() -> FixtureConfiguration:
         configuration = Path(directory) / "conf"
         restart_configuration().copy_to(configuration)
         _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-        _ = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
+        _ = write_registry(configuration / "models.conf", {'roles': {'producer': 'claude:opus:max'}})
         return FixtureConfiguration.capture(configuration)
 
 
@@ -956,8 +956,9 @@ class MixedRestartTests(ShutdownTestCase):
         registry = root / "conf/models.conf"
         invalid_role = role_case in ("selected", "owner", "owner-lock")
         if invalid_role:
-            _ = write_registry(registry, {"assignments": {"direct": "claude"},
-                "direct.claude": {"impl": "opus:invalid-effort"}})
+            _ = write_registry(registry, {
+                'roles': {'worker.implement': 'claude:opus:invalid-effort, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+            })
         else:
             _ = write_registry(registry)
         directory = staff.PresentWorktree(remote.local_machine(), root)
@@ -3687,7 +3688,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         unit = self.rows[0]
         standalone = self.standalone_codex_row()
         producer = replace(unit, kind="producer", unit_type=staff.NotUnit(), name="probe-codex")
-        _ = write_registry(models_registry.registry_path(), {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(models_registry.registry_path(), {'roles': {'producer': 'codex:gpt-test:high'}}, update=True)
         for row in (standalone, producer):
             for saved in (False, True):
                 for requested in ("", "codex3"):
@@ -3733,7 +3734,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         environment = claude_catalog_environment(source, {"fable": "claude-fable-source-fixture"})
         _ = claude_catalog_environment(target, {"fable": "claude-fable-selected-fixture"})
         _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
-                           {"production.claude": {"director": "fable:max"}}, update=True)
+                           {'roles': {'unit': 'claude:fable:max'}}, update=True)
         for saved_model in ("", "sonnet", "claude-fable-saved-fixture"):
             arguments = ["claude", "--resume", str(row.current_session)]
             if saved_model:
@@ -3814,9 +3815,9 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 self.assertEqual(arguments.count("--autocompact"), 1)
                 self.assertEqual(arguments[arguments.index("--autocompact") + 1], "300000")
                 self.assertFalse(pane_record.parse_claude_arguments(["claude", *arguments]).has_prompt)
-        _ = write_registry(registry, {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(registry, {'roles': {'producer': 'codex:gpt-test:high'}}, update=True)
         self.assertNotIn("--autocompact", restart.producer_first_arguments(row.name)[1])
-        _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:max"}}, update=True)
+        _ = write_registry(registry, {'roles': {'producer': 'claude:opus:max'}}, update=True)
         unit = pane_record.launch("w1:p1", str(self.rows[1].current_session), str(self.root), {},
                                   ["claude", "--resume", str(self.rows[1].current_session), "-n", self.rows[1].name])
         self.assertNotIn("--autocompact", restart._saved_launch(unit, str(self.rows[1].current_session),  # pyright: ignore[reportPrivateUsage]
@@ -4122,10 +4123,8 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.running.clear()
         parent = staff.StaffRow(staff.StaffId("parent"), "showrunner", "production", staff.STAFF_ROOT,
                                 current_session=staff.StaffId("parent-session"))
-        owner = staff.StaffRow(staff.StaffId("owner"), "producer", "owner", staff.ReportsTo(parent.id),
-                               current_session=staff.StaffId("owner-session"))
-        row = replace(self.rows[0], parent=staff.ReportsTo(owner.id))
-        record = staff.StaffSnapshot((parent, owner, row))
+        row = replace(self.rows[0], parent=staff.ReportsTo(parent.id))
+        record = staff.StaffSnapshot((parent, row))
         with (patch.object(pane_record, "publication_for_session", return_value=None),
               patch.object(herdr, "saved_layout", return_value=herdr.SavedLayout(at=1, workspaces=[]))):
             self.assertEqual(restart.start_row(row, record, herdr.Herdr("agents")), "w1:p0")
@@ -4580,7 +4579,10 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 self.rows = (replace(self.rows[0], name="renamed", kind=kind, paused=hold if isinstance(hold, staff.Paused) else staff.Active(),
                     exited=hold if isinstance(hold, staff.Exited) else staff.Active(),
                     worktree=staff.PresentWorktree(remote.local_machine(), folder)), *self.rows[1:])
-                record = staff.StaffSnapshot(self.rows)
+                rows = self.rows if parent in self.rows else (*self.rows, parent)
+                record = staff.StaffSnapshot(rows)
+                profile = "claude:opus:high" if family == "claude" else "codex:gpt-test:high"
+                _ = write_registry(models_registry.registry_path(), {"roles": {kind: profile}}, update=True)
                 saved_hold = isinstance(hold, (staff.Paused, staff.Exited))
                 if saved_hold:
                     write_text_atomic(Path(os.environ["STAFF_FILE"]), json.dumps({
@@ -4683,7 +4685,9 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 child = replace(self.rows[2], name="TEST-worker", kind="worker",
                                 parent=staff.ReportsTo(row.id))
                 self.rows = (row, held, child)
-                record = staff.StaffSnapshot(self.rows)
+                record = staff.StaffSnapshot((*self.rows, parent))
+                profile = "claude:opus:high" if family == "claude" else "codex:gpt-test:high"
+                _ = write_registry(models_registry.registry_path(), {"roles": {"unit": profile}}, update=True)
                 home = self.root / (family + "-" + transcript_case.value)
                 native_id = str(row.current_session) + ("-launched" if family == "claude" else "")
                 source = (home / "projects/fixture" / (native_id + ".jsonl")
