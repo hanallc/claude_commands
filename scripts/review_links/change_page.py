@@ -2146,7 +2146,7 @@ def change_content(row: dict[str, str], content: str) -> str:
 
 
 def document(content: str, title: str = TITLES["changes"]) -> bytes:
-    return ('''<!doctype html>
+    page = ('''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>''' + html.escape(title) + '''</title><style>
 :root{color-scheme:light dark;font:17px/1.55 system-ui,sans-serif}
@@ -2167,6 +2167,7 @@ summary{min-height:44px;align-content:center;cursor:pointer}button:focus-visible
 </style><style>''' + page_frame.COPY_STYLE + '''</style></head><body><main>''' + content
         + "</main><script>" + page_frame.ZOOM_SCRIPT + page_frame.COPY_SCRIPT + "</script><script>"
         + page_frame.CONSOLE_READY_SCRIPT + "</script></body></html>").encode("utf-8")
+    return page_frame.complete_detail(page)
 
 
 # The static style and script that `document` puts around each page, for `page_version.script_version`.
@@ -2663,21 +2664,26 @@ ConsoleWordsOutcome = send_result.ConfirmedSendOutcome | send_result.Unconfirmed
 
 
 def console_words_outcome(recipient: str, sender: str, message: str, key: str, recipient_key: str,
-                          *options: str, staff_delivery: bool = False, urgent: bool = True) -> tuple[ConsoleWordsOutcome, str]:
+                          *options: str, staff_delivery: bool = False, urgent: bool = True,
+                          accept_handoff: bool = False) -> tuple[ConsoleWordsOutcome, str]:
     """Send the user's words urgently and check session delivery."""
     outcome, error = unrouted_alert.message_outcome(
         recipient, sender, message, *options, *review_send_options(key, recipient_key, urgent=urgent),
         *(("--delivery-id", key) if staff_delivery else ()))
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
         header = outcome.header
-        if header.outcome == "kept" or (header.outcome == "skipped" and " is already held for " in header.detail):
-            return UnprovedDelivery("The message is still held."), error
+        if (wait := send_result.handoff_wait(header)) is not None:
+            if accept_handoff:
+                return outcome, error
+            if wait is not send_result.HandoffWait.QUEUED:
+                return UnprovedDelivery("The message is still held."), error
         if header.outcome == "skipped":
             detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
-            if staff_delivery:
-                from scripts.message.send import is_once_accepted_skip
+            if staff_delivery or accept_handoff:
+                from scripts.message.send import is_key_window_skip, is_once_accepted_skip
 
-                if is_once_accepted_skip(detail):
+                if (staff_delivery and is_once_accepted_skip(detail)
+                        or accept_handoff and is_key_window_skip(detail, key)):
                     return outcome, error
             if not detail.startswith("postmaster confirmed delivery of entry "):
                 # A repeat-window skip can also match a queued copy.
@@ -2708,7 +2714,8 @@ class FinalSendFailure(RuntimeError):
 
 
 def send_message(recipient: str, sender: str, message: str, *, key: str = "",
-                 recipient_key: str = "", review_ask: str = "", purpose: Literal["console words", "alert"] = "console words"
+                 recipient_key: str = "", review_ask: str = "", purpose: Literal["console words", "alert"] = "console words",
+                 staff_delivery: bool = False, on_handoff: Callable[[send_result.HandoffWait], None] | None = None
                  ) -> Literal["skipped", "pending"] | None:
     if not key:
         unrouted_alert.send_message(recipient, sender, message)
@@ -2716,13 +2723,17 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
     outcome: ConsoleWordsOutcome
     if purpose == "console words":
         options = ("--review-ask", review_ask) if review_ask else ()
-        outcome, error = console_words_outcome(recipient, sender, message, key, recipient_key, *options)
+        outcome, error = console_words_outcome(recipient, sender, message, key, recipient_key, *options,
+                                               staff_delivery=staff_delivery, accept_handoff=on_handoff is not None)
     else:
         outcome, error = unrouted_alert.message_outcome(recipient, sender, message, *review_send_options(key, recipient_key))
     # No result header can follow a delivery, and another sender of the key can still deliver it.
     if (isinstance(outcome, (UnprovedDelivery, send_result.UnconfirmedSendOutcome))
             or outcome.header.outcome == "retry"):
         return "pending"
+    if on_handoff is not None and (wait := send_result.handoff_wait(outcome.header)) is not None:
+        on_handoff(wait)
+        return "skipped" if outcome.header.outcome == "skipped" else None
     result = outcome.header.outcome
     if result in ("skipped", "pending"):
         return result

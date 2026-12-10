@@ -28,7 +28,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from scripts.console_text.test_support import accepting_console_text
+from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
@@ -1247,7 +1247,7 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(list(the_list.log_field_changes(restored))[-1], {"next_step": "Read the page."})
 
     def test_log_field_changes_replays_the_saved_requester(self) -> None:
-        for requester in the_list.RequestedBy:
+        for requester in (*the_list.RequestedBy, staff.StaffId("s123456789ab")):
             with self.subTest(requester=requester):
                 item = the_list.add(MORTY.id, "Track the requester", owner=RUNNER.id, source="nate",
                                     requested_by=requester, changes={})
@@ -1442,6 +1442,8 @@ class TheListTests(unittest.TestCase):
                     self.assertEqual(description, detail)
                 item = the_list.load(MORTY.id, identity)
                 self.assertEqual(item.new_item_draft_id, origin)
+                expected_requester = the_list.RequestedBy.NATE if isinstance(origin, review_submissions.NewItemDraft) else MORTY.id
+                self.assertEqual(item.requested_by, expected_requester)
                 schedule = item.schedule
                 self.assertIs(item.state, the_list.ItemState.SCHEDULED)
                 self.assertIs(item.parked_until, the_list.NoTimestamp.UNSET)
@@ -3876,10 +3878,55 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                                   "--source", "bob", "--producer", reference), (0, f"{identity}\n", ""))
                     item = the_list.load(MORTY.id, identity)
                     self.assertEqual((item.title, item.owner, item.producer), ("New item", RUNNER.id, BOB.id))
+                    self.assertEqual(item.requested_by, BOB.id)
         self.assertEqual(self.notices, [
             (RUNNER.id, f"bob is the producer of item {number}: New item. Send design questions on this item to bob.")
             for number in (1, 2)
         ])
+
+    def test_add_records_the_cli_requester_and_honors_an_explicit_requester(self) -> None:
+        cases = (
+            (BOB.current_session, (), BOB.id),
+            (BOB.current_session, ("--requested-by", "nate"), the_list.RequestedBy.NATE),
+            ("", (), the_list.RequestedBy.NATE),
+            ("", ("--requested-by", "dwight"), the_list.RequestedBy.DWIGHT),
+            ("", ("--requested-by", BOB.id), BOB.id),
+        )
+        for number, (session, options, expected) in enumerate(cases, 1):
+            environment = {"CODEX_THREAD_ID": session, "CLAUDE_CODE_SESSION_ID": MORTY.current_session if session else ""}
+            with self.subTest(session=session, options=options), patch.dict(os.environ, environment):
+                identity = f"L{number}"
+                self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item", "--owner", RUNNER.id,
+                                              "--source", "terminal", *options), (0, f"{identity}\n", ""))
+                item = the_list.load(MORTY.id, identity)
+                self.assertEqual(item.requested_by, expected)
+                added = item.log[0].what
+                assert isinstance(added, the_list.FieldChange)
+                self.assertEqual(added.fields.get("requested_by"), expected)
+
+    def test_add_refuses_an_unknown_cli_session_even_with_an_explicit_requester(self) -> None:
+        for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
+            environment = {"CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": "", key: str(uuid4())}
+            with self.subTest(key=key), patch.dict(os.environ, environment):
+                for options in ((), ("--requested-by", "nate")):
+                    self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item",
+                                                  "--owner", RUNNER.id, "--source", "terminal", *options),
+                                     (1, "", "the_list: the current session has no staff row\n"))
+        self.assertEqual(the_list.records(MORTY.id), [])
+        self.assertEqual(self.notices, [])
+
+    def test_add_records_a_unit_or_showrunner_as_requester(self) -> None:
+        cases = ((OWNER, ("--producer", BOB.name), BOB.id), (RUNNER, (), MORTY.id))
+        for number, (caller, options, producer) in enumerate(cases, 1):
+            with self.subTest(role=caller.kind), patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session}):
+                identity = f"L{number}"
+                self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item", "--owner", OWNER.id,
+                                              "--source", caller.name, *options), (0, f"{identity}\n", ""))
+                item = the_list.load(MORTY.id, identity)
+                self.assertEqual((item.requested_by, item.producer), (caller.id, producer))
+                added = item.log[0].what
+                assert isinstance(added, the_list.FieldChange)
+                self.assertEqual(added.fields.get("requested_by"), caller.id)
 
     def test_producer_add_refuses_another_producer(self) -> None:
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": BOB.current_session}):
@@ -5276,6 +5323,27 @@ the_list.fire_scheduled(timedelta(minutes=2))
             reader.assert_any_call(key, reply, console_kind="reply")
             self.assertNotEqual(the_list.load(MORTY.id, item.id), before)
 
+    def test_list_answer_saves_a_checked_rewrite_with_crlf_and_outer_whitespace(self) -> None:
+        item = self.add()
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        _ = list_question_delivery.ask_question(MORTY.id, item.id,
+            the_list.PageRequest("request", "question", "Which check passed?"), status)
+        body = "The report is ready.\nThe layout check passed."
+        rewrite = "\r\n" + body.replace("\n", "\r\n") + "\r\n "
+        runner = ConsoleEditingReviewer((
+            {"title": "", "text": rewrite},
+            {"verdict": "send", "title": "", "action": None, "body": rewrite, "questions": [],
+             "failed_rules": [], "preserves_original": True},
+        ))
+        args = ("answer", item.id, "--question", "Q1", "--text")
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              using_console_reviewer(runner, self.root)):
+            self.assertEqual(self.command(*args, "Read /tmp/report.txt."), (0, f"answered {item.id} Q1\n", ""))
+        self.assertEqual(len(runner.prompts), 2)
+        answer = the_list.load(MORTY.id, item.id).questions[0].answer
+        assert answer is not None
+        self.assertEqual(answer.text, body)
+
     def test_answer_refusals_leave_the_record_unchanged(self) -> None:
         item = self.add()
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
@@ -6582,6 +6650,29 @@ the_list.fire_scheduled(timedelta(minutes=2))
         return the_list.mark_read_edit(MORTY.id, item.id, source=the_list.PAGE_SOURCE,
                                        update=the_list.ReadCurrentUpdate.CURRENT,
                                        page_request=the_list.PageRequest(request, "read", ""))
+
+    def test_mark_read_refuses_question_words_without_calling_the_model(self) -> None:
+        key = "question/check-the-layout"
+        exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which layout fits?", START, RUNNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer("Use the wide layout.", START, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=RUNNER.id, members=staff.snapshot())
+        identity = f"L{row.number}"
+        before = the_list.load(row.keeper, identity)
+        request = the_list.PageRequest("read", "read", "Read /tmp/report.txt.")
+        save = Mock()
+        with (patch.object(review, "rewrite_console_text") as rewrite,
+              patch.object(review, "review_question") as reviewer,
+              self.assertRaisesRegex(the_list.ListError, "omit-file-path: /tmp/report.txt")):
+            _ = the_list.mark_read_edit(row.keeper, identity, source=the_list.PAGE_SOURCE, page_request=request,
+                update=the_list.ReadCurrentUpdate.CURRENT,
+                prepare_reply_read=lambda _item: the_list.PreparedReplyRead(START, True, False, save))
+        save.assert_not_called()
+        rewrite.assert_not_called()
+        reviewer.assert_not_called()
+        self.assertEqual(the_list.load(row.keeper, identity), before)
 
     def test_page_mark_read_keeps_a_waiting_item_with_an_unread_answer(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING, "marks": frozenset({the_list.ItemMark.NEEDS_ME})})

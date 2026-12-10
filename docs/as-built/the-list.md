@@ -194,6 +194,19 @@ If an update removes the Ask button during a send, Studio shows an error and kee
 `investigation.py file` files an Investigation on the List.
 The command prints the native ID for the answer command.
 An interrupted command with the same words resumes the filing until it prints the ID.
+`investigation.py remove --id I<n>` removes the entry from Review and keeps its native record as List evidence.
+The owner or a parent in the staff chain can remove it. A parent supplies `--owner <staff ID>`.
+
+The List stores `nate`, `dwight`, or the fixed staff ID of the requester.
+Studio shows the staff name as plain text. The Added log records the same requester.
+`the_list.py add` uses the staff member in the exported session as the default requester.
+It refuses an exported session that has no current staff owner.
+With no exported session, it defaults to `nate`. Use `--requested-by` to set another requester.
+New change rows from a merge use the routed change owner. A manual change uses the staff caller.
+The manual command refuses an unknown exported session. It files for nate when no session is set.
+New staff question rows use the asker from the question record.
+The New item window files for nate. The New item command files for the current staff session unless it uses `--for-nate`.
+The command saves the requester with each new draft. A retry can still recover an older draft without a saved requester.
 
 Run `the_list.py model-move` from the Morty session to see what the item model move (item 941) changes.
 It is a dry run and writes no record. It counts the state renames and lists each open item that needs a check:
@@ -220,6 +233,7 @@ Studio includes the words from the box in the producer's notice.
 Studio Unpause keeps the unread state.
 
 Run `the_list.py move-review-waits` from the Morty session to move open Waiting and Validating Review records.
+For a new List item, the command records the staff asker for a question to Nate and `nate` for a question from Nate.
 The command retains the native record and adds `moved to List item <n>` to its log.
 A repeat run uses the saved List number for an interrupted move.
 The command checks the current state while it holds the source lock.

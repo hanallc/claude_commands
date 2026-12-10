@@ -668,6 +668,34 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             with folders.hold_publication_names((folders.PublicationName(outer, outer / "repo"),)):
                 self.assertTrue(outer.is_dir())
 
+    def test_prune_roots_drops_only_a_missing_root_with_no_held_name(self) -> None:
+        # List 2635: a dry run writes nothing. A present root and a missing root with a held name stay.
+        present, gone, held = (self.root / name for name in ("present", "gone", "held"))
+        ours = {str(present), str(gone), str(held)}
+        for root in (present, gone, held):
+            root.mkdir()
+        with folders.independent_publications():
+            for root in (present, gone, held):
+                with folders.hold_publication_names((folders.PublicationName(root, root / "repo"),)):
+                    pass
+            state = folder_publication.publication_state((present,))
+            record = state / "roots.json"
+            gone.rmdir()
+            with folders.hold_publication_names((folders.PublicationName(held, held / "repo"),)):
+                held.rmdir()
+                before = record.read_bytes()
+                verdicts = folder_publication.prune_missing_roots(state, apply=False)
+                self.assertEqual(record.read_bytes(), before)
+                self.assertEqual({verdict.root: (verdict.dropped, verdict.reason)
+                                  for verdict in verdicts if verdict.root in ours}, {
+                    str(present): (False, "present"),
+                    str(gone): (True, "missing; no held name"),
+                    str(held): (False, "missing; a name under it is held")})
+                _ = folder_publication.prune_missing_roots(state, apply=True)
+                self.assertEqual(ours & set(_recorded_identities(record)), {str(present), str(held)})
+            _ = folder_publication.prune_missing_roots(state, apply=True)
+            self.assertEqual(ours & set(_recorded_identities(record)), {str(present)})
+
     def test_publication_root_change_preserves_the_prior_namespace(self) -> None:
         root = self.root / "output"
         root.mkdir()
@@ -727,7 +755,7 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
         with (mock.patch.dict(os.environ, {"SCRATCH_ROOT": str(root)}),
               folders.independent_publications(), folders.hold_path_changes((checkout,)) as hold,
               folders.pin_publication_checkout(checkout) as pin, ExitStack() as descriptors):
-            lock, = hold.descriptors
+            _root_lock, lock = hold.descriptors
             opened_path = cast(Callable[[int, Path], Path], getattr(folders, "_open_directory_path"))
             unlocked = os.open(opened_path(lock, checkout), os.O_RDWR)
             _ = descriptors.callback(os.close, unlocked)
@@ -743,7 +771,7 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
         with (mock.patch.dict(os.environ, {"SCRATCH_ROOT": str(root)}),
               folders.independent_publications(), ExitStack() as descriptors):
             with folders.hold_path_changes((checkout,)) as hold:
-                lock, = hold.descriptors
+                _root_lock, lock = hold.descriptors
                 released = os.dup(lock)
                 _ = descriptors.callback(os.close, released)
                 fcntl.flock(released, fcntl.LOCK_UN)
@@ -2968,12 +2996,15 @@ with mock.patch.object(folder_publication.pwd, "getpwuid", return_value=SimpleNa
         state = host_home / ".local/state/build-publication"
         with (conf_fixture.host_account_home(host_home),
               folders.host_publications(), folders.hold_publication_names(names, borrow=False) as hold):
-            lock, = state.glob("*/prefixes/*.lock")
-            self.assertTrue(any(os.path.samestat(lock.stat(), os.fstat(fd)) for fd in hold.descriptors))
+            locks = set(state.glob("*/prefixes/*.lock"))
+            self.assertEqual(len(locks), 2, "one root lock and one name lock")
+            for lock in locks:
+                self.assertTrue(any(os.path.samestat(lock.stat(), os.fstat(fd)) for fd in hold.descriptors))
             with (mock.patch.dict(os.environ, environment), self.assertRaises(folders.PublicationNameHeld),
                   folders.hold_publication_names(names, borrow=False)):
                 self.fail("the gate acquired a second lock for the same name")
-        self.assertEqual(list(state.glob("*/prefixes/*.lock")), [lock])
+        # The release removes the lock file that no process holds.
+        self.assertEqual(list(state.glob("*/prefixes/*.lock")), [])
 
     def test_standalone_gate_respects_a_configured_root_on_disk(self) -> None:
         from scripts.test_times import module_run
