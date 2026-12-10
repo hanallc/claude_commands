@@ -2405,6 +2405,8 @@ def check_profile_switch_account(family: member_launch.Family, label: str) -> Ac
         return CodexWorkersAccount(selected.label, selected.home)
     _ = numbered_account_label(label, "claude")
     ready = check_move_target(label, now, repair=False)
+    if isinstance(ready, MoveTargetNoteReadFailed):
+        raise AccountNoteReadFailed(ready.reason)
     if isinstance(ready, MoveRefused):
         raise (ProfileQuotaUnavailable if ready.quota else AccountsError)(ready.reason)
     return ready.destination
@@ -4346,6 +4348,10 @@ class MoveRefused:
     quota: bool = field(default=False, compare=False, repr=False)
 
 
+class MoveTargetNoteReadFailed(MoveRefused):
+    """The account note could not be read during the move check."""
+
+
 @dataclass(frozen=True)
 class SessionMoveRefused:
     session_id: str
@@ -4819,7 +4825,8 @@ def _move_target(target: str, now: datetime, *, repair: bool = True) -> NamedAcc
             return MoveRefused(prepared.reason.partition("\n")[0])
         destination = NamedAccount(target, claude_account_dir(target))
     except AccountsError as error:
-        return MoveRefused(str(error).partition("\n")[0])
+        refusal = MoveTargetNoteReadFailed if isinstance(error, AccountNoteReadFailed) else MoveRefused
+        return refusal(str(error).partition("\n")[0])
     return _check_move_target_directory(destination)
 
 

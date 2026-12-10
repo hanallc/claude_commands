@@ -474,6 +474,54 @@ class NextMovesTests(unittest.TestCase):
         self.assertEqual(record.outcome, "refused")
         self.assertIn("codex2", record.reason)
 
+    def test_profile_launch_retries_a_claude_note_read_error_after_the_destination_check(self) -> None:
+        from scripts.lib import models_registry
+
+        original = self.profile_entry(next_moves.TargetReset(NOW))
+        entry = replace(original, family="claude", target=moves.ProfileMoveTarget("sonnet", "high", "claude2"))
+        next_moves.add_profile_next_move(entry)
+        settings = models_registry.LaunchSettings("claude", "sonnet", "high", "")
+        snapshot = models_registry.ReadOnlyProfileSnapshot(entry.registry, "", (), frozen_catalog=True)
+        preferred = accounts.PickReason(entry.target.account, accounts.NoWindow(), accounts.NoWindow(), "ready", True)
+        preview = {"preview_id": "fixture-preview", "eligible": True, "profile": {"family": "claude"}, "reason": ""}
+        note = note_file.note_path(entry.target.account)
+        note.parent.mkdir(parents=True)
+        _ = note.write_text("---\nlogin: fixture@example.invalid\n---\n", encoding="utf-8")
+        read = Path.read_text
+
+        def cannot_read_note(path: Path, *args: str, **kwargs: str) -> str:
+            if path == note:
+                raise OSError("Fixture account note read failed.")
+            return read(path, *args, **kwargs)
+
+        def apply(*_args: object, **_kwargs: object) -> None:
+            with patch.object(Path, "read_text", cannot_read_note):
+                _ = accounts.check_profile_switch_account("claude", entry.target.account)
+
+        def run_local(request: next_moves.ProfileNextMove) -> CompletedProcess[str]:
+            command = ["run-queued-profile", request.controller_request]
+            with redirect_stderr(io.StringIO()) as errors:
+                status = accounts.main(command)
+            return CompletedProcess(command, status, "", errors.getvalue())
+
+        reason = f"accounts: could not read {note}: Fixture account note read failed."
+        with (patch.object(moves, "is_profile_pilot_registry", return_value=True),
+              patch.object(next_moves, "profile_registry_host", return_value=entry.registry_host),
+              patch.object(models_registry, "preview_snapshot", return_value=snapshot),
+              patch.object(models_registry, "requested_model", return_value=settings),
+              patch.object(accounts, "_profile_reset_usage_ready", return_value=True),
+              patch.object(accounts, "profile_account_capacity",
+                           return_value=accounts.ProfileAccountCapacity(preferred.label, (preferred,))),
+              patch.object(accounts, "preview_move", return_value=preview),
+              patch.object(accounts, "apply_move", side_effect=apply) as launch,
+              patch.object(accounts, "check_claude_launch_credit"),
+              patch.object(accounts, "move_target_sign_in") as sign_in,
+              patch.object(accounts, "_run_queued_profile_move", side_effect=run_local)):
+            self.assertEqual(self.run_profile_queue(NOW), [f"unit: {reason}"])
+            launch.assert_called_once()
+            sign_in.assert_not_called()
+        self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason=reason),))
+
     def test_remote_profile_edits_go_to_the_queue_host(self) -> None:
         entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), registry_host="registry-fixture")
 
