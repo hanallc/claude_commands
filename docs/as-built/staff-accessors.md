@@ -428,7 +428,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/checkpoint_gate.py` | read | snapshot |
 | `scripts/production/merge_checkpoint.py` | read | snapshot |
 | `scripts/production/merge_checkpoint_test_support.py` | write | native_id, update_current_session |
-| `scripts/production/merge_records.py` | read | runtime_id(proved=True) names the pushing session for the pre-push change add |
 | `scripts/production/bump_gate.py` | read | read_production.owner.id |
 | `scripts/production/ci_points.py` | read | Production.owner.id |
 | `scripts/production/fast_track.py` | read | copies.source_owner |

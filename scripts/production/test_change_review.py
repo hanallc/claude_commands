@@ -39,6 +39,7 @@ from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import config_environment
 from scripts.notify import review
+from scripts.message import session_send
 from scripts.production import (
     showrunners, staff, change_routing, delivery_state, merge_checkpoint, session_staff, production_doc, unit_config, unit_lookup,
 )
@@ -1904,6 +1905,92 @@ class ReadyListTests(ProducerFixture):
         self.promote()
         _ = self.git("fetch", "origin", "main")
         self.assertTrue(change_review.merged_on_main(row["Merged"]), "main has the merge, read from main")
+
+    def backfilled_pair(self) -> tuple[str, str, str, str]:
+        """List 2649: two recorded merges on main, one with a Visible line and one with none: (items and merges)."""
+        from scripts.production import delivery_store, merge_records
+
+        seen, seen_merge = self.recorded_merge("Work with a Visible line", branch="seen-branch")
+        work = the_list.add(KEEPER_ID, "Work with no Visible line", owner=self.unit.id, source="test", changes={})
+        plain_merge = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: none — runner only",
+                                        branch="plain-branch")
+        _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, self.git("rev-parse", "HEAD^2"),
+                                          f"{plain_merge}^1", plain_merge, "integration")
+        # backfill --write marks each record it saves; only those rows close.
+        for record in delivery_store.records():
+            delivery_store.save(replace(record, backfilled=True))
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+        return seen, seen_merge, work.id, plain_merge
+
+    def backfill(self) -> list[str]:
+        from scripts.production import merge_records
+
+        # A verdict message goes out only through send.py; the backfill close must never reach it.
+        with mock.patch.object(session_send, "send_argv", side_effect=AssertionError("a verdict message was sent")):
+            return merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=True)
+
+    def test_the_backfill_adds_one_open_row_and_closes_the_other_as_the_tool(self) -> None:
+        from scripts.production import merge_records
+
+        seen, seen_merge, plain, plain_merge = self.backfilled_pair()
+        rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
+        self.assertEqual([line.split("\t")[:3] for line in rehearsal[:-2]],
+                         [["open", seen, seen_merge[:10]], ["reviewed", plain, plain_merge[:10]]])
+        self.assertEqual(change_review.entry_keys(), set(), "the rehearsal writes nothing")
+        lines = self.backfill()
+        keys = change_review.entry_keys()
+        self.assertIn((seen, seen_merge[:change_review.SHORT]), keys)
+        self.assertIn((plain, plain_merge[:change_review.SHORT]), keys)
+        open_rows = [row for row in change_review.pending(self.listing) if row.get(change_review.ITEM)]
+        self.assertEqual(len(open_rows), 1, open_rows)
+        self.assertIn(seen, open_rows[0][change_review.ITEM])
+        closed, = [row for row in change_review.review_snapshot(self.listing).reviewed
+                   if plain_merge[:change_review.SHORT] in row.get("Merged", "")]
+        self.assertEqual(closed["Verdict"], merge_records.EARLIER_VERDICT)
+        self.assertIn(change_review.BACKFILL_CLOSER, closed["Review log"])
+        self.assertNotIn("nate", closed["Review log"])
+        delivery = change_routing.delivery_path(change_routing.review_root(), self.listing, closed["#"])
+        self.assertFalse(delivery.exists(), "no verdict exchange starts for the closed row")
+        self.assertIn("closed 1 row(s)", lines[-1])
+        rerun = self.backfill()
+        self.assertEqual(rerun[0].split(":")[0], "0 entry(s) not added")
+        self.assertEqual(rerun[-1], f"closed 0 row(s) as {merge_records.EARLIER_VERDICT}: none")
+
+    def test_a_row_that_a_merge_tool_added_stays_open(self) -> None:
+        """List 2649: a merge recorded by a merge tool, with no Visible line, keeps its row open for nate."""
+        from scripts.production import merge_records
+
+        _, _, plain, plain_merge = self.backfilled_pair()
+        work = the_list.add(KEEPER_ID, "Work after the merge tools recorded", owner=self.unit.id, source="test", changes={})
+        later = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: none — runner only", branch="later-branch")
+        _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, self.git("rev-parse", "HEAD^2"),
+                                          f"{later}^1", later, "integration")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", later)
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+        rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
+        self.assertEqual(rehearsal[-1], "open now, a rerun would close 0 row(s): none")
+        for _ in range(2):
+            _ = self.backfill()
+            pending = change_review.pending(self.listing)
+            self.assertTrue(any(work.id in row.get(change_review.ITEM, "") for row in pending), "the later row stays open")
+            self.assertFalse(any(plain in row.get(change_review.ITEM, "") for row in pending))
+        del plain_merge
+
+    def test_a_rerun_closes_a_backfill_row_that_a_stop_left_open(self) -> None:
+        _, _, plain, plain_merge = self.backfilled_pair()
+        # The stop came after the row write and before the close.
+        _ = change_review.list_ready_rows(self.repo, self.doc, "main",
+                                          selection=change_review.AddBeforePush((plain_merge,)))
+        self.assertTrue(any(plain in row.get(change_review.ITEM, "") for row in change_review.pending(self.listing)))
+        from scripts.production import merge_records
+
+        rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
+        self.assertTrue(rehearsal[-1].startswith("open now, a rerun would close 1 row(s): "), rehearsal)
+        lines = self.backfill()
+        self.assertTrue(lines[-1].startswith("closed 1 row(s)"), lines)
+        self.assertFalse(any(plain in row.get(change_review.ITEM, "") for row in change_review.pending(self.listing)))
 
     def test_the_unit_line_fills_the_entry_row_and_adds_no_second_row(self) -> None:
         _, merged = self.recorded_merge("Work with a unit line")
