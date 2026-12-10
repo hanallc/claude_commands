@@ -114,6 +114,7 @@ The next watcher pass reads the receipt and marks the move complete.
 Open **Queued profile moves** to see pending requests and terminal refusals after a restart.
 The row shows the reason when a move remains pending.
 Select **Cancel move** before the controller accepts the request.
+Cancellation clears the pending reason.
 Run `accounts.py next list` to find the keys for set-aside profile rows.
 Use `accounts.py next remove profile-moves <key>` to remove one of these rows.
 If the move or schedule result is unavailable, select **Save** to check the same request before you change the timing.

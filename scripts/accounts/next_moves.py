@@ -760,7 +760,7 @@ def cancel_profile_next_move(registry: Path, request_id: str, *, registry_host: 
         if saved is not None:
             if profile_move_admitted(saved):
                 raise NextMoveError("The queued move has started.")
-            update_profile_next_move(saved, replace(saved, outcome="cancelled"))
+            update_profile_next_move(saved, replace(saved, outcome="cancelled", reason=""))
 
 
 @contextmanager

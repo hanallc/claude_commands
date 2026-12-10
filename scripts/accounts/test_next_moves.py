@@ -438,6 +438,19 @@ class NextMovesTests(unittest.TestCase):
             self.assertEqual(self.run_profile_queue(NOW), ["unit: ran profile move to codex2"])
         self.assertEqual(next_moves.read_profile_next_moves(include_finished=True), (replace(entry, outcome="completed"),))
 
+    def test_profile_cancel_clears_the_pending_reason(self) -> None:
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+        with next_moves.next_moves_lock():
+            next_moves.update_profile_next_move(entry, replace(entry, reason="Fixture quota error."))
+
+        next_moves.cancel_profile_next_move(entry.registry, entry.controller_request)
+
+        self.assertEqual(next_moves.read_profile_next_moves(include_finished=True),
+                         (replace(entry, outcome="cancelled"),))
+        with self.assertRaisesRegex(next_moves.NextMoveError, "^The queued move was cancelled[.]$"):
+            next_moves.add_profile_next_move(entry)
+
     def test_profile_queue_retries_only_a_typed_stale_preview(self) -> None:
         from types import SimpleNamespace
 
