@@ -699,7 +699,8 @@ def render_rebuilds() -> bytes:
     completed = need.read_completed_needs(damaged)
     rebuilds = rebuild_list(rebuild_row.read(config), rebuild_row.read_recorded_changes(config), staff.snapshot(),
                             completed, damaged)
-    return change_page.document(REBUILD_STYLE + '<h1 class="page-title">Rebuilds needed</h1>' + rebuilds, "Rebuilds needed")
+    return page_frame.complete_detail(change_page.document(
+        REBUILD_STYLE + '<h1 class="page-title">Rebuilds needed</h1>' + rebuilds, "Rebuilds needed"))
 
 
 def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
@@ -738,7 +739,7 @@ def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
                + '<p hidden data-empty></p><div class="navigation"><button type="button" data-next hidden>Skip for now</button></div>'
                + '<noscript>Enable JavaScript to review items and use Skip for now.</noscript></div>'
                + '<script>const initial=' + json.dumps(browser.initial).replace('<', '\\u003c') + ';' + SCRIPT + '</script>')
-    return page_frame.rendered(change_page.document(content, change_page.TITLES[kind]), started, read_at)
+    return page_frame.complete_detail(page_frame.rendered(change_page.document(content, change_page.TITLES[kind]), started, read_at))
 
 
 PAGE_STYLE = """<style>[hidden]{display:none!important}
@@ -1154,7 +1155,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
     return change_page.MessageDelivery(page, page.rows[0], (recipient,), message, attempt, (question.owner,)), answer
 
 
-SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
           + page_frame.HELD_SEND_SCRIPT) + r'''
 let content=document.querySelector('[data-review-content]');
 const motion=createCardMotion(()=>content);
@@ -1183,7 +1184,7 @@ function bindReceivers(row,form){
 async function refreshReceivers(row,form){
  const response=await fetch(location.href,{cache:'no-store'});
  if(!response.ok) return;
- const page=new DOMParser().parseFromString(await response.text(),'text/html');
+ const page=new DOMParser().parseFromString(await readCompleteDetail(response),'text/html');
  const fresh=page.querySelector('section[data-key="'+CSS.escape(row.dataset.key)+'"]');
  const freshForm=fresh?.querySelector('form');
  if(!freshForm || !form.isConnected) return;
@@ -1395,7 +1396,7 @@ async function refreshPage(supersede=false,current=()=>true,pauseForTyping=()=>{
  try{
   const response=await fetch(location.href,{cache:'no-store'});
   if(!response.ok) throw new Error('HTTP '+response.status);
-  const markup=await response.text();
+  const markup=await readCompleteDetail(response,'The page has no review list.');
   const pause=pauseForTyping();
   if(pause) await pause;
   if(!current()) return;

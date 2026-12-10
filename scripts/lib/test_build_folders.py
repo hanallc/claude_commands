@@ -249,6 +249,32 @@ class FolderFormTests(unittest.TestCase):
                 with self.subTest(path=str(path)):
                     self.assertEqual(folder_publication.paths_are_live_test_runs((path,)), expected)
 
+    def test_affected_gate_can_publish_modules_only_in_its_own_suite(self) -> None:
+        _ = write_config_fixture(self.config)
+        write_private_build_roots(self.config, self.root, "natedev")
+        live = self.root / "build"
+        parent = live / folders.TEST_RUNS_NAME / "claude" / "verify" / "2"
+        outer_run = parent / "r-affected"
+        outer_run.mkdir(parents=True)
+        suite = folders.GateSuiteFolder("t-", folders.ExplicitBuildParent(parent))
+        with (folders.keep_host_folder_settings(), mock.patch.dict(os.environ),
+              folders.mark_test_run_folder(outer_run), conf_fixture.host_account_home(self.root),
+              mock.patch.object(folder_publication, "live_build_root", return_value=live),
+              mock.patch.object(folder_publication, "private_publication_tree",
+                                side_effect={outer_run: outer_run}.get)):
+            _ = os.environ.pop("CONF_DIR")
+            with folders.temporary_build_folder(suite) as suite_path:
+                module = folders.BuildFolderSpec(kind="tool", parent=suite_path, purpose="m0001", suffix_length=0)
+                with folders.temporary_build_folder(module) as module_path:
+                    self.assertTrue(module_path.is_dir())
+                    for fixture_path in (outer_run / "m0001", parent / "t-other" / "m0001", module_path / "fixture"):
+                        with self.subTest(fixture_path=fixture_path), self.assertRaises(folders.LiveBuildRootInTest):
+                            _ = folder_publication.publication_state((live,), paths=(fixture_path,))
+                self.assertFalse(module_path.exists())
+            self.assertFalse(suite_path.exists())
+            with self.assertRaises(folders.LiveBuildRootInTest):
+                _ = folder_publication.publication_state((live,), paths=(module_path,))
+
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -642,6 +668,34 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             with folders.hold_publication_names((folders.PublicationName(outer, outer / "repo"),)):
                 self.assertTrue(outer.is_dir())
 
+    def test_prune_roots_drops_only_a_missing_root_with_no_held_name(self) -> None:
+        # List 2635: a dry run writes nothing. A present root and a missing root with a held name stay.
+        present, gone, held = (self.root / name for name in ("present", "gone", "held"))
+        ours = {str(present), str(gone), str(held)}
+        for root in (present, gone, held):
+            root.mkdir()
+        with folders.independent_publications():
+            for root in (present, gone, held):
+                with folders.hold_publication_names((folders.PublicationName(root, root / "repo"),)):
+                    pass
+            state = folder_publication.publication_state((present,))
+            record = state / "roots.json"
+            gone.rmdir()
+            with folders.hold_publication_names((folders.PublicationName(held, held / "repo"),)):
+                held.rmdir()
+                before = record.read_bytes()
+                verdicts = folder_publication.prune_missing_roots(state, apply=False)
+                self.assertEqual(record.read_bytes(), before)
+                self.assertEqual({verdict.root: (verdict.dropped, verdict.reason)
+                                  for verdict in verdicts if verdict.root in ours}, {
+                    str(present): (False, "present"),
+                    str(gone): (True, "missing; no held name"),
+                    str(held): (False, "missing; a name under it is held")})
+                _ = folder_publication.prune_missing_roots(state, apply=True)
+                self.assertEqual(ours & set(_recorded_identities(record)), {str(present), str(held)})
+            _ = folder_publication.prune_missing_roots(state, apply=True)
+            self.assertEqual(ours & set(_recorded_identities(record)), {str(present)})
+
     def test_publication_root_change_preserves_the_prior_namespace(self) -> None:
         root = self.root / "output"
         root.mkdir()
@@ -701,7 +755,7 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
         with (mock.patch.dict(os.environ, {"SCRATCH_ROOT": str(root)}),
               folders.independent_publications(), folders.hold_path_changes((checkout,)) as hold,
               folders.pin_publication_checkout(checkout) as pin, ExitStack() as descriptors):
-            lock, = hold.descriptors
+            _root_lock, lock = hold.descriptors
             opened_path = cast(Callable[[int, Path], Path], getattr(folders, "_open_directory_path"))
             unlocked = os.open(opened_path(lock, checkout), os.O_RDWR)
             _ = descriptors.callback(os.close, unlocked)
@@ -717,7 +771,7 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
         with (mock.patch.dict(os.environ, {"SCRATCH_ROOT": str(root)}),
               folders.independent_publications(), ExitStack() as descriptors):
             with folders.hold_path_changes((checkout,)) as hold:
-                lock, = hold.descriptors
+                _root_lock, lock = hold.descriptors
                 released = os.dup(lock)
                 _ = descriptors.callback(os.close, released)
                 fcntl.flock(released, fcntl.LOCK_UN)
@@ -1818,11 +1872,20 @@ for path in (original, staged, original.parent, staged / "child"):
             _ = (protected / "hidden" / "1.keep").write_text("protected\n")
         (root / "source-link").symlink_to(hanadocs)
         (copy.path.parent.parent / "unit-link").symlink_to(hanadocs)
-        (copy.path.parent / "2").symlink_to(hanadocs)
+        copy_link = copy.path.with_name("2")
+        copy_link.symlink_to(hanadocs)
         _ = (copy.path.parent / "2.keep").write_text("copy link\n")
         (copy.path.parent / "3").mkdir()
         (copy.path.parent / "3.keep").symlink_to(hanadocs / "hidden" / "1.keep")
         original_stat, original_open = os.stat, os.open
+        unit_directory = copy_link.parent.stat()
+
+        def is_copy_link(path: int | str | Path, dir_fd: int | None) -> bool:
+            if isinstance(path, int):
+                return False
+            checked = Path(path)
+            return checked == copy_link or (checked.parts == (copy_link.name,) and dir_fd is not None
+                                            and os.path.samestat(os.fstat(dir_fd), unit_directory))
 
         def verify_path(path: int | str | Path) -> None:
             if isinstance(path, int):
@@ -1834,13 +1897,13 @@ for path in (original, staged, original.parent, staged / "child"):
         def guarded_stat(path: int | str | Path, *, dir_fd: int | None = None,
                          follow_symlinks: bool = True) -> os.stat_result:
             verify_path(path)
-            if path == "2":
+            if is_copy_link(path, dir_fd):
                 self.assertFalse(follow_symlinks)
             return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
         def guarded_open(path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
             verify_path(path)
-            self.assertNotEqual(path, "2")
+            self.assertFalse(is_copy_link(path, dir_fd))
             return original_open(path, flags, mode, dir_fd=dir_fd)
 
         with (mock.patch.object(os, "stat", side_effect=guarded_stat),
@@ -2933,12 +2996,15 @@ with mock.patch.object(folder_publication.pwd, "getpwuid", return_value=SimpleNa
         state = host_home / ".local/state/build-publication"
         with (conf_fixture.host_account_home(host_home),
               folders.host_publications(), folders.hold_publication_names(names, borrow=False) as hold):
-            lock, = state.glob("*/prefixes/*.lock")
-            self.assertTrue(any(os.path.samestat(lock.stat(), os.fstat(fd)) for fd in hold.descriptors))
+            locks = set(state.glob("*/prefixes/*.lock"))
+            self.assertEqual(len(locks), 2, "one root lock and one name lock")
+            for lock in locks:
+                self.assertTrue(any(os.path.samestat(lock.stat(), os.fstat(fd)) for fd in hold.descriptors))
             with (mock.patch.dict(os.environ, environment), self.assertRaises(folders.PublicationNameHeld),
                   folders.hold_publication_names(names, borrow=False)):
                 self.fail("the gate acquired a second lock for the same name")
-        self.assertEqual(list(state.glob("*/prefixes/*.lock")), [lock])
+        # The release removes the lock file that no process holds.
+        self.assertEqual(list(state.glob("*/prefixes/*.lock")), [])
 
     def test_standalone_gate_respects_a_configured_root_on_disk(self) -> None:
         from scripts.test_times import module_run
