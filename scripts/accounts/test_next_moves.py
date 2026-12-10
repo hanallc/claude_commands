@@ -242,13 +242,43 @@ class NextMovesTests(unittest.TestCase):
         refused = replace(entry, id="refused-profile")
         next_moves.add_profile_next_move(refused)
         with patch.object(accounts, "_run_queued_profile_move",
-                          return_value=CompletedProcess([], 3, "", "No account capacity.")) as controller:
-            self.assertEqual(self.run_profile_queue(NOW), ["unit: No account capacity."])
+                          return_value=CompletedProcess([], 3, "", "The registry is no longer configured.")) as controller:
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: The registry is no longer configured."])
             self.assertEqual(self.run_profile_queue(NOW), [])
             controller.assert_called_once_with(refused)
         records = next_moves.read_profile_next_moves(include_finished=True)
         self.assertEqual(records, (replace(entry, outcome="cancelled"),
-                                   replace(refused, outcome="refused", reason="No account capacity.")))
+                                   replace(refused, outcome="refused", reason="The registry is no longer configured.")))
+
+    def test_due_profile_move_retries_when_capacity_or_a_staff_slot_is_unavailable(self) -> None:
+        from scripts.lib import models_registry
+        from scripts.production import staff
+
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+        ready = accounts.PickReason(entry.target.account, accounts.NoWindow(), accounts.NoWindow(), "ready", True)
+        settings = models_registry.LaunchSettings("codex", "sol", "high", "")
+        snapshot = models_registry.ReadOnlyProfileSnapshot(entry.registry, "", (), frozen_catalog=True)
+
+        def run_local(request: next_moves.ProfileNextMove) -> CompletedProcess[str]:
+            command = ["run-queued-profile", request.id]
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                status = accounts.main(command)
+            return CompletedProcess(command, status, output.getvalue(), errors.getvalue())
+
+        with (patch.object(moves, "is_profile_pilot_registry", return_value=True),
+              patch.object(next_moves, "profile_registry_host", return_value=entry.registry_host),
+              patch.object(models_registry, "preview_snapshot", return_value=snapshot),
+              patch.object(models_registry, "requested_model", return_value=settings),
+              patch.object(accounts, "_profile_reset_usage_ready", return_value=True),
+              patch.object(accounts, "_run_queued_profile_move", side_effect=run_local),
+              patch.object(accounts, "profile_account_capacity", side_effect=[
+                  accounts.ProfileAccountCapacity("", ()), accounts.ProfileAccountCapacity(ready.label, (ready,))]),
+              patch.object(accounts, "preview_move", side_effect=staff.StaffSlotBusy("Fixture row is busy."))):
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: codex2: no capacity for sol"])
+            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: Fixture row is busy."])
+            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
 
     def test_remote_profile_edits_go_to_the_queue_host(self) -> None:
         entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), registry_host="registry-fixture")

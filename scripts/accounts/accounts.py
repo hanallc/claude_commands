@@ -2184,7 +2184,8 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
                 return False
         capacity = profile_account_capacity(settings.kind, settings.model, known, datetime.now(timezone.utc))
         if not any(choice.label == entry.target.account for choice in capacity.choices):
-            raise ValueError(f"{entry.target.account}: no capacity for {settings.model}")
+            print(f"{entry.target.account}: no capacity for {settings.model}", file=sys.stderr)
+            return False
         preview = preview_move(entry.scope, entry.target, request, pilot=True)
         if not preview["eligible"] or preview["profile"]["family"] != entry.family:
             raise ValueError(preview["reason"] or "The queued profile is unavailable.")
@@ -10240,6 +10241,9 @@ def _run_one_queued_profile(argv: list[str]) -> int:
             print(result.stderr, end="", file=sys.stderr)
             return result.returncode
         return 0 if _apply_queued_profile_move(entry) else 1
+    except staff.StaffSlotBusy as error:
+        print(str(error), file=sys.stderr)
+        return 1
     except (ValueError, staff.StaffRefused) as error:
         print(str(error), file=sys.stderr)
         if entry is not None and not entry.started and moves.profile_submission_for_request(entry.controller_request) is None:
