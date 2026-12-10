@@ -699,6 +699,9 @@ If the result is missing or names another attempt, the controller treats the box
 
 The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and spending totals.
 `cost-ledger-history.sqlite` stores ended bookings by booking ID and the account evidence for each ledger epoch.
+`CostLedger.migrate_gate_start_copy` reads a legacy ledger and its pricing inputs from a source folder.
+It publishes both files together in a new scratch folder after it checks that the source revision still matches.
+It keeps the original booking facts and uses the saved pricing inputs to calculate the spending totals.
 Admission uses the saved closed charges while the input revision and accounting day match.
 It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
 The worker prepares spending before it acquires `cost-ledger.lock` and checks the revision before it replaces the record.

@@ -3955,7 +3955,7 @@ class CostLedger:
                               new_file_mode=0o600)
             if book.gate_start_inputs(settings_path) != prepared.inputs:
                 raise SpendingInputsChanged('Cost files changed during the spending check')
-            staging.rename(target)
+            _ = staging.rename(target)
             sync_folder(target.parent)
 
     def stage_gate_start(self, staging: Path, settings_path: Path, now: int) -> None:
