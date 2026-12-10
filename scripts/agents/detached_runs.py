@@ -1596,12 +1596,16 @@ _RUN_LOCKS = ("{}.completion.lock", ".{}.delivery.lock", ".{}.transport.lock", "
 
 
 def prune_finished(runs: Path) -> list[str]:
-    """Delete finished runs that no reader needs. Keep Python test logs until the run folder is removed."""
+    """Delete finished runs that no reader needs. Keep test and build logs in the run folder."""
     if not runs.is_dir():
         return []
     with (runs / ".start.lock").open("a") as admission:
         fcntl.flock(admission, fcntl.LOCK_EX)
         return _prune_finished_locked(runs)
+
+
+def _keeps_finished_log(record: Mapping[str, object]) -> bool:
+    return record.get("kind") == DetachedRunKind.PYTHON_TESTS or "item" in record
 
 
 def _keeps_finished_result(record: Mapping[str, object], *, owner_gone: bool) -> bool:
@@ -1791,7 +1795,7 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                         print(f"detached_runs: kept {path}: could not copy hold stop confirmations: {error}",
                               file=sys.stderr)
                         continue
-            if current.get("kind") != DetachedRunKind.PYTHON_TESTS:
+            if not _keeps_finished_log(current):
                 path.with_suffix(".log").unlink(missing_ok=True)
             # Remove the record before cleanup of the locks so each holder can detect pruning.
             for name in _RUN_FILES:

@@ -53,7 +53,10 @@ Codex review prompts also include section 3's command block.
    (pass or fail, exit code, log path, last lines) arrives as your next
    message, also after an account move or a stop. Never poll, sleep, call
    `wait`, loop on a status file, or post a waiting status.
-   The run's record and log stay until your pass ends; then they are deleted.
+   Pass close removes the finished run record.
+   It keeps the log at its original path if the record has kind `python-tests` or contains an `item`.
+   Removing the run folder also removes these logs.
+   Pass close removes other finished run logs.
    Status 77 means cancelled because the tree changed: resubmit after your
    edits are done; it is not a test failure.
    Cancel your run in the same turn if a later edit or result makes it obsolete.

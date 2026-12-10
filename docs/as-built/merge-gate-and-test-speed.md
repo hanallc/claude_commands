@@ -557,8 +557,10 @@ During an account move, Claude's shell cleanup sends SIGTERM to the background p
 A detached gate runs in a separate process session and continues after the move.
 The supervisor uses the caller's staff ID to send the result message to the current session.
 The log is beside the run record in `<run folder>/detached_runs/`.
-The next start in that folder deletes each delivered run's record and log.
-When the result arrives, copy the log to keep it as evidence.
+Pruning removes finished run records.
+It keeps a log at its original path if the record has kind `python-tests` or contains an `item`.
+Removing the run folder also removes these logs.
+Pruning removes other finished run logs.
 
 A Claude session uses this form: a unit director, a showrunner or a worker.
 Set `RUN_FOLDER` to the unit director's `SESSION_DIR` or the showrunner's `STATE_DIR`.

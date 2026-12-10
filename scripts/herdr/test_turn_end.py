@@ -576,7 +576,8 @@ class TurnEndTests(unittest.TestCase):
                     runs = self.case.run_dir / detached_runs.DETACHED_RUNS_DIR
                     runs.mkdir(exist_ok=True)
                     for run_id, owner, owner_id in (
-                            ("own", name, str(row.id)), ("tests", name, str(row.id)), ("director", "director", "")):
+                            ("own", name, str(row.id)), ("tests", name, str(row.id)),
+                            ("gate", name, str(row.id)), ("director", "director", "")):
                         log = runs / f"{run_id}.log"
                         record: detached_runs.RunRecord = {
                             "run_id": run_id, "worker": owner, "staff_id": owner_id, "status": "finished",
@@ -586,9 +587,14 @@ class TurnEndTests(unittest.TestCase):
                         }
                         if run_id == "tests":
                             record["kind"] = "python-tests"
+                        elif run_id == "gate":
+                            record["kind"] = "detect"
+                            record["command"] = ["copies.py", "run", "--repo", ".", "--commit", "HEAD", "--",
+                                                 "./scripts/lib/py", "scripts/production/gate.py", "--tests-only"]
+                            record["item"] = {"item": "L2670", "source": "SUBMITTED"}
                         record["finished_at"] = datetime.now().astimezone().isoformat(timespec="microseconds")
                         atomic_file.write_text_atomic(log.with_suffix(".json"), json.dumps(record))
-                        atomic_file.write_text_atomic(log, "output")
+                        atomic_file.write_text_atomic(log, f"{run_id} output")
                     self.case.agent.complete(pane)
                 active = progress_history.active_dispatch(row.id, self.case.run_dir)
                 self.assertIsInstance(active, progress_history.ActiveDispatch)
@@ -684,11 +690,12 @@ class TurnEndTests(unittest.TestCase):
                     self.assertEqual([line for line in messages[0].splitlines()
                                       if line.startswith("kept for a manual removal list:")],
                                      [f"kept for a manual removal list: {own_folder} (scratch, task {task} ended)"])
-                    # The worker keeps only its test log. The director keeps its newest run.
+                    # Pruning keeps the worker's test and gate logs and the director's newest run.
                     runs = self.case.run_dir / detached_runs.DETACHED_RUNS_DIR
                     self.assertEqual(sorted(path.name for path in runs.iterdir() if not path.name.startswith(".")),
-                                     ["director.json", "director.log", "tests.log"])
-                    self.assertEqual((runs / "tests.log").read_text(), "output")
+                                     ["director.json", "director.log", "gate.log", "tests.log"])
+                    self.assertEqual((runs / "gate.log").read_text(), "gate output")
+                    self.assertEqual((runs / "tests.log").read_text(), "tests output")
                 self.assertEqual(staff.by_id(row.id), row)
                 log = self.case.fixture.root / "state/herdr/turn-end-ignored.jsonl"
                 entry = cast(dict[str, object], json.loads(log.read_text().splitlines()[-1]))

@@ -1275,7 +1275,8 @@ If the supervisor dies, the next start, worker restore, or explicit `detached_ru
 The result reports no exit status unless the command or the supervisor saved one. `verify.sh` saves its own status at exit.
 The run folder's `detached_runs` directory holds the record, the log, and the exit code.
 Pruning removes finished run records.
-It keeps `python-tests` run logs at their original paths until the run folder is removed.
+It keeps logs at their original paths if the records have kind `python-tests` or contain an `item`.
+Removing the run folder also removes these logs.
 It removes the logs of other runs.
 After the command ends, the supervisor starts a new Python process to deliver the result from the current code tree.
 The supervisor waits for delivery before it marks the run finished.
