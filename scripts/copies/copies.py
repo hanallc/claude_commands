@@ -4452,7 +4452,7 @@ def absolute_gate_outputs(environment: Mapping[str, str]) -> tuple[Path, ...]:
 
 def take_prepared_gate_handoff() -> bool:
     """Consume the pipe token passed to the prepared gate."""
-    # The pipe skips placement. Only the queue can confirm an AWS assignment.
+    # The pipe binds the checkout handoff to the child. The gate checks placement separately.
     try:
         reader = int(os.environ.pop(PREPARED_GATE_FD, "0"))
         if reader < 3 or not stat.S_ISFIFO(os.fstat(reader).st_mode):

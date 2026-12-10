@@ -26,7 +26,10 @@ from scripts.build_queue import admission_client as client, admission_protocol a
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.release_waiter import LocalReleaseEvents
-from scripts.build_queue.admission_test_support import AdmissionFixture
+from scripts.build_queue.placement_test_support import (
+    PlacementFixture, local_candidate, mac_linux_and_natedev_request,
+)
+from scripts.build_queue.queue_fixture import write_process
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import affected_modules, checkpoint_gate, gate
 from scripts.lint.memory_test_support import write_config_fixture
@@ -1156,6 +1159,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
         with (mock.patch.dict(os.environ, {**self.environment, "BUILDLOG_UNIT": "natemerge", "TMPDIR": str(self.root),
                                           "BUILDLOG_PREPARED_COPY": str(self.checkout)}),
               mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+              mock.patch.object(gate, "checked_gate_target", return_value="natedev"),
               mock.patch.object(client, "admit", wraps=client.admit) as admit,
               mock.patch.object(gate, "start_gate_job", side_effect=start_module),
               mock.patch.object(gate, "finish_gate_job", side_effect=finish_module),
@@ -1171,42 +1175,63 @@ class MergeGateSuitesTests(GateSuitesFixture):
         self.assert_gate_released()
 
     @gate_suites("lib")
-    def test_named_modules_use_the_parent_reservation_in_a_custom_state_folder(self) -> None:
+    def test_named_modules_require_the_live_parent_placement(self) -> None:
         self.supply_jobserver(b"A")
         preamble = """
-from unittest.mock import patch
-from scripts.build_queue import admission_client
-from scripts.copies import copies
-patch.object(copies, "take_prepared_gate_handoff", return_value=True).start()
-patch.object(admission_client, "admit", side_effect=AssertionError("child requested admission")).start()
-patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requested a CPU slot")).start()
+from scripts.build_queue import admission_records
+from scripts.build_queue.queue_fixture import write_process
+
+start = admission_records.process_start_time(os.getpid())
+assert start is not None
+write_process(Path(os.environ["BUILDLOG_PROC"]), os.getpid(), parent=os.getppid(), start=start)
 """
-        with AdmissionFixture(state_dir=self.root / "custom-state") as admission, admission.serving():
-            environment = {**self.environment, "ADMISSION_SOCKET": str(admission.socket_path), "TMPDIR": str(self.root)}
-            self.assertNotEqual(admission.state_dir, Path(environment["BUILDLOG_DIR"]) / "admission")
-            with (mock.patch.dict(os.environ, environment),
-                  contextlib.redirect_stdout(io.StringIO()),
-                  gate.gate_reservation(self.checkout, self.root, gate.BuildHoldWait()) as parent,
-                  gate.shared_cpu_pool() as pool):
+        with PlacementFixture() as admission:
+            self.assertNotEqual(admission.state_dir, Path(self.environment["BUILDLOG_DIR"]) / "admission")
+            request = mac_linux_and_natedev_request(admission)
+            pid = os.getpid()
+            start = admission_records.process_start_time(pid)
+            assert start is not None
+            write_process(admission.proc.path, pid, start=start)
+            owner = placement.SubmittingOwner(admission.server.host, pid, start)
+            request = replace(request, owner=owner, run=wire.RunIdentity(pid, start),
+                              constraints=replace(request.constraints, candidates=(local_candidate(admission),)))
+            granted, = admission.connect(request).replies()
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+            environment = {**self.environment, "ADMISSION_SOCKET": str(admission.socket_path),
+                           "BUILDLOG_PROC": str(admission.proc.path), "TMPDIR": str(self.root)}
+            command = [*self.gate_command(preamble=preamble), "--affected", "--repo", str(self.checkout),
+                       "--module", "lib/test_second.py"]
+
+            def run(child: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(command, cwd=self.root, env=child, capture_output=True, text=True,
+                                      check=False, timeout=TEST_HANG_GUARD_SECS)
+
+            with (admission.serving(), mock.patch.dict(os.environ, environment),
+                  contextlib.redirect_stdout(io.StringIO()), gate.shared_cpu_pool() as pool):
                 assert isinstance(pool, gate.SharedCPUPool)
                 self.assertIsInstance(pool.try_acquire(), gate.SharedCPUSlot)
-                self.assertEqual(self.jobserver_tokens(), b"")
-                reservations = admission.caller_reservations()
-                self.assertEqual(len(reservations), 1)
-                child = parent.child_environment(os.environ)
-                child["BUILDLOG_PREPARED_COPY"] = str(self.checkout)
+                parent = gate.LocalGateAssignment(granted.grant, owner, self.root / "placement.cgroup")
+                child = dict(environment)
+                parent.mark_children(child)
                 for key, value in (("BUILDLOG_JOBSERVER_FIFO", str(self.root / "other-pool")),
                                    ("ADMISSION_SOCKET", str(admission.socket_dir / "other.sock"))):
                     with self.subTest(shared_resource_override=key):
-                        result = subprocess.run(
-                            [*self.gate_command(preamble=preamble), "--affected", "--repo", str(self.checkout),
-                             "--module", "lib/test_second.py"],
-                            cwd=self.root, env={**child, key: value}, capture_output=True, text=True,
-                            check=False, timeout=TEST_HANG_GUARD_SECS)
+                        result = run({**child, key: value})
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(admission.caller_reservations(), reservations)
+                self.assertEqual(list(admission.caller_reservations()), [request.episode])
                 self.assertEqual(self.jobserver_tokens(), b"")
-                parent.status = 0
+
+                admission.release(granted.grant)
+                stale = run(child)
+                self.assertEqual(stale.returncode, 1, stale.stdout + stale.stderr)
+                self.assertIn("The parent gate reservation is stale or unavailable", stale.stderr)
+
+                admission.allow_next_start()
+                with gate.gate_reservation(self.checkout, self.root, gate.BuildHoldWait()) as unplaced:
+                    refused = run(unplaced.child_environment(environment))
+                    self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                    self.assertIn("The parent reservation has no current queue placement", refused.stderr)
+                    unplaced.status = 0
             self.assertTrue(admission.callers_released())
         self.assertEqual(self.jobserver_tokens(), b"A")
         starts = [(event["suite"], event["module"]) for event in self.module_events() if event["event"] == "start"]

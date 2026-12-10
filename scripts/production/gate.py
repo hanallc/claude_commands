@@ -114,7 +114,6 @@ from scripts.production.affected_modules import (  # noqa: E402
 from scripts.lib.release_waiter import local_release_waiter  # noqa: E402
 from scripts.buildlog import store  # noqa: E402
 from scripts.buildlog.store import host_name  # noqa: E402
-from scripts.lib.python_startup import runtime_test_proof
 from scripts.lib.python_startup.sitecustomize import GATE_PARENT_SOURCE_FD
 from scripts.lib.testing_folders import PreparedTestRunsParent, private_roots, test_run_folder
 from scripts.lib.user_zone import user_zone  # noqa: E402
@@ -2336,9 +2335,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     rerun_failed_modules = shared or isinstance(selected, (SelectedModules, NamedModules)) or machine.rerun_failed_modules
     named = isinstance(selected, NamedModules)
     placed = isinstance(local_grant, LocalGateAssignment)
-    under_parent = (isinstance(machine, ParentGateAssignment)
-                    or (shared and named and not placed
-                        and isinstance(outer_reservation(match_cpu_pool=True), OuterReservation)))
+    under_parent = isinstance(machine, ParentGateAssignment)
     needs_shared_slots = shared and not under_parent
     if under_parent:
         max_running_jobs = 1
@@ -2569,6 +2566,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         initial_hold_seconds = hold.seconds if hold is not None else 0.0
         environment = {**os.environ, "TMPDIR": str(temporary), "BUILDLOG_CALLER": mode.value}
         if placed:
+            for name in ("BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR"):
+                _ = environment.pop(name, None)
             local_grant.mark_children(environment)
         elif reservation is not None:
             environment = reservation.child_environment(environment)
@@ -4695,9 +4694,8 @@ def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> 
     if not isinstance(target, NoGateAssignment):
         yield target
         return
-    if args.prepared_copy:
-        yield "natedev"
-        return
+    if args.tests_only or args.affected or args.types_only:
+        raise GateAssignmentRefused("The gate has no queue placement")
     targets = first_step.gate_targets(args.command, source)
     if not targets.names:
         yield "natedev"
@@ -4735,7 +4733,7 @@ def checked_gate_target(args: GateArguments) -> GateTarget:
     A mode that cannot route takes only a natedev assignment.
     Keep the local grant through the handoff and the suite run.
     """
-    source = Path(args.repo).expanduser().resolve() if args.affected or args.tests_only else None
+    source = Path(args.repo).expanduser().resolve() if args.affected or args.tests_only or args.types_only else None
     placed = current_gate_placement(SuiteMode.TARGETED if args.affected else SuiteMode.GATE, args.gate_job, source=source)
     target = placement_target(placed)
     flag = gate_natedev_only_flag(args.command)
@@ -5369,12 +5367,13 @@ def check_prepared_gate_source(arguments: Sequence[str], parser: argparse.Argume
         parser.error(str(error))
 
 
-def submit_committed_gate(repo: Path, arguments: Sequence[str]) -> int:
+def submit_committed_gate(repo: Path, arguments: Sequence[str], modules: Sequence[str]) -> int:
     """Submit the current commit through the same handoff as copies run."""
     from scripts.build_queue import first_step
 
     if checked_git(repo, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"):
         raise GateRefused("Commit your changes first. The build queue runs a commit.")
+    check_named_modules(repo, modules)
     commit = checked_git(repo, "rev-parse", "--verify", "HEAD")
     command = ["./scripts/lib/py", copies.GATE_SCRIPT]
     remaining = iter(arguments)
@@ -5398,19 +5397,6 @@ def submit_committed_gate(repo: Path, arguments: Sequence[str]) -> int:
         except (copies.CopyError, first_step.FirstStepRefused) as error:
             print(f"REFUSED: {error}", file=sys.stderr, flush=True)
             return error.exit_code
-
-
-def has_gate_parent() -> bool:
-    """Check the gate module proof before reusing a parent's placement."""
-    if sys.platform != "linux" or os.environ.get("BUILDLOG_CALLER") not in (SuiteMode.GATE.value, SuiteMode.TARGETED.value):
-        return False
-    if not isinstance(runtime_test_proof.gate_parent(), runtime_test_proof.UnverifiedGateParent):
-        return True
-    try:
-        scope = runtime_test_proof.process_cgroup(os.getpid())
-    except OSError:
-        return False
-    return not runtime_test_proof.direct_test_unit(scope) and runtime_test_proof.within_test_limit()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -5446,18 +5432,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise GateRefused("Use the prepared checkout as the gate repository.")
         with ExitStack() as scope:
             target: GateTarget = NO_GATE_ASSIGNMENT
-            if test_mode and not args.prepared_copy and "BUILDLOG_PLACEMENT_FILE" not in os.environ:
+            needs_placement = test_mode and "BUILDLOG_PLACEMENT_FILE" not in os.environ
+            if needs_placement and os.environ.get(admission_client.RESERVED_STEP_ENV):
                 parent = outer_reservation(match_cpu_pool=True)
-                if isinstance(parent, OuterReservation):
-                    scope.enter_context(first_step.report_parent_gate_targets(parent))
-                    target = ParentGateAssignment()
-                elif has_gate_parent():
-                    target = ParentGateAssignment()
-                else:
-                    check_named_modules(source, args.modules)
-                    return submit_committed_gate(git_files.locate(source).toplevel, arguments)
+                if not isinstance(parent, OuterReservation):
+                    raise GateAssignmentRefused("The parent gate reservation is stale or unavailable")
+                _ = scope.enter_context(first_step.report_parent_gate_targets(parent))
+                target = ParentGateAssignment()
+            elif needs_placement and not args.prepared_copy:
+                if "GATE_PARENT_PID" in os.environ:
+                    raise GateAssignmentRefused("The gate parent has no queue reservation")
+                return submit_committed_gate(git_files.locate(source).toplevel, arguments, args.modules)
             elif not args.nightly and not args.types_only:
                 target = checked_gate_target(args)
+                if test_mode and isinstance(target, NoGateAssignment):
+                    raise GateAssignmentRefused("The gate has no queue placement")
             if args.types_only:
                 check_target: Callable[[], GateTarget] = (
                     partial(checked_gate_target, args) if isinstance(target, NoGateAssignment) else lambda: target)

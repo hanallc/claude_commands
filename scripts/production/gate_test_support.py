@@ -7,7 +7,7 @@ from scripts.production.change_review_test_support import registered_fixture_ima
 from scripts.lib.checkout_test_support import copy_runtime, copy_test_runner
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.build_queue import admission_records
+from scripts.build_queue import admission_client, admission_records
 
 from scripts.agents import remote
 from scripts.copies import copies
@@ -82,8 +82,10 @@ def install_test_runner(checkout: Path) -> Path:
 
 
 def prepared_gate_main(arguments: Sequence[str]) -> int:
-    """Run a fixture gate with the pipe token that copies.py passes to a prepared gate."""
+    """Run fixture suites on their private runner or supplied queue placement."""
     if not {"--tests-only", "--affected", "--types-only"}.intersection(arguments):
+        return gate.main(arguments)
+    if os.environ.get(admission_client.RESERVED_STEP_ENV) and "BUILDLOG_PLACEMENT_FILE" not in os.environ:
         return gate.main(arguments)
     parsed = gate.parse_gate_arguments(arguments, argparse.ArgumentParser(), repo_default=str(Path.cwd()))
     reader, writer = os.pipe()
@@ -91,8 +93,10 @@ def prepared_gate_main(arguments: Sequence[str]) -> int:
         _ = os.write(writer, f"{os.getpid()}\n".encode("ascii"))
     finally:
         os.close(writer)
-    with mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(Path(parsed.repo).resolve()),
-                                      copies.PREPARED_GATE_FD: str(reader)}):
+    target = (contextlib.nullcontext() if "BUILDLOG_PLACEMENT_FILE" in os.environ
+              else mock.patch.object(gate, "checked_gate_target", return_value="natedev"))
+    with (target, mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(Path(parsed.repo).resolve()),
+                                              copies.PREPARED_GATE_FD: str(reader)})):
         try:
             return gate.main(arguments)
         finally:
