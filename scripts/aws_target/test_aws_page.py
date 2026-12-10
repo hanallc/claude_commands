@@ -1860,6 +1860,7 @@ class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
 
 
 class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the AWS table checks")
     def test_machine_sizes_show_each_step_and_the_full_run_threshold(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         east, west = 'us-east-2', 'us-west-2'
