@@ -256,6 +256,26 @@ command_help() {
     }" "${BASH_SOURCE[0]}"
 }
 
+# List 2602: a producer's permission pins this run; the queue answers once for each verify call.
+# Output: machine, producer and reason, separated by tabs, or nothing.
+read_machine_pin() {
+    [[ -n "${BUILDLOG_MEM_ADMIT_SCRIPT:-}" ]] || return 0
+    "$VERIFY_START_DIR/../lib/py" "$BUILDLOG_MEM_ADMIT_SCRIPT" machine-pin 2>/dev/null || true
+}
+
+# Set the run's machine from the producer's permission, as the removed --mac, --local and --target flags did.
+apply_machine_pin() {
+    if [[ -z ${VERIFY_MACHINE_PIN+set} ]]; then VERIFY_MACHINE_PIN=$(read_machine_pin); fi
+    [[ -n "$VERIFY_MACHINE_PIN" ]] || return 0
+    local machine producer words
+    IFS=$'\t' read -r machine producer words <<< "$VERIFY_MACHINE_PIN"
+    case "$machine" in
+        mac) MAC_ONLY=1 MAC_REASON="producer $producer: $words" ;;
+        natedev) LOCAL_ONLY=1 LOCAL_REASON="producer $producer pinned this run to natedev" ;;
+        *) PINNED_TARGET=$machine ;;
+    esac
+}
+
 # Remove routing flags before constructing command words and records.
 parse_routing_arguments() {
     NO_CACHE=0
@@ -292,12 +312,10 @@ parse_routing_arguments() {
         fi
         case "$1" in
             --gpu-tests) ;;
-            --target)
-                if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* || -n "$PINNED_TARGET" ]]; then
-                    echo 'verify.sh: --target needs one configured target, including natedev.' >&2
-                    exit 2
-                fi
-                PINNED_TARGET=$2
+            --target|--mac|--local)
+                # List 2602 (nate, Dec 9): no caller names a machine; a producer's permission pins the run.
+                printf 'verify.sh: %s refused: You may not ask for a machine; only a producer can authorize a named machine.\n' "$1" >&2
+                exit 2
                 ;;
             --outside-daily-limit)
                 if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
@@ -305,13 +323,6 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 GPU_RUN_FLAGS+=("$1" "$2")
-                ;;
-            --mac)
-                if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
-                    echo 'verify.sh: --mac needs a reason: --mac "<why this command must run on macOS>".' >&2
-                    exit 2
-                fi
-                MAC_ONLY=1 MAC_REASON=$2
                 ;;
             --env)
                 name=${2:-}
@@ -332,20 +343,6 @@ parse_routing_arguments() {
                 fi
                 MAC_FETCH_GIVEN=1 MAC_FETCH=${2%/}
                 ;;
-            --local)
-                if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
-                    echo 'verify.sh: --local needs a reason: --local "<why this command must run on natedev>". Leave it off to run on the Mac.' >&2
-                    exit 2
-                fi
-                # A reservation used as a --local reason never ends.
-                # Use a Mac hold to keep tests off the Mac (user, 2026-10-18).
-                if [[ "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" =~ (^|[^[:alpha:]])(reserve|reserved|reservation|hold|holds|held|blocked|claim|claims|busy|showrunner|ruling)([^[:alpha:]]|$) ]]; then
-                    printf 'verify.sh: --local requires a test that cannot pass on macOS ("%s"). To reserve the Mac, use /build:mac block <why>. Tests skip a held Mac. /build:status shows the hold. The hold ends at its expiry. Omit --local.\n' "$2" >&2
-                    exit 2
-                fi
-                LOCAL_ONLY=1
-                LOCAL_REASON=$2
-                ;;
             *)
                 ARGS+=("$1")
                 shift
@@ -354,12 +351,9 @@ parse_routing_arguments() {
         esac
         shift 2
     done
-    if [[ "$MAC_ONLY" == 1 && "$LOCAL_ONLY" == 1 ]]; then
-        echo 'verify.sh: --mac and --local cannot be used together.' >&2
-        exit 2
-    fi
+    apply_machine_pin
     if [[ "$MAC_ONLY" == 0 && ( ${#MAC_ENV_NAMES[@]} -gt 0 || "$MAC_FETCH_GIVEN" == 1 ) ]]; then
-        echo 'verify.sh: --env and --fetch need --mac "<why>".' >&2
+        echo 'verify.sh: --env and --fetch need a run that a producer pinned to the Mac (admission_client.py allow-machine).' >&2
         exit 2
     fi
     for name in ${MAC_ENV_NAMES[@]+"${MAC_ENV_NAMES[@]}"}; do
@@ -393,16 +387,10 @@ parse_routing_arguments() {
         fi
     fi
     if [[ ${#GPU_RUN_FLAGS[@]} -gt 0 && "$PINNED_TARGET" != hana-gpu ]]; then
-        echo 'verify.sh: --outside-daily-limit needs --target hana-gpu.' >&2
+        echo 'verify.sh: --outside-daily-limit needs a run that a producer pinned to hana-gpu (admission_client.py allow-machine).' >&2
         exit 2
     fi
-    if [[ -n "$PINNED_TARGET" ]]; then
-        if [[ "$LOCAL_ONLY" == 1 || "$MAC_ONLY" == 1 ]]; then
-            echo 'verify.sh: --target cannot combine with --local or --mac.' >&2
-            exit 2
-        fi
-        NO_CACHE=1
-    fi
+    if [[ -n "$PINNED_TARGET" ]]; then NO_CACHE=1; fi
     export BUILDLOG_PINNED_TARGET="$PINNED_TARGET"
 }
 
@@ -3680,7 +3668,7 @@ judge_coverage_tree() {
 }
 
 run_natedev_followup() {
-    local LOCAL_ONLY=1 LOCAL_REASON='the package has Linux-only code'
+    local LOCAL_ONLY=1 LOCAL_REASON='the package has Linux-only code' LOCAL_FACT=linux-only
     local STEP_FORCE_MAC=0 LINT_MEMORY_JUDGMENT=0 natedev_followup=1
     local -x BUILDLOG_LOCAL_REASON="$LOCAL_REASON"
     "$@"
@@ -4028,9 +4016,14 @@ placement_once() {
     if [[ -n "${PINNED_TARGET:-}" ]]; then
         placement_args+=(--target "$PINNED_TARGET")
     elif [[ "${STEP_FORCE_MAC:-0}" != 0 ]]; then
-        placement_args+=(--target mac)
+        # The code needs macOS (a lint repair of macOS cfg code); the queue picks the macOS target (List 2602).
+        placement_args+=(--needs macos)
     fi
-    [[ "${LOCAL_ONLY:-0}" == 0 ]] || placement_args+=(--local-only --local-reason "$LOCAL_REASON")
+    if [[ "${LOCAL_ONLY:-0}" == 1 && -n "${LOCAL_FACT:-}" ]]; then
+        placement_args+=(--needs "$LOCAL_FACT")
+    elif [[ "${LOCAL_ONLY:-0}" == 1 ]]; then
+        placement_args+=(--local-only --local-reason "$LOCAL_REASON")
+    fi
     # The Hana GPU assignment holds capacity for local lint. It does not send the repair to the box.
     if [[ "${STEP_WRITES_TREE:-0}" == 1 && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
         placement_args+=(--writes-tree)
@@ -5846,9 +5839,11 @@ lint_fix_tree_key() {
 # Each machine compiles only its own cfg code, so a clippy failure is cleared
 # only by a pass on the machine that found it.
 invoke_judging_clippy() {
-    local LOCAL_ONLY=${LOCAL_ONLY:-0} LOCAL_REASON=${LOCAL_REASON:-} STEP_FORCE_MAC=${STEP_FORCE_MAC:-0} status=0
+    local LOCAL_ONLY=${LOCAL_ONLY:-0} LOCAL_REASON=${LOCAL_REASON:-} LOCAL_FACT=${LOCAL_FACT:-}
+    local STEP_FORCE_MAC=${STEP_FORCE_MAC:-0} status=0
     case "$LINT_HELD_CLIPPY_TARGET" in
-        natedev) LOCAL_ONLY=1 LOCAL_REASON='clippy failed on natedev before the lint repair' STEP_FORCE_MAC=0 ;;
+        # natedev compiles the Linux cfg code that clippy failed on.
+        natedev) LOCAL_ONLY=1 LOCAL_REASON='clippy failed on natedev before the lint repair' LOCAL_FACT=linux-only STEP_FORCE_MAC=0 ;;
         mac) STEP_FORCE_MAC=1 ;;
     esac
     invoke_clippy "$@" || status=$?

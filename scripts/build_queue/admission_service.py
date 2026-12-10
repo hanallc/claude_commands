@@ -3206,8 +3206,7 @@ class AdmissionServer:
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  scaler_reader: ScalerReader | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
-                 member_row: Callable[[str], staff.StaffRow | None] | None = None,
-                 nightly_caller: Callable[[int], bool] | None = None) -> None:
+                 member_row: Callable[[str], staff.StaffRow | None] | None = None) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -3224,9 +3223,6 @@ class AdmissionServer:
         # List 845: a request that names machines needs a producer session on the peer's process chain.
         self.caller_role: Callable[[int], named_machines.CallerRole] = (caller_role if caller_role is not None
             else lambda pid: named_machines.local_caller_role(pid, proc.path))
-        # List 2602: the nightly service may ask for macOS, because its job is the macOS test run.
-        self.nightly_caller: Callable[[int], bool] = (nightly_caller if nightly_caller is not None
-            else lambda pid: named_machines.in_service(pid, proc=proc.path))
         # List 2602: the staff row that a producer names to hold a machine permission.
         self.member_row: Callable[[str], staff.StaffRow | None] = (member_row if member_row is not None
             else lambda reference: staff.local_snapshot().by_member_reference(reference))
@@ -9901,45 +9897,62 @@ done
             self._publish_replies(self._project_replies(self._full_queue_order(self._ranked_waiters())))
         return [self._placement_status(assignment, check_lifetime=False)]
 
-    def _named_machine_refusal(self, request: wire.Request, connection: Connection | NoConnection) -> str:
-        """Refuse a run that asks for a machine unless the peer's process chain proves a producer session."""
-        if isinstance(connection, NoConnection) or not (machines := named_machines.requested_machines(request)):
-            return ""
-        pid = _peer_pid(connection)
-        # The nightly Mac run needs macOS by its job; the kernel puts its process in the nightly service (List 2602).
-        if (isinstance(request, wire.PlacementRequest) and isinstance(request.route, target_config.MacOnly)
-                and self.nightly_caller(pid)):
-            return ""
-        role = self.caller_role(pid)
-        return named_machines.refusal(machines, role) if isinstance(role, named_machines.NotProducer) else ""
+    def _machine_rule(self, request: wire.Request, connection: Connection | NoConnection) -> wire.Request | wire.Refused:
+        """Only a producer, or a producer's permission, puts a run on one machine (List 2602).
 
-    def _pinned_by_permission(self, request: wire.Request, connection: Connection | NoConnection) -> wire.Request:
-        """Pin a step of the member's permitted run to the producer's machine; the caller passes no flag (List 2602)."""
-        if (not self.machine_permissions or not isinstance(request, wire.PlacementRequest)
-                or isinstance(connection, NoConnection)):
+        A run that asks for a machine is refused unless the peer's process chain proves a producer session,
+        or the caller's run holds a permission for that machine. A permitted run is pinned even when it asks for nothing.
+        """
+        if isinstance(connection, NoConnection) or not isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
+            return request
+        machines = named_machines.requested_machines(request)
+        if not machines and not self.machine_permissions:
             return request
         role = self.caller_role(_peer_pid(connection))
-        if not isinstance(role, named_machines.NotProducer) or not role.member_id:
+        if not isinstance(role, named_machines.NotProducer):
             return request
-        permission = self.machine_permissions.get(role.member_id)
+        permission = self._run_permission(role.member_id, request.run)
+        if permission is None or (machines and machines != (permission.machine,)):
+            return wire.Refused(named_machines.refusal(machines, role)) if machines else request
+        if machines or not isinstance(request, wire.PlacementRequest):
+            return request
+        return replace(request, route=named_machines.permission_route(permission))
+
+    def _run_permission(self, member_id: str, run: wire.RunIdentity | wire.NoRun) -> wire.MachinePermission | None:
+        """The permission of this run; the member's next run takes an unused permission before its end time."""
+        permission = self.machine_permissions.get(member_id) if member_id else None
         if permission is None:
-            return request
+            return None
         if isinstance(permission.run, wire.RunIdentity):
-            if request.run == permission.run:
-                return replace(request, route=named_machines.permission_route(permission))
+            if run == permission.run:
+                return permission
             if not self._run_alive(permission.run):
-                del self.machine_permissions[role.member_id]
+                del self.machine_permissions[member_id]
                 self.persist()
-            return request
-        del self.machine_permissions[role.member_id]
-        if self.clock.now() < permission.until:
-            if isinstance(request.run, wire.RunIdentity):
-                self.machine_permissions[role.member_id] = replace(permission, run=request.run)
-            print(f"memory admission: producer {permission.producer} pinned this run of {permission.member} "
-                  + f"to {permission.machine}: {permission.words}", file=sys.stderr, flush=True)
-            request = replace(request, route=named_machines.permission_route(permission))
+            return None
+        del self.machine_permissions[member_id]
+        if self.clock.now() >= permission.until:
+            self.persist()
+            return None
+        if isinstance(run, wire.RunIdentity):
+            # Later steps of the same run keep the pin; a step outside a run uses the permission one time.
+            self.machine_permissions[member_id] = replace(permission, run=run)
+        print(f"memory admission: producer {permission.producer} pinned this run of {permission.member} "
+              + f"to {permission.machine}: {permission.words}", file=sys.stderr, flush=True)
         self.persist()
-        return request
+        return permission
+
+    def _machine_pin(self, connection: Connection | NoConnection) -> wire.MachinePin:
+        """The machine of the caller's waiting permission; the question takes nothing."""
+        if isinstance(connection, NoConnection) or not self.machine_permissions:
+            return wire.MachinePin("")
+        role = self.caller_role(_peer_pid(connection))
+        permission = (self.machine_permissions.get(role.member_id)
+                      if isinstance(role, named_machines.NotProducer) and role.member_id else None)
+        if (permission is None or isinstance(permission.run, wire.RunIdentity)
+                or self.clock.now() >= permission.until):
+            return wire.MachinePin("")
+        return wire.MachinePin(permission.machine, permission.producer, permission.words)
 
     def _grant_machine_permission(self, request: wire.MachinePermissionRequest,
                                   connection: Connection | NoConnection) -> wire.MachinePermissionGranted | wire.Refused:
@@ -10005,7 +10018,8 @@ done
             return "a machine permission requires the service account"
         if isinstance(request, wire.RunWithdrawRequest):
             return "a run withdraw requires the service account"
-        if isinstance(request, (wire.BuildHistoryRequest, wire.ViewRequest, wire.ExplainRequest, wire.MineRequest)):
+        if isinstance(request, (wire.BuildHistoryRequest, wire.ViewRequest, wire.ExplainRequest, wire.MineRequest,
+                                wire.MachinePinRequest)):
             return ""
         key = (request.episode if isinstance(request, (wire.AdmitRequest, wire.ServiceEstimateRequest, wire.LaunchRequest))
                else request.request_id)
@@ -10197,10 +10211,15 @@ done
     def _handle_request(self, request: wire.Request, connection: Connection | NoConnection
                         ) -> list[wire.Reply]:
         uid = peer_uid(connection)
-        refusal = self._authorize(request, uid) or self._named_machine_refusal(request, connection)
+        refusal = self._authorize(request, uid)
         if refusal:
             return [wire.Refused(refusal)]
-        request = self._pinned_by_permission(request, connection)
+        ruled = self._machine_rule(request, connection)
+        if isinstance(ruled, wire.Refused):
+            return [ruled]
+        request = ruled
+        if isinstance(request, wire.MachinePinRequest):
+            return [self._machine_pin(connection)]
         if isinstance(request, status_wire.PlacementStatusRequest):
             saved = self._saved_assignment(request.episode, request.attempt)
             if isinstance(saved, status_wire.UnknownPlacementStatus):

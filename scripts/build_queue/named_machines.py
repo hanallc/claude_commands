@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.agents import detached_run_record, worker_lifecycle
-from scripts.build_queue import admission_wire as wire, placement
+from scripts.build_queue import admission_wire as wire
 from scripts.build_targets import target_config
 from scripts.lib.session_paths import sessions_directory
 from scripts.message import session_records
@@ -65,8 +65,8 @@ class _ProcessStat:
 def requested_machines(request: wire.Request) -> tuple[str, ...]:
     """The machines the caller chose, or none when the code and the configuration choose (List 2602).
 
-    A pin, a macOS-only route and a local route of the caller's own choice name a machine.
-    A tree write and a local route that the configuration made are the code's choice.
+    A pin and a local route of the caller's own choice name a machine. A step fact (macOS, Linux-only code,
+    this host), a tree write and a local route that the configuration made are the code's choice.
     """
     if isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
         targets = request.identity.gate_targets
@@ -77,9 +77,6 @@ def requested_machines(request: wire.Request) -> tuple[str, ...]:
     route = request.route
     if isinstance(route, target_config.PinnedTarget):
         return (route.target,)
-    if isinstance(route, target_config.MacOnly):
-        selection = request.constraints.selection
-        return (selection.target if isinstance(selection, placement.PinnedHost) else target_config.MAC_TARGET,)
     if isinstance(route, target_config.LocalRequired) and not _local_by_code(request):
         return (LOCAL_MACHINE,)
     return ()
@@ -90,9 +87,11 @@ def _local_by_code(request: wire.PlacementRequest) -> bool:
 
     A false configuration claim gains nothing: the queue reads the other machines again at each pass.
     """
-    if request.local_from_configuration:
+    route = request.route
+    if request.local_from_configuration or (isinstance(route, target_config.LocalRequired)
+                                            and target_config.local_reason_from_facts(route.reason)):
         return True
-    return request.route == target_config.WRITES_TREE and target_config.command_writes_tree(request.constraints.command)
+    return route == target_config.WRITES_TREE and target_config.command_writes_tree(request.constraints.command)
 
 
 def permission_route(permission: wire.MachinePermission) -> target_config.StepRoute:

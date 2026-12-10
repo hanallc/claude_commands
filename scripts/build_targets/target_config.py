@@ -125,18 +125,25 @@ class StepFact(StrEnum):
     """What a step needs, with no machine name; the queue derives the place (List 2602)."""
 
     MACOS = "macos"
+    LINUX_ONLY = "linux-only"
     THIS_HOST = "this-host"
     GPU = "gpu"
     NO_COPY = "no-copy"
 
 
 # The reason each fact gives when it keeps a step on this host.
-STEP_FACT_LOCAL_REASONS = {StepFact.THIS_HOST: "needs this host", StepFact.NO_COPY: "cannot use a copy"}
+STEP_FACT_LOCAL_REASONS = {StepFact.LINUX_ONLY: "the package has Linux-only code", StepFact.THIS_HOST: "needs this host",
+                           StepFact.NO_COPY: "cannot use a copy"}
 
 
 def step_fact_local_reason(facts: frozenset[StepFact]) -> str:
     """The local reason of the facts that keep a step on this host, or empty."""
     return "; ".join(reason for fact, reason in STEP_FACT_LOCAL_REASONS.items() if fact in facts)
+
+
+def local_reason_from_facts(reason: str) -> bool:
+    """True when step facts made this local reason: the code chose the place, not the caller (List 2602)."""
+    return bool(reason) and set(reason.split("; ")) <= set(STEP_FACT_LOCAL_REASONS.values())
 
 
 def macos_target(registry: conf.ConfigRead) -> str:

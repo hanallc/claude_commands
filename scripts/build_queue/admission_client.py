@@ -1757,6 +1757,12 @@ def allow_machine(member: str, machine: str, until: float, words: str) -> wire.M
                       lambda waiting: None, report_refusal=False))
 
 
+def machine_pin() -> wire.MachinePin:
+    """Ask which machine a producer pinned this caller's next run to (List 2602)."""
+    reply = _call(wire.MachinePinRequest(uuid.uuid4().hex), lambda waiting: None, report_refusal=False)
+    return reply if isinstance(reply, wire.MachinePin) else wire.MachinePin("")
+
+
 def permission_end(clock_time: str, now: datetime) -> datetime | None:
     """The next HH:MM in the user's zone after now, or None when the text is not a time."""
     try:
@@ -2782,6 +2788,8 @@ def main(argv: list[str] | None = None) -> int:
     _ = allow_parser.add_argument("machine", help="the machine name")
     _ = allow_parser.add_argument("--until", required=True, help="HH:MM in the user's zone; an unused permission ends then")
     _ = allow_parser.add_argument("words", help="the reason in words")
+    _ = subcommands.add_parser(
+        "machine-pin", help="print the machine a producer pinned this caller's next run to, then the producer and reason")
     args = parser.parse_args(argv, namespace=ClientArguments())
     if args.command in ("check-nested", "place-step"):
         reason = nested_reservation_reason()
@@ -2836,6 +2844,11 @@ def main(argv: list[str] | None = None) -> int:
             return _place_step(args, output)
         if args.command == "reload":
             return _print_reload(args.words)
+        if args.command == "machine-pin":
+            pin = machine_pin()
+            if pin.machine:
+                print(f"{pin.machine}\t{pin.producer}\t{pin.words}")
+            return 0
         if args.command == "allow-machine":
             return _print_machine_permission(args.member, args.machine, args.until,
                                              "" if isinstance(args.words, wire.WordsNotGiven) else args.words)

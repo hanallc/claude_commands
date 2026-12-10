@@ -70,6 +70,8 @@ from scripts.build_queue.admission_wire import (
     MachinePermissionRequest as MachinePermissionRequest,
     MachinePermission as MachinePermission,
     MachinePermissionGranted as MachinePermissionGranted,
+    MachinePin as MachinePin,
+    MachinePinRequest as MachinePinRequest,
     RunWithdrawRequest as RunWithdrawRequest,
     QueueMoved as QueueMoved,
     QueueMoveConflict as QueueMoveConflict,
