@@ -9,7 +9,7 @@ import re
 import secrets
 import shlex
 import sys
-from collections.abc import Callable, Collection, Generator, Iterable, Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace as replace_record
 from datetime import datetime, timezone
@@ -784,7 +784,7 @@ def _checked_claim_request(row: LineItem) -> BatchEntry | str:
     if not row.get("bump"):
         destination, branch, _ = _target(row)
         try:
-            validate_queued_checkpoint(entry.row.unit, destination, branch, entry.invocation)
+            _ = validate_queued_checkpoint(entry.row.unit, destination, branch, entry.invocation)
         except (CheckpointRefusal, OSError, ValueError, staff.StaffRefused) as error:
             return f"{entry.row.unit}: {error}"
     return entry
@@ -809,11 +809,38 @@ def _saved_claim(group: merge_group_record.GroupRecord) -> Claim:
     return Claim(group.group_id, path, group.pinned.production)
 
 
+def _fetch_queued_commits() -> None:
+    """Fetch the missing unit commits of approved rows before the claim takes the queue lock.
+
+    A failed fetch changes nothing here: the row check under the lock then refuses that row alone.
+    """
+    from scripts.production.merge_checkpoint import fetch_queued_commit
+
+    read = read_items()
+    if isinstance(read, NoLine):
+        return
+    for row in read:
+        if _approved(row) and not row.get("bump") and (entry := _claim_request(row)) is not None:
+            _ = fetch_queued_commit(_target(row)[0], entry.invocation)
+
+
+def _group_member_items(row: LineItem, entry: BatchEntry, earlier: Sequence[str]) -> tuple[str, ...] | None:
+    """The List items of a row after the earlier rows of its group, or None when they are not clear."""
+    from scripts.production.merge_checkpoint import validate_queued_checkpoint
+
+    destination, branch, _ = _target(row)
+    try:
+        return validate_queued_checkpoint(entry.row.unit, destination, branch, entry.invocation, exclude=earlier)
+    except (CheckpointRefusal, OSError, ValueError, staff.StaffRefused):
+        return None
+
+
 def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[str, str] | None = None,
                 requested: Collection[BatchCommit] = ()) -> Claim | None:
     """Claim the approved compatible rows in line order."""
     from scripts.production import merge_group_record
 
+    _fetch_queued_commits()
     with _reconciled() as (items, groups):
         _release_item_holds(items, groups, retry_filing=retry_filing)
         pending = _pending_bump()
@@ -834,9 +861,18 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
         for row, entry in rows:
             approval = row.get("approval")
             assert approval is not None
+            # A row whose List item comes only from an earlier row waits. After that row merges, the claim refuses it alone.
+            resolved = _group_member_items(row, entry, tuple(member.row.commit for member in members))
+            if resolved is None:
+                continue
             item = entry.item or row.get("item", "")
             members.append(merge_group_record.Member(entry.row, entry.invocation, item, row["label"],
-                                                     approval["by"], approval["commit"], request_id=_request_id(row)))
+                                                     approval["by"], approval["commit"], request_id=_request_id(row),
+                                                     items=resolved))
+        if missing := [request.commit for request in requested if request not in {member.row for member in members}]:
+            raise Refusal(f"Checkpoints whose List items are not clear in this group: {', '.join(missing)}.")
+        if not members:
+            return None
         lines = "".join(f"{member.line}\n" for member in members)
         production, branch, policy = target
         batch = _claim_file(production, branch, lines)

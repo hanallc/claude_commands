@@ -2613,6 +2613,40 @@ class MergeGroupBatchTests(GroupBatchFixture):
             land_queue.withdraw("alpha 2")
             self.assertEqual(land_queue.read_items(), [])
 
+    def test_group_start_checks_the_items_of_an_unchecked_claim(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, ancestor=alpha, item_trailer=False)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            for row in (alpha, beta):
+                invocation = shlex.join((row.unit, "2", row.commit, "--started", STARTED, "--review-trial", TRIAL,
+                                         "--delivers", f"Delivers the {row.unit} change.", "--scratch", str(self.state)))
+                land_queue.add(f"{row.unit} 2", invocation=invocation, destination="example", branch="production",
+                               policy="all", approved_by="fixture-producer")
+            # A claim saved before the group check, as recovery finds it.
+            with patch.object(land_queue, "_group_member_items", return_value=()):
+                claim = land_queue.claim_group()
+        assert claim is not None
+        unchecked = claim.group_id
+        self.assertEqual([member.row.unit for member in self.group().members], ["alpha", "beta"])
+
+        def run_group() -> int:
+            return land_queue.main(["run-group", unchecked])
+
+        with self.gate(lambda _: self.red()), patch.object(merge_checkpoint, "main", run_group):
+            result = invoke_checkpoint([], self.env, self.checkout, self.root)
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"beta 2: merge {beta.commit[:10]} names no List item", result.stdout + result.stderr)
+        self.assertEqual(self.gates, [])
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            queue = land_queue.read_items()
+            assert not isinstance(queue, land_queue.NoLine)
+            self.assertEqual([row.get("claimed_by", "") for row in queue], ["", ""])
+            checked = land_queue.claim_group()
+            assert checked is not None
+            group = merge_group_record.load(checked.group_id)
+        self.assertEqual([(member.row.unit, member.items) for member in group.members], [("alpha", ("L1",))])
+
     def test_run_group_passes_the_claim_to_the_batch_runner(self) -> None:
         alpha = self.row("alpha", 1)
         label = "alpha 2"

@@ -36,7 +36,7 @@ from scripts.production import delivery_store, land_queue, merge_checkpoint
 from scripts.direct import phase_reservation
 from scripts.worktree import worktrees
 from scripts.production import showrunners
-from scripts.production import production_doc
+from scripts.production import change_review, production_doc
 
 from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, scratch
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
@@ -307,11 +307,12 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         line = shlex.join(("alpha", "2", plain, "--started", STARTED, "--review-trial", TRIAL,
                            "--delivers", "Delivers plain work."))
         with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(merge_checkpoint.fetch_queued_commit("example", line), "")
             with self.assertRaisesRegex(production_doc.Refusal, f"{plain[:10]} names no List item"):
-                merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production", line)
-            merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production", f"{line} --list-item L2467")
-            with self.assertRaisesRegex(production_doc.Refusal, "is not in .* or on origin/alpha-branch"):
-                merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production",
+                _ = merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production", line)
+            _ = merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production", f"{line} --list-item L2467")
+            with self.assertRaisesRegex(production_doc.Refusal, "is not in .*The queue fetches origin/alpha-branch"):
+                _ = merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production",
                                                             line.replace(plain, "f" * 40))
 
     def test_unnumbered_checkpoint_merge_keeps_the_item_for_ci(self) -> None:
@@ -341,6 +342,59 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
             record, = delivery_store.records_for_merge(merge)
         self.assertEqual((record.source, record.item), (checkpoint, "L2467"))
+
+    def test_the_merge_keeps_every_resolved_item_with_a_request_item(self) -> None:
+        fixture_list_items(self.env, 5, 6)
+        checkpoint = self.checkpoint(subject="Work for List 5 and List 6\n\nChange-Review: none — fixture")
+
+        result = self.run_checkpoint(checkpoint, "--list-item", "L5", delivers="Delivers the checkpoint work.")
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        merge = self.git("rev-parse", "refs/heads/production", cwd=self.origin)
+        message = self.git("show", "-s", "--format=%B", merge, cwd=self.origin)
+        self.assertIn("Change-Review-Item: L5\nChange-Review-Item: L6", message)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            records = delivery_store.records_for_merge(merge)
+        self.assertEqual(sorted(record.item for record in records), ["L5", "L6"])
+
+    def test_the_merge_uses_the_items_that_its_group_saved(self) -> None:
+        fixture_list_items(self.env, 2467)
+        self.write(self.unit, "src/plain.txt", "plain work\n")
+        _ = self.git("add", "src/plain.txt", cwd=self.unit)
+        _ = self.git("commit", "-m", "plain work", cwd=self.unit, fixture_trailer=False)
+        plain = self.git("rev-parse", "HEAD", cwd=self.unit)
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+        line = shlex.join(("alpha", "2", plain, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers plain work."))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            _ = self.git("fetch", "-q", "origin", "alpha-branch")
+            request = merge_checkpoint._batch_request(  # pyright: ignore[reportPrivateUsage]
+                line, "test", "example", "")._replace(items=("L2467",))
+            with mock.patch.object(merge_checkpoint, "request_items", side_effect=AssertionError("resolved again")):
+                self.assertIn("Change-Review-Item: L2467",
+                              merge_checkpoint.item_trailers(merge_checkpoint.merge_message(request), request,
+                                                             request.items))
+                head = merge_checkpoint.merge(request, save_delivery=False)
+        self.assertIn("Change-Review-Item: L2467", self.git("show", "-s", "--format=%B", head))
+
+    def test_a_queued_row_fetch_failure_refuses_only_that_row(self) -> None:
+        fixture_list_items(self.env, 2467)
+        line = shlex.join(("alpha", "2", "f" * 40, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers plain work.", "--list-item", "L2467"))
+        _ = self.git("remote", "set-url", "origin", str(self.root / "missing-origin"))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertIn("git fetch origin alpha-branch", merge_checkpoint.fetch_queued_commit("example", line))
+            with self.assertRaisesRegex(production_doc.Refusal, "is not in .*The queue fetches origin/alpha-branch"):
+                _ = merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production", line)
+
+    def test_a_queued_row_fetch_has_a_deadline(self) -> None:
+        line = shlex.join(("alpha", "2", "f" * 40, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers plain work.", "--list-item", "L2467"))
+        stalled = change_review.ChangeReviewError("git fetch origin alpha-branch: no answer after 1 s")
+        with (mock.patch.dict(os.environ, self.env, clear=True),
+              mock.patch.object(change_review, "git_step", side_effect=stalled) as step):
+            self.assertEqual(merge_checkpoint.fetch_queued_commit("example", line), str(stalled))
+        self.assertEqual(step.call_args.args[2:4], ("fetch", "--no-prune"))
 
     def test_checkpoint_refuses_a_list_item_that_conflicts_with_its_metadata(self) -> None:
         fixture_list_items(self.env, 2467, 2468, 2469)

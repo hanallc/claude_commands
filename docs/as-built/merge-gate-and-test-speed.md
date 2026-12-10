@@ -1272,9 +1272,12 @@ A refusal releases that worker's claim and returns the same request ID without a
 The queue refuses approval or migration for a checkpoint with a live bump claim.
 A group skips checkpoints with live bump claims.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
-Before the claim, the queue resolves the List items of each row the way the merge does.
-It fetches the unit branch when the merge checkout lacks the commit.
+Before it takes the queue lock, the queue fetches each unit branch whose commit the merge checkout lacks.
+Each fetch has the configured git step deadline. A failed fetch refuses only that row.
+Under the lock, the queue resolves the List items of each row the way the merge does.
+It resolves each row against the branch and the commits of the earlier rows in the group.
 A row whose items are not clear stays out of every group, and `list` shows its reason. The other rows still claim.
+The group record saves the resolved items of each member.
 Under the queue lock, it writes the batch file and group record before it marks each row as claimed.
 The group record saves the request ID for each member.
 `recover-group` finds interrupted work, failed filings, and requested search resumes before the next claim.
@@ -1298,6 +1301,9 @@ Batch lines refuse `--bump`, `--from-child` and `--checkpoint`.
 A batch can contain one checkpoint.
 
 A merge uses the phase item first, then the commit trailers and subjects.
+A group start resolves the items of each member again against the real base and the earlier members.
+A member whose items are not clear holds the batch and releases the claim.
+A merge uses the items that its group saved, and writes one `Change-Review-Item:` trailer for each item.
 Use `--list-item` when the merge metadata names no item.
 The merge refuses a flag that conflicts with its metadata.
 A resume reads the saved merge trailer and refuses a conflicting flag.

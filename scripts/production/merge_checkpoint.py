@@ -314,6 +314,8 @@ class MergeRequest(NamedTuple):
     staff_parent: Production | StaffParentIsDestination = StaffParentIsDestination()
     batch_argument_line: str = ""
     list_item: str | None = None
+    # The List items the group saved for this checkpoint; the merge uses them and does not resolve again.
+    items: tuple[str, ...] = ()
 
     @property
     def parent_production(self) -> Production:
@@ -684,8 +686,12 @@ def _checkpoint_staff(production: Production, name: str, record: staff.StaffSnap
     return selected, parent, rows, main_checkout
 
 
-def validate_queued_checkpoint(unit: str, destination: str, branch: str, line: str) -> None:
-    """Check the unit, the destination and the List items before the queue claims the row."""
+def validate_queued_checkpoint(unit: str, destination: str, branch: str, line: str, *,
+                               exclude: Sequence[str] = ()) -> tuple[str, ...]:
+    """Check the unit, the destination and the List items before the queue claims the row; return the items.
+
+    exclude names the commits of the earlier rows of the same group. This check runs no network step.
+    """
     from scripts.production import merge_records
 
     record = staff.snapshot()
@@ -696,13 +702,34 @@ def validate_queued_checkpoint(unit: str, destination: str, branch: str, line: s
     request = _batch_request(line, "land line row", destination, "")
     checkout = request.production.checkout
     if not _has_commit(checkout, request.commit):
-        _ = fetch_origin_unit_branch(checkout, request.unit.branch, "--no-write-fetch-head")
-        if not _has_commit(checkout, request.commit):
-            raise Refusal(f"{request.commit[:10]} is not in {checkout} or on origin/{request.unit.branch}.")
+        raise Refusal(f"{request.commit[:10]} is not in {checkout}. The queue fetches origin/{request.unit.branch} "
+                      + "before each claim.")
     try:
-        _ = request_items(request, branch)
+        return request_items(request, branch, exclude=exclude)
     except merge_records.MergeRecordRefused as error:
         raise Refusal(str(error)) from error
+
+
+def fetch_queued_commit(destination: str, line: str) -> str:
+    """Fetch the unit branch of a queued row when the merge checkout lacks its commit; return why it failed.
+
+    The queue calls this before it takes the queue lock. The fetch has a deadline.
+    """
+    try:
+        request = _batch_request(line, "land line row", destination, "")
+    except (Refusal, OSError, ValueError, staff.StaffRefused, staff.StaffUnreadable) as error:
+        return str(error)
+    checkout = request.production.checkout
+    if _has_commit(checkout, request.commit):
+        return ""
+    try:
+        fetched = change_review.git_step("-C", str(checkout), "fetch", "--no-prune", "--no-write-fetch-head", "origin",
+                                         request.unit.branch)
+    except (change_review.ChangeReviewError, OSError) as error:
+        return str(error)
+    if fetched.returncode:
+        return f"git fetch origin {request.unit.branch}: {(fetched.stderr or fetched.stdout).strip()}"
+    return ""
 
 
 def request_from(args: argparse.Namespace) -> MergeRequest:
@@ -1352,13 +1379,24 @@ def _has_commit(checkout: Path, commit: str) -> bool:
     return git(checkout, "cat-file", "-e", f"{commit}^{{commit}}").returncode == 0
 
 
-def request_items(request: MergeRequest, base: str) -> tuple[str, ...]:
+def request_items(request: MergeRequest, base: str, *, exclude: Sequence[str] = ()) -> tuple[str, ...]:
     """The List items of a checkpoint merge into base. Raise MergeRecordRefused when they are not clear."""
     from scripts.production import merge_records
 
     return merge_records.delivery_items(request.production.checkout, merge_records.DeliveryKind.MERGE, request.commit,
                                         base, phase=request.phase, subject=merge_message(request),
-                                        list_item=request.list_item)
+                                        list_item=request.list_item, exclude=exclude)
+
+
+def item_trailers(message: str, request: MergeRequest, items: Sequence[str]) -> str:
+    """Add a trailer for each resolved item, so the delivery record keeps the whole checked set."""
+    from scripts.production import merge_records
+
+    if merge_records.phase_item(request.phase):
+        return message
+    lines = message.splitlines()
+    added = [line for item in items if (line := f"{change_review.WORK_ITEM_TRAILER}: {item}") not in lines]
+    return message + ("\n\n" + "\n".join(added) if added else "")
 
 
 def merged_checkpoint(request: MergeRequest) -> str:
@@ -1409,14 +1447,10 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
 
     message = merge_message(request)
     try:
-        items = request_items(request, "HEAD")
+        items = request.items or request_items(request, "HEAD")
     except merge_records.MergeRecordRefused as error:
         raise checkpoint_gate.Stop("merge", "held", str(error), "name the List item, then send the checkpoint again") from error
-    item = request.list_item or (items[0] if len(items) == 1 and not merge_records.phase_item(request.phase) else "")
-    if item:
-        trailer = f"{change_review.WORK_ITEM_TRAILER}: {item}"
-        if trailer not in message.splitlines():
-            message += f"\n\n{trailer}"
+    message = item_trailers(message, request, items)
     with build_folders.tool_folder("merge-message") as directory:
         message_path = Path(directory) / f"merge_{short}.msg"
         _ = message_path.write_text(message + "\n", encoding="utf-8")
@@ -4328,6 +4362,7 @@ def _start_group(batch: _GroupBatch, published: str, claimed: merge_group_record
     main = _group_main(production)
     start = good(git(checkout, "rev-parse", "HEAD"), "batch")
     base = _integrate_group_main(production, start, main)
+    members = _resolve_member_items(batch, members, base)
     commits = tuple(dict.fromkeys(row.commit for row in batch.requests))
     contains = {commit: frozenset(parent for parent in commits
                                   if parent != commit and batch_ancestor(checkout, parent, commit))
@@ -4337,6 +4372,30 @@ def _start_group(batch: _GroupBatch, published: str, claimed: merge_group_record
     return claimed._save(lambda current: replace(  # pyright: ignore[reportPrivateUsage]
         current, members=members, pinned=pinned, base_commit=base, contains=contains, scope=scope,
         upstream_commit=published))
+
+
+def _resolve_member_items(batch: _GroupBatch, members: tuple[merge_group_record.Member, ...], base: str
+                          ) -> tuple[merge_group_record.Member, ...]:
+    """Resolve the List items of each member against the group base and the members before it."""
+    from scripts.production import merge_records
+
+    resolved: list[merge_group_record.Member] = []
+    for member in members:
+        request = batch.requests[member.row]
+        try:
+            items = request_items(request, base, exclude=tuple(earlier.row.commit for earlier in resolved))
+        except merge_records.MergeRecordRefused as error:
+            raise _GroupItemBlocked("batch", "held", f"{member.row.unit} {member.row.phase}: {error}",
+                                    "name the List item, then send the checkpoint again") from error
+        resolved.append(replace(member, items=items))
+    return tuple(resolved)
+
+
+def _with_member_items(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> _GroupBatch:
+    """Give each request the List items that its group saved."""
+    saved = {member.row: member.items for member in group.members if member.items}
+    return replace(batch, requests={row: request._replace(items=saved[row]) if row in saved else request
+                                    for row, request in batch.requests.items()})
 
 
 def _group_log(group: merge_group_record.GroupRecord, run_id: str) -> Path:
@@ -5208,7 +5267,7 @@ def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None
         batch = _restore_group_batch(batch, group, use_saved=new_claim)
         if group.step is merge_group_record.Step.CLAIMED and not group.pinned.start_tip:
             group = _start_group(batch, published, group)
-        return _run_group(batch, group, published)
+        return _run_group(_with_member_items(batch, group), group, published)
     except (BatchStopped, OSError, ValueError, Refusal, staff.StaffRefused, checkpoint_gate.Stop) as error:
         if isinstance(error, BatchStopped):
             return finish_stopped_batch(tuple(batch.requests.values()), group_id=group.group_id)

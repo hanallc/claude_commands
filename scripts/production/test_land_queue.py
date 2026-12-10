@@ -44,7 +44,7 @@ class LandQueueTests(unittest.TestCase):
             "GATE_STATE_DIR": str(self.root),
             "SHOWRUNNER_STATE_DIR": str(self.root / "list-state"),
         }))
-        _ = self.enterContext(patch.object(merge_checkpoint, "validate_queued_checkpoint"))
+        _ = self.enterContext(patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()))
 
     def run_line(self, *argv: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -460,10 +460,13 @@ class LandQueueTests(unittest.TestCase):
         self._add_approved("unit-3 l1", "3" * 40)
         reason = "2222222222 names no List item; nothing was pushed."
 
-        def check(unit: str, _destination: str, _branch: str, line: str) -> None:
+        def check(unit: str, _destination: str, _branch: str, line: str, *, exclude: tuple[str, ...] = ()
+                  ) -> tuple[str, ...]:
             self.assertIn(f"{unit} ", line)
+            self.assertNotIn(line.split()[2], exclude)
             if unit == "noitem":
                 raise production_doc.Refusal(reason)
+            return ("L1",)
 
         with patch.object(merge_checkpoint, "validate_queued_checkpoint", side_effect=check):
             claim = land_queue.claim_group()
@@ -473,6 +476,46 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual([member.row.unit for member in group.members], ["unit-1", "unit-3"])
         self.assertEqual(status, 0)
         self.assertIn(f"noitem 2: {'2' * 9} (noitem: {reason})", listing)
+
+    def test_a_row_whose_item_comes_from_an_earlier_row_waits(self) -> None:
+        self._private_list()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        self._add_approved("unit-1 l1", "1" * 40)
+        self._add_approved("unit-2 2", "2" * 40)
+        self._add_approved("unit-3 l1", "3" * 40)
+        calls: list[tuple[str, tuple[str, ...]]] = []
+
+        def check(unit: str, _destination: str, _branch: str, _line: str, *, exclude: tuple[str, ...] = ()
+                  ) -> tuple[str, ...]:
+            calls.append((unit, exclude))
+            if unit == "unit-2" and "1" * 40 in exclude:
+                raise production_doc.Refusal("2222222222 names no List item; nothing was pushed.")
+            return ("L1", "L7") if unit == "unit-3" else ("L1",)
+
+        with patch.object(merge_checkpoint, "validate_queued_checkpoint", side_effect=check):
+            claim = land_queue.claim_group()
+        assert claim is not None
+        group = merge_group_record.load(claim.group_id)
+        self.assertEqual([(member.row.unit, member.items) for member in group.members],
+                         [("unit-1", ("L1",)), ("unit-3", ("L1", "L7"))])
+        self.assertIn(("unit-3", ("1" * 40,)), calls)
+        self.assertEqual(self._rows()["unit-2 2"].get("claimed_by", ""), "")
+
+    def test_the_claim_fetches_before_it_takes_the_queue_lock(self) -> None:
+        self._private_list()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        self._add_approved("unit-1 l1", "1" * 40)
+        lock = land_queue.line_path().with_name(land_queue.line_path().name + ".lock")
+        seen: list[file_lock.LockAvailability] = []
+
+        def fetch(_destination: str, _line: str) -> str:
+            seen.append(file_lock.probe_existing_exclusive(lock))
+            return "git fetch origin unit-1: no answer after 1 s"
+
+        with patch.object(merge_checkpoint, "fetch_queued_commit", side_effect=fetch):
+            claim = land_queue.claim_group()
+        self.assertEqual(seen, [file_lock.LockAvailability.AVAILABLE])
+        self.assertIsNotNone(claim)
 
     def test_group_claims_five_compatible_rows_in_line_order(self) -> None:
         self._private_list()
