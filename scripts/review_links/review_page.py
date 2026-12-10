@@ -1241,9 +1241,10 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
 def saved_list_reviews(root: Path, previous: Mapping[ListReviewKey, ReviewItem],
                        keys: set[str], saved: ReviewItem | ReviewRecordNotPublished, members: staff.StaffSnapshot,
                        zone: ZoneInfo, sources: ReviewSourceStamps) -> dict[ListReviewKey, ReviewItem]:
-    """Refresh an open List link when its Review copy changes."""
+    """Keep the saved copy when a Review closes on an open List item."""
     retained = {key: item for key, item in previous.items() if review_key(key) not in keys}
-    if not isinstance(saved, ReviewItem) or not saved.key.startswith(('question/', 'investigation/')):
+    if (not isinstance(saved, ReviewItem) or saved.state is not ReviewState.DONE
+            or not saved.key.startswith(('question/', 'investigation/'))):
         return retained
     scope = report_review_source(saved)
     links = frozenset(key for key in previous if review_key(key) == saved.key and (isinstance(key, str) or key == scope))
@@ -1251,13 +1252,10 @@ def saved_list_reviews(root: Path, previous: Mapping[ListReviewKey, ReviewItem],
         return retained
 
     saved = review_items.normalize_times(saved, zone)
-    if saved.state is ReviewState.DONE:
-        copies = read_requested_list_reviews(root, frozenset((saved.key,)), members, zone, sources,
-                                              record_store.HistoryScope.ALL)
-        _, opened = select_list_reviews(copies, links)
-        retained.update({key: opened.get(key, saved) for key in links})
-    else:
-        retained.update(dict.fromkeys(links, saved))
+    copies = read_requested_list_reviews(root, frozenset((saved.key,)), members, zone, sources,
+                                          record_store.HistoryScope.ALL)
+    _, opened = select_list_reviews(copies, links)
+    retained.update({key: opened.get(key, saved) for key in links})
     return retained
 
 
