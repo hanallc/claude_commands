@@ -2764,8 +2764,8 @@ function installCardTransport(view){
         entered, release = threading.Event(), threading.Event()
         original = review_page.build_snapshot
 
-        def rebuild(root: Path) -> review_page.ReviewSnapshot:
-            snapshot = original(root)
+        def rebuild(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
+            snapshot = original(root, question_queue=question_queue)
             if not entered.is_set():
                 entered.set()
                 if not release.wait(TEST_HANG_GUARD_SECS):
@@ -3592,8 +3592,8 @@ function installCardTransport(view){
             with self.subTest(path=path.name):
                 published = threading.Event()
                 original = review_page.build_snapshot
-                def observe(root: Path) -> review_page.ReviewSnapshot:
-                    fresh = original(root)
+                def observe(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
+                    fresh = original(root, question_queue=question_queue)
                     if keys[path] in fresh.records:
                         published.set()
                     return fresh
@@ -3638,8 +3638,8 @@ function installCardTransport(view){
         published = threading.Event()
         build_snapshot = review_page.build_snapshot
 
-        def observe(root: Path) -> review_page.ReviewSnapshot:
-            fresh = build_snapshot(root)
+        def observe(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
+            fresh = build_snapshot(root, question_queue=question_queue)
             if key in fresh.records:
                 published.set()
             return fresh
@@ -3852,6 +3852,28 @@ function installCardTransport(view){
         self.assertIn(b'1 review for you', reviewed)
         self.assertEqual(reviewed, from_disk.partition(marker)[2].partition(b'</div>')[0])
 
+    def test_snapshot_reuses_question_history_for_a_linked_done_copy(self) -> None:
+        _, _, key, current, archive = self.linked_question_copies()
+        update_registration.write_question_record(replace(current, status='closed'))
+        queue = review_items.QuestionQueueCache()
+        with patch.object(review_items, 'question_items', wraps=review_items.question_items) as questions:
+            snapshot = review_page.build_snapshot(self.root, question_queue=queue)
+            again = review_page.build_snapshot(self.root, question_queue=queue)
+            questions.assert_called_once()
+        expected = snapshot.list_detail_records[key]
+        self.assertEqual(review_items.source_path(expected), archive)
+        self.assertEqual(again.list_detail_records[key], expected)
+        cache = list_page.LinkedReviewCache(queue)
+        with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+            copies = cache.read(self.root, snapshot.members, keys=frozenset((key,)))
+        self.assertEqual(pick := review_page.pick_list_review(copies, snapshot.members), expected)
+        read.assert_not_called()
+        update_registration.write_question_record(current)
+        self.assertNotEqual(review_page.pick_list_review(
+            cache.read(self.root, snapshot.members, keys=frozenset((key,))), snapshot.members), pick)
+        rebuilt = review_page.build_snapshot(self.root, question_queue=queue)
+        self.assertEqual(review_items.source_path(rebuilt.list_detail_records[key]), current.path)
+
     def test_unlinked_question_can_change_the_linked_duplicate_choice(self) -> None:
         _, _, key, current, archived = self.linked_question_copies()
         update_registration.write_question_record(replace(current, status='closed'))
@@ -4046,7 +4068,9 @@ function installCardTransport(view){
         self.assertEqual(review_page.list_review_copy(edited.list_detail_records[key]), copy)
         self.assertEqual(edited.list_detail_records[key].title, 'Edited question copy')
         update_registration.write_question_record(replace(current, status='closed'))
-        partial, _ = cache.publish_record(edited, key)
+        with patch.object(review_page, 'read_requested_list_reviews') as history:
+            partial, _ = cache.publish_record(edited, key)
+        history.assert_not_called()
         self.assertTrue(partial.partial)
         self.assertEqual(partial.list_detail_records[key].state, review_items.ReviewState.DONE)
         self.assertEqual(partial.saved_list_records[key], partial.list_detail_records[key])
@@ -4469,7 +4493,7 @@ function installCardTransport(view){
         self.addCleanup(cache.close)
         original = cache.get()
         called = threading.Event()
-        def fail(_root: Path) -> review_page.ReviewSnapshot:
+        def fail(_root: Path, **_kwargs: object) -> review_page.ReviewSnapshot:
             called.set()
             raise RuntimeError('The source read failed.')
         with patch.object(review_page, 'build_snapshot', side_effect=fail):
@@ -4676,11 +4700,11 @@ function installCardTransport(view){
         entered, release, completed = threading.Event(), threading.Event(), threading.Event()
         original = review_page.build_snapshot
 
-        def rebuild(root: Path) -> review_page.ReviewSnapshot:
+        def rebuild(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
             entered.set()
             if not release.wait(TEST_HANG_GUARD_SECS):
                 raise TimeoutError('The test did not release the snapshot build.')
-            fresh = original(root)
+            fresh = original(root, question_queue=question_queue)
             completed.set()
             return fresh
 
@@ -4720,9 +4744,9 @@ function installCardTransport(view){
                 checked.set()
             return stamp
 
-        def rebuild(root: Path) -> review_page.ReviewSnapshot:
+        def rebuild(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
             checked.set()
-            fresh = original(root)
+            fresh = original(root, question_queue=question_queue)
             if any(item.title == title for item in fresh.records.values()):
                 built.set()
             return fresh
@@ -4753,11 +4777,11 @@ function installCardTransport(view){
         original = review_page.build_snapshot
         during_retry: list[review_page.ReviewSnapshot] = []
 
-        def rebuild(root: Path) -> review_page.ReviewSnapshot:
+        def rebuild(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
             if read.is_set():
                 during_retry.append(cache.get())
                 retry.set()
-                return original(root)
+                return original(root, question_queue=question_queue)
             read.set()
             if not release.wait(TEST_HANG_GUARD_SECS):
                 raise TimeoutError('The test did not release the old read.')
@@ -4873,8 +4897,8 @@ function installCardTransport(view){
         original = review_page.build_snapshot
         updated = threading.Event()
 
-        def build(root: Path) -> review_page.ReviewSnapshot:
-            snapshot = original(root)
+        def build(root: Path, *, question_queue: review_items.QuestionQueueCache) -> review_page.ReviewSnapshot:
+            snapshot = original(root, question_queue=question_queue)
             if snapshot.records[key].title == 'Which layout should the page use?':
                 _ = path.write_text(path.read_text().replace('Which layout should the page use?', 'Which layout fits?'))
             else:

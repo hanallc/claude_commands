@@ -125,6 +125,16 @@ class ReviewSourceStamps(record_store.DerivedSources):
         for path in paths:
             self.append(path)
 
+    def include_read(self, read: ReviewSourceStamps) -> None:
+        """Keep the source stamps that supplied a reused read."""
+        super().extend(read.before_read)
+        for path, stamp in read.before_read.items():
+            _ = self.before_read.setdefault(path, stamp)
+        for path, entries in read.entries.items():
+            _ = self.entries.setdefault(path, entries)
+        self.derived.extend(read.derived)
+        self.notices.update(read.notices)
+
 
 @lru_cache(maxsize=4096)
 def log_source_failure(_store: Path, reason: str) -> None:
@@ -1182,6 +1192,84 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             member = members.by_id(identity)
             owner_options[identity] = owner_name(identity, members) if member is not None else OWNER_UNAVAILABLE
     return found
+
+
+class QuestionQueueRead(Enum):
+    FROM_DISK = 'Read the Question stores from disk.'
+
+
+@dataclass(frozen=True)
+class QuestionQueueProjection:
+    """Keep the complete Question queue and its read inputs."""
+
+    members: staff.StaffSnapshot
+    zone: ZoneInfo
+    records: tuple[ReviewItem, ...]
+    sources: ReviewSourceStamps
+
+    def current(self, members: staff.StaffSnapshot, zone: ZoneInfo) -> bool:
+        if self.members != members or self.zone != zone or self.sources.notices:
+            return False
+        try:
+            return all(record_store.file_stamp(path) == stamp for path, stamp in self.sources.before_read.items())
+        except OSError:
+            return False
+
+
+@dataclass(frozen=True)
+class CompletedQuestionLinks:
+    """Keep the selected keys and the records needed to order duplicate copies."""
+
+    keys: frozenset[str] = frozenset()
+    candidates: tuple[ReviewItem, ...] = ()
+
+
+class QuestionQueueCache:
+    """Share a complete Question read across snapshot builds and linked reads."""
+
+    def __init__(self) -> None:
+        self._projection: QuestionQueueProjection | QuestionQueueRead = QuestionQueueRead.FROM_DISK
+
+    def read(self, members: staff.StaffSnapshot, documents: tuple[Path, ...], zone: ZoneInfo,
+             sources: ReviewSourceStamps) -> list[ReviewItem]:
+        saved = self._projection
+        if isinstance(saved, QuestionQueueProjection) and saved.current(members, zone):
+            sources.include_read(saved.sources)
+            return [self.refresh_legacy_route(item, members) for item in saved.records]
+        inputs = ReviewSourceStamps(sources.failure_filer)
+        inputs.extend((state_root(), conf.path('production'), conf.path('machines'), conf.path('names')))
+        records = question_items(members, documents, zone=zone, sources=inputs)
+        sources.include_read(inputs)
+        self._projection = QuestionQueueProjection(members, zone, tuple(records), inputs)
+        return records
+
+    @staticmethod
+    def refresh_legacy_route(item: ReviewItem, members: staff.StaffSnapshot) -> ReviewItem:
+        source = item.source
+        if (isinstance(source, QuestionSource) and item.type is ReviewType.QUESTION
+                and item.state is ReviewState.WAITING and (pending := source.record.item.get('followup')) is not None
+                and 'recipient' not in pending and 'review_submission' not in source.record.item):
+            return replace(item, question_answer_due=pending_question_answer(source.record, pending, members))
+        return item
+
+    def completed_links(self, members: staff.StaffSnapshot, zone: ZoneInfo, keys: frozenset[str],
+                        sources: ReviewSourceStamps) -> CompletedQuestionLinks:
+        """Supply closed Question links when the complete read proves there is no open copy."""
+        saved = self._projection
+        if not isinstance(saved, QuestionQueueProjection) or not saved.current(members, zone):
+            return CompletedQuestionLinks()
+        copies: dict[str, list[ReviewItem]] = {}
+        for item in saved.records:
+            if item.key in keys:
+                copies.setdefault(item.key, []).append(item)
+        completed = frozenset(key for key, candidates in copies.items()
+                              if all(item.state is ReviewState.DONE for item in candidates))
+        if not completed:
+            return CompletedQuestionLinks()
+        sources.include_read(saved.sources)
+        duplicates = {copies[key][0].owner for key in completed if len(copies[key]) > 1}
+        return CompletedQuestionLinks(completed, tuple(
+            item for item in saved.records if item.key in completed or item.owner in duplicates))
 
 
 class AllInvestigationHistory(Enum):

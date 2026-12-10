@@ -16828,6 +16828,57 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                              review_items.ReviewState.DONE)
             self.assertEqual(review_items.source_path(fresh.list_detail_records[key]), archive)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Studio save test.")
+    def test_studio_review_refusal_keeps_words_when_the_selected_copy_changes(self) -> None:
+        case = self.review_fixture()
+        keeper, identity, key, current, archive = case.linked_question_copies()
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        snapshot = cache.get()
+        address = f'{keeper}/{identity}'
+        copy = snapshot.list_detail_records[key]
+        self.assertEqual(review_items.source_path(copy), current.path)
+        url = list_page.review_card_url(copy) + '&' + urlencode({'list-item': address})
+        self.server.verified_tailscale_address = self.server.bound_address
+        browser = shared_chrome(self)
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache),
+              patch.object(self.server, 'delivery_status', case.status), capture_sender('send_to_staff') as sent):
+            browser.navigate(f'http://127.0.0.1:{self.port}{url}')
+            words = 'Keep these words after the copy changes.'
+            _ = browser.command('Runtime.evaluate', {'expression': r"""
+ const selectedForm=document.querySelector('[data-review-form]');
+ const draft=selectedForm.elements.feedback;
+ draft.value=WORDS;
+ draft.dispatchEvent(new InputEvent('input',{bubbles:true}));
+""".replace('WORDS', json.dumps(words))}, browser.session)
+            opened = update_registration.read_question_record(archive)
+            update_registration.write_question_record(replace(opened, status='open'))
+            update_registration.write_question_record(replace(current, status='closed'))
+            fresh, _ = cache.publish_record(snapshot, key)
+            self.assertEqual(review_items.source_path(fresh.list_detail_records[key]), archive)
+            before = (current.path.read_bytes(), archive.read_bytes())
+            result = browser.command('Runtime.evaluate', {'awaitPromise': True, 'returnByValue': True,
+                'expression': r"""
+(async()=>{
+ const notice=document.querySelector('[data-review-card-notice]');
+ const result=new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if(notice.hidden || !notice.textContent.startsWith('Not saved:')) return;
+   observer.disconnect();
+   resolve([notice.textContent,selectedForm.elements.feedback.value,selectedForm.isConnected]);
+  });
+  observer.observe(notice,{subtree:true,childList:true,characterData:true,attributes:true});
+ });
+ selectedForm.querySelector('button[value="answer"]').click();
+ return await result;
+})()
+"""}, browser.session)
+            self.assertNotIn('exceptionDetails', result, result)
+            value = cast(dict[str, object], result['result']).get('value')
+            self.assertEqual(value, [f'Not saved: {review_page.REVIEW_REVISION_CHANGED}', words, True])
+            self.assertEqual((current.path.read_bytes(), archive.read_bytes()), before)
+            sent.assert_not_called()
+
     def test_studio_review_dialog_loads_attachments_from_the_linked_copy(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
 
@@ -16856,7 +16907,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache),
               patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'),
               patch.object(review_items, 'read', wraps=review_items.read) as read):
-            dialog = self.request(review_page.card_url(key, studio_question=True, list_copy=copy))
+            dialog = self.request(review_actions.studio_card_url(key) + '&' + urlencode({'list-copy': copy}))
             self.assertEqual(dialog.status, 200)
             matches = re.finditer(r'<img [^>]*src="(/console/review/attachment\?[^"]+)"', dialog.body.decode())
             links = [match[1] for match in matches]
@@ -16886,7 +16937,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(review_page.list_review_copy(partial.list_detail_records[key]), copy)
         self.assertEqual(review_page.list_review_copy(partial.records[key]), copy)
         with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache)):
-            url = review_page.card_url(key, studio_question=True, list_copy=copy)
+            url = review_actions.studio_card_url(key) + '&' + urlencode({'list-copy': copy})
             dialog = self.request(url)
             self.assertEqual(dialog.status, 200)
             self.assertIn(b'<form method="post" data-review-form', dialog.body)
@@ -16922,7 +16973,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             new_item_dialog.stored_submission(replace(origin, images=(screenshot,))))
         with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache),
               patch.object(serve, 'tailscale_ip', return_value='127.0.0.1')):
-            dialog = self.request(review_page.card_url(key, studio_question=True, list_copy=copy))
+            dialog = self.request(review_actions.studio_card_url(key) + '&' + urlencode({'list-copy': copy}))
             self.assertEqual(dialog.status, 200)
             match = re.search(rb'<img src="(/console/review/attachment\?[^"]+)"', dialog.body)
             self.assertIsNotNone(match)

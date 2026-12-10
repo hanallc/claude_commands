@@ -7123,7 +7123,7 @@ window.fetch=()=>new Promise(resolve=>{
         with self.studio_review_server() as origin:
             snapshot = review_page.build_snapshot(self.root / "reviews")
             copy = review_page.list_review_copy(snapshot.list_detail_records[key])
-            url = origin + review_page.card_url(key, list_copy=copy)
+            url = origin + review_page.card_url(key) + '&' + urlencode({'list-copy': copy})
             _ = the_list.update(MORTY.id, item.id, {"latest_status": f"Read {url}"}, source="morty")
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""

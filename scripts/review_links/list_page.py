@@ -2855,6 +2855,7 @@ class LinkedReviewProjection:
     keys: frozenset[str] | None
     stamps: Mapping[Path, record_store.FileStamp]
     records: tuple[review_items.ReviewItem, ...]
+    completed_questions: frozenset[str] = frozenset()
 
     def current(self, root: Path, members: staff.StaffSnapshot, zone: ZoneInfo, keys: frozenset[str] | None) -> bool:
         return (self.root == root and self.members == members and self.zone == zone and self.keys == keys
@@ -2864,8 +2865,10 @@ class LinkedReviewProjection:
 class LinkedReviewCache:
     """Reuse the checkout and full history reads while their sources match."""
 
-    def __init__(self) -> None:
+    def __init__(self, question_queue: review_items.QuestionQueueCache | review_items.QuestionQueueRead
+                 = review_items.QuestionQueueRead.FROM_DISK) -> None:
         self._lock: threading.Lock = threading.Lock()
+        self._question_queue: review_items.QuestionQueueCache | review_items.QuestionQueueRead = question_queue
         self.projection: LinkedReviewProjection | Literal[LinkedReviewRead.FROM_DISK] = LinkedReviewRead.FROM_DISK
         self._history: LinkedReviewProjection | Literal[LinkedReviewRead.FROM_DISK] = LinkedReviewRead.FROM_DISK
 
@@ -2878,16 +2881,17 @@ class LinkedReviewCache:
             zone = user_zone()
             if isinstance(projection, LinkedReviewProjection) and projection.current(root, members, zone, keys):
                 reviews = projection.records
+                completed = projection.completed_questions
             else:
                 self.projection = LinkedReviewRead.FROM_DISK
                 self._history = LinkedReviewRead.FROM_DISK
-                reviews, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT, reads, keys)
+                reviews, stamps, completed = self._read_checkout(root, members, zone, reads, keys)
                 if stamps is not None:
-                    self.projection = LinkedReviewProjection(root, members, zone, keys, stamps, reviews)
+                    self.projection = LinkedReviewProjection(root, members, zone, keys, stamps, reviews, completed)
 
             found = {item.key for item in reviews
                      if item.state is not review_items.ReviewState.DONE or not item.key.startswith('question/')}
-            history_keys = frozenset(key for key in keys or () if key not in found
+            history_keys = frozenset(key for key in keys or () if key not in found and key not in completed
                                      and key.startswith(('question/', 'proposal/')))
             if not history_keys:
                 return reviews
@@ -2901,6 +2905,27 @@ class LinkedReviewCache:
                     self._history = LinkedReviewProjection(root, members, zone, history_keys, stamps, full)
             covered = {item.key for item in full}
             return (*(item for item in reviews if item.key not in covered), *full)
+
+    def _read_checkout(self, root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
+                       sources: review_items.LinkedReviewSourceStamps, keys: frozenset[str] | None
+                       ) -> tuple[tuple[review_items.ReviewItem, ...], Mapping[Path, record_store.FileStamp] | None,
+                                  frozenset[str]]:
+        queue = self._question_queue
+        if keys and isinstance(queue, review_items.QuestionQueueCache) and any(key.startswith('question/') for key in keys):
+            completed = queue.completed_links(members, zone, keys, sources)
+            if completed.keys:
+                order = review_items.ordered(
+                    review_items.with_later(list(completed.candidates), sources, zone=zone), sources, zone)
+                resolved = [item for item in order if item.key in completed.keys]
+                records = review_items.apply_list_handoffs(resolved, zone, sources=sources, members=members)
+                remaining = keys - completed.keys
+                if remaining:
+                    other, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT, sources, remaining)
+                    return (*records, *other), stamps, completed.keys
+                stamps = dict(sources.before_read) if not sources.notices else None
+                return tuple(records), stamps, completed.keys
+        records, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT, sources, keys)
+        return records, stamps, frozenset()
 
     @staticmethod
     def _read_disk(root: Path, members: staff.StaffSnapshot, history_scope: record_store.HistoryScope,

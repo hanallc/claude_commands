@@ -17,6 +17,7 @@ from enum import Enum
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import cached_property
 from importlib import import_module
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, NamedTuple, NewType, NotRequired, TypedDict, cast, override
@@ -179,13 +180,10 @@ def list_review_copy_at(key: str, path: Path) -> ListReviewCopy:
     return ListReviewCopy(hashlib.sha256(repr((key, path)).encode()).hexdigest()[:20])
 
 
-def card_url(key: str, *, studio_question: bool = False,
-             list_copy: ListReviewCopy | ListReviewCopySelection = ListReviewCopySelection.BY_KEY) -> str:
+def card_url(key: str, *, studio_question: bool = False) -> str:
     values = {'body': key, 'view': ReviewBodyView.CARD.value}
     if studio_question:
         values['from'] = 'studio-question'
-    if isinstance(list_copy, str):
-        values['list-copy'] = list_copy
     return PAGE_PATH + '?' + urlencode(values)
 
 
@@ -1170,10 +1168,14 @@ def numbered_review(item: ReviewItem) -> bool:
 
 
 def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
-                            sources: ReviewSourceStamps) -> SnapshotReviewRecords:
+                            sources: ReviewSourceStamps, *,
+                            question_queue: review_items.QuestionQueueCache | review_items.QuestionQueueRead
+                            = review_items.QuestionQueueRead.FROM_DISK) -> SnapshotReviewRecords:
     """Read the numbered queues once for Review cards and List detail."""
     documents = review_items.local_review_documents(members)
-    questions = review_items.question_items(members, documents, zone=zone, sources=sources)
+    questions = (question_queue.read(members, documents, zone, sources)
+                 if isinstance(question_queue, review_items.QuestionQueueCache)
+                 else review_items.question_items(members, documents, zone=zone, sources=sources))
     active = review_items.selected_states('active')
     changes = review_items.change_items(root, members, zone=zone, states=active, sources=sources)
     list_publication = ListReviewPublicationInputs.read()
@@ -1337,7 +1339,7 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
                                 item_links.item_link_targets(publication.rows, members, folder_aliases=publication.aliases))
 
 
-def saved_list_reviews(root: Path, previous: Mapping[ListReviewKey, ReviewItem],
+def saved_list_reviews(root: Path, snapshot: ReviewSnapshot, previous: Mapping[ListReviewKey, ReviewItem],
                        keys: set[str], saved: ReviewItem | ReviewRecordNotPublished, members: staff.StaffSnapshot,
                        zone: ZoneInfo, sources: ReviewSourceStamps
                        ) -> tuple[dict[ListReviewKey, ReviewItem], ReviewItem | ReviewRecordNotPublished]:
@@ -1359,8 +1361,25 @@ def saved_list_reviews(root: Path, previous: Mapping[ListReviewKey, ReviewItem],
             retained[key] = picked
         return retained, saved
 
-    copies = read_requested_list_reviews(root, frozenset((saved.key,)), members, zone, sources,
-                                          record_store.HistoryScope.ALL)
+    # Only a known copy can replace the saved copy before the next complete publication.
+    copies: list[ReviewItem] = []
+    saved_path = review_items.source_path(saved)
+    numbered = snapshot.list_handoffs
+    known = numbered.numbered_reviews if isinstance(numbered, SnapshotListHandoffs) else ()
+    published = snapshot.records.get(saved.key)
+    records = chain(previous.values(), known, (published,) if published is not None else ())
+    paths: set[Path] = {saved_path}
+    for candidate in records:
+        if candidate.key != saved.key:
+            continue
+        path = review_items.source_path(candidate)
+        if path in paths:
+            continue
+        paths.add(path)
+        with guard_source(path, sources, skip=(FileNotFoundError, review_items.ReviewRecordMissing)):
+            fresh = review_items.read_current(root, candidate, members, sources=sources)
+            if fresh.state is not ReviewState.DONE:
+                copies.append(fresh)
     for key in links:
         eligible = copies if isinstance(key, str) else (item for item in copies if report_review_source(item) == key)
         picked = pick_list_review(eligible, members, retained=saved)
@@ -1370,7 +1389,9 @@ def saved_list_reviews(root: Path, previous: Mapping[ListReviewKey, ReviewItem],
 
 
 @record_store.shared_record_folders()
-def build_snapshot(root: Path) -> ReviewSnapshot:
+def build_snapshot(root: Path, *,
+                   question_queue: review_items.QuestionQueueCache | review_items.QuestionQueueRead
+                   = review_items.QuestionQueueRead.FROM_DISK) -> ReviewSnapshot:
     """Read the stores before publication and retain all request dependencies."""
     started, read_at = time.perf_counter(), time.time()
     folder = root / change_page.CONSOLE_FOLDER
@@ -1392,7 +1413,8 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     submission_keys: dict[str, str] = {}
     unavailable_cards: set[str] = set()
     status = change_page.DeliveryStatus(root)
-    items, numbered_reviews, list_publication = snapshot_review_records(root, members, zone, sources)
+    items, numbered_reviews, list_publication = snapshot_review_records(
+        root, members, zone, sources, question_queue=question_queue)
     track_list_folders(sources)
     notices_before_handoffs = len(sources.notices)
     keys = answer_sources.ReviewHandoffKeys.from_items(items, sources)
@@ -1631,6 +1653,7 @@ class ReviewSnapshotCache:
     staff_scope: Callable[[], AbstractContextManager[None]] = field(default=nullcontext, kw_only=True)
     # The live console writes one line for each worker build: its count, seconds, CPU seconds and cause (List 1104).
     report: Callable[[str], None] | None = field(default=None, kw_only=True)
+    question_queue: review_items.QuestionQueueCache = field(default_factory=review_items.QuestionQueueCache, init=False)
     _builds: int = field(default=0, init=False)
     _snapshot: ReviewSnapshot | SnapshotUnavailable = field(default_factory=SnapshotUnavailable,init=False)
     _condition: threading.Condition = field(default_factory=threading.Condition,init=False)
@@ -1654,7 +1677,7 @@ class ReviewSnapshotCache:
             self._initialization_requested = True
             try:
                 with self.staff_scope():
-                    self._snapshot = build_snapshot(self.root)
+                    self._snapshot = build_snapshot(self.root, question_queue=self.question_queue)
             except Exception as error:
                 logging.getLogger(__name__).warning('Review snapshot: %s',error)
         self._thread = threading.Thread(target=self._update,name='review-snapshot',daemon=True)
@@ -1963,7 +1986,7 @@ class ReviewSnapshotCache:
             prior_list_records = {key: selected, **prior_list_records}
             if isinstance(scope := report_review_source(selected), ListReportReview):
                 prior_list_records = {scope: selected, **prior_list_records}
-        list_records, item = saved_list_reviews(self.root, prior_list_records, {key, previous_key},
+        list_records, item = saved_list_reviews(self.root, current, prior_list_records, {key, previous_key},
                                                 item, members, current.zone, sources)
         saved_list_records = {identity: list_records[identity] for identity in current.saved_list_records
                               if identity in list_records}
@@ -2046,7 +2069,7 @@ class ReviewSnapshotCache:
             except Exception as error:
                 failure = ' '.join(str(error).splitlines())
                 logging.getLogger(__name__).warning('Review List handoff update (%s): %s', cause, failure)
-        return self._timed_build(cause, lambda: build_snapshot(self.root))
+        return self._timed_build(cause, lambda: build_snapshot(self.root, question_queue=self.question_queue))
 
     def _update(self) -> None:
         last_failure: str | None = None
