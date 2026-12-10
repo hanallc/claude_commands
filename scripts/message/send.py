@@ -8815,6 +8815,22 @@ def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
     return "once_remote" not in state
 
 
+def keep_after_busy_lock(message: Message, options: Options, director: staff.StaffRow, membership: staff.StaffSnapshot,
+                         started: datetime, error: str, *, keeps: bool) -> Result:
+    """Keep the message in the recipient's queue when another delivery holds the lock past the delivery timeout.
+
+    The recipient reads its queue at its next turn. A group release or a pause message has its own store, so it fails.
+    """
+    if not keeps:
+        return Result("failed", f"not sent: {director.name}: {error}")
+    reason = f"{director.name}: {error}, so it is kept for it"
+    message.acceptance.start()
+    enqueue(message, reason, started, recipient=StableRecipient(staff_queue_key(director.id)),
+            order=new_queue_order() if options.to != USER else LEGACY_QUEUE_ORDER, membership=membership)
+    _save_transport_proof(message.acceptance, "accepted")
+    return Result("queued", reason)
+
+
 def urgent_joins_group(key: review_hold.BatchRecipientKey) -> bool:
     """An urgent message joins the saved group only when the group can go now. Otherwise it goes alone at once."""
     reservation = review_hold.reserved_batch(key)
@@ -9247,7 +9263,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             try:
                 _ = delivery_access.enter_context(review_hold.pause_lock(director.id, timeout=options.timeout))
             except TimeoutError as error:
-                return Result("pending", f"{director.name}: {error}")
+                return keep_after_busy_lock(message, options, director, membership, started, str(error),
+                                            keeps=not batch_delivery and pause_delivery is PauseDelivery.ORDINARY)
             current = staff.authority_snapshot().by_id(director.id)
             waits_for_input = (
                 wait is review_hold.BatchWait.WHILE_TYPING and batch_key is not None

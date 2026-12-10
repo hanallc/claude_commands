@@ -184,7 +184,9 @@ When no daemon listens on the saved socket, the release reads the thread transcr
 A submission whose owner process is still alive stays pending.
 An urgent message joins a saved group only when the group can go at once.
 Otherwise the urgent message goes alone at once, and the group stays for its next release.
-The conversation lock for a staff recipient waits at most the delivery timeout. Then the send is pending.
+The conversation lock for a staff recipient waits at most the delivery timeout.
+Then the message goes to the recipient's queue with the result "queued", and the recipient reads it at its next turn.
+A group release or a pause message has its own store, so its send fails with the reason.
 An early timer schedules the current release time when necessary.
 An early director callback returns after it schedules the later release.
 If a director group timer cannot start, the new message uses normal delivery.

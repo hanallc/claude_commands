@@ -12274,6 +12274,34 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(result.outcome, "sent", result.detail)
         self.assertEqual([message.text for message in self.relayed], ["You have returned."])
 
+    def test_a_send_while_the_conversation_lock_is_held_past_the_limit_is_kept_and_delivered(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        held = Event()
+        free = Event()
+
+        def hold() -> None:
+            with review_hold.pause_lock(member.id):
+                held.set()
+                _ = free.wait(TEST_HANG_GUARD_SECS)
+
+        with ThreadPoolExecutor(1) as pool:
+            holder = pool.submit(hold)
+            self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
+            busy = send.send(local_options(["--to", member.name, "--from", "fixture", "--text", "Kept while busy.",
+                                            "--timeout", "0.2"]))
+            free.set()
+            holder.result()
+        self.assertEqual(busy.outcome, "queued", busy.detail)
+        self.assertIn("so it is kept for it", busy.detail)
+        self.assertEqual(self.relayed, [])
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(member.current_session)}):
+            self.assertIn("Kept while busy.", send.pending(None))
+            self.assertEqual(send.pending(None), "")
+        after = send.send(local_options(["--to", member.name, "--from", "fixture", "--text", "Lock is free."]))
+        self.assertEqual(after.outcome, "sent", after.detail)
+        self.assertEqual([message.text for message in self.relayed], ["Lock is free."])
+
     def test_a_delivered_keyed_send_retires_its_queued_copy(self) -> None:
         self.session("id-1", "recipient")
         self.outcome = send.Result("queued", "relay unavailable")
