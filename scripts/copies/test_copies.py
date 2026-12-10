@@ -1208,10 +1208,12 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
                 pass
             (record,) = root.rglob("roots.json")
             before = sorted(root.rglob("*"))
-            with self.subTest("held root"), (record.parent / "roots.lock").open("rb") as lease:
+            # A release removes an unheld lock file (List 2645), so the holder creates it as publication_lock does.
+            with self.subTest("held root"), (record.parent / "roots.lock").open("ab") as lease:
                 fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 with self.assertRaisesRegex(BlockingIOError, "publication root record is held"):
                     _ = copies.remove_leased_mirror(mirror, args)
+            (record.parent / "roots.lock").unlink()
             invalid = json.dumps({str(names[0].root): [0, 0]})
             _ = record.write_text(invalid, encoding="utf-8")
             with self.subTest("changed root"), self.assertRaisesRegex(ValueError, "publication root identity changed"):
