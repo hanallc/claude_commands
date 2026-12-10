@@ -21,13 +21,15 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import build_folders, conf
+from scripts.lib import build_folders, cancellation, conf
 from scripts.lib.copy_record import CopyError
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.atomic_file import write_text_atomic
@@ -36,6 +38,7 @@ from scripts.production.gate_modules import FAST_TRACK_IMPORTS, read_import_path
 
 
 CHECK_ENV_EXCLUSIONS = ("PYTHONUNBUFFERED", "REFUSAL_WATCH_INVENTORY", "STAFF_OPERATION_FD")
+CHECK_LIMIT_REFUSAL = "over the fast-track time limit; use the normal path"
 
 
 class Refused(Exception):
@@ -50,6 +53,7 @@ class PublishedFailure(Exception):
 class FastTrackLimits:
     max_changed_lines: int
     max_files: int
+    check_time_limit_seconds: float
     max_push_attempts: int
     refused_paths: tuple[str, ...]
 
@@ -117,6 +121,7 @@ def limits(settings_read: conf.ConfigRead) -> FastTrackLimits:
     return FastTrackLimits(
         max_changed_lines=settings_read.whole("max_changed_lines"),
         max_files=settings_read.whole("max_files"),
+        check_time_limit_seconds=settings_read.number("check_time_limit_seconds"),
         max_push_attempts=settings_read.whole("max_push_attempts"),
         refused_paths=settings_read.words("refused_paths"),
     )
@@ -361,7 +366,8 @@ def mark_reviewed(unit: str, commits: list[str], review_pass: str) -> None:
                 save_attempt(path, attempt)
 
 
-def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], imports: tuple[str, ...]) -> None:
+def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], imports: tuple[str, ...],
+                  deadline: float) -> None:
     from scripts.build_queue.first_step import FirstStepRefused
     from scripts.copies import copies
 
@@ -371,22 +377,41 @@ def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], impor
             raise Refused(f"test module must be in a suite folder under scripts/: {module}")
         command.extend(("--module", module.relative_to("scripts").as_posix()))
     args = copies.CopyArguments(repo=str(repo), owner=owner)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Refused(CHECK_LIMIT_REFUSAL)
+    timer = threading.Timer(min(remaining, threading.TIMEOUT_MAX), signal.pthread_kill,
+                            (threading.get_ident(), signal.SIGTERM))
     excluded = {key: os.environ.pop(key) for key in CHECK_ENV_EXCLUSIONS if key in os.environ}
     try:
         assignments = {FAST_TRACK_IMPORTS: json.dumps(imports)} if imports else None
-        status = copies.run_copy(args, command, copies.CommittedSource(commit), copies.NO_MERGE,
-                                 assignments=assignments)
+        # Install the handler before the timer can stop copy preparation.
+        with copies.term_ends_run():
+            try:
+                cancellation.start_masked_thread(timer)
+                status = copies.run_copy(args, command, copies.CommittedSource(commit), copies.NO_MERGE,
+                                         assignments=assignments)
+            finally:
+                with cancellation.defer_cleanup_signals():
+                    timer.cancel()
+                    if timer.ident is not None:
+                        timer.join()
     except copies.RunTerminated as error:
+        if time.monotonic() >= deadline:
+            raise Refused(CHECK_LIMIT_REFUSAL) from error
         raise Refused("the queued fast check was stopped") from error
     except FirstStepRefused as error:
         raise Refused(" ".join(str(error).splitlines())) from error
     finally:
         os.environ.update(excluded)
+    if time.monotonic() >= deadline:
+        raise Refused(CHECK_LIMIT_REFUSAL)
     if status:
         raise Refused(f"fast check failed (exit {status}): {' '.join(command)}")
 
 
 def fast_check(repo: Path, commit: str, owner: str, paths: list[str], config: FastTrackLimits) -> None:
+    deadline = time.monotonic() + config.check_time_limit_seconds
     check_paths(paths, config)
     python_paths = [Path(p) for p in paths if p.endswith(".py")]
     try:
@@ -400,7 +425,7 @@ def fast_check(repo: Path, commit: str, owner: str, paths: list[str], config: Fa
         for pattern in (f"test_{path.stem}.py", f"test_{path.stem}_*.py"):
             modules.update(p.relative_to(repo) for p in (repo / path.parent).glob(pattern))
     if modules or imports:
-        check_modules(repo, commit, owner, modules, imports)
+        check_modules(repo, commit, owner, modules, imports, deadline)
 
 
 def drop_recovery_refs(runner: GitRunner, repo: Path, prefix: str) -> None:

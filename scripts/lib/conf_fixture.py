@@ -527,6 +527,7 @@ TEST_CONFIG_DEFAULTS = {
         "cleanup.list_only_reason.natedev=shared tool cache\n"
     ),
     "fast_track.conf": (
+        "check_time_limit_seconds=30\n"
         "fetch_lock_wait_seconds=0.5\n"
         "refused_paths=settings.json scripts/hooks/* scripts/lib/py .local/state/staff/staff.json **/staff.json scripts/production/staff.py scripts/production/staff_sources.py scripts/production/production_lifecycle.py scripts/production/add_unit.py scripts/production/add_showrunner.py scripts/production/promote_showrunner.py scripts/production/showrunner_parent.py scripts/production/staff_move.py scripts/production/transfer_unit.py scripts/production/rename*.py scripts/production/unit_move.py scripts/accounts/moves.py scripts/accounts/next_moves.py scripts/accounts/accounts.py scripts/agents/*.py scripts/production/gate.py scripts/production/merge_checkpoint.py scripts/direct/verify.sh scripts/production/build_hold.py scripts/production/fast_track.py config/fast_track.conf\n"
     ),

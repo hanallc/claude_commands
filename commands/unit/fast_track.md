@@ -25,14 +25,15 @@ Name only the fix's files, including new files.
 The command takes their changes against HEAD and refuses paths outside the repo, empty patches, and conflicts with main.
 The command refuses changed paths that match `refused_paths` in `config/fast_track.conf`.
 
-That file sets `max_changed_lines`, `max_files`, `max_push_attempts`,
-`fetch_lock_attempts`, and `fetch_lock_wait_seconds`.
+That file sets `max_changed_lines`, `max_files`, `check_time_limit_seconds`,
+`max_push_attempts`, `fetch_lock_attempts`, and `fetch_lock_wait_seconds`.
 The command refuses a request if a key is missing or invalid.
 Use the normal phase path when a limit is exceeded.
 
 The command applies and commits the patch in a shared clone of origin/main.
 It submits the matching test modules and changed Python imports in one `copies.py run` on that commit.
 The queue selects an eligible machine.
+The queue wait, tests, and imports share the `check_time_limit_seconds` limit for each attempt.
 The AWS run uses the standard test time limits and cost records.
 A failed check leaves the worktree edits in place and publishes nothing.
 The nightly run checks types.

@@ -1409,6 +1409,7 @@ New files can be selected.
 The command applies the patch with `git apply --3way`.
 It sends the selected test modules and changed Python imports to the queue in one `gate.py --tests-only` call.
 The gate runs the tests and imports from the candidate commit.
+Each attempt uses `check_time_limit_seconds` for the queue wait and the gate run together.
 The gate uses the assigned target's limits and checks the tripwire markers.
 An empty test helper can pass discovery.
 A failed package import fails the gate.
