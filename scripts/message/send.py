@@ -165,6 +165,7 @@ from scripts.message.review_hold import (
     MESSAGE_LINE_BREAK, quote_sender_lines as quote_sender_lines, sent_line as sent_line,
 )
 from scripts.message.send_result import (
+    HANDOFF_HEADER, HandoffWait,
     Outcome as Outcome, EXIT as EXIT, OUTCOME_HEADERS as OUTCOME_HEADERS,
     OutcomeHeader as OutcomeHeader, NoOutcomeHeader as NoOutcomeHeader, parse_outcome as parse_outcome,
     ConfirmedSendOutcome as ConfirmedSendOutcome, UnconfirmedSendOutcome as UnconfirmedSendOutcome,
@@ -959,6 +960,18 @@ class Result(NamedTuple):
     detail: str
     failure: FailureText = NO_FAILED_PUSH
     receiver: str = ""
+
+
+class PauseHandoff(Result):
+    """The pause hold has the message."""
+
+    wait: HandoffWait = HandoffWait.RESUME
+
+
+class BatchHandoff(Result):
+    """The batch has the message."""
+
+    wait: HandoffWait = HandoffWait.BATCH
 
 
 class RepeatGuardHeld(Result):
@@ -6298,7 +6311,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
         return Result("skipped", detail, failure, receiver)
     if options.delivery_id:
         if parsed.outcome == "skipped" and is_once_accepted_skip(detail):
-            return Result("skipped", ONCE_ACCEPTED, failure, receiver)
+            result_type = BatchHandoff if parsed.wait is HandoffWait.BATCH else Result
+            return result_type("skipped", ONCE_ACCEPTED, failure, receiver)
         if parsed.outcome == "pending" and detail.startswith(_staff_delivery_uncertainty(options.delivery_id)):
             return Result("pending", detail, failure, receiver)
     if once_key is not None:
@@ -6318,6 +6332,10 @@ def remote(message: Message, host: str, options: Options) -> Result:
         detail += "\n" + parsed.payload
     if parsed.outcome == "held" and repeat_guard_held:
         return RepeatGuardHeld("held", f"on {host}: {detail}", failure, receiver)
+    if parsed.wait is HandoffWait.RESUME:
+        return PauseHandoff(parsed.outcome, f"on {host}: {detail}", failure, receiver)
+    if parsed.wait is HandoffWait.BATCH:
+        return BatchHandoff(parsed.outcome, f"on {host}: {detail}", failure, receiver)
     return Result(parsed.outcome, f"on {host}: {detail}", failure, receiver)
 
 
@@ -8312,7 +8330,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     if transferred:
                         assert isinstance(hold, review_hold.DirectorPauseHold)
                         review_hold.transfer_batch_to_pause(key, remaining, hold, at)
-                        result = Result("kept", f"the group is held in {hold.path}")
+                        result = PauseHandoff("kept", f"the group is held in {hold.path}")
                     else:
                         result = route_director_batch(session, remaining, generation, owner, row, membership, stopped=stopped)
                 if isinstance(result, DirectorBatchUndeliverable):
@@ -8588,7 +8606,7 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
                 try:
                     if review_hold.producer_message_is_saved(batch_key, saved):
                         _save_transport_proof(message.acceptance, "accepted")
-                        return Result("kept", f"saved for the next batch to {row.name}")
+                        return BatchHandoff("kept", f"saved for the next batch to {row.name}")
                 except (OSError, ValueError) as error:
                     print(f"director group for {row.current_session}: {one_line(str(error))}", file=sys.stderr)
                     return DirectorBatchFallback(held, director_fallback_receipt(saved))
@@ -8597,9 +8615,9 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             raise
         if isinstance(kept, review_hold.AlreadyKeptForReview):
             _save_transport_proof(message.acceptance, "accepted")
-            return Result("skipped", ONCE_ACCEPTED if message.once_per_key
-                          or isinstance(message.acceptance, StaffTransportAcceptance)
-                          else f"key {message.key!r} is already held for {row.name}")
+            return BatchHandoff("skipped", ONCE_ACCEPTED if message.once_per_key
+                                or isinstance(message.acceptance, StaffTransportAcceptance)
+                                else f"key {message.key!r} is already held for {row.name}")
         _save_transport_proof(message.acceptance, "accepted")
         if urgent:
             result = release_producer_batch(batch_key, urgent_id=saved.message_id)
@@ -8609,7 +8627,7 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
                 result = release_producer_batch(batch_key, urgent_id=saved.message_id)
             if result.outcome in ("sent", "kept") and not review_hold.producer_message_is_saved(batch_key, saved):
                 return result
-        return Result("kept", f"saved for the next batch to {row.name}")
+        return BatchHandoff("kept", f"saved for the next batch to {row.name}")
     except (OSError, ValueError, staff.StaffRefused) as error:
         if is_director:
             print(f"director group for {row.current_session}: {one_line(str(error))}", file=sys.stderr)
@@ -8919,8 +8937,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                         batch_key = review_hold.BatchRecipientKey(str(director.id))
                         _ = release_producer_batch(batch_key)
                         if key is not None and review_hold.producer_key_is_saved(batch_key, key):
-                            return Result("skipped", ONCE_ACCEPTED if message.once_per_key else
-                                          f"key {key!r} is already held for {director.name}")
+                            return BatchHandoff("skipped", ONCE_ACCEPTED if message.once_per_key else
+                                                f"key {key!r} is already held for {director.name}")
                     evidence = recorded_delivery(replace(message, to=stable.value), window, started,
                                                  aliases=(attempt_recipient.value, destination))
                     if isinstance(evidence, RepeatAccepted):
@@ -8932,7 +8950,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                         review_hold.transfer_batch_to_pause(
                             review_hold.BatchRecipientKey(str(director.id)), producer_release, pause_hold, started.timestamp())
                         _save_transport_proof(message.acceptance, "accepted")
-                        return Result("kept", f"{director.name} is paused; held in {pause_hold.path}")
+                        return PauseHandoff("kept", f"{director.name} is paused; held in {pause_hold.path}")
                     saved = review_hold.ReviewMessage(display, started.timestamp(),
                         delivery_preview(text, urgent=options.urgent), sender_native_id(stamp),
                         key=key or "", key_recipient=stable.value, once_per_key=options.once_per_key)
@@ -8940,7 +8958,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                     pause_hold.keep((review_hold.PauseHeldMessage.incoming(saved),), started.timestamp())
                     _save_transport_proof(message.acceptance, "accepted")
                     record_acceptance(replace(message, to=stable.value), started)
-                    result = Result("kept", f"{director.name} is paused; held in {pause_hold.path}")
+                    result = PauseHandoff("kept", f"{director.name} is paused; held in {pause_hold.path}")
                     address = f"{CODEX_PREFIX if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
                                   else SESSION_PREFIX}{director.current_session}"
                     if not options.no_accounting:
@@ -9499,6 +9517,8 @@ def main(argv: list[str]) -> int:
             outcome = ("pending" if options.review_delivery and isinstance(result, UncertainRelayDelivery)
                        else result.outcome)
             print(f"{outcome.upper()}: {result.detail}")
+            if options.review_delivery and isinstance(result, (PauseHandoff, BatchHandoff)):
+                print(HANDOFF_HEADER + result.wait)
             if options.report_recipient and isinstance(result, RepeatGuardHeld):
                 print(REPEAT_GUARD_REPORT, file=sys.stderr)
             if outcome == "failed" and options.to.startswith("uds:"):

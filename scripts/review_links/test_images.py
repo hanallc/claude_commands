@@ -476,7 +476,9 @@ class ImagesTests(ImagesFixture):
     def test_updates_keep_zoom_and_feedback_working_after_an_older_script_reloads(self) -> None:
         older = self.register()
         older["registered_at"] = (datetime.now(UTC) - timedelta(days=9)).isoformat(timespec="seconds")
-        image_store.write_record(images.images_root(self.root) / older["id"], older)
+        directory = images.images_root(self.root)
+        image_store.write_record(directory / older["id"], older)
+        image_store.write_answers(directory, image_store.new_answers(older))
         current = images.render(self.status).decode()
         marker = f'data-script-version="{images.SCRIPT_VERSION}"'
         self.assertEqual(current.count(marker), 1)
@@ -1235,9 +1237,12 @@ class ImagesTests(ImagesFixture):
         self.assertEqual(image_store.read_answers(directory, older["id"]).get("replaced_by"), newer["id"])
         token = images.request_token(images.console_token(self.root), older["id"])
         body = urlencode({"image": older["id"], "token": token, "action": "feedback", "feedback": "Too dark."})
-        with self.assertRaisesRegex(question_record.AnswerRefused, f"replaced by a newer copy, {newer['id']}"):
-            self.submit(body)
-        self.assertEqual(self.sent, [])
+        self.submit(body)
+        self.submit(body)
+        (_, _, message), = self.sent
+        self.assertIn(f"Feedback on picture {older['id']}.", message)
+        self.assertIn("Feedback: Too dark.", message)
+        self.assertNotIn(newer["id"], message)
         self.assertEqual(images.replace_older_copies(self.root, newer), ())
 
     def test_clean_links_counts_stale_links_and_repairs_each_keeper_once(self) -> None:
@@ -1648,32 +1653,27 @@ class ImagesTests(ImagesFixture):
         })
         with patch.object(change_page, "send_message", side_effect=send):
             moved = the_list.update(keeper.id, item.id, {"producer": keeper.id}, source="morty")
-            with self.assertRaisesRegex(question_record.AnswerRefused, "The List producer changed"):
-                self.submit(body)
-            self.assertEqual(calls, [])
+            self.submit(body)
+            self.assertEqual([recipient for recipient, _ in calls], [self.owner_id()])
             self.assertEqual(the_list.load(keeper.id, item.id), moved)
-            with self.assertRaises(FileNotFoundError):
-                _ = image_store.read_answers(images.images_root(self.root), record["id"])
+            calls.clear()
+            words = "Check the route after the producer returns."
+            fields = parse_qs(body)
+            fields["feedback"] = [words]
+            body = urlencode(fields, doseq=True)
 
             _ = the_list.update(keeper.id, item.id, {"producer": producer.id}, source="morty")
             with self.assertRaisesRegex(images.AnswerNotSent, "has not confirmed"):
                 self.submit(body)
             self.assertIn(record["id"], images.render(self.status).decode())
-            before_retry = calls.copy()
-            saved = the_list.load(keeper.id, item.id)
-            with self.assertRaisesRegex(question_record.AnswerRefused, "The receivers changed"):
-                self.submit(body)
-            self.assertEqual(calls, before_retry)
-            self.assertEqual(the_list.load(keeper.id, item.id), saved)
-            _ = the_list.update(keeper.id, item.id, {"producer": keeper.id}, source="morty")
+            moved = the_list.update(keeper.id, item.id, {"producer": keeper.id}, source="morty")
             refreshed = images.render(self.status).decode()
             self.assertRegex(refreshed, rf'<template data-image-answer-route="{re.escape(shown[1])}"'
                              + rf' data-send-receiver="{re.escape(producer.name)}"'
                              + rf' data-answer-action="feedback"[^>]+data-answer-words="{re.escape(words)}"')
-            fields = parse_qs(body)
-            fields["recipients"] = [json.dumps([producer.id])]
             online = True
-            self.submit(urlencode(fields, doseq=True))
+            self.submit(body)
+            self.assertEqual(the_list.load(keeper.id, item.id), moved)
         self.assertEqual([recipient for recipient, _ in calls], [self.owner_id(), *([producer.id] * 4)])
         self.assertEqual(len({key for _, key in calls}), 1)
         self.assertNotIn(record["id"], images.render(self.status).decode())
@@ -1820,13 +1820,13 @@ if (sessionStorage.getItem('probe-phase')) document.querySelector('#image-SECOND
  const [stale,saved] = IDS;
  const failures = [], check = (ok, message) => {if (!ok) failures.push(message);};
  const root = document.querySelector('[data-images]');
- const notice = document.querySelector('[data-image-draft-notice="'+stale+'"]');
+ const draft = document.getElementById('image-draft-'+stale);
  const card = root.querySelector('[data-removed-image="'+saved+'"]');
  const error = () => document.querySelector('[data-image-draft] [data-image-status]')?.textContent;
- check(!root.querySelector('[data-unsent-image-draft]') && !root.innerText.includes('Unsent feedback'),
-       'A stale draft adds no picture card.');
- check(notice?.querySelector('textarea')?.value === 'Keep these words.', 'The notice keeps the stale words.');
- check(root.querySelectorAll('article').length === 1, 'The linked removed picture has one card.');
+ check(draft?.querySelector('textarea')?.value === 'Keep these words.', 'The feedback form keeps the stale words.');
+ check(draft?.querySelector('[value=feedback]') && !draft.innerText.includes('Discard draft'),
+       'The feedback form can send the stale words.');
+ check(root.querySelectorAll('article').length === 2, 'The linked removed picture and the draft each have one card.');
  check(card?.querySelector('img') && card.querySelector('[value=retry]'), 'The picture and Retry share a card.');
  check(card?.querySelector('textarea')?.value === 'Use a shorter title.', 'The different draft stays editable.');
  const fold = card?.querySelector('[data-log-toggle]');
@@ -3851,11 +3851,12 @@ class ImagesServerTests(ImagesFixture):
         self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 200)
         browser.navigate(url)
         inspect = r"""(()=>{
- const root=document.querySelector('[data-images]');
- const field=document.querySelector('[data-image-draft-notice] textarea');
- return {words:field?.value,readonly:field?.readOnly,pictures:root.querySelectorAll('[data-image],form').length};
+ const field=document.getElementById('feedback-'+PICTURE);
+ return {words:field?.value, readonly:field?.readOnly,
+         discard:document.body.textContent.includes('Discard draft')};
 })()"""
-        self.assertEqual(run(inspect), {"words": draft, "readonly": True, "pictures": 0})
+        self.assertEqual(run(inspect.replace("PICTURE", json.dumps(identity))),
+                         {"words": draft, "readonly": False, "discard": False})
 
         other = self.register("Another picture")["id"]
         other_draft = "Keep this other draft."
@@ -3865,71 +3866,82 @@ class ImagesServerTests(ImagesFixture):
         other_approval = urlencode({"image": other, "token": other_token, "action": "approved"})
         self.assertEqual(self.http("POST", images.PAGE_PATH, other_approval)[0], 200)
 
-        def refresh() -> None:
-            _ = run(r"""new Promise(resolve=>{
- const list=document.querySelector('[data-images]');
- const observer=new MutationObserver(()=>{
-  if (!list.isConnected) {observer.disconnect(); resolve();}
- });
- observer.observe(list.parentElement,{childList:true});
- document.dispatchEvent(new Event('visibilitychange'));
-})""")
-
-        def check_delete(picture: str) -> None:
-            selector = f'[data-image-draft-notice="{picture}"] button'
-            delete_button = f"document.querySelector({json.dumps(selector)})"
-            _ = run(f"({delete_button}).focus()")
-            self.assertEqual(run(f"document.activeElement === ({delete_button})"), True)
-            refresh()
-            self.assertEqual(run(f"document.activeElement === ({delete_button})"), True,
-                             "Refresh must keep focus on Discard draft.")
-            self.assertEqual(run(r"""(async()=>{
- const card=document.querySelector('[data-image-draft-notice="'+PICTURE+'"]');
- const field=card.querySelector('textarea');
- const buttons=[...card.querySelectorAll('button')];
- const requests=[], fetchPage=window.fetch;
- window.fetch=(...args)=>{requests.push(args[0]); return fetchPage(...args);};
- try {
-  buttons.find(button=>button.textContent==='Discard draft')?.click();
-  await Promise.resolve();
-  return {words:field.value, readonly:field.readOnly,
-          buttons:buttons.map(button=>button.textContent), shown:card.isConnected, requests};
- } finally {window.fetch=fetchPage;}
-})()""".replace("PICTURE", json.dumps(picture))),
-                             {"words": draft, "readonly": True, "buttons": ["Discard draft"], "shown": False,
-                              "requests": []})
-
-            remaining = r"""(()=>{
- const saved=JSON.parse(sessionStorage.getItem('images.answer-drafts:'+location.pathname) || '[]');
- return {shown:!!document.querySelector('[data-image-draft-notice="'+PICTURE+'"]'),
-         other:document.querySelector('[data-image-draft-notice="'+OTHER+'"] textarea')?.value,
-         stored:saved.map(([id,draft])=>[id,draft.words])};
-})()""".replace("PICTURE", json.dumps(picture)).replace("OTHER", json.dumps(other))
-            expected = {"shown": False, "other": other_draft, "stored": [[other, other_draft]]}
-            self.assertEqual(run(remaining), expected)
-            refresh()
-            self.assertEqual(run(remaining), expected)
-
-            with patch.object(images, "SCRIPT_VERSION", "discard-probe"):
-                browser.loaded.clear()
-                _ = run("document.dispatchEvent(new Event('visibilitychange'))")
-                deadline = time.monotonic() + 15
-                while not browser.loaded:
-                    _ = browser.read(deadline)
-                self.assertEqual(run("document.querySelector('[data-page-status]').dataset.scriptVersion"),
-                                 "discard-probe")
-            self.assertEqual(run(remaining), expected)
-
-        for source in ("approved in another tab", "removed without an answer record"):
-            with self.subTest(source=source):
+        for reason in ("approved in another tab", "removed without any answer", "replaced"):
+            with self.subTest(reason=reason):
                 target = identity
-                if source == "removed without an answer record":
-                    target = self.register("Removed picture")["id"]
+                if reason != "approved in another tab":
+                    picture = self.register(reason)
+                    target = picture["id"]
                     browser.navigate(url)
                     edit(target, draft)
-                    shutil.rmtree(images.images_root(self.root) / target)
+                    if reason == "replaced":
+                        newer = self.register(reason)
+                        self.assertEqual(images.replace_older_copies(self.root, newer), (target,))
+                    else:
+                        shutil.rmtree(images.images_root(self.root) / target)
                 browser.navigate(url)
-                check_delete(target)
+                self.assertEqual(run(inspect.replace("PICTURE", json.dumps(target))),
+                                 {"words": draft, "readonly": False, "discard": False})
+                self.sent.clear()
+                result = run(r"""(async()=>{
+ const field=document.getElementById('feedback-'+PICTURE);
+ const finished = new Promise(resolve => {
+  const list=document.querySelector('[data-images]');
+  const observer=new MutationObserver(()=>{
+   if (!list.isConnected) {observer.disconnect(); resolve();}
+  });
+  observer.observe(list.parentElement,{childList:true});
+ });
+ field.form.requestSubmit(field.form.querySelector('[value=feedback]'));
+ await finished;
+ return {present:!!document.getElementById('feedback-'+PICTURE),
+         other:document.getElementById('feedback-'+OTHER)?.value};
+})()""".replace("PICTURE", json.dumps(target)).replace("OTHER", json.dumps(other)))
+                self.assertEqual(result, {"present": False, "other": other_draft})
+                (_, _, message), = self.sent
+                self.assertIn(f"Feedback on picture {target}.", message)
+                self.assertIn(draft, message)
+                browser.navigate(url)
+                self.assertEqual(run(f"document.getElementById('feedback-'+{json.dumps(other)}).value"), other_draft)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_feedback_from_an_old_card_keeps_the_new_answer_open(self) -> None:
+        identity = self.register()["id"]
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+        browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}")
+        token = images.request_token(images.console_token(self.root), identity)
+        self.submit(urlencode({"image": identity, "token": token, "action": "question", "feedback": "Which check passed?"}))
+        images.answer_question(self.root, identity, "Q1", "The width check passed.")
+        self.sent.clear()
+        probe = r"""(async()=>{
+ const root=document.querySelector('[data-images]');
+ const form=root.querySelector('form[data-image-form]');
+ const oldRound=!root.querySelector('[data-question="Q1"]');
+ form.elements.feedback.value='Use a darker border.';
+ form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ const done=new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if (!root.isConnected) {observer.disconnect(); resolve();}
+  });
+  observer.observe(root.parentElement,{childList:true});
+ });
+ form.requestSubmit(form.querySelector('[value=feedback]'));
+ await done;
+ return {oldRound, answer:document.querySelector('[data-question="Q1"]')?.textContent,
+         draft:document.querySelector('textarea[name=feedback]')?.value};
+})()"""
+        reply = browser.command("Runtime.evaluate", {"expression": probe, "awaitPromise": True,
+                                                      "returnByValue": True}, browser.session)
+        self.assertNotIn("exceptionDetails", reply, reply)
+        result = cast(dict[str, object], cast(dict[str, object], reply["result"])["value"])
+        self.assertIs(result["oldRound"], True)
+        self.assertIn("The width check passed.", str(result["answer"]))
+        self.assertEqual(result["draft"], "")
+        (_, _, message), = self.sent
+        self.assertIn(f"Feedback on picture {identity}.", message)
+        self.assertIn("Use a darker border.", message)
+        self.assertNotIn("feedback_at", image_store.read_record(images.images_root(self.root) / identity))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_approved_images_stay_hidden_through_stale_refreshes_and_reload(self) -> None:
@@ -4203,13 +4215,13 @@ function refreshImages() {
                     _ = browser.read(deadline)
                 shown = run(r"""(()=>{
  const root=document.querySelector('[data-images]');
- const notice=document.querySelector('[data-image-draft-notice]');
- return [root.querySelectorAll('article').length, notice.querySelector('textarea').value,
-         Math.round(notice.parentElement.getBoundingClientRect().width)];
+ const draft=root.querySelector('article[data-image-draft]');
+ return [root.querySelectorAll('article').length, draft.querySelector('textarea').value,
+         Math.round(draft.getBoundingClientRect().width)];
 })()""")
                 self.assertIsInstance(shown, list)
                 cards, words, width = cast(list[object], shown)
-                self.assertEqual((cards, words), (0, "Keep these words."))
+                self.assertEqual((cards, words), (1, "Keep these words."))
                 self.assertGreaterEqual(cast(int, width), min(680, viewport - 64))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -4537,8 +4549,9 @@ function refreshImages() {
             now = datetime.now(UTC).timestamp()
             held = review_hold.ReviewMessage(sender, now, words, key=key)
             hold.keep((review_hold.PauseHeldMessage.incoming(held),), now)
-            detail = f"{owner.name} is paused; held in {hold.path}"
-            return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("kept", detail, "")), ""
+            result = send_result.send_outcome(0, "KEPT: The hold has the words.\nSEND_HANDOFF: resume\n")
+            assert isinstance(result, send_result.ConfirmedSendOutcome)
+            return result, ""
 
         def post(_data: bytes) -> tuple[int, bytes]:
             with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
@@ -4553,7 +4566,8 @@ function refreshImages() {
  const failures = [], check = (ok, message) => {if (!ok) failures.push(message);};
  const reply = await fetch(location.pathname, {method:'POST',body:'send'});
  const result = await reply.json();
- check(reply.ok && result.pause_notice?.includes('after resume'), 'The pause hold accepts the answer.');
+ check(reply.ok && result.waits?.[0]?.wait === 'resume', 'The pause hold accepts the answer.');
+ check(!document.querySelector('[data-image-pause-notice]'), 'The page has no pause status line.');
  check(result.retry === false, 'A pause hold offers no Retry.');
  await fetch('/results', {method:'POST',body:JSON.stringify(failures)});
 })();
@@ -4581,7 +4595,27 @@ function refreshImages() {
         self.assertEqual(len(self.sent), 1)
         self.assertNotIn(record["id"], self.http("GET", images.PAGE_PATH)[2].decode())
 
-    def test_queued_answer_stays_unconfirmed_during_its_repeat_window(self) -> None:
+    def test_held_answers_name_the_wait_and_offer_no_retry(self) -> None:
+        for code, header, wait in (
+                (0, "KEPT: The batch has the words.\nSEND_HANDOFF: batch", "batch"),
+                (0, "SKIPPED: key 'review:fixture' is already held for shot-owner", "batch"),
+                (1, "QUEUED: The owner is offline.", "queued"),
+                (5, "PENDING: The sender is checking acceptance.", "pending")):
+            with self.subTest(header=header):
+                identity = self.register()["id"]
+                token = images.request_token(images.console_token(self.root), identity)
+                body = urlencode({"image": identity, "token": token, "action": "feedback", "feedback": "Use a darker border."})
+                with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+                      patch.object(unrouted_alert, "message_outcome", return_value=(send_result.send_outcome(code, header), "")) as wire):
+                    status, _, payload = self.http("POST", images.PAGE_PATH, body)
+                    wire.assert_called_once()
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(json.loads(payload), {"state": "done", "waits": [{"recipient": "shot-owner", "wait": wait}]})
+                page = self.http("GET", images.PAGE_PATH)[2]
+                self.assertNotIn(f'data-image="{identity}"'.encode(), page)
+                self.assertNotIn(b'value="retry"', page)
+
+    def test_queued_answer_is_accepted_during_its_repeat_window(self) -> None:
         from scripts.message import send
 
         recipient = self.owner_id()
@@ -4589,23 +4623,18 @@ function refreshImages() {
         stamp = datetime.now(UTC).isoformat()
         reply = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(
             "skipped", send.key_window_skip_reason(key, recipient, stamp, 52560000), ""))
-        state = review_hold.message_state_directory()
-        state.mkdir(parents=True, exist_ok=True)
-        _ = (state / "log.jsonl").write_text(json.dumps({
-            "time": stamp, "key": key, "outcome": "queued", "detail": "The session is offline.",
-        }) + "\n", encoding="utf-8")
         with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
-              patch.object(send, "STATE", state),
-              patch.object(send, "read_key_states", return_value={key: {"last": {recipient: stamp}}}),
+              patch.object(send, "read_key_states", side_effect=AssertionError("Unexpected receipt read.")),
               patch.object(unrouted_alert, "message_outcome", return_value=(reply, ""))):
             for paused in (False, True):
                 with self.subTest(paused=paused):
                     if paused:
                         _ = staff.pause(recipient, "Test pause")
                     delivery = images.ImageAnswerDelivery("An ordinary queued answer.")
-                    self.assertIsInstance(delivery.send(recipient, images.SENDER, key), change_page.DeliveryUnconfirmed)
+                    self.assertEqual(delivery.send(recipient, images.SENDER, key),
+                                     change_page.DeliveryConfirmed(already_accepted=True))
 
-    def test_retry_uses_the_existing_local_handoff_receipt(self) -> None:
+    def test_retry_accepts_a_handoff_without_reading_the_large_log(self) -> None:
         from scripts.message import send
 
         record = self.register()
@@ -4619,21 +4648,29 @@ function refreshImages() {
             retry_key = next(iter(saved["attempts"]))
             retry = urlencode({"image": identity, "token": token, "action": "retry", "retry_key": retry_key})
             key = retry_key.partition("/")[0]
-            stamp = datetime.now(UTC)
-            receipts = {key: {"last": {self.owner_id(): stamp.isoformat()}}}
-            pause_path = review_hold.PauseFiles(self.owner_id(), "").path
             state = review_hold.message_state_directory()
             state.mkdir(parents=True, exist_ok=True)
-            _ = (state / "log.jsonl").write_text(json.dumps({
-                "time": stamp.isoformat(), "key": key, "outcome": "kept",
-                "detail": f"shot-owner is paused; held in {pause_path}",
-            }) + "\n", encoding="utf-8")
-            with (patch.object(send, "STATE", state),
-                  patch.object(send, "read_key_states", return_value=receipts)):
-                self.assertEqual(self.http("POST", images.PAGE_PATH, retry)[0], 200)
+        log = state / "log.jsonl"
+        with log.open("wb") as stream:
+            _ = stream.seek(512 * 1024 * 1024)
+            _ = stream.write(b"invalid JSON\n")
+        read = Path.open
+
+        def forbid_log(path: Path, *args: object, **kwargs: object) -> object:
+            self.assertNotEqual(path, log)
+            return cast(Callable[..., object], read)(path, *args, **kwargs)
+
+        stamp = datetime.now(UTC).isoformat()
+        skip = send.key_window_skip_reason(key, self.owner_id(), stamp, 52560000)
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(send, "STATE", state),
+              patch.object(Path, "open", new=forbid_log),
+              patch.object(unrouted_alert, "message_outcome", return_value=(
+                  send_result.send_outcome(0, f"SKIPPED: {skip}"), ""))):
+            self.assertEqual(self.http("POST", images.PAGE_PATH, retry)[0], 200)
         self.assertNotIn(b'value="retry"', self.http("GET", images.PAGE_PATH)[2])
 
-    def test_staff_queue_receipt_does_not_confirm_a_mockups_answer(self) -> None:
+    def test_staff_queue_receipt_confirms_a_mockups_handoff(self) -> None:
         from scripts.message import send
 
         for name in ("staff", "send", "machines"):
@@ -4659,7 +4696,8 @@ function refreshImages() {
             result = send.send_with_membership(parsed)
             return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(result.outcome, result.detail, "")), ""
 
-        with (patch.object(unrouted_alert, "message_outcome", side_effect=wire),
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(unrouted_alert, "message_outcome", side_effect=wire),
               patch.object(send, "machine", return_value="natedev"), patch.object(send, "STATE", state),
               patch.object(send, "_send_with_review", side_effect=queue) as transport):
             for paused in (False, True):
@@ -4668,9 +4706,11 @@ function refreshImages() {
                 with self.subTest(paused=paused):
                     if paused:
                         _ = staff.pause(owner.id, "Test pause")
-                    self.assertIsInstance(delivery.send(owner.id, images.SENDER, key), change_page.DeliveryUnconfirmed)
+                    self.assertEqual(delivery.send(owner.id, images.SENDER, key), change_page.DeliveryConfirmed())
+                    self.assertIs(delivery.waits[owner.id], send_result.HandoffWait.QUEUED)
                     self.assertTrue(staff.delivery_recorded(owner.id, key))
-                    self.assertIsInstance(delivery.send(owner.id, images.SENDER, key), change_page.DeliveryUnconfirmed)
+                    self.assertEqual(delivery.send(owner.id, images.SENDER, key),
+                                     change_page.DeliveryConfirmed(already_accepted=True))
         self.assertEqual(transport.call_count, 2)
 
     def test_retry_recovers_a_sent_relay_without_sending_again(self) -> None:
@@ -4804,9 +4844,9 @@ function refreshImages() {
             self.assertEqual([recipient for recipient, _ in before_release], [self.owner_id(), *([producer.id] * 3)])
             self.assertEqual(self.http("POST", hold_path + "/send")[0], 200)
             status, _, response = self.http("GET", hold_path)
-            self.assertEqual(status, 400, response)
-            self.assertIn(b"The receivers changed.", response)
-            self.assertEqual(calls, before_release)
+            self.assertEqual(status, 503, response)
+            self.assertIn(b"The producer is offline.", response)
+            self.assertEqual(calls, before_release + [before_release[-1]] * 3)
 
     def test_reload_shows_the_saved_answer_and_retries_only_the_missing_recipient(self) -> None:
         keeper, producer, item = self.list_item()
@@ -4856,15 +4896,13 @@ function refreshImages() {
             before = calls.copy()
             _ = staff.rename(producer.id, "renamed-producer")
             stale = {**retry, "receiver": shown, "recipients": json.dumps([producer.id])}
-            self.assertEqual(self.http("POST", images.PAGE_PATH, urlencode(stale))[0], 400)
-            self.assertEqual(calls, before)
             refreshed = self.http("GET", images.PAGE_PATH)[2].decode()
             button = re.search(r'<button[^>]+aria-label="Retry, ([^"]+)"[^>]+value="retry"', refreshed)
             assert button is not None
             shown = html.unescape(button[1])
-            verified = {**stale, "receiver": shown}
-            status, _, answer = self.http("POST", images.PAGE_PATH, urlencode(verified))
+            status, _, answer = self.http("POST", images.PAGE_PATH, urlencode(stale))
             self.assertEqual(status, 200, answer)
+            self.assertEqual(calls, before + [(producer.id, key)])
             self.assertNotIn(b"notice", answer)
             self.assertEqual(self.http("POST", images.PAGE_PATH, urlencode(retry))[0], 200)
 

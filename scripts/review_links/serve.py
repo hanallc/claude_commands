@@ -5068,10 +5068,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             result: dict[str, object] = {"state": "done"}
             if delivery.draft_confirmed:
                 result["draft_confirmed"] = True
-            if delivery.paused_recipients:
+            if delivery.keep_picture:
+                result["keep_picture"] = True
+            if delivery.waits:
                 members = staff.snapshot()
-                names = ", ".join(members.page_name(identity) for identity in delivery.paused_recipients)
-                result["pause_notice"] = f"The message system will deliver your answer to {names} after resume."
+                result["waits"] = [{"recipient": members.page_name(identity), "wait": wait}
+                                   for identity, wait in delivery.waits]
             self.json_response(200, result)
             return
         if self.headers.get(send_hold.REPLAY_HEADER) == "1" and isinstance(delivery, change_page.MessageDelivery):
