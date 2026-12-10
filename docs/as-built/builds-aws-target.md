@@ -702,8 +702,14 @@ The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and
 Admission uses the saved closed charges while the input revision and accounting day match.
 It reads the shared resource evidence from the start record when the evidence fits within the 32 KiB target.
 The worker prepares spending before it acquires `cost-ledger.lock` and checks the revision before it replaces the record.
+The worker holds the Spot price writer lock during that check and replacement.
+The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
 Cleanup writes the confirmed outcome to history before it replaces the start record.
-A retry keeps the first confirmed outcome and removes the open booking once.
+A retry keeps the first outcome for the same open booking and owner.
+A change to the booking can invalidate a saved outcome before cleanup commits it.
+An older request uses the record's spending time if that time is later.
+Only trials with open bookings have totals in the start record.
+A new booking for a trial can recover its ended charges from history.
 The deployed ledger still uses version 2.
 
 ### Current files for a gate run
