@@ -814,6 +814,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_pilot_move_without_model_edit_keeps_the_account_request.__name__,
             self.test_queued_profile_row_shows_the_pending_reason.__name__,
             self.test_pilot_preview_lists_live_members_of_the_role.__name__,
+            self.test_empty_pilot_roster_opens_the_shared_form.__name__,
             self.test_changed_profile_submits_each_when_choice.__name__,
             self.test_lost_now_result_blocks_scheduling_until_the_same_request_returns.__name__,
             self.test_workers_next_schedules_a_test_group_profile_change.__name__,
@@ -5283,7 +5284,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
     def pilot_form_fixture(self, *, duplicate_names: bool = False, include_workers_choice: bool = False,
                            delay_move_data: bool = False, pilot_workers: bool = False,
-                           mixed_showrunners: bool = False, all_targets: bool = False) -> str:
+                           mixed_showrunners: bool = False, all_targets: bool = False, empty_units: bool = False) -> str:
         self.write_login_notes("claude2", "codex1", "codex2")
         if not include_workers_choice or all_targets:
             self.write_login_notes("claude1", "claude3", "codex3")
@@ -5297,10 +5298,12 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 replace(status_row("claude3"), roles=("showrunners",), selected_roles=("showrunners",)),
                 codex1, replace(status_row("codex2"), tool="codex", weekly_left_percent=42),
                 replace(status_row("codex3"), tool="codex", weekly_left_percent=0))
+        if empty_units:
+            rows = tuple(replace(row, role_counts=()) if "units" in row.roles else row for row in rows)
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(*entries))
         unit = staff.StaffRow(staff.StaffId("test-unit-0"), "unit", "i1716-fixture-unit", staff.StaffRoot(),
                               current_session=staff.StaffId("fixture-unit-session"))
-        roster = (unit,)
+        roster = () if empty_units else (unit,)
         if mixed_showrunners:
             roster += (staff.StaffRow(staff.StaffId("test-showrunner"), "showrunner", "i1716-fixture-showrunner",
                                      staff.StaffRoot(), current_session=staff.StaffId("test-showrunner-session")),
@@ -5322,7 +5325,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                  for role, group, _, name in moves.PROFILE_ROLES]
         script = r"""<script>
 const realFetch=fetch, requests=[], submits=[], accountPosts=[], previews=[];
-const roles=ROLES, members=Array.from({length:14},(_,i)=>({
+const roles=ROLES, members=Array.from({length:UNIT_COUNT},(_,i)=>({
  id:'test-unit-'+i,name:MEMBER_NAMES[i] ?? 'test unit '+i,role:'unit',group:'units',role_label:'unit director',
  profile:'claude:opus:high',family:'claude',account:'claude1',override:false,
 }));
@@ -5396,6 +5399,7 @@ window.fetch=async(path,options)=>{
 </script>""".replace("ROLES", json.dumps(roles)).replace(
             "MEMBER_NAMES", json.dumps(["report", "report" if duplicate_names else "release"])
         ).replace("MIXED_SHOWRUNNERS", json.dumps(mixed_showrunners)).replace(
+            "UNIT_COUNT", "0" if empty_units else "14").replace(
             "DELAY_MOVE_DATA", json.dumps(delay_move_data)).replace("PAGE", json.dumps(html).replace("</", "<\\/"))
         return html.replace("<script>", script + "<script>", 1)
 
@@ -5439,6 +5443,32 @@ window.fetch=async(path,options)=>{
 })();
 </script>"""
         page = self.pilot_form_fixture(mixed_showrunners=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_empty_pilot_roster_opens_the_shared_form(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ try{
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+  const next=document.querySelector('[data-next-button][data-move-group=units]');
+  const move=document.querySelector('[data-pilot-role=unit] [data-move-profile-entry]');
+  for(const button of [next,move]){
+   button.click();
+   if(!dialog.open || !dialog.hasAttribute('data-profile-mode') ||
+      field('[data-pilot-model]').value!=='claude-opus-5-5' ||
+      field('[data-move-preview-count]').textContent!=='0 test members' ||
+      field('[data-move-preview-rows]').childElementCount)
+    failures.push('Open the shared form with an empty member list.');
+   field('[data-move-cancel]').click();
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(empty_units=True)
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
