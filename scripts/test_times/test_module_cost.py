@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+from textwrap import indent
 from typing import TextIO, cast, override
 import unittest
 from unittest import mock
@@ -39,28 +40,32 @@ from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 def install_stage_cpu_sample(tree: Path, path: Path) -> None:
-    # Sample the runner supervisor after it reaps the test and its children.
+    # Sample the supervisor after it reaps the test and its children.
+    # End the fixture supervisor immediately so interpreter shutdown adds no CPU after the sample.
     copy_test_runner(tree)
     runner = tree / "scripts/test_times/module_run.py"
+    # The first __main__ guard disables garbage collection. The last guard starts the runner.
     entry = '\nif __name__ == "__main__":\n'
     source, marker, body = runner.read_text(encoding="utf-8").rpartition(entry)
     if not marker:
         raise AssertionError("The copied runner has no entry point")
     sample = f"""
-    import atexit
-
     sample_runner_pid = os.getpid()
     sample_stage = 'time' if 'TEST_TIMES_OUT' in os.environ else 'trace'
 
-    @atexit.register
-    def record_stage_cpu():
-        if os.getpid() != sample_runner_pid:
-            return
+    try:
+{indent(body, '    ')}
+    except SystemExit as exit_status:
+        if os.getpid() != sample_runner_pid or not isinstance(exit_status.code, int):
+            raise
+        sys.stdout.flush()
+        sys.stderr.flush()
         with open({str(path)!r}, 'a', encoding='utf-8') as output:
             print(sample_stage, cpu_seconds(), file=output)
+        os._exit(exit_status.code)
 
 """
-    _ = runner.write_text(source + marker + sample + body, encoding="utf-8")
+    _ = runner.write_text(source + marker + sample, encoding="utf-8")
 
 
 class ModuleCostTests(unittest.TestCase):
@@ -1141,7 +1146,7 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
     def assert_pass_cpu(self, report: str, module: str, stage_cpu: Path) -> list[str]:
         samples = dict(row.split(maxsplit=1) for row in stage_cpu.read_text(encoding="utf-8").splitlines())
         time_cpu, trace_cpu = float(samples["time"]), float(samples["trace"])
-        # Allow for interpreter exit after the sample and the displayed CPU rounding.
+        # Allow for writing the sample and rounding the displayed CPU.
         tolerance = 0.05
         self.assertGreater(abs(time_cpu - trace_cpu), 2 * tolerance, report)
         rows = report.splitlines()

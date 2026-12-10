@@ -430,7 +430,8 @@ def _seconds(key: str) -> int:
     return conf.read_or_repository("live_settings").whole(key)
 
 
-def _edit_cli_family(family: str, reason: str, *, apply: bool, sweep: bool) -> bool:
+def _edit_cli_family(family: str, reason: str, *, apply: bool, scope: str,
+                     model_edits: dict[str, str]) -> bool:
     path = conf.path("cli")
     with ExitStack() as stack:
         pending = None
@@ -439,16 +440,41 @@ def _edit_cli_family(family: str, reason: str, *, apply: bool, sweep: bool) -> b
             pending = stack.enter_context(locked_journal(journal_path()))
             pending.restore(checkout, "HEAD")
         settings = conf.settings(live_text(path) or "")
-        keys = [key for key in settings
-                if key == "family" or (sweep and re.fullmatch(r"[a-z][a-z0-9_]*\.family", key))]
-        if not keys:
+        keys = [key for key in settings if
+                (scope != "tool-families" and key == "family")
+                or (scope != "family" and re.fullmatch(r"[a-z][a-z0-9_]*\.family", key))]
+        if not keys and scope != "tool-families":
             raise ValueError(f"{path}: family: exact stored key is missing")
+        changes = [key for key in keys if settings[key].value != family]
+        kept: list[str] = []
+        if scope == "tool-families":
+            if family not in ("claude", "codex"):
+                raise ValueError(f"{path}: invalid CLI family {family!r}")
+            for key in changes:
+                tool = key.removesuffix(".family")
+                model_key = f"{tool}.{family}.model"
+                model = settings.get(model_key)
+                if model is None:
+                    kept.append(key)
+                    continue
+                if tool == "hand_made":
+                    kept.append(key)
+                    continue
+                for saved_key, setting in settings.items():
+                    host = saved_key.removeprefix(f"{model_key}.")
+                    if saved_key == model_key or (host != saved_key and host and "." not in host):
+                        pair = model_edits.get(saved_key, setting.value)
+                        models_registry.check_agent_value(models_registry.registry_path(), f"cli.{tool}", family, pair)
         if pending is None:
             return False
         changed = False
-        for key in keys:
+        for key in changes:
             setting = settings[key]
-            if setting.value == family:
+            if key in kept:
+                tool = key.removesuffix(".family")
+                detail = (f"no {family} pair for cli.{tool}" if f"{tool}.{family}.model" not in settings
+                          else f"cli.{tool} runs on Claude")
+                print(f"# kept cli.{tool} on {setting.value}: {detail}")
                 continue
             message = f"tune(cli): {key} {setting.value} -> {family}\n\n{reason}"
             change = WaitingChange("cli", key, family, message)
@@ -461,10 +487,11 @@ def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
     action = SaveAction(action_word)
     if len(rows) < 2 or len(rows) % 2:
         raise ValueError("CLI changes need key and value pairs")
-    family_edit = rows[0] in ("family", "family-sweep")
+    family_edit = rows[0] in ("family", "family-sweep", "tool-families")
     changed = False
     if family_edit:
-        changed = _edit_cli_family(rows[1], reason, apply=command == "cli-save", sweep=rows[0] == "family-sweep")
+        model_edits = dict(zip(rows[2::2], rows[3::2], strict=True))
+        changed = _edit_cli_family(rows[1], reason, apply=command == "cli-save", scope=rows[0], model_edits=model_edits)
         rows = rows[2:]
     changes = [WaitingChange("cli", key, value, "", action=action)
                for key, value in zip(rows[::2], rows[1::2], strict=True)]
