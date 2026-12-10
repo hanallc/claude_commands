@@ -17,6 +17,7 @@ import re
 import socket
 import stat
 import sys
+import time
 from typing import cast, final
 from unicodedata import normalize
 
@@ -578,11 +579,14 @@ def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
     with build_folder_lock.open_folder_parent(path, state, create=True) as directory:
         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
         timing = probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
-        # A release can remove the lock file between this open and this lock. Each removal ends a hold, so the loop ends.
+        deadline = time.monotonic() + timing.wait_seconds if wait else None
+        # A release can remove the lock file between the open and the lock.
         while True:
             descriptor = build_folder_lock.open_lock(path, directory, create=True)
             try:
-                if not build_folder_lock.take_lock(descriptor, mode, timing):
+                attempt = (timing if deadline is None else build_folder_lock.ProbeTiming(
+                    max(0, deadline - time.monotonic()), timing.retry_seconds))
+                if not build_folder_lock.take_lock(descriptor, mode, attempt):
                     raise busy
                 if _lock_file_current(path.name + ".lock", directory, descriptor):
                     break
@@ -590,6 +594,8 @@ def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
                 os.close(descriptor)
                 raise
             os.close(descriptor)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise busy
         try:
             yield descriptor
         finally:
