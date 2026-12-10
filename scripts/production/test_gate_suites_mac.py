@@ -156,7 +156,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
             self.checkout, mode=SuiteMode.TARGETED, full=False,
             module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=TreeSelection(paths, tree),
             gate_job=gate_job, type_dirs=(), assignment=self.aws_assignment().assignment,
-            daily_limit=COUNTED_IN_DAILY_LIMIT)
+            daily_limit=COUNTED_IN_DAILY_LIMIT, reuse_saved_passes=False)
 
     def checkout_source_key(self) -> execution_identity.SourceKeyKnown:
         key = treekey.tree_key(str(self.checkout))
@@ -1061,7 +1061,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
             self.checkout, mode=SuiteMode.TARGETED, full=True,
             module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=gate.ALL_MODULES,
             gate_job=GATE_JOB_NOT_RECORDED, type_dirs=(), assignment=aws.assignment,
-            daily_limit=COUNTED_IN_DAILY_LIMIT)
+            daily_limit=COUNTED_IN_DAILY_LIMIT, reuse_saved_passes=False)
         self.assertEqual(self.module_events(), [])
 
     @gate_suites("lib")

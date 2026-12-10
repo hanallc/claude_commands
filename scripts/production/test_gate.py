@@ -56,6 +56,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_start import Gone, Started, Zombie, process_start
 from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.user_zone import user_zone
 from scripts.production import affected_modules, change_review, gate, promotion, staff
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.gate_routes import ModuleOutcome, NoGateRecord
@@ -1389,6 +1390,19 @@ class MergeGateCheckpointTests(MergeGateFixture):
         _ = self.enterContext(isolated_source_readers())
         # List 2607: the fixture changes go on List items L1 and L2 of this test's List.
         fixture_list_items(self.environment, 1, 2, 3, 4)
+
+    @gate_suites("hooks")
+    def test_named_gate_runs_without_a_user_zone(self) -> None:
+        zone = Path(self.environment["CONF_DIR"]) / "user_zone.conf"
+        zone.unlink(missing_ok=True)
+        self.environment["USER_ZONE"] = ""
+        with mock.patch.dict(os.environ, self.environment), self.assertRaises(conf.Unusable):
+            _ = user_zone()
+        with mock.patch.object(gate, "gate_reuse_allowed", side_effect=AssertionError("No pass can be reused")):
+            result = self.run_gate("--tests-only", "--module", "hooks/test_first.py")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_all_modules_started()
+        self.assertNotIn("reuse: off", result.stdout)
 
     def review_producer(self, doc: Path) -> staff.StaffId:
         """Give the checkpoint unit a private staff record and a `.unit.toml` whose plan names its checkpoints."""

@@ -184,6 +184,7 @@ class CloudAttempt:
     daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
     lost_verdict: bool = False
     outcome_path: Path | None = None
+    reuse_saved_passes: bool = True
 
 
 @dataclass(frozen=True)
@@ -3082,7 +3083,7 @@ def publish_first_counter(sidecar: Path, request: dict[str, object]) -> None:
 def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
                     selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
                     type_dirs: Sequence[str] = (),
-                    allow_reuse: bool | None = None,
+                    check_reuse: Callable[[], bool] | None = gate.gate_reuse_allowed,
                     evidence_passes: tuple[gate_record.ModulePass, ...] | None = None) -> dict[str, object]:
     head = gate.checked_git(repo, 'rev-parse', 'HEAD')
     tree, dirty = working_tree(repo)
@@ -3118,13 +3119,11 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
                  if evidence_passes is None else evidence_passes)
         if proof:
             request['evidence_passes'] = [entry.row() for entry in proof]
-    if mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules):
-        if allow_reuse is None:
-            allow_reuse = gate.gate_reuse_allowed()
-        if allow_reuse and not dirty and isinstance(gate.full_required(), gate.NoFullRunRequired):
-            proof = gate.recorded_module_passes(modules, store.CLOUD_GATE_PLACE, refresh=False)
-            if proof:
-                request['module_passes'] = [entry.row() for entry in proof]
+    if (check_reuse is not None and mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules)
+            and not dirty and isinstance(gate.full_required(), gate.NoFullRunRequired)):
+        proof = gate.recorded_module_passes(modules, store.CLOUD_GATE_PLACE, refresh=True)
+        if proof and check_reuse():
+            request['module_passes'] = [entry.row() for entry in proof]
     return request
 
 
@@ -3133,7 +3132,9 @@ class IncompatibleSavedGateRequest(ValueError):
 
 
 def read_saved_request(repo: Path, path: Path, head: str, tree: str,
-                       selected: gate.AllModules | gate.TreeSelection, *, allow_reuse: bool = True) -> dict[str, object]:
+                       selected: gate.AllModules | gate.TreeSelection, *,
+                       check_reuse: Callable[[], bool] | None = gate.gate_reuse_allowed,
+                       completed: bool = False) -> dict[str, object]:
     request = read(path)
     if request.get('attempt', path.parent.name) != path.parent.name:
         raise ValueError('The saved request differs from the current cloud attempt')
@@ -3147,7 +3148,7 @@ def read_saved_request(repo: Path, path: Path, head: str, tree: str,
         raise IncompatibleSavedGateRequest('The saved request has a different module list')
     if request.get('module_passes') and not isinstance(gate.full_required(), gate.NoFullRunRequired):
         raise IncompatibleSavedGateRequest('The nightly marker requires a full run')
-    if request.get('module_passes') and not allow_reuse:
+    if request.get('module_passes') and (check_reuse is None or (not completed and not check_reuse())):
         raise IncompatibleSavedGateRequest('A recent evidence run is required for reuse')
     return request
 
@@ -3333,10 +3334,10 @@ def prepare(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
             gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
             source: gate_source.CurrentFilesSource | gate_source.PublicCloneSource = gate_source.PUBLIC_CLONE_SOURCE,
             type_dirs: Sequence[str] = (),
-            allow_reuse: bool | None = None,
+            check_reuse: Callable[[], bool] | None = gate.gate_reuse_allowed,
             evidence_passes: tuple[gate_record.ModulePass, ...] | None = None) -> dict[str, object]:
     request = prepare_request(repo, folder, mode, limit, selected=selected, type_dirs=type_dirs,
-                              allow_reuse=allow_reuse, evidence_passes=evidence_passes)
+                              check_reuse=check_reuse, evidence_passes=evidence_passes)
     commit, base = (ledger.text(request, key) for key in ('commit', 'origin_main'))
     if isinstance(source, gate_source.CurrentFilesSource):
         request['source_form'] = gate_source.SOURCE_FORM
@@ -3387,11 +3388,13 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
         gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
         service: Callable[[Sequence[str]], int] = run_user_service,
         dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE,
-        type_dirs: Sequence[str] = (), daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> CloudDeclined | CloudCompleted:
+        type_dirs: Sequence[str] = (), daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+        reuse_saved_passes: bool = True) -> CloudDeclined | CloudCompleted:
     # Record the final failure here so worker replies and service errors produce one row.
     directory = (dispatch.binding.directory if isinstance(dispatch, AssignedCloudGate)
                  else target_config.ssh_target_state_directory('aws'))
-    attempt = CloudAttempt(directory, mode, gate_job=gate_job, dispatch=dispatch, daily_limit=daily_limit)
+    attempt = CloudAttempt(directory, mode, gate_job=gate_job, dispatch=dispatch, daily_limit=daily_limit,
+                           reuse_saved_passes=reuse_saved_passes)
     try:
         outcome = run_cloud(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
                             selected=selected, service=service, attempt=attempt, type_dirs=type_dirs)
@@ -3564,9 +3567,8 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
             if not claim_aws_gate_request(dispatch, identity, service):
                 return CloudDeclined('The previous AWS dispatch for this gate remains current')
             current = root / f'{dispatch.binding.claim.claim_id}.json'
-        allow_reuse = (mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules)
-                       and gate.gate_reuse_allowed())
-        submit = partial(run_cloud_request, repo, root, mode=mode, full=full, allow_reuse=allow_reuse,
+        check_reuse = cache(gate.gate_reuse_allowed) if attempt.reuse_saved_passes else None
+        submit = partial(run_cloud_request, repo, root, mode=mode, full=full, check_reuse=check_reuse,
                          module_time_limit_s=module_time_limit_s, service=service, attempt=attempt)
         outcome = submit(current, identity, selected=selected, type_dirs=type_dirs)
         if not isinstance(outcome, CloudSplitRequired):
@@ -3603,7 +3605,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                       mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
                       service: Callable[[Sequence[str]], int], attempt: CloudAttempt,
                       selected: gate.AllModules | gate.TreeSelection, type_dirs: Sequence[str],
-                      allow_reuse: bool,
+                      check_reuse: Callable[[], bool] | None,
                       deadline_part: bool = False, previous_part: Path | None = None) -> CloudDeclined | CloudCompleted:
     directory = attempt.directory
     command_job = attempt.gate_job
@@ -3644,7 +3646,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
             and (folder / 'request.json').exists()):
         try:
             saved_request = read_saved_request(repo, folder / 'request.json', head, tree, selected,
-                                              allow_reuse=allow_reuse or saved_result.get('status') == 'complete')
+                                              check_reuse=check_reuse, completed=saved_result.get('status') == 'complete')
         except IncompatibleSavedGateRequest:
             if not assigned and not settle_incompatible_attempt(folder, book, service):
                 attempt.identifier = folder.name
@@ -3763,7 +3765,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                 attempt_deployment = read(saved_deployment) if saved_request and saved_deployment.is_file() else deployment
                 request = saved_request or prepare(repo, folder, mode, module_time_limit_s,
                     selected=selected, gate_job=attempt.gate_job, source=gate_source.deployment_source(attempt_deployment),
-                    type_dirs=type_dirs, allow_reuse=allow_reuse, evidence_passes=evidence_passes)
+                    type_dirs=type_dirs, check_reuse=check_reuse, evidence_passes=evidence_passes)
                 if not saved_request:
                     keep_lost_passes(request, lost_boxes)
                 if request['tree'] != identity['tree'] or request['head'] != identity['commit']:
@@ -4177,7 +4179,8 @@ def alert_unknown_verdict(dispatch: AssignedCloudGate) -> None:
 def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
                    assignment: placement.PlacementAssignment, selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
                    gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
-                   type_dirs: Sequence[str] = (), daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> gate.GateRun:
+                   type_dirs: Sequence[str] = (), daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                   reuse_saved_passes: bool = True) -> gate.GateRun:
     """Use the assignment once and report its verdict or its lack of a verdict."""
     dispatch = begin_assigned_gate(assignment)
     settlement = None
@@ -4195,7 +4198,7 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
                 raise
             outcome = run(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
                           selected=selected, gate_job=gate_job, dispatch=dispatch, type_dirs=type_dirs,
-                          daily_limit=daily_limit)
+                          daily_limit=daily_limit, reuse_saved_passes=reuse_saved_passes)
             # Enter the mask inside the try so a signal during entry still reports.
             settlement_signals.enter_context(cancellation.defer_cleanup_signals())
             if not isinstance(dispatch.outcome, CloudCompleted):

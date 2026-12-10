@@ -1444,6 +1444,10 @@ def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
         return gate_record.history_time_limit(connection, vcpus, modules, jobs, targeted)
 
 
+def user_day_start() -> datetime:
+    return datetime.now(user_zone()).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
 def used_reads_due() -> bool:
     """Check whether a passing AWS merge gate recorded reads today."""
     from scripts.buildlog import index
@@ -1452,7 +1456,11 @@ def used_reads_due() -> bool:
     if not path.exists() and not any(store.root().glob("*/*.jsonl")):
         return True
     _ = index.update()
-    day_start = datetime.now(user_zone()).replace(hour=0, minute=0, second=0, microsecond=0)
+    try:
+        day_start = user_day_start()
+    except (OSError, ValueError) as error:
+        print(f"Daily used reads unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
+        return False
     with closing(sqlite3.connect(index.read_only_path_uri(path), uri=True)) as connection:
         return gate_record.used_reads_due(connection, day_start)
 
@@ -1461,8 +1469,12 @@ def gate_reuse_allowed() -> bool:
     """Require a finished evidence run since the start of the previous user day."""
     from scripts.buildlog import index
 
-    today = datetime.now(user_zone()).replace(hour=0, minute=0, second=0, microsecond=0)
-    cutoff = today - timedelta(days=1)
+    try:
+        cutoff = user_day_start() - timedelta(days=1)
+    except (OSError, ValueError) as error:
+        print(f"User zone unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
+        print("reuse: off (user zone unavailable)", flush=True)
+        return False
     try:
         path = index.index_path()
         if path.exists() or any(store.root().glob("*/*.jsonl")):
@@ -1961,14 +1973,11 @@ class PassedTreeLedger:
                 records.append(record)
         return records
 
-    def reuse(self, *, allowed: bool = True, report: bool = True) -> bool:
+    def reuse(self, *, check_evidence: Callable[[], bool] | None = None, report: bool = True) -> bool:
         if isinstance(self.tree, UnrecordableTestTree) or not matches_routed_gate_tree(self.repo, self.tree.tree):
             return False
         try:
             records = reversed(self.records())
-            # Check the ledger before a passing run can add a new record.
-            if not allowed:
-                return False
             with cancellation.deferred_stops():
                 for record in records:
                     cancellation.check()
@@ -1978,8 +1987,12 @@ class PassedTreeLedger:
                         at = datetime.fromisoformat(cast(str, record["at"]))
                         if gate_record.module_failed_after(self.tree.tree, at):
                             return False
+                        if check_evidence is not None and not check_evidence():
+                            return False
                         if report:
-                            when = at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
+                            with suppress(OSError, ValueError):
+                                at = at.astimezone(user_zone())
+                            when = at.strftime("%Y-%m-%d %H:%M:%S %Z")
                             print(f"tests reused from {self.tree.tree[:12]} ({when}, {record['source']}, {record['checkout']})", flush=True)
                         return True
         except (OSError, ValueError, TypeError) as error:
@@ -2481,16 +2494,14 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     ledger: PassedTreeLedger | None = None
     required: FullSuite | NoFullRunRequired = NO_FULL_RUN_REQUIRED
     reused = False
-    reuse_allowed = True
+    check_evidence = cache(gate_reuse_allowed) if source == "checkpoint" and mode is SuiteMode.GATE else None
     selection: AffectedSelection | FullSuite | SelectedModules | NamedModules = (
         selected if isinstance(selected, (SelectedModules, NamedModules)) else FullSuite("whole machine"))
     if shared and not (named or evidence):
         ledger = PassedTreeLedger(repo, source, tested_tree, suites)
         if isinstance(selected, AllModules):
-            if mode is SuiteMode.GATE:
-                reuse_allowed = gate_reuse_allowed()
             required = full_required() if mode is SuiteMode.GATE else NO_FULL_RUN_REQUIRED
-            reused = not full and isinstance(required, NoFullRunRequired) and ledger.reuse(allowed=reuse_allowed)
+            reused = not full and isinstance(required, NoFullRunRequired) and ledger.reuse(check_evidence=check_evidence)
             selection = FullSuite("passed tree reused")
             if not reused:
                 if isinstance(required, FullSuite):
@@ -2515,8 +2526,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     reused_modules: tuple[gate_record.ReusedModule, ...] = ()
     evidence_matches: tuple[gate_record.ReusedModule, ...] = ()
     full_local = shared and isinstance(selection, FullSuite) and not (reused or evidence)
-    reuse_local = full_local and isinstance(required, NoFullRunRequired) and (
-        gate_reuse_allowed() if mode is SuiteMode.TARGETED else reuse_allowed)
+    reuse_local = full_local and isinstance(required, NoFullRunRequired) and check_evidence is not None
     full_box = record_box and isinstance(selected, SelectedModules) and mode is SuiteMode.GATE
     record_reads = evidence or os.environ.get(module_run.RECORD_USED_READS) == "1"
     record_inputs = False
@@ -2719,8 +2729,10 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         proof: tuple[gate_record.ModulePass, ...] = ()
         module_paths = {path.relative_to(repo).as_posix() for _, path in modules}
         if record_attempts and isinstance(tested_tree, CleanTestTree):
-            if reuse_local:
-                proof = recorded_module_passes(sorted(module_paths), store.host_name(), refresh=False)
+            if reuse_local and check_evidence is not None:
+                proof = recorded_module_passes(sorted(module_paths), store.host_name(), refresh=True)
+                if proof and not check_evidence():
+                    proof = ()
             elif full_box or evidence:
                 proof = module_passes
             if record_reads or proof:
@@ -5203,7 +5215,8 @@ class AssignedCloudGateRoute(Protocol):
     def route(self, repo: Path, *, mode: SuiteMode, full: bool,
               module_time_limit_s: float, selected: AllModules | TreeSelection,
               gate_job: StepJob | GateJobNotRecorded, type_dirs: Sequence[str],
-              assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope) -> GateRun | str: ...
+              assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope,
+              reuse_saved_passes: bool) -> GateRun | str: ...
 
 
 class MacLinuxGateRoute(Protocol):
@@ -5284,7 +5297,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             outcome = cloud_route().route(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
                                           selected=selection, gate_job=gate_job,
                                           type_dirs=type_dirs if types_only else (),
-                                          assignment=assignment, daily_limit=daily_limit)
+                                          assignment=assignment, daily_limit=daily_limit,
+                                          reuse_saved_passes=source == "checkpoint" and not named and not types_only)
         except AwsGateTookNoRun as error:
             claim = placement.assigned_claim_reference(assignment)
             try:
@@ -5427,8 +5441,6 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             run = run_selected(selection, NoGateRecord())
             return replace(run, selection_certified=False, coverage=ModuleCoverage.SUBSET)
         if mode in (SuiteMode.GATE, SuiteMode.EVIDENCE):
-            if mode is SuiteMode.GATE and isinstance(target, MacLinuxAssignment):
-                _ = gate_reuse_allowed()
             return run_selected(ALL_MODULES, RecordSelection("full"))
 
         selected: AllModules | TreeSelection = ALL_MODULES

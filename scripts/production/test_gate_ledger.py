@@ -431,20 +431,11 @@ class MergeGateLedgerTests(MergeGateFixture):
         first = self.run_gate("--tests-only")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.clear_gate_events()
-        blocked = self.run_gate("--tests-only")
-        self.assertEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
-        self.assertEqual(blocked.stdout.count("reuse: off (no evidence run since "), 1)
-        self.assertNotIn("tests reused from", blocked.stdout)
-        self.assert_all_modules_started()
-        self.record_recent_evidence()
-        self.clear_gate_events()
         self.environment["USER_ZONE"] = "America/New_York"
         second = self.run_gate("--tests-only")
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertEqual(self.module_events(), [])
-        records = self.pass_records()
-        self.assertEqual(len(records), 2)
-        record = records[-1]
+        record, = self.pass_records()
         when = datetime.fromisoformat(cast(str, record["at"])).astimezone(
             ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S %Z")
         self.assertIn(f"tests reused from {cast(str, record['tree'])[:12]} ({when}, tests-only, {self.checkout})", second.stdout)

@@ -834,7 +834,7 @@ Types, admission, isolated reruns, and later checks on the merge keep their exis
 
 ### Evidence run
 
-A full gate requires a finished evidence run before it can reuse saved passes.
+A full checkpoint gate checks for a finished evidence run when a saved pass is available.
 The evidence run must start at or after midnight of the previous day in the user zone.
 A finished red evidence run counts. An aborted run or a run that reaches its time limit does not count.
 Without a recent evidence run, the gate prints `reuse: off (no evidence run since <date>)` once and runs the full selection.

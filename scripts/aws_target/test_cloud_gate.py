@@ -8237,7 +8237,7 @@ print('200', end='')
 
     def test_only_a_gate_records_used_reads_and_only_before_the_first_green_one_of_the_day(self) -> None:
         with mock.patch.object(gate, 'used_reads_due', return_value=True), redirect_stdout(StringIO()) as output:
-            due = cloud_gate.prepare_request(self.repo, self.root / 'due', gate.SuiteMode.GATE, 1800, allow_reuse=False)
+            due = cloud_gate.prepare_request(self.repo, self.root / 'due', gate.SuiteMode.GATE, 1800, check_reuse=None)
             targeted = cloud_gate.prepare_request(self.repo, self.root / 'targeted', gate.SuiteMode.TARGETED, 1800)
         with mock.patch.object(gate, 'used_reads_due', return_value=False):
             done = cloud_gate.prepare_request(self.repo, self.root / 'done', gate.SuiteMode.GATE, 1800)
@@ -8255,10 +8255,15 @@ print('200', end='')
         with (mock.patch.object(gate, "used_reads_due", return_value=False),
               mock.patch.object(gate, "gate_state_dir", return_value=self.root),
               mock.patch.object(gate, "recorded_module_passes", return_value=(proof,)) as previous):
+            with mock.patch.object(gate, 'user_zone', side_effect=AssertionError('No pass can be reused')):
+                tests_only = cloud_gate.prepare_request(self.repo, self.root / "tests-only", gate.SuiteMode.GATE, 1800,
+                                                        check_reuse=None)
+                self.assertNotIn("module_passes", tests_only)
+                previous.assert_not_called()
             with redirect_stdout(StringIO()) as output:
                 blocked = cloud_gate.prepare_request(self.repo, self.root / "blocked", gate.SuiteMode.GATE, 1800)
             self.assertNotIn("module_passes", blocked)
-            previous.assert_not_called()
+            previous.assert_called_once_with(blocked["modules"], store.CLOUD_GATE_PLACE, refresh=True)
             self.assertRegex(output.getvalue(), r"\Areuse: off \(no evidence run since \d{4}-\d{2}-\d{2}\)\n\Z")
 
             at = time.time()
@@ -8266,8 +8271,9 @@ print('200', end='')
                                                   'fixture-evidence', 'commit', 'tree', 'guest', at - 1, at,
                                                   gate.SuiteMode.EVIDENCE.value)
             store.append_line(store.host_file(store.CLOUD_GATE_PLACE, at), evidence)
+            previous.reset_mock()
             request = cloud_gate.prepare_request(self.repo, self.root / "full", gate.SuiteMode.GATE, 1800)
-            previous.assert_called_once_with(request["modules"], store.CLOUD_GATE_PLACE, refresh=False)
+            previous.assert_called_once_with(request["modules"], store.CLOUD_GATE_PLACE, refresh=True)
             self.assertEqual(gate_box.requested_module_passes(request), (proof,))
             selected = gate.TreeSelection((path,), str(request["tree"]))
             subset = cloud_gate.prepare_request(self.repo, self.root / "subset", gate.SuiteMode.GATE, 1800,
@@ -8276,7 +8282,7 @@ print('200', end='')
             cloud_gate.save(self.root / "full/request.json", request)
             with self.assertRaisesRegex(cloud_gate.IncompatibleSavedGateRequest, "recent evidence run"):
                 _ = cloud_gate.read_saved_request(self.repo, self.root / "full/request.json", str(request["head"]),
-                                                  str(request["tree"]), gate.ALL_MODULES, allow_reuse=False)
+                                                  str(request["tree"]), gate.ALL_MODULES, check_reuse=None)
             _ = (self.root / "full-required").write_text('{"tree": "fixture", "at": "yesterday"}\n')
             required = cloud_gate.prepare_request(self.repo, self.root / "required", gate.SuiteMode.GATE, 1800)
             self.assertNotIn("module_passes", required)
