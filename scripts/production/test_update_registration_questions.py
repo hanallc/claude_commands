@@ -12,15 +12,16 @@ import unittest
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
+from errno import EAGAIN
 from pathlib import Path
 from typing import ClassVar, cast, override
 from unittest import mock
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import proposal_issue, proposals_folder, staff
+from scripts.production import proposal_issue, proposals_folder, record_store, refused_actions, staff, the_list
 from scripts.message import send
 from scripts.notify import push_reference, question_pushes, silence
-from scripts.review_links import change_browser, new_item_dialog, reply_proofs, reply_tokens
+from scripts.review_links import answer_sources, change_browser, for_you, for_you_page, new_item_dialog, reply_proofs, reply_tokens
 from scripts.production.issues import Issue, frontmatter
 from scripts.production.production_doc import read_production
 from scripts.production.cli_fixture import invoke_cli
@@ -47,6 +48,88 @@ class RegistrationTests(RegistrationFixture):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "CONF_DIR": str(config), "REVIEW_LINKS_ROOT": self.env["REVIEW_LINKS_ROOT"],
             "XDG_STATE_HOME": self.env["XDG_STATE_HOME"]})))
+
+    def test_retry_waits_for_an_unreadable_legacy_refusal(self) -> None:
+        self.assert_retry_waits_for_legacy_refusal("fixture-refusal", "aabbccddeeff4455aa11223344556677")
+
+    def test_retry_waits_for_an_unreadable_legacy_refusal_hash(self) -> None:
+        identity = "fixture-refusal-2"
+        digest = hashlib.sha256(identity.encode()).hexdigest()
+        self.assertEqual(digest[12], "8")
+        self.assert_retry_waits_for_legacy_refusal(identity, digest)
+
+    def assert_retry_waits_for_legacy_refusal(self, identity: str, suffix: str) -> None:
+        members = staff.snapshot()
+        asker = members.by_id(self.owner_id)
+        assert asker is not None
+        draft = registration.RefusalQuestion(identity, "Archive the draft", "mv draft archive",
+                                             "The command needs approval.", "Keep the draft.", ())
+        moment = datetime(2026, 12, 5, tzinfo=timezone.utc)
+        folder = record_store.default_question_folder(self.owner_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        legacy = folder / f"question-{asker.id}-refusal-{suffix}.md"
+        item = registration.OutstandingItem(since="2026-12-05T00:00", text=draft.action, question=draft.why,
+                                            asked_by=asker.id, permission_refusals=[draft.identity])
+        registration.write_question_record(registration.QuestionRecord(legacy, asker.id, asker.id, item, "open"))
+        read_question = registration.read_question_record
+
+        def read(path: Path, owner: staff.StaffId) -> registration.QuestionRecord:
+            if path == legacy:
+                raise PermissionError("The legacy question is temporarily unreadable.")
+            return read_question(path, owner)
+
+        with (staff.supplied_snapshot(members),
+              mock.patch.object(the_list, "refusal_needs_filing", return_value=True),
+              mock.patch.object(answer_sources, "file_saved_question") as file,
+              mock.patch.object(registration, "read_question_record", side_effect=read)):
+            failure = ""
+            try:
+                _ = registration.file_refusal_question(asker, moment, draft)
+            except OSError as error:
+                failure = str(error)
+            self.assertEqual(list(folder.glob("question-*.md")), [legacy])
+            self.assertIn("An older question could not be read", failure)
+            file.assert_not_called()
+
+        with (staff.supplied_snapshot(members),
+              mock.patch.object(the_list, "refusal_needs_filing", return_value=True),
+              mock.patch.object(answer_sources, "file_saved_question") as file):
+            saved = registration.file_refusal_question(asker, moment, draft)
+            self.assertEqual(saved.path, legacy)
+            self.assertEqual(list(folder.glob("question-*.md")), [legacy])
+            file.assert_called_once_with(saved, members, required=True)
+
+    def test_studio_filing_distinguishes_the_list_write_lock(self) -> None:
+        busy = BlockingIOError(EAGAIN, "The lock is busy.")
+        store = record_store.NumberedRecords(self.owner_id, "list", "L", "List item", the_list.ListError)
+        with mock.patch.object(record_store, "exclusive", side_effect=busy), self.assertRaises(OSError) as held:
+            with store.locked():
+                self.fail("The List lock must fail before the write.")
+        self.assertEqual(registration.studio_filing_reason(held.exception), "Another process has locked the List file.")
+        for name in ("question.lock", "question-numbers.lock"):
+            with self.subTest(lock=name):
+                with self.assertRaises(OSError) as wrapped, store.locked():
+                    cause = BlockingIOError(EAGAIN, "The lock is busy.", str(self.root / name))
+                    raise OSError("Studio filing failed.") from cause
+                self.assertEqual(registration.studio_filing_reason(wrapped.exception), "Another process holds a lock.")
+
+    def test_question_link_shows_the_studio_filing_error(self) -> None:
+        error = BlockingIOError(EAGAIN, "The number lock is busy.", str(self.root / "question-numbers.lock"))
+        row = for_you.ForYouRow("question/fixture", "action", "Archive the draft", "", "", "", "", "", "", "",
+                              "open", "automatic", "", studio_filing_error=registration.studio_filing_reason(error))
+        record = registration.QuestionRecord(self.root / "question.md", self.owner_id, self.owner_id,
+            registration.OutstandingItem(since="2026-12-05T00:00", text=row.title, asked_by=self.owner_id,
+                                         question="Where should the draft go?", permission_refusals=["fixture"],
+                                         studio_filing_error="The List file is locked by another writer."), "open")
+        registration.write_question_record(record)
+        stored = registration.read_question_record(record.path, record.owner).item.get("studio_filing_error", "")
+        with (mock.patch.object(refused_actions, "retry_minutes", return_value=1),
+              mock.patch.object(refused_actions, "filing_failure_limit", return_value=3)):
+            expected = ('<p role="status">This question is not ready to answer yet. ' +
+                        'Another process holds a lock. It is tried again each minute.</p>')
+            self.assertEqual(for_you_page.question_link(row), expected)
+            saved = replace(row, studio_filing_error=registration.StudioFilingReason(stored))
+            self.assertEqual(for_you_page.question_link(saved), expected)
 
     def isolate_pushes(self) -> None:
         _ = write_config_fixture(Path(self.env["CONF_DIR"]) / "send.conf")

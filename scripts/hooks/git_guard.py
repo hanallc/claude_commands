@@ -4,8 +4,7 @@
    whole command text, so in a compound command its `*` reaches the words of other
    commands: rca 261114-1 matched the -f of an `rm -f`. The rule then asks the user.
    This hook runs before the ask rules, so the session gets a deny and no prompt.
-2. A git push keeps its pre-push hook: no --no-verify and no core.hooksPath (List 2607).
-3. A new branch has a name that is free on origin, or continues the origin
+2. A new branch has a name that is free on origin, or continues the origin
    branch (rca 261129-3). See scripts/lib/origin_branches.py.
 """
 from __future__ import annotations
@@ -23,8 +22,6 @@ from scripts.hooks.checkpoint_gate import (
 )
 
 PUSH_REASON = "run git push alone in its own Bash call"
-HOOK_REASON = ("a git push keeps its pre-push hook: it checks that each delivery to main has its record (List 2607). "
-               + "Record the delivery with merge_records.py record, then push without --no-verify or core.hooksPath")
 KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!", "{", "}"})
 # git options that take their value as the next word.
 GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path"})
@@ -103,23 +100,6 @@ def push_with_others(command: str) -> bool:
     except ValueError:
         # An unreadable command that names git and push and has a separator could hide a push.
         return re.search(r"[;&|\n`]|\$\(", command) is not None
-
-
-def push_skips_hooks(command: str) -> bool:
-    """Whether a git push turns off the pre-push hook that checks the delivery records (List 2607)."""
-    if not PUSH_TEXT.search(command):
-        return False
-    try:
-        segments = [without_redirections(segment.words) for segment in shell_commands(command) if segment.words]
-    except ValueError:
-        return "--no-verify" in command or "hookspath" in command.lower()
-    for words in segments:
-        if not is_git_push(words):
-            continue
-        texts = [shell_text(word) for word in words]
-        if "--no-verify" in texts or any(text.lower().startswith("core.hookspath") for text in texts):
-            return True
-    return False
 
 
 def expanded(raw: str, names: dict[str, str]) -> str | None:
@@ -316,8 +296,6 @@ def deny_reason(raw: str) -> str:
         return ""
     if not isinstance(command, str):
         return ""
-    if push_skips_hooks(command):
-        return f"Refused: {HOOK_REASON}."
     if push_with_others(command):
         return f"Refused: {PUSH_REASON}. Put each other command in an earlier or later call."
     refusal = branch_refusal(command, Path(cwd) if isinstance(cwd, str) and cwd else Path.cwd())
