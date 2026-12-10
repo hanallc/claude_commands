@@ -27,12 +27,8 @@ from scripts.lib import build_folders, conf, git_files, process_stop, process_su
 from scripts.lib.python_startup import runtime_test_proof
 
 
-def _git_mounts(checkout: Path, installed: Path, live_state: Path) -> list[str]:
+def _alternate_mounts(objects: Path, installed: Path, live_state: Path) -> list[str]:
     """Mount borrowed object stores read-only at the paths Git uses."""
-    git_dir = checkout / ".git"
-    if git_dir.is_symlink() or not git_dir.is_dir() or os.path.lexists(git_dir / "commondir"):
-        raise ValueError(f"{checkout}: the test container requires a checkout with its own .git directory")
-    objects = git_dir / "objects"
     if not os.path.lexists(objects / "info/alternates"):
         return []
     missing: set[Path] = set()
@@ -60,6 +56,40 @@ def _git_mounts(checkout: Path, installed: Path, live_state: Path) -> list[str]:
     return mounts
 
 
+def _git_mounts(checkout: Path, installed: Path, live_state: Path, run_folder: Path) -> list[str]:
+    dot_git = checkout / ".git"
+    if dot_git.is_dir() and not dot_git.is_symlink() and not os.path.lexists(dot_git / "commondir"):
+        return _alternate_mounts(dot_git / "objects", installed, live_state)
+    if dot_git.is_symlink() or not dot_git.is_file():
+        raise ValueError(f"{checkout}: the test container requires a Git checkout")
+
+    linked = git_files.at(checkout)
+    common = linked.common_dir
+    if linked.git_dir.parent != common / "worktrees":
+        raise ValueError(f"{checkout}: invalid linked worktree registration")
+    if common == installed / ".git":
+        # The checkout mount hides the original path of the shared Git directory.
+        if ((linked.git_dir / "commondir").read_text().strip() != "../.."
+                or os.path.lexists(common / "objects/info/alternates")):
+            raise ValueError(f"{checkout}: cannot relocate the linked worktree's shared Git directory")
+        registration = run_folder / "git" / linked.git_dir.relative_to(common)
+        registration_root = run_folder / "git"
+        registration_root.mkdir()
+        alternates: list[str] = []
+    else:
+        if any(common.is_relative_to(root) or root.is_relative_to(common)
+               for root in (checkout, installed, live_state, run_folder)):
+            raise ValueError(f"{common}: the shared Git directory overlaps a protected folder")
+        registration = linked.git_dir
+        registration_root = common
+        alternates = _alternate_mounts(common / "objects", installed, live_state)
+    pointer = run_folder / "gitfile"
+    _ = pointer.write_bytes(b"gitdir: " + os.fsencode(registration) + b"\n")
+    return ["--ro-bind", str(common), str(registration_root),
+            "--ro-bind", str(pointer), str(dot_git),
+            "--ro-bind", str(pointer), str(installed / ".git"), *alternates]
+
+
 _SCOPE_PREFIX = "claude-test-module-"
 _SCOPE_PATTERN = re.compile(r"claude-test-module-[a-f0-9]{32}\.scope")
 _START_SECONDS = 10
@@ -77,7 +107,7 @@ def _container_argv(executable: str, argv: Sequence[str], checkout: Path, run_fo
     checkout = checkout.resolve()
     if checkout.is_relative_to(installed):
         raise ValueError("A test container requires a copy of the installed checkout")
-    git_mounts = _git_mounts(checkout, installed, live_state)
+    git_mounts = _git_mounts(checkout, installed, live_state, run_folder)
     state = run_folder / "state"
     state.mkdir(mode=0o700)
     return [
@@ -254,7 +284,7 @@ class StateFolderCanary(unittest.TestCase):
                     store.mkdir(parents=True, exist_ok=True)
                     _ = alternates.write_text(f"{store}\n", encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, "a Git alternate overlaps a protected folder"):
-                        _ = _git_mounts(checkout, installed, root / "state")
+                        _ = _git_mounts(checkout, installed, root / "state", root / "attempt")
 
     def test_refuse_unverified_container_sender(self) -> None:
         if sys.platform != "linux":
@@ -310,14 +340,82 @@ class StateFolderCanary(unittest.TestCase):
         result = process_supervisor.run(command, cwd=source, timeout=90)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(result.stdout.splitlines(), [
-            "linked checkout refused",
             "scope active with BUILDLOG_SCOPE=0",
             "verified",
             "local and borrowed Git objects read from both checkout paths",
             "no Git files copied",
             "scope empty",
+            "scope active with BUILDLOG_SCOPE=0",
+            "verified",
+            "linked checkout Git metadata is read-only",
+            "local and borrowed Git objects read from both checkout paths",
+            "no Git files copied",
+            "scope empty",
             "refused",
         ])
+
+    def test_recovery_finishes_other_steps_when_a_scope_stop_fails(self) -> None:
+        source = Path(__file__).resolve().parents[2]
+        command = [str(source / "scripts/lib/py"), "-c", _RECOVERY_FIXTURE]
+        result = process_supervisor.run(command, cwd=source, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+
+_RECOVERY_FIXTURE = """
+from contextlib import nullcontext
+import json
+import os
+from pathlib import Path
+import signal
+import tempfile
+from unittest.mock import patch
+
+from scripts.lib import test_container
+from scripts.lib.process_start import Gone
+from scripts.production import gate
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    fifo = root / "tokens"
+    os.mkfifo(fifo)
+    with open(fifo, "r+b", buffering=0, opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK)) as pool:
+        status = os.fstat(pool.fileno())
+        token = gate.HeldGateToken(str(fifo), status.st_dev, status.st_ino, b"t".hex())
+        recovery = gate.GateRecovery(root / "record.json", str(root), 5_000_001, "owner",
+                                     groups={5_000_002: "group"}, tokens=[token], rollback="base",
+                                     container_scopes={"held.scope": str(root), "empty.scope": str(root)})
+        recovery.save()
+
+        def stop_scope(unit, _seconds):
+            if unit == "held.scope":
+                raise OSError("scope still populated")
+
+        with ((root / "operation.lock").open("wb") as operation,
+              patch.object(test_container, "stop_scope", side_effect=stop_scope) as stop,
+              patch.object(gate, "process_start", return_value=Gone()),
+              patch.object(gate.process_group, "send_process_group", side_effect=ProcessLookupError) as send,
+              patch.object(gate, "gate_operation_lock", return_value=nullcontext(operation.fileno())),
+              patch.object(gate.scratch, "copy_lock", return_value=nullcontext()),
+              patch.object(gate, "rollback_merge") as rollback):
+            try:
+                recovery.recover()
+            except gate.GateRefused as error:
+                assert str(error) == "cannot stop module scope held.scope: scope still populated", error
+            else:
+                raise AssertionError("Recovery lost the scope failure")
+            assert [call.args[0] for call in stop.call_args_list] == ["held.scope", "empty.scope"]
+            send.assert_called_once_with(5_000_002, signal.SIGTERM)
+            rollback.assert_called_once_with(root, "base", checkpoint="", recorded_merge="", recovery=recovery)
+        assert pool.read(1) == b"t"
+        saved = json.loads(recovery.path.read_text())
+        assert saved["container_scopes"] == {"held.scope": str(root)}
+        assert saved["groups"] == {} and saved["tokens"] == [] and saved["rollback"] == ""
+        assert not saved["finished"]
+        with patch.object(test_container, "stop_scope"):
+            recovery.recover()
+        assert pool.read(1) is None
+        assert not recovery.path.exists()
+"""
 
 
 _PROBE = """
@@ -346,9 +444,18 @@ assert list(state.iterdir()) == []
 assert state.samefile(attempt / "state")
 assert installed.samefile(checkout)
 assert os.statvfs(installed).f_flag & os.ST_RDONLY
-assert os.statvfs(installed / ".git/objects").f_flag & os.ST_RDONLY
-assert os.statvfs(home.parent / "seed/.git/objects").f_flag & os.ST_RDONLY
-assert not (installed / ".git/hooks/host-only").exists()
+if (checkout / ".git").is_file():
+    for path in (installed, checkout):
+        common = Path(subprocess.check_output(
+            ["git", "-C", str(path), "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True).strip())
+        assert common == attempt / "git", common
+        for name in ("config", "hooks", "objects"):
+            assert os.statvfs(common / name).f_flag & os.ST_RDONLY, name
+    print("linked checkout Git metadata is read-only", flush=True)
+else:
+    assert os.statvfs(installed / ".git/objects").f_flag & os.ST_RDONLY
+    assert os.statvfs(home.parent / "seed/.git/objects").f_flag & os.ST_RDONLY
+    assert not (installed / ".git/hooks/host-only").exists()
 (state / "witness").write_text("private")
 for path in (installed, checkout):
     output = subprocess.check_output(["git", "-C", str(path), "show", "HEAD:fixture"], text=True)
@@ -434,40 +541,43 @@ with tempfile.TemporaryDirectory() as directory:
     assert not (installed / object_name).exists()
     assert not (checkout / object_name).exists()
 
-    path = checkout / "scripts/lib/test_container.py"
-    attempt = root / "attempt"
-    attempt.mkdir()
-    log = attempt / "output.log"
     linked = root / "linked"
-    git("worktree", "add", "--detach", str(linked), cwd=installed)
-    command = [sys.executable, "-I", "-S", "-c", sys.argv[1],
-               str(source), str(home), str(checkout), str(attempt)]
-    with patch.object(test_container, "_account_home", return_value=home):
-        try:
-            test_container._container_argv("bwrap", command, linked, attempt, -1)
-        except ValueError as error:
-            assert str(error) == f"{linked}: the test container requires a checkout with its own .git directory"
-            print("linked checkout refused")
-        else:
-            raise AssertionError("The container accepted a linked checkout")
-        before = set(root.rglob("*"))
-        job = gate.start_gate_job("lib", path, command, checkout, environment, log, container=True)
-        try:
-            status = job.process.wait(timeout=20)
-        finally:
-            gate.kill_job_group(job)
-            job.output.close()
-        print(log.read_text(), end="")
-        assert status == 0
-        assert (attempt / "state/witness").read_text() == "private"
-        assert [path.name for path in state.iterdir()] == ["outside"]
-        assert set(root.rglob("*")) - before == {
-            log, attempt / "state", attempt / "state/witness", attempt / "descendant.lock",
-        }
-        print("no Git files copied")
-        with (attempt / "descendant.lock").open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        print("scope empty")
+    linked_home = root / "linked-home"
+    linked_state = linked_home / ".local/state"
+    linked_state.mkdir(parents=True)
+    (linked_state / "outside").write_text("host fixture")
+    git("clone", "--no-local", str(checkout), str(linked_home / ".claude"), cwd=root)
+    git("worktree", "add", "--detach", str(linked), cwd=linked_home / ".claude")
+    (linked / "scripts").symlink_to(source / "scripts", target_is_directory=True)
+
+    for tree, account in ((checkout, home), (linked, linked_home)):
+        path = tree / "scripts/lib/test_container.py"
+        attempt = root / f"attempt-{tree.name}"
+        attempt.mkdir()
+        log = attempt / "output.log"
+        command = [sys.executable, "-I", "-S", "-c", sys.argv[1],
+                   str(source), str(account), str(tree), str(attempt)]
+        with patch.object(test_container, "_account_home", return_value=account):
+            before = set(root.rglob("*"))
+            job = gate.start_gate_job("lib", path, command, tree, environment, log, container=True)
+            try:
+                status = job.process.wait(timeout=20)
+            finally:
+                gate.kill_job_group(job)
+                job.output.close()
+            print(log.read_text(), end="")
+            assert status == 0
+            assert (attempt / "state/witness").read_text() == "private"
+            assert [path.name for path in (account / ".local/state").iterdir()] == ["outside"]
+            created = {log, attempt / "state", attempt / "state/witness", attempt / "descendant.lock"}
+            if tree == linked:
+                created.update((attempt / "git", attempt / "gitfile"))
+                assert (attempt / "git").is_dir() and not list((attempt / "git").iterdir())
+            assert set(root.rglob("*")) - before == created
+            print("no Git files copied")
+            with (attempt / "descendant.lock").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            print("scope empty")
 
     def other_launcher(_expected, _argv, _checkout, _attempt, ready):
         return [sys.executable, "-I", "-S", "-c", sys.argv[2], str(ready)]

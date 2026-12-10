@@ -926,6 +926,7 @@ class GateRecovery:
         if self.finished:
             return
         config = admission_records.read_memory_config()
+        scope_failures: list[str] = []
         if self.container_scopes:
             from scripts.lib.test_container import stop_scope
 
@@ -933,7 +934,8 @@ class GateRecovery:
                 try:
                     stop_scope(unit, config.program_stop_seconds)
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
-                    raise GateRefused(f"cannot stop module scope {unit}: {error}") from error
+                    scope_failures.append(f"cannot stop module scope {unit}: {error}")
+                    continue
                 del self.container_scopes[unit]
                 self.save()
         stopping: set[int] = set()
@@ -996,18 +998,25 @@ class GateRecovery:
                         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
                         print(f"Recovered gate {self.pid}: rollback waits for the live gate in {repo}", flush=True)
-                        return
-                    _ = cleanup.enter_context(scratch.copy_lock(repo))
-                    rollback_merge(repo, self.rollback, checkpoint=self.rollback_source,
-                                   recorded_merge=self.rollback_head, recovery=self)
-                    self.rollback = ""
-                    self.save()
+                    else:
+                        _ = cleanup.enter_context(scratch.copy_lock(repo))
+                        rollback_merge(repo, self.rollback, checkpoint=self.rollback_source,
+                                       recorded_merge=self.rollback_head, recovery=self)
+                        self.rollback = ""
+                        self.save()
             except (GateRefused, admission_records.CopyError, scratch.ScratchError, OSError, subprocess.SubprocessError) as error:
                 if self.groups or self.tokens:
                     raise
-                raise RollbackRecoveryRefused(f"gate recovery kept {self.path} for {repo}: {error}") from error
-            print(f"Recovered gate {self.pid}: merge undone, not pushed", flush=True)
-        self.finish()
+                detail = f"gate recovery kept {self.path} for {repo}: {error}"
+                if scope_failures:
+                    raise GateRefused("\n".join((*scope_failures, detail))) from error
+                raise RollbackRecoveryRefused(detail) from error
+            if not self.rollback:
+                print(f"Recovered gate {self.pid}: merge undone, not pushed", flush=True)
+        if scope_failures:
+            raise GateRefused("\n".join(scope_failures))
+        if not self.rollback:
+            self.finish()
 
     def finish(self) -> None:
         """Keep the recovery record when it names retained folders."""
