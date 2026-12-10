@@ -157,7 +157,7 @@ def fixture_queue() -> Generator[None]:
         control = Path(os.environ["FAST_TRACK_TEST_CONTROL"])
         if (control / "hold-placement").exists():
             _ = (control / "waiting-episode").write_text(request.episode)
-            return admission_wire.PlacementWait(request.episode, request.since, 1, (candidate.eligibility,))
+            return admission_wire.PlacementWait(request.episode, request.since, 1, ())
         return admission_wire.Assignment(placement.PlacementAssignment(
             request.episode, "fixture-attempt", destination, request.constraints.source_key,
             request.owner, request.constraints.session, request.since,
