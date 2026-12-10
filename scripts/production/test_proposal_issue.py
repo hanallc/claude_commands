@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
 
-from scripts.console_text.test_support import accepting_console_text, real_review_question
+from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, real_review_question, using_console_reviewer
 from scripts.agents.remote import local_machine
 from scripts.notify import review
 from scripts.notify.test_review import FakeReviewer, verdict
@@ -656,6 +656,27 @@ class ProposalIssueTests(unittest.TestCase):
         before = newer.read_bytes()
         self.assertEqual(self.run_cli("number", str(newer)), (0, "number newer.md: P6\n", ""))
         self.assertEqual(newer.read_bytes(), before)
+
+    def test_number_does_not_offer_a_rewrite_that_changes_the_file_stem(self) -> None:
+        original = VAULT_ISSUE.replace("# body", "Check the panel.")
+        for file, quote in (("Review phase 4.md", "phase 4"), ("Check the layout.md", "Check the panel.")):
+            with self.subTest(quote=quote):
+                path = self.root / file
+                _ = path.write_text(original)
+                title = path.stem
+                body = original.partition("\n---\n")[2]
+                response = {"verdict": "rewrite", "title": "", "action": None,
+                            "body": f"## {title}\n\n{body}", "questions": [],
+                            "failed_rules": [{"rule": "console-standard-5", "quote": quote}]}
+                revised = {"title": "Review the panel", "text": "## Review the panel\n\nCheck the panel now."}
+                runner = ConsoleEditingReviewer((response, revised))
+                with (using_console_reviewer(runner, self.root),
+                      self.assertRaises(proposal_issue.Refusal) as held):
+                    _ = proposal_issue.number([path], date(2026, 11, 17))
+                self.assertIn(f"console-standard-5: {quote}", str(held.exception))
+                self.assertNotIn("The Console check rewrote the draft.", str(held.exception))
+                self.assertEqual(path.read_text(), original)
+                self.assertEqual(len(runner.prompts), 1 if quote == "phase 4" else 2)
 
     def test_create_numbers_a_new_decision(self) -> None:
         template = self.root / "template.yaml"
