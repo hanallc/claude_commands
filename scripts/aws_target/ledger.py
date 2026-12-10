@@ -6120,7 +6120,7 @@ class GateSpendingReader:
 
     def _project_booking(self, snapshot: GateSpendingSnapshot, settings_path: Path, request: GateReservation, *,
                          save: bool, checked_at: int | None = None) -> _GateBookingProjection:
-        state = replace(snapshot.evidence, gate_reservations=list(snapshot.evidence.gate_reservations))
+        state = snapshot.evidence
         now = request.at if checked_at is None else checked_at
         record = snapshot.start_record
         if record is not None:
@@ -6129,9 +6129,9 @@ class GateSpendingReader:
         settings = read_settings(settings_path)
         closed: _ClosedGateSpending | None = None
         numbers: dict[str, int] = {}
-        pending = list(state.gate_reservations)
         readings, histories = self._read_bills()
         if record is not None and inputs is not None:
+            pending = list(state.gate_reservations)
             closed = record.closed_for(inputs.spending_revision, now, settings.accounting_zone)
             history = _GateBookingHistory(self._book.directory)
             state = (_decode(record.shared) if closed is not None and record.shared is not None
@@ -6214,6 +6214,8 @@ class GateSpendingReader:
         self._require_current_inputs(snapshot)
         if inputs is not None and self._book.gate_start_inputs(settings_path) != inputs:
             raise SpendingInputsChanged('Cost files changed during the spending check')
+        if record is None and reason:
+            _ = state.gate_reservations.pop(proposed_index)
         if not save or record is None or inputs is None or reason:
             return _GateBookingProjection(reason)
         daily, monthly = _gate_start_totals(state, settings, now, fixed, readings, complete, closed=closed, numbers=numbers)

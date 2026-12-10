@@ -612,7 +612,8 @@ os.execvp("mv", sys.argv)
         self.assertEqual(list(self.source.iterdir()), [])
 
     def test_restore_round_trip_matches_manifest_and_keeps_files_private(self) -> None:
-        ledger.CostLedger(self.source).record_inventory(ledger.ResourceInventory(0, (), "fixture"))
+        inventory = ledger.ResourceInventory(0, (ledger.PricedResource("storage", Decimal(0)),), "fixture")
+        ledger.CostLedger(self.source).record_inventory(inventory)
         self.put("charges/2026-01-15.json", b"\x00line\n")
         last = self.backup()
         archive = self.mac_folder / last["archive"]
