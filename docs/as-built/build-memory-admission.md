@@ -1468,9 +1468,9 @@ The config reader resolves the margin once. Each reservation retains its selecte
 `record.read_test_phase` supplies the observed test window and test peak.
 On natedev, the sampler also recognizes nextest test binaries under `build/<crate>/<hash>/out/`.
 It requires `--exact` for this layout so that nextest's test listing does not start the test phase.
-After tests start, need equals `max(test peak so far, test-phase estimate) × stored margin`, rounded up to a whole byte.
-The estimate uses the stored test-phase need by default.
-A matching `test:1` progress window with a current swap-backed reading uses its window peak as the estimate.
+After tests start, need equals `max(test peak so far, stored test-phase need) × stored margin`, rounded up to a whole byte.
+A matching `test:1` progress window with a current swap-backed reading replaces that need with `window peak × stored margin`.
+The test peak so far does not raise it: the window peak covers the tests that remain, the same rule as a check step.
 Without a stored need or observed test window, need remains the full step estimate.
 The existing keep-aside formula remains `max(0, need − swap-backed use)`.
 With no matching window, a 12 GiB step with 3 GiB test use and 3 GiB stored need uses 3.6 GiB at margin 1.2.
@@ -3427,12 +3427,14 @@ Before launch, the row shows the latest capacity round and its recorded outcome 
 A latest round with the outcome `stop time reached`, `budget stop` or `launched` shows no capacity wait.
 The hover shows `Waits for` once, with the wait text, and puts each record path and key on its own `Details` line.
 The feed reads the GPU type from the selected attempt in `online.json` or a running booking for the trial.
-Before selection, it uses a single type in the trial's `request.json` or the runner's `--box-type` value.
+Before selection, it uses a single type in the trial's `request.json`.
+The feed can also show the box type from an older saved command.
 After launch, `launch.json` supplies the actual instance type when it has that field.
 The feed reads `launched_at` and `spot_price` from the box's `launch.json`.
 The Cost cell uses the saved hourly price and increases while the box runs on the live page.
 
-Before a CPU gate selects a box, the feed shows the pin or the only eligible configured type.
+Before a CPU gate selects a box, the feed shows the only eligible configured type when there is one.
+For an older saved gate command, the feed can show its box type.
 When the gate records a selection, the feed shows that type from the linked `launch.json`.
 For a legacy gate, the feed links the worker to the run by its sidecar and process start time.
 For the kept Hana CPU box, the feed reads the type from the setup record for the assigned instance.
@@ -3679,7 +3681,7 @@ A move gives the moved row a new anchor and keeps its former successor in place.
 Absent and unnamed waits stay in the full order.
 The page omits waits with no name source.
 Placement, memory admission, and continuation claims use the eligible rows in this order.
-The head-stall snapshot uses the order of local waits.
+The head-stall check uses the first waiter that can run on natedev.
 The grant pass shows a newly granted row in Waiting without a move handle.
 The first pass that counts its reservation shows the row in Running and includes the memory charge.
 When run times tie, the earlier step arrival comes first. PID breaks a tie in step arrival.

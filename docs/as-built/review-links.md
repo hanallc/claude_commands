@@ -950,6 +950,7 @@ The first send and each retry use this same Ask ID in the sender log.
 A delayed message for a superseded Ask includes its original command and the supersession notice while the Question is open.
 A delayed message for a closed Question gives the closure notice and omits the reply command.
 A pending Studio delivery alert checks whether the Question is closed before it sends.
+If the alert duty has no holder, the console owner remains eligible even if the user's message to that owner failed.
 For a closed Question, the alert gives the closure notice and omits the reply command.
 If the check cannot read the Question, Studio logs the error and continues with the next alert.
 If Studio cannot read the Question, it records the failure and keeps the Ask for retry.
@@ -2489,6 +2490,7 @@ Both use the saved opening time in the user's time zone.
 The open row and its body are one block, with one accent bar on the left side.
 The detail shows the newest question card, each question that waits for nate, and each unread reply.
 The other cards stay in the folded Log (List 1087).
+On an open item, the latest answer to a Studio question stays above **Latest status** after **Mark read** (List 2554).
 A question that is newer than the latest status comes first, and the status card does not show.
 On a question item the status card shows after the question card.
 The words box and the item buttons are one box (List 1088).
@@ -2747,7 +2749,7 @@ After the item is read, the log shows “Question — nate” and “Answer — 
 Each of these rows has a left bar in the Review question color and a bold Question or Answer label.
 The List and Review use the same question color rule.
 Mark read restores the List queue for the saved item state and its active parking condition.
-The panel clears the question when the log shows it.
+The latest answer stays in the open panel. The folded Log keeps its question and answer.
 The List uses its local date and time format for questions and answers.
 A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.
@@ -4001,14 +4003,14 @@ An unrouted row offers no question control.
 The server refuses its question submissions without saving.
 The Production cell supplies no tab or message recipient.
 The console server logs each unrouted row and sends no alert: `serve.main` sets `change_routing.UnroutedAlertPolicy.LOG_ONLY` before it starts.
-A command outside the server alerts the configured showrunner about each new unrouted row and reason only within the real change-review folder.
+Commands outside the server alert the duty holder about new unrouted rows in the change-review folder.
 The list's resolved parent must equal `change_routing.configured_lists_directory().resolve()`.
 The `lists_directory` setting names this folder.
 `CHANGE_REVIEW_DIR` is a test override for the reader folder.
 This override never makes a list real.
 Lists outside this folder print the routing note without sending an alert or writing an alert record.
 It alerts only from the production staff record; a `STAFF_FILE` override never alerts.
-`unrouted_alert_recipient` starts at `natedev` in `config/review_links.conf`.
+`unrouted_alert_recipient` in `config/review_links.conf` names the duty for unrouted alerts.
 A routed change goes to this root showrunner when its list has no staff showrunner or its production document is gone.
 An unknown producer id or a broken parent chain keeps the change unrouted.
 An unrouted change uses the list's document when available.
@@ -4373,12 +4375,13 @@ Codex queue retries reuse the same client message ID.
 A timeout before the queue request reaches the socket is a definite failure.
 The server stops delivery for that recipient.
 After all tries fail, the server alerts the showrunner who owns the item's tab.
-For a Review producer tab without a showrunner, the server uses the configured routing alert showrunner.
+For a Review producer tab without a showrunner, the server uses the configured routing alert duty.
 For a List question, the item owner determines the alert route.
 If the showrunner is the failed recipient, the server records the failure without sending an alert.
 The alert names the list, row, recipient, number of tries, and last error.
 It states that the user's answer is saved and requests a manual handoff.
 Each saved alert has its own key.
+An alert for a duty stores the duty name. Each attempt resolves the current holder or the console owner.
 Recovery reuses the alert key after an unconfirmed send or a failed clear.
 The server sends saved alerts outside the delivery lock.
 It takes the lock to clear an alert after confirmed acceptance or final failure.
@@ -4892,7 +4895,9 @@ The List and Review pages read the parking settings at each render.
 `later_week_day` is a full English weekday name with an initial capital. It starts at Monday.
 `later_week_time` uses the same format as `later_morning` and starts at 09:00.
 `park_time_step_minutes` is 1 to 60 minutes and starts at 15.
-`unrouted_alert_recipient` selects the alert recipient and the root showrunner for changes that nobody can take.
+The duty in `unrouted_alert_recipient` selects the recipient of routing alerts.
+The duty holder takes changes with a missing production document if the holder is a showrunner.
+Otherwise, the showrunner in `console.conf` under `owner.default` takes those changes.
 This owner rule applies to routed changes when the list has no staff showrunner or its production document is gone.
 An unknown producer id or a broken parent chain keeps the change unrouted.
 If the list has no document, the unrouted change takes only the root showrunner's document.
