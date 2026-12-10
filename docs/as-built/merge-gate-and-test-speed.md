@@ -836,7 +836,7 @@ Types, admission, isolated reruns, and later checks on the merge keep their exis
 **Nightly.** `gate.py --nightly --merge-branch B [--production <showrunner name>] [--checkout DIR]` fetches `origin/B`.
 It uses the production's standing checkout through `copies.standing(owner, repo, copies.CommittedSource(commit))`.
 It runs all test modules and basedpyright over `NIGHTLY_TYPE_DIRS`, which names `scripts` and includes hooks.
-The gate reports failed or incomplete results to the production owner.
+The gate reports failed or incomplete results to the production owner without a phone push.
 A failed fetch, a refused copy, or another exit with no result tells the production owner.
 For `main`, the gate also sends `nightly.not_run` when the push setting is on.
 The push shows `Nightly check did not run`, the reason, and the next run time in the user's time zone.
@@ -846,8 +846,8 @@ Nightly pushes use need `note`.
 `nightly.not_run` uses the key `nightly-result`. The gate sends this push without an action line.
 The timer keeps the `github-warmup` action line when GitHub credentials are cold.
 Silence keeps only the newest push on that key and delivers it when silence ends.
-The gate reads `nightly_result_push` and `nightly_result_modules` from `config/gate.conf` at use.
-`nightly_result_push=off` disables all nightly result pushes. The default is `on`.
+The gate reads `nightly_result_push` from `config/gate.conf` when it prepares a push. The default is `on`.
+`nightly_result_push=off` disables `nightly.not_run` and `nightly.unassigned`.
 A push failure leaves the gate result, marker, and production owner notice intact.
 The timer script handles notifications for failures before `gate.py` starts.
 The checkout retains its ignored build files and holds the copies busy lock during the run.
@@ -925,6 +925,7 @@ A failed alert stays due for the next check. The check attempts the phone push b
 The existing `scripts/maintenance/herdr_upkeep.py` job runs this check every 120 seconds.
 It checks results before it restores terminal sessions.
 Assignment and the check use the same file lock.
+Both skip saved results from other branches and legacy hand checks. The files stay in place.
 A failed push keeps delivery pending.
 The next `nightly-check` retries a due push while the result stays unassigned.
 Each unassigned push uses the key `nightly-result:<id>`.

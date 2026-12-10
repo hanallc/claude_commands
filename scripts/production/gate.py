@@ -99,7 +99,6 @@ from scripts.lib.waiting_rows import matching_worktree_entries
 from scripts.lint import memory_admit
 from scripts.production import affected_modules, showrunners, staff  # noqa: E402
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
-from scripts.production.nightly_run import FailedTestModules
 from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
     GateJobKind as GateJobKind, GateJobResult as GateJobResult, GateRun as GateRun, GuestGateBlocked,
@@ -3616,7 +3615,6 @@ class NightlyRedResult:
     delivery: LegacyNightlyPushIneligible | NightlyPushSuppressed | NightlyPushWaitingForAssignment | NightlyPushAccepted = (
         NightlyPushSuppressed())
     alerted: NightlyAlertUnsent | NightlyAlertSent = NightlyAlertUnsent()
-    failed_modules: FailedTestModules | None = None
     origin: NightlyResultOrigin = NightlyResultOrigin.UNRECORDED
 
 
@@ -3713,34 +3711,23 @@ def read_nightly_red(path: Path) -> NightlyRedResult:
         origin = NightlyResultOrigin.NIGHTLY
     else:
         raise GateRefused(f"{path}: invalid nightly result origin")
-    modules = None
-    if (saved_modules := saved.get("failed_modules")) is not None:
-        fields = record.table(saved_modules)
-        omitted = fields.get("omitted")
-        if type(omitted) is not int or omitted < 0:
-            raise GateRefused(f"{path}: invalid omitted module count")
-        modules = FailedTestModules(record.lines(fields, "names"), omitted)
     return NightlyRedResult(identity, record.text(saved, "branch"), record.text(saved, "tree"),
         record.at(saved, "finished"), failures, record.text(saved, "types"), record.text(saved, "tests"),
         NightlyNoticeReceived(record.at(received, "at")) if received else NightlyNoticeUnreceived(),
         record.assignment(saved), push,
         # A result saved before the owner alert existed has no alert table.
-        record.alert(saved.get("alerted", {})), modules, origin)
+        record.alert(saved.get("alerted", {})), origin=origin)
 
 
 def _read_main_nightly_red(path: Path) -> NightlyRedResult | None:
-    """Remove obsolete results while the caller holds the lock."""
+    """Skip results from other branches and legacy hand checks."""
     result = read_nightly_red(path)
     if result.branch != TYPE_CHECK_BRANCH:
-        message = f"Removed nightly result {path} for branch {result.branch}."
-    elif (result.origin is NightlyResultOrigin.UNRECORDED and result.tests == _NIGHTLY_TESTS_NOT_DUE
-          and isinstance(result.delivery, LegacyNightlyPushIneligible)):
-        message = f"Removed nightly result {result.id}: hand type check"
-    else:
-        return result
-    path.unlink()
-    print(message, flush=True)
-    return None
+        return None
+    if (result.origin is NightlyResultOrigin.UNRECORDED and result.tests == _NIGHTLY_TESTS_NOT_DUE
+            and isinstance(result.delivery, LegacyNightlyPushIneligible)):
+        return None
+    return result
 
 
 def send_nightly_red(directory: Path, result: NightlyRedResult) -> bool:
@@ -3754,7 +3741,7 @@ def send_nightly_red(directory: Path, result: NightlyRedResult) -> bool:
         return False
     minutes = (after - datetime.fromisoformat(result.finished)) // timedelta(minutes=1)
     if not nightly_run.send_push(result.branch, "nightly.unassigned",
-            lambda: nightly_run.unassigned_values(result.types, result.tests, minutes, result.failed_modules),
+            lambda: nightly_run.unassigned_values(result.types, result.tests, minutes),
             result_id=result.id):
         return False
     save_nightly_red(directory, replace(result, delivery=NightlyPushAccepted(datetime.now(UTC).isoformat())))
@@ -3825,9 +3812,7 @@ def check_nightly_reds(check: Callable[[Path, NightlyRedResult], bool], error_la
         for path in sorted(directory.glob("*.json")):
             try:
                 result = _read_main_nightly_red(path)
-                if result is None:
-                    changed = True
-                elif isinstance(result.assignment, NightlyFixUnassigned):
+                if result is not None and isinstance(result.assignment, NightlyFixUnassigned):
                     changed = check(directory, result) or changed
             except (GateRefused, ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"{error_label}: {error}", file=sys.stderr)

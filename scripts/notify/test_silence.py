@@ -113,9 +113,10 @@ raise SystemExit(pushover.send(sys.argv[1:], keys, post))
                      "send.USER_CHANNEL = Path(sys.argv[1]); raise SystemExit(send.main(sys.argv[2:]))")
         with mock.patch.dict(os.environ, environment, clear=True):
             _ = self.main("on")
-            first = push_texts.render("nightly.incomplete", types="passed")
-            second = push_texts.render("nightly.unassigned", minutes="30", types="passed",
-                                       tests="failed in message/test_send.py")
+            first = push_texts.render("nightly.unassigned", minutes="30", types="failed",
+                                      tests="not part of this check")
+            second = push_texts.render("nightly.unassigned", minutes="30", types="did not run",
+                                       tests="not part of this check")
             results = ((first, "nightly-result:first"), (second, "nightly-result:second"))
             for index, (rendered, key) in enumerate(results, 1):
                 command = push_texts.user_send_argv(rendered, key=key)
@@ -131,11 +132,11 @@ raise SystemExit(pushover.send(sys.argv[1:], keys, post))
             self.assertEqual(released.returncode, 0, released.stdout + released.stderr)
             deliveries = [cast(dict[str, list[str]], json.loads(line)) for line in posted.read_text().splitlines()]
             self.assertEqual([delivery["title"] for delivery in deliveries],
-                             [["Nightly check did not finish"], ["Nightly check failed: no fix assigned"]])
+                             [["Nightly check failed: no fix assigned"], ["Nightly check failed: no fix assigned"]])
+            footer = "\n\nSent by: nightly · Template: nightly.unassigned"
             self.assertEqual([delivery["message"] for delivery in deliveries], [
-                ["Type check: passed.\nTests: did not finish.\n\nSent by: nightly · Template: nightly.incomplete"],
-                ["No unit took the fix in 30 minutes.\nType check: passed.\nTests: failed in message/test_send.py."
-                 + "\n\nSent by: nightly · Template: nightly.unassigned"],
+                ["No unit took the fix in 30 minutes.\nType check: failed.\nTests: not part of this check." + footer],
+                ["No unit took the fix in 30 minutes.\nType check: did not run.\nTests: not part of this check." + footer],
             ])
             self.assertEqual(silence.read_kept(), [])
             self.assertIsNone(silence.read_state())
