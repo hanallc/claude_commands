@@ -1797,7 +1797,7 @@ class LedgerTests(CostFixture):
                 self.assertEqual(row['booking_number'], 1)
                 with closing(sqlite3.connect(folder / 'cost-ledger-history.sqlite')) as db:
                     with closing(db.execute('SELECT booking_id, attempt, usage_start, usage_end, seconds, outcome '
-                                            'FROM bookings')) as result:
+                                            + 'FROM bookings')) as result:
                         self.assertEqual(result.fetchall(), [(f"{document['epoch']}:2", ended.attempt,
                             self.start, midnight, 86400, 'terminated')])
 

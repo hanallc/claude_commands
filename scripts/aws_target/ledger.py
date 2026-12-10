@@ -3172,7 +3172,7 @@ class _GateBookingHistory:
         open_numbers = frozenset(row.number for row in record.bookings)
         with self._reader() as db:
             with closing(db.execute('SELECT booking_number, attempt, reservation FROM bookings '
-                                    'WHERE epoch = ? AND booking_number <= ? ORDER BY booking_number',
+                                    + 'WHERE epoch = ? AND booking_number <= ? ORDER BY booking_number',
                                     (record.epoch, record.last_booking_number))) as cursor:
                 values = cast(list[tuple[int, str, str]], cursor.fetchall())
         ended: list[_GateStartBooking] = []
