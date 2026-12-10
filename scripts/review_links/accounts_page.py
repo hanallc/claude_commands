@@ -2186,7 +2186,10 @@ def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str
     for role in DOCUMENT_ROLES:
         setting = models_registry.role_setting(snapshot, role, "", "model")
         if isinstance(setting, models_registry.RoleSettingValue):
-            profile, source = setting.value, f"roles.{setting.key}"
+            profile = models_registry.parse_role_profiles(setting.value)[0].value()
+            section, key = registry_rows.role_write_address(registry_rows.parse_role_key(setting.key), role_first=True,
+                approved=registry_rows.approved_role_form(registry))
+            source = f"{section}.{key}"
         else:
             family = settings.get(("assignments", "design_roles"), "codex")
             section = f"design_roles.{family}"
@@ -2242,7 +2245,7 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
     retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
     endpoint = ' data-accounts-move-endpoint' if serve_move_form else ''
-    return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    return page_frame.complete_detail(('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts</title>'
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
             + f' data-move-refresh-seconds="{move_refresh_seconds}"'
@@ -2252,7 +2255,7 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
             + f'<div data-accounts{endpoint}>{body}</div></main>' + POPUP + move_dialog + QUOTA_PANEL
             + moves_dialog(history, reading.zone, retryable=retryable) + active_faults(reading)
             + '<div class="model-tooltip" hidden aria-hidden="true"></div>'
-            + f"<script>{SCRIPT}</script></body></html>").encode()
+            + f"<script>{SCRIPT}</script></body></html>").encode())
 
 
 def render() -> bytes:
@@ -2629,7 +2632,7 @@ QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-lab
                + '<strong id="quota-title"></strong><p data-quota-description></p>'
                + '<button type="button" data-quota-clear>Clear</button></div>')
 
-SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + "(() => {\n" + (
+SCRIPT = page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + "(() => {\n" + (
     f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
     + f"const contextDefaultWindow={CLAUDE_DEFAULT_CONTEXT_WINDOW};\n"
 ) + r"""
@@ -2838,6 +2841,7 @@ const moveDialog=document.querySelector('[data-move-dialog]'), moveForm=moveDial
 const moveChoices=moveForm.querySelector('[data-move-choices]'), moveWhen=moveForm.querySelector('[data-move-when]');
 const moveError=moveForm.querySelector('[data-move-error]'), moveReset=moveForm.querySelector('[data-move-reset]');
 const moveHint=moveForm.querySelector('[data-move-hint]');
+const moveUnavailable=moveForm.querySelector('[data-move-unavailable]');
 const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveForm.querySelector('[data-move-cancel]');
 const movePercent=moveForm.elements.namedItem('percent');
 const moveAddOverride=moveForm.querySelector('[data-move-add-override]');
@@ -3094,7 +3098,7 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const request = ++newestRequest;
   const response = await fetch(servedMoveForm ? location.pathname+'?view=move-form' : location.pathname, {cache: 'no-store'});
   if (!response.ok) throw new Error('HTTP ' + response.status);
-  const markup = await response.text();
+  const markup = await readCompleteDetail(response, 'The page has no accounts.');
   const pause = pauseForTyping();
   if (pause) await pause;
   if (!current()) return;
@@ -3239,6 +3243,12 @@ function moveAccountName(label,color){
 }
 function moveClearLabel(){
  return moveButton.hasAttribute('data-move-auto') ? 'auto' : 'No next move';
+}
+function moveChoiceFocus(){
+ return moveChoices.querySelector(':checked') ?? moveChoices.querySelector('input:not(:disabled)');
+}
+function updateMoveSave(){
+ moveSubmit.disabled=!moveUnavailable.hidden || !moveChoices.querySelector(':checked');
 }
 function moveChoice([label,left,color,tone,fable,fableTone],target){
  const choice=document.createElement('label'), radio=document.createElement('input');
@@ -3417,7 +3427,7 @@ function updateMoveAccounts(){
  const {moveAccount,moveProfileEntry,moveProfileKey}=moveButton.dataset;
  const member=moveMemberForSelection();
  const memberMove=Boolean(moveProfileEntry || member || moveProfile.value);
- const target=!memberMove || moveAccountChosen ? moveChoices.querySelector(':checked')?.value ?? '' : '';
+ const target=!memberMove || moveAccountChosen ? moveChoices.querySelector(':checked')?.value : '';
  const source=member?.account ?? moveAccount;
  const currentFamily=moveAdapter.accounts.find(account=>account.label===source)?.family;
  const family=moveProfile.value.split(':')[0] || member?.profile.split(':')[0] || currentFamily;
@@ -3431,7 +3441,7 @@ function updateMoveAccounts(){
   const saved=moveTargets.find(([label])=>label===target);
   if(saved) choices.push(saved);
  }
- const selected=choices.some(([label])=>label===target) ? target : '';
+ const selected=target===undefined || choices.some(([label])=>label===target) ? target : '';
  const empty=moveChoice(['','','','default'],selected);
  if(memberMove) empty.lastChild.textContent='Keep current account';
  moveChoices.replaceChildren(...choices.map(choice=>moveChoice(choice,selected)),empty);
@@ -3465,7 +3475,7 @@ function moveProfileSource(source){
   showrunner:'Showrunner default',worker:'Worker default','worker.impl':'Implementer default',
   'worker.test':'Tester default','worker.fix':'Repair worker default','worker.review':'Reviewer default',
   designer:'Designer default',reviewer:'Reviewer default','worker.implement':'Implementer default',
-  'roles.designer':'Designer default','roles.reviewer':'Reviewer default',
+  'roles.designer':'Designer default','roles.reviewer':'Reviewer default','roles.design_reviewer':'Reviewer default',
   'design_roles.codex.designer':'Designer default','design_roles.codex.reviewer':'Reviewer default'};
  if(Object.hasOwn(defaults,source)) return defaults[source];
  return /^(producer|showrunner|unit|worker)\./.test(source) ? 'Member override' : 'Role default';
@@ -3514,7 +3524,7 @@ async function previewMove(){
  const selection=moveSelection();
  moveSubmit.textContent=selection ? 'Move' : 'Save';
  if(!selection){
-  moveSubmit.disabled=!moveForm.querySelector('[data-move-unavailable]').hidden;
+  updateMoveSave();
   positionMoveDialog();return;
  }
  moveSubmit.disabled=true;
@@ -3698,17 +3708,17 @@ function openMoveDialog(button){
   field.hidden=unavailable && !entry;field.disabled=field.hidden;
  }
  moveForm.querySelector('[data-move-instructions]').hidden=unavailable && !entry;
- moveForm.querySelector('[data-move-unavailable]').hidden=!unavailable || Boolean(entry);
+ moveUnavailable.hidden=!unavailable || Boolean(entry);
  configureMoveFields(button,group);
  const fable=moveForm.querySelector('input[name=measure][value=fable]');
  fable.closest('label').hidden=fable.disabled=group==='workers';
- moveSubmit.disabled=unavailable && !entry;
  if(!unavailable || entry){
   moveChoices.append(...choices.map(choice=>moveChoice(choice,selectedTarget)),moveChoice(['','','','default'],selectedTarget));
   movePercent.value=percent;
   moveForm.elements.namedItem('measure').value=measure;
   moveTargets=targets;moveSaved={target:selectedTarget ?? '',reset,resetText,percent};
  }
+ updateMoveSave();
  moveError.hidden=true;
  moveWhenChoice('percent').checked=true;
  updateMoveWhen();
@@ -3717,7 +3727,7 @@ function openMoveDialog(button){
  if(entry || !unavailable) refreshMoveSelection();
  moveDialog.showModal();positionMoveDialog();
  const focus=entry ? (key || (moveMember.value && !moveRemove.checked) ? moveProfile : moveMember)
-  : moveChoices.querySelector(':checked') ?? moveCancel;
+  : moveChoiceFocus() ?? moveCancel;
  focus.focus({preventScroll:true});
  if(moveDialog.hasAttribute('data-shared-move')) moveDialog.scrollTop=0;
  updates.abandon();
@@ -3858,6 +3868,7 @@ moveChoices.addEventListener('change',()=>{
  moveAccountChosen=true;
  updateMoveWhen();
  if(moveDialog.hasAttribute('data-shared-move')) void previewMove();
+ else updateMoveSave();
 });
 moveAddOverride?.addEventListener('click',()=>{
  moveAddOverride.hidden=true;moveFields.hidden=false;moveFields.disabled=false;
@@ -3876,8 +3887,9 @@ moveDialog.addEventListener('cancel',event=>{event.preventDefault();closeMoveDia
 moveDialog.addEventListener('keydown',event=>{
  if(event.key==='Escape'){event.preventDefault();closeMoveDialog();return;}
  if(event.key!=='Tab') return;
+ const choice=moveChoiceFocus();
  const stops=[...moveForm.querySelectorAll('input:not(:disabled),button:not(:disabled),select:not(:disabled),summary,[tabindex="0"]')]
-  .filter(control=>!control.closest('[hidden]') && (control.type!=='radio' || control.checked));
+  .filter(control=>!control.closest('[hidden]') && (control.type!=='radio' || control.checked || control===choice));
  if(!stops.length){event.preventDefault();return;}
  const at=stops.indexOf(document.activeElement), step=event.shiftKey ? -1 : 1;
  if(at<0 || at+step<0 || at+step===stops.length){
@@ -3949,8 +3961,9 @@ async function submitMoveDialog(){
  if(selection){await submitSharedMove();return;}
  const {moveGroup:group,nextTarget:savedTarget}=moveButton.dataset;
  const {target,when,percent,measure}=Object.fromEntries(new FormData(moveForm));
+ if(target===undefined) return;
  const now=Boolean(target) && when==='now';
- if(target===undefined || (!target && !savedTarget)){closeMoveDialog();return;}
+ if(!target && !savedTarget){closeMoveDialog();return;}
  if(target && when==='percent' && !movePercent.validity.valid){
   showMoveFailure(false,false,movePercent);return;
  }

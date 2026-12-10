@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Generator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 import io
+import json
 from dataclasses import replace
 from functools import partial
 import os
@@ -94,9 +95,7 @@ class CheckpointGateTests(unittest.TestCase):
                   "--- lib/test_gate.py rerun alone exit=1 ---\nfailed assertion\n"
                   "Red module: lib/test_gate.py\n1 modules did not run\n")
         self.assertTrue(checkpoint_gate.batch_probe_reproduced(GATE, output, red))
-        probe = subprocess.CompletedProcess(GATE, 1, output, "")
-        self.assertEqual(merge_checkpoint.main_red(GATE, probe, red | {"lib/test_memory.py"}),
-                         merge_checkpoint.MainRed(red))
+        self.assertEqual(checkpoint_gate.confirmed_gate_red(output), red)
         self.assertEqual(checkpoint_gate.red_names(GATE, output), red)
         flake = "Rerun alone: lib/test_flake.py passed (first run exit 1, 0.12 s)\n"
         self.assertEqual(checkpoint_gate.gate_rerun_red(GATE, flake), frozenset({"lib/test_flake.py"}))
@@ -495,6 +494,17 @@ class PackageStepFixture:
 
 
 class CheckpointPackageTests(unittest.TestCase):
+    def _select_example_steps(self, fixture: PackageStepFixture, package: Path, *paths: str,
+                              targets: tuple[tuple[str, str, str], ...] = ()) -> list[checkpoint_gate.CheckpointTestStep]:
+        command = ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+        output = json.dumps({"packages": [{"manifest_path": str(package / "Cargo.toml"),
+                                          "targets": [{"name": name, "kind": [kind], "src_path": str(package / source)}
+                                                      for name, kind, source in targets]}]})
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(command, 0, output, "")) as run:
+            steps = fixture.select_steps(*paths)
+        run.assert_called_once_with(command, cwd=package, capture_output=True, text=True, check=False)
+        return steps
+
     def test_three_packages_use_one_verify_step_list(self) -> None:
         fixture = PackageStepFixture(self)
         rows = "".join(f"verify.sh: step result: test {name} exit=0\n" for name in ("alpha", "beta", "gamma"))
@@ -558,6 +568,147 @@ class CheckpointPackageTests(unittest.TestCase):
             mock.call(["bash", fixture.verify, "test", "solo"], cwd=root / "crates/solo", capture_output=True,
                       text=True, check=False, pass_fds=()),
         ])
+
+    def test_absent_example_leaves_the_package_test(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        steps = self._select_example_steps(fixture, package, "crates/alpha/examples/demo.rs",
+                                           targets=(("demo", "bin", "src/main.rs"),))
+        self.assertEqual(steps, fixture.steps)
+
+    def test_undeclared_example_with_autoexamples_disabled_leaves_the_package_test(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        with (package / "Cargo.toml").open("a", encoding="utf-8") as manifest:
+            _ = manifest.write("autoexamples = false\n")
+        path = "crates/alpha/examples/demo.rs"
+        source = fixture.production.checkout / path
+        source.parent.mkdir()
+        _ = source.write_text("fn main() {}\n", encoding="utf-8")
+
+        self.assertEqual(self._select_example_steps(fixture, package, path), fixture.steps)
+
+    def test_changed_example_source_selects_its_cargo_target_name(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        with (package / "Cargo.toml").open("a", encoding="utf-8") as manifest:
+            _ = manifest.write('autoexamples = false\n[[example]]\nname = "preview"\npath = "examples/demo.rs"\n'
+                               + '[[example]]\nname = "alternate"\npath = "src/demo.rs"\n')
+        (package / "examples").mkdir()
+        for path in ("examples/demo.rs", "src/demo.rs"):
+            _ = (package / path).write_text("fn main() {}\n", encoding="utf-8")
+
+        steps = self._select_example_steps(fixture, package, "crates/alpha/examples/demo.rs", "crates/alpha/src/demo.rs",
+                                           targets=(("preview", "example", "examples/demo.rs"),
+                                                    ("alternate", "example", "src/demo.rs")))
+        self.assertEqual(steps, [
+            *fixture.steps, checkpoint_gate.CheckpointTestStep(
+                "example alpha/alternate", ["bash", fixture.verify, "example", "alpha", "--name", "alternate"], package),
+            checkpoint_gate.CheckpointTestStep(
+                "example alpha/preview", ["bash", fixture.verify, "example", "alpha", "--name", "preview"], package),
+        ])
+
+    def test_changed_helper_selects_the_example_in_its_entry_point_folder(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        preview = package / "examples/preview"
+        preview.mkdir(parents=True)
+        (preview / "main.rs").touch()
+        (preview / "helper.rs").touch()
+
+        steps = self._select_example_steps(fixture, package, "crates/alpha/examples/preview/helper.rs",
+                                           targets=(("preview", "example", "examples/preview/main.rs"),
+                                                    ("other", "example", "examples/other/main.rs")))
+
+        self.assertEqual(steps, [
+            *fixture.steps, checkpoint_gate.CheckpointTestStep(
+                "example alpha/preview", ["bash", fixture.verify, "example", "alpha", "--name", "preview"], package),
+        ])
+
+    def test_changed_single_file_example_leaves_its_sibling_out(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        (package / "examples").mkdir()
+        for name in ("alpha", "beta"):
+            (package / f"examples/{name}.rs").touch()
+
+        steps = self._select_example_steps(fixture, package, "crates/alpha/examples/alpha.rs",
+                                           targets=(("alpha", "example", "examples/alpha.rs"),
+                                                    ("beta", "example", "examples/beta.rs")))
+
+        self.assertEqual(steps, [
+            *fixture.steps, checkpoint_gate.CheckpointTestStep(
+                "example alpha/alpha", ["bash", fixture.verify, "example", "alpha", "--name", "alpha"], package),
+        ])
+
+    def test_changed_shared_helper_selects_all_package_examples(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        helper = package / "examples/common/helper.rs"
+        helper.parent.mkdir(parents=True)
+        helper.touch()
+        for name in ("alpha", "beta"):
+            (package / f"examples/{name}.rs").touch()
+
+        for paths in (("crates/alpha/examples/common/helper.rs",),
+                      ("crates/alpha/examples/common/helper.rs", "crates/alpha/examples/alpha.rs")):
+            with self.subTest(paths=paths):
+                steps = self._select_example_steps(fixture, package, *paths,
+                                                   targets=(("alpha", "example", "examples/alpha.rs"),
+                                                            ("beta", "example", "examples/beta.rs")))
+                self.assertEqual(steps, [
+                    *fixture.steps,
+                    *(checkpoint_gate.CheckpointTestStep(
+                        f"example alpha/{name}", ["bash", fixture.verify, "example", "alpha", "--name", name], package,
+                    ) for name in ("alpha", "beta")),
+                ])
+
+    def test_auto_discovered_example_keeps_the_package_test(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        path = "crates/alpha/examples/demo.rs"
+        source = fixture.production.checkout / path
+        source.parent.mkdir()
+        _ = source.write_text("fn main() {}\n", encoding="utf-8")
+
+        steps = self._select_example_steps(fixture, package, path, targets=(("demo", "example", "examples/demo.rs"),))
+        self.assertEqual(steps, [
+            *fixture.steps, checkpoint_gate.CheckpointTestStep(
+                "example alpha/demo", ["bash", fixture.verify, "example", "alpha", "--name", "demo"], package),
+        ])
+
+    def test_excluded_package_example_runs_in_its_folder_and_fails_the_gate(self) -> None:
+        fixture = PackageStepFixture(self)
+        _ = fixture.write_package("crates/solo")
+        package = fixture.production.checkout / "crates/solo"
+        (package / "examples").mkdir()
+        _ = (package / "examples/demo.rs").write_text("fn main() {}\n", encoding="utf-8")
+        _ = Path(fixture.verify).write_text(dedent("""\
+            if [ "$1" = test ]; then
+                printf 'Package tests passed for %s\\n' "$2"
+                exit 0
+            fi
+            if [ "$*" = 'example solo --name demo' ] && [ -f examples/demo.rs ]; then
+                printf 'Example failed in %s\\n' "$PWD"
+                exit 1
+            fi
+            exit 125
+            """), encoding="utf-8")
+        steps = self._select_example_steps(fixture, package, "crates/solo/examples/demo.rs",
+                                           targets=(("demo", "example", "examples/demo.rs"),))
+        example = checkpoint_gate.CheckpointTestStep(
+            "example solo/demo", ["bash", fixture.verify, "example", "solo", "--name", "demo"], package)
+        self.assertEqual(steps, [*fixture.steps, checkpoint_gate.CheckpointTestStep(
+            "package solo", ["bash", fixture.verify, "test", "solo"], package), example])
+
+        with self.assertRaises(checkpoint_gate.RedCheckpointTests) as red:
+            _ = checkpoint_gate.run_test_steps(fixture.production, steps, frozenset(), frozenset(), fixture.log,
+                                               retry_failed_steps=False)
+
+        self.assertEqual(tuple(result.step for result in red.exception.red), (example,))
+        output = fixture.log.read_text(encoding="utf-8")
+        self.assertIn("Package tests passed for solo", output)
+        self.assertIn(f"Example failed in {package}", output)
 
     def test_red_step_list_names_the_failed_package(self) -> None:
         fixture = PackageStepFixture(self)

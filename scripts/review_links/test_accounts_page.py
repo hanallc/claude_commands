@@ -67,7 +67,7 @@ LOGIN_CARD_SETTINGS = (
 DOCUMENT_JOB_PROFILES = (
     ("design_roles.codex.{role}", "[assignments]\ndesign_roles=codex\n"
      + "[design_roles.codex]\ndesigner=astra:{effort}\nreviewer=astra:xhigh\n"),
-    ("roles.{role}.model", "[roles]\ndesigner.model=codex:astra:{effort}\nreviewer.model=codex:astra:xhigh\n"),
+    ("roles.{role}", "[roles]\ndesigner=codex:astra:{effort}\ndesign_reviewer=codex:astra:xhigh\n"),
 )
 
 
@@ -1880,7 +1880,7 @@ window.fetch=(url,options)=>options?.method==='POST'
   button.click();document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
   check(panel.hidden,'an outside click closes the panel');
   // A refresh that starts while the panel is open must not bring the alert back after the clear.
-  const old='<!doctype html>'+document.documentElement.outerHTML;
+  const old='<!doctype html>'+document.documentElement.outerHTML+studioDetailEnd;
   button.click();holdRefresh=true;document.dispatchEvent(new Event('visibilitychange'));
   // The fetch stub runs during dispatch. Click Clear before Firefox can resize the frame and close the panel.
   check(heldRefresh,'a refresh is in flight while the panel is open');
@@ -2586,7 +2586,7 @@ window.fetch=(url,options)=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_max_context_rounds_labels_and_keeps_the_last_saved_value(self) -> None:
         registry = Path(os.environ["CONF_DIR"]) / "models.conf"
-        _ = registry.write_text("[roles]\nproducer.compact_window=300000\nunit.compact_window=283800\n", encoding="utf-8")
+        _ = registry.write_text("[compact_windows]\nproducer=300000\nunit=283800\n", encoding="utf-8")
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(accounts, "read_status", return_value=sort_reading())):
             markup = accounts_page.page()
@@ -2641,7 +2641,7 @@ window.fetch=(url,options)=>{
 
     def test_max_context_keeps_the_last_render_when_the_registry_is_unreadable(self) -> None:
         registry = Path(os.environ["CONF_DIR"]) / "models.conf"
-        _ = registry.write_text("[roles]\nunit.compact_window=283800\n", encoding="utf-8")
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
         cache = serve.AccountsPageCache()
 
         def render() -> accounts_page.AccountsRender:
@@ -2656,14 +2656,14 @@ window.fetch=(url,options)=>{
             unavailable = cache.get()
             self.assertIn(b'data-context-value="283800"', unavailable)
             self.assertIn(b'data-read-error="The Accounts render failed."', unavailable)
-            _ = registry.write_text("[roles]\nunit.compact_window=308000\n", encoding="utf-8")
+            _ = registry.write_text("[compact_windows]\nunit=308000\n", encoding="utf-8")
             recovered = cache.get()
             self.assertIn(b'data-context-value="308000"', recovered)
             self.assertNotIn(b"data-read-error=", recovered)
 
     def test_max_context_keeps_the_last_windows_when_a_section_header_is_malformed(self) -> None:
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
-        _ = registry.write_text("[roles]\nunit.compact_window=283800\n", encoding="utf-8")
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
         cache = serve.AccountsPageCache()
 
         def render() -> accounts_page.AccountsRender:
@@ -2684,8 +2684,8 @@ window.fetch=(url,options)=>{
         _ = (home / ".claude.json").write_text("{}", encoding="utf-8")
         configuration = Path(os.environ["CONF_DIR"])
         write_machine_config(configuration)
-        first = "[roles]\nunit.compact_window=283800\n[claude.families]\nopus=claude-opus-5-5\n"
-        newer = "[roles]\nunit.compact_window=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
+        first = "[compact_windows]\nunit=283800\n[claude.families]\nopus=claude-opus-5-5\n"
+        newer = "[compact_windows]\nunit=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
         registry = configuration / "models.conf"
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
@@ -2720,7 +2720,7 @@ window.fetch=(url,options)=>{
 
     def test_max_context_tooltips_distinguish_the_saved_window_from_the_next_save(self) -> None:
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
-        _ = registry.write_text("[roles]\nunit.compact_window=283800\n", encoding="utf-8")
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
         with patch.object(accounts, "read_status", return_value=sort_reading()):
             page = accounts_page.page()
         self.assertIn(b'id="context-value-units-tip" hidden>Saves 283,800 so the session compacts at 250,800</span>', page)
@@ -2731,9 +2731,9 @@ window.fetch=(url,options)=>{
         installed = "[compact_windows]\nunit=283800\nproducer=300000\n"
         for source, expected in (
             (installed, {"compact_windows": {"unit": "284000", "producer": "300000"}}),
-            (installed + "[roles]\nunit.model=claude:opus:high\n", {
-                "compact_windows": {"producer": "300000"},
-                "roles": {"unit.compact_window": "284000", "unit.model": "claude:opus:high"},
+            (installed + "[roles]\nunit=claude:opus:high\n", {
+                "compact_windows": {"unit": "284000", "producer": "300000"},
+                "roles": {"unit": "claude:opus:high"},
             }),
         ):
             with self.subTest(source=source), patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"}):
@@ -5154,7 +5154,39 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_saving_unchanged_legacy_workers_choice_keeps_the_queue_entry(self) -> None:
-        self.write_login_notes("claude2", "codex1")
+        self.check_legacy_workers_dialog(default_in_picker=True, assertions='''
+  check(target('claude2').checked && !save.disabled,'the default Claude account is selected');
+  save.click();
+  check(!dialog.open && saves.length===0,'Save closes the dialog without changing the queue');
+''')
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_legacy_workers_dialog_requires_a_choice_when_the_default_is_absent(self) -> None:
+        self.check_legacy_workers_dialog(default_in_picker=False, assertions='''
+  check(!target('claude2') && !form.querySelector('[name="target"]:checked'),
+   'the absent default leaves all target radios unchecked');
+  check(save.disabled && form.querySelector('[data-move-hint]').textContent==='Choose an account or auto.',
+   'Save is disabled and the hint asks for a choice');
+  save.click();
+  form.requestSubmit();
+  check(dialog.open && saves.length===0,'submitting without a choice leaves the dialog open and sends no request');
+  target('codex2').click();
+  check(target('codex2').checked && !save.disabled && saves.length===0,'an account choice enables Save');
+  form.querySelector('[data-move-cancel]').click();
+  button.click();
+  check(save.disabled,'reopening without a choice disables Save');
+  target('').click();
+  check(target('').checked && !save.disabled && saves.length===0,'the removal choice enables Save');
+  save.click();
+  const fields=Object.fromEntries(new URLSearchParams(saves[0]?.options.body));
+  check(saves.length===1 && JSON.stringify(fields)===JSON.stringify({group:'workers',clear:'first'}),
+   'Save sends clear=first for the workers');
+''')
+
+    def check_legacy_workers_dialog(self, *, default_in_picker: bool, assertions: str) -> None:
+        self.write_login_notes("codex1", "codex2")
+        if default_in_picker:
+            self.write_login_notes("claude2")
         queue = next_moves.next_moves_file()
         queue.parent.mkdir(parents=True)
         saved = json.dumps([{"id": "legacy", "group": "workers", "to": "claude",
@@ -5162,7 +5194,8 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         _ = queue.write_bytes(saved)
         default = accounts.NamedAccount("claude2", self.review_root.parent / "fixture-home/.claude2")
         rows = (replace(status_row("claude2"), roles=()),
-                replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",)))
+                replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",)),
+                replace(status_row("codex2"), tool="codex", roles=()))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
             first_next_moves=first_moves(*next_moves.read_next_moves()))
         with (patch.object(accounts, "read_status", return_value=reading),
@@ -5177,14 +5210,14 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
   check(button.dataset.nextTarget==='claude','the board retains the legacy target');
   button.click();
   const dialog=document.querySelector('[data-move-dialog]');
-  const selected=dialog.querySelector('[name="target"]:checked');
-  check(selected?.value==='claude2','the default Claude account is selected');
-  check(dialog.querySelector('[name="percent"]').value==='2.5','the saved percent is present');
-  dialog.querySelector('[data-move-submit]').click();
-  check(!dialog.open && saves.length===0,'Save closes the dialog without changing the queue');
+  const form=dialog.querySelector('form'), save=form.querySelector('[data-move-submit]');
+  const target=value=>form.querySelector('[name="target"][value="'+value+'"]');
+  check(dialog.open && form.querySelector('[name="percent"]').value==='2.5',
+   'the open dialog shows the saved percent');
+  LEGACY_DIALOG_ASSERTIONS
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''
+})();</script>'''.replace("LEGACY_DIALOG_ASSERTIONS", assertions)
         page = initial.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>").encode()
         self.assertEqual(firefox_probe_results(page), [[]])
         self.assertEqual(queue.read_bytes(), saved)
@@ -5844,7 +5877,8 @@ window.accountsMoveAdapter={
         self.assertNotIn("held", markup.casefold())
         self.assertIn(f"1 paused ({reviewer.name})", available)
         for role in ("designer", "reviewer"):
-            setting = source.format(role=role)
+            address = "design_reviewer" if source.startswith("roles.") and role == "reviewer" else role
+            setting = source.format(role=address)
             self.assertIn(f'<li data-job-profile="{role}"><strong>{role}</strong> '
                           + f'<span data-job-setting title="{setting}">codex:astra:xhigh</span>', available)
         roles = no_capacity.split('aria-label="Roles"', 1)[1].split("</table>", 1)[0]
@@ -6297,7 +6331,7 @@ window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
   check(pending.length===2,'two refreshes overlap');
   const response=(board,seconds,finished)=>({ok:true,text:async()=>
    `<div data-accounts>${board}</div><p data-page-status data-page-facts data-render-seconds="${seconds}" `+
-   `data-read-at="${finished}" data-render-median="1.10" data-render-count="2"></p>`});
+   `data-read-at="${finished}" data-render-median="1.10" data-render-count="2"></p>`+studioDetailEnd});
   pending[1](response('newer board',1.2,210));await flush();
   const latest=()=>state()==='Live' && line().textContent.includes('4 s ago') && line().textContent.includes('render 1.20 s');
   check(document.querySelector('[data-accounts]').textContent==='newer board','the newer response updates the board');

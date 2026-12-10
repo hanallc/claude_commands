@@ -283,7 +283,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(copies, "run_prepared_gate",
                                         return_value=subprocess.CompletedProcess(command, status)),
                       redirect_stderr(io.StringIO()) as errors):
-                    result = copies.main(["gate-step", "--repo", folder, "--targets", "mac-linux", "--", *command])
+                    result = copies.main(["gate-step", "--repo", folder, "--targets", "mac-linux",
+                                          "--item", "L2467", "--", *command])
                 self.assertEqual(result, status)
                 self.assertEqual(errors.getvalue(), "Gate cleanup failed. fixture queue unavailable\n")
                 cancel.assert_called_once()
@@ -427,6 +428,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             self.assertEqual(result, 0)
             admit.assert_called_once_with(expanded, source, targets=caller_gate_targets(("natedev",)))
             launch.assert_called_once_with(expanded, cwd=source, descriptors=(), environment={
+                "BUILDLOG_ITEM": "MISSING", "BUILDLOG_ITEM_SOURCE": "MISSING",
                 "BUILDLOG_PREPARED_COPY": str(source),
                 "BUILDLOG_PLACEMENT_FILE": str(admitted.assignment_file),
                 "BUILDLOG_PLACEMENT_EPISODE": grant.assignment.episode,
@@ -588,8 +590,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
               mock.patch.object(copies, "caller_owner", return_value="fixture"),
               mock.patch("scripts.copies.copies._command_copy",
                          return_value=nullcontext(copies.DirectCommandCopy(tree)))):
-            return copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--targets", targets, "--",
-                                sys.executable, script, "--tests-only"])
+            return copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--targets", targets,
+                                "--item", "L2467", "--", sys.executable, script, "--tests-only"])
 
     def test_direct_affected_gate_prints_the_copy_command_and_stops(self) -> None:
         with TemporaryDirectory() as directory:

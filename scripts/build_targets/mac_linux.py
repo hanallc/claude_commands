@@ -376,8 +376,7 @@ def save_lost_guest_fence(claim: claim_state.ClaimIdentity, record_guest_end: cl
         record_guest_end=record_guest_end)
 
 
-def consume_launch_permission(launch: GuestLaunchRecovery,
-                              assignment: PlacementAssignment) -> ProviderClaimReference:
+def consume_launch_permission(launch: GuestLaunchRecovery, dispatch: GuestGateDispatch) -> None:
     """Consume permission after the gate syncs its launch record.
 
     The gate process is the holder, so the queue keeps the guest assignment current until the gate ends.
@@ -386,9 +385,7 @@ def consume_launch_permission(launch: GuestLaunchRecovery,
     from scripts.build_queue import admission_client, admission_protocol as wire, placement
 
     gate_holder, = launch.holders
-    destination = assignment.destination
-    reference = placement.ProviderClaimReference(destination.provider, destination.target, destination.scope,
-                                                 launch.claim, assignment.episode, assignment.attempt)
+    assignment, reference = dispatch.assignment, dispatch.claim
     holder = placement.ClaimHolderIdentity(store.host_name(), gate_holder.pid, gate_holder.start)
     try:
         permission = admission_client.consume_permission(
@@ -400,7 +397,9 @@ def consume_launch_permission(launch: GuestLaunchRecovery,
         if isinstance(permission.permission, placement.PermissionConsumed):
             raise GuestPermissionUnknown(reason, reference)
         raise GuestTookNoRun(reason)
-    return permission.claim
+    if (permission.assignment, permission.claim) != (assignment, reference):
+        raise GuestPermissionUnknown('the launch permission differs from the request', reference)
+    dispatch.item = permission.item or admission_records.MISSING_ITEM
 
 
 class MacLoadReading(TypedDict):
@@ -446,6 +445,7 @@ class GuestGateDispatch:
     samples: GuestGateSamples | GuestGateSamplesUnavailable = GuestGateSamplesUnavailable()
     end_unproven: GuestEndUnproven | None = None
     module_progress: ModuleProgress | None = None
+    item: admission_records.ItemRecord = admission_records.MISSING_ITEM
 
 
 class GuestRunRequest(TypedDict):
@@ -472,6 +472,7 @@ class GuestRequest(GuestRunRequest):
     module_time_limit_s: float
     run_time_limit_seconds: int
     jobs: int
+    item: NotRequired[admission_records.ItemPayload]
 
 
 @final
@@ -817,7 +818,7 @@ def guest_probe(*, respect_backoff: bool = True, wait_for_result_lock: bool = Tr
     """Record probe results. A running step can check its cleanup during backoff."""
     from scripts.mac_test import offload
 
-    started_ns = offload.probe_start_ns()
+    started_ns = offload.probe_start_ns(TARGET)
     if respect_backoff and isinstance(eligibility.read_backoff(time(), TARGET), eligibility.ActiveBackoff):
         raise GuestProbeBackoff('guest unreachable during retry backoff')
 
@@ -3010,7 +3011,7 @@ def stream_arguments(settings: GuestSettings, shell: str, prefix: str, send: Bun
 
 def run_remote(repo: Path, settings: GuestSettings, source: CandidateSource, request: GuestRequest,
                prefix: str, bundle: FullBundle | DeltaBundle, dispatch: GuestGateDispatch) -> MacLinuxGateRun:
-    bootstrap = runner_bootstrap(request)
+    bootstrap = runner_bootstrap({**request, 'item': dispatch.item.payload()})
     send = bundle_send(repo, source, bundle, prefix)
     armed: ArmedGuestAttempt | None = None
     end: GuestEndWait | None = None
@@ -3667,7 +3668,12 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                 launch = _record_guest_launch(assignment, claim, settings)
                 if isinstance(launch.retirement_evidence, ManagedGuest):
                     settings = replace(settings, managed_guest=launch.retirement_evidence)
-                dispatch = GuestGateDispatch(assignment, consume_launch_permission(launch, assignment))
+                destination = assignment.destination
+                reference = placement.ProviderClaimReference(destination.provider, destination.target, destination.scope,
+                                                             launch.claim, assignment.episode, assignment.attempt)
+                pending_dispatch = GuestGateDispatch(assignment, reference)
+                consume_launch_permission(launch, pending_dispatch)
+                dispatch = pending_dispatch
                 if sidecar := os.environ.get('BUILDLOG_PLACEMENT_SIDECAR'):
                     with suppress(OSError):
                         admission_records.publish_guest_cpu_count(Path(sidecar), assignment.attempt, request['jobs'])

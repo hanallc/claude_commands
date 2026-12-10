@@ -443,6 +443,9 @@ try:
                                         module_passes=requested_module_passes(gate_request),
                                         mode=gate_runner.SuiteMode(links['mode']))
             result['history_limit_stopped'] = history_sets_deadline and bool(gate.time_limit_report)
+            if gate.time_limit_report:
+                deadline = 'history limit' if history_sets_deadline else 'request lifetime'
+                print(f'Gate stopped at the {deadline}.', flush=True)
             if recording:
                 measured = [job.times for job in gate.jobs if isinstance(job.times, dict)]
                 print(f"used reads: recorded for {sum('used_reads' in times for times in measured)} "

@@ -9604,6 +9604,21 @@ class StopResumeTests(unittest.TestCase):
                     outcome, = [entry for entry in entries if entry["kind"] == "failed"]
                     self.assertEqual(outcome["reason"], failed.reason)
 
+    def test_account_move_without_launch_evidence_accepts_a_named_worker(self) -> None:
+        parent = fixture_member("showrunner", name="move-parent")
+        worker = fixture_worker("move-worker", parent.id)
+        _ = staff.set_worker_role(worker.id, staff.KnownWorkerRole("impl"))
+        _ = staff.set_home(worker.id, staff.SessionHome(self.root / ".claude3"))
+        _ = write_registry(models_registry.registry_path(), {
+            "roles": {f"worker.{worker.id}": "claude:opus:high"}, "claude.agents": {"opus": "high"},
+        }, base_text="[test_fixture]\n")
+        up = stop_resume.ClaudeUp(worker.current_session, "worker-pane", "claude4")
+        with (patch.object(pane_record, "publication_for_session", return_value=None),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(worker.current_session)),
+              patch.object(stop_resume, "resume", return_value=up)):
+            self.assertEqual(stop_resume.move_sessions([worker.id], "claude4", why="move"), [up])
+
     def test_batch_logs_a_worker_refused_by_the_role_check(self) -> None:
         parent = fixture_member("showrunner", name="move-parent")
         worker = fixture_worker("move-worker", parent.id)
@@ -11027,12 +11042,18 @@ with operation as activity, ExitStack() as locks:
         escalated = Event()
         starting = Event()
         real_send = signal.pidfd_send_signal
+        real_at_deadline = stop_resume.MoveHolderWatch.at_deadline
 
         def seconds(settings: conf.ConfigRead, key: str) -> float:
             return 0.5 if key == "move.stuck_seconds" else number(settings, key)
 
         def grace(settings: conf.ConfigRead, key: str, *, recover_invalid: bool = True) -> str:
             return "0.2" if key == "kill_grace_seconds" else text(settings, key, recover_invalid=recover_invalid)
+
+        def at_deadline(watch: stop_resume.MoveHolderWatch, deadline: float) -> None:
+            # Enter the slow step before the fixture tests signals during that step.
+            self.assertTrue(starting.wait(HOLDER_END_WAIT_SECONDS))
+            real_at_deadline(watch, deadline)
 
         def send(descriptor: int, sig: int) -> None:
             self.assertTrue(starting.is_set())
@@ -11068,6 +11089,7 @@ with operation as activity, ExitStack() as locks:
                 with (patch.object(lock_holder, "_outside_move", new=outside_move),
                       patch.object(conf.ConfigRead, "number", new=seconds),
                       patch.object(conf.ConfigRead, "text", new=grace),
+                      patch.object(stop_resume.MoveHolderWatch, "at_deadline", new=at_deadline),
                       patch.object(signal, "pidfd_send_signal", new=send),
                       patch.object(stop_resume, "_prepare_move", side_effect=prepare),
                       patch.object(stop_resume, "_move_now", side_effect=start)):
