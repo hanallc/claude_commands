@@ -4,12 +4,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
-from contextlib import ExitStack
 from types import ModuleType
-
-TYPE_CHECKING = False
-if TYPE_CHECKING:
-    from typing import BinaryIO
 
 DIRECT_TEST_UNIT_PREFIX = "claude-direct-test-"
 _GATE_ANCESTOR_LIMIT = 32
@@ -17,8 +12,8 @@ _GATE_ENVIRONMENT_LIMIT = 64 * 1024
 SYSTEMD_SERVICE = "org.freedesktop.systemd1"
 _SYSTEMD_INFINITE_RUNTIME = (1 << 64) - 1
 GATE_PARENT_SOURCE_FD = "DEVTOOLS_GATE_PARENT_SOURCE_FD"
-GATE_BWRAP_PROOF_FD = "DEVTOOLS_GATE_BWRAP_PROOF_FD"
-_BWRAP_PROOF_SECONDS = 10
+GATE_CONTAINER_PROOF_FD = "DEVTOOLS_GATE_CONTAINER_PROOF_FD"
+_CONTAINER_PROOF_SECONDS = 10
 
 
 def checkout_root(start: str) -> str:
@@ -55,10 +50,17 @@ class VerifiedGateParentWithoutDescriptor:
 class VerifiedGateParentWithDescriptor:
     """The process verified the gate parent and holds its source descriptor."""
 
-    def __init__(self, pid: str, descriptor: int, bwrap_proof: int | None = None) -> None:
+    def __init__(self, pid: str, descriptor: int) -> None:
         self.pid: str = pid
         self.descriptor: int = descriptor
-        self.bwrap_proof: int | None = bwrap_proof
+
+
+class VerifiedContainerGateParent(VerifiedGateParentWithDescriptor):
+    """The process verified the gate and its container launcher."""
+
+    def __init__(self, pid: str, descriptor: int, proof: int) -> None:
+        super().__init__(pid, descriptor)
+        self.proof: int = proof
 
 
 type GateParent = (UnverifiedGateParent | TrustedGateParent
@@ -124,83 +126,56 @@ def _gate_command(pid: str) -> bool:
     return False
 
 
-def resolve_bwrap() -> str | None:
-    """Resolve the executable used for gate test containers."""
-    from shutil import which
-
-    path = which("bwrap")
-    return os.path.realpath(path) if path else None
-
-
 def _parent_and_session(pid: int) -> tuple[int, int]:
     with open(f"/proc/{pid}/stat", "rb") as source:
         fields = source.read().rpartition(b") ")[2].split()
     return int(fields[1]), int(fields[3])
 
 
-def _bwrap_proof(pid: int, executable: os.stat_result, source: os.stat_result) -> bytes:
-    return f"{pid} {executable.st_dev} {executable.st_ino} {source.st_dev} {source.st_ino}".encode("ascii")
+def container_parent_proof(pid: int, expected: os.stat_result, descriptor: int) -> bytes:
+    """Compare the launcher's kernel executable with the selected executable."""
+    running = os.stat(f"/proc/{pid}/exe")
+    if not os.path.samestat(running, expected):
+        raise ValueError("The test container has a different executable")
+    source = _gate_source_stat(str(os.getpid()), descriptor)
+    return f"{pid} {running.st_dev} {running.st_ino} {source.st_dev} {source.st_ino}".encode("ascii")
 
 
-class BwrapLaunchProof:
-    """Verify the executable from the gate's namespace."""
-
-    def __init__(self, cleanup: ExitStack) -> None:
-        import socket
-
-        gate, module = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        self._gate: socket.socket = cleanup.enter_context(gate)
-        self._module: socket.socket = cleanup.enter_context(module)
-        reader, writer = os.pipe()
-        self._ready: BinaryIO = cleanup.enter_context(os.fdopen(reader, "rb", buffering=0))
-        self._ready_writer: BinaryIO = cleanup.enter_context(os.fdopen(writer, "wb", buffering=0))
-        self.module_fd: int = module.fileno()
-        self.ready_fd: int = writer
-
-    def confirm(self, pid: int, executable: str, descriptor: int) -> None:
-        import select
-
-        self._module.close()
-        self._ready_writer.close()
-        readable, _, _ = select.select([self._ready], [], [], _BWRAP_PROOF_SECONDS)
-        if not readable:
-            raise TimeoutError("bwrap did not report that it started")
-        if not self._ready.read(4096):
-            raise ValueError("bwrap did not start")
-        running = os.stat(f"/proc/{pid}/exe")
-        if not os.path.samestat(running, os.stat(executable)):
-            raise ValueError("The test container has a different executable")
-        source = _gate_source_stat(str(os.getpid()), descriptor)
-        _ = self._gate.send(_bwrap_proof(pid, running, source))
-
-
-def _bwrap_gate_identity(pid: int, gate: str) -> GateParent:
+def _container_gate_identity(pid: int, gate: str) -> GateParent:
     import select
     import socket
     import struct
 
     try:
         parent, session = _parent_and_session(pid)
-        executable = resolve_bwrap()
-        proof = _gate_source_descriptor(os.environ.get(GATE_BWRAP_PROOF_FD, ""))
+        proof = _gate_source_descriptor(os.environ.get(GATE_CONTAINER_PROOF_FD, ""))
         descriptor = _gate_source_descriptor(os.environ.get(GATE_PARENT_SOURCE_FD, ""))
-        if str(parent) != gate or session != pid or executable is None or min(proof, descriptor) < 3:
+        if str(parent) != gate or session != pid or min(proof, descriptor) < 3:
             return UnverifiedGateParent()
         source = _source_stat(f"/proc/self/fd/{descriptor}")
         if not stat.S_ISREG(source.st_mode):
             return UnverifiedGateParent()
-        expected = _bwrap_proof(pid, os.stat(executable), source)
         with socket.socket(fileno=os.dup(proof)) as channel:
             credentials = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
             sender, _, _ = struct.unpack("3i", credentials)
-            if sender != parent:
+            if sender != parent or not select.select([channel], [], [], _CONTAINER_PROOF_SECONDS)[0]:
                 return UnverifiedGateParent()
-            readable, _, _ = select.select([channel], [], [], _BWRAP_PROOF_SECONDS)
-            if readable and channel.recv(len(expected) + 1, socket.MSG_PEEK) == expected:
-                return VerifiedGateParentWithDescriptor(gate, descriptor, proof)
+            reported_pid, device, inode, source_device, source_inode = map(
+                int, channel.recv(256, socket.MSG_PEEK).split())
+        if reported_pid != pid or (source_device, source_inode) != (source.st_dev, source.st_ino):
+            return UnverifiedGateParent()
+        try:
+            running = os.stat(f"/proc/{pid}/exe")
+        except PermissionError:
+            # A new user namespace can deny access to its parent's executable.
+            # The peer is the gate, which checks the executable before it sends the proof.
+            pass
+        else:
+            if (running.st_dev, running.st_ino) != (device, inode):
+                return UnverifiedGateParent()
+        return VerifiedContainerGateParent(gate, descriptor, proof)
     except (OSError, IndexError, ValueError):
-        pass
-    return UnverifiedGateParent()
+        return UnverifiedGateParent()
 
 
 def _gate_identity() -> GateParent:
@@ -211,7 +186,7 @@ def _gate_identity() -> GateParent:
         return TrustedGateParent(parent)
     caller = os.getppid()
     if parent != str(caller):
-        return _bwrap_gate_identity(caller, parent)
+        return _container_gate_identity(caller, parent)
     identity = _gate_source_identity(parent)
     if isinstance(identity, UnverifiedGateParent) and _gate_command(parent):
         return VerifiedGateParentWithoutDescriptor(parent)
@@ -236,16 +211,16 @@ def gate_parent(consume: bool = False) -> GateParent:
     if consume or not accepted:
         _ = os.environ.pop("GATE_PARENT_PID", None)
         _ = os.environ.pop(GATE_PARENT_SOURCE_FD, None)
-        _ = os.environ.pop(GATE_BWRAP_PROOF_FD, None)
+        _ = os.environ.pop(GATE_CONTAINER_PROOF_FD, None)
         if isinstance(identity, VerifiedGateParentWithDescriptor):
             os.close(identity.descriptor)
-            if identity.bwrap_proof is not None:
-                os.close(identity.bwrap_proof)
+            if isinstance(identity, VerifiedContainerGateParent):
+                os.close(identity.proof)
             identity = VerifiedGateParentWithoutDescriptor(identity.pid)
     elif isinstance(identity, VerifiedGateParentWithDescriptor):
         os.set_inheritable(identity.descriptor, False)
-        if identity.bwrap_proof is not None:
-            os.set_inheritable(identity.bwrap_proof, False)
+        if isinstance(identity, VerifiedContainerGateParent):
+            os.set_inheritable(identity.proof, False)
     return identity if accepted else UnverifiedGateParent()
 
 
