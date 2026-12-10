@@ -32,7 +32,7 @@ from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAIL
                                            command_daily_limit)
 from scripts.build_queue import admission_client, admission_records, ci_cargo_front
 from scripts.build_queue.admission_test_support import caller_admission
-from scripts.production import land_queue, merge_checkpoint
+from scripts.production import delivery_store, land_queue, merge_checkpoint
 from scripts.direct import phase_reservation
 from scripts.worktree import worktrees
 from scripts.production import showrunners
@@ -312,6 +312,97 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             item = ci_cargo_front.ci_job_item(["cargo", "test"], str(self.origin))
         self.assertEqual(item, admission_records.ItemRecord("L2467", "SUBMITTED"))
         self.assertIn("Change-Review-Item: L2467", self.git("show", "-s", "--format=%B", merge, cwd=self.origin))
+
+    def test_unnumbered_checkpoint_saves_the_explicit_list_item(self) -> None:
+        fixture_list_items(self.env, 2467)
+        checkpoint = self.checkpoint(subject="Checkpoint work\n\nChange-Review: none — fixture")
+
+        result = self.run_checkpoint(checkpoint, "--list-item", "L2467", delivers="Delivers the checkpoint work.")
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        merge = self.git("rev-parse", "refs/heads/production", cwd=self.origin)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            record, = delivery_store.records_for_merge(merge)
+        self.assertEqual((record.source, record.item), (checkpoint, "L2467"))
+
+    def test_checkpoint_refuses_a_list_item_that_conflicts_with_its_metadata(self) -> None:
+        fixture_list_items(self.env, 2467, 2468, 2469)
+        checkpoint = self.checkpoint(
+            subject="Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
+        before = self.git("rev-parse", "refs/heads/production", cwd=self.origin)
+
+        for phase, item in (("l2469", "L2469"), ("2", "L2467")):
+            with self.subTest(phase=phase):
+                result = self.run_checkpoint(checkpoint, "--list-item", "L2468", phase=phase)
+
+                self.assertEqual(result.process.returncode, 1, result.process.stdout + result.process.stderr)
+                self.assertIn(f"{checkpoint[:10]} names {item}, but --list-item is L2468; send it again with one item",
+                              result.process.stdout)
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), before)
+                self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), before)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            self.assertEqual(delivery_store.records(), [])
+
+    def test_resumed_checkpoint_saves_the_explicit_list_item(self) -> None:
+        fixture_list_items(self.env, 2467)
+        checkpoint = self.checkpoint(subject="Checkpoint work\n\nChange-Review: none — fixture")
+        _ = self.git("merge", "--no-ff", "-m", f"Merge alpha phase 2 ({checkpoint[:7]}) into production", checkpoint)
+        merge = self.git("rev-parse", "HEAD")
+
+        result = self.run_checkpoint(checkpoint, "--list-item", "L2467", delivers="Delivers the checkpoint work.")
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), merge)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            record, = delivery_store.records_for_merge(merge)
+        self.assertEqual((record.source, record.item), (checkpoint, "L2467"))
+
+    def test_resumed_checkpoint_uses_its_saved_list_item_trailer(self) -> None:
+        fixture_list_items(self.env, 2467, 2468)
+        checkpoint = self.checkpoint(subject="Checkpoint work\n\nChange-Review: none — fixture")
+        before = self.git("rev-parse", "HEAD")
+        _ = self.git("merge", "--no-ff", "-m", f"Merge alpha phase 2 ({checkpoint[:7]}) into production",
+                     "-m", "Change-Review-Item: L2467", checkpoint)
+        merge = self.git("rev-parse", "HEAD")
+
+        refused = self.run_checkpoint(checkpoint, "--list-item", "L2468", delivers="Delivers the checkpoint work.")
+
+        self.assertEqual(refused.process.returncode, 1, refused.process.stdout + refused.process.stderr)
+        self.assertIn(f"{checkpoint[:10]} names L2467, but --list-item is L2468; send it again with one item",
+                      refused.process.stdout)
+        self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), before)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            self.assertEqual(delivery_store.records_for_merge(merge), [])
+
+        resumed = self.run_checkpoint(checkpoint, delivers="Delivers the checkpoint work.")
+
+        self.assertEqual(resumed.process.returncode, 0, resumed.process.stdout + resumed.process.stderr)
+        self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), merge)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            record, = delivery_store.records_for_merge(merge)
+        self.assertEqual((record.source, record.item), (checkpoint, "L2467"))
+
+    def test_child_handoff_saves_the_explicit_list_item(self) -> None:
+        _ = self.child_production()
+        fixture_list_items(self.env, 2467)
+        checkpoint = self.checkpoint(subject="Style work\n\nChange-Review: none — fixture")
+
+        result = self.run_handoff(checkpoint, "--list-item", "L2467")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        merge = self.git("rev-parse", "refs/heads/production", cwd=self.origin)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            record, = delivery_store.records_for_merge(merge)
+            delivery_store.record_path(checkpoint, "L2467").unlink()
+        self.assertEqual((record.source, record.item), (checkpoint, "L2467"))
+
+        resumed = self.run_handoff(checkpoint)
+
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), merge)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            recovered, = delivery_store.records_for_merge(merge)
+        self.assertEqual((recovered.source, recovered.item), (checkpoint, "L2467"))
 
     def test_checkpoint_protects_enrolled_live_files_before_publication(self) -> None:
         for path, content, allowed, merge_on_main in (

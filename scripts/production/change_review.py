@@ -75,6 +75,34 @@ from scripts.production.production_doc import (
     resolve_production_paths,
 )
 from scripts.production import list_exchange
+from scripts.production.item_refs import (
+    LIST_ITEM as _LIST_ITEM,
+    LIST_NUMBER as _LIST_NUMBER,
+    LIST_SEPARATOR as _LIST_SEPARATOR,
+    RECORD_CELL as RECORD_CELL,
+    REVIEW_LINE as _LINE,
+    SEPARATOR as SEPARATOR,
+    TRAILER as TRAILER,
+    WORK_ITEM_LINE as _WORK_ITEM_LINE,
+    WORK_ITEM_TRAILER as WORK_ITEM_TRAILER,
+    AfterStep as AfterStep,
+    CheckpointWorkItem as CheckpointWorkItem,
+    ConflictingCheckpoints as ConflictingCheckpoints,
+    Entry as Entry,
+    FastTrackReferences as FastTrackReferences,
+    InvalidFastTrackRange as InvalidFastTrackRange,
+    Invisible as Invisible,
+    Malformed as Malformed,
+    NoWorkListItem as NoWorkListItem,
+    ReadyNow as ReadyNow,
+    Visible as Visible,
+    WorkListItem as WorkListItem,
+    entries as entries,
+    explicit_work_items,
+    named_list_items,
+    named_work_items as named_work_items,
+    parse as parse,
+)
 from scripts.review_links import image_store, question_path, review_events, review_keys, review_later
 from scripts.review_links.review_keys import CHANGE_ROW as _NUMBER
 from scripts.review_links.review_keys import split_row_key as split_row_key
@@ -83,10 +111,7 @@ from scripts.agents import remote
 if TYPE_CHECKING:
     from scripts.notify import review
 
-TRAILER = "Change-Review"
-RECORD_CELL = "from delivery record"  # List 2607: marks a text-only entry that a delivery record made
 COVERS = f"{TRAILER}-Covers"
-WORK_ITEM_TRAILER = f"{TRAILER}-Item"
 HELD_NEXT_STEP = (f"Make a plain commit with {TRAILER} lines that describe the change. "
                   + f"Add a `{COVERS}: <hash>` line for each listed commit. Push the commit and send its hash")
 LIST_HEADER = "- **Change review:**"
@@ -109,7 +134,6 @@ REVIEW_KINDS = ("See in action", "Read only")
 NOT_YET = "not yet"
 FORM = ("<what changed for you> | <how to try it: where and what to type> | <what you see> "
         + "[| after <step>] [| item L123] | image <id>")
-SEPARATOR = " | "
 SHORT = 8
 # Commits made before the rule landed carry no line and are not read: 2026-10-15 00:00 EDT.
 CHECKED_FROM = 1792036800
@@ -119,9 +143,6 @@ LANDED = "2026-10-15"
 # Scan only merges made after the readiness rule starts.
 READY_FROM = "2026-11-06"
 _CURRENT_REPO = Path(".")
-_NONE = re.compile(r"^none\s*[—–-]+\s*(?P<why>\S.*)$")
-_LINE = re.compile(rf"^{TRAILER}:\s*(?P<value>.*)$", re.MULTILINE)
-_WORK_ITEM_LINE = re.compile(rf"^{WORK_ITEM_TRAILER}:[ \t]*(.*)$", re.MULTILINE)
 _FAST_TRACK_SUBJECT = re.compile(r"^fast-track\(([^)]+)\): ([^\n]*)")
 _COVERS = re.compile(rf"^{COVERS}:\s*(?P<sha>[0-9a-f]{{7,40}})\s*$", re.MULTILINE)
 _BODY_TRAILER = re.compile(r"(?m)^[\w.-]+[ \t]*:[^\n]*(?:\n[ \t]+[^\n]*)*")
@@ -132,8 +153,6 @@ _BOUNDARY = re.compile(r"(?<!\\)\|")
 _BREAK_TAG = re.compile(r"<(\\*)br>")
 _CHECKPOINT = re.compile(r"^checkpoint\((?P<branch>[^)]+)\):")
 _HASH = re.compile(r"\b[0-9a-f]{7,40}\b")
-_LIST_DIGITS = r"[1-9][0-9]*\b(?![-.:]\d|,0\d{2}\b)"
-_LIST_SEPARATOR = r"[ \t]*(?:,[ \t]*(?:(?i:and|or)[ \t]+)?|(?i:\b(?:and|or))[ \t]+|[/+&][ \t]*)"
 _FAST_TRACK_DIGITS = r"[1-9][0-9]*\b"
 _FAST_TRACK_RANGE_END = rf"(?:[-–—]L?{_FAST_TRACK_DIGITS})?"
 _FAST_TRACK_RANGE = rf"L?{_FAST_TRACK_DIGITS}{_FAST_TRACK_RANGE_END}"
@@ -145,7 +164,6 @@ _FAST_TRACK_SEPARATOR = re.compile(_LIST_SEPARATOR)
 _FAST_TRACK_PUNCTUATION = re.compile(r"[()]")
 _FAST_TRACK_PART = re.compile(r"[ \t]+part[ \t]+[0-9]+\b", re.IGNORECASE)
 _ITEM_DIGITS = re.compile(r"[0-9]+")
-_LIST_NUMBER = re.compile(rf"\b(?i:list)[ \t]+(?P<numbers>{_LIST_DIGITS}(?:{_LIST_SEPARATOR}{_LIST_DIGITS})*)")
 # The columns an older row keeps its merge hash in, in the order they are read.
 HASH_COLUMNS = ("Merged", "On the Mac build")
 SCRATCH_NOT_REMOVED = "scratch not removed:"
@@ -176,75 +194,6 @@ Result = TypeVar("Result")
 
 
 @dataclass(frozen=True)
-class ReadyNow:
-    """The change needs no further live step."""
-
-
-@dataclass(frozen=True)
-class AfterStep:
-    step: str
-
-
-@dataclass(frozen=True)
-class WorkListItem:
-    """The List item that requested the work."""
-
-    identity: str
-
-
-class NoWorkListItem(Enum):
-    UNNAMED = "no work item named"
-
-
-@dataclass(frozen=True)
-class ConflictingCheckpoints:
-    first: str
-    second: str
-
-
-type CheckpointWorkItem = WorkListItem | NoWorkListItem | ConflictingCheckpoints
-
-
-@dataclass(frozen=True)
-class InvalidFastTrackRange:
-    text: str
-
-
-type FastTrackReferences = tuple[str, ...] | InvalidFastTrackRange
-
-
-@dataclass(frozen=True)
-class Visible:
-    change: str
-    check: str
-    see: str
-    readiness: ReadyNow | AfterStep = ReadyNow()
-    image: str = ""
-    work_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED
-    fallback_items: tuple[WorkListItem | ConflictingCheckpoints, ...] = ()
-    reason_items: FastTrackReferences = ()
-    from_record: bool = False  # List 2607: a text-only entry made from a delivery record; it has no picture
-
-    def how(self) -> str:
-        """The row's How to check cell: how to try the change, then what the user sees."""
-        stop = "" if self.check.endswith((".", "!", "?", ":")) else "."
-        return f"{self.check}{stop} You see: {self.see}"
-
-
-@dataclass(frozen=True)
-class Invisible:
-    why: str
-
-
-@dataclass(frozen=True)
-class Malformed:
-    text: str
-
-
-Entry = Visible | Invisible | Malformed
-
-
-@dataclass(frozen=True)
 class Commit:
     """A unit commit with the shared parent graph, including connecting merges."""
 
@@ -262,37 +211,6 @@ class ChangeReviewError(Exception):
 
 class RowNotListed(ChangeReviewError):
     """A row ID that no review list holds."""
-
-
-def parse(value: str) -> Entry:
-    text = value.strip()
-    if (none := _NONE.match(text)) is not None:
-        return Invisible(none.group("why").strip())
-    parts = [part.strip() for part in text.split(SEPARATOR)]
-    from_record = len(parts) > 3 and parts[-1] == RECORD_CELL
-    if from_record:
-        _ = parts.pop()
-    image = ""
-    if len(parts) > 3 and parts[-1].startswith("image "):
-        image = parts.pop().removeprefix("image ").strip()
-        if image_store.IDENTITY.fullmatch(image) is None:
-            return Malformed(text)
-    work_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED
-    if len(parts) > 3 and parts[-1].startswith("item "):
-        identity = parts.pop().removeprefix("item ").strip()
-        if _LIST_ITEM.fullmatch(identity) is None:
-            return Malformed(text)
-        work_item = WorkListItem(identity)
-    if len(parts) == 3 and all(parts):
-        return Visible(parts[0], parts[1], parts[2], image=image, work_item=work_item, from_record=from_record)
-    if (len(parts) == 4 and all(parts) and parts[3].startswith("after ")
-            and (step := parts[3].removeprefix("after ").strip())):
-        return Visible(parts[0], parts[1], parts[2], AfterStep(step), image, work_item, from_record=from_record)
-    return Malformed(text)
-
-
-def entries(message: str) -> list[Entry]:
-    return [parse(found.group("value")) for found in _LINE.finditer(message)]
 
 
 def checkpoint_changes(message: str) -> tuple[str, ...]:
@@ -2783,26 +2701,6 @@ def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.S
     return {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in _recorded_checkpoints(record).items()}
 
 
-def _checkpoint_explicit_items(messages: Iterable[str]) -> set[WorkListItem]:
-    trailers: set[WorkListItem] = set()
-    rows: set[WorkListItem] = set()
-    for message in messages:
-        for trailer in _WORK_ITEM_LINE.finditer(message):
-            try:
-                trailers.add(_work_item(trailer[1].strip(), WORK_ITEM_TRAILER))
-            except ChangeReviewError:
-                continue
-        for entry in entries(message):
-            if isinstance(entry, Visible) and isinstance(entry.work_item, WorkListItem):
-                rows.add(entry.work_item)
-            elif isinstance(entry, Malformed) and "|" not in entry.text:
-                # Older review lines name the item before the title.
-                heading, separator, title = entry.text.partition(" — ")
-                if separator and title and _LIST_NUMBER.fullmatch(heading):
-                    rows.update(WorkListItem(item) for item in _named_list_items(heading))
-    return trailers or rows
-
-
 def _unnamed_checkpoint_items(repo: Path, merge: str, phases: Iterable[list[str]]) -> dict[str, WorkListItem]:
     """Read item references for checkpoints with no item number."""
     phases = tuple(phases)
@@ -2830,11 +2728,11 @@ def _unnamed_checkpoint_items(repo: Path, merge: str, phases: Iterable[list[str]
         subject, separator, message = remainder.partition("\n")
         if separator:
             messages[sha] = message
-            subject_items[sha] = {WorkListItem(item) for item in _named_list_items(subject)}
+            subject_items[sha] = {WorkListItem(item) for item in named_list_items(subject)}
 
     items: dict[str, WorkListItem] = {}
     for phase in phases:
-        named = _checkpoint_explicit_items(messages.get(sha, "") for sha in phase)
+        named = explicit_work_items(messages.get(sha, "") for sha in phase)
         if not named:
             named = {item for sha in (*phase, merge) if sha in subject_items for item in subject_items[sha]}
         if len(named) == 1:
@@ -3167,13 +3065,6 @@ class _ItemChoice:
     source: str
 
 
-def _named_list_items(text: str) -> Iterable[str]:
-    """Read explicit List references in the order in which they appear."""
-    for match in _LIST_NUMBER.finditer(text):
-        for number in re.finditer(r"[0-9]+", match["numbers"]):
-            yield f"L{number[0]}"
-
-
 def _record_cell(text: str) -> str:
     return " ".join(text.replace(SEPARATOR.strip(), "/").split())
 
@@ -3400,14 +3291,6 @@ def close_confirmed_hidden(path: Path, written: Iterable[str], merge: str, produ
             break
 
 
-def named_work_items(messages: Iterable[str], subjects: Iterable[str]) -> frozenset[str]:
-    """Items named by trailers or review lines, else by List N in the subjects (List 2607)."""
-    named = _checkpoint_explicit_items(messages)
-    if named:
-        return frozenset(item.identity for item in named)
-    return frozenset(item for subject in subjects for item in _named_list_items(subject))
-
-
 class _PublishedListMove(Protocol):
     @property
     def destination_writes(self) -> Mapping[Path, bytes]: ...
@@ -3590,10 +3473,10 @@ class _ChangeItems:
             return _ItemChoice(selected, "saved Item")
         if len(linked := self.links.get(key, ())) == 1:
             return _ItemChoice(next(iter(linked)), "reviews key")
-        named = {identity for commit in self.matching_commits(row, repos) for identity in _named_list_items(_commit_words(commit))}
+        named = {identity for commit in self.matching_commits(row, repos) for identity in named_list_items(_commit_words(commit))}
         if len(named) == 1 and (identity := next(iter(named))) in self.items:
             return _ItemChoice(identity, "commit text")
-        named = {identity for identity in _named_list_items(_row_words(row)) if identity in self.items}
+        named = {identity for identity in named_list_items(_row_words(row)) if identity in self.items}
         if len(named) == 1:
             return _ItemChoice(next(iter(named)), "row text")
         return _ItemChoice("", "")
@@ -3809,8 +3692,6 @@ def read_matches(path: Path) -> dict[str, str]:
                 raise ChangeReviewError(f"{path}: {key}: two hand decisions name different items")
     return matches
 
-
-_LIST_ITEM = re.compile(r"L[1-9][0-9]*")
 
 
 def _unsure_changes(path: Path) -> frozenset[str]:

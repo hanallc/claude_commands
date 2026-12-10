@@ -964,7 +964,7 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         self.assertFalse(any(blocker in row.get("held_on", []) for row in queue))
 
     def test_return_notice_uses_the_changed_list_item(self) -> None:
-        beta = self.row("beta", 1)
+        beta = self.row("beta", 1, item_trailer=False)
         fixture_list_items(self.env, 2)
         changed = beta._replace(item="L2")
         run_gate = merge_checkpoint._run_group_gate  # pyright: ignore[reportPrivateUsage]

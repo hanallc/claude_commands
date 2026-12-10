@@ -1381,7 +1381,7 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
         message += "\n\n" + "\n".join(request.trailer)
     try:
         items = merge_records.delivery_items(checkout, merge_records.DeliveryKind.MERGE, request.commit, "HEAD",
-                                             phase=request.phase, subject=message)
+                                             phase=request.phase, subject=message, list_item=request.list_item)
     except merge_records.MergeRecordRefused as error:
         raise checkpoint_gate.Stop("merge", "held", str(error), "name the List item, then send the checkpoint again") from error
     item = request.list_item or (items[0] if len(items) == 1 and not merge_records.phase_item(request.phase) else "")
@@ -1410,7 +1410,8 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     change_review.record_merge_producer(change_review.KnownMergeProducer(head, request.unit.staff_id))
     try:
         saved = merge_records.record_delivery(checkout, merge_records.DeliveryKind.MERGE, request.commit, f"{head}^1", head,
-                                              request.production.merge_branch, phase=request.phase, subject=message)
+                                              request.production.merge_branch, phase=request.phase, subject=message,
+                                              list_item=request.list_item)
     except merge_records.MergeRecordRefused as error:
         if not isinstance(batch_checkout, BatchGateRun):
             _ = git(checkout, "reset", "--keep", f"{head}^1")
@@ -1420,18 +1421,25 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
 
 
 def record_resumed_merge(request: MergeRequest, merge_head: str) -> None:
-    """A resumed merge writes its record again before any push: the run that merged may have died before it (List 2607).
+    """Save missing delivery records before the push."""
+    _record_checkpoint_delivery(request.production, request.commit, merge_head, phase=request.phase,
+                                list_item=request.list_item)
 
-    The record is keyed by source and item, so a second write replaces the first.
-    """
+
+def _record_checkpoint_delivery(production: ProductionDocument, source: str, merge_head: str, *,
+                                phase: str = "", list_item: str | None = None, handoff: bool = False) -> None:
     from scripts.production import merge_records
 
-    checkout = request.production.checkout
+    checkout = production.checkout
     message = good(git(checkout, "log", "-1", "--format=%B", merge_head), "merge")
+    if handoff and not list_item and not change_review.named_work_items((message,), ()):
+        return
     try:
-        saved = merge_records.record_delivery(checkout, merge_records.DeliveryKind.MERGE, request.commit,
-                                              f"{merge_head}^1", merge_head, request.production.merge_branch,
-                                              phase=request.phase, subject=message)
+        saved = merge_records.record_delivery(checkout, merge_records.DeliveryKind.MERGE, source, f"{merge_head}^1",
+                                              merge_head, production.merge_branch, phase=phase, subject=message,
+                                              list_item=list_item)
+    except merge_records.DeliveryItemConflict as error:
+        raise checkpoint_gate.Stop("merge", "held", str(error), "name the List item, then send the checkpoint again") from error
     except merge_records.MergeRecordRefused as error:
         raise checkpoint_gate.Stop("merge", "failed", str(error),
                                    "repair the record store, then send the checkpoint again") from error
@@ -5396,6 +5404,8 @@ def record_handoff_completion(request: ChildHandoffRequest, merge_head: str, tip
 
 
 def run_handoff(request: ChildHandoffRequest) -> int:
+    from scripts.production import merge_records
+
     production = open_gate_checkout(request.production, request.staff_record)
     published_tip = fetch_gate_base(production, "gate checkout")
     checkout, branch, checkpoint = production.checkout, production.merge_branch, request.checkpoint
@@ -5414,6 +5424,8 @@ def run_handoff(request: ChildHandoffRequest) -> int:
     before_merge_tip = ""
     merge_parent = "HEAD" if isinstance(delivery, NotMerged) else f"{delivery.merge_head}^1"
     docs_paths = docs_only_paths(checkout, ((checkpoint, merge_parent),))
+    if not isinstance(delivery, NotMerged):
+        _record_checkpoint_delivery(production, checkpoint, delivery.merge_head, list_item=request.list_item, handoff=True)
 
     def retest(paths: tuple[str, ...], test_tip: str) -> None:
         if docs_paths:
@@ -5463,11 +5475,19 @@ def run_handoff(request: ChildHandoffRequest) -> int:
         require_live_files_clear(showrunner_checkout(production), tree, "merge")
         message = f"Merge {request.child.name} hand-off ({checkpoint[:7]}) into {branch}"
         if request.list_item:
+            try:
+                _ = merge_records.delivery_items(checkout, merge_records.DeliveryKind.MERGE, checkpoint, "HEAD",
+                                                 subject=message, list_item=request.list_item)
+            except merge_records.MergeRecordRefused as error:
+                raise checkpoint_gate.Stop("merge", "held", str(error),
+                                           "name the List item, then send the checkpoint again") from error
             message += f"\n\n{change_review.WORK_ITEM_TRAILER}: {request.list_item}"
         pending_tests.parent.mkdir(parents=True, exist_ok=True)
         pending_tests.touch()
         _ = good(git(checkout, "merge", "--no-overwrite-ignore", "--no-ff", "-m", message, checkpoint), "merge")
         merge_head = good(git(checkout, "rev-parse", "HEAD"), "merge")
+        if request.list_item:
+            _record_checkpoint_delivery(production, checkpoint, merge_head, list_item=request.list_item)
     else:
         merge_head = delivery.merge_head
     needs_tests = isinstance(gate_start, FreshGate)

@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit, command_daily_limit
 from scripts.build_queue.admission_records import ItemRecord
-from scripts.production import change_review, checkpoint_gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, staff, the_list
+from scripts.production import change_review, checkpoint_gate, delivery_store, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, staff, the_list
 from scripts.production.change_review_test_support import fixture_list_items, registered_fixture_image
 from scripts.production.production_doc import ProductionDocument, read_production
 from scripts.production.staff_test_support import fixture_member, recorded_showrunner, unit_membership
@@ -1652,8 +1652,7 @@ if "--validate-only" in args:
     def test_a_live_publisher_holds_the_merge_lock_after_the_batch_dies(self) -> None:
         self.push = "validate_and_push"
         start, alpha, beta, rows = self.interrupted_batch()
-        fixture_list_items(self.env, 2)
-        rows = [f"{line} --list-item L{number}" for number, line in enumerate(rows, 1)]
+        rows = [f"{line} --list-item L1" for line in rows]
         self.env["GATE_STATE_DIR"] = str(self.root / "gate-state")
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             for label, line in zip(("alpha 2", "beta 2"), rows, strict=True):
@@ -2317,7 +2316,8 @@ class GroupBatchFixture(MergeCheckpointFixture):
         self.production_doc(merge_tests_line=f"- **Merge tests:** `{GROUP_GATE}`", change_review=self.review)
 
     def row(self, unit: str, number: int, *, path: str = "", content: str = "Change\n",
-            ancestor: GroupRow | None = None, additional_item: int | None = None) -> GroupRow:
+            ancestor: GroupRow | None = None, additional_item: int | None = None,
+            item_trailer: bool = True) -> GroupRow:
         path = path or f"src/{unit}-part.txt"
         fixture_list_items(self.env, number)
         image = registered_fixture_image(Path(self.env["REVIEW_LINKS_ROOT"]), "012345abcdef")
@@ -2336,7 +2336,8 @@ class GroupBatchFixture(MergeCheckpointFixture):
         self.write(folder, path, content)
         _ = self.git("add", "--", path, cwd=folder)
         item = f"L{number}"
-        message = (f"Change {unit}\n\nChange-Review-Item: {item}\n"
+        trailer = f"Change-Review-Item: {item}\n" if item_trailer else ""
+        message = (f"Change {unit}\n\n{trailer}"
                    f"Change-Review: Change {unit} | Open the change | The change appears | image {image}")
         _ = self.git("commit", "-m", message, cwd=folder, fixture_trailer=False)
         if additional_item is not None:
@@ -2364,11 +2365,12 @@ class GroupBatchFixture(MergeCheckpointFixture):
         self.last_batch_output = result.stdout + result.stderr
         return result
 
-    def queue_rows(self, *rows: GroupRow, approved_by: str | None = "fixture-producer") -> None:
+    def queue_rows(self, *rows: GroupRow, approved_by: str | None = "fixture-producer",
+                   delivers: str = DELIVERS) -> None:
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             for row in rows:
                 invocation = shlex.join((row.unit, "2", row.commit, "--started", STARTED, "--review-trial", TRIAL,
-                                         "--list-item", row.item, "--delivers", DELIVERS, "--scratch", str(self.state)))
+                                         "--list-item", row.item, "--delivers", delivers, "--scratch", str(self.state)))
                 land_queue.add(f"{row.unit} 2", invocation=invocation, destination="example", branch="production",
                                policy="all", approved_by=approved_by)
                 self.queued_commits.add(row.commit)
@@ -2433,6 +2435,20 @@ class GroupBatchFixture(MergeCheckpointFixture):
 
 @final
 class MergeGroupBatchTests(GroupBatchFixture):
+    def test_group_member_saves_the_explicit_list_item_from_the_queue(self) -> None:
+        alpha = self.row("alpha", 2467, item_trailer=False)
+        beta = self.row("beta", 2468)
+        self.queue_rows(alpha, beta, delivers="Delivers the checkpoint work.")
+
+        with self.gate(lambda _: self.red()):
+            result = self.batch(beta, approve=False)
+
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assert_group_entries(alpha, beta)
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            records = delivery_store.records()
+        self.assertEqual({record.item for record in records if record.source == alpha.commit}, {alpha.item})
+
     def test_pre_group_resume_refuses_to_run_without_a_claim(self) -> None:
         alpha = self.row("alpha", 1)
         line = shlex.join((alpha.unit, "2", alpha.commit, "--started", STARTED, "--review-trial", TRIAL,
