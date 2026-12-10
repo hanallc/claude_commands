@@ -2013,17 +2013,28 @@ class LedgerTests(CostFixture):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return glob(path, pattern)
 
+        with mock.patch.object(Path, 'glob', autospec=True, side_effect=check_scan):
+            self.assertIsInstance(book.reserve_gate(self.settings, pending), ledger.GateReserved)
+
+    def test_compact_publish_holds_the_launch_writer_lock_during_replace(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, self.start)
+        book = ledger.CostLedger(staging)
+        pending = ledger.GateReservation('pending', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
         replace_at = os.replace
 
         def check_replace(source: Path, target: Path) -> None:
             if target == book.path:
-                with (staging / 'spot-prices.lock').open('a') as lock:
-                    with self.assertRaises(BlockingIOError):
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for name in ('spot-prices.lock', ledger.LAUNCH_JOURNAL_LOCK):
+                    with (staging / name).open('a') as lock:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             replace_at(source, target)
 
-        with (mock.patch.object(Path, 'glob', autospec=True, side_effect=check_scan),
-              mock.patch.object(os, 'replace', side_effect=check_replace)):
+        with mock.patch.object(os, 'replace', side_effect=check_replace):
             self.assertIsInstance(book.reserve_gate(self.settings, pending), ledger.GateReserved)
 
     def test_compact_gate_reserves_once_and_counts_the_ended_trial_charge(self) -> None:
@@ -2066,10 +2077,42 @@ class LedgerTests(CostFixture):
         self.assertEqual([row.attempt for row in book.read_snapshot().gate_reservations], [ended.attempt, request.attempt])
         document = ledger.mapping(cast(object, json.loads(book.path.read_text())))
         self.assertEqual(ledger.mapping(document['spending_totals'])['trials'], {})
+        self.assertEqual(ledger.mapping(document['spending_totals'])['closed_trials'], {})
         self.assertNotIn('trials', ledger.mapping(document['closed_spending']))
         restarted = replace(request, attempt='restarted', at=now + 600, expires=now + 4200, usd_per_hour=Decimal('.55'))
         self.assertEqual(book.reserve_gate(self.settings, restarted),
                          ledger.GateCapReached('gpu_size_trial_limit_usd'))
+
+    def test_active_trial_uses_the_saved_closed_subtotal_after_a_resume_and_close(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        now = self.start + 3600
+        trial = ledger.GateTrialBudget('trial', Decimal(1))
+        ended = ledger.GateReservation('ended', self.start, now, Decimal('.4'), Decimal(0),
+            ledger.GateTerminated(now, 'i-ended'), instance_type='m7a.4xlarge', region='us-east-2',
+            mode='gpu-size-trial', trial=trial)
+        with self.book.transaction() as state:
+            state.gate_reservations.append(ended)
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, now)
+        book = ledger.CostLedger(staging)
+        request = replace(ended, attempt='resumed', at=now, expires=now + 3600, usd_per_hour=Decimal('.2'),
+                          state=ledger.GateLaunchPending())
+        self.assertIsInstance(book.reserve_gate(self.settings, request), ledger.GateReserved)
+        second = replace(request, attempt='second')
+        above_cap = replace(request, attempt='above-cap', usd_per_hour=Decimal('.5'))
+        ended_trial = 'scripts.aws_target.ledger._GateBookingHistory.ended_trial'
+        with mock.patch(ended_trial, side_effect=AssertionError('Trial history read')):
+            self.assertIsInstance(book.reserve_gate(self.settings, second), ledger.GateReserved)
+            self.assertEqual(book.reserve_gate(self.settings, above_cap), ledger.GateCapReached('gpu_size_trial_limit_usd'))
+
+        book.resolve_gate(request.attempt, ledger.GateRunning('i-resumed'))
+        book.resolve_gate(request.attempt, ledger.GateTerminated(now + 1800, 'i-resumed'), settings_path=self.settings)
+        above_cap = replace(above_cap, at=now + 1800, expires=now + 5400, usd_per_hour=Decimal('.35'))
+        with mock.patch(ended_trial, side_effect=AssertionError('Trial history read')):
+            reader = ledger.GateSpendingReader(staging)
+            self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, above_cap),
+                             'gpu_size_trial_limit_usd')
 
     def test_compact_start_keeps_shared_costs_and_fits_ten_open_bookings(self) -> None:
         self.inventory(self.start, '744')
