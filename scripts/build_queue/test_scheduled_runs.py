@@ -82,16 +82,18 @@ class TimerFixture:
         elif command[0] == "systemctl" and "list-paths" in command:
             output = json.dumps(self.paths)
         elif command[0] == "systemctl" and "show" in command:
-            timer_properties = [
+            sections = [
                 f"Id={timer}.timer\nUnit={timer}.service\nNextElapseUSecRealtime=@{timestamp // 1_000_000}\n"
                 + ("TimersCalendar={ OnCalendar=*-*-* 03:00:00 America/New_York ; next_elapse="
                    + f"@{timestamp // 1_000_000} }}\n" if timer == NIGHTLY else
                    "TimersMonotonic={ OnUnitInactiveUSec=15min ; next_elapse=1h }\n")
                 for timer in self.timers if f"{timer}.timer" in command
             ]
-            services = ["\n".join([f"Id={name}", *(f"{key}={value}" for key, value in properties.items())])
-                        for name, properties in self.service_properties.items() if name in command]
-            output = "\n\n".join([*timer_properties, *services])
+            for name in command:
+                if name.endswith(".service"):
+                    properties = self.service_properties.get(name, {"Type": "oneshot"})
+                    sections.append("\n".join([f"Id={name}", *(f"{key}={value}" for key, value in properties.items())]))
+            output = "\n\n".join(sections)
         elif command[0] == "journalctl":
             matches: dict[str, set[str]] = {}
             for argument in command:
@@ -250,7 +252,7 @@ class ScheduledRunsTests(unittest.TestCase):
         tracemalloc.start()
         try:
             with mock.patch.object(scheduled_runs, "journal_command", return_value=command):
-                reader.read_history({service}, set(), since, at)
+                reader.read_history({service}, {service}, since, at)
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
@@ -291,27 +293,40 @@ class ScheduledRunsTests(unittest.TestCase):
                          [(cutoff, (f"USER_UNIT={NIGHTLY}.service",)),
                           (int(READ_AT.timestamp() * 1_000_000), (f"USER_UNIT={SYNC}.service",))])
 
-    def test_a_simple_service_only_passes_when_it_reports_deactivation(self) -> None:
+    def test_service_activation_counts_as_running_until_deactivation(self) -> None:
+        for service_type in ("simple", "exec", "notify", "notify-reload", "forking", "dbus", "idle"):
+            with self.subTest(service_type=service_type):
+                self.check_service_activation(service_type)
+
+    def check_service_activation(self, service_type: str) -> None:
         service = f"{SYNC}.service"
         identity = f"{1:032x}"
         start = READ_AT - timedelta(minutes=1)
+        end = READ_AT + timedelta(minutes=5)
         entries = journal_run(SYNC, 1, start)
         fixture = TimerFixture((SYNC,))
+        if service_type != "simple":
+            fixture.journal.append(entries[0])
         fixture.journal.append({**entries[0], "MESSAGE_ID": scheduled_runs.ACTIVATED})
+        fixture.service_properties[service] = {"Type": service_type, "ActiveState": "active", "InvocationID": identity}
         reader = scheduled_runs.ScheduledRuns()
 
-        fixture.service_properties[service] = {"Type": "simple", "ActiveState": "active", "InvocationID": identity}
         with fixture.commands_from_fixture():
             running = reader.refresh(READ_AT)
+            cursor = round(READ_AT.timestamp() * 1_000_000)
+            self.assertEqual(scheduled_runs.read_log_page(f"{SYNC}.timer", cursor, cursor, 1)["runs"], [])
             fixture.journal.append({**entries[-1], "MESSAGE_ID": scheduled_runs.DEACTIVATED})
             fixture.service_properties[service]["ActiveState"] = "inactive"
-            done = reader.refresh(READ_AT + timedelta(minutes=5))
+            done = reader.refresh(end)
+            cursor = round(end.timestamp() * 1_000_000)
+            log, = scheduled_runs.read_log_page(f"{SYNC}.timer", cursor, cursor, 1)["runs"]
 
         started, = running["jobs"]
         ended, = done["jobs"]
         self.assertEqual(started["week"], {"count": 0, "failed": 0, "marks": "", "running": 1})
         self.assertEqual(ended["week"]["count"], 1)
         self.assertNotIn("running", ended["week"])
+        self.assertEqual((log["id"], log["status"], log["start"]), (identity, "passed", start.timestamp()))
 
     def test_refresh_keeps_a_small_timeline_and_does_not_read_or_write_excerpts(self) -> None:
         timers = TimerFixture((SYNC,))

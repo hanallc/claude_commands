@@ -104,8 +104,8 @@ class Timer:
     next_run: float | None
     label: str
     description: str
-    simple: bool = False
-    active_invocation: str = ""
+    oneshot: bool
+    active_invocation: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,7 +246,7 @@ def read_timers(*, require_text: bool = True) -> Timers:
             "activating", "active", "reloading", "deactivating") else ""
         result.known.append(Timer(name, service, schedule, unix_seconds(timers[name].get("next")), label,
                                   description.format(linux_host=linux_host, mac_host=mac_host),
-                                  service_properties.get("Type") == "simple", active))
+                                  service_properties.get("Type") == "oneshot", active))
     return result
 
 
@@ -407,13 +407,13 @@ class ScheduledRuns:
         at = now.timestamp()
         cutoff = at - HISTORY_SECONDS
         services = frozenset(timer.service for timer in timers.known if timer.service.endswith(".service"))
-        simple = frozenset(timer.service for timer in timers.known if timer.simple)
+        oneshot = frozenset(timer.service for timer in timers.known if timer.oneshot)
         new = services - self.services
         retained = services & self.services
         if new:
-            self.read_history(new, simple, cutoff, at)
+            self.read_history(new, oneshot, cutoff, at)
         if retained and self.read_at is not None:
-            self.read_history(retained, simple, max(cutoff, self.read_at), at)
+            self.read_history(retained, oneshot, max(cutoff, self.read_at), at)
         self.read_at, self.services = at, services
         windows = {service: (MarkWindow(at - DAY_SECONDS, DAY_SECONDS, bytearray((MARK_COLUMNS + 3) // 4)),
                              MarkWindow(cutoff, HISTORY_SECONDS, bytearray((MARK_COLUMNS + 3) // 4)))
@@ -445,7 +445,7 @@ class ScheduledRuns:
             timeline["error"] = timers.diagnostic()
         return timeline
 
-    def read_history(self, services: Collection[str], simple: Collection[str], since: float, until: float) -> None:
+    def read_history(self, services: Collection[str], oneshot: Collection[str], since: float, until: float) -> None:
         names = {service: service for service in services}
         units = [f"USER_UNIT={service}" for service in sorted(names)]
         args = journal_command(BOUNDARY_FIELDS, "--since", journal_time(round(since * 1_000_000)),
@@ -464,9 +464,9 @@ class ScheduledRuns:
                 if (at is None or not since <= at <= until or service is None
                         or INVOCATION_ID.fullmatch(identity) is None):
                     continue
-                if kind == STARTED or (service in simple and kind == ACTIVATED):
+                if kind == STARTED or (service not in oneshot and kind == ACTIVATED):
                     _ = self.invocations.setdefault(identity, RunningInvocation(service, at))
-                elif (kind in (DEACTIVATED if service in simple else ACTIVATED, FAILED)
+                elif (kind in (ACTIVATED if service in oneshot else DEACTIVATED, FAILED)
                       and isinstance(run := self.invocations.get(identity), RunningInvocation)
                       and run.service == service and run.start <= at):
                     self.invocations[identity] = CompletedInvocation(service, run.start, at,
@@ -514,8 +514,8 @@ def read_log_page(timer: str, at: int, before: int, limit: int) -> LogPage:
     service = text(timer_row, "activates")
     if not service.endswith(".service"):
         return {"runs": [], "before": None}
-    simple = unit_properties("Type", service).get(service, {}).get("Type") == "simple"
-    passed = DEACTIVATED if simple else ACTIVATED
+    oneshot = unit_properties("Type", service).get(service, {}).get("Type") == "oneshot"
+    passed = ACTIVATED if oneshot else DEACTIVATED
     since = at - HISTORY_SECONDS * 1_000_000
     unit = f"USER_UNIT={service}"
     results: dict[str, tuple[int, RunStatus, str]] = {}
@@ -531,7 +531,7 @@ def read_log_page(timer: str, at: int, before: int, limit: int) -> LogPage:
         return {"runs": [], "before": None}
 
     starts: dict[str, tuple[float, str]] = {}
-    start_ids = (STARTED, ACTIVATED) if simple else (STARTED,)
+    start_ids = (STARTED,) if oneshot else (STARTED, ACTIVATED)
     for row in journal_rows(BOUNDARY_FIELDS + ",MESSAGE", "--since", journal_time(since), unit,
                             *(f"MESSAGE_ID={kind}" for kind in start_ids),
                             *(f"USER_INVOCATION_ID={identity}" for identity in results)):

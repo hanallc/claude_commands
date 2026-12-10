@@ -3737,8 +3737,8 @@ It shows the last 24 hours by default. The second window shows the last seven da
 Each green mark shows a passed invocation. Each red mark shows a failed invocation.
 The report combines overlapping marks at the display resolution and keeps exact run counts.
 Each row counts all invocations of the timer's service, including those from other triggers.
-A selected `Type=simple` service shows as running while systemd reports that invocation as active.
-Its start record does not count as a passed run. The timeline needs a completion record to count a result.
+An active invocation shows as running in the timer row and the open log panel.
+For `Type=oneshot`, the successful start job records completion. Other service types need a deactivation or failure record.
 The tooltip shows the job description, the systemd schedule, and the next run in the user’s time zone.
 The schedule also describes active path units that can start the same service.
 `scheduled_run_texts.py` holds the names and descriptions for the timers that the page shows.
@@ -3750,6 +3750,7 @@ The feed streams invocation boundaries from the journal and keeps seven days of 
 It reads seven days of journal records for each new service. It reads retained services from the previous refresh time.
 `report_refresh_seconds` sets the refresh interval and the timeout for each systemctl and journalctl call.
 Its default is 300 seconds. A timed-out refresh shows an error in the card.
+If the next refresh is due, it starts when the feed receives the previous result.
 The background task updates the marks for both time windows. The live memory refresh does not wait for it.
 
 A row selection requests the two newest excerpts from `/console/builds/scheduled-runs`.

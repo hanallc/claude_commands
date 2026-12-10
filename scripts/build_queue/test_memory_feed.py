@@ -5010,6 +5010,49 @@ const refresh = createPageRefresh(tick);
         report = cast(dict[str, object], json.loads((self.output / memory_feed.REPORT_NAME).read_text()))
         self.assertEqual(report["scheduled_runs"], {"error": "Scheduled runs are unavailable."})
 
+    def test_the_next_scheduled_refresh_starts_on_time_after_a_timeout(self) -> None:
+        for timeout_after_due in (False, True):
+            with self.subTest(timeout_after_due=timeout_after_due):
+                self.check_scheduled_timeout_recovery(timeout_after_due)
+
+    def check_scheduled_timeout_recovery(self, timeout_after_due: bool) -> None:
+        settings = memory_feed.read_configuration()
+        due = float(settings.report_refresh_seconds)
+        interval = settings.interval_seconds
+        now = 0.0
+        starts: list[float] = []
+        reports: list[object] = []
+        report_path = self.output / memory_feed.REPORT_NAME
+        pending: Future[scheduled_runs.Timeline] = Future()
+        recovered: Future[scheduled_runs.Timeline] = Future()
+        timeline: scheduled_runs.Timeline = {"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": []}
+        recovered.set_result(timeline)
+
+        def start(_reader: scheduled_runs.ScheduledRuns, _moment: datetime) -> Future[scheduled_runs.Timeline]:
+            starts.append(now)
+            return pending if len(starts) == 1 else recovered
+
+        def advance(_seconds: float) -> None:
+            nonlocal now
+            report = cast(dict[str, object], json.loads(report_path.read_text()))
+            reports.append(report.get("scheduled_runs"))
+            if len(reports) == (2 if timeout_after_due else 1):
+                pending.set_exception(subprocess.TimeoutExpired("journalctl", due))
+            if len(reports) == (4 if timeout_after_due else 3):
+                raise FeedStopped
+            now = due if now == 0 else now + interval
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())),
+              mock.patch.object(scheduled_runs, "start_refresh", side_effect=start),
+              mock.patch.object(time, "monotonic", side_effect=lambda: now),
+              mock.patch.object(time, "sleep", side_effect=advance), self.assertRaises(FeedStopped)):
+            _ = memory_feed.main([])
+
+        self.assertEqual(starts, [0.0, due + interval if timeout_after_due else due])
+        waiting = [None, None] if timeout_after_due else [None]
+        self.assertEqual(reports, [*waiting, {"error": "Scheduled runs are unavailable."}, timeline])
+
     def test_scheduled_runs_excludes_the_director_group_scan_and_recovery_timers(self) -> None:
         _ = write_config_fixture(self.root / "machines.conf")
         scan = "director-group-scan-linux"

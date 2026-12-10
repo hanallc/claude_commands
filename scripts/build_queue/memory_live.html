@@ -3861,10 +3861,10 @@ function renderScheduledRows() {
     esc(scheduledDays === 1 ? scheduledTime(time) : scheduledDate(time, { weekday: "short", day: "numeric" }))}</span>`).join("");
   const jobs = scheduledTimeline.jobs.map(job => [job, scheduledDays === 1 ? job.day : job.week]);
   $("scheduled-rows").innerHTML = jobs.map(([job, window]) => {
-    const {count, failed} = window;
+    const {count, failed, running} = window;
     return `<button type="button" class="scheduled-row" data-scheduled-timer="${esc(job.timer)}" aria-controls="scheduled-logs" aria-expanded="${scheduledSelection?.timer === job.timer}">
       <span class="scheduled-row-label">${esc(job.name)}<span class="scheduled-count">${count} ${count === 1 ? "run" : "runs"}${
-        failed ? ` · <strong class="scheduled-failed">${failed} failed</strong>` : ""}</span></span>
+        failed ? ` · <strong class="scheduled-failed">${failed} failed</strong>` : ""}${running ? " · Running" : ""}</span></span>
       <canvas class="scheduled-track" width="1500" height="22" aria-hidden="true"></canvas></button>`;
   }).join("") || "No user timers found.";
   const colors = getComputedStyle($("scheduled-runs"));

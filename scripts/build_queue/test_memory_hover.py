@@ -484,6 +484,7 @@ class MemoryHoverTests(unittest.TestCase):
   refreshed.jobs[0].week.count = 4;
   refreshed.jobs[0].day.count = 4;
   refreshed.jobs[0].week.running = 1;
+  refreshed.jobs[0].day.running = 1;
   displayed = waitForLogs();
   renderScheduledRuns(structuredClone(refreshed));
   await displayed;
@@ -491,6 +492,7 @@ class MemoryHoverTests(unittest.TestCase):
     logRequests: fixtureLogRequests.map(batch => batch.length),
     shown: [...document.querySelectorAll(".scheduled-run-log pre")].map(log => log.textContent),
     fixed: document.querySelectorAll(".scheduled-run-log header")[1].textContent.includes("Time to fix: 2m"),
+    row: document.querySelector(".scheduled-count").textContent,
     count: document.querySelector("#scheduled-log-count").textContent
   };
 })()
@@ -500,7 +502,7 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertNotIn("exceptionDetails", reply, reply)
         self.assertEqual(cast(dict[str, object], reply["result"])["value"], {
             "logRequests": [2, 1, 1, 1], "shown": ["newest output", "fixture log 0", "fixture log 1", "fixture log 2"],
-            "fixed": True, "count": "Running. Showing 4 of 4 runs.",
+            "fixed": True, "row": "4 runs · 3 failed · Running", "count": "Running. Showing 4 of 4 runs.",
         })
 
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
