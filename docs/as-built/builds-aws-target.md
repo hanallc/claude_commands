@@ -711,10 +711,12 @@ The default rate of 0.25 MiB/s gives a 20 MiB pack an 80-second timeout.
 The host-wide lock in the build-targets state folder allows one source pack upload at a time.
 The other inputs upload in parallel with their usual timeout.
 The pack upload timeout starts after the scaler takes the lock.
-The scaler uses the latest candidate launch deadline or the request expiry, whichever comes first, to limit the wait for the host lock.
+The scaler excludes variants that saved history rules out before it calculates the deadline for the pack upload.
+The earlier of the latest eligible launch deadline and the request expiry limits the wait for the host lock.
 The scaler takes the shared account stack lock after the host lock.
 The scaler reads the current result margin and recalculates the deadline before it starts the upload.
 The scaler reads and ranks live Spot offers after the upload.
+It uses the lower of the current Spot cap and the reserved hourly rate to rank offers and set `MaxPrice`.
 The scaler checks each variant's deadline before it sends the launch request.
 Each launch region receives a signed GET and the expected SHA-256.
 The launch journal keeps the client token, instance type, and other launch metadata.

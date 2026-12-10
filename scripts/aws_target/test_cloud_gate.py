@@ -2608,6 +2608,57 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before the source pack upload'})
         self.assertEqual(self.fake.launches, [])
 
+    def test_pack_upload_refuses_when_only_an_excluded_variant_has_time(self) -> None:
+        self.current_files_fixture()
+        self.configure_gate('result_margin_s=60')
+        self.request['expires'] = int(self.now) + 100
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        self.deployment['regions'] = list(ledger.rows(self.deployment, 'regions')[:1])
+        cloud_gate.save(self.state / 'gate-deployment.json', self.deployment)
+        cloud_gate.append_launch(self.state, {'attempt': 'prior-expiry', 'time': self.now - 60, 'result': 'expired',
+            'mode': 'gate', 'instance_type': 'm7a.4xlarge', 'region': 'us-east-2'}, gate_job=GATE_JOB_NOT_RECORDED)
+
+        def history(vcpus: int, *_arguments: object) -> gate_record.GateTimeLimit | gate_record.NoGateTimeLimit:
+            if vcpus == 16:
+                return gate_record.NoGateTimeLimit('no passing history')
+            return gate_record.GateTimeLimit(80, 2.0)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=self.fake), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        with mock.patch.object(gate, 'read_time_limit', side_effect=history):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before launch'})
+        self.assertFalse(any('put-object' in call for call in self.fake.commands))
+        self.assertEqual(self.fake.launches, [])
+
+    def test_pack_launch_refuses_an_offer_above_the_cap_after_the_wait(self) -> None:
+        self.current_files_fixture()
+        self.configure_gate('machines=m7a.8xlarge cpu 32')
+        self.configure_targets('cap.claude-aws.claude_commands=0.80')
+        self.deployment['regions'] = list(ledger.rows(self.deployment, 'regions')[:1])
+        cloud_gate.save(self.state / 'gate-deployment.json', self.deployment)
+        offer: dict[str, object] = dict(InstanceType='m7a.8xlarge', AvailabilityZone='a', SpotPrice='0.90',
+                                       Timestamp=datetime.fromtimestamp(self.now, UTC).isoformat())
+        self.fake.spot_history['us-east-2'] = [offer]
+
+        @contextmanager
+        def wait_for_pack(_path: Path, _seconds: float) -> Generator[LockResult]:
+            self.advance(30)
+            self.configure_targets('cap.claude-aws.claude_commands=0.60')
+            offer.update(SpotPrice='0.70', Timestamp=datetime.fromtimestamp(self.now, UTC).isoformat())
+            yield LockResult.ACQUIRED
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=self.fake), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        with mock.patch.object(cloud_gate, 'exclusive_within', side_effect=wait_for_pack):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+
+        self.assertEqual(outcome, {'status': 'fallback',
+                                  'reason': 'No gate variant has a live Spot offer within the cap and available capacity'})
+        self.assertTrue(any('put-object' in call and 'source/attempt.pack' in call for call in self.fake.commands))
+        self.assertEqual(self.fake.launches, [])
+
     def test_pack_launch_uses_a_zone_that_becomes_affordable_during_the_wait(self) -> None:
         self.current_files_fixture()
         self.configure_gate('machines=m7a.8xlarge cpu 32')
@@ -2624,6 +2675,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         @contextmanager
         def wait_for_pack(_path: Path, _seconds: float) -> Generator[LockResult]:
             self.advance(30)
+            self.configure_targets('cap.claude-aws.claude_commands=1.20')
             prices[1].update(SpotPrice='0.30', Timestamp=datetime.fromtimestamp(self.now, UTC).isoformat())
             yield LockResult.ACQUIRED
 
@@ -2635,6 +2687,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(outcome['status'], 'complete')
         self.assertEqual([ledger.rows(launch, 'NetworkInterfaces')[0]['SubnetId'] for launch in self.fake.launches],
                          ['fixture-a', 'fixture-b'])
+        for launch in self.fake.launches:
+            market = ledger.mapping(launch['InstanceMarketOptions'])
+            self.assertEqual(ledger.mapping(market['SpotOptions'])['MaxPrice'], '0.80')
         pack = next(i for i, call in enumerate(self.fake.commands) if 'put-object' in call and 'source/attempt.pack' in call)
         read, = (i for i, call in enumerate(self.fake.commands) if 'describe-spot-price-history' in call)
         self.assertLess(pack, read)

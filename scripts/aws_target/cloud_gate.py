@@ -1553,6 +1553,15 @@ class GateWorker:
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
+    def _read_placement_history(self, values: conf.ConfigRead, policy: conf.ConfigRead,
+                                request_expiry: int | None) -> tuple[float, run_cost.PlacementRunHistory]:
+        with self._cli_timing.step('read_launch_history'):
+            reader = ledger.GateSpendingReader(self.book.directory)
+            source = (reader.read_launch_history() if request_expiry is None else
+                      reader.read_ranking_launch_history(request_expiry, self.clock))
+        now = self.clock()
+        return now, run_cost.read_placement_run_history(source, now, values, policy, self.api.region)
+
     def rank_variants(self, variants: Sequence[GateLaunchVariant], mode: str,
                       live_prices: Sequence[ledger.RegionalSpotPrice] = (), *,
                       outside_daily_limit: bool = False,
@@ -1571,12 +1580,7 @@ class GateWorker:
         policy = conf.read(self.settings_path)
         max_age = policy.whole('price_max_age_seconds')
         cooldown = values.whole('capacity_cooldown_seconds')
-        with self._cli_timing.step('read_launch_history'):
-            reader = ledger.GateSpendingReader(self.book.directory)
-            source = (reader.read_launch_history() if request_expiry is None else
-                      reader.read_ranking_launch_history(request_expiry, self.clock))
-        now = self.clock()
-        history = run_cost.read_placement_run_history(source, now, values, policy, self.api.region)
+        now, history = self._read_placement_history(values, policy, request_expiry)
         zones = history.cooling_zones
         cap = values.whole('max_gate_minutes')
         evidence = history.run_history.evidence
@@ -1711,8 +1715,6 @@ class GateWorker:
         paired = request.get('task') == 'paired'
         if self.cpu_trial_type:
             offer_policy = cpu_trial_policy(values, self.cpu_trial_type)
-            booking = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
-            offer_policy = replace(offer_policy, cap=min(offer_policy.cap, booking.usd_per_hour))
         else:
             offer_policy = trial_spot_policy(values) if paired else gate_spot_policy(values)
         sizes = offer_policy.types
@@ -1741,6 +1743,7 @@ class GateWorker:
         current_variants = set(allowed)
         candidates = tuple(variant for variant in variants[next_variant:] if variant in current_variants and pin.admits(variant))
         unauthorized = list(cast(list[str], launch.get('unauthorized_types', [])))
+        history_mode = CPU_TRIAL_MODE if self.cpu_trial_type else mode
 
         @cache
         def startup_seconds() -> float | GateStartupUnmeasured:
@@ -1769,8 +1772,11 @@ class GateWorker:
             return GateLaunchBudget(GateLaunchDeadline(expires, latest), budget.seconds, budget.history_factor)
 
         if upload_current_files and not resuming:
+            _, history = self._read_placement_history(values, conf.read(self.settings_path), expires)
+            eligibility = run_cost.gate_variant_eligibility(candidates, history.run_history.evidence, history_mode,
+                                                           max_gate_minutes=values.whole('max_gate_minutes'))
             vcpu_counts = {ledger.gate_vcpus(row.instance_type, values) or CPU_TRIAL_VCPUS.get(row.instance_type, 0)
-                           for row in candidates if row.instance_type not in unauthorized}
+                           for row in eligibility.variants if row.instance_type not in unauthorized}
 
             def source_deadline() -> GateLaunchDeadline:
                 deadlines = (launch_budget(vcpus).deadline.latest_launch for vcpus in vcpu_counts)
@@ -1784,7 +1790,12 @@ class GateWorker:
 
         readings = self.live_spot_prices(candidates)
         live_prices = [price for reading in readings if reading.used for price in reading.prices]
-        history_mode = CPU_TRIAL_MODE if self.cpu_trial_type else mode
+        booking = next((row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt), None)
+        if booking is None:
+            raise ledger.LedgerUnavailable('The gate booking is no longer open')
+        live_values = settings()
+        current_policy = trial_spot_policy(live_values) if paired else gate_spot_policy(live_values)
+        offer_policy = replace(offer_policy, cap=min(current_policy.cap, booking.usd_per_hour))
         deferred_cooldowns: list[GateLaunchVariant] = []
         eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires,
                                       live_policy=offer_policy, deferred_cooldowns=deferred_cooldowns)
