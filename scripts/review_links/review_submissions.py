@@ -1437,11 +1437,19 @@ class PendingProducerFiling:
 
 
 @dataclass(frozen=True)
+class PendingSelectedFiling:
+    """Keep the assignee and requester until the List route is available."""
+
+    assignee: ListCommandAssignee | ListWindowAssignee = ListWindowAssignee.RECIPIENT
+    author: staff.StaffId | NewItemAuthor = NewItemAuthor.DECIDING_USER
+
+
+@dataclass(frozen=True)
 class ListFilingUnavailable:
     """The List row has no producer that can take it."""
 
     reason: str
-    retry: ListCommandAssignee | ListWindowAssignee | PendingProducerFiling = ListWindowAssignee.RECIPIENT
+    retry: PendingSelectedFiling | PendingProducerFiling = PendingSelectedFiling()
 
 
 def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
@@ -1481,13 +1489,14 @@ def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
     return ListFilingUnavailable(f"{member.name} has no producer yet.")
 
 
-def _plan_list_filing(assignee: ListCommandAssignee | ListWindowAssignee, recipient: staff.StaffRow,
+def _plan_list_filing(filing: PendingSelectedFiling, recipient: staff.StaffRow,
                       members: staff.StaffSnapshot) -> ListFilingRoute | ListFilingUnavailable:
     from scripts.production import producer_map
 
     keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
     if keeper is None:
-        return ListFilingUnavailable("The List has no active producer.", assignee)
+        return ListFilingUnavailable("The List has no active producer.", filing)
+    assignee, author = filing.assignee, filing.author
     member = recipient
     source = "nate via New item"
     if isinstance(assignee, ListCommandAssignee):
@@ -1495,11 +1504,14 @@ def _plan_list_filing(assignee: ListCommandAssignee | ListWindowAssignee, recipi
         if (isinstance(member, producer_map.UnknownMember) or member.id != assignee.id
                 or recipient.id not in investigation.owner_chain(member.id, members)):
             raise SubmissionConflict("The List assignee or recipient changed. Run /new_item again.")
-        source = "nate via /new_item"
+        name = members.page_name(author, unavailable=author) if isinstance(author, str) else author.value
+        source = f"{name} via /new_item"
     producer = _list_filing_producer(member, members)
     if isinstance(producer, ListFilingUnavailable):
-        return replace(producer, retry=assignee)
+        return replace(producer, retry=filing)
     route = ListFilingRoute(keeper=keeper.id, owner=recipient.id, producer=producer.id, unit="", source=source)
+    if isinstance(author, str):
+        route["author"] = author
     if member.kind == "unit":
         route["unit_id"] = member.id
     return route
@@ -1564,7 +1576,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
                 staff.StaffId(owner), staff.StaffId(producer), unit, source, author))
         assignee = (list_command_assignee(values["assignee"]) if "assignee" in values
                     else ListWindowAssignee.RECIPIENT)
-        return ListFilingUnavailable(reason, assignee)
+        return ListFilingUnavailable(reason, PendingSelectedFiling(assignee, author))
     keeper, owner, producer = values.get("keeper"), values.get("owner"), values.get("producer")
     unit, source = values.get("unit"), values.get("source")
     if not (isinstance(keeper, str) and isinstance(owner, str) and isinstance(producer, str)
@@ -2497,11 +2509,19 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
         uploads = _decode_images(request.images, limits)
         saved_digest = item.destination.payload_hash
         if item.destination.request_id.startswith(send.request_id + "-"):
+            command_send = isinstance(request.notice, new_item_dialog.SubmissionNotice) and request.notice.from_command
+            candidates = ((words, new_item_dialog.request_words(request, limits.words_chars, nate_requested=False))
+                          if command_send and request.mockup_first else (words,))
+
             def matches_saved(payload: NewItemRequest) -> bool:
-                fingerprints = _browser_payload_fingerprints(payload, words, evidence, uploads, screenshot, delivery)
-                if item.destination.draft_delivery_replay is DraftDeliveryReplay.LEGACY_RECEIPT:
-                    return saved_digest == fingerprints.former
-                return fingerprints.matches(saved_digest)
+                for candidate in candidates:
+                    fingerprints = _browser_payload_fingerprints(payload, candidate, evidence, uploads, screenshot, delivery)
+                    if item.destination.draft_delivery_replay is DraftDeliveryReplay.LEGACY_RECEIPT:
+                        if saved_digest == fingerprints.former:
+                            return True
+                    elif fingerprints.matches(saved_digest):
+                        return True
+                return False
 
             matches = matches_saved(request)
             if (not matches and isinstance(request.notice, new_item_dialog.SubmissionNotice)
@@ -2745,12 +2765,16 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
         raise SubmissionError("Invalid draft request ID.")
     address = (SubmissionAddress(kind, request.recipient_id, request_id) if legacy_draft or browser_draft
                else _request_address(kind, request.recipient_id, request_id))
+    nate_requested = (not isinstance(initial_delivery, InitialDelivery)
+                      or initial_delivery.author is NewItemAuthor.DECIDING_USER
+                      or initial_delivery.author.name == "nate")
     words = (request.words if isinstance(request, _AutomaticSaveBugRequest)
-             else new_item_dialog.request_words(request, limits.words_chars))
+             else new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested))
     evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
     uploads = _decode_images(request.images, limits)
     if list_draft:
-        previous = _recover_pre_upgrade_native_draft(_request_folder(request_id), address, words, uploads, members,
+        legacy_words = words if nate_requested else new_item_dialog.request_words(request, limits.words_chars)
+        previous = _recover_pre_upgrade_native_draft(_request_folder(request_id), address, legacy_words, uploads, members,
                                                     request=request, capture_target=capture_target)
         if previous is not None:
             return previous
@@ -2892,7 +2916,10 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                     route = _plan_producer_filing(PendingProducerFiling(
                         member.id, recipient.id, unit, source, author.id if isinstance(author, staff.StaffRow) else author), current)
             elif isinstance(initial_delivery, InitialDelivery) and (list_page_request or kind is SubmissionKind.PROPOSAL):
-                route = _plan_list_filing(initial_delivery.list_assignee, recipient, current)
+                author = initial_delivery.author
+                route = _plan_list_filing(PendingSelectedFiling(
+                    initial_delivery.list_assignee, author.id if isinstance(author, staff.StaffRow) else author),
+                    recipient, current)
             if kind is SubmissionKind.PROPOSAL and isinstance(route, ListFilingUnavailable):
                 raise SubmissionError(f"Cannot file the Proposal on the List: {route.reason}")
             pending_file = folder / "pending.json"
@@ -2941,12 +2968,13 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                 elif isinstance(route, ListFilingUnavailable):
                     fields = {"unavailable": route.reason}
                     retry = route.retry
-                    if isinstance(retry, ListCommandAssignee):
-                        fields["assignee"] = retry.id
-                    elif isinstance(retry, PendingProducerFiling):
+                    if isinstance(retry, PendingSelectedFiling):
+                        if isinstance(retry.assignee, ListCommandAssignee):
+                            fields["assignee"] = retry.assignee.id
+                    else:
                         fields.update(owner=retry.owner, producer=retry.producer, unit=retry.unit, source=retry.source)
-                        if isinstance(retry.author, str):
-                            fields["author"] = retry.author
+                    if isinstance(retry.author, str):
+                        fields["author"] = retry.author
                     _write_request_file(folder / "list-filing.json", fields)
                 if isinstance(list_preview, RequestedListPreview) and isinstance(screenshot, new_item_dialog.PageScreenshot):
                     _write_request_file(folder / "list-preview.json",

@@ -74,6 +74,53 @@ On the Mac, the role-map reply supplies the list and saves it in the role-map ca
 Stored and offline reads use the saved list without another SSH call.
 Without a saved list, the terminal shows `Upcoming moves: unavailable; natedev unreachable`, and the `next` column shows unavailable.
 Run account operations in a terminal with `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py`.
+
+Open Accounts with `?view=move-form` to use the profile pilot.
+Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to enable role default changes.
+Select **Next** in the Accounts table or **Move** on the matching Role profiles line.
+For a group of test members, both controls open the same form after the pilot data loads.
+If a group has a live member, **Next** opens the account form immediately.
+Select **Move** on a test member line to move that member.
+Search **Model** for a Claude or Codex model and select the effort.
+The form dims accounts that cannot run the selected model.
+If the selected account cannot run the model, select a compatible account before you save.
+Selecting an account in the other family selects that family's default profile.
+For Fable, the list shows the Fable percent left.
+Keep the current profile and select an account in the same family to move only the account.
+A profile move saves the family, model, effort, and destination account together.
+Choose Now, the destination account's weekly reset, or a percent of the all models or Fable quota.
+For a scheduled move, the account list offers destinations that the account queue accepts.
+The queue checks capacity when the move is due.
+After a destination reset, the queue refreshes that account's quota before it checks capacity.
+The move stays pending until a reading from after the reset is available.
+The reading can omit the next reset time. A reading for an expired window does not qualify.
+A group percent trigger reads the account selected for the group.
+A member percent trigger reads the member's current account.
+Fable timing is available only when the source account is Claude.
+The queue can store a profile move to a Codex account for any pilot group.
+The queue host saves the registry host and path with the request.
+The registry host runs the **Now** controller with that registry when the move is due.
+The refusal watcher starts a separate systemd user service for due profile moves.
+The service continues after the watcher job ends.
+The watcher skips the start if the service is active.
+If `systemd-run` is absent, the watcher starts a detached process.
+The next watcher pass reads the receipt and marks the move complete.
+Open **Queued profile moves** to see pending requests and terminal refusals after a restart.
+Select **Cancel move** before the controller accepts the request.
+If the move or schedule result is unavailable, select **Save** to check the same request before you change the timing.
+For a same-family move, the controller verifies the destination account before it publishes the new profile.
+If publication is interrupted, the same request resumes from the verified account.
+A paused member stays paused while the controller publishes the profile and account pin.
+Resume waits for publication to finish before it clears the pause or sends the continuation.
+If publication is interrupted, retry the same move before you resume the member.
+If you restore the original profile, the form restores your account and timing choices.
+Review the test members and select **Save**.
+For a scoped account move, each member keeps its own profile.
+Accounts marks a saved override on its member line and shows **Remove** on that line.
+A saved profile supplies settings for the next start.
+Move results show a proved move when Accounts confirms the running profile and account.
+The `profile_publication.peer_timeout_seconds` setting limits the time to read a profile publication from the other listener.
+
 The terminal status table lists the numbered Claude and Codex accounts.
 The table includes accounts without a login.
 `~/.claude` is the shared config home and has no account row.
@@ -465,6 +512,7 @@ In this terminal:
 ```sh
 agents move <session-id-or-exact-name> <claudeN> [--dry-run] [--why "<text>"]
 agents move units|showrunners|producers <claudeN> [--dry-run] [--why "<text>"]
+agents move <Claude-role> <Claude-role> [--dry-run] [--why "<text>"]
 agents stop-move <units|showrunners|producers>
 ```
 
@@ -485,6 +533,23 @@ A group move selects its account for future launches, then moves each live membe
 The `producers` move also resumes eligible stopped Claude producers.
 An empty group still selects its account.
 Missing showrunner registrations are named with their repair command.
+
+Use `agents move units showrunners` to swap the accounts of two Claude roles.
+The same command also accepts `producers` as either role.
+Both accounts must pass the normal group move checks.
+The command saves both selections before it moves any member.
+The roles move in parallel.
+The swap releases any role locks it holds before it waits for a quota check.
+Each role releases its lock when its part of the swap ends.
+Use `agents stop-move ROLE` to stop either role as soon as the host saves the swap.
+The other role can continue if its own selection and move batch remain current.
+It prints the source and target account for each completed role.
+If the command hands a member move to a background process, it reports the move as active.
+If a member move fails or the member list is incomplete, both selections stay in place.
+Repeat the command on the same machine while both selections are current to retry unfinished members.
+Wait for any active move to finish before you retry.
+After both roles finish, the next swap starts a new move.
+If the host reply is lost, the command checks both selections before it reports the result.
 
 The Accounts page shows a Moves card while a move runs.
 Use **Close** on the card to hide it. The move continues.

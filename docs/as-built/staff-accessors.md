@@ -428,7 +428,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/checkpoint_gate.py` | read | snapshot |
 | `scripts/production/merge_checkpoint.py` | read | snapshot |
 | `scripts/production/merge_checkpoint_test_support.py` | write | native_id, update_current_session |
-| `scripts/production/merge_records.py` | read | runtime_id(proved=True) names the pushing session for the pre-push change add |
 | `scripts/production/bump_gate.py` | read | read_production.owner.id |
 | `scripts/production/ci_points.py` | read | Production.owner.id |
 | `scripts/production/fast_track.py` | read | copies.source_owner |
@@ -452,6 +451,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/record_store.py` | read | none (StaffId type for the record owner folder) |
 | `scripts/production/rename_test_support.py` | write | find, native_id, operation, set_worktree, update_current_session |
 | `scripts/production/rename_unit_test_support.py` | read | snapshot |
+| `scripts/production/repair_l2633_requesters.py` | read | `snapshot`, `caller_identity`, and `by_current_session` verify the caller. `resolve_member_reference` and `page_name` identify and name the requesters. |
 | `scripts/agents/producer_lifecycle.py` | read | initial_snapshot, slot_operation, validate_name; StaffRow, StaffSnapshot, LiveDoc and PresentWorktree types; add-producer checks the name and the free row before first start |
 | `scripts/production/session_labels.py` | read | snapshot |
 | `scripts/production/session_pane.py` | read | authority_snapshot, resolve_owner, resolve_native_owner, require_current_owner |
@@ -489,6 +489,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/worker_admission.py` | write | by_current_session, ensure_worker with the design claim, native_id, runtime_id, resolve_native_owner, snapshot, update_current_session |
 | `scripts/production/worker_capacity.py` | read | snapshot, local_snapshot, WorkerName.parse, CodexBackend; staff writes go through restart.stop_row and worker_panes.close |
 | `scripts/review_links/accounts_page.py` | read | local_snapshot, by_id, native_id and row_activity show the retry button only for a free failed move member |
+| `scripts/review_links/alerts_page.py` | write | `snapshot` supplies receiver names and eligible staff. `move_duty` saves the selected holder. |
 | `scripts/production/worker_compaction_fixture.py` | read | snapshot; StaffId, StaffRow, StaffSnapshot and WorkerName types |
 | `scripts/review_links/branch_page.py` | read | snapshot, worktree_machine, by_id, by_current_session, caller_identity; session_staff.RowResolver reads branches and production docs |
 | `scripts/review_links/answer_sources.py` | read | snapshot and StaffSnapshot identify the owners of Review and List records. |

@@ -82,8 +82,20 @@ The newest saved reading must be at most 15 minutes old.
 The weekly balance used for the forecast must come from the current weekly window.
 An in-use Claude account qualifies when its remaining weekly quota is at or below the threshold and the forecast falls before its weekly reset.
 The quota check sends at most one expiry push per account per weekly period.
-Both pushes use the same scheduled move coverage rule.
+Both pushes stay silent when each Claude group on the account has a queued move to a target with capacity.
+The capacity check applies to moves set at 0% and uses only target evidence.
+The check includes producers, showrunners, and units.
+The low quota push requires units or showrunners on the account.
+The low quota check reads the current role selections after it runs due moves.
+It excludes roles that now select a different account.
 Role history removes consumed entries from coverage.
+Both pushes stay silent when the move queue is unreadable.
+The check reports unavailable role history and leaves recovery to the move runner.
+It uses the target's login end time and quota from the usage store.
+A target with an expired login or an applicable unresolved refusal does not cover the move.
+A passed target reset counts as a full window.
+The check starts no live quota read and changes no move.
+When a target cannot accept the role, the push names the target and gives the reason.
 The phone push title names the account, its roles, and the estimated time, for example `claude1 (units) runs out Mon 18:59`.
 The roles use the Accounts page names and order.
 The title shows the time alone for today and the weekday and time for later days.
@@ -260,10 +272,8 @@ Claude groups can share an account.
 Codex producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
-Until the 6b publication, `[producer_defaults] model` selects the producer default.
-After publication, `[roles] producer.model` selects the producer default.
-When an account move starts a Claude session, it uses the role window from `[compact_windows]` until publication.
-After publication, it uses the role's `.compact_window` setting in `[roles]`.
+The `producer` key in `[roles]` selects the producer default.
+When an account move starts a Claude session, it uses the role window from `[compact_windows]`.
 The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
 The pencil opens the max context editor.
@@ -327,10 +337,8 @@ Recorded provider refusals block a destination until the refusal resolves.
 A refusal for one model family blocks only work of that family.
 When the family is not known, any unresolved family refusal blocks the destination.
 `group_family()` reads a group's family from the staff model setting in `config/models.conf`.
-Until the 6b publication, it reads `[producer_defaults] model` for producers.
-It reads `[production.claude] director` for units and `[production.claude] showrunner` for showrunners.
-After publication, it reads `producer.model`, `unit.model`, and `showrunner.model` in `[roles]`.
-A named model row in `[roles]` uses `role.instance.model`.
+It reads `producer`, `unit`, and `showrunner` in `[roles]`.
+A named model row in `[roles]` uses `role.instance`.
 An unreadable setting gives an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
 This rule also applies to a group that launches Fable and other models.
@@ -350,6 +358,29 @@ The caller discards peer stderr and rejects an empty version.
 Each machine gets one summary line; success requires both updates and version reads.
 
 The [launch environment](nix-shell-launch.md) describes shared Nix setup and account environment preparation.
+
+### Swap Claude roles
+
+`agents move ROLE ROLE` swaps the selected accounts of two distinct Claude roles.
+The command accepts `units`, `showrunners`, and `producers`.
+Natedev acquires each role's move lock in name order.
+The swap uses the same quota check wait as a single move.
+The Mac uses one held command for each role on natedev.
+The authority registers both move batches when it saves the swap.
+The command applies the normal group move checks to both destinations before it writes either selection.
+The authority saves both history entries in an intent before it replaces `groups.json` in one write.
+The next role map writer appends any missing entries for the published swap before it changes a selection.
+Each member move uses its role's saved selection ID and target.
+The batches run in parallel.
+Each role releases its lock when its part of the swap ends.
+When the caller belongs to a role in the swap, the command starts the other batch in the background first.
+
+The initiating machine saves the unfinished members before it starts each role move.
+The command uses a saved swap only while both selection IDs remain current.
+A role keeps its saved retry list if the staff record or Claude session registry is unreadable.
+A retry uses the saved targets and skips members that completed.
+The command removes its retry record after both roles finish.
+If a background batch finishes later, the next swap removes the settled record before it starts a new swap.
 
 ## Moves, refusals, and workers
 
@@ -823,7 +854,8 @@ A Codex footer shows the model ID or its display name. The Codex models cache of
 If the footer is unavailable, the reader checks complete transcript records from the end of the file.
 For Claude, the reader uses the model and effort from the latest complete assistant turn from the current launch.
 For Codex, a later record with a missing value keeps the last confirmed pair if its other values agree.
-If launch arguments supply the only model and effort, the table shows the pair with the label `launch settings`.
+The reader uses a worker's launch arguments when neither the footer nor the transcript supplies the pair.
+The Models table counts the pair in the same row regardless of its source (List 2408).
 The reader verifies the conversation before it uses either source.
 Each status read that includes models reads each footer again.
 A `/model` or `/effort` change shows at the next read with a readable footer.
@@ -833,6 +865,7 @@ One screen read takes 1 ms to 4 ms on natedev. 72 sessions take 0.1 s to 0.3 s.
 A session gives `unknown` when the available evidence lacks a full model ID or a known effort.
 A paused or exited session has no live screen and gives `unknown`.
 The Models table uses local role counts, model counts, and session names.
+The peer count reader validates each stored document job entry before it merges entries with the same model and effort.
 The Models table puts the remainder of each role count in the `unknown` row.
 Hover over a positive count or focus it to see the session names in order.
 The tooltip uses the staff name or the Claude registry name.
@@ -1335,10 +1368,49 @@ The card and dialog read the same move progress records during each refresh.
 The Moves icon shows an accent dot and the title `Moves: N running` while moves run.
 Each running row's result cell shows **Show** and a compact progress bar.
 While a move waits for the quota check, the card and row show the same wait message.
+For a role swap, the wait record closes when the quota wait ends.
 **Close** hides the card in the open page. **Show** opens the card for that move again.
 The page keeps the card closed across refreshes.
 When the move ends, the dialog replaces progress with the result and enables **Clear**.
 The card expires after `accounts_moves_shown_after_end_minutes`, which defaults to 10 minutes.
+
+### Profile pilot
+
+The pilot view at `?view=move-form` uses the same dialog for profile changes and account moves.
+The Role profiles card lists the configured role defaults and test members.
+The Accounts table and the matching Role profiles line open the same pilot form after the pilot data loads.
+Next opens the existing account form immediately for groups outside the pilot.
+Each test member has its own Move control.
+The listener enables role default changes when `ACCOUNTS_PROFILE_PILOT_REGISTRY` names its active registry.
+The installed registry cannot serve as the pilot registry.
+A role change applies the new default to test members that inherit it.
+A member change saves a named row in `config/models.conf` through the registry resolver.
+Remove deletes the named row and uses the inherited profile.
+Named designer and reviewer changes supply the profile for the next job.
+
+The family, model, and effort identify the destination profile.
+The Accounts picker lists account capacity for the chosen model and selects the destination.
+An editable role default can list account capacity when the test roster is empty.
+The list includes the picker's fallback when it selects one without fresh readings.
+Fable rows show the percent left in the Fable weekly window.
+The profile preview binds the member IDs, registry revision and destination.
+Accounts saves the original request and result in `profile-move-requests` beside the move journal.
+The publication record lets another listener recover the original request.
+The setting `profile_publication.peer_timeout_seconds` limits that read to 5 seconds by default.
+Move results show pending status until the controller can prove the destination or save a terminal result.
+
+When a Claude group profile stays the same, Save sends the existing account move request.
+Save can move now, schedule a move at a percent or reset, or clear the first scheduled move.
+The form lists the group's test members in the current family.
+A Codex pilot group uses Now and sends the scoped account request.
+The queue schedules moves to Codex accounts only for the aggregate workers group.
+A family, model, or effort change shows only Now and sends a profile move request.
+Restoring the original profile restores the previous account and timing choices.
+Member moves and worker role moves keep their exact scope and use Now.
+For a scoped account move, the controller selects test members in the destination family, including members with profile overrides.
+The preview shows the destination account and the profile each member keeps.
+The form checks for account changes in the preview. Save uses the same preview.
+The aggregate workers line uses the existing account controls.
 
 ## Token end dates
 

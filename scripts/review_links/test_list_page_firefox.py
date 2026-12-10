@@ -2115,6 +2115,12 @@ document.addEventListener('DOMContentLoaded',async()=>{
             closed_rows = list_page.render_closed_rows(self.root / "reviews")
         # The closed case reads no Closed rows, so its link shows the closed notice.
         closed_read_fails = [False]
+        listing = listing.replace(b'<head>', b'''<head><script>
+window.startedHighlights=new WeakSet();
+document.addEventListener('animationstart',event=>{
+ if(event.animationName==='record-highlight') window.startedHighlights.add(event.target);
+},true);
+</script>''', 1)
         listing = listing.replace(b'data-page-facts ', b'data-page-facts data-read-error="Test read failed" ', 1)
         listing = listing.replace(b'</body>', b'''<script>
 addEventListener('message',event=>{
@@ -2250,7 +2256,7 @@ frame.addEventListener('load',async()=>{
    check(selected('show')===(fallback ? 'all' : 'working'),'the view after the click is '+selected('show'));
    check(!target.hidden && expanded(target),'the target is visible and open');
    check(inView(title),'the target row is outside the viewport at '+title.getBoundingClientRect().top);
-   check(title.getAnimations().some(animation=>animation.playState==='running'),'the target row has a short highlight');
+   check(win.startedHighlights.has(title),'the target row has a short highlight');
    if(scenario==='banner'){
     const frozen=banner.closest('.page-top'), box=frozen.getBoundingClientRect();
     const top=target.getBoundingClientRect().top;

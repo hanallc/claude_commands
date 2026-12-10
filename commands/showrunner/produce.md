@@ -574,6 +574,7 @@ Routing arrivals and ordering that queue are the showrunner's calls.
 <MergeCheckpoint>
 Input: the unit, phase, hash, shots, and `review trial:` line from its notice.
 Read the phase start time from the unit's `phase_started` record in `progress_history`.
+Read the gate result from buildlog `gate_runs` by the hash, not from a log path.
 
 The showrunner first judges the following points. A held judgment returns the
 notice to the unit director before any merge command runs:

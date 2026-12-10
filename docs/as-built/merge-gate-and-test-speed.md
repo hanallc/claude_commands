@@ -557,8 +557,8 @@ During an account move, Claude's shell cleanup sends SIGTERM to the background p
 A detached gate runs in a separate process session and continues after the move.
 The supervisor uses the caller's staff ID to send the result message to the current session.
 The log is beside the run record in `<run folder>/detached_runs/`.
-The next start in that folder deletes each delivered run's record and log.
-When the result arrives, copy the log to keep it as evidence.
+Pass close and the next start in that folder delete each delivered run's record and log.
+The gate result stays in buildlog `gate_runs`: the commit, tree, status, selection and module count.
 
 A Claude session uses this form: a unit director, a showrunner or a worker.
 Set `RUN_FOLDER` to the unit director's `SESSION_DIR` or the showrunner's `STATE_DIR`.
@@ -1327,6 +1327,9 @@ A filing failure holds the undecided checkpoints before publication.
 The group records a return separately from a delivery.
 
 Resend the same batch to resume its saved group.
+After each group gate or publication attempt, the runner loads the installed code and resumes the saved group.
+The runner reuses the saved gate result unless the base or gate policy changed.
+It retains the merge lock across this reload.
 A resumed publication checks origin before it retries a push.
 An accepted push resumes at promotion or completion.
 A search limit resumes from the saved position when main and the base are the same.

@@ -4406,7 +4406,11 @@ process.stdout.write(JSON.stringify({
         baseline = reservation_reading()
         now = baseline.explanation.now
         build = queue_view.MacBuild(710001, "/Users/nate/mac-clone", now - 120)
-        for read_at, error in ((now - 90, ""), (now - 30, "Mac unreachable"), (0, "Mac reading missing")):
+        for read_at, error, status in (
+            (now - 90, "", "Mac reading is old · age 2m"),
+            (now - 30, "Mac unreachable", "Mac reading is old · age 30s"),
+            (0, "Mac reading missing", "Mac not read yet"),
+        ):
             with self.subTest(read_at=read_at, error=error):
                 native = queue_view.MacBuildReading(read_at, (build,), error)
                 with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(baseline)),
@@ -4414,7 +4418,7 @@ process.stdout.write(JSON.stringify({
                     page = memory_feed.reading()
                 self.assertFalse(any(row["pid"] == 710001 for row in page["walk"]))
                 payload = memory_feed.page_json(page)
-                self.assertIn("Mac reading is old", payload)
+                self.assertIn(json.dumps(status), payload)
                 if error:
                     self.assertNotIn(error, payload)
                 self.assertEqual(sum(row.get("kind") == "mac-unavailable" for row in page["walk"]), 1)
@@ -4565,8 +4569,7 @@ process.stdout.write(JSON.stringify({
         self.assertEqual(response.status, 200)
         self.assertNotIn(response.getheader("X-Frame-Options", "").upper(), ("DENY",))
         self.assertNotIn("frame-ancestors 'none'", response.getheader("Content-Security-Policy", "").lower())
-        page = response.read().decode()
-        self.assertEqual(page, self.expected_page())
+        self.assertEqual(response.read(), page_frame.complete_detail(self.expected_page().encode()))
 
     def test_start_publishes_the_page_before_the_first_queue_reading(self) -> None:
         def view(_folder: Path) -> queue_snapshot.PublishedView:
@@ -9714,6 +9717,15 @@ const refresh = createPageRefresh(tick);
 
 
 class PageTextTests(unittest.TestCase):
+    def test_the_builds_page_shows_a_list_item_only_in_the_studio_item_overlay(self) -> None:
+        """dwight 12-10 (List 2626): one item overlay, the Studio's own; the Builds page holds no copy of it."""
+        document = memory_feed.page_document(0)
+        self.assertEqual(document.count(page_frame.STUDIO_CARD_HOST), 1)
+        own = document.replace(page_frame.STUDIO_CARD_HOST, "")
+        for overlay_part in ("data-list-review-dialog", "data-list-linked-overlay", "list-review-heading",
+                             "showListCard", "data-list-card-only"):
+            self.assertNotIn(overlay_part, own)
+
     def test_the_builds_template_has_no_local_item_overlay(self) -> None:
         template = PAGE_SOURCE.read_text(encoding="utf-8")
         overlay = r"review-bug-dialog|studio-card-host|studio-item-dialog|(?:builds-)?item-(?:overlay|modal|dialog)"
@@ -10540,10 +10552,11 @@ def write_browser_fixture(folder: Path) -> None:
               mock.patch.object(copies, "held_remote_mirrors", return_value=()),
               mock.patch.object(unit_labels, "unit_labels_for", return_value={"claim-owner": unit_labels.UnitLabels("worker", "hana", "trunk")})):
             pages["mac_three"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
-        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(base)),
-              mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(
-                  base.explanation.now - 540, mac_builds, "awk: private raw error"))):
-            pages["mac_failed"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
+        for name, read_at in (("mac_failed", base.explanation.now - 540), ("mac_not_read", 0)):
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(base)),
+                  mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(
+                      read_at, mac_builds, "awk: private raw error"))):
+                pages[name] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
         call_id = "v20261115T234230-2719419-21122"
         index_file = index.index_path()
         index_file.parent.mkdir(exist_ok=True)

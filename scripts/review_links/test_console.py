@@ -56,6 +56,17 @@ class ConsoleMarkup(HTMLParser):
             self.sources.extend(value for key in ("src", "href") if (value := values.get(key)))
 
 
+class AccountsMoveRequestTests(unittest.TestCase):
+    def test_profile_requests_reject_account_timing_fields(self) -> None:
+        request = {"action": "preview", "scope": {"role": "unit"}, "request_id": "a" * 32,
+                   "target": {"profile": "codex:sol:high", "account": "codex1"}}
+        self.assertIs(type(console.accounts_move_request(request)), console.AccountsMoveRequest)
+        for fields in ({"reset": "2026-12-10T00:00:00+00:00"},
+                       {"percent": "7", "measure": "fable"}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                _ = console.accounts_move_request({**request, **fields})
+
+
 class ConsoleTests(unittest.TestCase):
     root: Path = Path()
     configuration: Path = Path()

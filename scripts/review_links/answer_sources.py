@@ -2075,11 +2075,12 @@ def move_question_wait(root: Path, item: review_items.ReviewItem, members: staff
                 elif current.key not in previous.reviews or previous.state is the_list.ItemState.CLOSED:
                     return investigation.NoListDestination.ABSENT
             report = the_list.ListReport(the_list.ReportKind.QUESTION, current.key, record.item["text"])
+            requester = record.asker if origin.kind is the_list.QuestionItemKind.TO_NATE else the_list.RequestedBy.NATE
             destination = the_list.file_report(
                 keeper, report,
                 ' '.join(current.title.split()), owner=current.owner or the_list.UnassignedOwner.NOT_RECORDED,
                 producer=route.producer, unit=route.unit, source='moved from Review',
-                state=the_list.ItemState.WORKING, reservation=target)
+                state=the_list.ItemState.WORKING, reservation=target, requested_by=requester)
             the_list.verify_report_destination(destination, report)
             update_registration.record_review_log(record, f'moved to List item {destination.number}')
             return destination

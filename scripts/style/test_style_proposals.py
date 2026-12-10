@@ -22,7 +22,7 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from threading import Event
 from typing import cast, final, override
@@ -32,7 +32,7 @@ from unittest import mock
 from scripts.prioritize import renumber as ranking
 from scripts.style import rules
 from scripts.style import coverage_report
-from scripts.style import style_ledger
+from scripts.style import style_ledger, style_next_adapter
 from scripts.style import style_proposals
 from scripts.style import unit_plans
 from scripts.style import add_style, style_config
@@ -2423,6 +2423,52 @@ class StyleProposalsTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 style_proposals.rank_proposals(ledger, self.proposals)
             self.assertEqual(issue.read_bytes(), expected)
+
+    def test_publication_refresh_restores_issue_bytes_with_batched_reads(self) -> None:
+        bases = self.proposals.parent / "home-base"
+        bases.mkdir(parents=True)
+        self.ranked_issue("alpha ranked", "2 - Find Collaborators", project="alpha")
+        self.ranked_issue("beta ranked", "1 - Ship Hana", project="beta")
+        with self.ledger() as ledger:
+            for crate in ("alpha", "beta"):
+                _ = (bases / f"issues - {crate}.base").write_text(f'project.contains(link("{crate}"))\n')
+                for line in (1, 2):
+                    _ = self.hold(ledger, crate=crate, line=line)
+            alpha, beta = self.file(ledger)
+            now = datetime(2026, 12, 8)
+            today = now.date()
+            expected = {path: proposal_issue.set_fields(path.read_text(), {"date_modified": f"[[{today}]]"}, path)[0].encode()
+                        for path in (alpha, beta)}
+            self.assertIn(b"Proposed ranking: goal 2 - Find Collaborators", expected[alpha])
+            self.assertIn(b"Proposed ranking: goal 1 - Ship Hana", expected[beta])
+
+            effects: list[dict[str, object]] = []
+            for path, original in expected.items():
+                stale = original.replace(b"Findings: 2; files: 1", b"Findings: 0; files: 0")
+                self.assertNotEqual(stale, original)
+                _ = path.write_bytes(stale)
+                effects.append({"kind": "refresh", "issue": str(path), "parent": "parent"})
+
+            context = style_next_adapter.EffectContext(ledger, self.repo)
+            queries: list[str] = []
+            connection = ledger._connection  # pyright: ignore[reportPrivateUsage]
+            connection.set_trace_callback(queries.append)
+            try:
+                with (mock.patch.object(style_proposals, "datetime", mock.Mock(now=mock.Mock(return_value=now))),
+                      mock.patch.object(style_proposals, "proposal_store_issues",
+                                        wraps=proposal_issue.proposal_store_issues) as headers,
+                      ledger.selection_write()):
+                    style_next_adapter.apply_effects(context, effects)
+                self.assertEqual(headers.call_count, 1)
+            finally:
+                connection.set_trace_callback(None)
+
+            finding_reads = [query for query in queries if query.startswith("SELECT ") and "FROM held_findings" in query]
+            self.assertEqual(len(finding_reads), len(effects))
+            for query, path in zip(finding_reads, expected):
+                self.assertIn("FROM held_findings h LEFT JOIN", query)
+                self.assertIn(f"WHERE h.proposal='{path}' ORDER BY h.created_at,h.finding_id", query)
+            self.assertEqual({path: path.read_bytes() for path in expected}, expected)
 
     def test_rule_urls_use_both_github_remotes_and_cache_each_root(self) -> None:
         _ = self.git("update-ref", "refs/remotes/origin/release", self.tip)

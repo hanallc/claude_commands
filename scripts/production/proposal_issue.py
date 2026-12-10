@@ -446,7 +446,8 @@ def _numbering_input(path: Path, source: Path) -> tuple[Issue, str, str]:
 def _review_numbering_body(path: Path, body: str) -> None:
     title = path.stem
     key = console_text.key_for_identity("proposal", str(path))
-    console_text.require(f"## {title}\n\n{body}", "proposal", identity=key, title=title, refusal=Refusal)
+    console_text.require(f"## {title}\n\n{body}", "proposal", identity=key, title=title, refusal=Refusal,
+                         keep_title=True)
 
 
 def _numbered_proposal(issue: Issue, text: str, identity: str, today: date, *,
