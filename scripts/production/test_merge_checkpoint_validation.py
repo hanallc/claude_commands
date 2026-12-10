@@ -71,6 +71,19 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertIn("beta", result.process.stdout)
         self.assertIn("shared.txt", result.process.stdout)
     def test_changed_example_gets_its_own_verify_call(self) -> None:
+        self.executable(self.bin / "cargo", '''#!/usr/bin/env python3
+import json
+from pathlib import Path
+import sys
+
+if sys.argv[1:] != ["metadata", "--no-deps", "--format-version", "1"]:
+    sys.exit(99)
+folder = Path.cwd()
+print(json.dumps({"packages": [{
+    "manifest_path": str(folder / "Cargo.toml"),
+    "targets": [{"name": "demo", "kind": ["example"], "src_path": str(folder / "examples/demo.rs")}],
+}]}))
+''')
         self.write(self.unit, "crates/alpha/Cargo.toml", '[package]\nname = "alpha"\nversion = "0.1.0"\n')
         self.write(self.unit, "crates/alpha/examples/demo.rs", "fn main() {}\n")
         _ = self.git("add", "crates/alpha", cwd=self.unit)
@@ -223,11 +236,12 @@ with (state / "validation-locks").open("a") as output:
             assert isinstance(member.parent, staff.ReportsTo)
             production = member.parent.id
         self.assertRegex(review.read_text(encoding="utf-8").splitlines()[-1],
-                         rf"^\| C8 \| The grid fades gently \| \d{{4}}-\d\d-\d\d \d\d:\d\d · {merged} \| not yet \| Run `hana` in a natedev terminal\. You see: The grid lines fade out farther away \| {production} \| {producer} \| 012345abcdef \|  \|$")
+                         rf"^\| C8 \| The grid fades gently \| \d{{4}}-\d\d-\d\d \d\d:\d\d · {merged} \| not yet \| Run `hana` in a natedev terminal\. You see: The grid lines fade out farther away \| {production} \| {producer} \| 012345abcdef \| L1 \|$")
         self.assertIn("change review: ok — 1 row(s) added", result.process.stdout)
         self.assertNotIn("change review: drift", result.process.stdout)
         self.assertEqual(self.git("status", "--porcelain"), "")
     def test_a_production_without_a_list_writes_no_rows(self) -> None:
+        self.production_doc(with_change_review=False)
         for message in ("checkpoint(alpha): grid fades\n\nChange-Review: none — the merge script",
                         "Show waiting and starting session states\n\n"
                         + "Change-Review: Sessions show waiting | Read the session list | The state reads waiting | image 012345abcdef"):
@@ -264,7 +278,7 @@ with (state / "validation-locks").open("a") as output:
         subject = f"Merge alpha phase 2 ({sha[:7]}) into production"
         self.assertEqual(self.git("log", "-1", "--format=%B"),
                          subject + "\n\nDelivers one reusable checkpoint command.\n\n"
-                         + "Co-authored-by: Test <test@example.invalid>")
+                         + "Co-authored-by: Test <test@example.invalid>\n\nChange-Review-Item: L1")
     def test_missing_or_empty_delivers_is_refused_before_merge(self) -> None:
         sha = self.checkpoint()
         for delivers in (None, ""):
@@ -335,7 +349,8 @@ with (state / "refreshed-test-locks").open("a") as output:
             completion.unlink()
             refused = self.run_checkpoint(checkpoint)
             self.assertEqual(refused.process.returncode, 1, refused.process.stdout + refused.process.stderr)
-            self.assertIn("red: failed — Expected ']' at the end of a table declaration", refused.process.stdout)
+            self.assertRegex(refused.process.stdout, r"red: failed — [^\n]+/crates/main-proof/Cargo\.toml: "
+                                                     + r"Expected '\]' at the end of a table declaration")
             self.assertEqual(self.git("rev-parse", "HEAD"), before_refresh)
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), before_refresh)
             self.assertEqual(self.git("status", "--porcelain"), "")
