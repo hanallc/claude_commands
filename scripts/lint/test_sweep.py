@@ -647,7 +647,7 @@ class AllMachineSweepTests(unittest.TestCase):
         local.assert_called_once()
         allowed.assert_called_once_with(sweep.NIGHTLY_SWEEP_ALERT)
         self.assertEqual(output.getvalue().strip(), detail)
-        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly"),
+        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly", urgent=False),
                                        input=detail, check=True, capture_output=True, text=True, timeout=5)
         command.assert_called_once()
         assert command.call_args is not None
@@ -682,7 +682,7 @@ class AllMachineSweepTests(unittest.TestCase):
         detail = output.getvalue().strip()
         self.assertTrue(detail.startswith("Nightly build folder sweep on Mac failed:"))
         self.assertTrue(detail.endswith("Mac queue queue refused"))
-        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly"),
+        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly", urgent=False),
                                        input=detail, check=True, capture_output=True, text=True, timeout=5)
 
     def test_large_mac_failure_report_goes_to_the_sender_on_stdin(self) -> None:
@@ -697,7 +697,7 @@ class AllMachineSweepTests(unittest.TestCase):
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
         self.assertEqual(start.call_count, 2)
-        self.assertEqual(start.call_args_list[1].args[0], session_send.send_argv("--to", "builds", "--from", "nightly"))
+        self.assertEqual(start.call_args_list[1].args[0], session_send.send_argv("--to", "builds", "--from", "nightly", urgent=False))
         detail = output.getvalue().strip()
         self.assertTrue(detail.endswith(queue_output.strip()))
         cast(mock.Mock, sender.communicate).assert_called_once_with(detail, timeout=5)
