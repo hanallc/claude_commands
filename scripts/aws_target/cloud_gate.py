@@ -67,6 +67,10 @@ from scripts.production import gate
 from scripts.style.git_process import parse_tree_listing
 from scripts.test_times import gate_record
 
+from scripts.aws_target.controller_lock import ledger_writer
+
+LEDGER_WRITER_PROTOCOL = 3
+
 
 @dataclass(frozen=True)
 class CloudDeclined:
@@ -536,7 +540,7 @@ def write_launch_row(directory: Path, row: dict[str, object], *, gate_job: StepJ
     journal = 'cpu-gate-trial-launches.jsonl' if row.get('mode') == CPU_TRIAL_MODE else 'cloud-gate-launches.jsonl'
     path = directory / journal
     directory.mkdir(parents=True, exist_ok=True)
-    with exclusive(directory / ledger.LAUNCH_JOURNAL_LOCK):
+    with ledger_writer(directory), exclusive(directory / ledger.LAUNCH_JOURNAL_LOCK):
         if row.get('result') == run_cost.SPOT_INTERRUPTED_RESULT:
             result = run_cost.SPOT_INTERRUPTED_RESULT.encode()
             for event in store.streamed_rows(path, lambda line: result in line):
@@ -2192,11 +2196,12 @@ class GateWorker:
         self.api = timing.timed_api(api)
         self.apis = {region: timing.timed_api(regional) for region, regional in apis.items()}
         try:
-            outcome = self._execute(folder, request, deployment)
-            if outcome_path is not None:
-                # The caller reads these samples when it records a fallback.
-                save(outcome_path, {**outcome, **timing.cost_ledger_fields()})
-            return outcome
+            with ledger_writer(self.book.directory):
+                outcome = self._execute(folder, request, deployment)
+                if outcome_path is not None:
+                    # The caller reads these samples when it records a fallback.
+                    save(outcome_path, {**outcome, **timing.cost_ledger_fields()})
+                return outcome
         finally:
             self.api, self.apis = api, apis
             self._cli_timing = _NoGateCliTiming()
@@ -3837,12 +3842,13 @@ def main() -> int:
                           launch_cleanup=SERVICE_CLEANUP)
 
     if reconcile:
-        gate_worker().reconcile()
+        with ledger_writer(directory):
+            gate_worker().reconcile()
         return 0
     cleanup = cast(Path | None, args.cleanup)
     cleanup_submission = cast(bool, args.cleanup_submission)
     folder = cleanup if cleanup is not None else cast(Path, args.worker)
-    with control_lock(folder):
+    with ledger_writer(directory), control_lock(folder):
         if (cleanup is None or cleanup_submission) and not process_stop.start_gate_controller():
             return 1
         if cleanup is not None:

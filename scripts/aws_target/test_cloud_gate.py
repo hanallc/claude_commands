@@ -503,6 +503,39 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertIsInstance(booked.state, ledger.GateAbsent)
         self.assertEqual(gate_dispatch.GateDispatchJournal(binding.journal).read().state, 'no launch')
 
+    def test_dispatch_closes_an_unsent_compact_booking_and_keeps_a_prepared_token(self) -> None:
+        now = int(self.now)
+        folder = self.root / 'compact'
+        self.book.stage_gate_start(folder, self.settings, now)
+        book = ledger.CostLedger(folder)
+        assigned, _ = self.write_scaler_binding(aws_gate_assignment().assignment)
+        for token in ('', 'prepared-token'):
+            with self.subTest(token=token):
+                attempt = self.root / (token or 'unsent')
+                attempt.mkdir()
+                cloud_gate.save(attempt / 'request.json', {**self.request, 'attempt': attempt.name})
+                binding = replace(assigned, directory=folder, journal=attempt / 'dispatch.json')
+                journal = gate_dispatch.GateDispatchJournal(binding.journal)
+                holder = placement.ClaimHolderIdentity('fixture', 1, 'start')
+                journal.begin(binding, holder)
+                journal.register(binding.claim, holder, attempt)
+                booking = ledger.gate_booking(cloud_gate.settings(), attempt.name, now, now + 1200)
+                self.assertIsInstance(book.reserve_gate(self.settings, booking), ledger.GateReserved)
+                if token:
+                    with book.gate_launch_transaction(attempt.name, 'us-east-2', self.settings, client_token=token):
+                        pass
+                with mock.patch.object(time, 'time', return_value=self.now):
+                    result = journal.settle(binding.claim, holder)
+                saved = book.read_gate_booking(attempt.name)
+                assert saved is not None
+                if token:
+                    self.assertIsInstance(result, placement.DispatchPathPending)
+                    self.assertIsInstance(saved.state, ledger.GateLaunchPending)
+                    self.assertEqual(saved.client_token, token)
+                else:
+                    self.assertEqual(result, 'no launch')
+                    self.assertEqual(saved.state, ledger.GateAbsent(now))
+
     def test_scaler_permission_refusal_does_not_launch_and_closes_the_booking(self) -> None:
         assignment = aws_gate_assignment().assignment
         binding, sidecar = self.write_scaler_binding(assignment)
