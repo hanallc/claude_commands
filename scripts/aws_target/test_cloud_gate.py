@@ -2676,6 +2676,27 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before launch'})
         self.assertEqual(self.fake.launches, [])
 
+    def test_pack_launch_uses_startup_history_recorded_during_the_upload(self) -> None:
+        self.current_files_fixture()
+        self.configure_gate('result_margin_s=60')
+        self.request['expires'] = int(self.now) + 180
+        cloud_gate.save(self.folder / 'request.json', self.request)
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'put-object' in arguments and 'source/attempt.pack' in arguments:
+                self.advance(30)
+                self.record_gate_startup(30)
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=transport), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        with mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(100, 2.0)):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+
+        self.assertTrue(any('put-object' in call and 'source/attempt.pack' in call for call in self.fake.commands))
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before launch'})
+        self.assertEqual(self.fake.launches, [])
+
     def test_pack_launch_refuses_an_offer_above_the_cap_after_the_wait(self) -> None:
         self.current_files_fixture()
         self.configure_gate('machines=m7a.8xlarge cpu 32')
@@ -7211,7 +7232,7 @@ print('200', end='')
         return fixture
 
     def run_gate_with_slow_history(self, seconds: float, *, red_part: int = 0, missing_history: bool = False,
-                                  current_files: bool = False,
+                                  current_files: bool = False, full_history_seconds: float = 700,
                                   interrupted_boxes: Sequence[int] = (), guest_error: str = '',
                                   guest_error_part: int = 1,
                                   repeat_after_error: Literal['current', 'legacy'] | None = None,
@@ -7308,7 +7329,8 @@ print('200', end='')
                           ) -> gate_record.NoGateTimeLimit | gate_record.GateTimeLimit:
             if missing in modules:
                 return gate_record.NoGateTimeLimit('a fixture module has no history')
-            return gate_record.GateTimeLimit(1400, 2.0)
+            estimate = full_history_seconds if len(modules) == len(paths) else 700
+            return gate_record.GateTimeLimit(2 * estimate, 2.0)
 
         with (mock.patch.object(gate, 'read_time_limit', side_effect=history_limit),
               mock.patch.object(cloud_gate, 'recorded_module_seconds', return_value=medians),
@@ -7380,6 +7402,13 @@ print('200', end='')
     def test_current_files_gate_splits_when_the_slow_estimate_exceeds_the_launch_budget(self) -> None:
         with mock.patch.object(target_config, 'build_targets_state_root', return_value=self.root / 'build-targets'):
             outcome, boxes, _ = self.run_gate_with_slow_history(900, current_files=True)
+        assert isinstance(outcome, cloud_gate.CloudCompleted)
+        self.assertTrue(outcome.run.passed)
+        self.assertEqual([len(box) for box in boxes], [12, 12])
+
+    def test_current_files_gate_splits_when_the_full_pack_deadline_has_passed(self) -> None:
+        with mock.patch.object(target_config, 'build_targets_state_root', return_value=self.root / 'build-targets'):
+            outcome, boxes, _ = self.run_gate_with_slow_history(900, current_files=True, full_history_seconds=1140)
         assert isinstance(outcome, cloud_gate.CloudCompleted)
         self.assertTrue(outcome.run.passed)
         self.assertEqual([len(box) for box in boxes], [12, 12])

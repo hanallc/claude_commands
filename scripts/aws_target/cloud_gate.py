@@ -1799,11 +1799,14 @@ class GateWorker:
         candidates = tuple(variant for variant in variants[next_variant:] if variant in current_variants and pin.admits(variant))
         unauthorized = list(cast(list[str], launch.get('unauthorized_types', [])))
         history_mode = CPU_TRIAL_MODE if self.cpu_trial_type else mode
+        modules = cast(list[str], request.get('modules', []))
+        can_split = len(modules) > 1 and not request.get('deadline_part') and not request.get('retry_launch')
+        part_lifetime_s = values.whole('lifetime_minutes') * 60
 
-        @cache
-        def startup_seconds() -> float | GateStartupUnmeasured:
+        def read_startup_seconds() -> float:
             window = conf.read(self.settings_path).whole('run_cost_days') * 86400
-            return gate_startup_seconds(self.book.directory, self.clock(), window)
+            startup = gate_startup_seconds(self.book.directory, self.clock(), window)
+            return 0.0 if isinstance(startup, GateStartupUnmeasured) else startup
 
         @cache
         def history_budget(vcpus: int) -> tuple[float, float]:
@@ -1819,24 +1822,50 @@ class GateWorker:
             assert isinstance(budget.history_factor, float)
             return budget.seconds, budget.history_factor
 
-        def launch_reserve_seconds() -> float:
-            startup = startup_seconds()
-            startup_s = 0.0 if isinstance(startup, GateStartupUnmeasured) else startup
+        def launch_reserve_seconds(startup_s: float) -> float:
             return self.api.timeout_s + settings().number('result_margin_s') + startup_s
 
+        def read_slow_history(vcpus: int) -> dict[str, float]:
+            return {} if paired or request.get('named_modules') is True else slow_module_seconds(modules, vcpus)
+
+        def estimated_module_times(vcpus: int, history_run_s: float, slow: dict[str, float]) -> dict[str, float]:
+            missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
+            return {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
+
+        def estimate_split(vcpus: int, times: dict[str, float]) -> tuple[GateParts, float]:
+            parts = balance_module_times(times)
+            longest_s = max(module_run_estimate([times[module] for module in part], vcpus) for part in parts)
+            return parts, longest_s
+
         if upload_current_files and not resuming:
-            # Read history before either upload lock. Use the previous admission estimate for the pack wait.
+            # Read history before either upload lock.
             _, history = self._read_placement_history(values, conf.read(self.settings_path), expires)
             eligibility = run_cost.gate_variant_eligibility(candidates, history.run_history.evidence, history_mode,
                                                            max_gate_minutes=values.whole('max_gate_minutes'))
             vcpu_counts = {ledger.gate_vcpus(row.instance_type, values) or CPU_TRIAL_VCPUS.get(row.instance_type, 0)
                            for row in eligibility.variants if row.instance_type not in unauthorized}
-            budgets = (history_budget(vcpus) for vcpus in vcpu_counts)
-            shortest_run_s = min((seconds / factor if factor else 0.0 for seconds, factor in budgets),
-                                 default=float('inf'))
+            shortest_run_s = shortest_split_s = float('inf')
+            for vcpus in vcpu_counts:
+                if self.clock() >= expires:
+                    break
+                seconds, factor = history_budget(vcpus)
+                run_s = seconds / factor if factor else 0.0
+                shortest_run_s = min(shortest_run_s, run_s)
+                if can_split:
+                    times = estimated_module_times(vcpus, run_s, read_slow_history(vcpus))
+                    if times:
+                        _, split_s = estimate_split(vcpus, times)
+                        shortest_split_s = min(shortest_split_s, split_s)
+            startup_before_upload_s = read_startup_seconds() if 0 < shortest_run_s < float('inf') else 0.0
 
             def source_deadline() -> GateLaunchDeadline:
-                latest = expires - launch_reserve_seconds() - shortest_run_s if shortest_run_s else float('inf')
+                if not shortest_run_s:
+                    return GateLaunchDeadline(expires, float('inf'))
+                reserve_s = launch_reserve_seconds(startup_before_upload_s)
+                # Each split request gets a new lifetime. The pack wait still ends at the original expiry.
+                if shortest_split_s <= part_lifetime_s - reserve_s:
+                    return GateLaunchDeadline(expires, float('inf'))
+                latest = expires - reserve_s - shortest_run_s
                 return GateLaunchDeadline(expires, latest)
 
             if not vcpu_counts or self.clock() >= expires or not source_deadline().allows(self.clock()):
@@ -1880,9 +1909,8 @@ class GateWorker:
         }
         fresh_assignment = request.get('placement_claim') is not None
 
-        modules = cast(list[str], request.get('modules', []))
-        can_split = len(modules) > 1 and not request.get('deadline_part') and not request.get('retry_launch')
-        slow_history = cache(partial(slow_module_seconds, modules))
+        startup_seconds = cache(read_startup_seconds)
+        slow_history = cache(read_slow_history)
         fallback_variants: list[tuple[int, bool]] = []
         split: CloudSplitRequired | None = None
 
@@ -1892,9 +1920,8 @@ class GateWorker:
             if use_history_only:
                 return split
             if can_split and times and split is None:
-                parts = balance_module_times(times)
-                part_budget = values.whole('lifetime_minutes') * 60 - reserve_s
-                if all(module_run_estimate([times[module] for module in part], vcpus) <= part_budget for part in parts):
+                parts, split_s = estimate_split(vcpus, times)
+                if split_s <= part_lifetime_s - reserve_s:
                     split = CloudSplitRequired(parts=parts)
             if has_slow_estimate:
                 fallback_variants.append((offset, True))
@@ -1938,16 +1965,14 @@ class GateWorker:
                 print('The slow-box estimate exceeds the launch budget. Use the previous admission check.', flush=True)
                 fallback_logged = True
             seconds, factor = history_budget(vcpus)
-            use_slow_history = not (use_history_only or paired or request.get('named_modules') is True)
-            slow = slow_history(vcpus) if use_slow_history and self.clock() < expires else {}
+            slow = slow_history(vcpus) if not use_history_only and self.clock() < expires else {}
             if self.clock() >= expires:
                 skipped_for_time = True
                 break
             history_run_s = seconds / factor if factor else 0.0
-            missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
-            times = {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
+            times = estimated_module_times(vcpus, history_run_s, slow)
             expected_run_s = module_run_estimate(list(times.values()), vcpus) if slow else history_run_s
-            reserve_s = launch_reserve_seconds() if expected_run_s else 0.0
+            reserve_s = launch_reserve_seconds(startup_seconds()) if expected_run_s else 0.0
             latest_launch = expires - reserve_s - expected_run_s if expected_run_s else float('inf')
             deadline = GateLaunchDeadline(expires, latest_launch)
             if not deadline.allows(self.clock()):
