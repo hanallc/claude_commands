@@ -173,8 +173,11 @@ def studio_question_at(item: ReviewItem, studio_item: str) -> bool:
 
 def list_review_copy(item: ReviewItem) -> ListReviewCopy:
     """Identify the source that supplies this List link."""
-    identity = repr((item.key, review_items.source_path(item)))
-    return ListReviewCopy(hashlib.sha256(identity.encode()).hexdigest()[:20])
+    return list_review_copy_at(item.key, review_items.source_path(item))
+
+
+def list_review_copy_at(key: str, path: Path) -> ListReviewCopy:
+    return ListReviewCopy(hashlib.sha256(repr((key, path)).encode()).hexdigest()[:20])
 
 
 def card_url(key: str, *, studio_question: bool = False,
@@ -384,17 +387,23 @@ def published_list_reviews(records: Mapping[str, ReviewItem], request: ListRevie
 
 
 def select_list_reviews(items: Iterable[ReviewItem], keys: frozenset[ListReviewKey]
-                        ) -> dict[ListReviewKey, ReviewItem]:
-    """Keep the last eligible copy for each requested link."""
+                        ) -> tuple[dict[ListReviewKey, ReviewItem], dict[ListReviewKey, ReviewItem]]:
+    """Keep the last eligible copy and the last open numbered copy."""
     selected: dict[ListReviewKey, ReviewItem] = {}
+    active: dict[ListReviewKey, ReviewItem] = {}
     report_keys = {scope.key for scope in keys if isinstance(scope, ListReportReview)}
     for item in items:
+        opened = item.state is not ReviewState.DONE and item.key.startswith(('question/', 'investigation/'))
         if item.key in keys:
             selected[item.key] = item
+            if opened:
+                active[item.key] = item
         if (item.key in report_keys and isinstance(scope := report_review_source(item), ListReportReview)
                 and scope in keys):
             selected[scope] = item
-    return selected
+            if opened:
+                active[scope] = item
+    return selected, active
 
 
 def resolve_list_reviews(records: Mapping[str, ReviewItem], request: ListReviewKeys | ListReviewLink,
@@ -428,11 +437,12 @@ def resolve_list_review_rows(records: Mapping[str, ReviewItem], requests: Iterab
         return [published for _, published in rows]
     from_disk = [request.all if mode is ListReviewReadMode.READ_ALL_IF_MISSING and keys else keys
                  for (request, _), keys in zip(rows, missing)]
-    disk = select_list_reviews(read(frozenset(map(review_key, wanted))),
-                               frozenset(key for keys in from_disk for key in keys))
+    disk, active = select_list_reviews(read(frozenset(map(review_key, wanted))),
+                                       frozenset(key for keys in from_disk for key in keys))
     return [({} if keys and mode is ListReviewReadMode.READ_ALL_IF_MISSING else published)
-            | {key: disk[key] for key in keys if key in disk}
-            for (_, published), keys in zip(rows, from_disk)]
+            | {key: active.get(key, disk[key]) if key in request.open else disk[key]
+               for key in keys if key in disk}
+            for (request, published), keys in zip(rows, from_disk)]
 
 
 
@@ -606,21 +616,46 @@ class ReviewSnapshot:
         """Read the same source for the dialog and its attachments."""
         def read(keys: frozenset[str]) -> Iterable[ReviewItem]:
             kind, _, value = link.key.partition('/')
-            if kind == 'question':
-                kinds = review_items.QUESTION_TYPES
-            elif kind == 'investigation':
-                kinds = review_items.INVESTIGATION_TYPES
-            elif kind in ('proposal', 'efficiency'):
+            if kind in ('question', 'investigation'):
+                return self.read_numbered_list_copy(link, kind, value)
+            if kind in ('proposal', 'efficiency'):
                 return read_linked_project_records(root, kind, link.key, value, self.members, self.zone,
                                                    ReviewSourceStamps(review_save_bug.file_source_failure))
-            else:
-                return read_linked_change_candidates(root, keys, self.members, zone=self.zone)
-            return review_items.read(root, members=self.members, kinds=kinds, zone=self.zone)
+            return read_linked_change_candidates(root, keys, self.members, zone=self.zone)
 
         item = resolve_list_reviews(self.records, link, read=read, mode=ListReviewReadMode.FILL_MISSING).get(link.key)
         if item is None:
             raise LookupError('This Review copy is no longer available.')
         return self.refresh_list_copy(root, item)
+
+    def read_numbered_list_copy(self, link: ListReviewLink, kind: str, value: str) -> Iterable[ReviewItem]:
+        """Find an unpublished copy in one owner's store."""
+        owner, _, name = value.partition('/')
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', owner) or not name or name != Path(name).name:
+            return ()
+        identity = staff.StaffId(owner)
+        document = None
+        current: tuple[Path, ...] = ()
+        if kind == 'question':
+            document = record_store.local_document(self.members.by_id(identity))
+            if document is not None:
+                folder = update_registration.question_folder(document, update_registration.QuestionStaff.for_record(self.members))
+                if isinstance(folder, update_registration.QuestionFolder):
+                    current = (folder.path,)
+        folders = record_store.known_folders(record_store.RecordKind(kind), identity, current, document=document)
+        for path in record_store.stored_paths(folders):
+            if kind == 'question' and path.name != name:
+                continue
+            if list_review_copy_at(link.key, path) != link.copy:
+                continue
+            exact = review_items.ExactReviewRecord(path, link.key, identity)
+            if kind == 'question':
+                items = review_items.question_items(self.members, (), zone=self.zone, selection=exact)
+            else:
+                items = review_items.investigation_items(self.members, zone=self.zone, selection=exact)
+            return review_items.apply_list_handoffs(
+                [item for item in items if item.key == link.key], self.zone, members=self.members)
+        return ()
 
     def refresh_list_copy(self, root: Path, item: ReviewItem) -> ReviewItem:
         """Keep a retained historical copy until the next publication."""
@@ -1267,8 +1302,21 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
         if before is None or after is None or any(name not in allowed for name, _ in before ^ after):
             raise ValueError('A source outside the List changed in the state folder.')
     publication = ListReviewPublicationInputs.read()
-    if publication.investigation_history.keys - previous.investigation_history.keys:
-        raise ValueError('A new List link needs Investigation history.')
+    history = previous.investigation_history
+    numbered = previous.numbered_reviews
+    new_links = publication.investigation_history.keys - history.keys
+    if new_links:
+        owners = tuple(sorted({staff.StaffId(key.split('/')[1]) for key in new_links}))
+        completed = review_items.investigation_items(
+            snapshot.members, owners=owners, zone=snapshot.zone, sources=sources, states=(ReviewState.DONE,),
+            history=review_items.LinkedInvestigationHistory(new_links))
+        if added := [item for item in completed if item.key in new_links]:
+            current = [item for item in numbered if item.key in new_links and item.state is not ReviewState.DONE]
+            retained = tuple(item for item in numbered if item.key not in new_links)
+            ordered = review_items.ordered(
+                review_items.with_later([*current, *added], sources, zone=snapshot.zone), sources, snapshot.zone)
+            numbered = (*retained, *ordered)
+        history = review_items.LinkedInvestigationHistory(history.keys | new_links)
     rows = previous.keys.read(sources)
     replaced_list_folder = any(path != root and path.name == 'list' and stamp[:3] != snapshot.source_stamps[path][:3]
                                for path, stamp in moved.items())
@@ -1288,7 +1336,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
             updated[key] = fresh
     records = {**snapshot.records, **updated} if updated else snapshot.records
     list_records = publish_list_records(
-        review_root, records, snapshot.members, snapshot.zone, sources, previous.numbered_reviews, publication)
+        review_root, records, snapshot.members, snapshot.zone, sources, numbered, publication)
     if sources.notices:
         raise ValueError('A List handoff source could not be read.')
     # Keep the stamps from before the read. Another write during the read will trigger the next update.
@@ -1297,7 +1345,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
     for path in moved.keys() - sources.entries.keys():
         _ = folders.pop(path, None)
     fresh = replace(snapshot, records=records, source_stamps=stamps, source_checks=replace(snapshot.source_checks, entries=folders),
-                    list_handoffs=replace(previous, rows=rows),
+                    list_handoffs=replace(previous, rows=rows, numbered_reviews=numbered, investigation_history=history),
                     list_detail_records=list_records.details, list_detail_sources=list_records.sources,
                     item_targets=list_records.item_targets)
     if not updated:
@@ -1742,12 +1790,13 @@ class ReviewSnapshotCache:
                 entries = [entry for entry in current.entries if entry['key'] not in (key, previous_key)]
             record_version = repr((item, tuple(assets.get(asset) for asset in asset_keys)))
         version = hashlib.sha256((current.version+record_version).encode()).hexdigest()[:20]
-        # Only a complete read can select the copy that wins the full queue order.
+        list_records = {identity: record for identity, record in current.list_detail_records.items()
+                        if review_key(identity) not in (key, previous_key)}
         fresh = pack_snapshot(replace(current, version=version, members=members, names=names, records=records, assets=assets, entries=entries,
                                       source_stamps={**current.source_stamps, **(stamps or {}), **sources.before_read},
                                       source_checks=current.source_checks.merged(sources.checks()),
                                       unavailable_cards=current.unavailable_cards-{key, previous_key},
-                                      submission_keys=submission_keys, partial=True),
+                                      submission_keys=submission_keys, partial=True, list_detail_records=list_records),
                               index_json(entries), started)
         with self._condition:
             self._snapshot = fresh
@@ -2296,12 +2345,8 @@ class LinkedChangeRecords(review_items.ExactReviewRecord):
 
 def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot, *, zone: ZoneInfo,
                         sources: ReviewSourceStamps | None = None) -> Mapping[str, ReviewItem]:
-    def read(wanted: frozenset[str]) -> Iterator[ReviewItem]:
-        return read_linked_change_candidates(root, wanted, members, zone=zone, sources=sources)
-
-    selected = resolve_list_reviews({}, ListReviewKeys(frozenset(keys), frozenset()),
-                                    read=read, mode=ListReviewReadMode.READ_ALL_IF_MISSING)
-    return {review_key(key): item for key, item in selected.items()}
+    return {item.key: item for item in read_linked_change_candidates(
+        root, frozenset(keys), members, zone=zone, sources=sources)}
 
 
 def read_linked_change_candidates(root: Path, keys: frozenset[str], members: staff.StaffSnapshot, *, zone: ZoneInfo,

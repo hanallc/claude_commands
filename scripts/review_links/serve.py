@@ -2055,7 +2055,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         content = owned_document(page, "review")
                         prepared = snapshot.page_gzip if page is snapshot.page and content is page else b""
                         cache_gzip = True
-            except (OSError, ValueError, change_review.ChangeReviewError) as error:
+            except (OSError, ValueError) as error:
                 print(f"review-links review: {error}", file=sys.stderr)
                 status = 503
                 media = "text/html; charset=utf-8"
@@ -3510,9 +3510,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def studio_card_document(self, query: str) -> None:
         """Read the card or inline question for a Studio item."""
         fields = parse_qs(query, keep_blank_values=True)
-        # List copy links also accept the Studio marker used by older callers.
-        if fields.get("from") == ["studio-question"] and "list-copy" in fields:
-            del fields["from"]
         if (fields.keys() not in ({"body"}, {"body", "item"}, {"body", "item-kind"},
                                  {"body", "list-copy"}, {"body", "list-item"})
                 or any(len(values) != 1 for values in fields.values())
@@ -3700,7 +3697,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def list_review_selection(server: ReviewLinksServer, address: str, key: str) -> review_items.ReviewItem:
         """Resolve a pasted Review key for its List item."""
         keeper, _, identity = address.partition('/')
-        message = 'This Review is no longer linked to the List item.'
+        message = 'This item is not in the current snapshot.'
         if not keeper or not identity:
             raise LookupError(message)
         with server.list_store_access(), server.staff_read_scope():

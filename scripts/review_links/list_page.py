@@ -2881,10 +2881,9 @@ class LinkedReviewCache:
                 if stamps is not None:
                     self.projection = LinkedReviewProjection(root, members, zone, stamps, reviews)
 
-            history_keys = {key for key in keys if key.startswith('question/')}
-            proposals = {key for key in keys if key.startswith('proposal/')}
-            if proposals:
-                history_keys.update(proposals - {item.key for item in reviews})
+            history_keys = {key for key in keys if key.startswith(('question/', 'proposal/'))}
+            if history_keys:
+                history_keys.difference_update(item.key for item in reviews)
             if not history_keys:
                 return reviews
             history = self._history
@@ -2958,13 +2957,10 @@ def _report_review_details(item: the_list.ListItem, reviews: ReviewRecords, *,
     return details + validation_result(report, item.number, review)
 
 
-def list_report_evidence(item: the_list.ListItem, reviews: ReviewDisplay) -> str:
-    report = item.report
-    if not isinstance(report, the_list.ListReport) or not report.evidence_key.startswith('investigation/'):
-        return ''
-    evidence = ('' if reviews is LinkedReviewRead.AFTER_RENDER
-                else review_page.list_report_evidence(report, reviews))
-    return '<aside data-list-report-evidence>' + evidence + '</aside>'
+def report_evidence(item: the_list.ListItem, reviews: ReviewDisplay) -> str:
+    if isinstance(item.report, the_list.ListReport) and reviews is not LinkedReviewRead.AFTER_RENDER:
+        return review_page.list_report_evidence(item.report, reviews)
+    return ''
 
 
 def linked_validation_result(item: the_list.ListItem, change: review_items.ReviewItem) -> str:
@@ -3023,8 +3019,7 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
                        + f' data-list-review-version="{review_version(entry.item)}"{flag}>'
                        + '<span data-list-review-summary>'
                        + review_summary(entry.item, reviews, today, change_keys=change_keys) + '</span>'
-                       + review_links(entry.item, reviews, today, change_keys=change_keys)
-                       + list_report_evidence(entry.item, reviews) + '</template>')
+                       + review_links(entry.item, reviews, today, change_keys=change_keys) + '</template>')
     if sources.notices:
         updates.append('<template data-list-review-read-error></template>')
     updates.append(notice)
@@ -3170,7 +3165,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         linked_items=linked_items, changes_html=changes_html,
         change_keys=change_keys, description=description_section(entry, secret, links), links=links,
         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
-        failed_questions=failed, report_evidence=list_report_evidence(item, reviews))
+        failed_questions=failed, report_evidence=report_evidence(item, reviews))
 
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
@@ -3191,7 +3186,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     return detail_panel(entry, sections, today, names, replies, progress, linked_items=linked_items,
                         change_keys=change_keys, description=description_section(entry, secret, links), links=links,
                         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
-                        report_evidence=list_report_evidence(item, reviews))
+                        report_evidence=report_evidence(item, reviews))
 
 
 def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.DeliveryStatus,
@@ -3342,8 +3337,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         attributes["question-item"] = question_kind.value
         attributes["question-update"] = the_list.question_update_fingerprint(item, change_keys)
     keys = linked_review_keys(item)
-    if detail_keys := review_detail_keys(item):
-        attributes["list-review-keys"] = json.dumps(detail_keys, ensure_ascii=False)
+    if keys:
+        attributes["list-review-keys"] = json.dumps(keys, ensure_ascii=False)
     attrs = ''
     for name, value in attributes.items():
         escaped = (record_table.identity_attribute(value) if name in ("key", "owner", "producer")
@@ -3409,7 +3404,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                   + f' data-label="{label}">{cell}</td>' for label, cell in zip(HEADERS, cells))
     hidden_attr = ' hidden' if hidden else ''
     linked_review_versions = (() if reviews is LinkedReviewRead.AFTER_RENDER
-                              else tuple(reviews[key] for key in detail_keys if key in reviews))
+                              else tuple(reviews[key] for key in review_detail_keys(item, change_keys=change_keys) if key in reviews))
     prose_targets = prose_link_targets(entry, links)
     prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
                      if prose_targets or inline_targets else '')
@@ -7596,11 +7591,9 @@ function replaceListDetail(detail,text,{retainSequence=true}={}){
 function renderListDetail(revision,text,{retainLinks=false,view=tableView}={}){
  return (row,detail)=>{
   const links=retainLinks ? detail.querySelector('[data-list-review-links]') : null;
-  const evidence=retainLinks ? detail.querySelector('[data-list-report-evidence]') : null;
   row.dataset.detailRevision=revision;
   replaceListDetail(detail,text,{retainSequence:revision.startsWith('action:')});
   if(links) detail.querySelector('[data-list-review-links]')?.replaceWith(links);
-  if(evidence) detail.querySelector('[data-list-report-evidence]')?.replaceWith(evidence);
   installListDetail(row,view);
  };
 }
@@ -9372,12 +9365,6 @@ function applyLinkedReviewUpdate(row,update,view){
   summary.dataset.listReviewSummary='';
  }
  presentReviewLinks(row,update.content.querySelector('[data-list-review-links]'),view);
- const evidence=update.content.querySelector('[data-list-report-evidence]');
- if(evidence && recordDetails(row).querySelector('[data-list-report-evidence]')){
-  view.updateItemDetail(row,detail=>{
-   detail.querySelector('[data-list-report-evidence]').replaceWith(evidence.cloneNode(true));
-  });
- }
  if(!update.hasAttribute('data-list-review-read-incomplete')) delete row.dataset.listReviewVersion;
 }
 function keepRowBelowHeader(update){

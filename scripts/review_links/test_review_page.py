@@ -3841,13 +3841,15 @@ function installCardTransport(view){
         assert isinstance(records, review_page.ReviewCardRecords)
         entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
         with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
-            self.assertEqual(list_page.linked_reviews(self.root, snapshot.members, records, entry.item)[key], disk[key])
+            self.assertEqual(review_items.source_path(
+                list_page.linked_reviews(self.root, snapshot.members, records, entry.item)[key]), current.path)
             detail = list_page.render_item_detail(self.root, entry, status=self.status, review_records=records)
         read.assert_not_called()
-        from_disk = list_page.render_item_detail(self.root, entry, status=self.status, review_records=disk)
+        from_disk = list_page.render_item_detail(
+            self.root, entry, status=self.status, review_records=list_page.LinkedReviewRead.FROM_DISK)
         marker = b'<div data-list-review-links>'
         reviewed = detail.partition(marker)[2].partition(b'</div>')[0]
-        self.assertIn(b'Reviews done', reviewed)
+        self.assertIn(b'1 review for you', reviewed)
         self.assertEqual(reviewed, from_disk.partition(marker)[2].partition(b'</div>')[0])
 
     def test_unlinked_question_can_change_the_linked_duplicate_choice(self) -> None:
@@ -3869,20 +3871,26 @@ function installCardTransport(view){
         keeper, identity, key, current, archived = self.linked_question_copies()
         entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
         marker = b'<div data-list-review-links>'
-        for has_current in (True, False):
-            with self.subTest(has_current=has_current):
-                if not has_current:
+        for source, summary in ((current.path, b'1 review for you'), (archived, b'Reviews done')):
+            with self.subTest(source=source):
+                if source == archived:
                     current.path.unlink()
                 snapshot = review_page.build_snapshot(self.root)
-                self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archived)
-                self.assertEqual(key in snapshot.records, has_current)
+                selected = snapshot.list_detail_records[key]
+                self.assertEqual(review_items.source_path(selected), source)
+                self.assertEqual(key in snapshot.records, source == current.path)
                 with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+                    main = list_page.render(self.root, status=self.status, review_records=snapshot.records)
                     updates = list_page.render_review_updates(self.root, snapshot.members, snapshot.records).encode()
                     detail = list_page.render_item_detail(self.root, entry, status=self.status,
                                                           review_records=snapshot.records)
                 read.assert_not_called()
+                row = main.split(f'data-key="{entry.key}"'.encode(), 1)[1].split(b'</tbody>', 1)[0]
                 links = detail.partition(marker)[2].partition(b'</div>')[0]
-                self.assertIn(b'Reviews done', links)
+                copy = f'list-copy={review_page.list_review_copy(selected)}'.encode()
+                for markup in (row, links):
+                    self.assertIn(summary, markup)
+                    self.assertIn(copy, markup)
                 self.assertEqual(updates.partition(marker)[2].partition(b'</div>')[0], links)
 
     def test_saved_list_action_uses_the_retained_question_copy(self) -> None:
@@ -3892,7 +3900,9 @@ function installCardTransport(view){
                 if not has_current:
                     current.path.unlink()
                 snapshot = review_page.build_snapshot(self.root)
-                self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archived)
+                source = current.path if has_current else archived
+                self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), source)
+                summary = '1 review for you' if has_current else 'Reviews done'
                 entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
                 request, token = list_page.signed_item_request(entry, list_page.form_secret(self.root))
                 body = urlencode(dict(keeper=keeper, id=identity, request=request, token=token,
@@ -3904,13 +3914,14 @@ function installCardTransport(view){
                                                              review_records=snapshot.records)
                     updates = list_page.render_review_updates(self.root, snapshot.members, snapshot.records)
                 assert saved is not None
-                self.assertIn('Reviews done', saved.get('detail_html', ''))
-                self.assertIn('Reviews done', recovered.get('detail_html', ''))
-                self.assertIn('Reviews done', updates)
+                self.assertIn(summary, saved.get('detail_html', ''))
+                self.assertIn(summary, recovered.get('detail_html', ''))
+                self.assertIn(summary, updates)
                 read.assert_not_called()
 
     def test_full_list_read_replaces_a_removed_archived_copy(self) -> None:
         keeper, identity, key, current, archived = self.linked_question_copies()
+        update_registration.write_question_record(replace(current, status='closed'))
         snapshot = review_page.build_snapshot(self.root)
         self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archived)
         archived.unlink()
@@ -3937,7 +3948,7 @@ function installCardTransport(view){
         with patch.object(review_page, 'resolve_list_reviews', side_effect=track):
             snapshot = review_page.build_snapshot(self.root)
         self.assertEqual(paths, [current.path, archive], 'Publication must pass both ordered copies to the resolver.')
-        self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archive)
+        self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), current.path)
 
     def test_list_review_cache_checks_only_the_missing_links(self) -> None:
         keeper, identity, key, current, _ = self.linked_question_copies()
@@ -3959,60 +3970,73 @@ function installCardTransport(view){
         self.assertEqual([call.args[2] for call in project.call_args_list],
                          [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.ALL])
 
-    def test_deferred_list_updates_select_the_full_question_history(self) -> None:
-        _, _, key, _, archive = self.linked_question_copies()
+    def test_deferred_list_updates_use_question_checkout_before_history(self) -> None:
+        _, _, key, current, archive = self.linked_question_copies()
         snapshot = review_page.build_snapshot(self.root)
         card = snapshot.records[key]
-        linked = snapshot.list_detail_records[key]
-        self.assertEqual(review_items.source_path(linked), archive)
+        self.assertEqual(review_items.source_path(card), current.path)
+        archived = next(item for item in list_page.read_linked_reviews(self.root, members=snapshot.members)
+                        if review_items.source_path(item) == archive)
         cache = list_page.LinkedReviewCache()
         disk = list_page.LinkedReviewRead.FROM_DISK
 
         def read(_root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
                  history_scope: record_store.HistoryScope) -> list[review_items.ReviewItem]:
             del members, sources
-            return [card] if history_scope is record_store.HistoryScope.CHECKOUT else [card, linked]
+            if history_scope is record_store.HistoryScope.ALL:
+                return [archived]
+            return [card] if current.path.exists() else []
 
         with patch.object(list_page, 'read_linked_reviews', side_effect=read) as project:
+            updates = list_page.render_review_updates(self.root, snapshot.members, disk, disk_cache=cache)
+            self.assertIn('1 review for you', updates)
+            self.assertIn(f'list-copy={review_page.list_review_copy(card)}', updates)
+            self.assertEqual([call.kwargs['history_scope'] for call in project.call_args_list],
+                             [record_store.HistoryScope.CHECKOUT])
+            current.path.unlink()
+            cache = list_page.LinkedReviewCache()
             for _ in range(2):
                 updates = list_page.render_review_updates(self.root, snapshot.members, disk, disk_cache=cache)
                 self.assertIn('Reviews done', updates)
-                self.assertIn(f'list-copy={review_page.list_review_copy(linked)}', updates)
-                self.assertEqual(cache.read(self.root, snapshot.members, keys=frozenset((key,))), (card, linked),
-                                 'The deferred cache must pass both ordered copies to the resolver.')
+                self.assertIn(f'list-copy={review_page.list_review_copy(archived)}', updates)
         self.assertEqual([call.kwargs['history_scope'] for call in project.call_args_list],
-                         [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.ALL])
+                         [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.CHECKOUT,
+                          record_store.HistoryScope.ALL])
 
-    def test_partial_question_publication_keeps_the_retained_list_copy(self) -> None:
-        keeper, identity, key, current, archived = self.linked_question_copies()
+    def test_saved_question_publication_drops_the_stale_list_copy(self) -> None:
+        keeper, identity, key, current, archive = self.linked_question_copies()
+        archive.unlink()
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         self.addCleanup(cache.close)
         before = cache.get()
-        self.assertEqual(review_items.source_path(before.list_detail_records[key]), archived)
-        update_registration.write_question_record(replace(current, item={**current.item, 'text': 'Updated current copy'}))
+        self.assertEqual(review_items.source_path(before.list_detail_records[key]), current.path)
+        self.assertEqual(before.list_detail_records[key].state, review_items.ReviewState.OPEN)
+        update_registration.write_question_record(replace(current, status='closed'))
         partial, _ = cache.publish_record(before, key)
         self.assertTrue(partial.partial)
-        self.assertEqual(partial.records[key].title, 'Updated current copy')
+        self.assertNotIn(key, partial.list_detail_records)
         entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
-        with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
-            detail = list_page.render_item_detail(self.root, entry, status=self.status, review_records=partial.records)
-        read.assert_not_called()
-        self.assertIn(b'Reviews done', detail)
-        self.assertEqual(review_items.source_path(partial.list_detail_records[key]), archived)
-
-        archived.unlink()
-        rebuilt = review_page.build_snapshot(self.root)
-        self.assertEqual(review_items.source_path(rebuilt.list_detail_records[key]), current.path)
+        request, token = list_page.signed_item_request(entry, list_page.form_secret(self.root))
+        body = urlencode(dict(keeper=keeper, id=identity, request=request, token=token, action='read', words='', until=''))
+        _, saved = list_page.save_action(self.root, body, self.status, include_detail=True,
+                                         review_records=partial.records)
+        detail = list_page.render_item_detail(self.root, entry, status=self.status, review_records=partial.records)
+        assert saved is not None
+        copy = f'list-copy={review_page.list_review_copy(before.list_detail_records[key])}'
+        for markup in (saved.get('detail_html', ''), detail.decode()):
+            self.assertIn('Reviews done', markup)
+            self.assertIn(copy, markup)
+            self.assertNotIn('1 review for you', markup)
 
     def test_a_new_list_link_uses_the_full_question_copy_order(self) -> None:
-        keeper, identity, key, current, archived = self.linked_question_copies()
+        keeper, identity, key, current, _ = self.linked_question_copies()
         _ = the_list.unlink(keeper, identity, (key,), source='test')
         snapshot = review_page.build_snapshot(self.root)
         self.assertEqual(review_items.source_path(snapshot.records[key]), current.path)
         self.assertNotIn(key, snapshot.list_detail_records)
         item = the_list.link(keeper, identity, (key,), source='test')
         expected = list_page.linked_reviews(self.root, snapshot.members, list_page.LinkedReviewRead.FROM_DISK, item)
-        self.assertEqual(review_items.source_path(expected[key]), archived)
+        self.assertEqual(review_items.source_path(expected[key]), current.path)
         actual = list_page.linked_reviews(self.root, snapshot.members, snapshot.records, item)
         self.assertEqual(actual[key], expected[key])
 
@@ -4063,6 +4087,35 @@ function installCardTransport(view){
         self.assertEqual([review_items.source_path(item) for item in matches], [archived, current])
         snapshot = review_page.build_snapshot(self.root)
         self.assertEqual(snapshot.list_detail_records[key], matches[-1])
+
+    def test_open_investigation_copy_wins_over_a_later_completed_copy(self) -> None:
+        owner = self.fixture.unit.id
+        report = investigation.file(owner, 'Original cause', 'Why did it stop?',
+                                    waiting_why='The owner must complete the investigation.')
+        _ = investigation.answer(owner, report.id, 'The cause is known.')
+        current = investigation.review_record_path(owner, report.id)
+        active = current.read_bytes()
+        _ = investigation.mark_read(owner, report.id)
+        archive = current.parent / 'archive' / 'earlier-copy.md'
+        archive.parent.mkdir()
+        self.assertFalse(report.submission_scope)
+        _ = archive.write_bytes(current.read_bytes().replace(report.filed.encode(), b'2027-01-01T12:00:00+00:00', 1))
+        _ = current.write_bytes(active)
+        keeper = fixture_member('producer', name='morty').id
+        key = review_items.investigation_record_key(report)
+        item = the_list.add(keeper, 'Follow up on the investigation', owner=owner, source='test', changes={})
+        before = review_page.build_snapshot(self.root)
+        item = the_list.link(keeper, item.id, (key,), source='test')
+        path = the_list.folder(keeper) / f'{item.id}.md'
+        snapshot = review_page.build_snapshot(self.root)
+        refreshed = review_page.refresh_list_handoffs(
+            before, {path: review_page.source_stamp(path)}, review_root=self.root)
+        disk = list_page.read_linked_reviews(self.root, members=snapshot.members)
+        self.assertEqual([review_items.source_path(review) for review in disk if review.key == key], [current, archive])
+        for records in (snapshot.records, refreshed.records, list_page.LinkedReviewRead.FROM_DISK):
+            selected = list_page.linked_reviews(self.root, snapshot.members, records, item)[key]
+            self.assertEqual(review_items.source_path(selected), current)
+            self.assertEqual(selected.state, review_items.ReviewState.OPEN)
 
     def test_list_only_review_does_not_change_the_browser_version(self) -> None:
         keeper, identity, key = self.done_change_and_list_item()

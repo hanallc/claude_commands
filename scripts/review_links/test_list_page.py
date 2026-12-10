@@ -7169,7 +7169,7 @@ window.fetch=()=>new Promise(resolve=>{
         with self.studio_review_server() as origin:
             snapshot = review_page.build_snapshot(self.root / "reviews")
             self.assertEqual(review_items.source_path(snapshot.records[key]), current.path)
-            self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archive)
+            self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), current.path)
             url = origin + review_page.PAGE_PATH + "?" + urlencode({"jump": key})
             _ = the_list.update(MORTY.id, item.id, {"latest_status": f"Read {url}"}, source="morty")
             self.open_studio_review_fixture(origin)
@@ -7179,29 +7179,8 @@ window.fetch=()=>new Promise(resolve=>{
  const link=details.querySelector('.list-field-latest_status a.item-url');
  check(link && !new URL(link.href).searchParams.has('list-copy'),'The pasted URL has no copy selector.');
  const doc=await open(link);
- check(doc.body.textContent.includes('Archived question copy'),'The pasted key opens the List copy.');
- check(!doc.querySelector('[data-review-form]'),'The archived copy has no Review actions.');
-""")
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_opens_pasted_report_evidence_key(self) -> None:
-        review = investigation.file(OWNER.id, "Report-only source", "Read the failed check.", waiting_why="Work continues.")
-        key = review_items.investigation_record_key(review)
-        report = the_list.ListReport(the_list.ReportKind.INVESTIGATION, key, "Read the report.")
-        destination = the_list.file_report(MORTY.id, report, "Open the report source", owner=OWNER.id,
-                                           producer=DWIGHT.id, unit="", source="nate")
-        item = the_list.load(destination.keeper, f"L{destination.number}")
-        self.assertNotIn(key, item.reviews)
-        with self.studio_review_server() as origin:
-            url = origin + review_page.PAGE_PATH + "?" + urlencode({"jump": key})
-            _ = the_list.update(MORTY.id, item.id, {"latest_status": f"Read {url}"}, source="morty")
-            self.open_studio_review_fixture(origin)
-            self.studio_review_check(r"""
- await until(()=>row(1));
- const details=await openRow(row(1));
- const link=details.querySelector('.list-field-latest_status a.item-url');
- const doc=await open(link);
- check(doc.body.textContent.includes('Report-only source'),'The pasted report key opens its card.');
+ check(doc.body.textContent.includes('Current question copy'),'The pasted key opens the List copy.');
+ check(doc.querySelector('[data-review-form]'),'The open copy has Review actions.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -8004,6 +7983,7 @@ window.fetch=()=>new Promise(resolve=>{
             published = replace(snapshot, list_detail_records=reviews)
             body = list_page.render(root, defer_counts=True, review_records=published.records)
             row = body.split(f'data-key="{entry.key}"'.encode(), 1)[1].split(b">", 1)[0]
+            self.assertNotIn(b'data-list-review-keys', row)
             version = row.split(b'data-list-card-version="', 1)[1].split(b'"', 1)[0]
             versions.append(version)
         self.assertEqual(len(set(versions)), 3)
