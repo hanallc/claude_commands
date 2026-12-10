@@ -1028,7 +1028,8 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   It mounts the run checkout read-only at its original path and at `~/.claude`.
   It mounts the attempt's empty state folder at `~/.local/state`.
   It accepts linked worktrees and mounts their shared Git directory read-only.
-  Bubblewrap mounts the installed repository's approved object store read-only when the checkout borrows objects from it.
+  Bubblewrap mounts borrowed repository object folders read-only.
+  It requires each mounted alternate to name a repository's `objects` folder.
   The Cargo cache is private. Cargo binaries, Rust toolchains and the Nix profile are read-only.
   Bubblewrap hides the contents of `/build` and restores the run checkout and the writable attempt folder.
   It hides `/session`, `/run/fcp-server` and `/run/nvidia-xdriver` when present.

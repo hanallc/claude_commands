@@ -38,12 +38,15 @@ def _alternate_mounts(objects: Path, installed: Path, live_state: Path) -> list[
         raise ValueError(f"{objects}: {unreadable}")
     installed_objects = installed / ".git/objects"
     stores.discard(objects)
+    alternates = sorted(stores - missing)
     for store in sorted(stores):
         if (live_state.is_relative_to(store) or store.is_relative_to(live_state)
                 or (store != installed_objects
                     and (store.is_relative_to(installed) or installed.is_relative_to(store)))):
             raise ValueError(f"{store}: a Git alternate overlaps a protected folder")
-    alternates = sorted(stores - missing)
+    for store in alternates:
+        if store.name != "objects" or not store.is_dir() or not (store.parent / "HEAD").is_file():
+            raise ValueError(f"{store}: a Git alternate must name a repository objects folder")
     mounts: list[str] = []
     for store in alternates:
         if store == installed_objects:
@@ -297,6 +300,22 @@ class ContainerLaunch:
 
 @final
 class StateFolderCanary(unittest.TestCase):
+    def test_refuse_an_alternate_that_names_a_whole_hidden_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            hidden = home / "worktrees/objects"
+            metadata = hidden / ".git"
+            (metadata / "objects").mkdir(parents=True)
+            _ = (metadata / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            _ = (hidden / "worktree-file").write_text("host fixture\n", encoding="utf-8")
+            checkout = root / "checkout"
+            alternates = checkout / ".git/objects/info/alternates"
+            alternates.parent.mkdir(parents=True)
+            _ = alternates.write_text(f"{hidden}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "a Git alternate must name a repository objects folder"):
+                _ = _git_mounts(checkout, home / ".claude", home / ".local/state", root / "attempt")
+
     def test_refuse_alternate_overlapping_the_installed_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -546,7 +565,11 @@ if (checkout / ".git").is_file():
     print("linked checkout Git metadata is read-only", flush=True)
 else:
     assert os.statvfs(installed / ".git/objects").f_flag & os.ST_RDONLY
-    assert os.statvfs(home.parent / "seed/.git/objects").f_flag & os.ST_RDONLY
+    seed = home / "worktrees/seed"
+    assert os.statvfs(seed / ".git/objects").f_flag & os.ST_RDONLY
+    assert not (seed / "fixture").exists()
+    assert not (seed / ".git/config").exists()
+    assert not (seed / ".git/hooks/host-only").exists()
     assert not (installed / ".git/hooks/host-only").exists()
 (state / "witness").write_text("private")
 for path in (installed, checkout):
@@ -612,7 +635,8 @@ with tempfile.TemporaryDirectory() as directory:
     (state / "outside").write_text("host fixture")
     installed = home / ".claude"
     checkout = root / "checkout"
-    seed = root / "seed"
+    seed = home / "worktrees/seed"
+    seed.parent.mkdir()
     environment = {**fixture_git_environment(root), "BUILDLOG_SCOPE": "0"}
     def git(*words, cwd):
         return subprocess.check_output(
@@ -621,6 +645,7 @@ with tempfile.TemporaryDirectory() as directory:
     (seed / "fixture").write_text("shared Git object")
     git("add", "fixture", cwd=seed)
     git("commit", "-m", "Add fixture", cwd=seed)
+    (seed / ".git/hooks/host-only").touch()
     git("clone", "--shared", str(seed), str(installed), cwd=root)
     (installed / ".git/hooks/host-only").touch()
     git("clone", "--shared", str(installed), str(checkout), cwd=root)
