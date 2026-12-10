@@ -236,7 +236,6 @@ with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.e
                 if beta_already_published:
                     self.push = "git"
                     self.production_doc()
-                    # Only the interrupted run needs its own process: the kill stops it.
                     landed = invoke_checkpoint(["--production", "example", *batch_items["beta"]],
                                                self.env, self.checkout, self.root)
                     self.assertEqual(landed.returncode, 0, landed.stdout + landed.stderr)
@@ -333,7 +332,8 @@ os.kill(os.getppid(), signal.SIGKILL)
                 if partial:
                     self.executable(self.bin / "git", merge_wrapper.replace("__ON_MERGE__", ": > " + shlex.quote(str(merged_marker))))
                 resumed_args = ["--production", claim.destination, "--batch", str(claim.batch)]
-                result = invoke_checkpoint(resumed_args, self.env, self.checkout, self.root)
+                # The resumed batch can replace its process image.
+                result = self.invoke(resumed_args)
                 with patch.dict("os.environ", self.env):
                     recovered = merge_group_record.load(claim.group_id)
                     results_after = land_runs.last_results()

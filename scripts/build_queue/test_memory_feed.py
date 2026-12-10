@@ -9809,6 +9809,15 @@ const refresh = createPageRefresh(tick);
 
 
 class PageTextTests(unittest.TestCase):
+    def test_the_builds_page_shows_a_list_item_only_in_the_studio_item_overlay(self) -> None:
+        """dwight 12-10 (List 2626): one item overlay, the Studio's own; the Builds page holds no copy of it."""
+        document = memory_feed.page_document(0)
+        self.assertEqual(document.count(page_frame.STUDIO_CARD_HOST), 1)
+        own = document.replace(page_frame.STUDIO_CARD_HOST, "")
+        for overlay_part in ("data-list-review-dialog", "data-list-linked-overlay", "list-review-heading",
+                             "showListCard", "data-list-card-only"):
+            self.assertNotIn(overlay_part, own)
+
     def test_the_builds_template_has_no_local_item_overlay(self) -> None:
         template = PAGE_SOURCE.read_text(encoding="utf-8")
         overlay = r"review-bug-dialog|studio-card-host|studio-item-dialog|(?:builds-)?item-(?:overlay|modal|dialog)"
