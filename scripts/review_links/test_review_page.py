@@ -3867,6 +3867,28 @@ function installCardTransport(view){
         self.assertEqual(snapshot.list_detail_records[key], disk[key])
         self.assertNotIn(neighbor, snapshot.list_detail_records)
 
+    def test_two_open_question_copies_use_one_order_in_all_list_reads(self) -> None:
+        keeper, identity, key, current, archive = self.linked_question_copies()
+        update_registration.write_question_record(replace(
+            update_registration.read_question_record(archive), status='open'))
+        neighbor = self.question('An unlinked question follows the archived copy')
+        other = update_registration.read_question_record(current.path.with_name(neighbor.rsplit('/', 1)[-1]))
+        update_registration.write_question_record(replace(other, item={
+            **other.item, 'since': '2026-11-11T12:00', 'follows': 'Archived question copy'}))
+        item = the_list.link(keeper, identity, ('question/missing',), source='test')
+        entry = list_page.ListRecord(keeper, item)
+        snapshot = review_page.build_snapshot(self.root)
+        winner = snapshot.list_detail_records[key]
+        self.assertEqual(review_items.source_path(winner), archive)
+        copy = f'list-copy={review_page.list_review_copy(winner)}'.encode()
+        disk = list_page.LinkedReviewRead.FROM_DISK
+        updates = list_page.render_review_updates(
+            self.root, snapshot.members, disk, disk_cache=list_page.LinkedReviewCache())
+        self.assertIn(copy, updates.encode())
+        for records in (snapshot.records, disk):
+            detail = list_page.render_item_detail(self.root, entry, status=self.status, review_records=records)
+            self.assertIn(copy, detail)
+
     def test_full_list_item_uses_the_retained_question_copy(self) -> None:
         keeper, identity, key, current, archived = self.linked_question_copies()
         entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
@@ -3919,14 +3941,17 @@ function installCardTransport(view){
                 self.assertIn(summary, updates)
                 read.assert_not_called()
 
-    def test_full_list_read_replaces_a_removed_archived_copy(self) -> None:
+    def test_list_refresh_replaces_a_removed_archived_copy(self) -> None:
         keeper, identity, key, current, archived = self.linked_question_copies()
         update_registration.write_question_record(replace(current, status='closed'))
         snapshot = review_page.build_snapshot(self.root)
         self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archived)
         archived.unlink()
         item = the_list.link(keeper, identity, ('missing/C1',), source='test')
-        reviews = list_page.linked_reviews(self.root, snapshot.members, snapshot.records, item)
+        before = list_page.linked_reviews(self.root, snapshot.members, snapshot.records, item)
+        self.assertEqual(review_items.source_path(before[key]), archived)
+        refreshed = review_page.build_snapshot(self.root)
+        reviews = list_page.linked_reviews(self.root, refreshed.members, refreshed.records, item)
         self.assertEqual(review_items.source_path(reviews[key]), current.path)
 
     def test_publication_passes_both_question_copies_to_the_resolver(self) -> None:
@@ -3934,16 +3959,16 @@ function installCardTransport(view){
         resolve = review_page.resolve_list_reviews
         paths: list[Path] = []
 
-        def track(records: list_page.ReviewRecords, request: review_page.ListReviewKeys | review_page.ListReviewLink,
+        def track(records: list_page.ReviewRecords, request: review_page.ListReviewKeys,
                   *, read: Callable[[frozenset[str]], Iterable[review_items.ReviewItem]],
-                  mode: review_page.ListReviewReadMode) -> Mapping[review_page.ListReviewKey, review_items.ReviewItem]:
+                  members: staff.StaffSnapshot, mode: review_page.ListReviewReadMode) -> Mapping[review_page.ListReviewKey, review_items.ReviewItem]:
             def candidates(keys: frozenset[str]) -> Iterator[review_items.ReviewItem]:
                 for item in read(keys):
                     if item.key == key:
                         paths.append(review_items.source_path(item))
                     yield item
 
-            return resolve(records, request, read=candidates, mode=mode)
+            return resolve(records, request, read=candidates, members=members, mode=mode)
 
         with patch.object(review_page, 'resolve_list_reviews', side_effect=track):
             snapshot = review_page.build_snapshot(self.root)
@@ -4006,8 +4031,9 @@ function installCardTransport(view){
                          [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.CHECKOUT,
                           record_store.HistoryScope.ALL])
 
-    def test_saved_question_publication_keeps_the_copy_after_an_edit_and_close(self) -> None:
+    def test_saved_question_publication_keeps_the_copy_after_an_edit_and_close_with_a_missing_link(self) -> None:
         keeper, identity, key, current, archive = self.linked_question_copies()
+        _ = the_list.link(keeper, identity, ('question/missing',), source='test')
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         self.addCleanup(cache.close)
         before = cache.get()
@@ -4022,6 +4048,8 @@ function installCardTransport(view){
         update_registration.write_question_record(replace(current, status='closed'))
         partial, _ = cache.publish_record(edited, key)
         self.assertTrue(partial.partial)
+        self.assertEqual(partial.list_detail_records[key].state, review_items.ReviewState.DONE)
+        self.assertEqual(partial.saved_list_records[key], partial.list_detail_records[key])
         entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
         self.assertTrue(archive.is_file())
         request, token = list_page.signed_item_request(entry, list_page.form_secret(self.root))
@@ -4031,7 +4059,7 @@ function installCardTransport(view){
         detail = list_page.render_item_detail(self.root, entry, status=self.status, review_records=partial.records)
         assert saved is not None
         for markup in (saved.get('detail_html', ''), detail.decode()):
-            self.assertIn('Reviews done', markup)
+            self.assertIn(list_page.REVIEW_UNAVAILABLE, markup)
             self.assertIn(f'list-copy={copy}', markup)
             self.assertNotIn('1 review for you', markup)
 

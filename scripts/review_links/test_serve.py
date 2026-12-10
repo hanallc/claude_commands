@@ -16775,6 +16775,59 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                     link = review_page.ListReviewLink(key, review_page.list_review_copy(row[key]))
                     self.assertEqual(review_items.source_path(snapshot.resolve_list_link(case.root, link)), path)
 
+    def test_studio_actions_check_the_open_investigation_selected_for_a_report(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        case = self.review_fixture()
+        keeper = fixture_member('producer', name='morty').id
+        saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=keeper))
+        native = saved.record
+        assert isinstance(native, investigation.Investigation)
+        key = review_items.investigation_record_key(native)
+        archive = saved.path.parent / 'archive' / saved.path.name
+        archive.parent.mkdir()
+        _ = archive.write_bytes(re.sub(rb'(?m)^review_submission: [^\r\n]*\r?\n', b'', saved.path.read_bytes())
+                                .replace(native.filed.encode(), b'2027-01-01T12:00:00+00:00', 1)
+                                .replace(native.title.encode(), b'Other open copy', 1))
+        report = the_list.ListReport(the_list.ReportKind.BUG, key, 'Read the report evidence.', native.submission_scope)
+        destination = the_list.file_report(keeper, report, native.title, owner=keeper, producer=keeper,
+                                           unit='', source='test')
+        item = the_list.add(keeper, 'Read the ordinary link', owner=keeper, source='test', changes={})
+        item = the_list.link(keeper, item.id, (key,), source='test')
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        snapshot = cache.get()
+        self.assertEqual(review_items.source_path(snapshot.records[key]), archive)
+        selected = snapshot.list_detail_records[review_page.ListReportReview(key, native.submission_scope)]
+        address = f'{keeper}/L{destination.number}'
+        url = list_page.review_card_url(selected) + '&' + urlencode({'list-item': address})
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache),
+              patch.object(self.server, 'delivery_status', case.status)):
+            dialog = self.request(url)
+            self.assertEqual(dialog.status, 200)
+            self.assertNotIn(b'Other open copy', dialog.body)
+            match = re.search(rb'<form method="post" data-review-form.*?</form>', dialog.body, re.DOTALL)
+            self.assertIsNotNone(match)
+            assert match is not None
+            inputs = re.finditer(rb'<input type="hidden" name="([^"]+)" value="([^"]*)"', match[0])
+            fields = {entry[1].decode(): html.unescape(entry[2].decode()) for entry in inputs}
+            self.assertEqual(fields['list_item'], address)
+            fields.update(outcome='read', feedback='')
+            before = archive.read_bytes()
+            refused, _ = self.post(review_page.PAGE_PATH, urlencode(fields | {'list_item': f'{keeper}/{item.id}'}))
+            self.assertEqual(refused, 409)
+            self.assertEqual(investigation.read_review_record(saved.path).state, investigation.InvestigationState.OPEN)
+            status, body = self.post(review_page.PAGE_PATH, urlencode(fields))
+            self.assertEqual(status, 200, body)
+            marked = investigation.read_review_record(saved.path)
+            self.assertEqual(marked.state, investigation.InvestigationState.READ)
+            self.assertIn(review_actions.superseded_words('read'), [event.words for event in marked.log])
+            self.assertEqual(archive.read_bytes(), before)
+            fresh = cache.get()
+            self.assertEqual(fresh.list_detail_records[review_page.ListReportReview(key, native.submission_scope)].state,
+                             review_items.ReviewState.DONE)
+            self.assertEqual(review_items.source_path(fresh.list_detail_records[key]), archive)
+
     def test_studio_review_dialog_loads_attachments_from_the_linked_copy(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
 

@@ -2924,13 +2924,11 @@ def linked_review_rows(root: Path, members: staff.StaffSnapshot, records: Immedi
         return read_linked_reviews(root, members=members, sources=reads)
 
     published: ReviewRecords = {} if records is LinkedReviewRead.FROM_DISK else records
-    mode = review_page.ListReviewReadMode.READ_ALL_IF_MISSING
+    mode = review_page.ListReviewReadMode.FILL_MISSING
     if defer_missing and records is not LinkedReviewRead.FROM_DISK:
         mode = review_page.ListReviewReadMode.PUBLISHED_ONLY
-    elif disk_cache is not None:
-        mode = review_page.ListReviewReadMode.FILL_MISSING
     requests = (review_page.ListReviewKeys.for_items((item,)) for item in items)
-    rows = review_page.resolve_list_review_rows(published, requests, read=read, mode=mode)
+    rows = review_page.resolve_list_review_rows(published, requests, read=read, members=members, mode=mode)
     return [{review_page.review_key(key): item for key, item in row.items()} for row in rows]
 
 
@@ -10049,7 +10047,7 @@ function studioReviewCard(link,row){
  const query=new URLSearchParams({body:key});
  const copy=url.searchParams.get('list-copy');
  if(copy) query.set('list-copy',copy);
- else if(!marked) query.set('list-item',row.dataset.key);
+ if(row.dataset.key && (copy || !marked)) query.set('list-item',row.dataset.key);
  return new URL(studioCardPath+'?'+query,location.href).href;
 }
 const titleSaves=new Set();

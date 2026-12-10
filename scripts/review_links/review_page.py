@@ -151,7 +151,6 @@ class ListReviewLink:
 class ListReviewReadMode(Enum):
     PUBLISHED_ONLY = 'Use the published lookup for this response.'
     FILL_MISSING = 'Read the links that the publication does not cover.'
-    READ_ALL_IF_MISSING = 'Use the full read when a link is missing.'
 
 
 class NoStudioQuestion(Enum):
@@ -378,7 +377,7 @@ def published_list_reviews(records: Mapping[str, ReviewItem], request: ListRevie
             if item is not None:
                 selected[key] = item
                 continue
-            if review_key(key).startswith(('question/', 'investigation/')):
+            if numbered_review_key(review_key(key)):
                 continue
         item = records.get(review_key(key))
         if item is not None and (isinstance(key, str) or report_review_source(item) == key):
@@ -386,48 +385,52 @@ def published_list_reviews(records: Mapping[str, ReviewItem], request: ListRevie
     return selected
 
 
-def select_list_reviews(items: Iterable[ReviewItem], keys: frozenset[ListReviewKey]
-                        ) -> tuple[dict[ListReviewKey, ReviewItem], dict[ListReviewKey, ReviewItem]]:
-    """Keep the last eligible copy and the last open numbered copy."""
-    selected: dict[ListReviewKey, ReviewItem] = {}
-    active: dict[ListReviewKey, ReviewItem] = {}
-    report_keys = {scope.key for scope in keys if isinstance(scope, ListReportReview)}
-    for item in items:
-        opened = numbered_review(item) and item.state is not ReviewState.DONE
-        if item.key in keys:
-            selected[item.key] = item
-            if opened:
-                active[item.key] = item
-        if (item.key in report_keys and isinstance(scope := report_review_source(item), ListReportReview)
-                and scope in keys):
-            selected[scope] = item
-            if opened:
-                active[scope] = item
-    return selected, active
+def pick_list_review(copies: Iterable[ReviewItem], members: staff.StaffSnapshot, *,
+                     prefer_open: bool = True, retained: ReviewItem | None = None) -> ReviewItem | None:
+    """Prefer open copies and keep a saved copy until the next refresh."""
+    latest = retained
+    opened: list[ReviewItem] = []
+    for item in copies:
+        latest = item
+        if prefer_open and numbered_review(item) and item.state is not ReviewState.DONE:
+            opened.append(item)
+    if retained is not None and (not opened or retained.state is not ReviewState.DONE):
+        return retained
+    if len(opened) < 2:
+        return opened[0] if opened else latest
+
+    checkout: tuple[Path, ...] = ()
+    if opened[0].key.startswith('question/'):
+        owner = opened[0].owner
+        document = record_store.local_document(members.by_id(owner))
+        current: tuple[Path, ...] = ()
+        if document is not None:
+            folder = update_registration.question_folder(document, update_registration.QuestionStaff.for_record(members))
+            if isinstance(folder, update_registration.QuestionFolder):
+                current = (folder.path,)
+        checkout = record_store.known_folders(record_store.RecordKind.QUESTION, owner, current,
+                                               document=document, history_scope=record_store.HistoryScope.CHECKOUT)
+
+    archives = record_store.archive_folders(checkout)
+
+    def order(item: ReviewItem) -> tuple[bool, datetime, str]:
+        path = review_items.source_path(item)
+        in_checkout = path.parent in checkout or any(path.is_relative_to(folder) for folder in archives)
+        return in_checkout, item.times.filed, str(path)
+
+    return max(opened, key=order)
 
 
-def resolve_list_reviews(records: Mapping[str, ReviewItem], request: ListReviewKeys | ListReviewLink,
-                         *, read: Callable[[frozenset[str]], Iterable[ReviewItem]],
+def resolve_list_reviews(records: Mapping[str, ReviewItem], request: ListReviewKeys,
+                         *, read: Callable[[frozenset[str]], Iterable[ReviewItem]], members: staff.StaffSnapshot,
                          mode: ListReviewReadMode) -> Mapping[ListReviewKey, ReviewItem]:
-    """Resolve List links from the publication and the ordered store read."""
-    if isinstance(request, ListReviewLink):
-        key = request.key
-        if (card := records.get(key)) is not None and list_review_copy(card) == request.copy:
-            return {key: card}
-        if isinstance(records, ReviewCardRecords):
-            for identity, item in records.list_detail_records.items():
-                if review_key(identity) == key and list_review_copy(item) == request.copy:
-                    return {key: item}
-        return {key: item for item in read(frozenset((key,)))
-                if item.key == key and list_review_copy(item) == request.copy}
-
-    return resolve_list_review_rows(records, (request,), read=read, mode=mode)[0]
+    return resolve_list_review_rows(records, (request,), read=read, members=members, mode=mode)[0]
 
 
 def resolve_list_review_rows(records: Mapping[str, ReviewItem], requests: Iterable[ListReviewKeys],
-                             *, read: Callable[[frozenset[str]], Iterable[ReviewItem]],
+                             *, read: Callable[[frozenset[str]], Iterable[ReviewItem]], members: staff.StaffSnapshot,
                              mode: ListReviewReadMode) -> list[dict[ListReviewKey, ReviewItem]]:
-    """Share the store read while keeping each row's selection and fallback."""
+    """Share the read for missing links and keep the published copies."""
     rows = [(request, published_list_reviews(records, request)) for request in requests]
     if mode is ListReviewReadMode.PUBLISHED_ONLY:
         return [published for _, published in rows]
@@ -435,15 +438,20 @@ def resolve_list_review_rows(records: Mapping[str, ReviewItem], requests: Iterab
     wanted = frozenset(key for keys in missing for key in keys)
     if not wanted:
         return [published for _, published in rows]
-    from_disk = [request.all if mode is ListReviewReadMode.READ_ALL_IF_MISSING and keys else keys
-                 for (request, _), keys in zip(rows, missing)]
-    disk, active = select_list_reviews(read(frozenset(map(review_key, wanted))),
-                                       frozenset(key for keys in from_disk for key in keys))
-    return [({} if keys and mode is ListReviewReadMode.READ_ALL_IF_MISSING else published)
-            | {key: active.get(key, disk[key]) if key in request.open else disk[key]
-               for key in keys if key in disk}
-            for (request, published), keys in zip(rows, from_disk)]
-
+    candidates: dict[str, list[ReviewItem]] = {}
+    for item in read(frozenset(map(review_key, wanted))):
+        candidates.setdefault(item.key, []).append(item)
+    selected: dict[tuple[ListReviewKey, bool], ReviewItem | None] = {}
+    for (request, published), keys in zip(rows, missing, strict=True):
+        for key in keys:
+            identity = key, key in request.open
+            if identity not in selected:
+                copies = candidates.get(review_key(key), ())
+                eligible = copies if isinstance(key, str) else (item for item in copies if report_review_source(item) == key)
+                selected[identity] = pick_list_review(eligible, members, prefer_open=identity[1])
+            if (item := selected[identity]) is not None:
+                published[key] = item
+    return [published for _, published in rows]
 
 
 @dataclass(frozen=True)
@@ -483,6 +491,7 @@ class ReviewSnapshot:
     list_handoffs: SnapshotListHandoffs | NoSnapshotListHandoffs = NoSnapshotListHandoffs.UNAVAILABLE
     list_detail_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
     list_detail_sources: frozenset[Path] = frozenset()
+    saved_list_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
     item_targets: Mapping[int, item_links.ItemLinkTarget] = field(default_factory=lambda: item_links.NO_ITEM_TARGETS)
 
     def __post_init__(self) -> None:
@@ -567,9 +576,64 @@ class ReviewSnapshot:
                 return filed_item_target(handoff.destination, self.item_targets).studio_url()
         return ""
 
+    def list_review_at(self, root: Path, address: str, key: str) -> ReviewItem:
+        """Select the Review copy linked from this List item."""
+        keeper, _, identity = address.partition('/')
+        message = 'This item is not in the current snapshot.'
+        if not keeper or not identity:
+            raise LookupError(message)
+        try:
+            item = the_list.load(staff.StaffId(keeper), identity)
+        except (FileNotFoundError, the_list.ListError) as error:
+            raise LookupError(message) from error
+        request = ListReviewKeys.for_items((item,))
+        request = ListReviewKeys(frozenset(k for k in request.open if review_key(k) == key),
+                                 frozenset(k for k in request.closed if review_key(k) == key))
+        selected = self.list_reviews(root, request)
+        if selected:
+            return next(iter(selected.values()))
+        raise LookupError(message)
+
+    def list_inline_body(self, root: Path, key: str, address: str) -> bytes:
+        """Render the open Question that belongs to this List item."""
+        item = self.refresh_list_copy(root, self.list_review_at(root, address, key))
+        if not studio_question_at(item, address):
+            raise LookupError('This question is no longer open on this item.')
+        assets: dict[str, str] = {}
+        retain_asset(item, assets)
+        copy = list_review_copy(item)
+        body = self.render_body(item, assets, view=ReviewBodyView.STUDIO_INLINE,
+                                list_copy=copy, list_action=copy, list_item=address)
+        if body == CARD_ERROR:
+            raise LookupError('The item is unavailable.')
+        return body
+
+    def list_reviews(self, root: Path, request: ListReviewKeys) -> Mapping[ListReviewKey, ReviewItem]:
+        return resolve_list_reviews(
+            self.records, request, members=self.members, mode=ListReviewReadMode.FILL_MISSING,
+            read=lambda keys: read_requested_list_reviews(
+                root, keys, self.members, self.zone, ReviewSourceStamps(review_save_bug.file_source_failure),
+                record_store.HistoryScope.ALL))
+
+    def studio_list_review(self, root: Path, link: ListReviewLink, address: str) -> ReviewItem:
+        """Check that Studio still selects the copy named by the form."""
+        if address:
+            selected = (self.list_review_at(root, address, link.key),)
+        else:
+            candidate = self.resolve_list_link(root, link)
+            keys: set[ListReviewKey] = {link.key}
+            if isinstance(scope := report_review_source(candidate), ListReportReview):
+                keys.add(scope)
+            selected = tuple(self.list_reviews(root, ListReviewKeys(frozenset(keys), frozenset())).values())
+        for item in selected:
+            if list_review_copy(item) == link.copy:
+                return item
+        raise LookupError(REVIEW_REVISION_CHANGED)
+
     def linked_card(self, root: Path, key: str, *, view: ReviewBodyView = ReviewBodyView.CARD,
                     legacy: str = '', allow_shown_id: bool = False,
-                    selection: LinkedCardSelection = ListReviewCopySelection.BY_KEY) -> bytes:
+                    selection: LinkedCardSelection = ListReviewCopySelection.BY_KEY,
+                    list_item: str = '') -> bytes:
         """Serve an active or completed card."""
         card = self.records.get(key)
         if card is None and allow_shown_id:
@@ -581,16 +645,22 @@ class ReviewSnapshot:
                 key = card.key
         assets: dict[str, str] = {}
         list_copy: ListReviewCopy | ListReviewCopySelection = ListReviewCopySelection.BY_KEY
+        list_action = ''
         if isinstance(selection, (str, ReviewItem)):
-            if isinstance(selection, str):
-                list_copy = selection
-                item = self.resolve_list_link(root, ListReviewLink(key, list_copy))
-            else:
-                item = selection
-                list_copy = list_review_copy(item)
+            list_copy = selection if isinstance(selection, str) else list_review_copy(selection)
+            link = ListReviewLink(key, list_copy)
+            if view is ReviewBodyView.STUDIO_QUESTION and numbered_review_key(key):
+                try:
+                    item = self.studio_list_review(root, link, list_item)
+                except LookupError:
+                    return self.render_list_history(self.resolve_list_link(root, link), list_copy)
+                list_action = list_copy
                 item = self.refresh_list_copy(root, item)
-            if card is None or list_review_copy(card) != list_copy:
-                return self.render_list_history(item, list_copy)
+            else:
+                item = (self.resolve_list_link(root, link) if isinstance(selection, str)
+                        else self.refresh_list_copy(root, selection))
+                if card is None or list_review_copy(card) != list_copy:
+                    return self.render_list_history(item, list_copy)
         elif card is None:
             item = completed_item(root, key, self.members, legacy=legacy, allow_shown_id=allow_shown_id)
             if item is None:
@@ -601,12 +671,13 @@ class ReviewSnapshot:
             item = self.refresh_linked_review(root, card) if view is ReviewBodyView.STUDIO_QUESTION else card
         if view is ReviewBodyView.STUDIO_QUESTION and list_copy is ListReviewCopySelection.BY_KEY:
             list_copy = list_review_copy(item)
-        if item is card:
+        if item is card and not list_action:
             return self.body(key, view=view, list_copy=list_copy)
-        if card is not None:
+        if card is not None or list_action:
             sources = ReviewSourceStamps(review_save_bug.file_source_failure)
             assets, _ = retain_record_assets(item, change_page.DeliveryStatus(root), sources)
-        body = self.render_body(item, assets, view=view, list_copy=list_copy)
+        body = self.render_body(item, assets, view=view, list_copy=list_copy,
+                                list_action=list_action, list_item=list_item)
         if view is ReviewBodyView.TABLE:
             return page_frame.complete_detail(body)
         entry = card_entry(item, self.members, self.names, self.zone)
@@ -614,19 +685,28 @@ class ReviewSnapshot:
 
     def resolve_list_link(self, root: Path, link: ListReviewLink) -> ReviewItem:
         """Read the same source for the dialog and its attachments."""
-        def read(keys: frozenset[str]) -> Iterable[ReviewItem]:
-            kind, _, value = link.key.partition('/')
-            if kind in ('question', 'investigation'):
-                return self.read_numbered_list_copy(link, kind, value)
-            if kind in ('proposal', 'efficiency'):
-                return read_linked_project_records(root, kind, link.key, value, self.members, self.zone,
-                                                   ReviewSourceStamps(review_save_bug.file_source_failure))
-            return read_linked_change_candidates(root, keys, self.members, zone=self.zone)
+        def matches(item: ReviewItem) -> bool:
+            return item.key == link.key and list_review_copy(item) == link.copy
 
-        item = resolve_list_reviews(self.records, link, read=read, mode=ListReviewReadMode.FILL_MISSING).get(link.key)
-        if item is None:
-            raise LookupError('This Review copy is no longer available.')
-        return self.refresh_list_copy(root, item)
+        card = self.records.get(link.key)
+        if card is not None and matches(card):
+            return self.refresh_list_copy(root, card)
+        for item in self.list_detail_records.values():
+            if matches(item):
+                return self.refresh_list_copy(root, item)
+
+        kind, _, value = link.key.partition('/')
+        if kind in ('question', 'investigation'):
+            copies = self.read_numbered_list_copy(link, kind, value)
+        elif kind in ('proposal', 'efficiency'):
+            copies = read_linked_project_records(root, kind, link.key, value, self.members, self.zone,
+                                                 ReviewSourceStamps(review_save_bug.file_source_failure))
+        else:
+            copies = read_linked_change_candidates(root, frozenset((link.key,)), self.members, zone=self.zone)
+        for item in copies:
+            if matches(item):
+                return self.refresh_list_copy(root, item)
+        raise LookupError('This Review copy is no longer available.')
 
     def read_numbered_list_copy(self, link: ListReviewLink, kind: str, value: str) -> Iterable[ReviewItem]:
         """Find an unpublished copy in one owner's store."""
@@ -697,6 +777,7 @@ class ReviewSnapshot:
     def render_body(self, item: ReviewItem, assets: Mapping[str, str], *,
                     view: ReviewBodyView = ReviewBodyView.TABLE,
                     list_copy: ListReviewCopy | ListReviewCopySelection = ListReviewCopySelection.BY_KEY,
+                    list_action: str = '', list_item: str = '',
                     question_route: change_browser.QuestionRoute | change_browser.QuestionRouteReading =
                         change_browser.QuestionRouteReading.RESOLVE) -> bytes:
         body = CARD_ERROR
@@ -704,7 +785,8 @@ class ReviewSnapshot:
             try:
                 body = details(item, ReviewBodyInputs(self.browser, self.members, self.words_rows,
                     assets, self.zone, self.names, view, item_targets=self.item_targets),
-                    question_route=question_route, list_copy=list_copy).encode()
+                    question_route=question_route, list_copy=list_copy,
+                    list_action=list_action, list_item=list_item).encode()
             except Exception as error:
                 review_items.ReviewSourceStamps(review_save_bug.file_source_failure).skipped(review_items.source_path(item), item.id, error)
         return body
@@ -1069,6 +1151,10 @@ def moved_question(item: ReviewItem) -> bool:
         review_items.list_move_event(event) for event in review_events.decode(source.record.item.get('review_log', '')))
 
 
+def numbered_review_key(key: str) -> bool:
+    return key.startswith(('question/', 'investigation/'))
+
+
 def numbered_review(item: ReviewItem) -> bool:
     return item.type in (*review_items.QUESTION_TYPES, *review_items.INVESTIGATION_TYPES)
 
@@ -1218,7 +1304,7 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
         items = [item for item in selected if item.key in wanted]
         yield from review_items.ordered(review_items.with_later(items, inputs, zone=zone), inputs, zone)
 
-    links = resolve_list_reviews({}, request, read=read, mode=ListReviewReadMode.FILL_MISSING)
+    links = resolve_list_reviews({}, request, read=read, members=members, mode=ListReviewReadMode.FILL_MISSING)
     published: dict[ListReviewKey, ReviewItem] = {}
     pending: dict[ListReviewKey, ReviewItem] = {}
     for key, item in links.items():
@@ -1255,15 +1341,22 @@ def saved_list_reviews(root: Path, previous: Mapping[ListReviewKey, ReviewItem],
     saved = review_items.normalize_times(saved, zone)
     if saved.state is not ReviewState.DONE:
         copy = list_review_copy(saved)
-        retained.update({key: saved if (previous[key].state is ReviewState.DONE
-                                        or list_review_copy(previous[key]) == copy) else previous[key] for key in links})
+        for key in links:
+            prior = previous[key]
+            preferred = saved if list_review_copy(prior) == copy else prior
+            picked = pick_list_review((saved,), members, retained=preferred)
+            assert picked is not None
+            retained[key] = picked
         return retained, saved
 
     copies = read_requested_list_reviews(root, frozenset((saved.key,)), members, zone, sources,
                                           record_store.HistoryScope.ALL)
-    _, opened = select_list_reviews(copies, links | {saved.key})
-    retained.update({key: opened.get(key, saved) for key in links})
-    return retained, opened.get(saved.key, saved)
+    for key in links:
+        eligible = copies if isinstance(key, str) else (item for item in copies if report_review_source(item) == key)
+        picked = pick_list_review(eligible, members, retained=saved)
+        assert picked is not None
+        retained[key] = picked
+    return retained, pick_list_review(copies, members, retained=saved) or saved
 
 
 @record_store.shared_record_folders()
@@ -1426,7 +1519,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
     fresh = replace(snapshot, records=records, source_stamps=stamps, source_checks=replace(snapshot.source_checks, entries=folders),
                     list_handoffs=replace(previous, rows=rows, numbered_reviews=numbered, investigation_history=history),
                     list_detail_records=list_records.details, list_detail_sources=list_records.sources,
-                    item_targets=list_records.item_targets)
+                    item_targets=list_records.item_targets, saved_list_records={})
     if not updated:
         return (fresh if fresh.item_targets == snapshot.item_targets
                 else pack_complete_snapshot(replace(fresh, read_at=read_at), started))
@@ -1586,10 +1679,14 @@ class ReviewSnapshotCache:
 
     def studio_inline_body(self, snapshot: ReviewSnapshot, key: str, studio_item: str) -> tuple[bytes, str]:
         """Read a filed refusal if the background snapshot still shows it as unfiled."""
+        refusal = re.fullmatch(r'question/[^/]+/question-[^/]+-refusal-(?:[a-f0-9]{32}|[a-f0-9]{64})\.md', key)
         try:
-            return snapshot.body(key, view=ReviewBodyView.STUDIO_INLINE, studio_item=studio_item), snapshot.version
+            retained = snapshot.records.get(key)
+            if refusal and (retained is None or not studio_question_at(retained, studio_item)):
+                raise LookupError('This question is no longer open on this item.')
+            return snapshot.list_inline_body(self.root, key, studio_item), snapshot.version
         except LookupError as unavailable:
-            if re.fullmatch(r'question/[^/]+/question-[^/]+-refusal-(?:[a-f0-9]{32}|[a-f0-9]{64})\.md', key) is None:
+            if refusal is None:
                 raise
             with self._save_lock, self.staff_scope():
                 current = self.get()
@@ -1606,7 +1703,7 @@ class ReviewSnapshotCache:
                 if not studio_question_at(item, studio_item):
                     raise unavailable
                 fresh = self.publish_item(current, key, item, members, stamps=sources.before_read)
-                return fresh.body(key, view=ReviewBodyView.STUDIO_INLINE, studio_item=studio_item), fresh.version
+                return fresh.list_inline_body(self.root, key, studio_item), fresh.version
 
     def failure_card_label(self, key: str) -> str:
         """Use the card title when Review still has it."""
@@ -1628,7 +1725,8 @@ class ReviewSnapshotCache:
         with self._save_lock:
             current = self.get()
             try:
-                action = submit_snapshot(self.root, current, fields, status,
+                selected = studio_action_review(self.root, current, fields)
+                action = submit_snapshot(self.root, current, fields, status, selected=selected,
                                          reserve_response_delivery=reserve_response_delivery)
             except review_items.ReviewRecordChanged:
                 try:
@@ -1647,7 +1745,7 @@ class ReviewSnapshotCache:
                                   words_saved=action.words_saved, detail=ClosedReviewDetail())
             detail: ReviewActionDetail = ReviewDetailUnavailable()
             item: ReviewItem | ReviewRecordNotPublished = ReviewRecordNotPublished()
-            retained = current.records.get(key)
+            retained = selected or current.records.get(key)
             if retained is None:
                 # A delivery retry can succeed after the action removes the row.
                 item = action.completed_action
@@ -1655,7 +1753,14 @@ class ReviewSnapshotCache:
                 return ReviewSave(action.delivery, answer, version, item, kind,
                                   words_saved=action.words_saved, detail=ClosedReviewDetail())
             try:
-                updated, item = self.publish_record(current, key)
+                if selected is None:
+                    updated, item = self.publish_record(current, key)
+                else:
+                    members = staff.snapshot()
+                    sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+                    item = review_items.read_current(self.root, selected, members, sources=sources)
+                    updated = self.publish_item(current, key, item, members, stamps=sources.before_read,
+                                                selected=selected)
                 version = updated.version
                 if not isinstance(item, ReviewItem) or review_items.on_list(item):
                     detail = ClosedReviewDetail()
@@ -1670,9 +1775,16 @@ class ReviewSnapshotCache:
                     question_route = (change_browser.shown_question_route(item.source.record, updated.members)
                                       if isinstance(item.source, review_items.QuestionSource)
                                       else change_browser.QuestionRouteReading.RESOLVE)
-                    rendered = updated.render_body(item, assets, question_route=question_route)
+                    copy = list_review_copy(item) if selected is not None else ListReviewCopySelection.BY_KEY
+                    view = ReviewBodyView.STUDIO_QUESTION if selected is not None else ReviewBodyView.TABLE
+                    rendered = updated.render_body(item, assets, view=view, list_copy=copy,
+                        list_action=copy if isinstance(copy, str) else '', list_item=fields.get('list_item', [''])[0],
+                        question_route=question_route)
                     if rendered != CARD_ERROR:
-                        revision = record_revision(item, assets, updated.members, question_route=question_route)
+                        studio_target = (review_actions.studio_question_target(item)
+                                         if selected is not None and studio_question_open(item) else NoStudioQuestion.ABSENT)
+                        revision = record_revision(item, assets, updated.members, question_route=question_route,
+                                                   studio_target=studio_target)
                         if fields['outcome'][0] == 'question':
                             rendered = updated.with_summary(item, rendered)
                         detail = ConfirmedReviewDetail(rendered.decode(), revision)
@@ -1816,7 +1928,7 @@ class ReviewSnapshotCache:
 
     def publish_item(self, current: ReviewSnapshot, key: str, item: ReviewItem | ReviewRecordNotPublished,
                      members: staff.StaffSnapshot, *, stamps: Mapping[Path, FileStamp] | None = None,
-                     replaced_key: str = '') -> ReviewSnapshot:
+                     replaced_key: str = '', selected: ReviewItem | None = None) -> ReviewSnapshot:
         """Insert, replace or remove one retained record."""
         started = time.perf_counter()
         records = dict(current.records)
@@ -1836,8 +1948,20 @@ class ReviewSnapshotCache:
                 _ = submission_keys.pop(previous_origin.request_id, None)
         names = staff_names.StaffNames(members)
         sources = ReviewSourceStamps(review_save_bug.file_source_failure)
-        list_records, item = saved_list_reviews(self.root, current.list_detail_records, {key, previous_key},
+        prior_list_records = current.list_detail_records
+        if selected is not None:
+            prior_list_records = {key: selected, **prior_list_records}
+            if isinstance(scope := report_review_source(selected), ListReportReview):
+                prior_list_records = {scope: selected, **prior_list_records}
+        list_records, item = saved_list_reviews(self.root, prior_list_records, {key, previous_key},
                                                 item, members, current.zone, sources)
+        saved_list_records = {identity: list_records[identity] for identity in current.saved_list_records
+                              if identity in list_records}
+        saved_list_records.update({identity: review for identity, review in list_records.items()
+                                   if review is not current.list_detail_records.get(identity)})
+        if (selected is not None and previous is not None and isinstance(item, ReviewItem)
+                and review_items.source_path(previous) != review_items.source_path(selected)):
+            item = pick_list_review((item,), members, retained=previous) or item
         if isinstance(item, ReviewRecordNotPublished) or (
                 item.state == ReviewState.DONE and (item.type == ReviewType.FOR_YOU or (
                     not review_items.on_list(item) and review_items.pending_list_move(item) is investigation.NoListMove.ABSENT
@@ -1854,7 +1978,7 @@ class ReviewSnapshotCache:
             assets.update(record_assets)
             # A delivery receipt can change the source directory without changing the record.
             if (stamps is not None and previous_key == key and previous == item and members == current.members
-                    and key not in current.unavailable_cards
+                    and key not in current.unavailable_cards and list_records == current.list_detail_records
                     and all(assets.get(asset) == current.assets.get(asset) for asset in asset_keys)):
                 return current
             records[key] = item
@@ -1875,7 +1999,8 @@ class ReviewSnapshotCache:
                                       source_stamps={**current.source_stamps, **(stamps or {}), **sources.before_read},
                                       source_checks=current.source_checks.merged(sources.checks()),
                                       unavailable_cards=current.unavailable_cards-{key, previous_key},
-                                      submission_keys=submission_keys, partial=True, list_detail_records=list_records),
+                                      submission_keys=submission_keys, partial=True, list_detail_records=list_records,
+                                      saved_list_records=saved_list_records),
                               index_json(entries), started)
         with self._condition:
             self._snapshot = fresh
@@ -2073,7 +2198,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
          owner: str = '', validator: str = '', assignment: str = '',
          receivers: Mapping[str, page_frame.SendReceiver] = NO_SEND_RECEIVERS,
          names: staff_names.StaffNames | None = None, view: ReviewBodyView = ReviewBodyView.TABLE,
-         linked: change_page.LinkedChange | None = None) -> str:
+         linked: change_page.LinkedChange | None = None, list_action: str = '', list_item: str = '') -> str:
     if view is ReviewBodyView.LIST_HISTORY:
         return ''
     inline = view is ReviewBodyView.STUDIO_INLINE
@@ -2083,6 +2208,10 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
         return ''
     fields = (linked_change_fields(item, linked, browser) if linked is not None else
               {'row': item.key, 'token': change_browser.row_token(browser, item.key), 'revision': revision})
+    if list_action:
+        fields['list_copy'] = list_action
+        if list_item:
+            fields['list_item'] = list_item
     hidden = ''.join(f'<input type="hidden" name="{key}" value="{html.escape(value, quote=True)}">' for key, value in fields.items())
     closes: list[str] = []
     returns: list[str] = []
@@ -2660,6 +2789,7 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
 
 def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
             list_copy: ListReviewCopy | ListReviewCopySelection = ListReviewCopySelection.BY_KEY,
+            list_action: str = '', list_item: str = '',
             question_route: change_browser.QuestionRoute | change_browser.QuestionRouteReading =
                 change_browser.QuestionRouteReading.RESOLVE) -> str:
     destination = list_destination(item)
@@ -2761,7 +2891,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
                  else review_receivers(item, inputs.members, question_route=question_route))
     actions = '' if studio_question and not studio_card else form(
         item, inputs.browser, inputs.words_rows, revision, owner=owner, validator=validator,
-        receivers=receivers, names=names, view=inputs.view, linked=linked,
+        receivers=receivers, names=names, view=inputs.view, linked=linked, list_action=list_action, list_item=list_item,
         assignment=assign_menu(item, names) if 'approve' in item.actions else '')
     if not studio_card:
         body += inputs.assets.get('question-delivery:'+item.key, '')
@@ -2874,9 +3004,14 @@ def review_fields(body: str) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {'row', 'token', 'outcome', 'feedback'}
     optional = {'later', 'revision', 'assignee', 'receiver', 'request', 'retry_recipients', 'studio_item',
-                'failure_attempt', 'feedback_retry'}
+                'failure_attempt', 'feedback_retry', 'list_copy', 'list_item'}
     if (not required <= fields.keys() <= required | optional
             or any(len(values) != 1 for values in fields.values())):
+        raise question_record.AnswerRefused('use the answer form on this page')
+    if ('list_item' in fields and 'list_copy' not in fields
+            or 'list_copy' in fields and ('studio_item' in fields
+                or not numbered_review_key(fields['row'][0])
+                or not re.fullmatch(r'[0-9a-f]{20}', fields['list_copy'][0]))):
         raise question_record.AnswerRefused('use the answer form on this page')
     if 'request' in fields and (fields['outcome'][0] != 'later' or not send_hold.valid_hold_id(fields['request'][0])):
         raise question_record.AnswerRefused('Use the Later form on this page.')
@@ -2999,10 +3134,20 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
     return submit_change(root, item, browser, outcome, words, status, validate, linked=target)
 
 
+def studio_action_review(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list[str]]) -> ReviewItem | None:
+    if 'list_copy' not in fields:
+        return None
+    link = ListReviewLink(fields['row'][0], ListReviewCopy(fields['list_copy'][0]))
+    try:
+        return snapshot.studio_list_review(root, link, fields.get('list_item', [''])[0])
+    except LookupError as error:
+        raise review_items.ReviewRecordChanged(REVIEW_REVISION_CHANGED) from error
+
+
 def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list[str]],
                     status: change_page.DeliveryStatus, *,
-                    reserve_response_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED
-                    ) -> ReviewActionSave:
+                    reserve_response_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED,
+                    selected: ReviewItem | None = None) -> ReviewActionSave:
     key, token, outcome, words = (fields[field][0] for field in ('row', 'token', 'outcome', 'feedback'))
     if not secrets.compare_digest(token, change_browser.row_token(snapshot.browser, key)):
         raise question_record.AnswerRefused('row or page token does not match this page')
@@ -3016,8 +3161,8 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
         return ReviewActionSave(delivery, answer, words_saved=True)
     if 'feedback_retry' in fields:
         raise question_record.AnswerRefused('No saved Review words were found.')
-    # Review actions target the current card.
-    retained = snapshot.records.get(key)
+    selected = selected or studio_action_review(root, snapshot, fields)
+    retained = selected or snapshot.records.get(key)
     if retained is None:
         if key.startswith('action/') and outcome == 'done':
             try:
@@ -3039,6 +3184,8 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                           question_route: change_browser.QuestionRoute | change_browser.QuestionRouteReading =
                               change_browser.QuestionRouteReading.RESOLVE
                           ) -> review_actions.StudioQuestionTarget | NoStudioQuestion:
+        if selected is not None:
+            _ = studio_action_review(root, snapshot, fields)
         if review_items.pending_list_move(current) is not investigation.NoListMove.ABSENT:
             raise review_items.ReviewRecordChanged(investigation.LIST_MOVE_PENDING)
         studio_open = studio_question_open(current) and outcome in ('answer', 'question', 'later')
@@ -3168,7 +3315,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
     item = review_items.read_current(root, retained, members)
     studio_target = validate_revision(item, members)
     if outcome == 'read' and can_acknowledge_answer(item):
-        return acknowledge_answer(root, item, validate)
+        return acknowledge_answer(root, item, validate, exact_copy=selected is not None)
     if item.type == ReviewType.RESPONSE:
         return submit_response(item, outcome, words, status, validate, reserve_response_delivery)
     if waiting_change(item) or (item.state == ReviewState.VALIDATING and outcome != 'question'):
@@ -3181,7 +3328,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                 studio_target, until, words, request, status, verify_revision=validate)
         else:
             delivery, answer = review_actions.later_action(item, until, words, status,
-                verify_revision=validate, root=root, feedback_revision=revision)
+                verify_revision=validate, root=root, feedback_revision=revision, exact_copy=selected is not None)
         return ReviewActionSave(delivery, answer, words_saved=bool(words.strip()))
     if outcome not in item.actions:
         raise question_record.AnswerRefused('choose an action on this card')
@@ -3189,7 +3336,9 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
     if isinstance(source, review_items.ChangeSource):
         return submit_change(root, item, snapshot.browser, outcome, words, status, validate)
     if isinstance(source, review_items.InvestigationSource):
-        delivery, answer = review_actions.investigation_action(item, outcome, words, status, verify_revision=validate, feedback_revision=revision)
+        delivery, answer = review_actions.investigation_action(
+            item, outcome, words, status, verify_revision=validate, feedback_revision=revision,
+            exact_copy=selected is not None)
     else:
         delivery, answer = review_actions.decision_action(
             item, outcome, words, status, assignee=assignee, verify_revision=validate, feedback_revision=revision)
@@ -3204,9 +3353,9 @@ def can_acknowledge_answer(item: ReviewItem) -> bool:
     return item.unread_answer and 'read' not in item.actions
 
 
-def acknowledge_answer(root: Path, item: ReviewItem, verify_revision: Callable[[], object]
-                       ) -> ReviewActionSave:
-    review_actions.record_action(item, item.answer_read_event, root=root, check=verify_revision)
+def acknowledge_answer(root: Path, item: ReviewItem, verify_revision: Callable[[], object], *,
+                       exact_copy: bool = False) -> ReviewActionSave:
+    review_actions.record_action(item, item.answer_read_event, root=root, check=verify_revision, exact_copy=exact_copy)
     return ReviewActionSave(change_page.NoMessageDelivery(), 'marked read', words_saved=False)
 
 
@@ -3216,7 +3365,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
     fields = review_fields(body)
     key = fields['row'][0]
 
-    if snapshot is not None or 'receiver' in fields or 'studio_item' in fields:
+    if snapshot is not None or {'receiver', 'studio_item', 'list_copy'} & fields.keys():
         saved = submit_snapshot(root, snapshot if snapshot is not None else build_snapshot(root), fields, status)
         return ReviewActionResult(saved.delivery, saved.answer)
     browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(root)))

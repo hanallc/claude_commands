@@ -2028,7 +2028,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             if (view is review_page.ReviewBodyView.STUDIO_QUESTION
                                     and list_copy is review_page.ListReviewCopySelection.BY_KEY and 'list-item' in fields):
                                 selection = self.list_review_selection(server, fields['list-item'][0], key)
-                            content = (snapshot.linked_card(root, key, view=view, legacy=legacy, selection=selection)
+                            content = (snapshot.linked_card(root, key, view=view, legacy=legacy, selection=selection,
+                                                               list_item=fields.get('list-item', [''])[0])
                                        if include_done else snapshot.body(key))
                         except LookupError as error:
                             status = 404
@@ -3511,7 +3512,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Read the card or inline question for a Studio item."""
         fields = parse_qs(query, keep_blank_values=True)
         if (fields.keys() not in ({"body"}, {"body", "item"}, {"body", "item-kind"},
-                                 {"body", "list-copy"}, {"body", "list-item"})
+                                 {"body", "list-copy"}, {"body", "list-item"}, {"body", "list-copy", "list-item"})
                 or any(len(values) != 1 for values in fields.values())
                 or fields.get("item-kind", ["id"]) != ["id"]):
             self.send_detail(list_page.STUDIO_CARD_PATH, b"Open the card from Studio.", time.monotonic(), status=400)
@@ -3533,18 +3534,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         try:
             snapshot = server.review_cache.get()
             version = snapshot.version
-            if item is not None:
-                body, version = server.review_cache.studio_inline_body(snapshot, key, item)
-            else:
-                selection: review_page.LinkedCardSelection = review_page.ListReviewCopySelection.BY_KEY
-                if list_copy is not None:
-                    if not re.fullmatch(r"[0-9a-f]{20}", list_copy):
-                        raise LookupError("Invalid Review copy.")
-                    selection = review_page.ListReviewCopy(list_copy)
-                elif list_item is not None:
-                    selection = self.list_review_selection(server, list_item, key)
-                body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
-                                            allow_shown_id=allow_shown_id, selection=selection)
+            with server.list_store_access() if item is not None or (list_copy is not None and list_item) else nullcontext():
+                if item is not None:
+                    body, version = server.review_cache.studio_inline_body(snapshot, key, item)
+                else:
+                    selection: review_page.LinkedCardSelection = review_page.ListReviewCopySelection.BY_KEY
+                    if list_copy is not None:
+                        if not re.fullmatch(r"[0-9a-f]{20}", list_copy):
+                            raise LookupError("Invalid Review copy.")
+                        selection = review_page.ListReviewCopy(list_copy)
+                    elif list_item is not None:
+                        selection = self.list_review_selection(server, list_item, key)
+                    body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
+                                                allow_shown_id=allow_shown_id, selection=selection, list_item=list_item or "")
         except LookupError as error:
             status = 404
             if legacy:
@@ -3711,11 +3713,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             change = review_page.read_linked_changes(server.root, {key}, members, zone=user_zone()).get(key)
             if change is not None and review_actions.linked_change_target(staff.StaffId(keeper), item, change) is not None:
                 return change
-            records = server.list_review_records()
-            selected = list_page.linked_reviews(server.root, members, records, item).get(key)
-        if selected is None:
-            raise LookupError(message)
-        return selected
+            return server.review_cache.get().list_review_at(server.root, address, key)
 
     def studio_item_detail(self, key: str, delivery: bool) -> None:
         """Serve the details of one Studio item."""
@@ -4093,7 +4091,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             server.review_attempts.reserve_response(attempt, ReservedResponseSave(hold_id, delivery_id, target, attempt))
 
         try:
-            with server.list_store_access() if 'studio_item' in fields else nullcontext():
+            with server.list_store_access() if {'studio_item', 'list_copy'} & fields.keys() else nullcontext():
                 if attempt and fields['outcome'][0] == 'read' and words.strip():
                     saved = server.review_cache.save(body, server.delivery_status,
                                                     reserve_response_delivery=reserve_response_delivery)
@@ -5495,6 +5493,8 @@ class ConsoleReviewSnapshotCache(review_page.ReviewSnapshotCache):
                 snapshot.partial or snapshot.notices
                 or snapshot.members != fresh_for or snapshot.zone != user_zone()
                 or not list_page.review_sources_current(snapshot.source_stamps)):
+            if snapshot.saved_list_records and snapshot.members == fresh_for and snapshot.zone == user_zone():
+                return review_page.ReviewCardRecords({}, snapshot.saved_list_records, snapshot.item_targets)
             return list_page.LinkedReviewRead.FROM_DISK
         return snapshot.records
 
