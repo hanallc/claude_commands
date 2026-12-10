@@ -1469,6 +1469,7 @@ The config reader resolves the margin once. Each reservation retains its selecte
 On natedev, the sampler also recognizes nextest test binaries under `build/<crate>/<hash>/out/`.
 It requires `--exact` for this layout so that nextest's test listing does not start the test phase.
 After tests start, need equals `max(test peak so far, stored test-phase need) × stored margin`, rounded up to a whole byte.
+The service keeps this charge on the reservation, and the history row carries it as `test_phase_charge_use`.
 A matching `test:1` progress window with a current swap-backed reading replaces that need with `window peak × stored margin`.
 The test peak so far does not raise it: the window peak covers the tests that remain, the same rule as a check step.
 Without a stored need or observed test window, need remains the full step estimate.
