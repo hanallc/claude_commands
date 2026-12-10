@@ -85,8 +85,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
                 + "settings.hana-gpu=cloud_gate.conf\n" + UNREACHABLE_WAIT_FIXTURE)
             _ = (fixture.root / "cloud_gate.conf").write_text(
                 "execution_transport=hana-gpu\nspot_candidate_regions=us-east-1 us-east-2 us-west-2\n"
-                + "# range: 1..60\napi_timeout_s=30\n# whole: 1..\nhana_gpu_runs_per_region=1\n"
-                + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
+                + "# range: 1..60\napi_timeout_s=30\n# whole: 1..\nhana_gpu_runs_per_region=1\n")
             destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
                 RepositoryScope("hana", HANA_REPOSITORY), 1)
 
@@ -213,8 +212,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
         region = Pinned("us-east-1")
         with PlacementFixture() as fixture:
             _ = (fixture.root / "cloud_gate.conf").write_text(
-                "spot_candidate_regions=us-east-1\n# whole: 1..\nhana_gpu_runs_per_region=1\n"
-                + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
+                "spot_candidate_regions=us-east-1\n# whole: 1..\nhana_gpu_runs_per_region=1\n")
             self.assertEqual(service.hana_gpu_capacity(UNPINNED, {"pinned": region}, 2, evidence),
                              placement.AllowedHost())
             self.assertEqual(service.hana_gpu_capacity(region, {"automatic": UNPINNED}, 2, evidence),

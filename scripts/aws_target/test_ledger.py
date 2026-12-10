@@ -280,8 +280,7 @@ class LedgerTests(CostFixture):
         self.observe(self.start, 'running')
         self.observe(self.start + 3600, 'stopped')
         self.costs({'daily_limit_usd': '20'})
-        _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2\nroot_gib=30\n'
-            + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
+        _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2\nroot_gib=30\n')
         closed = ledger.GateReservation('closed', self.start + 120, self.start + 600, Decimal('2'), Decimal('.1'),
             ledger.GateTerminated(self.start + 360, 'i-closed'), 'm7a.4xlarge', region='us-east-2')
         crossing = replace(closed, attempt='crossing', at=midnight - 120, expires=midnight + 600,
@@ -1160,8 +1159,7 @@ class LedgerTests(CostFixture):
     def allowance_gate(self, *, region: str = 'us-east-2') -> ledger.GateReservation:
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
-        _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2 us-west-2\n# whole: 1..\nroot_gib=40\n'
-            + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
+        _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2 us-west-2\n# whole: 1..\nroot_gib=40\n')
         request = ledger.GateReservation('allowance', self.start + 3600, self.start + 7200, Decimal('.8'), Decimal('.02'),
                                          instance_type='m7a.8xlarge', region=region)
         self.assertIsInstance(self.book.reserve_gate(self.settings, request), ledger.GateReserved)
@@ -1538,8 +1536,7 @@ class LedgerTests(CostFixture):
     def test_pricing_reuses_bill_history_and_reads_new_bills_on_the_next_pass(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
-        _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2 us-west-2\n'
-            + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
+        _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2 us-west-2\n')
         state = self.book.read_snapshot()
         for number in range(1000):
             state.gate_reservations.append(ledger.GateReservation(str(number), self.start, self.start + 1200,
@@ -1560,8 +1557,7 @@ class LedgerTests(CostFixture):
     def test_gate_prices_use_the_saved_region_and_highest_unknown_region_rate(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
-        _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2 us-west-2\n'
-            + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
+        _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2 us-west-2\n')
         reading = ledger.ChargeRead('2026-01-14', self.start, self.start - 86400, self.start,
             Decimal('.6'), Decimal(0), Decimal(0), (
                 ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal('.1'), Decimal(1), 'Hrs'),
@@ -1647,8 +1643,7 @@ class LedgerTests(CostFixture):
     def test_gate_cap_uses_bills_and_reprices_existing_boxes(self) -> None:
         # One read settles each fixture bill, so the spend days show it as the bill.
         self.replace('cost_explorer_unchanged_reads', '1')
-        _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2\n'
-            + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
+        _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2\n')
         now = self.start + 120
         self.inventory(self.start - 86400)
         self.observe(self.start - 86400, 'stopped')

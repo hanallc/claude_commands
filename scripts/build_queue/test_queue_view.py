@@ -750,8 +750,7 @@ class CloudQueueViewTests(unittest.TestCase):
         write_memory_config(fixture.root / "build_admission.conf", cloud_gate_stale_pushes="3")
         _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.claude-aws.claude_commands=1\n")
         _ = (fixture.root / "cloud_gate.conf").write_text(
-            "[cloud_gate]\n# range: 5e-324..\nlog_push_s=5\n"
-            + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
+            "[cloud_gate]\n# range: 5e-324..\nlog_push_s=5\n")
         model = queue_model(fixture)
         return replace(model, reading=cloud_reading(model.reading)), fixture
 

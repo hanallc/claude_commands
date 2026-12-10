@@ -9713,8 +9713,7 @@ def write_browser_fixture(folder: Path) -> None:
         ):
             readings[name] = with_wait_reason(base, reason)
         _ = (fixture.root / "cloud_gate.conf").write_text(
-            "[cloud_gate]\n# range: 5e-324..\nlog_push_s=5\n"
-            + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
+            "[cloud_gate]\n# range: 5e-324..\nlog_push_s=5\n")
         cloud = cloud_reading(with_wait_reason(base, admission_records.StartSpacingWait(110)))
         readings["cloud"] = cloud
         first = cloud.cloud[0]

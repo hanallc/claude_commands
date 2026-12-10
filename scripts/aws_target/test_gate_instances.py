@@ -66,8 +66,7 @@ class GateInstancesTests(unittest.TestCase):
             _ = account.write_text('credentials_profile=fixture-scaler\n')
             regions = ' '.join(fake.pages)
             _ = (root / 'cloud_gate.conf').write_text(
-                f'regions={regions}\n# range: 1..60\napi_timeout_s=27\n'
-                + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
+                f'regions={regions}\n# range: 1..60\napi_timeout_s=27\n')
             with (mock.patch.dict(os.environ, {'CONF_DIR': temporary, 'USER_ZONE': 'America/New_York'}),
                   mock.patch.object(gate_instances, 'account_settings_path', return_value=account),
                   redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
