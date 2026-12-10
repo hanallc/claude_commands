@@ -8,6 +8,10 @@ from scripts.message.address import STAFF_PREFIX
 from scripts.production import staff
 
 
+class FallbackUnavailable(conf.Unusable):
+    """The duty has no holder and the console owner cannot receive the alert."""
+
+
 @dataclass(frozen=True)
 class Recipient:
     staff_id: staff.StaffId
@@ -41,10 +45,13 @@ def recipient(duty: staff.Duty, record: staff.StaffSnapshot | None = None) -> Re
         raise conf.Unusable(str(error)) from error
     if isinstance(holder, staff.StaffRow):
         return Recipient(holder.id)
-    owner = conf.read("console").text("owner.default")
+    try:
+        owner = conf.read("console").text("owner.default")
+    except conf.Unusable as error:
+        raise FallbackUnavailable(str(error)) from error
     member = record.resolve_member_reference(owner)
     if not isinstance(member, staff.StaffRow) or member not in staff.active(record, member.kind):
-        raise conf.Unusable(f"owner.default={owner!r}: no unique staff row for the {duty} alert")
+        raise FallbackUnavailable(f"owner.default={owner!r}: no unique staff row for the {duty} alert")
     return Recipient(member.id, duty)
 
 
