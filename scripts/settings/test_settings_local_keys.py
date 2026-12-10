@@ -14,13 +14,17 @@ from pathlib import Path
 from typing import cast, final, override
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.checkout_test_support import copy_startup
+from scripts.lib.checkout_test_support import copy_runtime, copy_startup
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
 
 KEYS = Path(__file__).with_name("settings_local_keys.sh")
 BASH = shutil.which("bash") or "/bin/bash"
 GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@invalid",
            "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@invalid"}
+NOTICE_HOLDER = duty_holder_fixture(staff.Duty.SETTINGS_KEY_NOTICES)
+OTHER_HOLDER = duty_holder_fixture(staff.Duty.BACKUP_ALERTS, "other-notice-holder")
 NATEDEV = {
     "enabledPlugins": {"rust-analyzer-lsp@claude-plugins-official": False, "unit-board@nate-local": True},
     "extraKnownMarketplaces": {"nate-local": {"source": {"source": "directory", "path": "/home/natepiano/.claude/mods"}}},
@@ -85,12 +89,14 @@ class SettingsFilterTests(unittest.TestCase):
         self.root = Path(temporary) / "repository with spaces"
         self.home = Path(temporary) / "home"
         self.env = {**os.environ, **GIT_ENV, "HOME": str(self.home), "CONF_DIR": str(self.root / "config"),
-                    "XDG_STATE_HOME": str(self.home / "state"), "XDG_CACHE_HOME": str(self.home / "cache")}
+                    "XDG_STATE_HOME": str(self.home / "state"), "XDG_CACHE_HOME": str(self.home / "cache"),
+                    "STAFF_FILE": str(self.home / "staff.json")}
         self.settings = self.root / "settings.json"
         self.sidecar = self.root / "settings.local-keys.json"
         self.history = self.root / "settings.local-key-notices.json"
         self.root.mkdir()
         self.home.mkdir()
+        _ = (self.home / "staff.json").write_text(staff.StaffSnapshot((NOTICE_HOLDER, OTHER_HOLDER)).encode())
         self.env.update(interpreter_cache_environment(self.home / "cache"))
         for folder in ("scripts/settings", "scripts/lib", "scripts/message", "scripts/alerts", "config"):
             (self.root / folder).mkdir(parents=True)
@@ -101,7 +107,7 @@ class SettingsFilterTests(unittest.TestCase):
             _ = shutil.copy2(KEYS.parents[1] / "lib" / name, self.root / "scripts/lib" / name)
         for name in ("send", "postmaster", "codex_daemon"):
             _ = write_config_fixture(self.root / "config" / f"{name}.conf")
-        _ = write_config_fixture(self.root / "config/settings.conf", "local_key_notice_to=fixture-owner\n")
+        _ = write_config_fixture(self.root / "config/settings.conf", "local_key_notice_to=settings-key-notices\n")
         _ = shutil.copy2(KEYS.with_name("local_key_notices.py"), self.root / "scripts/settings/local_key_notices.py")
         for name in ("__init__.py", "switch.py"):
             _ = shutil.copy2(KEYS.parents[1] / "alerts" / name, self.root / "scripts/alerts" / name)
@@ -121,6 +127,7 @@ if (root / "queue-send").exists():
     raise SystemExit(1)
 print("SENT: fixture")
 ''')
+        copy_runtime(self.root, configuration=False)
         self.write_settings({"shared": 1})
         _ = (self.root / ".gitattributes").write_text("settings.json filter=claude-settings\n")
         _ = self.git("init", "-qb", "baseline")
@@ -394,8 +401,8 @@ print("SENT: fixture")
         _ = self.refresh()
         _ = self.refresh()
         self.assertEqual(len(self.sends()), 1)
-        self.assertEqual(self.sends()[0][1], "fixture-owner")
-        _ = (self.root / "config/settings.conf").write_text("local_key_notice_to=fixture-destination\n")
+        self.assertEqual(self.sends()[0][1], f"staff:{NOTICE_HOLDER.id}")
+        _ = (self.root / "config/settings.conf").write_text("local_key_notice_to=backup-alerts\n")
         self.write_settings({"shared": 1, "theme": "dark"})
         _ = self.refresh()
         self.sidecar.unlink()
@@ -403,7 +410,7 @@ print("SENT: fixture")
         _ = self.refresh()
         sends = self.sends()
         self.assertEqual(len(sends), 2)
-        self.assertEqual(sends[1][1], "fixture-destination")
+        self.assertEqual(sends[1][1], f"staff:{OTHER_HOLDER.id}")
         self.assertEqual(sends[1][-1], f"Settings key secondKey is local on {socket.gethostname().split(".")[0]}.")
 
     def test_notices_deliver_without_the_source_checkout_on_the_import_path(self) -> None:

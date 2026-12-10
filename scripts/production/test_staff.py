@@ -23,7 +23,7 @@ from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Barrier
 from pathlib import Path
-from typing import cast, override
+from typing import IO, cast, override
 from unittest import mock
 from uuid import UUID, uuid4
 
@@ -872,6 +872,126 @@ class DocumentLookupTests(StaffCommandTestCase):
             self.assertIsNone(record.by_doc("natedev", pointer))
             self.assertIsNone(record.by_doc("natedev", unit / first.relative_to(main)))
             self.assertEqual(record.by_member_reference(bound.id), bound)
+
+
+class StaffDutyTests(StaffCommandTestCase):
+    def test_agents_duty_list_shows_the_holder(self) -> None:
+        holder = fixture_member("producer", name="cleaner")
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, holder.id)
+        before = self.staff_state()
+        result = self.agents("duty", "list")
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout.splitlines(), [
+            f"{value}: {holder.name} ({holder.id})" if value == duty else f"{value}: no holder"
+            for value in staff.Duty
+        ])
+        self.assertEqual(self.staff_state(), before)
+
+    def test_agents_duty_list_shows_no_holder(self) -> None:
+        _ = fixture_member("producer", name="producer")
+        result = self.agents("duty", "list")
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout.splitlines(), [f"{duty}: no holder" for duty in staff.Duty])
+
+    def test_known_duty_round_trips_and_non_string_duty_refuses(self) -> None:
+        row = fixture_member("producer", name="cleaner")
+        self.assertNotIn("duties", row.to_json())
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        holder = replace(row, duties=(duty,))
+        raw = holder.to_json()
+        self.assertEqual(raw["duties"], [duty.value])
+        self.assertEqual(staff.StaffRow.from_json(raw), holder)
+        self.assertNotIn("duties", staff.StaffRow.from_json({**raw, "duties": []}).to_json())
+        with self.assertRaisesRegex(staff.StaffUnreadable, "duties must be a list of strings"):
+            _ = staff.StaffRow.from_json({**raw, "duties": [1]})
+
+    def test_unknown_duties_survive_a_staff_read_and_duty_move(self) -> None:
+        holder = fixture_member("producer", name="cleaner")
+        recipient = fixture_member("producer", name="recipient")
+        moved = staff.Duty.SCRATCH_FOLDER_CLEANER
+        retained = staff.Duty.UNIT_ANOMALIES
+        saved = ["future-first", moved.value, "future-second", retained.value]
+        _ = self.write_document({"schema": 2, "rows": [
+            {**holder.to_json(), "duties": saved},
+            {**recipient.to_json(), "duties": ["future-third"]},
+        ]})
+
+        record = staff.snapshot()
+        parsed = record.by_id(holder.id)
+        assert parsed is not None
+        self.assertEqual(parsed.duties, (moved, retained))
+        self.assertEqual(parsed.unknown_duties, ("future-first", "future-second"))
+        self.assertEqual(parsed.to_json()["duties"], [moved.value, retained.value, "future-first", "future-second"])
+        self.assertEqual(staff.duty_holder(record, moved), parsed)
+
+        _ = staff.move_duty(moved, recipient.id)
+        reloaded = staff.snapshot()
+        old = reloaded.by_id(holder.id)
+        new = reloaded.by_id(recipient.id)
+        assert old is not None and new is not None
+        self.assertEqual(old.to_json()["duties"], [retained.value, "future-first", "future-second"])
+        self.assertEqual(new.to_json()["duties"], [moved.value, "future-third"])
+        self.assertEqual(staff.duty_holder(reloaded, moved), new)
+
+    def test_unknown_duties_refuse_retirement(self) -> None:
+        holder = fixture_member("producer", name="cleaner")
+        recipient = fixture_member("producer", name="recipient")
+        before = self.write_document({"schema": 2, "rows": [
+            {**holder.to_json(), "duties": [staff.Duty.SCRATCH_FOLDER_CLEANER.value, "future-duty"]},
+            recipient.to_json(),
+        ]})
+        record = staff.snapshot()
+        row = record.by_id(holder.id)
+        assert row is not None
+        refusal = "cleaner holds duties unknown to this copy: 'future-duty'. Run retirement from a current copy."
+
+        with self.assertRaises(staff.StaffRefused) as handover_error:
+            _ = staff.hand_over_retirement_duties(record, row, recipient.id)
+        self.assertEqual(str(handover_error.exception), refusal)
+        with (mock.patch.object(staff, "require_stopped"),
+              self.assertRaises(staff.StaffRefused) as retire_error):
+            _ = staff.retire(holder.id)
+        self.assertEqual(str(retire_error.exception), refusal)
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
+    def test_staff_write_refuses_two_current_duty_holders(self) -> None:
+        first = fixture_member("producer", name="first")
+        second = fixture_member("producer", name="second")
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        holder = replace(first, duties=(duty,))
+        parked = replace(second, duties=(duty,), doc=staff.WrappedDoc("natedev", self.root / "wrapped.md"))
+        before = self.write_document({"schema": 2, "rows": [holder.to_json(), parked.to_json()]})
+        with self.assertRaisesRegex(staff.StaffRefused, "several current staff rows hold the duty"):
+            _ = staff.set_doc(second.id, staff.LiveDoc("natedev", self.root / "live.md"))
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
+    def test_agents_duty_moves_one_holder_and_rejects_ineligible_recipients(self) -> None:
+        runner, unit, worker = self.tree()
+        retired = fixture_member("unit", name="old", parent=runner.id,
+                                 worktree=staff.RemovedWorktree("natedev", self.root / "old"))
+        exited = fixture_member("producer", name="exited")
+        _ = staff.set_hold(exited.id, staff.Exited("2026-12-08T00:00:00+00:00", "operator", "fixture"))
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        command = ("duty", "move", duty.value, "--to")
+        self.assertIsInstance(staff.duty_holder(staff.snapshot(), duty), staff.NoDutyHolder)
+        first = self.agents(*command, runner.id)
+        self.assertEqual((first.stdout, first.stderr), (f"{duty}: none -> {runner.name}\n", ""))
+        with self.machine("mac"):
+            second = self.agents(*command, unit.name)
+        self.assertEqual((second.stdout, second.stderr), (f"{duty}: {runner.name} -> {unit.name}\n", ""))
+        record = staff.snapshot()
+        self.assertEqual(record.by_id(runner.id), runner)
+        self.assertEqual(staff.duty_holder(record, duty), replace(unit, duties=(duty,)))
+        before = self.staff_file.read_bytes()
+        same = self.agents(*command, unit.id)
+        self.assertEqual((same.stdout, same.stderr), (f"{duty}: {unit.name} -> {unit.name}\n", ""))
+        self.assertEqual(self.staff_file.read_bytes(), before)
+        for rejected in (worker, retired, exited):
+            with self.subTest(recipient=rejected.name):
+                result = self.agents(*command, rejected.id, code=2)
+                self.assertIn("choose an active unit, showrunner, or producer", result.stderr)
+                self.assertEqual(self.staff_file.read_bytes(), before)
 
 
 class StaffTests(StaffCommandTestCase):
@@ -4122,6 +4242,44 @@ class StaffTests(StaffCommandTestCase):
         output, errors = seed.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(seed.returncode, 0, output + errors)
         self.assertEqual({row.name for row in staff.snapshot().rows}, {"outer", "child", "after"})
+
+    def test_slot_operation_reopens_a_lock_removed_after_open(self) -> None:
+        key = "producer-first-dwight"
+        path = self.staff_file.parent / "rows" / f"{key}.lock"
+        flock = fcntl.flock
+        removed: list[os.stat_result] = []
+
+        def remove_before_acquire(lock: int | IO[bytes], flags: int) -> None:
+            descriptor = lock if isinstance(lock, int) else lock.fileno()
+            if not removed and os.path.samestat(path.stat(), os.fstat(descriptor)):
+                with path.open("rb") as retiring:
+                    flock(retiring.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    removed.append(os.fstat(retiring.fileno()))
+                    path.unlink()
+            flock(descriptor, flags)
+
+        with mock.patch.object(fcntl, "flock", side_effect=remove_before_acquire), staff.slot_operation(key, "dwight"):
+            descriptor, = staff.operation_fds()
+            self.assertTrue(os.path.samestat(path.stat(), os.fstat(descriptor)))
+            self.assertFalse(os.path.samestat(path.stat(), removed[0]))
+
+    def test_producer_cleanup_keeps_the_lock_held_by_an_inherited_descriptor(self) -> None:
+        row = fixture_member("producer", name="dwight")
+        key = f"producer-first-{row.name}"
+        path = self.staff_file.parent / "rows" / f"{key}.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("ab") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with os.fdopen(os.dup(holder.fileno()), "rb") as inherited:
+                holder.close()
+                with mock.patch.dict(os.environ, {f"STAFF_ROW_FD_{key}": str(inherited.fileno())}):
+                    staff.forget_retired_producer_state(row)
+                self.assertTrue(path.is_file())
+                self.assertTrue(os.path.samestat(path.stat(), os.fstat(inherited.fileno())))
+                with path.open("rb") as probe, self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        staff.forget_retired_producer_state(row)
+        self.assertFalse(path.exists())
 
     def test_operation_joins_a_valid_inherited_lock_after_its_owner_exits(self) -> None:
         path = self.staff_file.parent / "operation.lock"
