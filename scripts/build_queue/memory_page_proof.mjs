@@ -3969,6 +3969,7 @@ try {
           return true;
         })()`);
         await waitForLine('unit-board · test affected moved from 2 to 3');
+        await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'aws', 'unit-board', 'postmaster', 'typesafe']);
         const moveStart = await grip('typesafe');
         const moveTarget = await cell('aws', 'machine');
@@ -4046,6 +4047,8 @@ try {
         assert.ok(await evaluate(`document.querySelector('.wrow[data-tip="wait:mac-only"]').textContent.includes('Newest eligible copy starts first')`));
         assert.equal(await evaluate(`document.querySelector('.wrow[data-tip="wait:mac-only"] .amounts').textContent`), '');
 
+        // The move answer changes the unnamed row's position in the stub.
+        await sent();
         unnamedPlace = 1;
         queueFixture.move_revision += 'head-undo';
         await evaluate('pageRefresh.refresh(true)');

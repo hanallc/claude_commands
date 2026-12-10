@@ -5106,8 +5106,8 @@ function installCardTransport(view){
   if(query.has('body')){
    const saved=query.has('saved');
    if(!saved) bodyReads++;
-   const body=unavailable || saved ? CARD_ERROR : fixtureBodies[query.get('body')]+
-    (recovered ? '<p>The saved question is now available.</p>' : '');
+   const body=unavailable || saved ? CARD_ERROR : fixtureBodies[query.get('body')].replace(studioDetailEnd,
+    (recovered ? '<p>The saved question is now available.</p>' : '')+studioDetailEnd);
    return Promise.resolve(new Response(body,{headers:{'X-Review-Version':version}}));
   }
   return Promise.resolve(Response.json({version,index,facts:pageRefreshFacts()}));
@@ -5825,6 +5825,54 @@ STEPS
         self.assertEqual(self.firefox_probe_results(probe.encode(), reload_page=card), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_studio_refresh_rejects_a_cut_review_card(self) -> None:
+        self.studio_card_refresh_probe(r"""
+ const notice=doc.querySelector('[data-review-card-notice]');
+ const complete=await fresh().text();
+ let reads=0;
+ win.fetch=async()=>new win.Response(++reads===1 ? complete.slice(0,-1) : complete);
+ field.value='Keep the unsent words.';
+ field.dispatchEvent(new win.Event('input',{bubbles:true}));
+ refresh();
+ await until(()=>notice.textContent==='The card could not refresh. The card is unavailable.',
+  'the card refresh error',doc.body);
+ check(form()===original && field.value==='Keep the unsent words.' && reads===1,
+  'A cut response keeps the original card and its draft.');
+ refresh();
+ await until(()=>revision()==='fresh-revision','the complete card',doc.body);
+ check(form()!==original && form().elements.feedback.value==='Keep the unsent words.' && reads===2,
+  'The next refresh uses the complete response and keeps the draft.');
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_bookmarked_review_card_rejects_a_cut_body(self) -> None:
+        from scripts.review_links.test_page_frame import window_probe_results
+
+        key = self.change_with_unread_answer()
+        place = review_page.card_url(key)
+        card = review_page.build_snapshot(self.root).body(key, view=review_page.ReviewBodyView.CARD)
+        probe = br"""<iframe></iframe><script>
+const frame=document.querySelector('iframe');
+frame.addEventListener('load',()=>{
+ const failures=[];
+ const form=frame.contentDocument.querySelector('[data-review-form]');
+ const notice=frame.contentDocument.querySelector('[data-review-card-notice]');
+ if(EARLY ? form || notice : CUT ? form || notice?.textContent!=='The card is unavailable.' : !form || notice?.textContent)
+  failures.push('The bookmark must mount only a complete card.');
+ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+frame.src=PLACE;
+</script>"""
+        title = card.index(b'</title>') + len(b'</title>')
+        for end in (title, len(card) - 1, len(card)):
+            with self.subTest(end=end):
+                script = probe.replace(b'EARLY', json.dumps(end == title).encode())
+                script = script.replace(b'CUT', json.dumps(end < len(card)).encode())
+                script = script.replace(b'PLACE', json.dumps(place).encode())
+                self.assertEqual(window_probe_results(
+                    {review_page.PAGE_PATH: card[:end], '/probe': script}, '/probe', 'firefox'), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_refresh_keeps_the_pending_show_updates_action(self) -> None:
         self.studio_card_refresh_probe(r"""
  const url=win.location.href;
@@ -5872,9 +5920,11 @@ STEPS
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_defers_refresh_until_the_later_picker_closes(self) -> None:
         self.studio_card_refresh_probe(r"""
- const reply=Promise.withResolvers();
+ const reply=Promise.withResolvers(),url=win.location.href,realFetch=win.fetch.bind(win);
  let reads=0;
- win.fetch=()=>++reads===1 ? reply.promise : Promise.resolve(fresh());
+ // Count only card reads. The page can send other requests while the replacement shows.
+ win.fetch=(target,options)=>target!==url ? realFetch(target,options)
+  : ++reads===1 ? reply.promise : Promise.resolve(fresh());
  refresh();
  const toggle=original.querySelector('[data-later-toggle]');
  toggle.click();
@@ -5883,7 +5933,11 @@ STEPS
  const time=picker.querySelector('[data-later-time]');
  time.value='14:';
  time.dispatchEvent(new win.Event('input',{bubbles:true}));
- reply.resolve(fresh());
+ // The first read must end while the picker is open. Under load the body read can take more than two frames.
+ const first=fresh(),body=first.text.bind(first),bodyRead=Promise.withResolvers();
+ first.text=async()=>{const text=await body();bodyRead.resolve();return text;};
+ reply.resolve(first);
+ await bodyRead.promise;
  await frames();
  if(form()!==original || picker.hidden || time.value!=='14:')
   throw new Error('The refresh replaced the open picker or changed its partial time.');
@@ -6023,7 +6077,7 @@ STEPS
         steps = r"""
   const requests=[],content=document.querySelector('[data-review]'),fixtureFetch=window.fetch;
   const response=(key,name)=>key in snapshots[name].bodies ? new Response(
-   snapshots[name].bodies[key]+'<span data-fixture-body="'+name+'"></span>',
+   snapshots[name].bodies[key].replace(studioDetailEnd,'<span data-fixture-body="'+name+'"></span>'+studioDetailEnd),
    {headers:{'X-Review-Version':snapshots[name].version}}) :
    new Response(null,{status:404,headers:{'X-Review-Version':snapshots[name].version}});
   let holdBody='',holdIndex=false,releaseBody,releaseIndex;
@@ -6225,7 +6279,8 @@ STEPS
      state:validating ? 'Validating' : 'Waiting',detail_revision:'saved',delivery_pending:false}));});
    if(query.has('saved')){
     reads.push(query.get('saved'));
-    const body=snapshots.fresh.bodies['change-1']+'<p data-saved-fixture>The saved result.</p>';
+    const body=snapshots.fresh.bodies['change-1'].replace(studioDetailEnd,
+     '<p data-saved-fixture>The saved result.</p>'+studioDetailEnd);
     return Promise.resolve(new Response(body,{headers:{'X-Review-Version':snapshots.fresh.version}}));
    }
    if(!query.has('body') && query.has('version')) return new Promise(()=>{});
@@ -7227,7 +7282,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             (members, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER),
         ):
             with self.subTest(reference=reference, retained_collision=roster is shared_name):
-                item = review_items.for_you_item(replace(action, requester_reference=reference, requested_by=label),
+                item = for_you.review_item(replace(action, requester_reference=reference, requested_by=label),
                                                 roster)
                 self.assertEqual((item.owner, item.source_unit), (expected, expected))
 
@@ -7314,7 +7369,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                 row = for_you.ForYouRow(f'{kind}/{uuid4()}', kind, 'Check the path', 'pwd',
                     'natedev', '/fixture', label, 'Confirm the folder.', 'The release check',
                     '2026-11-17T15:00:00+00:00', 'open', 'manual', '', requester_reference=requester)
-                item = review_items.for_you_item(row, staff.StaffSnapshot((member,)))
+                item = for_you.review_item(row, staff.StaffSnapshot((member,)))
                 self.assertEqual((item.owner, item.source_unit), (label, label))
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -7400,7 +7455,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         service_name = replace(same_name, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
                                current_session=staff.StaffId(str(uuid4())))
         # An open copy of the old action keeps its stored name; a withdrawn one never shows (nate, Nov 28).
-        action_item = review_items.for_you_item(
+        action_item = for_you.review_item(
             replace(for_you.action_row(store.get(action.key), owner.name), status='open'), members)
         other_id = self.fixture.unit.id
         keys = (question.key, action.key)
@@ -10801,7 +10856,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
     def test_recovery_alerts_the_showrunner_after_a_failed_send_and_completion_write(self) -> None:
         producer = fixture_member("producer", name="bob")
-        _ = write_config_fixture(conf.path('review_links'), 'unrouted_alert_recipient=page-owner\n')
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, self.fixture.showrunner_id)
+        _ = write_config_fixture(conf.path('review_links'), 'unrouted_alert_recipient=unrouted-alerts\n')
         question = self.file_sent_question(producer.id)
         open_record = investigation.file(producer.id, "Why did the gate stop?", "Read the gate log.",
                                          waiting_why="The producer checks the gate.")

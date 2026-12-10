@@ -2160,7 +2160,8 @@ def progress_memory(row: Reservation, reading: MeasuredMemory, attributed: Attri
         if row["step"] == "nextest" and isinstance(reading.peak_history, TestPhaseStarted):
             phase = reading.peak_history
             if isinstance(counter, progress.ProgressCounter) and counter.phase == "test:1":
-                need = test_phase_charge(replace(phase, need=replace(phase.need, bytes=window.bytes)))
+                # The window peak of the tests that remain replaces the test peak so far, the same rule as a check step.
+                need = math.ceil(window.bytes * phase.need.margin)
             else:
                 window = progress.NoMatchingProfile("test phase reset or unmatched phase")
                 need = full_need

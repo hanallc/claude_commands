@@ -444,6 +444,14 @@ def item_type_symbols() -> str:
             + symbols + '</svg>')
 
 
+# Register the Console handler before the Review links appear.
+CONSOLE_LINK_SCRIPT = """<script>
+if (window.frameElement?.consoleLinkHandler) {
+ document.addEventListener('click', window.frameElement.consoleLinkHandler);
+}
+</script>"""
+
+
 def title(text: str, page: str, version: str = "", *, status_companion: str = "",
           frozen_controls: str = "", status_options: Mapping[str, object] | None = None) -> str:
     """Build the title, refresh status, and optional frozen controls."""
@@ -463,7 +471,7 @@ def title(text: str, page: str, version: str = "", *, status_companion: str = ""
                         ('Failed', 'triangle-alert'), ('Paused', 'circle-pause')))
     heading = f'<h1 class="page-title">{html.escape(text)}</h1>'
     controls = f'<div data-page-top-controls>{frozen_controls}</div>' if frozen_controls else ''
-    return (PAGE_TOP + heading
+    return ((CONSOLE_LINK_SCRIPT if page == "review" else '') + PAGE_TOP + heading
             + '<p class="page-status" data-page-status data-state="Reading" role="status" aria-live="off" '
             + f'data-status-options="{html.escape(json.dumps(options), quote=True)}" '
             + (f'data-script-version="{version}" ' if version else '') + 'data-page-facts>'
@@ -522,6 +530,24 @@ SAVE_TIMEOUT_SCRIPT = r'''function saveTimeoutWords(error,seconds=pageRequestSec
  return error?.name==='TimeoutError' ? 'No answer in '+seconds+' s. The save can still finish.' : '';
 }
 '''
+# The HTML parser discards an incomplete marker start tag.
+STUDIO_DETAIL_END = '<meta data-studio-detail-complete="">'
+DETAIL_END_SCRIPT = '\nconst studioDetailEnd=' + json.dumps(STUDIO_DETAIL_END) + r''';
+function hasDetailEnd(text){return text.endsWith(studioDetailEnd);}
+async function readCompleteDetail(response,unavailable){
+ const text=await response.text();
+ if(!hasDetailEnd(text)) throw new Error(unavailable);
+ return text.slice(0,-studioDetailEnd.length);
+}
+'''
+
+
+def complete_detail(content: bytes) -> bytes:
+    """Mark the end of a complete HTML response."""
+    end = STUDIO_DETAIL_END.encode()
+    return content if content.endswith(end) else content + end
+
+
 TYPING_QUIET_SCRIPT = r'''function pageTypingPause(seconds){
  const quietTime=seconds*1000;
  const textField=field=>field?.isContentEditable ||
@@ -1024,7 +1050,7 @@ CONSOLE_DIALOG_ASSETS = f'<style>{CONSOLE_DIALOG_STYLE}</style><script>{CONSOLE_
 
 
 LIST_ITEM_DIALOG = (
-    '<style>#review-bug-dialog{width:min(1060px,calc(100vw - 32px))}'
+    CONSOLE_LINK_SCRIPT + '<style>#review-bug-dialog{width:min(1060px,calc(100vw - 32px))}'
     + '#review-bug-dialog .review-bug-content{display:flex;padding:0}'
     + '#review-bug-dialog iframe{width:100%;height:72dvh;border:0}</style>'
     + console_dialog('review-bug-dialog', 'review-bug-title', 'List item',

@@ -35,7 +35,8 @@ from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_page import CONTROL_SAVE_TIMEOUT, EXPIRE_SAVE
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
                                                          LAYOUT_PROOF_FONT, REVIEW_CARD_CONFLICT_CHECK,
-                                                         closes_idle_chrome, load_tests as load_tests)
+                                                         closes_idle_chrome, complete_studio_detail,
+                                                         load_tests as load_tests)
 
 
 class ListPageFirefoxTests(ListPageFixture):
@@ -1250,7 +1251,8 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  await report();
 })();'''
         page = page.replace(b"</body>", b"<script>" + (WINDOW_PROBE + probe).encode() + b"</script></body>", 1)
-        card = b'<!doctype html><html data-theme="dark"><body><p>Review card fixture</p></body></html>'
+        card = complete_studio_detail(
+            '<!doctype html><html data-theme="dark"><body><p>Review card fixture</p></body></html>').encode()
         # The probe uses the module Chrome and the shared Firefox. Close the idle fixture Chrome first.
         if self._chrome is not None:
             self._chrome.close()
@@ -1278,7 +1280,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
               patch.object(change_review, "lists_directory", return_value=self.root)):
             snapshot = review_page.build_snapshot(root)
             page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
-            card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
+            card = complete_studio_detail(snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()).encode()
         probe = br'''<script>
 (async()=>{
  const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
@@ -1547,7 +1549,12 @@ async function inspect(){
   source.click();
   const frame=dialog.querySelector('iframe:not([hidden])');
   if(!frame) throw new Error('The card frame is missing.');
-  return new Promise(resolve=>frame.addEventListener('load',()=>resolve(frame.contentDocument),{once:true}));
+  return new Promise(resolve=>frame.addEventListener('load',()=>{
+   const card=frame.contentDocument;
+   check(frame.isConnected && card.URL===frame.src && card.querySelector('.review-box') &&
+    getComputedStyle(frame).visibility==='visible','Firefox loads the card at the iframe source.');
+   resolve(card);
+  },{once:true}));
  };
  async function inspectLater(cardDoc){
   const cardWin=cardDoc.defaultView,box=cardDoc.querySelector('.review-box');
@@ -1955,15 +1962,16 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 </script>'''.replace('WAITING_KEY', json.dumps(waiting_key)).replace('CONFLICT_CHECK', REVIEW_CARD_CONFLICT_CHECK).replace(
             'REVIEW_TITLE', json.dumps(title)).replace('TALL_TITLE', json.dumps("\n".join(tall_title)))
         standalone_probe = '<script>' + REVIEW_CARD_CONFLICT_CHECK + r'''
-(async()=>{
+document.addEventListener('DOMContentLoaded',async()=>{
  const failures=[];
  try{
+  if(!document.querySelector('.review-box [data-review-form]')) throw new Error('The checked Review card has no form.');
   await checkReviewCardConflict(document,'standalone',(ok,text)=>{if(!ok) failures.push(text);},async()=>{
    if(!(await fetch('/advance-overlay',{method:'POST'})).ok) throw new Error('The source change could not be updated.');
   });
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();
+},{once:true});
 </script>'''
         shell = shell.replace('</body>', probe + '</body>')
         proof = os.environ.get("LIST_OVERLAY_SCREENSHOT")
@@ -1991,20 +1999,16 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                     def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                               headers: dict[str, str], prepared: bytes, *,
                                               cache_gzip: bool = False) -> None:
-                        if content_type.startswith("text/html") and self.path in (
-                                studio_page.PAGE_PATH + "?direct=1", studio_page.PAGE_PATH + "?direct=1&short=1"):
-                            content = content.replace(b'</body>', probe.encode() + b'</body>')
-                            prepared = b""
+                        if status == 200 and content_type.startswith("text/html"):
+                            if self.path in (studio_page.PAGE_PATH + "?direct=1",
+                                             studio_page.PAGE_PATH + "?direct=1&short=1"):
+                                content = content.replace(b'</body>', probe.encode() + b'</body>', 1)
+                                prepared = b""
+                            elif self.path.endswith("&standalone-proof=1"):
+                                content = content.replace(b'</body>', standalone_probe.encode() + b'</body>', 1)
+                                prepared = b""
                         super().send_encoded_response(status, content, content_type, headers, prepared,
                                                       cache_gzip=cache_gzip)
-
-                    @override
-                    def review_response(self, content: bytes, content_type: str, prepared: bytes = b"", *,
-                                        version: str = "", status: int = 200) -> None:
-                        if self.path.endswith("&standalone-proof=1") and status == 200:
-                            content = content.replace(b'</body>', standalone_probe.encode() + b'</body>')
-                            prepared = b""
-                        super().review_response(content, content_type, prepared, version=version, status=status)
 
                     @override
                     def send_head(self) -> BinaryIO | None:
@@ -2233,6 +2237,9 @@ frame.addEventListener('load',async()=>{
   check(consolePlace()===win.location.href,'the console recorded '+consolePlace()+' instead of '+win.location.href);
   if(number==='99' || scenario==='closed'){
    const message=number==='29' ? 'Item #29 is closed' : 'Item #99 is not on the List';
+   // A closed target shows its notice only after the Closed rows read fails, which can come late under load.
+   const shown=()=>{const n=missing();return n && !n.hidden && n.textContent===message && inView(n);};
+   for(const end=performance.now()+10000;!shown() && performance.now()<end;) await frames(win);
    const notice=missing();
    check((!target || target.hidden) && pageNotice.hidden && notice===sourceNotice() && !notice.hidden &&
     notice.textContent===message && inView(notice),'The expanded row shows the target notice.');
