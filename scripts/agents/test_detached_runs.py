@@ -176,7 +176,9 @@ class DetachedRunsTests(unittest.TestCase):
                                                         "XDG_STATE_HOME": str(self.root / "state"),
                                                         "DESIGN_ROLES_STATE": str(self.root / "astra/design-roles"),
                                                         "UNIT_RUN_DIR": str(self.session),
-                                                        "BUILDLOG_SCOPE": "0"}))
+                                                        "BUILDLOG_SCOPE": "0",
+                                                        "BUILDLOG_ITEM": "L2467",
+                                                        "BUILDLOG_ITEM_SOURCE": "STANDING"}))
         config = self.root / "config"
         config.mkdir()
         for name in ("detached_runs", "send", "postmaster", "codex_daemon", "direct", "shutdown"):

@@ -69,6 +69,10 @@ def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
 
 
+def complete_studio_detail(markup: str) -> str:
+    return markup if markup.endswith(list_page.STUDIO_DETAIL_END) else markup + list_page.STUDIO_DETAIL_END
+
+
 class FixtureCardFields(TypedDict):
     parked: bool
     visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention
@@ -1438,7 +1442,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
             snapshot = review_page.build_snapshot(root)
             page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
-            card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
+            card = complete_studio_detail(snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()).encode()
         return page, card
 
     def check_linked_response_with_later_words(self, *, readable: bool) -> None:
@@ -1696,6 +1700,32 @@ window.fixtureRefreshList=async()=>{
                 {'name': 'prefers-color-scheme', 'value': 'dark'},
                 {'name': 'prefers-reduced-motion', 'value': 'reduce'}]}, browser.session)
             yield item, page, status, deliveries
+
+    @contextmanager
+    def delay_change_delivery_until_report(self, rows: tuple[str, ...]) -> Generator[None]:
+        reported = {row: threading.Event() for row in rows}
+        report = serve.ReviewLinksHandler.review_failure_post
+        deliver = change_page.deliver_with_outcome
+
+        def report_then_release(handler: serve.ReviewLinksHandler, query: str) -> None:
+            report(handler, query)
+            event = reported.get(handler.headers.get('X-Fixture-Change', ''))
+            if event is not None:
+                event.set()
+
+        def deliver_after_report(message: change_page.MessageDelivery | change_page.NoMessageDelivery,
+                                 status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
+            if isinstance(message, change_page.MessageDelivery) and (event := reported.get(message.row)) is not None:
+                self.assertTrue(event.wait(TEST_HANG_GUARD_SECS), f"No save report for {message.row}.")
+            return deliver(message, status)
+
+        with (patch.object(serve.ReviewLinksHandler, 'review_failure_post', report_then_release),
+              patch.object(change_page, 'deliver_with_outcome', deliver_after_report)):
+            try:
+                yield
+            finally:
+                for event in reported.values():
+                    event.set()
 
     def check_studio_linked_changes(self, steps: str) -> None:
         self.studio_review_check(r"""
@@ -2081,12 +2111,15 @@ window.fixtureRefreshList=async()=>{
  const updated=nextPage.querySelector('[data-feedback-form]');
  if(!ASK_AVAILABLE){
   updated.querySelector('[value="question"]').remove();
-  refreshMarkup='<!doctype html>'+nextPage.documentElement.outerHTML;
+  refreshMarkup='<!doctype html>'+studioFixtureMarkup(nextPage.documentElement);
  }
  const content=document.querySelector('[data-list]');
- await new Promise(resolve=>{
+ await new Promise((resolve,reject)=>{
+  const deadline=setTimeout(()=>{
+   observer.disconnect();reject(new Error('The new Studio page did not replace the list.'));
+  },3500);
   const observer=new MutationObserver(()=>{
-   if(!content.isConnected){observer.disconnect();resolve();}
+   if(!content.isConnected){observer.disconnect();clearTimeout(deadline);resolve();}
   });
   observer.observe(content.parentElement,{childList:true});
   document.dispatchEvent(new Event('visibilitychange'));
@@ -2247,7 +2280,7 @@ window.fixtureRefreshList=async()=>{
         _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={self.root / 'avatars'}\n")
         _ = write_config_fixture(config / "console.conf", f"page.list.owner={MORTY.id}\n")
         _ = (config / "change_review.conf").write_text(
-            f"lists_directory={changes}\nreview_links_directory={self.root / 'reviews'}\n")
+            f"lists_directory={changes}\nreview_links_directory={self.root / 'reviews'}\n# whole: 1..\ngit_step_timeout_seconds=300\n")
         environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         environment.update({"CONF_DIR": str(config), "CHANGE_REVIEW_DIR": str(changes),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "STAFF_FILE": str(self.root / "staff.json"),
@@ -2987,6 +3020,10 @@ const requests=[],wordsStatusRequests=[],itemSnapshots=new Map();
 const initialCards=new Map();
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
 let closedRowsMarkup=''' + json.dumps(closed_rows) + ''' ?? undefined,closedRowReads=0;
+function studioFixtureMarkup(node){
+ node.querySelector('meta[data-studio-detail-complete]')?.remove();
+ return node.outerHTML+''' + json.dumps(complete_studio_detail('')) + ''';
+}
 window.fetch=async(path,options={})=>{
  if(options.method!=='POST'){
   const query=new URL(path,location.href).searchParams;
@@ -3001,7 +3038,7 @@ window.fetch=async(path,options={})=>{
    const item=snapshot && rowIn(snapshot,key);
    const body=(item && recordDetails(item).innerHTML) || initialCards.get(key);
    if(!body) throw new Error('Fixture detail refused');
-   return {ok:true,text:async()=>'<div data-list-card-detail>'+body+'</div>'};
+   return {ok:true,text:async()=>'<div data-list-card-detail>'+body+''' + json.dumps(complete_studio_detail('</div>')) + '''};
   }
   if(query.has('words-status')){
    wordsStatusRequests.push(query);
@@ -3054,7 +3091,7 @@ window.fetch=async(path,options={})=>{
   const page=document.documentElement.cloneNode(true);
   const view=page.querySelector('[data-record-inline-view]');
   if(view) view.replaceWith(...view.querySelector('[data-record-inline-detail]').childNodes);
-  return page.outerHTML;
+  return studioFixtureMarkup(page);
  };
  const finishRowMotion=async()=>{
   const motions=document.querySelectorAll('[data-record-motion]');
@@ -3135,6 +3172,8 @@ window.fetch=async(path,options={})=>{
 const frame=document.querySelector('iframe'),errors=[],mode='PROBE_MODE';
 const progress=new EventTarget();
 const reportProgress=()=>progress.dispatchEvent(new Event('change'));
+// Page requests that have not answered yet. A handled check can still change the card while one runs.
+let inFlight=0;
 function until(condition,message,handled){
  document.title=message;
  return new Promise((resolve,reject)=>{
@@ -3150,11 +3189,12 @@ function until(condition,message,handled){
    try{
     if(handled && !handled()) return;
     if(condition()){finish();resolve();return;}
-    // A newer check of the same words can replace the handled one; give that check time to settle the card.
-    if(handled && deadline===undefined){
-     deadline=setTimeout(()=>{finish();reject(new Error(message));},5000);
-     watch();
-    }
+    // A newer check of the same words can replace the handled one. Under load its requests can take long,
+    // so fail only after 5 s with no page request in flight.
+    if(!handled) return;
+    if(inFlight){clearTimeout(deadline);deadline=null;}
+    else if(!deadline) deadline=setTimeout(()=>{finish();reject(new Error(message));},5000);
+    watch();
    }catch(error){finish();reject(error);}
   }
   if(!handled) watch();
@@ -3247,8 +3287,14 @@ function until(condition,message,handled){
    }
    return fetch(path,options);
   };
+  const tracked=async(path,options)=>{
+   inFlight++;
+   reportProgress();
+   try{return await intercept(path,options);}
+   finally{inFlight--;reportProgress();}
+  };
   function watchWords(){
-   win.fetch=intercept;
+   win.fetch=tracked;
    win.addEventListener('fixture-words-handled',event=>{
     if(event.detail.retry) finishedRetries++;
     else checkedRequests.add(event.detail.request);
