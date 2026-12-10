@@ -7,11 +7,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast, override
+from threading import Barrier
 
-from scripts.astra import astra_work  # noqa: E402
+from scripts.astra import astra_work, design_roles  # noqa: E402
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.stop_injection_test_support import InjectedStop, stop_once
 
@@ -46,6 +49,93 @@ class AstraWorkTests(unittest.TestCase):
             ],
             "phase": {"id": "5", "instance_id": "instance-five", "status": "completed"},
         }), encoding="utf-8")
+
+    def test_concurrent_document_requests_bind_one_brief_and_profile(self) -> None:
+        checkout = self.root.resolve()
+        revision = astra_work.job_revision(checkout, self.document.name)
+        brief = astra_work.DocumentBrief("fixture-caller", "design-001", "designer", "layout #1",
+                                        str(checkout), self.text_file.read_text(), (revision,), (revision.path,))
+        profile = astra_work.JobProfile("claude", "opus", "high", "", "claude1")
+        journal = checkout / "job"
+        both_ready = Barrier(2)
+
+        def reserve(_index: int) -> astra_work.DocumentJob:
+            _ = both_ready.wait(timeout=TEST_HANG_GUARD_SECS)
+            return astra_work.reserve_document_job(journal, brief, profile)
+
+        with ThreadPoolExecutor(max_workers=2) as execution:
+            first, second = execution.map(reserve, range(2))
+
+        self.assertEqual(first, second)
+        self.assertEqual(first, astra_work.read_document_job(journal))
+        self.assertEqual(first.id, astra_work.document_job_id(brief.caller, brief.request_id))
+        self.assertIsInstance(first.launch, astra_work.JobLaunchNotStarted)
+        self.assertEqual(first.brief.profile_name, "layout #1")
+        self.assertEqual((first.brief.prior_findings, first.brief.rulings, first.brief.nate_decisions), ((), (), ()))
+        updated_profile = replace(profile, model="sonnet")
+        self.assertEqual(astra_work.reserve_document_job(journal, brief, updated_profile), first)
+        _ = self.document.write_text("# Another revision\n")
+        changed = replace(brief, documents=(astra_work.job_revision(checkout, self.document.name),))
+        with self.assertRaisesRegex(ValueError, "different inputs"):
+            _ = astra_work.reserve_document_job(journal, changed, profile)
+        self.assertEqual(astra_work.read_document_job(journal), first)
+
+    def test_document_job_journal_preserves_launch_and_outcome(self) -> None:
+        checkout = self.root.resolve()
+        brief = astra_work.DocumentBrief("fixture-caller", "review-001", "reviewer", "", str(checkout),
+                                        "Review the plan.", (), (), prior_findings=("F001",),
+                                        rulings=("Check the exact checkout.",), nate_decisions=("Keep the worker role.",))
+        profile = astra_work.JobProfile("codex", "gpt-6-astra", "xhigh", "", "codex1")
+        journal = checkout / "journal"
+        saved = astra_work.reserve_document_job(journal, brief, profile)
+        store = checkout / "private-native-store"
+        launched = astra_work.JobLaunchUnproved("natedev", "2026-12-07T22:00:00+00:00", "fixture-herdr", str(store))
+        proved = astra_work.JobLaunchProved(launched.host, launched.started_at, launched.herdr_session,
+                                            launched.account_home, "native-id", "w1:p1", "terminal", str(store), pid=123)
+        for state in (replace(saved, launch=launched), replace(saved, launch=proved),
+                      replace(saved, launch=proved, outcome=astra_work.DocumentJobOutcome(
+                          "interrupted", "The fixture stopped.", "notice-001", cleaned=True))):
+            with self.subTest(launch=type(state.launch).__name__, outcome=type(state.outcome).__name__):
+                astra_work.write_document_job(journal, state)
+                self.assertEqual(astra_work.reserve_document_job(journal, brief, profile), state)
+        path = journal / astra_work.JOB_FILE
+        _ = path.write_text(path.read_text().replace("Review the plan.", "Review another plan."))
+        with self.assertRaisesRegex(ValueError, "identity or brief changed"):
+            _ = astra_work.read_document_job(journal)
+
+    def test_document_revision_rejects_a_symlink_and_a_path_outside_the_checkout(self) -> None:
+        checkout = self.run_directory.resolve()
+        link = checkout / "linked.md"
+        link.symlink_to(self.document)
+        for path in (str(link), str(self.document)):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "canonical path"):
+                _ = astra_work.job_revision(checkout, path)
+
+    def test_empty_review_list_denies_checkout_reads_and_codex_shell_tools(self) -> None:
+        checkout = self.root.resolve()
+        folder = checkout / "job"
+        brief = astra_work.DocumentBrief("consultation:fixture", "read-guard", "reviewer", "",
+                                        str(checkout), "Inspect the brief.", (), ())
+        profile = astra_work.JobProfile("codex", "gpt-6-astra", "xhigh", "", "codex1")
+        _ = astra_work.reserve_document_job(folder, brief, profile)
+        _ = (folder / "brief.md").write_text(brief.prompt)
+        for tool, inputs in (("read_file", {"path": str(self.document)}), ("grep_files", {}),
+                             ("shell_command", {"command": f"cat {folder / 'brief.md'}"})):
+            with self.subTest(tool=tool):
+                self.assertTrue(astra_work.document_job_tool_denial(folder, {
+                    "tool_name": tool, "tool_input": inputs, "cwd": str(checkout)}, "codex"))
+        self.assertEqual(astra_work.document_job_tool_denial(folder, {"tool_name": "read_file", "cwd": str(checkout),
+            "tool_input": {"path": str(folder / "brief.md")}}, "codex"), "")
+
+    def test_held_designer_guide_matches_main(self) -> None:
+        expected = (
+            "# Astra designer\n\n"
+            "Writes the assigned design and revises it in the same thread. Answers each\n"
+            "finding with a change or a cited disagreement.\n\n"
+            "Does not accept its design, implement the feature, edit unassigned files,\n"
+            "direct members, or settle a user process choice.\n\n"
+        )
+        self.assertEqual(design_roles.designer_instructions(), expected)
 
     def brief(self, phase: str = "4") -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(SCRIPT), "brief", "--run-directory", str(self.run_directory),
@@ -172,7 +262,6 @@ class AstraWorkTests(unittest.TestCase):
             with self.subTest(changed=changed):
                 _ = path.write_text("<!-- astra_work " + json.dumps(changed) + " -->\n", encoding="utf-8")
                 self.assertIsInstance(astra_work.read_header(path), astra_work.HeaderInvalid)
-
 
 if __name__ == "__main__":
     _ = unittest.main()

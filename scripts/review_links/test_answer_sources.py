@@ -35,6 +35,7 @@ from scripts.production import (
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
+from scripts.review_links import list_question_delivery
 from scripts.review_links import (
     answer_sources, change_browser, change_page, image_store, images, list_draft, list_page, new_item_dialog,
     question_path, question_record, reply_proofs,
@@ -526,7 +527,7 @@ class AnswerSourceTests(unittest.TestCase):
                 item, = (item for item in the_list.records(KEEPER.id)
                          if item.native_question == the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
                 status = change_page.DeliveryStatus(self.review)
-                _ = the_list.ask_question(KEEPER.id, item.id,
+                _ = list_question_delivery.ask_question(KEEPER.id, item.id,
                     the_list.PageRequest(f"studio-{close.__name__}", "question", "Which layout fits?"), status)
                 waiting = the_list.load(KEEPER.id, item.id)
                 self.assertTrue(the_list.has_open_followup(waiting))
@@ -582,7 +583,7 @@ class AnswerSourceTests(unittest.TestCase):
 
                 if newer_ask:
                     status = change_page.DeliveryStatus(self.review)
-                    _ = the_list.ask_question(KEEPER.id, item.id,
+                    _ = list_question_delivery.ask_question(KEEPER.id, item.id,
                         the_list.PageRequest(f"newer-{close.__name__}", "question", "What should we test next?"), status)
                     current = the_list.load(KEEPER.id, item.id)
                     followup, = (question for question in current.questions if question.answer is None)
@@ -607,7 +608,7 @@ class AnswerSourceTests(unittest.TestCase):
                 key = review_items.question_record_key(record)
                 item, = (item for item in the_list.records(KEEPER.id)
                          if item.native_question == the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
-                _ = the_list.ask_question(KEEPER.id, item.id,
+                _ = list_question_delivery.ask_question(KEEPER.id, item.id,
                     the_list.PageRequest(f"studio-{close.__name__}", "question", "How long?"), status)
                 with patch.object(update_registration, "review_console_reply", return_value=console_text.Settled("Two minutes.")), redirect_stdout(io.StringIO()):
                     update_registration.reply(scope, title, "Two minutes.")
@@ -1167,7 +1168,7 @@ class AnswerSourceTests(unittest.TestCase):
                 answering = answer.submit(change_browser.submit_question, question, "answer", "Use plan A.", status,
                                           save=change_browser.SelectedQuestionSave())
                 self.assertTrue(at_owner.wait(timeout=3))
-                asking = ask.submit(the_list.ask_question, KEEPER.id, item.id, request, status)
+                asking = ask.submit(list_question_delivery.ask_question, KEEPER.id, item.id, request, status)
                 self.assertTrue(at_delivery.wait(timeout=3))
             finally:
                 proceed.set()
@@ -2815,6 +2816,9 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual((items[open_key].state, items[open_key].marks),
                          (the_list.ItemState.NEW, {the_list.ItemMark.NEEDS_ME}))
         self.assertIs(closed.question_kind, the_list.QuestionItemKind.TO_NATE)
+        for item in (closed, items[open_key]):
+            self.assertEqual(item.requested_by, ASKER.id)
+            self.assertEqual(next(the_list.log_field_changes(item))["requested_by"], ASKER.id)
         self.assertIs(closed.state, the_list.ItemState.CLOSED)
         self.assertEqual(closed.log[-1].what, the_list.FieldChange(
             "Closed", {"closing_words": "Closed when questions became items"}))
@@ -3099,6 +3103,25 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual((item.state, item.marks),
                          (the_list.ItemState.NEW, {the_list.ItemMark.NEEDS_ME}))
 
+    def test_move_review_wait_preserves_the_requester_for_each_question_direction(self) -> None:
+        fields: update_registration.OutstandingItem = {
+            "since": FILED, "text": "Choose a plan", "question": "Which plan?",
+            "followup": {"text": "Which plan?", "sent": FILED},
+        }
+        staff_key = self.native("staff-wait", fields)
+        request = f"r6-{'3' * 32}-question-{OWNER.id}"
+        nate_key = self.native("nate-wait", {**fields, "review_id": "Q1",
+            "review_submission": new_item_dialog.stored_submission(origin(request))})
+
+        self.assertEqual(len(the_list.move_review_waits(self.review, MEMBERS)), 2)
+        items = {item.report.evidence_key: item for item in the_list.records(KEEPER.id)
+                 if isinstance(item.report, the_list.ListReport)}
+        for key, requester in ((staff_key, ASKER.id), (nate_key, the_list.RequestedBy.NATE)):
+            with self.subTest(key=key):
+                item = items[key]
+                self.assertEqual(item.requested_by, requester)
+                self.assertEqual(next(the_list.log_field_changes(item))["requested_by"], requester)
+
     def test_move_review_wait_question_report_keeps_its_destination_and_ordinary_workflow(self) -> None:
         request = f"r6-{'3' * 32}-question-{OWNER.id}"
         submission = origin(request)
@@ -3323,7 +3346,7 @@ class AnswerSourceTests(unittest.TestCase):
         item = the_list.load(destination.keeper, f"L{destination.number}")
         self.assertIs(item.state, the_list.ItemState.WORKING)
         with patch.object(change_page, "send_question") as send:
-            delivery = the_list.ask_question(KEEPER.id, item.id,
+            delivery = list_question_delivery.ask_question(KEEPER.id, item.id,
                 the_list.PageRequest("followup", "question", "What did the check show?"),
                 change_page.DeliveryStatus(self.review))
             send.assert_not_called()
@@ -4372,7 +4395,8 @@ class AnswerSourceTests(unittest.TestCase):
         cases = (((), ASKER.id), *(((ReviewLog(READ, "nate", words),), OWNER.id) for words in (
             "approve: Continue.", "decline: Stop.", "Superseded followup: Which route?",
             "User chose approve before the answer; superseded the previous wait.",
-            "Review C1: works superseded the question Q1 before the answer arrived.")))
+            "Review C1: works superseded the question Q1 before the answer arrived.",
+            "Change review #2290: works superseded the question before the answer arrived.")))
         for number, (events, author) in enumerate(cases, 1):
             with self.subTest(events=events, author=author):
                 name, request = f"tagged-initial-{number}", f"request-123456789{number}"

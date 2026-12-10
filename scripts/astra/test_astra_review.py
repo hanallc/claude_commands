@@ -137,8 +137,8 @@ class AstraReviewTests(StaffTestCase):
             _ = reply.write_text("Held reviewer evidence.\n")
             return design_roles.SubmittedRoleTurn(reply, design_roles.design_directory(design.placement.design_id))
 
-        with patch.dict(os.environ, {**self.environment, "CLAUDE_CODE_SESSION_ID": "fixture-holder"}), \
-                patch.object(staff, "runtime_id", return_value="fixture-holder"), \
+        with patch.dict(os.environ, {**self.environment, "CODEX_THREAD_ID": fixture_runtime_id("fixture-holder")}), \
+                patch.object(astra_review, "fresh_review", side_effect=AssertionError("held review started a fresh job")), \
                 patch.object(design_roles, "dispatch_turn", side_effect=dispatch), \
                 patch.object(astra_review, "workers_label", side_effect=AssertionError("held review started a fresh exec")), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
@@ -163,8 +163,8 @@ class AstraReviewTests(StaffTestCase):
         self.assertEqual(self.world.requests, [])
 
     def test_busy_held_reviewer_is_reported_without_a_fresh_thread_or_prompt(self) -> None:
-        with patch.dict(os.environ, {**self.environment, "CLAUDE_CODE_SESSION_ID": "fixture-holder"}), \
-                patch.object(staff, "runtime_id", return_value="fixture-holder"), \
+        with patch.dict(os.environ, {**self.environment, "CODEX_THREAD_ID": fixture_runtime_id("fixture-holder")}), \
+                patch.object(astra_review, "fresh_review", side_effect=AssertionError("busy role started a fresh job")), \
                 patch.object(design_roles, "dispatch_turn", side_effect=AssertionError("busy role dispatched")), \
                 patch.object(astra_review, "workers_label", side_effect=AssertionError("busy role used fresh exec")), \
                 contextlib.redirect_stderr(io.StringIO()) as errors:
@@ -195,6 +195,24 @@ class AstraReviewTests(StaffTestCase):
         })
         stamp = datetime.fromisoformat(cast(str, saved["assigned_at_utc"]).replace("Z", "+00:00"))
         self.assertEqual(stamp.utcoffset(), timedelta(0))
+
+    def test_unregistered_caller_waits_for_the_legacy_review_and_prints_it(self) -> None:
+        self.assertIsNone(staff.snapshot().by_current_session(self.environment["CODEX_THREAD_ID"]))
+        with (patch.object(astra_review, "fresh_review", side_effect=AssertionError("started a document job")),
+              patch.object(astra_review, "read_review_caller", wraps=astra_review.read_review_caller) as read):
+            result = self.run_script(str(self.document))
+        read.assert_called_once_with()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(self.fixture.agent.final, result.stdout)
+        self.assertIn(("agent", "wait"), [entry[:2] for entry in self.world.commands])
+
+    def test_staff_read_failure_keeps_the_original_error(self) -> None:
+        failure = staff.StaffUnreadable("fixture staff read failed")
+        with (patch.object(staff, "snapshot", side_effect=failure) as snapshot,
+              self.assertRaises(staff.StaffUnreadable) as caught):
+            _ = self.run_script(str(self.document))
+        self.assertIs(caught.exception, failure)
+        snapshot.assert_called_once_with()
 
     def test_phase_prompt_copies_the_selected_open_phase_and_history_identity(self) -> None:
         unit = self.root / "unit-run"
@@ -405,7 +423,32 @@ class AstraReviewTests(StaffTestCase):
                 self.assertEqual(len(self.world.closed), 1)
                 self.assertIn("w1:p0", self.world.locations)
 
-    def test_staff_review_uses_its_staff_target_and_saves_the_report(self) -> None:
+    def test_enrolled_showrunner_without_a_run_gets_a_consultation(self) -> None:
+        main = self.root / "main"
+        integration = self.root / "integration"
+        main.mkdir()
+        integration.mkdir()
+        paths = EnrolledPaths(main, main / "production.md", main / "LOG.md", main / "notes", integration)
+        _ = paths.live_doc.write_text("# Production\n")
+        owner = fixture_member("showrunner", name="astra-showrunner",
+                               doc=staff.LiveDoc(remote.local_machine(), paths.live_doc))
+        self.assertIsInstance(owner.run, staff.NoRun)
+        self.environment["CODEX_THREAD_ID"] = str(owner.current_session)
+        self.world.activate(str(owner.current_session), "w1:p0", "codex")
+        before = staff.snapshot().rows
+
+        with patch.object(worker_panes, "resolve_production_paths", return_value=paths):
+            result = self.run_script(str(self.document))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        command = self.router.commands[-1]
+        self.assertEqual(command[command.index("--target") + 1], "consultation-pane")
+        self.assertEqual(self.router.recorder_commands, [])
+        self.assertEqual(staff.snapshot().rows, before)
+        self.assertIn(self.fixture.agent.final, result.stdout)
+        self.assertEqual(self.saved_prompt().with_name("review.md").read_text().strip(), self.fixture.agent.final)
+
+    def test_staff_review_saves_the_report_for_units_and_explicit_showrunner_assignments(self) -> None:
         ordinary_owner = self.fixture.fixture.parent
         for scenario in ("unit", "enrolled", "end prepared run", "end prepared run during admission",
                          "recorder state appears during start", "recover after release", "release interrupted",
@@ -430,7 +473,6 @@ class AstraReviewTests(StaffTestCase):
                     reviewed_run.mkdir(parents=True)
                     owner = staff.set_run(owner.id, staff.OpenRun(reviewed_run))
                     _ = context.enter_context(patch.object(worker_panes, "resolve_production_paths", return_value=paths))
-                    _ = context.enter_context(patch.object(astra_review, "run_folder", return_value=reviewed_run))
                 self.environment["CODEX_THREAD_ID"] = str(owner.current_session)
                 self.world.activate(self.environment["CODEX_THREAD_ID"], "w1:p0", "codex")
                 state_file = reviewed_run / unit_runs.STATE_FILE
@@ -497,15 +539,27 @@ class AstraReviewTests(StaffTestCase):
                 self.fixture.agent.without_done = False
                 self.fixture.agent.finish_after = 1
                 with self.world.process_starts():
-                    result = self.run_script(str(self.document))
+                    if scenario == "unit":
+                        result = self.run_script(str(self.document))
+                        command = self.router.commands[-1]
+                        self.assertEqual(command[command.index("--target") + 1], "staff-worker")
+                        self.assertEqual(command[command.index("--policy") + 1], "astra-reviewer")
+                        run = Path(command[command.index("--session-dir") + 1])
+                        review = run / "review.md"
+                        self.assertIn(f"Submitted: {review}", result.stdout)
+                    else:
+                        run = reviewed_run
+                        review = run / "review.md"
+                        prompt = run / "prompt.md"
+                        _ = prompt.write_text(astra_review.review_prompt(self.document, ""))
+                        arguments = ["--role", "review", "--operation", "astra-review", "--target", "staff-worker",
+                                     "--policy", "astra-reviewer", "--new-worker", "astra-reviewer",
+                                     "--session-dir", str(run), "--cwd", str(self.root), "--prompt", str(prompt),
+                                     "--reply-file", str(review)]
+                        result = invoke_cli(assign, assign.main, arguments, self.environment, self.root)
+                        self.assertIn("submitted", result.stdout.splitlines(), result.stderr)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                command = self.router.commands[-1]
-                self.assertEqual(command[command.index("--target") + 1], "staff-worker")
-                self.assertEqual(command[command.index("--policy") + 1], "astra-reviewer")
-                run = Path(command[command.index("--session-dir") + 1])
-                review = run / "review.md"
                 self.assertFalse(review.exists())
-                self.assertIn(f"Submitted: {review}", result.stdout)
                 self.assertNotIn(self.fixture.agent.final, result.stdout)
                 pending = self.run_script("--read", str(review), "--run-directory", str(run))
                 self.assertEqual(pending.returncode, 1)

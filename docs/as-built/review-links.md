@@ -867,9 +867,10 @@ The console badge can show a partial count from readable sources.
 Review requests For you rows with `for-you=1` on index requests.
 The server omits those rows from index responses to older tabs.
 
-`/console/review.html` replaces the Changes, Questions and Investigations navigation pages.
-The old addresses redirect to Review with the corresponding type filter.
+`/console/review.html` is the Review navigation page.
+Old Questions and Investigations addresses redirect to Review with their type filter.
 The redirect retains the owner, filters, sort and open item.
+The old Changes address redirects to Review. A Changes address with a record key opens its card.
 Legacy `row` fields become `item` fields.
 Old Investigations links with `show=not-read`, `show=answer ready`, or `show=read` select Open.
 Old Investigations links with `show=open` select Open.
@@ -949,6 +950,7 @@ The first send and each retry use this same Ask ID in the sender log.
 A delayed message for a superseded Ask includes its original command and the supersession notice while the Question is open.
 A delayed message for a closed Question gives the closure notice and omits the reply command.
 A pending Studio delivery alert checks whether the Question is closed before it sends.
+If the alert duty has no holder, the console owner remains eligible even if the user's message to that owner failed.
 For a closed Question, the alert gives the closure notice and omits the reply command.
 If the check cannot read the Question, Studio logs the error and continues with the next alert.
 If Studio cannot read the Question, it records the failure and keeps the Ask for retry.
@@ -969,7 +971,9 @@ A page never shows a staff id code.
 These questions have the state Open and retain their previous count totals.
 They have no answer control until an owner becomes available.
 
-The Type row has All, For you, Changes, Investigations, Proposals and Efficiencies.
+The Type row has All, For you, Investigations, Proposals and Efficiencies.
+Review omits Changes from the table and its counts.
+Change links by key open standalone cards. The saved records and links remain available to For you, Studio and List items.
 The Studio shows filed questions and answers. Review retains unresolved legacy replies under All.
 An old Question or Response filter link still selects that filter for legacy records.
 Legacy Bug records remain visible under All and in searches by ID.
@@ -1061,12 +1065,29 @@ If the body request or index reports a missing item, the browser closes the card
 The Show chips replace the right count text.
 All includes active Review records and open For you actions.
 The Review build also retains the records that open List items need for their details.
-The build uses the saved Review keys to read those records from their existing stores.
-The build records the same notice as the full reader when a linked record has a read error.
-The build uses the full reader's order to select a record when more than one file has the same key.
-List detail uses the retained records from the current snapshot.
-Changes to these records alone keep the browser index version.
-A List handoff refresh reads the current List links and updates the retained records.
+The build reads each Question and Investigation queue once for Review cards and List detail.
+Publication and the deferred cache send all ordered candidates to the resolver.
+The resolver selects the last copy of each key.
+The build records the same read notices, including errors in Investigations with old filenames.
+One resolver selects Review copies for Studio, the full List item page, List detail, save responses, and deferred updates.
+A partial Review update keeps the selection until a complete read replaces it.
+When the lookup has the linked records, opening the item makes no full Review read.
+A full disk read selects from the current files.
+New links to Questions and Investigations use the full queue order before publication.
+The deferred cache checks only the links that the snapshot does not cover.
+For a Question, this check includes all Git history even when the checkout has a copy.
+The List dialog opens the source shown in the detail.
+The dialog preserves a source selector from a generated or pasted link.
+For a pasted Review key, the dialog uses the same publication as List detail.
+Report answers use the Investigation selected for the List item.
+Report attachments carry the selector for that Investigation.
+Linked Change cards pass all matching rows to the resolver.
+The dialog and attachments use the resolver to read that source, including edits before publication.
+An edit to that source keeps actions and refresh on the current card.
+The dialog shows a historical copy without Review actions.
+A linked copy change updates the Studio version and ETag.
+Changes to these records alone keep the Review index version.
+A List handoff refresh reuses the Question and Investigation candidates and reads the current List links.
 The Review build watches the source files and updates the records when a source changes.
 Old completed Change and Investigation links open the saved result or history.
 The filters-hide notice clears when the current filters include the item.
@@ -1234,8 +1255,11 @@ The route ends with **bob assigns it** when bob is the producer.
 The route has no sentence below it.
 A Bug or Enhancement shows **Mockup** below the route, with **Mockup first** selected and **No mockup**.
 With **Mockup first**, the hint says **You get a picture on the Mockups page before any build.**
-The filed words end with the mockup choice, so the List record and the producer and owner notices carry it.
-`/new_item` files **Mockup first** for a Bug or Enhancement unless nate's words say "no mockup".
+The window files for nate and adds the mockup choice to the filed words and notices.
+`/new_item` adds **Mockup first** to nate's Bug or Enhancement unless his words say "no mockup".
+The command records a staff requester's name on the List. It adds no **Mockup first** line for that requester.
+An agent session with no staff row must use an explicit nate relay to file for nate.
+The command checks the previous draft scope and the native session before it creates a draft under the fixed staff ID.
 The text box has room for at least three lines.
 When the window shows **Mockup**, the text box stays below it.
 In a short window, the body scrolls as one area.
@@ -1276,7 +1300,7 @@ An address with only `item` selects All and clears the filters.
 The default order uses the existing urgency levels and age.
 Questions use a violet circle-help icon.
 Responses use a gold inbox icon and a gold card border.
-Changes use a blue diff icon.
+Standalone change cards use a blue diff icon.
 Investigations use a teal microscope icon.
 Proposals use a pink lamp icon.
 Efficiencies use a lime zap icon.
@@ -1462,7 +1486,7 @@ Each server that handles scoped replies needs the proof store for the records it
 
 #### Other Review actions
 
-Changes offer Works and Does not work in the closing group.
+Standalone change cards offer Works and Does not work in the closing group.
 Ask showrunner to check, Ask question and Send feedback transfer the change to the showrunner.
 Investigations offer Mark read and Send feedback in that group.
 Proposals and efficiencies offer Approve, Decline and Send feedback in that group.
@@ -2004,7 +2028,9 @@ If the row closes with an action result, the page notice keeps the result until 
 The footer gets fresh counts from the other pages on each refresh.
 The List discards a result if a newer snapshot has replaced its source.
 The open row's log scrolls in its own area.
-The log is folded under the buttons (List 1084). Select **Log N** to open or fold it.
+The log starts closed under the buttons (List 1084).
+Select **Log N** to open or close the log.
+Studio and Mockups share the fold in `scripts/review_links/page_frame.py`.
 The open log is at most `list_log_max_height_rem` tall, which each render reads.
 A refresh or a save that replaces the item keeps an open log open.
 A refresh, a save result, a sort or a filter change keeps the log's first visible entry at the same place.
@@ -2402,6 +2428,9 @@ A summary for zero or multiple available reviews is plain text.
 The List loads the card document only when the dialog opens.
 The existing Review body route supplies the title, metadata, body, and controls.
 The window uses the Studio card route to show a review whose answer has moved to the List.
+For a report with a submission scope, the List selects that submission for the report's evidence key.
+Other List items can link to a different copy with the same Review key.
+Studio includes report evidence in the row version so a refresh reloads changed answers and attachments.
 The standalone card link still redirects to the item with the filed answer.
 The Review table and the dialog use the same body renderer and action code.
 The window heading shows the item number and title as `Item 499 · The review link of an item opens a window`.
@@ -2495,6 +2524,7 @@ Both use the saved opening time in the user's time zone.
 The open row and its body are one block, with one accent bar on the left side.
 The detail shows the newest question card, each question that waits for nate, and each unread reply.
 The other cards stay in the folded Log (List 1087).
+On an open item, the latest answer to a Studio question stays above **Latest status** after **Mark read** (List 2554).
 A question that is newer than the latest status comes first, and the status card does not show.
 On a question item the status card shows after the question card.
 The words box and the item buttons are one box (List 1088).
@@ -2532,6 +2562,7 @@ The List replays the log in record order to find the previous value of each fiel
 Replay starts with the creation defaults for fields that Added omits, except the requester.
 If Added omits the requester, the first update that records it shows the value.
 New Added entries record the effective requester.
+Studio resolves a staff requester from the fixed staff ID in the List record.
 Replay applies linked delivery, Close, and Reopen before it compares later updates.
 An Updated entry shows its time, source, and the fields that changed.
 An Updated entry compares Evidence lines with the last Evidence value that a field change recorded.
@@ -2749,11 +2780,11 @@ If Mark read requests the next step, it adds the words to that request.
 Opening a row leaves its unread state and status chip unchanged.
 This rule also applies to direct links, refreshes, and reloads.
 A newer update stays unread if it arrives before the read saves.
-After the item is read, the log shows “Question Q<n> — nate” and “Answer — <producer>” at their recorded times.
+After the item is read, the log shows “Question — nate” and “Answer — <producer>” at their recorded times.
 Each of these rows has a left bar in the Review question color and a bold Question or Answer label.
 The List and Review use the same question color rule.
 Mark read restores the List queue for the saved item state and its active parking condition.
-The panel clears the question when the log shows it.
+The latest answer stays in the open panel. The folded Log keeps its question and answer.
 The List uses its local date and time format for questions and answers.
 A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.
@@ -3190,6 +3221,22 @@ The Top priority band follows these filters and scrolls with the page.
 The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
+Studio reads and saves linked cards at `/console/studio/card`.
+An inline Question read also supplies the key of its List item.
+The shared card save checks the token and revision before it writes the native record.
+Studio shows the saved replies in the exchange.
+Studio and Review use the same Waiting reason label and style.
+Staff commands still read and write the native records.
+
+The Studio dialog and the New item command use `/console/studio/new-item`.
+The Studio also uses this route when its page is unavailable.
+When the receipt verifies a List item, its link opens the item in Studio and keeps the other console frames.
+New filings save the Studio card URL as evidence.
+The URL opens the card inside the console.
+Details uses the same URL form for saved Review links in Notes and other fields.
+A failed Studio card save records the Studio page and card in the Bug.
+The shared attachment handler serves saved images at `/console/attachment` and accepts the original attachment URLs.
+
 Each row shows the item type as one icon before the title (item 941).
 The Studio defines the type icons once. Rows and Type chips reference those SVG symbols.
 The page has one title editor template. Each editable row supplies its signed request when the row expands.
@@ -3524,7 +3571,10 @@ A reply to the native question or a Studio follow-up changes the item from **Wor
 An **Answered** question item shows **Make it a work item ▾** after **Mark read**.
 The open question item shows the words of the question one time (List 1029, nate 2026-12-01).
 The question card shows the question, so the body omits a description with the same words.
-A latest status that repeats the question shows `Answered by <name>.` or nothing.
+A latest status that is empty or repeats the question shows `Answered by <name>.` or nothing.
+When the lead question card shows an answer, the item omits a written Latest status that only repeats it (List 1678).
+A status repeats the answer when each word it adds, except words such as "answer" or "specifies", is in the question or the answer.
+A status with new facts stays.
 The log omits each field whose value is the question or its start.
 The open item uses the row for the State box (List 1030).
 The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
@@ -3792,6 +3842,13 @@ The page also hides an image while the server recovers its verified delivery on 
 A failed or unconfirmed delivery returns the card.
 Only a confirmed failure shows the shared question failure line.
 When the owner answers the last open question, the card returns and the console shows a new update.
+The card shows the newest question and its answer, if available.
+An earlier unanswered question whose send failed stays above the fold with its failure line.
+Select **Earlier questions** to see the other earlier questions, oldest first.
+The button shows how many questions the fold contains.
+The fold starts closed.
+A refresh keeps the fold state.
+The button appears only when the fold contains at least one question.
 The first line names the answer: `From the user (via the Mockups page): ` and then `your image is approved.` or `your image is not approved. The feedback follows.`
 The Images command checks replies to questions before it takes the image write lock.
 The writer checks that the question is still open.
@@ -3817,9 +3874,14 @@ The question message also includes the title, the look-for points and the same c
 For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
-A private answer record outside the picture folder saves the words, delivery key and confirmed recipients.
-A retry uses the saved delivery key and sends only to recipients that have no confirmation.
-The live picture gets `feedback_at` after all recipients confirm the send.
+A private answer record outside the picture folder saves the words, delivery key and recipients whose messages the transport accepted.
+A retry uses the saved delivery key. It sends only to recipients whose messages the transport has yet to accept.
+An accepted pause hold completes the handoff for that recipient.
+A retry uses Send's saved acceptance result for the same delivery key.
+If Send cannot confirm acceptance, Mockups keeps the draft and returns HTTP 202.
+Mockups shows any wait that Send reports.
+The message system releases the original words with the resume continuation.
+The live picture gets `feedback_at` after the transport accepts the answer for every recipient.
 The page then hides the card unless a new question answer needs review.
 Delete creates the empty `removed_from_mockups` file in the picture folder while it holds `images/.review-link-images.lock`.
 The Mockups page and the waiting count skip records whose folders have this file.
@@ -3845,11 +3907,14 @@ Recovery closes unsent questions for removed pictures.
 An open card can still send an answer after deletion.
 The page shows only the fading Undo message, which names the recipients.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
-On reload, each pending answer for a removed picture shows its saved title and look-for points.
-It also shows the saved words, **Not sent yet**, and a **Retry** button.
+On reload, one card groups the saved attempts for a removed picture under one title and set of look-for points.
+Each attempt shows its saved words, **Not sent yet**, and a **Retry** button.
+The same card shows a different draft when the draft can still be sent.
+The card folds earlier questions when the picture record remains.
+An image link opens the picture on that card with its saved attempts and draft.
 Older records without a saved title show the picture id.
 The page also shows Retry if the picture folder remains after its record is removed.
-The retry card leaves the page when delivery is confirmed.
+When a send succeeds, the card keeps any other saved attempt and its Retry button.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
@@ -3864,17 +3929,16 @@ A server restart loses the receipts.
 The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
 Mockups and Review check the script version before the snapshot sequence so a rollback can reload the page.
 A reload restores the drafts, including drafts for removed pictures.
-A complete snapshot shows a draft for a removed picture in the read-only card if no retry remains.
-A read-only **Unsent feedback** card keeps the draft words available to copy.
-A refresh keeps keyboard focus on **Delete** if its draft card remains.
-**Delete** removes the draft from memory and session storage.
-The browser removes the card at once and sends no request.
-The card list keeps its column when no picture card is left, so a draft card for a removed picture keeps the full width.
+A complete snapshot restores an editable draft for a removed picture.
+The signed card reference supplies the picture owner and List item when the picture record disappears.
+When the picture or List record is missing, feedback goes to the owner without a List write.
+Feedback goes to the admin-console unit if the card has no known owner.
+The tab saves a failed draft's error with its words and shows both after a reload.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
 The buttons remain disabled until response handling and card removal finish.
 Other pictures can accept a request during this time.
-A confirmed send or Retry clears its matching draft if the draft has the same revision.
+A send or Retry clears the matching draft only when HTTP 200 confirms completion and the draft has the same revision.
 A refresh keeps each Retry error with its saved attempt.
 The linked answer stays in the List log if delivery fails or the owner deletes the image.
 A timeout shows **No answer in N s. The save can still finish.**
@@ -3991,14 +4055,14 @@ An unrouted row offers no question control.
 The server refuses its question submissions without saving.
 The Production cell supplies no tab or message recipient.
 The console server logs each unrouted row and sends no alert: `serve.main` sets `change_routing.UnroutedAlertPolicy.LOG_ONLY` before it starts.
-A command outside the server alerts the configured showrunner about each new unrouted row and reason only within the real change-review folder.
+Commands outside the server alert the duty holder about new unrouted rows in the change-review folder.
 The list's resolved parent must equal `change_routing.configured_lists_directory().resolve()`.
 The `lists_directory` setting names this folder.
 `CHANGE_REVIEW_DIR` is a test override for the reader folder.
 This override never makes a list real.
 Lists outside this folder print the routing note without sending an alert or writing an alert record.
 It alerts only from the production staff record; a `STAFF_FILE` override never alerts.
-`unrouted_alert_recipient` starts at `natedev` in `config/review_links.conf`.
+`unrouted_alert_recipient` in `config/review_links.conf` names the duty for unrouted alerts.
 A routed change goes to this root showrunner when its list has no staff showrunner or its production document is gone.
 An unknown producer id or a broken parent chain keeps the change unrouted.
 An unrouted change uses the list's document when available.
@@ -4363,12 +4427,13 @@ Codex queue retries reuse the same client message ID.
 A timeout before the queue request reaches the socket is a definite failure.
 The server stops delivery for that recipient.
 After all tries fail, the server alerts the showrunner who owns the item's tab.
-For a Review producer tab without a showrunner, the server uses the configured routing alert showrunner.
+For a Review producer tab without a showrunner, the server uses the configured routing alert duty.
 For a List question, the item owner determines the alert route.
 If the showrunner is the failed recipient, the server records the failure without sending an alert.
 The alert names the list, row, recipient, number of tries, and last error.
 It states that the user's answer is saved and requests a manual handoff.
 Each saved alert has its own key.
+An alert for a duty stores the duty name. Each attempt resolves the current holder or the console owner.
 Recovery reuses the alert key after an unconfirmed send or a failed clear.
 The server sends saved alerts outside the delivery lock.
 It takes the lock to clear an alert after confirmed acceptance or final failure.
@@ -4777,6 +4842,7 @@ Both machines import `/etc/nixos/modules/common/review-links.nix`. It defines th
 - The configured sweep deletes expired snapshots.
   A session end deletes nothing.
 - The skill gives a link only after `curl` on the same machine returns `200`, and only for the review-links service, never for a hand-run server.
+- Pages and messages show no I, C, Q, P or E number (List 2304). A change with a List item shows the item as `#2290`. A change with no item shows no number. The change details show `item: #2290` and the For you Item field shows `#2290`. Commands in messages keep the row and question ids, so an agent can act on them.
 
 ## Gotchas
 
@@ -4881,7 +4947,9 @@ The List and Review pages read the parking settings at each render.
 `later_week_day` is a full English weekday name with an initial capital. It starts at Monday.
 `later_week_time` uses the same format as `later_morning` and starts at 09:00.
 `park_time_step_minutes` is 1 to 60 minutes and starts at 15.
-`unrouted_alert_recipient` selects the alert recipient and the root showrunner for changes that nobody can take.
+The duty in `unrouted_alert_recipient` selects the recipient of routing alerts.
+The duty holder takes changes with a missing production document if the holder is a showrunner.
+Otherwise, the showrunner in `console.conf` under `owner.default` takes those changes.
 This owner rule applies to routed changes when the list has no staff showrunner or its production document is gone.
 An unknown producer id or a broken parent chain keeps the change unrouted.
 If the list has no document, the unrouted change takes only the root showrunner's document.

@@ -31,6 +31,10 @@ For Mac places only, a lower step's newer free reading clears a higher step's bu
 The higher step can take the place in that pass.
 The queue keeps each step's other eligibility results.
 A step that needs evidence can hold the place for one waiting pass interval plus the probe time limit.
+A waiting Mac route or Mac pin also holds the Mac place for one probe after a blocked, backoff or unreachable result.
+An explicit `--mac-only` request keeps its refusal and holds no place.
+On the Mac, the oldest waiter decides: its probe answer ends the hold, and a younger waiter cannot start a new hold.
+A free probe that finishes during the pass gives the older step the place in that pass.
 The remote claim checks the place again before the step starts.
 
 ## Mac Linux gate type checks
@@ -219,8 +223,8 @@ The runner passes the identity of the host gate root, and the suite uses it for 
 The record of a tmpfs publication root names the boot. After a guest restart, the next hold records the new root.
 The guest reads its account build root before it changes `HOME` for the tests.
 It resolves the build root from the guest account's home.
-Each module runner uses the guest account's home for publication locks on its own folders.
-Test code and the gates that a test starts use their own fixture home.
+Each module runner uses the guest account's home, gate root and removal root for its own folders.
+Test code and the gates that a test starts run without them and use their own fixture state.
 The guest removes the tool folder when the suite returns.
 A forced stop can leave the tool folder in the fixed checkout.
 On a later allocation, the shared build folder allocator removes the folder if its lease owner has ended and the locks permit removal.

@@ -1,8 +1,8 @@
 """Fixture checks for the agents clone command."""
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext, redirect_stderr
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr
 from functools import cached_property
 import io
 import json
@@ -16,7 +16,8 @@ from scripts.herdr import herdr, pane_launch
 from scripts.lib import build_folders, conf, copy_record, models_registry, scratch, session_folder
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.message import roster, send, sessions
+from scripts.message import codex_daemon, roster, send, sessions
+from scripts.message.codex_test_support import write_codex_account
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import broadcast, staff
 from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account
@@ -139,7 +140,10 @@ class CloneCommandTests(StaffTestCase):
     def clone_producer(self, *, profile: str = "claude:opus:high", sonnet_model: str = "sonnet"
                        ) -> tuple[staff.StaffRow, staff.StaffRow]:
         registry = self.root / "models.conf"
-        _ = write_registry(registry, {"producer_defaults": {"model": profile}, "claude.families": {"sonnet": sonnet_model}})
+        _ = write_registry(registry, {"producer_defaults": {"model": profile},
+                                      "claude.families": {"sonnet": sonnet_model},
+                                      "roles": {"producer.morty.model": "codex:gpt-test:high",
+                                                "producer.morty-copy.model": "codex:gpt-test:high"}})
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
             "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1",
         })))
@@ -212,6 +216,8 @@ class CloneCommandTests(StaffTestCase):
                     name = f"morty-copy-{index}"
                     identity = f"019b3a40-4250-7000-8000-00000000021{index}"
                     _ = write_registry(registry, {"producer_defaults": {"model": profile},
+                                                  "roles": {"producer.morty.model": "claude:opus:high",
+                                                            f"producer.{name}.model": "claude:opus:high"},
                                                   "producer_defaults.options": {"codex_service_tier": tier or None}})
                     self.source("codex", self.clone_scratch / ".codex4", ["codex"], identity=producer.current_session,
                                 fork_identity=identity, fork_options=("--model", "old-model", "-c",
@@ -235,7 +241,187 @@ class CloneCommandTests(StaffTestCase):
                         expected.extend(("-c", f'service_tier="{tier}"'))
                     self.assertEqual(resume_arguments, ["resume", identity, *expected, *saved_options])
                     self.assertEqual(restart.producer_launch(clone), ("codex", {}, ["resume", identity, *expected]))
+                    self.assertEqual(restart.producer_resume(clone, saved.entry),
+                                     ("codex", {}, ["resume", identity, *expected, *saved_options]))
                     self.assertEqual(fork_settings, expected)
+
+    def test_only_a_test_role_checks_the_owner_before_fork(self) -> None:
+        hold = build_folders.hold_checkout_publication
+        for index, prefix in enumerate(("fixture-i1716-owner-5", "i1716-owner-5"), start=1):
+            with self.subTest(prefix=prefix):
+                source_name, clone_name = f"{prefix}-source", f"{prefix}-clone"
+                identity, moved, fork = (f"019b3a40-4250-7000-8000-0000000003{index}{suffix}" for suffix in "123")
+                owner = staff.ensure("producer", name=source_name, runtime_id=identity,
+                                     worktree=staff.PresentWorktree("natedev", self.folder))
+                registry = write_registry(self.root / "models.conf", {
+                    "producer_defaults": {"model": "claude:opus:high"},
+                    "roles": {f"producer.{source_name}.model": "claude:opus:high"},
+                })
+                self.source("claude", self.clone_scratch / ".claude4", ["claude"], identity=identity, fork_identity=fork)
+                cast(Mock, self.client.tab_sessions).return_value = [herdr.TabSession(PANE, source_name, "workspace", identity)]
+                native = cast(Mock, self.native)
+                native.side_effect = None
+                native.return_value = fork
+                launch = cast(Mock, self.launch)
+                launch.reset_mock()
+                changed = False
+
+                @contextmanager
+                def change_owner(*folders: Path) -> Generator[None]:
+                    nonlocal changed
+                    if not changed:
+                        changed = True
+                        _ = staff.update_current_session(owner.current_session, staff.native_id(moved))
+                    with hold(*folders):
+                        yield
+
+                with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+                      patch.object(build_folders, "hold_checkout_publication", side_effect=change_owner),
+                      redirect_stderr(io.StringIO()) as errors):
+                    result = shutdown.main(["clone", source_name, clone_name])
+                if prefix.startswith("fixture-"):
+                    self.assertEqual(result, 0, errors.getvalue())
+                    launch.assert_called_once()
+                    clone = staff.initial_snapshot().by_current_session(fork)
+                    assert clone is not None
+                    self.assertEqual(clone.clone_of, staff.ProducerClone(owner.id))
+                else:
+                    self.assertEqual(result, 2)
+                    self.assertIn("producer owner changed before the fork", errors.getvalue())
+                    launch.assert_not_called()
+                    self.assertIsNone(staff.initial_snapshot().by_current_session(fork))
+
+    def test_named_producer_fork_keeps_the_source_profile_and_the_clone_uses_its_own_row(self) -> None:
+        cases: tuple[tuple[Literal["claude", "codex"], str, str, str, str, tuple[str, ...]], ...] = (
+            ("codex", THIRD, FORK, "claude:opus:high", "codex:gpt-test:",
+             ("--model", "gpt-test")),
+            ("claude", "019b3a40-4250-7000-8000-000000000206", "019b3a40-4250-7000-8000-000000000205",
+             "codex:gpt-test:medium",
+             "claude:sonnet:high", ("--model", "sonnet", "--effort", "high")),
+        )
+        for family, origin, destination, default, override, options in cases:
+            with self.subTest(family=family):
+                self.check_named_producer_fork(family, origin, destination, default, override, options)
+
+    def check_named_producer_fork(self, family: Literal["claude", "codex"], origin: str, destination: str,
+                                  default: str, override: str, options: tuple[str, ...]) -> None:
+        source_name = f"i1716-fork-5-source-{family}"
+        clone_name = f"i1716-fork-5-clone-{family}"
+        self.folder = self.clone_scratch / source_name
+        self.folder.mkdir()
+        producer = staff.ensure("producer", name=source_name, runtime_id=origin,
+                                worktree=staff.PresentWorktree("natedev", self.folder))
+        registry = self.root / "models.conf"
+        profiles = {f"producer.{source_name}.model": override}
+        if family == "codex":
+            profiles[f"producer.{clone_name}.model"] = "codex:gpt-test:medium"
+        _ = write_registry(registry, {"producer_defaults": {"model": default}, "roles": profiles})
+        before = registry.read_bytes()
+        home = self.clone_scratch / f".{family}4"
+        self.source(family, home, [family], identity=producer.current_session, fork_identity=destination, fork_options=options)
+        cast(Mock, self.native).side_effect = None
+        cast(Mock, self.native).return_value = destination
+        cast(Mock, self.client.tab_sessions).return_value = [herdr.TabSession(PANE, source_name, "workspace", origin)]
+
+        def native_process(pid: int, kind: Literal["claude", "codex"]) -> herdr.NativeAgentProcess:
+            foreground = self.client.foreground_launch(FORK_PANE, kind)
+            self.assertEqual(pid, foreground.pid)
+            return herdr.NativeAgentProcess(foreground.process.identity, foreground.process.started,
+                {**foreground.process.environment, "HERDR_PANE_ID": FORK_PANE, "HERDR_SESSION": self.client.session})
+
+        def arguments(pid: int) -> list[str]:
+            foreground = self.client.foreground_launch(FORK_PANE, family)
+            self.assertEqual(pid, foreground.pid)
+            return foreground.arguments
+
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_TIER_ONLY": "1"}),
+              patch.object(herdr, "native_process", side_effect=native_process),
+              patch.object(pane_record, "process_arguments", side_effect=arguments)):
+            self.assertEqual(shutdown.main(["clone", source_name, clone_name]), 0)
+            record = staff.initial_snapshot()
+            clone = record.by_current_session(destination)
+            assert clone is not None
+            published = pane_record.publication_for_session(destination, record=record)
+            assert published is not None
+            self.assertEqual(clone.clone_of, staff.ProducerClone(producer.id))
+            self.assertEqual(clone.home, staff.SessionHome(home))
+            self.assertTrue(published.entry.get("producer_binding"))
+            self.assertEqual(published.entry.get("profile_revision"), models_registry.launch_snapshot().revision)
+            self.assertEqual(stop_resume.resume_arguments(pane_record.resume_launch(published.entry)),
+                             ["resume", destination, "--model", "gpt-test", "-c", 'model_reasoning_effort="medium"'])
+            launched = cast(Mock, self.launch).call_args
+            assert launched is not None
+            argv = cast(list[str], launched.args[4])
+            if family == "codex":
+                self.assertEqual(argv[:5], ["fork", origin, *options, "--"])
+            else:
+                self.assertEqual(argv[:3], ["--resume", origin, "--fork-session"])
+                self.assertEqual(argv[argv.index("--model"):argv.index("--effort") + 2], list(options))
+            self.assert_named_clone_resume(clone, family)
+        self.assertEqual(registry.read_bytes(), before)
+
+    def assert_named_clone_resume(self, clone: staff.StaffRow, fork_family: Literal["claude", "codex"]) -> None:
+        home = Path.home() / ".codex1"
+        notes = self.root / "account-notes"
+        write_codex_account(home, notes, "codex1")
+        settings = ["--model", "gpt-test", "-c", 'model_reasoning_effort="medium"']
+        with (patch.dict(os.environ, {"AGENT_NOTES_DIR": str(notes)}),
+              patch.object(self.client, "panes", return_value=[]),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_watch_resume"), redirect_stderr(io.StringIO()) as errors):
+            if fork_family == "codex":
+                launch_mock = cast(Mock, self.launch)
+                launch_mock.reset_mock()
+                with (patch.object(self.client, "producer_row_tab", return_value=herdr.ExistingPane(FORK_PANE, "fixture-terminal")),
+                      patch.object(self.client, "retitle", return_value=True), patch.object(self.client, "prompt")):
+                    self.assertEqual(shutdown.main(["resume", clone.name]), 0, errors.getvalue())
+                launch_mock.assert_called_once()
+                launch = launch_mock.call_args
+                assert launch is not None
+                arguments = cast(tuple[object, ...], launch.args)
+                prepared = cast(herdr.PreparedAgentEnvironment, arguments[2])
+                self.assertEqual(prepared.env["CODEX_HOME"], str(home))
+                self.assertEqual(arguments[3], "codex")
+                self.assertEqual(cast(list[str], arguments[4])[4:], ["resume", clone.current_session, *settings])
+            else:
+                self.assert_clone_starts_in_codex(clone, home, settings, errors)
+
+    def assert_clone_starts_in_codex(self, clone: staff.StaffRow, home: Path, settings: list[str], errors: io.StringIO) -> None:
+        assert isinstance(clone.worktree, staff.PresentWorktree)
+        folder = clone.worktree.path
+        pane = "w1:p3"
+        identity = "019b3a40-4250-7000-8000-000000000207"
+        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "resume-start", {
+            "CODEX_HOME": str(home), "HERDR_SESSION": self.client.session, "HERDR_PANE_ID": pane})
+
+        def pane_row(selected: str) -> herdr.PaneIdentity | herdr.NoPane:
+            if selected != pane:
+                return herdr.NoPane(selected)
+            return {"pane_id": pane, "terminal_id": "fixture-terminal", "workspace_id": "w1", "session_id": identity}
+
+        def foreground_launch(_pane: str, _kind: str) -> herdr.ForegroundLaunch:
+            return herdr.ForegroundLaunch(process, 44, str(folder), ["codex", *cast(list[str], started.call_args.args[3])])
+
+        with (patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(clone.current_session)) as stop,
+              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({}, ())),
+              patch.object(codex_daemon, "read_daemons", return_value=[]),
+              patch.object(self.client, "open_tab", return_value=pane),
+              patch.object(self.client, "pane_row", side_effect=pane_row),
+              patch.object(self.client, "pane_activity", return_value=herdr.PaneAtShell()),
+              patch.object(self.client, "run_in_pane"),
+              patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired()) as started,
+              patch.object(self.client, "foreground_launch", side_effect=foreground_launch),
+              patch.object(herdr, "native_process", return_value=process)):
+            self.assertEqual(shutdown.main(["resume", clone.name]), 0, errors.getvalue())
+        stop.assert_called_once_with(clone.current_session, "claude")
+        started.assert_called_once()
+        self.assertEqual(started.call_args.args[1:3], (pane, "codex"))
+        self.assertEqual(cast(list[str], started.call_args.args[3])[4:], settings)
+        resumed = staff.by_id(clone.id)
+        assert resumed is not None
+        self.assertEqual((resumed.current_session, resumed.home, resumed.clone_of),
+                         (identity, staff.SessionHome(home), clone.clone_of))
+        self.assertEqual(resumed.doc, clone.doc)
 
     def assert_producer_resume(self, name: str, model: str, effort: str) -> None:
         home = Path.home() / ".claude2"
@@ -653,5 +839,5 @@ class CloneCommandTests(StaffTestCase):
 
 
 def prepare_fixture_environment(cwd: str, environment: dict[str, str],
-                                unset: frozenset[str]) -> herdr.PreparedAgentEnvironment:
+                                unset: frozenset[str] = herdr.NO_ENVIRONMENT_REMOVALS) -> herdr.PreparedAgentEnvironment:
     return herdr.PreparedAgentEnvironment(Path(cwd), environment, unset)

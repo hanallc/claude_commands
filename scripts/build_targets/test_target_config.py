@@ -10,6 +10,31 @@ from scripts.build_targets import target_config
 from scripts.lib import conf
 
 
+class StepFactTests(unittest.TestCase):
+    """List 2602: a step names what it needs, and the configuration names the machines."""
+
+    def test_facts_that_keep_a_step_on_this_host_give_their_reasons(self) -> None:
+        fact = target_config.StepFact
+        cases: tuple[tuple[frozenset[target_config.StepFact], str], ...] = ((frozenset(), ""), (frozenset({fact.MACOS, fact.GPU}), ""),
+                                (frozenset({fact.THIS_HOST}), "needs this host"),
+                                (frozenset({fact.NO_COPY}), "cannot use a copy"),
+                                (frozenset({fact.NO_COPY, fact.THIS_HOST}), "needs this host; cannot use a copy"))
+        for facts, expected in cases:
+            with self.subTest(facts=sorted(facts)):
+                self.assertEqual(target_config.step_fact_local_reason(facts), expected)
+
+    def test_the_configuration_names_the_macos_and_gpu_machines(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "build_targets.conf"
+            _ = (Path(folder) / "studio.conf").write_text("")
+            _ = path.write_text("targets=natedev,studio\nkind.natedev=local\nplatform.natedev=linux\n"
+                                + "kind.studio=ssh\nplatform.studio=macos\nsettings.studio=studio.conf\n"
+                                + "gpu_test_targets=studio natedev\n")
+            registry = conf.read(path)
+            self.assertEqual(target_config.macos_target(registry), "studio")
+            self.assertEqual(target_config.gpu_targets(registry), ("studio", "natedev"))
+
+
 class LaneConfigurationTests(unittest.TestCase):
     def test_missing_guest_switch_cannot_recover_an_on_value(self) -> None:
         with TemporaryDirectory() as folder, patch.dict(os.environ, {"CONF_DIR": folder}):
@@ -31,16 +56,18 @@ class LaneConfigurationTests(unittest.TestCase):
             path = Path(folder) / "build_targets.conf"
             _ = path.write_text(
                 "lanes.natedev.disabled=0\n"
-                + "lanes.natedev.unlimited=unlimited\n"
+                + "lanes.natedev.old_word=unlimited\n"
                 + "lanes.natedev.hana=1\n"
                 + "lanes.natedev.hana.gpu_tests=4\n"
                 + "lanes.mac.hana=2\n"
-                + "lanes.mac-linux.claude_commands=unlimited\n")
+                + "lanes.mac-linux.claude_commands=2\n")
             registry = conf.read(path)
             for repository, expected in (("missing", target_config.ClosedLane()), ("disabled", target_config.ClosedLane()),
-                                         ("unlimited", target_config.UnlimitedLane()), ("hana", target_config.CappedLane(1))):
+                                         ("hana", target_config.CappedLane(1))):
                 with self.subTest(repository=repository):
                     self.assertEqual(target_config.lane_limit(registry, "natedev", repository), expected)
+            with self.assertRaisesRegex(conf.Unusable, "expected 0 or a positive integer"):
+                _ = target_config.lane_limit(registry, "natedev", "old_word")
             self.assertEqual(target_config.lane_limit(registry, "natedev", "hana", gpu_tests=True), target_config.CappedLane(4))
             for target, repo in (("mac", "hana"), ("mac-linux", "claude_commands")):
                 with self.subTest(target=target), self.assertRaisesRegex(conf.Unusable, "expected 0 or 1"):
