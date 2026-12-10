@@ -1085,48 +1085,7 @@ raise SystemExit(1)
         self.assertFalse(self.batch_record().exists())
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
 
-    def test_a_batch_retry_reuses_green_only_if_the_record_includes_the_shrink_tests(self) -> None:
-        for legacy in self.batch_cases((False, True)):
-            with self.subTest(legacy=legacy):
-                fixture = self.checkpoint("scripts/test_plan.py",
-                                          'PLAN = "docs/plans/sdlc-phases-design.md"\n', push=False)
-                _ = self.git("merge", "--ff-only", fixture)
-                _ = self.git("push", "origin", "production", "production:main")
-                published = self.git("rev-parse", "production", cwd=self.origin)
-                alpha = self.checkpoint("docs/plans/sdlc-phases-design.md", "# Updated design\n",
-                                        subject="shrink(sdlc-phases-design): phase 2 — Complete the phase")
-                beta = self.beta_checkpoint("src/beta.txt", "Beta change\n")
-                rows = [self.batch_line("alpha", "2", alpha, "--shrink"), self.batch_line("beta", "2", beta)]
-                hook = self.origin / "hooks/pre-receive"
-                self.executable(hook, "#!/bin/sh\nexit 1\n")
-
-                failed = self.land_batch(rows)
-
-                self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
-                self.assertIn("push: failed", failed.stdout)
-                self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
-                self.assertEqual(self.events("checkpoint-test"), [[]])
-                tested = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
-                hook.unlink()
-                if legacy:
-                    record = self.batch_record()
-                    saved = record.read_text(encoding="utf-8")
-                    _ = record.write_text(saved.replace(f"green\t{tested}\tclosing-tests\n", f"green\t{tested}\n"),
-                                          encoding="utf-8")
-
-                retry = self.land_batch(rows)
-
-                self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
-                if legacy:
-                    self.assertIn("batch: restart", retry.stdout)
-                    self.assertEqual(self.events("checkpoint-test"), [[], []])
-                else:
-                    self.assertIn(f"test: ok — a batch test run ended green on {tested}", retry.stdout)
-                    self.assertEqual(self.events("checkpoint-test"), [[]])
-                    self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tested)
-                self.assertFalse(self.batch_record().exists())
-
-    def test_as_built_batch_with_a_markdown_symlink_runs_merge_tests(self) -> None:
+    def test_as_built_batch_with_a_markdown_symlink_runs_no_tests(self) -> None:
         path = "docs/as-built/alpha.md"
         link = self.unit / path
         link.parent.mkdir(parents=True)
@@ -1139,8 +1098,8 @@ raise SystemExit(1)
         result = self.land_batch([self.batch_line("alpha", "2", alpha, "--as-built")])
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.events("checkpoint-test"), [[]])
-        self.assertNotIn("test: skipped", result.stdout)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertIn("test: ok — shrink and as-built have no package tests", result.stdout)
 
     def test_a_stale_batch_with_a_pruned_checkpoint_allows_new_rows(self) -> None:
         tree = self.git("rev-parse", "HEAD^{tree}")

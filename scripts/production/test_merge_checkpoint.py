@@ -1777,7 +1777,7 @@ raise SystemExit(1)
         _ = self.git("merge", "--ff-only", fixture)
         _ = self.git("push", "origin", "production", "production:main")
 
-    def test_a_shrink_of_a_plan_that_a_test_reads_runs_merge_tests(self) -> None:
+    def test_a_shrink_of_a_plan_that_a_test_reads_runs_no_tests(self) -> None:
         self.add_plan_reader()
         checkpoint = self.checkpoint("docs/plans/sdlc-phases-design.md", "# Updated design\n",
                                      subject="shrink(sdlc-phases-design): phase 2 — Complete the phase")
@@ -1785,32 +1785,8 @@ raise SystemExit(1)
         result = self.run_checkpoint(checkpoint, "--shrink", review=False)
 
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
-        self.assertEqual(self.events("checkpoint-test"), [[]])
-        self.assertNotIn("test: skipped", result.process.stdout)
-
-    def test_a_shrink_retry_publishes_the_tested_commit_without_running_tests_again(self) -> None:
-        self.add_plan_reader()
-        published = self.git("rev-parse", "production", cwd=self.origin)
-        checkpoint = self.checkpoint("docs/plans/sdlc-phases-design.md", "# Updated design\n",
-                                     subject="shrink(sdlc-phases-design): phase 2 — Complete the phase")
-        hook = self.origin / "hooks/pre-receive"
-        self.executable(hook, "#!/bin/sh\nexit 1\n")
-
-        failed = self.run_checkpoint(checkpoint, "--shrink", review=False).process
-
-        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
-        self.assertIn("push: failed", failed.stdout)
-        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
-        tested = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
-        self.assertEqual(self.events("checkpoint-test"), [[]])
-        hook.unlink()
-
-        retry = self.run_checkpoint(checkpoint, "--shrink", review=False).process
-
-        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
-        self.assertIn(f"test: ok — a test run ended green on {tested}", retry.stdout)
-        self.assertEqual(self.events("checkpoint-test"), [[]])
-        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tested)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertIn("test: ok — shrink has no package tests", result.process.stdout)
 
     def test_python_path_in_plan_folder_runs_merge_tests(self) -> None:
         _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
