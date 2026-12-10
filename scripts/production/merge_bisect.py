@@ -283,6 +283,11 @@ def _ordered_rows(rows: tuple[str, ...], contains: Mapping[str, frozenset[str]])
     return tuple(ordered), MappingProxyType(ancestors)
 
 
+def merge_order(rows: tuple[str, ...], contains: Mapping[str, frozenset[str]]) -> tuple[str, ...]:
+    """The order in which the group gate merges its rows: each row after the rows it contains, else in the given order."""
+    return _ordered_rows(rows, contains)[0]
+
+
 def _split(rows: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
     middle = (len(rows) + 1) // 2
     return rows[:middle], rows[middle:]

@@ -377,6 +377,37 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 head = merge_checkpoint.merge(request, save_delivery=False)
         self.assertIn("Change-Review-Item: L2467", self.git("show", "-s", "--format=%B", head))
 
+    def _saved_item_merge(self) -> tuple[merge_checkpoint.MergeRequest, str]:
+        """Merge a commit that names L5 for a row whose group saved L6."""
+        fixture_list_items(self.env, 5, 6)
+        self.write(self.unit, "src/ancestor.txt", "ancestor work\n")
+        _ = self.git("add", "src/ancestor.txt", cwd=self.unit)
+        _ = self.git("commit", "-m", "ancestor work\n\nChange-Review-Item: L5", cwd=self.unit, fixture_trailer=False)
+        commit = self.git("rev-parse", "HEAD", cwd=self.unit)
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+        line = shlex.join(("alpha", "2", commit, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers the work."))
+        _ = self.git("fetch", "-q", "origin", "alpha-branch")
+        request = merge_checkpoint._batch_request(  # pyright: ignore[reportPrivateUsage]
+            line, "test", "example", "")._replace(items=("L6",))
+        return request, merge_checkpoint.merge(request, save_delivery=False)
+
+    def test_the_publication_records_the_items_that_its_group_saved(self) -> None:
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            request, head = self._saved_item_merge()
+            merge_checkpoint.record_resumed_merge(request, head)
+            records = delivery_store.records_for_merge(head)
+        self.assertEqual(sorted(record.item for record in records), ["L6"])
+
+    def test_the_publication_stops_when_a_saved_item_has_no_record(self) -> None:
+        from scripts.production import merge_records
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            request, head = self._saved_item_merge()
+            with (mock.patch.object(merge_records, "record_delivery", return_value=()),
+                  self.assertRaisesRegex(checkpoint_gate.Stop, "L6")):
+                merge_checkpoint.record_resumed_merge(request, head)
+
     def test_a_queued_row_fetch_failure_refuses_only_that_row(self) -> None:
         fixture_list_items(self.env, 2467)
         line = shlex.join(("alpha", "2", "f" * 40, "--started", STARTED, "--review-trial", TRIAL,

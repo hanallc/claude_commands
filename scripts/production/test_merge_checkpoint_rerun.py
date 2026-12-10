@@ -990,6 +990,19 @@ class MergeGroupRerunTests(group_tests.GroupBatchFixture):
         self.assertEqual(returned.item, "L2")
         self.assertIn(f"send beta: phase 2 ({beta.commit[:12]}). List item L2.", result.stdout)
 
+    def test_a_changed_list_item_resolves_the_saved_items_again_before_the_merge(self) -> None:
+        beta = self.row("beta", 1, item_trailer=False)
+        fixture_list_items(self.env, 2)
+        with self.gate(lambda _: self.red()):
+            with patch.object(merge_checkpoint, "_run_group_gate", side_effect=Killed), self.assertRaises(Killed):
+                _ = self.batch(beta)
+            self.assertEqual([member.items for member in self.group().members], [(beta.item,)])
+            result = self.batch(beta._replace(item="L2"))
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        member, = self.group().members
+        self.assertEqual(member.items, ("L2",))
+        self.assertTrue(change_review.entry_added(self.entries(), "L2", member.completion_receipt), self.entries())
+
     def test_return_removes_its_request_and_keeps_legacy_queue_entries(self) -> None:
         beta = self.row("beta", 1)
         delta = self.row("delta", 2)

@@ -267,8 +267,7 @@ def _progress(step: Step, subset_id: str, tip: str, row: Row | None, run: bisect
 
 def _initial_run(members: Sequence[Member], base: str, contains: Mapping[str, frozenset[str]]) -> bisect.Run:
     rows = tuple(dict.fromkeys(member.row.commit for member in members))
-    ordered, _ = bisect._ordered_rows(rows, contains)  # pyright: ignore[reportPrivateUsage]
-    return bisect.Run(bisect.Purpose.BISECT, base, ordered)
+    return bisect.Run(bisect.Purpose.BISECT, base, bisect.merge_order(rows, contains))
 
 
 def _saved_observation(subset_id: str, run: bisect.Run, plan: bisect.Plan, evidence: Sequence[Evidence],
@@ -312,6 +311,7 @@ class GroupRecord:
     active: tuple[Row, ...] = ()
     upstream_commit: str = ""
     plan_offset: int = 0
+    claim_sequence: int = 0
 
     def __post_init__(self) -> None:
         progress = self.progress
@@ -710,9 +710,20 @@ class GroupRecord:
         return self._save(resume)
 
     def _with_member_inputs(self, inputs: Mapping[Row, tuple[str, str]]) -> GroupRecord:
-        members = tuple(replace(member, line=inputs[member.row][0], item=inputs[member.row][1])
-                        if member.outcome is bisect.Outcome.PENDING else member for member in self.members)
-        return replace(self, members=members)
+        members: list[Member] = []
+        for member in self.members:
+            if member.outcome is bisect.Outcome.PENDING:
+                line, item = inputs[member.row]
+                # A changed invocation can change the items. The group resolves them again before a merge.
+                items = member.items if (member.line, member.item) == (line, item) else ()
+                member = replace(member, line=line, item=item, items=items)
+            members.append(member)
+        return replace(self, members=tuple(members))
+
+    def save_member_items(self, items: Mapping[Row, tuple[str, ...]]) -> GroupRecord:
+        """Save the resolved List items of pending members before any merge uses them."""
+        return self._save(lambda current: replace(current, members=tuple(
+            replace(member, items=items[member.row]) if member.row in items else member for member in current.members)))
 
     def update_member_inputs(self, inputs: Mapping[Row, tuple[str, str]]) -> GroupRecord:
         """Save new invocations and item references for pending rows."""
@@ -863,6 +874,7 @@ def create(members: Sequence[Member], pinned: Pinned, *, contains: dict[str, fro
         raise ValueError("Each group member needs a distinct row.")
     if any(not member.approved_by or member.approved_commit != member.row.commit for member in members):
         raise ValueError("Each group member needs approval for its exact commit.")
+    sequence = _next_claim_sequence()
     started = datetime.now(timezone.utc).replace(microsecond=0)
     # A group that ends in its first second leaves its ID. A new claim of the same first row takes the next free second.
     for offset in range(_GROUP_ID_SECONDS):
@@ -873,10 +885,38 @@ def create(members: Sequence[Member], pinned: Pinned, *, contains: dict[str, fro
             if path.exists() or (path.parent / "done" / path.name).exists():
                 continue
             record = GroupRecord(group_id, tuple(members), pinned, pinned.start_tip, upstream_commit=upstream_commit,
-                                 contains=contains, scope=frozenset() if scope is None else scope)
+                                 contains=contains, scope=frozenset() if scope is None else scope,
+                                 claim_sequence=sequence)
             _write(path, record)
             return record
     raise FileExistsError(f"Groups of {rows[0].commit[:10]} exist for each second from {started:%Y%m%dT%H%M%S}.")
+
+
+def active() -> dict[str, GroupRecord]:
+    """Read the active group records in claim order.
+
+    A record from before the claim sequence has sequence 0 and goes first, in ID order.
+    """
+    records: list[GroupRecord] = []
+    for path in sorted((state_dir() / "groups").glob("g-*.json")):
+        try:
+            records.append(load(path.stem))
+        except FileNotFoundError:
+            continue
+    return {record.group_id: record for record in sorted(records, key=lambda record: record.claim_sequence)}
+
+
+def _next_claim_sequence() -> int:
+    """Take the next claim number. The ID time can be ahead of the clock, so it cannot give the claim order."""
+    path = state_dir() / "groups" / "claim_sequence"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(path.with_suffix(".lock")):
+        try:
+            sequence = int(path.read_text(encoding="utf-8")) + 1
+        except FileNotFoundError:
+            sequence = 1
+        write_text_atomic(path, f"{sequence}\n")
+    return sequence
 
 
 def load(group_id: str) -> GroupRecord:
@@ -1037,6 +1077,7 @@ class _GroupJSON(TypedDict):
     run_count: int
     upstream_commit: NotRequired[str]
     plan_offset: NotRequired[int]
+    claim_sequence: NotRequired[int]
     _revision: int
     plan: bisect.PlanJSON | None
     evidence: list[_EvidenceJSON]
@@ -1181,6 +1222,7 @@ def _read(path: Path) -> GroupRecord:
         active=tuple(Row(*row) for row in data["active"]),
         upstream_commit=data.get("upstream_commit", ""),
         plan_offset=data.get("plan_offset", 0),
+        claim_sequence=data.get("claim_sequence", 0),
     )
     if plan is not None and record.plan_offset:
         ledger = record._planner_ledger(plan, record.ledger)  # pyright: ignore[reportPrivateUsage]

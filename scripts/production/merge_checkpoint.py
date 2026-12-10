@@ -710,6 +710,24 @@ def validate_queued_checkpoint(unit: str, destination: str, branch: str, line: s
         raise Refusal(str(error)) from error
 
 
+def queued_ancestry(destination: str, commits: Sequence[str]) -> dict[str, frozenset[str]]:
+    """Name the queued commits that each queued commit contains, so the claim checks items in the gate merge order.
+
+    This read runs no network step.
+    """
+    checkout = read_production(destination).checkout
+    try:
+        return _contains(checkout, commits, local_only=True)
+    except checkpoint_gate.Stop as error:
+        raise Refusal(f"The order of the queued commits is not clear: {error.detail}") from error
+
+
+def _contains(checkout: Path, commits: Sequence[str], *, local_only: bool = False) -> dict[str, frozenset[str]]:
+    return {commit: frozenset(parent for parent in commits
+                              if parent != commit and batch_ancestor(checkout, parent, commit, local_only=local_only))
+            for commit in commits}
+
+
 def fetch_queued_commit(destination: str, line: str) -> str:
     """Fetch the unit branch of a queued row when the merge checkout lacks its commit; return why it failed.
 
@@ -1473,7 +1491,7 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     try:
         saved = merge_records.record_delivery(checkout, merge_records.DeliveryKind.MERGE, request.commit, f"{head}^1", head,
                                               request.production.merge_branch, phase=request.phase, subject=message,
-                                              list_item=request.list_item)
+                                              list_item=request.list_item, items=items)
     except merge_records.MergeRecordRefused as error:
         if not isinstance(batch_checkout, BatchGateRun):
             _ = git(checkout, "reset", "--keep", f"{head}^1")
@@ -1483,13 +1501,14 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
 
 
 def record_resumed_merge(request: MergeRequest, merge_head: str) -> None:
-    """Save missing delivery records before the push."""
+    """Save missing delivery records before the push. A group row records the items that its group saved."""
     _record_checkpoint_delivery(request.production, request.commit, merge_head, phase=request.phase,
-                                list_item=request.list_item)
+                                list_item=request.list_item, items=request.items)
 
 
 def _record_checkpoint_delivery(production: ProductionDocument, source: str, merge_head: str, *,
-                                phase: str = "", list_item: str | None = None, handoff: bool = False) -> None:
+                                phase: str = "", list_item: str | None = None, handoff: bool = False,
+                                items: Sequence[str] = ()) -> None:
     from scripts.production import merge_records
 
     checkout = production.checkout
@@ -1499,12 +1518,15 @@ def _record_checkpoint_delivery(production: ProductionDocument, source: str, mer
     try:
         saved = merge_records.record_delivery(checkout, merge_records.DeliveryKind.MERGE, source, f"{merge_head}^1",
                                               merge_head, production.merge_branch, phase=phase, subject=message,
-                                              list_item=list_item)
+                                              list_item=list_item, items=items)
     except merge_records.DeliveryItemConflict as error:
         raise checkpoint_gate.Stop("merge", "held", str(error), "name the List item, then send the checkpoint again") from error
     except merge_records.MergeRecordRefused as error:
         raise checkpoint_gate.Stop("merge", "failed", str(error),
                                    "repair the record store, then send the checkpoint again") from error
+    if missing := sorted(set(items).difference(row.item for row in saved)):
+        raise checkpoint_gate.Stop("record", "held", f"{source[:10]} has no delivery record for {', '.join(missing)}",
+                                   "repair the record store, then send the checkpoint again")
     checkpoint_gate.report("record", "ok", f"delivery record {', '.join(row.item for row in saved)} for {merge_head[:10]}")
 
 
@@ -4362,11 +4384,8 @@ def _start_group(batch: _GroupBatch, published: str, claimed: merge_group_record
     main = _group_main(production)
     start = good(git(checkout, "rev-parse", "HEAD"), "batch")
     base = _integrate_group_main(production, start, main)
-    members = _resolve_member_items(batch, members, base)
-    commits = tuple(dict.fromkeys(row.commit for row in batch.requests))
-    contains = {commit: frozenset(parent for parent in commits
-                                  if parent != commit and batch_ancestor(checkout, parent, commit))
-                for commit in commits}
+    contains = _contains(checkout, tuple(dict.fromkeys(row.commit for row in batch.requests)))
+    members = _resolve_member_items(batch, members, base, contains)
     pinned = batch.inputs(main, base)
     scope = _group_scope(batch, main, base)
     return claimed._save(lambda current: replace(  # pyright: ignore[reportPrivateUsage]
@@ -4374,27 +4393,44 @@ def _start_group(batch: _GroupBatch, published: str, claimed: merge_group_record
         upstream_commit=published))
 
 
-def _resolve_member_items(batch: _GroupBatch, members: tuple[merge_group_record.Member, ...], base: str
-                          ) -> tuple[merge_group_record.Member, ...]:
-    """Resolve the List items of each member against the group base and the members before it."""
+def _resolve_member_items(batch: _GroupBatch, members: tuple[merge_group_record.Member, ...], base: str,
+                          contains: Mapping[str, frozenset[str]]) -> tuple[merge_group_record.Member, ...]:
+    """Resolve the List items of each pending member that has none saved.
+
+    The items of a member exclude the members that the gate merges before it. Saved items stay as they are.
+    """
     from scripts.production import merge_records
 
-    resolved: list[merge_group_record.Member] = []
-    for member in members:
-        request = batch.requests[member.row]
+    order = merge_bisect.merge_order(tuple(dict.fromkeys(member.row.commit for member in members)), contains)
+    position = {commit: index for index, commit in enumerate(order)}
+    resolved = {member.row: member for member in members}
+    for member in sorted(members, key=lambda member: position[member.row.commit]):
+        if member.items or member.outcome is not merge_bisect.Outcome.PENDING:
+            continue
+        earlier = tuple(commit for commit in order[:position[member.row.commit]])
         try:
-            items = request_items(request, base, exclude=tuple(earlier.row.commit for earlier in resolved))
+            items = request_items(batch.requests[member.row], base, exclude=earlier)
         except merge_records.MergeRecordRefused as error:
             raise _GroupItemBlocked("batch", "held", f"{member.row.unit} {member.row.phase}: {error}",
                                     "name the List item, then send the checkpoint again") from error
-        resolved.append(replace(member, items=items))
-    return tuple(resolved)
+        resolved[member.row] = replace(member, items=items)
+    return tuple(resolved[member.row] for member in members)
+
+
+def _save_missing_member_items(batch: _GroupBatch, group: merge_group_record.GroupRecord, base: str
+                               ) -> merge_group_record.GroupRecord:
+    """Resolve and save the items of pending members that have none, before a merge uses them."""
+    if all(member.items for member in group.members if member.outcome is merge_bisect.Outcome.PENDING):
+        return group
+    members = _resolve_member_items(batch, group.members, base, group.contains or {})
+    return group.save_member_items({member.row: member.items for member in members
+                                    if member.outcome is merge_bisect.Outcome.PENDING})
 
 
 def _with_member_items(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> _GroupBatch:
-    """Give each request the List items that its group saved."""
-    saved = {member.row: member.items for member in group.members if member.items}
-    return replace(batch, requests={row: request._replace(items=saved[row]) if row in saved else request
+    """Give each request the List items that its group saved. The saved set is the only source for a group row."""
+    saved = {member.row: member.items for member in group.members}
+    return replace(batch, requests={row: request._replace(items=saved.get(row, request.items))
                                     for row, request in batch.requests.items()})
 
 
@@ -4866,12 +4902,14 @@ def _resume_group_base(batch: _GroupBatch, group: merge_group_record.GroupRecord
     scope = _group_scope(batch, main, base)
     group = _reopen_provisional_ancestor_rows(group)
     if restart:
-        return group.restart_gate(replace(inputs, start_tip=base), _saved_member_inputs(batch, group), scope,
-                                  upstream_commit=published)
+        group = group.restart_gate(replace(inputs, start_tip=base), _saved_member_inputs(batch, group), scope,
+                                   upstream_commit=published)
+        return _save_missing_member_items(batch, group, base)
     if keep_plan:
         group = group.update_member_inputs(_saved_member_inputs(batch, group, keep_items=True))
+        group = _save_missing_member_items(batch, group, base)
         if not upstream_moved and (base, main) == (group.base_commit, group.pinned.main_commit):
-            group = _regate_after_invocation_change(batch, group)
+            group = _regate_after_invocation_change(_with_member_items(batch, group), group)
             if group.hold is None:
                 return group
     if group.plan is None:
@@ -5140,6 +5178,7 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
         if not _group_inputs_changed(batch, group) and _group_base_changed(batch.production, group, upstream, main):
             group = _resume_group_base(batch, group, upstream, main)
     while True:
+        batch = _with_member_items(batch, group)
         group = _save_group_failure_receipts(batch, group)
         if group.step in (merge_group_record.Step.CLAIMED, merge_group_record.Step.GATING,
                           merge_group_record.Step.PLANNING, merge_group_record.Step.ADDING_ENTRIES):
@@ -5148,6 +5187,7 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
                 if group.step is merge_group_record.Step.ADDING_ENTRIES:
                     _remove_group_entries(batch, group)
                 group = _resume_group_base(batch, group, upstream, _group_main(batch.production), changed_inputs=True)
+                batch = _with_member_items(batch, group)
         plan = group.plan
         if plan is None:
             if group.step is not merge_group_record.Step.GATING:
@@ -5267,6 +5307,9 @@ def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None
         batch = _restore_group_batch(batch, group, use_saved=new_claim)
         if group.step is merge_group_record.Step.CLAIMED and not group.pinned.start_tip:
             group = _start_group(batch, published, group)
+        elif group.step is not merge_group_record.Step.DONE:
+            # A group saved before its claim kept items resolves them one time now.
+            group = _save_missing_member_items(batch, group, group.base_commit)
         return _run_group(_with_member_items(batch, group), group, published)
     except (BatchStopped, OSError, ValueError, Refusal, staff.StaffRefused, checkpoint_gate.Stop) as error:
         if isinstance(error, BatchStopped):

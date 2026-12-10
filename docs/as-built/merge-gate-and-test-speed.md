@@ -1276,11 +1276,13 @@ A group skips checkpoints with live bump claims.
 Before it takes the queue lock, the queue fetches each unit branch whose commit the merge checkout lacks.
 Each fetch has the configured git step deadline. A failed fetch refuses only that row.
 Under the lock, the queue resolves the List items of each row the way the merge does.
-It resolves each row against the branch and the commits of the earlier rows in the group.
+It resolves the rows in the order that the group gate merges them: each row after the rows it contains, else in line order.
+Each row resolves against the branch and excludes the commits of the rows that merge before it.
 A row whose items are not clear stays out of every group, and `list` shows its reason. The other rows still claim.
 The group record saves the resolved items of each member.
 Under the queue lock, it writes the batch file and group record before it marks each row as claimed.
 The group record saves the request ID for each member.
+Each group record saves a claim sequence number. Recovery takes active groups in claim order, not in group ID order.
 `recover-group` finds interrupted work, failed filings, and requested search resumes before the next claim.
 Recovery restores each claim by request ID.
 `recover-group` and `run-group` rebuild a missing batch from the saved members, including for Phase 5 groups.
@@ -1302,9 +1304,13 @@ Batch lines refuse `--bump`, `--from-child` and `--checkpoint`.
 A batch can contain one checkpoint.
 
 A merge uses the phase item first, then the commit trailers and subjects.
-A group start resolves the items of each member again against the real base and the earlier members.
+The saved items of a group member are the only source for its merge trailers and its delivery records.
+A group start resolves only a member that has no saved items, against the real base in the same order.
 A member whose items are not clear holds the batch and releases the claim.
+A changed invocation of a pending member removes its saved items. The group resolves and saves them again before a merge.
 A merge uses the items that its group saved, and writes one `Change-Review-Item:` trailer for each item.
+The delivery writer records the saved items and does not resolve again.
+Before the push, the group stops when a saved item has no delivery record.
 Use `--list-item` when the merge metadata names no item.
 The merge refuses a flag that conflicts with its metadata.
 A resume reads the saved merge trailer and refuses a conflicting flag.

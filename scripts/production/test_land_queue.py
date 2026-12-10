@@ -45,6 +45,7 @@ class LandQueueTests(unittest.TestCase):
             "SHOWRUNNER_STATE_DIR": str(self.root / "list-state"),
         }))
         _ = self.enterContext(patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()))
+        _ = self.enterContext(patch.object(merge_checkpoint, "queued_ancestry", return_value={}))
 
     def run_line(self, *argv: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -500,6 +501,28 @@ class LandQueueTests(unittest.TestCase):
                          [("unit-1", ("L1",)), ("unit-3", ("L1", "L7"))])
         self.assertIn(("unit-3", ("1" * 40,)), calls)
         self.assertEqual(self._rows()["unit-2 2"].get("claimed_by", ""), "")
+
+    def test_the_claim_checks_items_in_the_order_that_the_gate_merges(self) -> None:
+        self._private_list()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        descendant, ancestor = "1" * 40, "2" * 40
+        self._add_approved("unit-1 l1", descendant)
+        self._add_approved("unit-2 l1", ancestor)
+        checked: list[tuple[str, tuple[str, ...]]] = []
+
+        def check(unit: str, _destination: str, _branch: str, _line: str, *, exclude: tuple[str, ...] | None = None
+                  ) -> tuple[str, ...]:
+            if exclude is not None:
+                checked.append((unit, exclude))
+            return ("L1",)
+
+        with (patch.object(merge_checkpoint, "validate_queued_checkpoint", side_effect=check),
+              patch.object(merge_checkpoint, "queued_ancestry", return_value={descendant: frozenset({ancestor})})):
+            claim = land_queue.claim_group()
+        assert claim is not None
+        self.assertEqual(checked, [("unit-2", ()), ("unit-1", (ancestor,))])
+        self.assertEqual([member.row.unit for member in merge_group_record.load(claim.group_id).members],
+                         ["unit-1", "unit-2"])
 
     def test_the_claim_fetches_before_it_takes_the_queue_lock(self) -> None:
         self._private_list()

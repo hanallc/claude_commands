@@ -633,13 +633,7 @@ def migrate(label: str, *, destination: str, branch: str, policy: str, invocatio
 def _groups() -> dict[str, merge_group_record.GroupRecord]:
     from scripts.production import merge_group_record
 
-    groups: dict[str, merge_group_record.GroupRecord] = {}
-    for path in sorted((land_runs.state_dir() / "groups").glob("g-*.json")):
-        try:
-            groups[path.stem] = merge_group_record.load(path.stem)
-        except FileNotFoundError:
-            continue
-    return groups
+    return merge_group_record.active()
 
 
 def _remove_request(items: list[LineItem], row: LineItem, action: str, replacement: tuple[LineItem, ...] = ()) -> None:
@@ -835,6 +829,21 @@ def _group_member_items(row: LineItem, entry: BatchEntry, earlier: Sequence[str]
         return None
 
 
+def _merge_order(destination: str, rows: Sequence[tuple[LineItem, BatchEntry]]
+                 ) -> list[tuple[LineItem, BatchEntry]]:
+    """The claimed rows in the order that the group gate merges them: each row after the rows it contains."""
+    from scripts.production import merge_bisect
+    from scripts.production.merge_checkpoint import queued_ancestry
+
+    commits = tuple(dict.fromkeys(entry.row.commit for _, entry in rows))
+    try:
+        ancestry = queued_ancestry(destination, commits)
+    except (CheckpointRefusal, OSError, ValueError, staff.StaffRefused) as error:
+        raise Refusal(f"The claim stopped: {error}") from error
+    position = {commit: index for index, commit in enumerate(merge_bisect.merge_order(commits, ancestry))}
+    return sorted(rows, key=lambda pair: position[pair[1].row.commit])
+
+
 def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[str, str] | None = None,
                 requested: Collection[BatchCommit] = ()) -> Claim | None:
     """Claim the approved compatible rows in line order."""
@@ -857,18 +866,23 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
             return None
         if recovery := _recoverable_group(groups):
             raise Refusal(f"Run group {recovery.group_id} before claiming another group.")
+        # The items of each row exclude the rows that the gate merges before it, so they follow the gate merge order.
+        admitted: dict[BatchCommit, tuple[str, ...]] = {}
+        for row, entry in _merge_order(target[0], rows):
+            # A row whose List item comes only from an earlier row waits. After that row merges, the claim refuses it alone.
+            resolved = _group_member_items(row, entry, tuple(admitted_row.commit for admitted_row in admitted))
+            if resolved is not None:
+                admitted[entry.row] = resolved
         members: list[merge_group_record.Member] = []
         for row, entry in rows:
             approval = row.get("approval")
             assert approval is not None
-            # A row whose List item comes only from an earlier row waits. After that row merges, the claim refuses it alone.
-            resolved = _group_member_items(row, entry, tuple(member.row.commit for member in members))
-            if resolved is None:
+            if entry.row not in admitted:
                 continue
             item = entry.item or row.get("item", "")
             members.append(merge_group_record.Member(entry.row, entry.invocation, item, row["label"],
                                                      approval["by"], approval["commit"], request_id=_request_id(row),
-                                                     items=resolved))
+                                                     items=admitted[entry.row]))
         if missing := [request.commit for request in requested if request not in {member.row for member in members}]:
             raise Refusal(f"Checkpoints whose List items are not clear in this group: {', '.join(missing)}.")
         if not members:

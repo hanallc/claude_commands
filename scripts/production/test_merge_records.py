@@ -95,6 +95,13 @@ class MergeRecordTests(unittest.TestCase):
             _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, plain, plain_base,
                                              list_item="L99999")
 
+    def test_the_delivery_record_uses_the_checked_items_and_does_not_resolve_again(self) -> None:
+        # A group checks the items of a row once. A later merge can carry an ancestor that names another item.
+        source, merge = self.unit_merge("work for List 9\n\nChange-Review-Item: L5")
+        saved = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main",
+                                              items=("L6",))
+        self.assertEqual(tuple(record.item for record in saved), ("L6",))
+
     def test_a_merge_that_names_no_item_is_refused_with_its_fix(self) -> None:
         _ = self.git("checkout", "-q", "-b", "unit")
         source = self.commit("a.txt", "plain work")
