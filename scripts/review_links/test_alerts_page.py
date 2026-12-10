@@ -71,11 +71,11 @@ class AlertsPageTests(unittest.TestCase):
 
     def test_rows_show_active_degraded_and_working_states(self) -> None:
         active.record(21, SPEND)
-        active.record(71, replace(SPEND, happened="A paid Cost Explorer read failed.", sent_to=""))
+        active.record(73, replace(SPEND, happened="A paid Cost Explorer read failed.", sent_to=""))
         body = alerts_page.render(5_000.0).decode()
         self.assertIn('data-state="red"', self.row(body, 21))
         self.assertIn("AWS spend reached the daily limit: $21 of $20.", body)
-        detail = re.search(r'<tr class="detail" data-detail="71"[^>]*>.*?</tr>', body)
+        detail = re.search(r'<tr class="detail" data-detail="73"[^>]*>.*?</tr>', body)
         assert detail is not None
         self.assertIn('<dt>Sent to</dt><dd>—</dd>', detail.group(0))
         for number in DEGRADED:
@@ -162,7 +162,8 @@ class AlertsPageTests(unittest.TestCase):
         with patch.object(staff, "snapshot", return_value=staff_rows) as snapshot:
             body = alerts_page.render().decode()
             snapshot.assert_called_once_with()
-            self.assertIn('data-receiver-tip="builds holds the duty aws-notices"', self.row(body, 21))
+            for number in (21, 73, 74):
+                self.assertIn('data-receiver-tip="builds holds the duty aws-notices"', self.row(body, number))
             self.assertIn('data-receiver-name>builds</span>', self.row(body, 21))
             for number in (25, 26):
                 self.assertIn('data-receiver-tip="bob holds the duty aws-cost-changes"', self.row(body, number))
@@ -172,8 +173,9 @@ class AlertsPageTests(unittest.TestCase):
             self.assertNotIn("data-receiver=", self.row(body, 22))
             self.assertEqual(re.findall(r'data-recipient="([^"]+)"', body), ["builds", "sdlc", "bob", "archive"])
             _ = write_config_fixture(self.root / "config" / "aws_target.conf", "notification_recipient=aws-cost-changes\n")
-            self.assertIn('data-receiver-tip="bob holds the duty aws-cost-changes"',
-                          self.row(alerts_page.render().decode(), 21))
+            body = alerts_page.render().decode()
+            for number in (21, 73, 74):
+                self.assertIn('data-receiver-tip="bob holds the duty aws-cost-changes"', self.row(body, number))
 
     def test_unassigned_duty_keeps_the_move_control_when_the_console_owner_is_missing(self) -> None:
         record = staff.StaffSnapshot((member("builds", "showrunner"),))
@@ -196,7 +198,8 @@ class AlertsPageTests(unittest.TestCase):
         ))
         sender_duties = {21: staff.Duty.AWS_NOTICES, 25: staff.Duty.AWS_COST_CHANGES, 26: staff.Duty.AWS_COST_CHANGES,
                          42: staff.Duty.UNROUTED_ALERTS, 43: staff.Duty.BACKUP_ALERTS,
-                         44: staff.Duty.PROMPT_LEDGER_ALERTS, 45: staff.Duty.SETTINGS_KEY_NOTICES}
+                         44: staff.Duty.PROMPT_LEDGER_ALERTS, 45: staff.Duty.SETTINGS_KEY_NOTICES,
+                         73: staff.Duty.AWS_NOTICES, 74: staff.Duty.AWS_NOTICES}
         with patch.object(staff, "snapshot", return_value=record):
             body = alerts_page.render().decode()
         configs = registry.Configs()

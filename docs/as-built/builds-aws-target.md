@@ -846,10 +846,11 @@ The ledger records the actual fee for each request.
 Each page and retry counts separately.
 The request count resets at 00:00 UTC.
 The request that reaches the cap starts one notice for that UTC day.
-Alert 71 reports a failed read once per streak.
+Alert 73 reports a failed read once per streak.
 A successful read ends the streak.
-Alert 72 reports an overdue read after the read interval plus two refresh intervals.
+Alert 74 reports an overdue read after the read interval plus two refresh intervals.
 The next recorded read result ends the overdue streak.
+Both alerts go to the holder of the duty in `notification_recipient`, which is `aws-notices`.
 The minute machine watch checks for overdue reads without calling AWS.
 The watch derives the first settled amount from the first sequence of equal counted reads.
 The last section of the AWS page, `Late bill changes`, gives one summary line: the count of changed days, the total change and the largest change.

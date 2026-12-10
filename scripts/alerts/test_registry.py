@@ -63,14 +63,15 @@ class RegistryTests(unittest.TestCase):
         config = Path(os.environ["CONF_DIR"])
         _ = write_config_fixture(config / "aws_target.conf", "cost_explorer_interval_seconds=60\nrefresh_interval_s=45\n")
         configs = registry.Configs()
-        cases = ((72, "1 min + 90 s", "aws_target.conf cost_explorer_interval_seconds + 2 × aws_target.conf refresh_interval_s"),
-                 (71, "—", ""))
+        cases = ((74, "1 min + 90 s", "aws_target.conf cost_explorer_interval_seconds + 2 × aws_target.conf refresh_interval_s"),
+                 (73, "—", ""))
         for number, threshold, source in cases:
             with self.subTest(alert=number):
                 alert = next(alert for alert in registry.alerts() if alert.number == number)
                 self.assertEqual(registry.parts_text(alert.threshold, configs), threshold)
                 self.assertEqual(registry.parts_source(alert.threshold), source)
                 self.assertEqual(registry.parts_text(alert.repeats, configs), "Per streak")
+                self.assertEqual(alert.goes_to, registry.DutyRoute("aws_target", "notification_recipient"))
 
     def test_a_value_shows_in_its_largest_whole_unit(self) -> None:
         cases = ((registry.Unit.SECONDS, 90, "90 s"), (registry.Unit.SECONDS, 600, "10 min"),

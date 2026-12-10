@@ -2459,8 +2459,8 @@ def _sent_settled_changes(record: dict[str, object]) -> set[Decimal]:
 # Cost Explorer rows on the Alerts page (scripts/alerts/registry.py).
 COST_READS_ALERT = 25
 SETTLED_CHANGE_ALERT = 26
-COST_READ_FAILED_ALERT = 71
-COST_READ_OVERDUE_ALERT = 72
+COST_READ_FAILED_ALERT = 73
+COST_READ_OVERDUE_ALERT = 74
 
 
 def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSettledChange]) -> bool:
@@ -2502,7 +2502,8 @@ def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
         message += f'; gate starts use the costs read at {read_at:%H:%M %Z}.'
     else:
         message += '.'
-    return _send_cost_notice(settings, f'aws-paid-calls-limit:{day}', message)
+    return _send_cost_notice(settings, f'aws-paid-calls-limit:{day}', message,
+                             resolve_recipient=lambda: duty_alert.recipient(settings.cost_explorer_change_recipient))
 
 
 CostNoticeReceipt = Literal['sent', 'skipped']
@@ -2510,6 +2511,7 @@ CostNoticeReceipt = Literal['sent', 'skipped']
 
 def send_read_failure_notice(settings: SpendingSettings, failed_at: int, error: str,
                              last_good: ChargeRead | MeasurementUnavailable, *,
+                             settings_path: Path | None = None,
                              on_sent: Callable[[str, CostNoticeReceipt], None] | None = None) -> bool:
     """Send the notice of the failed read that starts a failure streak; a good read ends the streak (List 947).
 
@@ -2524,14 +2526,22 @@ def send_read_failure_notice(settings: SpendingSettings, failed_at: int, error: 
     if isinstance(last_good, ChargeRead):
         message += f' Gate starts use the costs read at {datetime.fromtimestamp(last_good.at, zone):%H:%M %Z}.'
     message += ' The hourly refresh tries again.'
-    return _send_cost_notice(settings, f'aws-cost-read-failed:{failed_at}', message, on_sent=on_sent)
+
+    def resolve_recipient() -> duty_alert.Recipient:
+        if settings_path is None:
+            return duty_alert.recipient(settings.notification_recipient)
+        return duty_alert.configured(conf.read(settings_path), 'notification_recipient')
+
+    return _send_cost_notice(settings, f'aws-cost-read-failed:{failed_at}', message,
+                             resolve_recipient=resolve_recipient, on_sent=on_sent)
 
 
 def _send_cost_notice(settings: SpendingSettings, key: str, message: str, *,
+                      resolve_recipient: Callable[[], duty_alert.Recipient],
                       on_sent: Callable[[str, CostNoticeReceipt], None] | None = None) -> bool:
     """Send one Cost Explorer notice for this key."""
     try:
-        recipient = duty_alert.recipient(settings.cost_explorer_change_recipient)
+        recipient = resolve_recipient()
         result = subprocess.run(session_send.send_argv(
             '--to', recipient.address, '--from', 'aws-paid-calls',
             '--key', key, '--once-per-key', '--text', recipient.message(message), urgent=False),
@@ -3762,10 +3772,11 @@ class CostLedger:
         last_read = status.last_attempt_at
         if not last_read:
             return False
-        settings = read_settings(settings_path)
+        configuration = conf.read(settings_path)
+        settings = read_settings(configuration)
         if status.reads_today(now) >= settings.cost_explorer_daily_limit:
             return False
-        refresh_interval = conf.read(settings_path).whole('refresh_interval_s')
+        refresh_interval = configuration.whole('refresh_interval_s')
         due = last_read + settings.cost_explorer_interval_seconds + 2 * refresh_interval
         if now < due:
             return False
@@ -3792,7 +3803,8 @@ class CostLedger:
         if (current.last_attempt_at != last_read or current.last_success_at != status.last_success_at
                 or current.reads_today(now) >= settings.cost_explorer_daily_limit):
             return False
-        if not _send_cost_notice(settings, key, message):
+        if not _send_cost_notice(settings, key, message,
+                                 resolve_recipient=lambda: duty_alert.configured(configuration, 'notification_recipient')):
             print('aws_target: the overdue Cost Explorer read notice is not sent', file=sys.stderr)
         return True
 
@@ -4839,7 +4851,7 @@ class CostLedger:
                 with self._read_cost_explorer(settings, now, request_clock, last_good, pending_limits,
                                              lambda: fetch(start, end, now, settings.cost_explorer_read_usd),
                                              first_request=first_request, seconds_left=seconds_left,
-                                             prioritize_notices=prioritize_notices) as result:
+                                             prioritize_notices=prioritize_notices, settings_path=settings_path) as result:
                     if result is None:
                         return last_good
                     state, readings = result
@@ -4887,7 +4899,7 @@ class CostLedger:
                 raise CostExplorerDailyLimit(settings.cost_explorer_daily_limit, today + 86400)
             with self._read_cost_explorer(settings, now, clock, last_good, pending_limits,
                                          lambda: fetch(today - 86400, today, now, settings.cost_explorer_read_usd),
-                                         first_request=FirstCostExplorerRequest.FEE_RESERVED):
+                                         first_request=FirstCostExplorerRequest.FEE_RESERVED, settings_path=settings_path):
                 pass
 
     @contextmanager
@@ -4896,7 +4908,7 @@ class CostLedger:
                             pending_limits: tuple[ChargeReadLimitPending, ...],
                             fetch: Callable[[], Sequence[ChargeRead] | None], *,
                             first_request: FirstCostExplorerRequest, seconds_left: Callable[[], float] = lambda: inf,
-                            prioritize_notices: bool = False,
+                            prioritize_notices: bool = False, settings_path: Path | None = None,
                             ) -> Generator[tuple[LedgerEvidence, Sequence[ChargeRead]] | None]:
         """Reserve each request before sending it. Hold the ledger lock while saving the result."""
         attempt_at = now
@@ -4975,7 +4987,7 @@ class CostLedger:
                             paid_requests = attempts.count if reserved_attempts else int(first_fee_saved)
                             request_fees_usd = settings.cost_explorer_read_usd * paid_requests
                             self._record_read_failure(settings, now, last_good, error, seconds_left,
-                                                      request_fees_usd=request_fees_usd)
+                                                      request_fees_usd=request_fees_usd, settings_path=settings_path)
                     except Exception as record_error:
                         print(f'aws_target: Cost Explorer failure accounting failed ({type(record_error).__name__})',
                               file=sys.stderr)
@@ -5029,7 +5041,7 @@ class CostLedger:
     def _record_read_failure(self, settings: SpendingSettings, now: int,
                              last_good: ChargeRead | MeasurementUnavailable, error: Exception,
                              seconds_left: Callable[[], float], *,
-                             request_fees_usd: Decimal) -> None:
+                             request_fees_usd: Decimal, settings_path: Path | None) -> None:
         query_usd = request_fees_usd or (error.query_usd if isinstance(error, ChargeReadError) else Decimal(0))
         reason = str(error) or type(error).__name__
         with self._locked() as state:
@@ -5075,7 +5087,7 @@ class CostLedger:
             first = next(failure for failure in state.charge_read_failures if failure.at == notice.at)
             try:
                 accepted = send_read_failure_notice(replace(settings, notification_timeout_s=timeout), notice.at,
-                                                    first.reason, last_good, on_sent=mark_sent)
+                                                    first.reason, last_good, settings_path=settings_path, on_sent=mark_sent)
             except Exception:
                 accepted = False
             if accepted:
