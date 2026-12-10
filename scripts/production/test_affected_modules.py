@@ -372,8 +372,8 @@ class AffectedModulesTests(unittest.TestCase):
                         processes: int = 1) -> None:
         self.write(".git/test-config/gate.conf", f"# text:\nlanding_branches={branches}\n"
                    + f"# text:\nscan_roots={scan_roots}\n"
-                   + f"# whole: 1..\naffected.extract.processes={processes}\n"
-                   + "# whole: 1..\naffected.record_max_age_hours=48\n")
+                   + f"# whole: 1..\naffected_tests.extract.processes={processes}\n"
+                   + "# whole: 1..\naffected_tests.record_max_age_hours=48\n")
 
     def add_test(self, path: str, text: str) -> None:
         self.write(f"scripts/{path}", text)
@@ -1329,7 +1329,7 @@ def shadow(root):
         self.write(".git/test-config/gate.conf", "# text:\nlanding_branches=main\n")
         result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
         assert isinstance(result, affected.FullSuite)
-        self.assertIn("affected.extract.processes='<missing>'", result.reason)
+        self.assertIn("affected_tests.extract.processes='<missing>'", result.reason)
         self.assertFalse(self.cache_file().exists())
 
     def add_extraction_sources(self, value: str) -> None:

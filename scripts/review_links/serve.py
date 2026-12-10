@@ -201,11 +201,15 @@ def published_console_page(root: Path, path: str) -> str:
     return page if path == f"/{relative.as_posix()}" else ""
 
 
+POC_DOCUMENTS = {
+    placement_disk.PAGE_PATH: ("placement_disk", "Placement disk POC"),
+    placement_disk.JACK_PANEL_PATH: ("jack_panel", "Jack panel"),
+}
 CONSOLE_DOCUMENTS = {
     accounts_page.PAGE_PATH: "accounts", alerts_page.PAGE_PATH: "alerts", images.PAGE_PATH: "images", list_page.PAGE_PATH: "list",
     review_page.PAGE_PATH: "review", f"/console/{change_page.REBUILDS_NAME}": "rebuilds",
-    placement_disk.PAGE_PATH: "placement_disk", settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list",
-    for_you_page.PAGE_PATH: "review",
+    settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list", for_you_page.PAGE_PATH: "review",
+    **{path: page for path, (page, _) in POC_DOCUMENTS.items()},
 }
 
 # Keep the old action path for open tabs and held sends.
@@ -2152,14 +2156,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             self.html_response(200, owned_document(content, "alerts"))
             return None
-        if route.path == placement_disk.PAGE_PATH:
+        if poc := POC_DOCUMENTS.get(route.path):
+            page, title = poc
             try:
-                content = placement_disk.render()
+                content = placement_disk.render(page)
             except (OSError, ValueError) as error:
-                print(f"review-links placement disk: {error}", file=sys.stderr)
-                self.html_response(503, change_page.document("<p>The Placement disk POC page is not available.</p>"))
+                print(f"review-links {page.replace('_', ' ')}: {error}", file=sys.stderr)
+                self.html_response(503, change_page.document(f"<p>The {title} page is not available.</p>"))
                 return None
-            self.html_response(200, owned_document(content, "placement_disk"))
+            self.html_response(200, owned_document(content, page))
             return None
         try:
             location = old_console_link(root, self.path)
@@ -4561,21 +4566,35 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(200, {**saved, "processing_seconds": time.monotonic() - started})
 
     def alerts_post(self, query: str) -> None:
-        """Save one alert switch from the Alerts page."""
+        """Save an alert switch or move an alert receiver."""
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Open Alerts on this console."})
             return
         try:
             if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
-                raise ValueError("Use the Alerts switch.")
+                raise ValueError("Use the Alerts page controls.")
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 64:
+            if not 0 < length <= 512:
                 raise ValueError("Invalid Alerts request size.")
             fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
-            if set(fields) != {"alert", "switch"} or any(len(values) != 1 for values in fields.values()):
-                raise ValueError("Use the Alerts switch.")
+            if any(len(values) != 1 for values in fields.values()):
+                raise ValueError("Use the Alerts page controls.")
         except ValueError as error:
             self.json_response(400, {"reason": str(error)})
+            return
+        if fields.keys() == {"alert", "duty", "recipient"}:
+            try:
+                moved = alerts_page.move_receiver(fields["alert"][0], fields["duty"][0], fields["recipient"][0])
+            except (KeyError, ValueError, staff.StaffRefused) as error:
+                self.json_response(400, {"reason": str(error)})
+            except OSError as error:
+                self.json_response(503, {"reason": str(error)})
+            else:
+                cast(ReviewLinksServer, self.server).clear_staff_snapshot()
+                self.json_response(200, {"receiver": moved.destination})
+            return
+        if fields.keys() != {"alert", "switch"}:
+            self.json_response(400, {"reason": "Use the Alerts page controls."})
             return
         result = alerts_page.save_switch(fields["alert"][0], fields["switch"][0])
         if isinstance(result, console_tune.Refused):
