@@ -43,6 +43,7 @@ PAGE_NAME = picture_links.PAGE_NAME
 PAGE_PATH = picture_links.PAGE_PATH
 LOCK = image_store.LOCK
 SENDER = Path(__file__).stem
+MOCKUPS_UNIT = staff.StaffId("admin-console")
 # Each answer button and the first line of the message that it sends to the owner.
 # Feedback always means the image is not approved.
 ANSWERS = {"approved": image_store.APPROVED_ANSWER, "feedback": "your image is not approved. The feedback follows."}
@@ -345,7 +346,8 @@ def _owner_reference_signature(token: str, identity: str, reference: str) -> str
 
 
 def _owner_reference(token: str, record: image_store.ImageRecord) -> str:
-    reference = json.dumps((record["owner"], record["registered_at"], record["title"]), separators=(",", ":"))
+    fields = image_store.image_reference(dict(record), record["id"])
+    reference = json.dumps({**fields, "title": record["title"]}, separators=(",", ":"))
     return _owner_reference_signature(token, record["id"], reference) + "." + reference
 
 
@@ -353,8 +355,16 @@ def _read_owner_reference(token: str, identity: str, signed: str) -> image_store
     signature, _, reference = signed.partition(".")
     if not secrets.compare_digest(signature.encode(), _owner_reference_signature(token, identity, reference).encode()):
         raise question_record.AnswerRefused("the image owner reference does not match this page")
-    owner, registered, title = cast(list[str], json.loads(reference))
-    return {"id": identity, "owner": owner, "registered_at": registered,
+    fields = cast(object, json.loads(reference))
+    if isinstance(fields, list):
+        # Cards from before the List reference was signed contain three fields.
+        owner, registered, title = cast(list[str], fields)
+        fields = {"id": identity, "owner": owner, "registered_at": registered, "title": title}
+    assert isinstance(fields, dict)
+    saved = cast(dict[str, object], fields)
+    title = saved["title"]
+    assert isinstance(title, str)
+    return {**image_store.image_reference(saved, identity),
             "heading": {"title": title, "look_for": []}, "attempts": {}}
 
 
@@ -568,6 +578,8 @@ class ImageAnswerRoute:
     def resolve(cls, members: staff.StaffSnapshot, recipients: tuple[staff.StaffId, ...]) -> ImageAnswerRoute:
         if not recipients:
             return cls(recipients, page_frame.SendWithoutName.SAVE_ONLY)
+        if recipients == (MOCKUPS_UNIT,):
+            return cls(recipients, page_frame.SendTo(MOCKUPS_UNIT))
         return cls(recipients, change_browser.receiver_names(members, recipients))
 
 
@@ -590,11 +602,7 @@ def image_answer_controls(record: image_store.ImageRecord, members: staff.StaffS
         return receiver, (f'<template data-image-answer-route="{html.escape(producer, quote=True)}"'
                           + control.attributes + match + _recipient_attributes(recipients) + '></template>')
 
-    if item is ImageListReading.UNAVAILABLE:
-        receiver = page_frame.SendWithoutName.UNAVAILABLE
-        current = f'<template data-image-answer-route=""{_recipient_attributes(())}></template>'
-    else:
-        receiver, current = route(producer, answer_recipients(owner, producer))
+    receiver, current = route(producer, answer_recipients(owner, producer))
     if directory is None:
         return receiver, current
     try:
@@ -606,8 +614,6 @@ def image_answer_controls(record: image_store.ImageRecord, members: staff.StaffS
     routes = [current]
     for key, attempt in saved["attempts"].items():
         recipients = attempt["recipients"]
-        if not recipients and item is ImageListReading.UNAVAILABLE:
-            continue
         delivery_key = key.partition("/")[0]
         saved_producer = (staff.StaffId(recipients[-1]) if recipients else
                           the_list.image_answer_producer(item, delivery_key) if isinstance(item, the_list.ListItem) else producer)
@@ -657,17 +663,12 @@ class PendingRemovedAnswers:
 
 
 def _pending_answer_sections(root: Path, token: str, members: staff.StaffSnapshot,
-                             list_records: ImageListRecords, held: frozenset[str],
+                             list_records: ImageListRecords, registered: set[str], held: frozenset[str],
                              confirmed: ConfirmedDrafts, unavailable: set[str]) -> dict[str, PendingRemovedAnswers]:
     directory = images_root(root)
     sections: dict[str, PendingRemovedAnswers] = {}
-    try:
-        deleted = image_store.deleted_answer_ids(directory, include_removed=True)
-    except (OSError, ValueError):
-        unavailable.add('removed image answers')
-        return sections
-    for identity in deleted:
-        if identity in held:
+    for identity in image_store.saved_answer_ids(directory):
+        if identity in registered or identity in held:
             continue
         try:
             saved = image_store.read_answers(directory, identity)
@@ -683,22 +684,15 @@ def _pending_answer_sections(root: Path, token: str, members: staff.StaffSnapsho
                    else _card_heading({"title": removed, "look_for": []}))
         attempts: list[str] = []
         for key, answer in saved["attempts"].items():
-            pending = pending_answer_recipients(answer)
-            if answer["recipients"] and not pending:
+            expected = ()
+            if not answer["recipients"]:
+                owner = _feedback_owner(members, saved)
+                producer = _saved_list_producer(list_records, saved, key) or owner
+                expected = answer_recipients(owner, producer)
+            pending = pending_answer_recipients(answer, expected=expected)
+            if not pending:
                 continue
-            if answer["recipients"]:
-                receiver = ImageAnswerRoute.resolve(members, pending).receiver
-            elif "list_item" in saved:
-                item = list_records.read(saved, saved["list_item"])
-                receiver = page_frame.SendWithoutName.UNAVAILABLE
-                if isinstance(item, the_list.ListItem):
-                    producer = the_list.image_answer_producer(item, key.partition("/")[0])
-                    recipients = answer_recipients(staff.StaffId(saved["owner"]), producer)
-                    pending = pending_answer_recipients(answer, expected=recipients)
-                    receiver = ImageAnswerRoute.resolve(members, pending).receiver
-            else:
-                pending = pending_answer_recipients(answer, expected=(staff.StaffId(saved["owner"]),))
-                receiver = ImageAnswerRoute.resolve(members, pending).receiver
+            receiver = ImageAnswerRoute.resolve(members, pending).receiver
             waiting = answer.get("pending", False)
             retry = page_frame.send_button("Check send" if waiting else "Retry", receiver,
                                            'type="submit" name="action" value="retry"' + _recipient_attributes(pending))
@@ -781,8 +775,10 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                         add_confirmed_drafts(directory, image_token, saved, confirmed)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             unavailable.add(f'image {identity}')
-    pending_answers = _pending_answer_sections(root, token, members, list_records, held, confirmed, unavailable)
-    if linked_destination and all(record["id"] != linked_destination for record in registered):
+    registered_ids = {record["id"] for record in registered}
+    pending_answers = _pending_answer_sections(root, token, members, list_records, registered_ids, held,
+                                               confirmed, unavailable)
+    if linked_destination and linked_destination not in registered_ids:
         folder = directory / linked_destination
         try:
             if image_store.is_removed(folder):
@@ -968,52 +964,68 @@ class _PictureRouteChanged(Exception):
     """The displayed route differs from the current route."""
 
 
+def _answer_picture(folder: Path) -> image_store.ImageRecord | None:
+    try:
+        return image_store.read_record(folder)
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def _saved_list_producer(list_records: ImageListRecords, saved: image_store.ImageAnswers,
+                         key: str) -> staff.StaffId | None:
+    if item_id := saved.get("list_item"):
+        item = list_records.read(saved, item_id)
+        if isinstance(item, the_list.ListItem):
+            delivery_key = key.partition("/")[0]
+            for entry in reversed(item.log):
+                if isinstance(entry, the_list.ImageAnswerChange) and entry.key == delivery_key:
+                    return entry.producer
+    return None
+
+
+def _feedback_owner(members: staff.StaffSnapshot, saved: image_store.ImageAnswers) -> staff.StaffId:
+    owner = staff.StaffId(saved["owner"])
+    return owner if members.by_id(owner) is not None else MOCKUPS_UNIT
+
+
 def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, round_id: str | None,
                     retry_key: str | None, shown_producer: staff.StaffId | ImageRecipientReading,
                     shown_recipients: tuple[staff.StaffId, ...] | ImageRecipientReading,
                     shown_receiver: str | ImageRecipientReading, owner_reference: image_store.ImageAnswers | None
                     ) -> tuple[str, image_store.ImageAnswers, ImageAnswerRoute]:
-    """Save the words and the List recipient before the first send."""
+    """Save the words and route before delivery."""
     folder = directory / identity
-    try:
-        record = image_store.read_record(folder)
-    except FileNotFoundError:
-        record = None
-    if record is None:
-        try:
-            saved = image_store.read_answers(directory, identity)
-        except FileNotFoundError as error:
-            if owner_reference is None:
-                raise question_record.AnswerRefused(f"no image {identity}") from error
-            saved = owner_reference
-    else:
+    record = _answer_picture(folder)
+    if record is not None:
         saved = _image_answers(directory, record)
         if image_store.is_removed(folder):
             record = None
+    else:
+        try:
+            saved = image_store.read_answers(directory, identity)
+        except FileNotFoundError:
+            saved = owner_reference or {"id": identity, "owner": MOCKUPS_UNIT, "registered_at": "", "attempts": {}}
 
     attempts = saved["attempts"]
-    words = ""
     if retry_key is not None:
         if retry_key not in attempts:
             raise question_record.AnswerRefused("no saved answer for this picture")
         key = retry_key
     else:
         delivery_key = _AnswerDraft(answer, feedback, round_id).key(folder, saved["registered_at"])
-        # A removed picture has no question history. Keep the submitted round in the receipt key.
         receipt_key = f"{delivery_key}/{round_id}" if round_id is not None else delivery_key
         key = receipt_key if receipt_key in attempts or (delivery_key not in attempts and record is None) else delivery_key
+
+    owner_feedback = record is None
+    new_attempt = key not in attempts
+    if new_attempt:
+        previous: set[str] = set()
+        message = ""
         words = f"Image {identity}: {ANSWERS[answer]}"
         if feedback:
             words += "\n" + feedback
-    new_attempt = key not in attempts
-    owner_feedback = False
-    if new_attempt:
-        previous: set[str] = set()
-        owner_feedback = record is None
-        if record is None:
-            message = ""
-        else:
-            # Keep the original question round when a request started before the store moved.
+        if record is not None:
+            # Keep the question round from before the answer store moved.
             legacy = folder / (".review-link-feedback-" + key.removeprefix("review:"))
             try:
                 previous = set(legacy.read_text(encoding="utf-8").splitlines())
@@ -1026,73 +1038,76 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
             message = answer_message(record, answer, feedback)
         attempts[key] = {"message": message, "words": words, "answered": sorted(previous),
                          "recipients": [], "confirmed": []}
+        if not owner_feedback and "list_item" in saved:
+            image_store.write_answers(directory, saved)
     else:
         atomic_file.sync_folder(directory)
 
-    legacy_form = (shown_producer is ImageRecipientReading.CURRENT and shown_recipients is ImageRecipientReading.CURRENT
-                   and shown_receiver is ImageRecipientReading.CURRENT)
     attempt = attempts[key]
     owner = staff.StaffId(saved["owner"])
-    route: ImageAnswerRoute | ImageRecipientReading = ImageRecipientReading.CURRENT
+    members = staff.snapshot()
 
-    def keep_owner_feedback() -> None:
-        heading, _, feedback = attempt.get("words", "").partition("\n")
-        message = f"{ANSWER_PREFIX}Feedback on picture {identity}."
-        if record is None:
-            message += f"\nPicture {identity} was removed."
-        if title := saved.get("heading"):
-            message += "\nTitle: " + title["title"]
-        if feedback:
-            message += "\nFeedback: " + feedback
-        elif heading.endswith(ANSWERS["approved"]):
-            message += "\n" + ANSWERS["approved"]
-        attempt["message"] = message
-        attempt["owner_feedback"] = True
-        attempt["recipients"] = [owner]
-
-    if new_attempt and owner_feedback:
-        keep_owner_feedback()
-    if new_attempt and (legacy_form or attempt.get("owner_feedback")):
-        image_store.write_answers(directory, saved)
-
-    def prepare(producer: staff.StaffId) -> None:
-        nonlocal route
-        pending = pending_answer_recipients(attempt, expected=answer_recipients(owner, producer))
-        route = ImageAnswerRoute.resolve(staff.snapshot(), pending)
-        if not attempt["recipients"] and (
-                (shown_producer is not ImageRecipientReading.CURRENT and shown_producer != producer)
-                or (shown_recipients is not ImageRecipientReading.CURRENT and shown_recipients != route.recipients)
-                or (shown_receiver is not ImageRecipientReading.CURRENT
-                    and shown_receiver != change_browser.receiver_field(route.receiver))):
+    def check_shown_route(producer: staff.StaffId) -> None:
+        recipients = answer_recipients(owner, producer)
+        if (shown_producer is not ImageRecipientReading.CURRENT and shown_producer != producer
+                or shown_recipients is not ImageRecipientReading.CURRENT and shown_recipients != recipients
+                or shown_receiver is not ImageRecipientReading.CURRENT
+                and shown_receiver != change_browser.receiver_field(ImageAnswerRoute.resolve(members, recipients).receiver)):
             raise _PictureRouteChanged()
-        if new_attempt and not legacy_form:
-            image_store.write_answers(directory, saved)
 
     if not attempt["recipients"]:
         producer = owner
-        try:
-            if "list_item" in saved:
-                item = saved["list_item"]
-                words = attempt.get("words", words or attempt["message"])
-                approved = attempt["message"].partition("\n")[0] == ANSWER_PREFIX + ANSWERS["approved"]
-                keeper = _linked_image_keeper(saved, item)
-                producer = the_list.save_image_answer(keeper, item, key.partition("/")[0], words, image_id=identity,
-                                                      approved=approved, prepare=prepare)
-                saved["list_keeper"] = keeper
-            else:
-                prepare(producer)
-        except _PictureRouteChanged:
-            keep_owner_feedback()
-            route = ImageAnswerRoute.resolve(staff.snapshot(), (owner,))
-        except (the_list.ListError, OSError) as error:
-            raise AnswerNotSent(f"Could not save the answer on {saved.get('list_item', identity)}: {error}. Try again.") from error
-        else:
-            attempt["recipients"] = list(answer_recipients(owner, producer))
+        list_item = saved.get("list_item")
+        if record is None and not new_attempt:
+            # A List write can finish before the picture answer records its recipients.
+            original = _saved_list_producer(ImageListRecords(), saved, key)
+            if original is not None:
+                producer = original
+                owner_feedback = False
+        if not owner_feedback and record is not None:
+            prepared = False
+
+            def prepare(producer: staff.StaffId) -> None:
+                nonlocal prepared
+                check_shown_route(producer)
+                prepared = True
+
+            try:
+                if list_item is None:
+                    prepare(owner)
+                else:
+                    keeper = _linked_image_keeper(saved, list_item)
+                    approved = attempt["message"].partition("\n")[0] == ANSWER_PREFIX + ANSWERS["approved"]
+                    producer = the_list.save_image_answer(
+                        keeper, list_item, key.partition("/")[0], attempt.get("words", attempt["message"]),
+                        image_id=identity, approved=approved, prepare=prepare)
+                    saved["list_keeper"] = keeper
+            except _PictureRouteChanged:
+                owner_feedback = True
+            except (the_list.ListError, FileNotFoundError) as error:
+                if prepared:
+                    raise AnswerNotSent(f"Could not save the answer on {list_item}: {error}. Try again.") from error
+                owner_feedback = True
+            except OSError as error:
+                raise AnswerNotSent(f"Could not save the answer on {list_item}: {error}. Try again.") from error
+        if owner_feedback:
+            owner = _feedback_owner(members, saved)
+            heading, _, words = attempt.get("words", attempt["message"]).partition("\n")
+            lines = [f"{ANSWER_PREFIX}Feedback on picture {identity}."]
+            if record is None:
+                lines.append(f"Picture {identity} was removed.")
+            if title := saved.get("heading"):
+                lines.append("Title: " + title["title"])
+            if words:
+                lines.append("Feedback: " + words)
+            elif heading.endswith(ANSWERS["approved"]):
+                lines.append(ANSWERS["approved"])
+            attempt["message"] = "\n".join(lines)
+            attempt["owner_feedback"] = True
+            producer = owner
+        attempt["recipients"] = list(answer_recipients(owner, producer))
         image_store.write_answers(directory, saved)
-    else:
-        route = ImageAnswerRoute.resolve(staff.snapshot(), pending_answer_recipients(attempt))
-    assert isinstance(route, ImageAnswerRoute)
-    return key, saved, route
+    return key, saved, ImageAnswerRoute.resolve(members, pending_answer_recipients(attempt))
 
 
 def _recipient_name(members: staff.StaffSnapshot, identity: str) -> str:
@@ -1107,30 +1122,36 @@ class ImageAnswerDelivery(change_page.OutboundReviewMessage):
     def send(self, recipient: staff.StaffId, sender: str, key: str) -> change_page.DeliveryOutcome:
         members = staff.snapshot()
         row = members.by_id(recipient)
-        if row is None:
-            raise RuntimeError(f"no staff record for {recipient}")
-        if is_test_role(row.name):
-            members = staff.authority_snapshot()
-        owner = page_frame.console_owner(members, recipient)
-        if isinstance(owner, staff.LegacyOwner):
-            address = f"session:{owner.row.current_session}"
-        elif isinstance(owner, staff.StaffOwner):
-            address = f"{STAFF_PREFIX}{recipient}"
-        elif isinstance(owner, (staff.OwnerFenced, staff.OwnerStopped)) and staff.delivery_recorded(recipient, key):
-            return change_page.DeliveryConfirmed(already_accepted=True)
+        staff_delivery = False
+        if recipient == MOCKUPS_UNIT:
+            address = MOCKUPS_UNIT
         else:
-            raise change_page.FinalSendFailure(owner.reason)
+            if row is None:
+                raise RuntimeError(f"no staff record for {recipient}")
+            if is_test_role(row.name):
+                members = staff.authority_snapshot()
+            owner = page_frame.console_owner(members, recipient)
+            if isinstance(owner, staff.LegacyOwner):
+                address = f"session:{owner.row.current_session}"
+            elif isinstance(owner, staff.StaffOwner):
+                address = f"{STAFF_PREFIX}{recipient}"
+                staff_delivery = True
+            elif isinstance(owner, (staff.OwnerFenced, staff.OwnerStopped)) and staff.delivery_recorded(recipient, key):
+                address = f"{STAFF_PREFIX}{recipient}"
+                staff_delivery = True
+            else:
+                raise change_page.FinalSendFailure(owner.reason)
         try:
             result = change_page.send_message(
                 address, sender, self.text, key=key, recipient_key=recipient,
-                staff_delivery=isinstance(owner, staff.StaffOwner),
+                staff_delivery=staff_delivery,
                 on_handoff=lambda wait: self.waits.__setitem__(recipient, wait))
         except change_page.FinalSendFailure:
-            if isinstance(owner, staff.StaffOwner) and staff.delivery_recorded(recipient, key):
+            if staff_delivery and staff.delivery_recorded(recipient, key):
                 return change_page.DeliveryConfirmed(already_accepted=True)
             raise
         if result == "pending":
-            if isinstance(owner, staff.StaffOwner) and staff.delivery_recorded(recipient, key):
+            if staff_delivery and staff.delivery_recorded(recipient, key):
                 return change_page.DeliveryConfirmed(already_accepted=True)
             return change_page.DeliveryUnconfirmed()
         return change_page.DeliveryConfirmed(already_accepted=result == "skipped")
@@ -1151,8 +1172,7 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
     directory = images_root(root)
     lock = directory / LOCK
     folder = directory / identity
-    if not directory.is_dir():
-        raise question_record.AnswerRefused(f"no image {identity}")
+    directory.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(lock):
         try:
             key, saved, route = _picture_answer(directory, identity, answer, feedback, round_id, retry_key,
@@ -1195,11 +1215,8 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
         if waiting:
             return ImageAnswerSent(pending=True, waits=notices)
         if not missing:
-            try:
-                record = None if image_store.is_removed(folder) else image_store.read_record(folder)
-            except FileNotFoundError:
-                record = None
-            keep_picture = record is not None and "feedback_at" not in record
+            record = _answer_picture(folder)
+            keep_picture = record is not None and not image_store.is_removed(folder) and "feedback_at" not in record
             if (keep_picture and record is not None and not delivery.get("owner_feedback")
                     and record["registered_at"] == saved["registered_at"] and record["owner"] == saved["owner"]
                     and not answered_question_ids(record) - set(delivery["answered"])):

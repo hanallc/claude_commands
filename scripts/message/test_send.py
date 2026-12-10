@@ -1497,6 +1497,29 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
         self.assertEqual(self.continuation_file().read_text(encoding="utf-8").count("Use a darker border."), 1)
 
+    def test_review_send_retry_reports_the_saved_pause_handoff(self) -> None:
+        row = self.pause_recipient()
+        args = ["--here", "--to", "session:recipient", "--from", "images",
+                "--text", "Use a darker border.", "--key", "review:picture",
+                "--recipient-key", row.id, "--repeat-minutes", "52560000", "--review-delivery", "--urgent"]
+
+        def submit(expected: send_result.Outcome) -> None:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = send.main(args)
+            outcome = send_result.send_outcome(code, output.getvalue())
+            assert isinstance(outcome, send_result.ConfirmedSendOutcome)
+            self.assertEqual(outcome.header.outcome, expected)
+            self.assertIs(send_result.handoff_wait(outcome.header), send_result.HandoffWait.RESUME)
+
+        submit("kept")
+        submit("skipped")
+        self.assertEqual(self.relayed, [])
+        self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
+        submit("skipped")
+        self.assertEqual(len(self.relayed), 1)
+        self.assertEqual(self.continuation_file().read_text(encoding="utf-8").count("Use a darker border."), 1)
+
     def test_normal_messages_wait_in_both_pause_modes(self) -> None:
         for keep_workers in (False, True):
             with self.subTest(keep_workers=keep_workers):

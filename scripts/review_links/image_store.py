@@ -134,17 +134,20 @@ def is_removed(folder: Path) -> bool:
     return True
 
 
-def deleted_answer_ids(directory: Path, *, include_removed: bool = False) -> Iterator[str]:
-    """Find saved answers for missing records and, if requested, removed pictures."""
+def saved_answer_ids(directory: Path) -> Iterator[str]:
     for path in sorted(directory.glob(f"{_ANSWERS_PREFIX}*.json")):
         identity = path.stem.removeprefix(_ANSWERS_PREFIX)
+        if IDENTITY.fullmatch(identity) and not path.is_symlink():
+            yield identity
+
+
+def deleted_answer_ids(directory: Path) -> Iterator[str]:
+    """Find saved answers for missing records."""
+    for identity in saved_answer_ids(directory):
         folder = directory / identity
-        if not IDENTITY.fullmatch(identity) or path.is_symlink() or folder.is_symlink():
+        if folder.is_symlink():
             continue
         try:
-            if include_removed and is_removed(folder):
-                yield identity
-                continue
             _ = (folder / RECORD).lstat()
         except FileNotFoundError:
             yield identity

@@ -58,8 +58,8 @@ def handoff_wait(header: OutcomeHeader) -> HandoffWait | None:
         case "kept":
             return header.wait or HandoffWait.HELD
         case "skipped":
-            if header.wait is HandoffWait.BATCH:
-                return HandoffWait.BATCH
+            if header.wait in (HandoffWait.RESUME, HandoffWait.BATCH):
+                return header.wait
         case "queued":
             return HandoffWait.QUEUED
         case _:

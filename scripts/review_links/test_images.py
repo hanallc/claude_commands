@@ -4806,7 +4806,9 @@ function refreshImages() {
         assert isinstance(signed, str) and signed
         with self.assertRaises(FileNotFoundError):
             _ = image_store.read_answers(directory, identity)
-        shutil.rmtree(directory / identity)
+        (directory / identity / image_store.RECORD).unlink()
+        with self.assertRaises(FileNotFoundError):
+            _ = the_list.change_backfill_referenced_numbers(())
         body = self.feedback_body(record, words)
         self.assertEqual(self.http("POST", images.PAGE_PATH, body + "&" + urlencode({"owner_reference": signed + "x"}))[0], 400)
         self.assertEqual(self.sent, [])
@@ -4830,6 +4832,68 @@ function refreshImages() {
         self.assertIn(f"Feedback on picture {identity}.", message)
         self.assertIn(words, message)
         self.assertEqual(the_list.load(keeper.id, item.id), item)
+        saved = image_store.read_answers(directory, identity)
+        self.assertEqual(saved.get("list_item"), item.id)
+        self.assertEqual(saved.get("list_keeper"), keeper.id)
+        self.assertIn(int(item.id[1:]), the_list.change_backfill_referenced_numbers(()))
+
+    def test_feedback_from_a_card_without_a_reference_retries_to_the_mockups_unit(self) -> None:
+        record = self.register()
+        identity = record["id"]
+        directory = images.images_root(self.root)
+        shutil.rmtree(directory)
+        words = "Keep the darker border."
+        with patch.object(change_page, "send_message", side_effect=RuntimeError("Unit offline.")):
+            status, _, payload = self.http("POST", images.PAGE_PATH, self.feedback_body(record, words))
+        self.assertEqual(status, 503, payload)
+        (key, attempt), = image_store.read_answers(directory, identity)["attempts"].items()
+        self.assertEqual(attempt["recipients"], ["admin-console"])
+        self.assertIn(words, attempt.get("words", ""))
+        view = self.http("GET", images.PAGE_PATH)[2]
+        self.assertIn(b'Retry, admin-console', view)
+        token = images.request_token(images.console_token(self.root), identity)
+        retry = urlencode({"image": identity, "token": token, "action": "retry", "retry_key": key})
+        for _ in range(2):
+            status, _, payload = self.http("POST", images.PAGE_PATH, retry)
+            self.assertEqual(status, 200, payload)
+        (recipient, _, message), = self.sent
+        self.assertEqual(recipient, "admin-console")
+        self.assertIn(f"Feedback on picture {identity}.", message)
+        self.assertIn(words, message)
+
+    def test_signed_feedback_reaches_the_owner_when_the_picture_or_list_record_is_unavailable(self) -> None:
+        keeper, _producer, item = self.list_item()
+        directory = images.images_root(self.root)
+        for damage in ("picture", "List"):
+            with self.subTest(damage=damage):
+                self.sent.clear()
+                record = images.register(self.shot, damage, self.owner_id(), "Phase check", list_item=item.id)
+                identity = record["id"]
+                page = self.http("GET", images.PAGE_PATH)[2].decode()
+                form = page.split(f'id="image-{identity}"', 1)[1]
+                reference = re.search(r'data-owner-reference="([^"]+)"', form)
+                assert reference is not None
+                if damage == "picture":
+                    _ = (directory / identity / image_store.RECORD).write_text("{", encoding="utf-8")
+                else:
+                    item_path = the_list.change_backfill_item_path(keeper.id, item.id)
+                    item_path.unlink()
+                words = "Keep the darker border."
+                body = self.feedback_body(record, words) + "&" + urlencode({"owner_reference": html.unescape(reference[1])})
+                for _ in range(2):
+                    status, _, payload = self.http("POST", images.PAGE_PATH, body)
+                    self.assertEqual(status, 200, payload)
+                (recipient, _, message), = self.sent
+                assert self.owner is not None
+                self.assertEqual(recipient, f"session:{self.owner.current_session}")
+                self.assertIn(f"Feedback on picture {identity}.", message)
+                self.assertIn(words, message)
+                saved = image_store.read_answers(directory, identity)
+                self.assertEqual((saved.get("list_item"), saved.get("list_keeper")), (item.id, keeper.id))
+                if damage == "picture":
+                    self.assertEqual(the_list.load(keeper.id, item.id), item)
+                else:
+                    self.assertFalse(the_list.change_backfill_item_path(keeper.id, item.id).exists())
 
     def test_queued_answer_is_accepted_during_its_repeat_window(self) -> None:
         from scripts.message import send

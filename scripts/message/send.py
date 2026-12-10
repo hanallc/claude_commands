@@ -514,6 +514,7 @@ class LegacyWorkerPaneTarget(TypedDict):
 class KeyState(TypedDict):
     # Map each recipient to its claim time. A failed send releases its claim.
     last: dict[str, str]
+    pause_acceptance: NotRequired[dict[str, str]]
     pending: NotRequired[dict[str, str | PendingDelivery]]
     acknowledged: NotRequired[str]
     clearing: NotRequired[Emergency]
@@ -2339,7 +2340,8 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
                                                          push=push))
                     minutes = repeat.total_seconds() / 60
                     return RepeatAccepted(
-                        key_window_skip_reason(message.key, USER if push else address, last, minutes))
+                        key_window_skip_reason(message.key, USER if push else address, last, minutes),
+                        paused=state.get("pause_acceptance", {}).get(address) == last)
     return ClaimGranted()
 
 
@@ -2350,13 +2352,20 @@ def confirmed_skip(message: Message, repeat: timedelta | None, at: datetime, *,
     return evidence.reason if isinstance(evidence, RepeatAccepted) else None
 
 
-def record_acceptance(message: Message, at: datetime, *, push: PushIdentity | None = None) -> None:
+def record_acceptance(message: Message, at: datetime, *, push: PushIdentity | None = None,
+                      paused: bool = False) -> None:
     """Only a confirmed transport or recoverable queue/kept handoff enters the repeat window."""
     if message.key is not None:
         with key_states() as states:
             state = states.setdefault(message.key, {"last": {}})
             slot = message.to if push is None else migrate_push_slot(state, push)
             state["last"][slot] = at.isoformat()
+            if paused:
+                state.setdefault("pause_acceptance", {})[slot] = at.isoformat()
+            elif "pause_acceptance" in state:
+                _ = state["pause_acceptance"].pop(slot, None)
+                if not state["pause_acceptance"]:
+                    del state["pause_acceptance"]
 
 
 def record_released_acceptances(held: tuple[review_hold.ReviewMessage, ...], fallback_recipient: str, at: float) -> None:
@@ -2372,6 +2381,10 @@ class ClaimGranted:
 class RepeatAccepted:
     """An earlier attempt already accepted the message."""
     reason: str
+    paused: bool = False
+
+    def skipped(self) -> Result:
+        return PauseHandoff("skipped", self.reason) if self.paused else Result("skipped", self.reason)
 
 
 @dataclass(frozen=True)
@@ -3163,7 +3176,9 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
                 if live:
                     return RepeatAccepted(still_live(message.key, message.sender, datetime.fromisoformat(last), repeat, push=push))
                 minutes = repeat.total_seconds() / 60
-                return RepeatAccepted(key_window_skip_reason(message.key, recipient.value, last, minutes))
+                pause_acceptance = state.get("pause_acceptance", {})
+                paused = any(pause_acceptance.get(alias) == state["last"].get(alias) == last for alias in addresses)
+                return RepeatAccepted(key_window_skip_reason(message.key, recipient.value, last, minutes), paused)
         attempt = (codex_pane_attempt if codex_pane_attempt is not None
                    else PendingDelivery(started=at.isoformat(), limit_seconds=delivery_limit))
         if isinstance(message.claude_attempt, ClaudeDeliveryAttempt):
@@ -3296,6 +3311,10 @@ def _forget_delivery(key: str, to: str, at: datetime | None, *, push: PushIdenti
             state["last"][slot] = owned["accepted_before"]
         else:
             del state["last"][slot]
+            if "pause_acceptance" in state:
+                _ = state["pause_acceptance"].pop(slot, None)
+                if not state["pause_acceptance"]:
+                    del state["pause_acceptance"]
             if slot == USER:
                 _ = state.pop("user_question", None)
         if "pending" in state and (at is None or (owned is not None and owned["started"] == at.isoformat())):
@@ -5997,7 +6016,7 @@ def _submit_codex_pane(message: Message, recipient: CodexPaneRecipient, text: st
             return _release_codex_pane_claim(key, identity, started, error, acceptance=message.acceptance)
         return Result("pending", f"Cannot verify the Codex pane delivery record: {error}")
     if isinstance(reservation, RepeatAccepted):
-        return Result("skipped", reservation.reason)
+        return reservation.skipped()
     if isinstance(reservation, RepeatPending):
         return Result("pending", reservation.reason)
     confirmation_error = ""
@@ -6311,8 +6330,7 @@ def remote(message: Message, host: str, options: Options) -> Result:
         return Result("skipped", detail, failure, receiver)
     if options.delivery_id:
         if parsed.outcome == "skipped" and is_once_accepted_skip(detail):
-            result_type = BatchHandoff if parsed.wait is HandoffWait.BATCH else Result
-            return result_type("skipped", ONCE_ACCEPTED, failure, receiver)
+            return forwarded_handoff("skipped", ONCE_ACCEPTED, parsed.wait, failure, receiver)
         if parsed.outcome == "pending" and detail.startswith(_staff_delivery_uncertainty(options.delivery_id)):
             return Result("pending", detail, failure, receiver)
     if once_key is not None:
@@ -6332,11 +6350,16 @@ def remote(message: Message, host: str, options: Options) -> Result:
         detail += "\n" + parsed.payload
     if parsed.outcome == "held" and repeat_guard_held:
         return RepeatGuardHeld("held", f"on {host}: {detail}", failure, receiver)
-    if parsed.wait is HandoffWait.RESUME:
-        return PauseHandoff(parsed.outcome, f"on {host}: {detail}", failure, receiver)
-    if parsed.wait is HandoffWait.BATCH:
-        return BatchHandoff(parsed.outcome, f"on {host}: {detail}", failure, receiver)
-    return Result(parsed.outcome, f"on {host}: {detail}", failure, receiver)
+    return forwarded_handoff(parsed.outcome, f"on {host}: {detail}", parsed.wait, failure, receiver)
+
+
+def forwarded_handoff(outcome: Outcome, detail: str, wait: HandoffWait | None,
+                      failure: FailureText, receiver: str) -> Result:
+    if wait is HandoffWait.RESUME:
+        return PauseHandoff(outcome, detail, failure, receiver)
+    if wait is HandoffWait.BATCH:
+        return BatchHandoff(outcome, detail, failure, receiver)
+    return Result(outcome, detail, failure, receiver)
 
 
 # ---------------------------------------------------------------------------
@@ -7766,6 +7789,17 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
     return send_to_holder(reason, text)
 
 
+def _staff_accepted_skip(options: Options, recipient: staff.StaffId, delivery_id: str) -> Result:
+    if options.review_delivery:
+        address = (options.recipient_identity.name if isinstance(options.recipient_identity, LogicalRecipientIdentity)
+                   else staff_queue_key(recipient))
+        state = read_key_states().get(options.key or delivery_id, {"last": {}})
+        accepted = state.get("pause_acceptance", {}).get(address)
+        if accepted is not None and accepted == state["last"].get(address):
+            return PauseHandoff("skipped", ONCE_ACCEPTED)
+    return Result("skipped", ONCE_ACCEPTED)
+
+
 def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
     with ExitStack() as notices, ExitStack() as delivery_access:
         origin = options.sender_origin
@@ -7781,7 +7815,7 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
             delivery_id = options.key
         if (isinstance(ownership, (staff.OwnerFenced, staff.OwnerStopped)) and delivery_id
                 and not options.owner_generation and staff.delivery_recorded(ownership.owner.staff_id, delivery_id)):
-            return Result("skipped", ONCE_ACCEPTED)
+            return _staff_accepted_skip(options, ownership.owner.staff_id, delivery_id)
         if isinstance(ownership, (staff.OwnerFenced, staff.OwnerUnproved, staff.OwnerStopped)):
             return RecipientNotReached("failed", ownership.reason)
         if not isinstance(ownership, staff.StaffOwner):
@@ -7799,7 +7833,7 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
                 return Result("retry", f"delivery {delivery_id!r} is in progress")
             options = options._replace(recipient_identity=LogicalRecipientIdentity(identity))
         if delivery_id and staff.delivery_recorded(ownership.staff_id, delivery_id):
-            return Result("skipped", ONCE_ACCEPTED)
+            return _staff_accepted_skip(options, ownership.staff_id, delivery_id)
         return _send_staff_owned(options, ownership, delivery_id, membership, delivery_access, notices)
 
 
@@ -7822,13 +7856,13 @@ def _send_staff_owned(options: Options, ownership: staff.StaffOwner, delivery_id
         except staff.StaffRefused as error:
             return RecipientNotReached("failed", str(error))
         if isinstance(reservation, staff.DeliveryRecorded):
-            return Result("skipped", ONCE_ACCEPTED)
+            return _staff_accepted_skip(options, ownership.staff_id, delivery_id)
         if isinstance(reservation, staff.DeliveryReservation):
             return _send_reserved(qualified, ownership, membership, delivery_access, notices, reservation)
         pending = reservation.reservation
         match pending.attempt.proof:
             case "accepted":
-                return (Result("skipped", ONCE_ACCEPTED) if _confirm_reserved_delivery(pending)
+                return (_staff_accepted_skip(options, ownership.staff_id, delivery_id) if _confirm_reserved_delivery(pending)
                         else Result("pending", f"delivery {delivery_id!r} has no saved acceptance"))
             case "rejected":
                 if not staff.release_delivery(pending):
@@ -7865,13 +7899,13 @@ def _send_reserved(options: Options, ownership: staff.StaffOwner, membership: st
                                    owner=ownership)
     except DeliveryReservationLost as error:
         if staff.delivery_recorded(ownership.staff_id, delivery_id):
-            return Result("skipped", ONCE_ACCEPTED)
+            return _staff_accepted_skip(options, ownership.staff_id, delivery_id)
         return Result("retry", str(error))
     if transport.proof == "accepted":
         if _confirm_reserved_delivery(reservation):
             if result.outcome in ("sent", "skipped", "queued", "kept"):
                 return result
-            return Result("skipped", ONCE_ACCEPTED)
+            return _staff_accepted_skip(options, ownership.staff_id, delivery_id)
         return Result("pending", f"{_staff_delivery_uncertainty(delivery_id)}: cannot confirm saved acceptance")
     if transport.proof == "rejected":
         _ = staff.release_delivery(reservation)
@@ -8562,7 +8596,7 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
         prior = recorded_delivery(replace(message, to=stable.value), window, started,
                                   aliases=(attempt.value, staff_queue_key(row.id)))
         if isinstance(prior, RepeatAccepted):
-            return Result("skipped", prior.reason)
+            return prior.skipped()
         if isinstance(prior, RepeatPending):
             return Result("pending", prior.reason)
         saved = saved or batch_message(message, stable, started, urgent=urgent)
@@ -8942,7 +8976,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                     evidence = recorded_delivery(replace(message, to=stable.value), window, started,
                                                  aliases=(attempt_recipient.value, destination))
                     if isinstance(evidence, RepeatAccepted):
-                        return Result("skipped", evidence.reason)
+                        return evidence.skipped()
                     if isinstance(evidence, RepeatPending):
                         return Result("pending", evidence.reason)
                     if isinstance(producer_release, review_hold.ReservedMessageBatch):
@@ -8956,8 +8990,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                         key=key or "", key_recipient=stable.value, once_per_key=options.once_per_key)
                     message.acceptance.start()
                     pause_hold.keep((review_hold.PauseHeldMessage.incoming(saved),), started.timestamp())
+                    record_acceptance(replace(message, to=stable.value), started, paused=True)
                     _save_transport_proof(message.acceptance, "accepted")
-                    record_acceptance(replace(message, to=stable.value), started)
                     result = PauseHandoff("kept", f"{director.name} is paused; held in {pause_hold.path}")
                     address = f"{CODEX_PREFIX if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
                                   else SESSION_PREFIX}{director.current_session}"
@@ -9069,7 +9103,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             new_message_result = (Result("skipped", ONCE_ACCEPTED) if once_accepted(key)
                                   else Result("pending", claim_result.reason))
         else:
-            new_message_result = Result("skipped", claim_result.reason)
+            new_message_result = claim_result.skipped()
     elif isinstance(claim_result, RepeatUnconfirmed):
         new_message_result = UnconfirmedPostmasterDelivery("failed", claim_result.reason)
     elif isinstance(claim_result, RepeatCodexPanePending):
@@ -9281,7 +9315,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         if (not refused and held is None and isinstance(claim_result, ClaimGranted)
                 and not isinstance(result, RecordedDeliveryAcceptance)
                 and result.outcome in {"sent", "queued", "kept", "replaced", "skipped"}):
-            record_acceptance(identity, started, push=push_identity)
+            record_acceptance(identity, started, push=push_identity, paused=isinstance(result, PauseHandoff))
     elif not remote_producer and not isinstance(route, CodexPaneRecipient):
         # An undelivered emergency releases its claim for a later attempt.
         # Other queued or kept messages retain their claims until delivery.
