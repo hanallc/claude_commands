@@ -95,6 +95,7 @@ def _git_mounts(checkout: Path, installed: Path, live_state: Path, run_folder: P
 _SCOPE_PREFIX = "claude-test-module-"
 _SCOPE_PATTERN = re.compile(r"claude-test-module-[a-f0-9]{32}\.scope")
 _START_SECONDS = 10
+_PRIVATE_TEMP_PATHS = ("/tmp", "/var/tmp", "/dev/shm")
 
 
 def _account_home() -> Path:
@@ -114,13 +115,12 @@ def _container_argv(executable: str, argv: Sequence[str], checkout: Path, run_fo
     state = run_folder / "state"
     state.mkdir(mode=0o700)
     runtime = f"/run/user/{os.getuid()}"
-    private_paths = ("/tmp", "/var/tmp", "/dev/shm")
     hidden_paths = tuple(path for path in ("/build", "/session", "/run/fcp-server", "/run/nvidia-xdriver")
                          if os.path.isdir(path))
     # Make the private mounts first. Restore the checkout and attempt at their original paths.
     return [
         executable, "--die-with-parent", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-        *(word for path in private_paths for word in ("--tmpfs", path, "--chmod", "1777", path)),
+        *(word for path in _PRIVATE_TEMP_PATHS for word in ("--tmpfs", path, "--chmod", "1777", path)),
         "--mqueue", "/dev/mqueue",
         *(word for path in hidden_paths for word in ("--tmpfs", path)),
         "--tmpfs", "/run/user", "--dir", runtime, "--chmod", "0700", runtime,
@@ -377,7 +377,8 @@ class StateFolderCanary(unittest.TestCase):
             self.assertLess(sorted(prepare_ns)[3], 1_000_000, f"Mount preparation CPU time in ns: {prepare_ns}")
             attempt = root / "attempt"
             attempt.mkdir()
-            probe = [sys.executable, "-I", "-S", "-c", _PRIVATE_MOUNTS_PROBE, str(checkout), str(attempt), ipc]
+            probe = [sys.executable, "-I", "-S", "-c", _PRIVATE_MOUNTS_PROBE, str(checkout), str(attempt), ipc,
+                     *_PRIVATE_TEMP_PATHS]
             with patch.object(sys.modules[__name__], "_account_home", return_value=home):
                 command = _container_argv(bwrap, probe, checkout, attempt, 2)
             result = process_supervisor.run(command, cwd=checkout, timeout=15)
@@ -441,7 +442,7 @@ for name in ("XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HO
     folder = Path(os.environ[name])
     assert not (folder / "outside").exists(), name
     (folder / "inside").write_text("private\\n")
-for name in ("/tmp", "/var/tmp", "/dev/shm"):
+for name in sys.argv[4:]:
     (Path(name) / "inside").write_text("private\\n")
 assert Path("/proc/self/ns/ipc").stat().st_ino != int(sys.argv[3])
 assert Path("/dev/mqueue").is_mount()
