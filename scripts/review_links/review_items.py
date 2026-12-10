@@ -629,14 +629,6 @@ ALL_RECORDS = AllReviewRecords()
 
 
 @dataclass(frozen=True)
-class QuestionRecordKey:
-    """Select a Question by the owner and file in its Review key."""
-
-    owner: staff.StaffId
-    filename: str
-
-
-@dataclass(frozen=True)
 class ReviewShownId:
     """Select an ID as displayed on a card, including its owner when present."""
 
@@ -1123,8 +1115,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                    selection: ReviewSelection = ALL_RECORDS, retain_moved_questions: bool = False,
                    count_shared_legacy: bool = False,
                    history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL,
-                   linked_questions: Mapping[staff.StaffId, set[str]] | None = None,
-                   lookup: QuestionRecordKey | ReviewShownId | AllReviewRecords = ALL_RECORDS,
+                   selected_questions: Mapping[staff.StaffId, set[str]] | None = None,
+                   lookup: ReviewShownId | AllReviewRecords = ALL_RECORDS,
                    document_lines: Mapping[Path, list[str]] | None = None) -> list[ReviewItem]:
     selected = owners or tuple(member for member in members.rows if member.kind == 'producer' or
         member.kind == 'showrunner' and (include_unowned or
@@ -1138,7 +1130,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                          else states != (ReviewState.DONE,)))
 
     def append(record: update_registration.QuestionRecord, *, unowned: bool = False) -> None:
-        if linked_questions is not None and record.owner not in linked_questions:
+        if selected_questions is not None and record.owner not in selected_questions:
             return
         if question_state(record) not in states and not (
                 retain_moved_questions and any(list_move_event(event)
@@ -1177,12 +1169,10 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             sources.capture(sources.stores, (identity,), start)
 
     def index_owner(identity: staff.StaffId, document: Path | None) -> None:
-        if isinstance(lookup, QuestionRecordKey):
-            wanted = identity == lookup.owner
-        elif isinstance(lookup, ReviewShownId):
+        if isinstance(lookup, ReviewShownId):
             wanted = lookup.matches_owner(identity, members)
         else:
-            wanted = linked_questions is None or identity in linked_questions
+            wanted = selected_questions is None or identity in selected_questions
         if wanted:
             add_owner(scopes, identity, document)
         elif history_scope is record_store.HistoryScope.ALL:
@@ -1206,10 +1196,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
         paths: dict[Path, list[staff.StaffId]] = {}
         for folder, identities in scopes.items():
             start = len(sources) if isinstance(sources, QuestionQueueSources) else 0
-            names = None if linked_questions is None or not whole_queues.isdisjoint(identities) else {
-                name for owner in identities for name in linked_questions[owner]}
-            if isinstance(lookup, QuestionRecordKey):
-                names = {lookup.filename}
+            names = None if selected_questions is None or not whole_queues.isdisjoint(identities) else {
+                name for owner in identities for name in selected_questions[owner]}
             for path in store_paths((folder,), sources, names=names):
                 paths.setdefault(path, []).extend(identities)
             if isinstance(sources, QuestionQueueSources):
@@ -1238,23 +1226,23 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                         index_owner(identity, None)
         paths = index_paths(set())
         if history_scope is record_store.HistoryScope.ALL and (
-                linked_questions is not None or not isinstance(lookup, AllReviewRecords)):
+                selected_questions is not None or not isinstance(lookup, AllReviewRecords)):
             for folder, identities in scopes.items():
                 for archive in record_store.archive_folders((folder,)):
                     archive_owners.setdefault(archive, set()).update(identities)
-        if linked_questions is not None:
-            matches = {owner: set[str]() for owner in linked_questions}
+        if selected_questions is not None:
+            matches = {owner: set[str]() for owner in selected_questions}
             duplicates: set[staff.StaffId] = set()
             for path, identities_in_path in paths.items():
                 for owner in dict.fromkeys(identities_in_path):
-                    if path.name in linked_questions.get(owner, ()):
+                    if path.name in selected_questions.get(owner, ()):
                         if path.name in matches[owner]:
                             duplicates.add(owner)
                         matches[owner].add(path.name)
             # Use the whole owner queue when a second copy can change the order.
             if duplicates:
                 paths = {path: ids for path, ids in index_paths(duplicates).items() if any(
-                    owner in duplicates or path.name in linked_questions[owner] for owner in ids)}
+                    owner in duplicates or path.name in selected_questions[owner] for owner in ids)}
     for path, identities_in_path in paths.items():
         with guard_record(path, sources, skip=(FileNotFoundError,)) as readable:
             if not readable:
@@ -1262,7 +1250,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             allowed = tuple(dict.fromkeys(identities_in_path))
             # Another ref can link this store to a second owner.
             legacy_owner = allowed[0] if len(allowed) == 1 and history_scope is record_store.HistoryScope.ALL else ''
-            if legacy_owner and (linked_questions is not None or not isinstance(lookup, AllReviewRecords)):
+            if legacy_owner and (selected_questions is not None or not isinstance(lookup, AllReviewRecords)):
                 fields = record_store.read_header(path, sources=sources, keys=frozenset(('record_type', 'production_id')),
                                                   strict=sources is not None)
                 header = Issue(path, fields)
@@ -2203,9 +2191,11 @@ def records_by_key(root: Path, key: str, members: staff.StaffSnapshot, *,
     items: list[ReviewItem] = []
     if kind == 'question' and filename and Path(filename).name == filename:
         questions = tuple(each for each in kinds if each in QUESTION_TYPES)
-        if questions:
-            items = question_items(members, (), zone=zone, states=states, kinds=questions,
-                                   lookup=QuestionRecordKey(staff.StaffId(owner), filename))
+        if not questions:
+            return []
+        items = question_items(members, (), zone=zone, states=states, kinds=questions,
+                               selected_questions={staff.StaffId(owner): {filename}})
+        return [item for item in ordered(with_later(items, zone=zone), None, zone) if item.key == key]
     elif kind == 'investigation' and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', owner) and filename:
         reports = tuple(each for each in kinds if each in INVESTIGATION_TYPES)
         if reports:

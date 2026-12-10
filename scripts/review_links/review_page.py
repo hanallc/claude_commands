@@ -1266,7 +1266,7 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
     items.extend(read_linked_change_candidates(root, keys, members, zone=zone, sources=sources))
     if questions:
         items.extend(review_items.question_items(members, (), zone=zone, sources=sources,
-                                                 linked_questions=questions, history_scope=history_scope))
+                                                 selected_questions=questions, history_scope=history_scope))
     if reports:
         items.extend(review_items.investigation_items(members, owners=tuple(sorted(reports)), zone=zone, sources=sources,
                                                       linked_ids=reports))
