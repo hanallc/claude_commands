@@ -24,34 +24,42 @@ from scripts.lib import build_folders, conf, git_files, process_stop, process_su
 from scripts.lib.python_startup import runtime_test_proof
 
 
-def _git_mounts(checkout: Path, installed: Path, run_folder: Path) -> list[str]:
-    """Keep a private Git directory when the checkout links to another repository."""
-    link = checkout / ".git"
-    if not link.exists():
+def _git_mounts(checkout: Path, installed: Path, live_state: Path) -> list[str]:
+    """Mount borrowed object stores read-only at the paths Git uses."""
+    git_dir = checkout / ".git"
+    if git_dir.is_symlink() or not git_dir.is_dir() or os.path.lexists(git_dir / "commondir"):
+        raise ValueError(f"{checkout}: the test container requires a checkout with its own .git directory")
+    objects = git_dir / "objects"
+    if not os.path.lexists(objects / "info/alternates"):
         return []
-    source = git_files.at(checkout)
-    linked = source.git_dir.is_relative_to(installed) or source.common_dir.is_relative_to(installed)
-    if not linked and not (source.common_dir / "objects/info/alternates").exists():
-        return []
-    snapshot = run_folder.parent / "container-git"
-    pointer = snapshot / "checkout"
-    if not pointer.exists():
-        snapshot.mkdir(mode=0o700)
-        git_dir = snapshot / "git"
-        timeout = build_folders.repository_git_timeout()
-        _ = subprocess.run(["git", "clone", "--quiet", "--mirror", "--local", "--no-hardlinks", "--dissociate",
-                            "--", str(checkout), str(git_dir)], check=True, stdin=subprocess.DEVNULL, timeout=timeout)
-        _ = subprocess.run(["git", "--git-dir", str(git_dir), "config", "core.bare", "false"],
-                           check=True, stdin=subprocess.DEVNULL, timeout=timeout)
-        _ = shutil.copyfile(source.git_dir / "HEAD", git_dir / "HEAD")
-        _ = shutil.copyfile(source.git_dir / "index", git_dir / "index")
-        for path in source.git_dir.glob("sharedindex.*"):
-            _ = shutil.copyfile(path, git_dir / path.name)
-        _ = pointer.write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
-    metadata = pointer if link.is_file() else snapshot / "git"
-    return ["--ro-bind", str(metadata), str(link),
-            "--ro-bind", str(metadata), str(installed / ".git"),
-            "--ro-bind", str(snapshot), str(snapshot)]
+    missing: set[Path] = set()
+    deadline = time.monotonic() + build_folders.repository_git_timeout()
+    stores, _, unreadable = git_files.object_stores(objects, {}, deadline, on_missing_alternate=missing.add)
+    if unreadable:
+        raise ValueError(f"{objects}: {unreadable}")
+    alternates = sorted(stores - missing - {objects})
+    installed_objects = installed / ".git/objects"
+    for store in alternates:
+        if (live_state.is_relative_to(store) or store.is_relative_to(live_state)
+                or (installed_objects.is_relative_to(store) and store != installed_objects)):
+            raise ValueError(f"{store}: a Git alternate overlaps a protected folder")
+    mounts: list[str] = []
+    needs_mountpoints = any(store.is_relative_to(installed)
+                           and not (checkout / store.relative_to(installed)).is_dir() for store in alternates)
+    if needs_mountpoints:
+        # Bubblewrap creates missing mount points in memory.
+        mounts.extend(("--overlay-src", str(checkout), "--tmp-overlay", str(installed)))
+    for store in alternates:
+        if store == installed_objects:
+            # Keep local objects visible with the borrowed objects at the same path.
+            for layer in (*alternates, objects):
+                mounts.extend(("--overlay-src", str(layer)))
+            mounts.extend(("--ro-overlay", str(store)))
+        else:
+            mounts.extend(("--ro-bind", str(store), str(store)))
+    if needs_mountpoints:
+        mounts.extend(("--remount-ro", str(installed)))
+    return mounts
 
 
 _SCOPE_PREFIX = "claude-test-module-"
@@ -66,16 +74,18 @@ def _account_home() -> Path:
 def _container_argv(executable: str, argv: Sequence[str], checkout: Path, run_folder: Path,
                     ready_fd: int) -> list[str]:
     home = _account_home()
-    installed = home / ".claude"
-    live_state = home / ".local" / "state"
-    if checkout.resolve().is_relative_to(installed.resolve()):
+    installed = (home / ".claude").resolve()
+    live_state = (home / ".local" / "state").resolve()
+    checkout = checkout.resolve()
+    if checkout.is_relative_to(installed):
         raise ValueError("A test container requires a copy of the installed checkout")
+    git_mounts = _git_mounts(checkout, installed, live_state)
     state = run_folder / "state"
     state.mkdir(mode=0o700)
     return [
         executable, "--die-with-parent", "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc",
         "--bind", str(state), str(live_state), "--ro-bind", str(checkout), str(installed),
-        *_git_mounts(checkout, installed, run_folder), "--info-fd", str(ready_fd), "--", *argv,
+        *git_mounts, "--info-fd", str(ready_fd), "--", *argv,
     ]
 
 
@@ -220,7 +230,12 @@ class StateFolderCanary(unittest.TestCase):
         result = process_supervisor.run(command, cwd=source, timeout=90)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(result.stdout.splitlines(), [
-            "verified", "shared Git checkout and private state verified", "scope empty", "refused",
+            "linked checkout refused",
+            "verified",
+            "local and borrowed Git objects read from both checkout paths",
+            "no Git files copied",
+            "scope empty",
+            "refused",
         ])
 
 
@@ -244,11 +259,16 @@ assert list(state.iterdir()) == []
 assert state.samefile(attempt / "state")
 assert installed.samefile(checkout)
 assert os.statvfs(installed).f_flag & os.ST_RDONLY
+assert os.statvfs(installed / ".git/objects").f_flag & os.ST_RDONLY
+assert os.statvfs(home.parent / "seed/.git/objects").f_flag & os.ST_RDONLY
+assert not (installed / ".git/hooks/host-only").exists()
 (state / "witness").write_text("private")
 for path in (installed, checkout):
     output = subprocess.check_output(["git", "-C", str(path), "show", "HEAD:fixture"], text=True)
+    assert output == "local Git object"
+    output = subprocess.check_output(["git", "-C", str(path), "show", "HEAD^:fixture"], text=True)
     assert output == "shared Git object"
-print("shared Git checkout and private state verified", flush=True)
+print("local and borrowed Git objects read from both checkout paths", flush=True)
 
 reader, writer = os.pipe()
 if os.fork() == 0:
@@ -305,24 +325,45 @@ with tempfile.TemporaryDirectory() as directory:
     (state / "outside").write_text("host fixture")
     installed = home / ".claude"
     checkout = root / "checkout"
+    seed = root / "seed"
     environment = fixture_git_environment(root)
     def git(*words, cwd):
-        subprocess.run(["git", *words], cwd=cwd, env=environment, check=True, capture_output=True)
-    git("init", str(installed), cwd=root)
-    (installed / "fixture").write_text("shared Git object")
-    git("add", "fixture", cwd=installed)
-    git("commit", "-m", "Add fixture", cwd=installed)
+        return subprocess.check_output(
+            ["git", *words], cwd=cwd, env=environment, stderr=subprocess.PIPE, text=True)
+    git("init", str(seed), cwd=root)
+    (seed / "fixture").write_text("shared Git object")
+    git("add", "fixture", cwd=seed)
+    git("commit", "-m", "Add fixture", cwd=seed)
+    git("clone", "--shared", str(seed), str(installed), cwd=root)
+    (installed / ".git/hooks/host-only").touch()
     git("clone", "--shared", str(installed), str(checkout), cwd=root)
+    (checkout / "fixture").write_text("local Git object")
+    git("commit", "-am", "Change fixture", cwd=checkout)
     (checkout / "scripts").symlink_to(source / "scripts", target_is_directory=True)
     assert (checkout / ".git/objects/info/alternates").is_file()
+    borrowed = git("rev-parse", "HEAD^:fixture", cwd=checkout).strip()
+    object_name = Path(".git/objects") / borrowed[:2] / borrowed[2:]
+    assert (seed / object_name).is_file()
+    assert not (installed / object_name).exists()
+    assert not (checkout / object_name).exists()
 
     path = checkout / "scripts/lib/test_container.py"
     attempt = root / "attempt"
     attempt.mkdir()
     log = attempt / "output.log"
+    linked = root / "linked"
+    git("worktree", "add", "--detach", str(linked), cwd=installed)
     command = [sys.executable, "-I", "-S", "-c", sys.argv[1],
                str(source), str(home), str(checkout), str(attempt)]
     with patch.object(test_container, "_account_home", return_value=home):
+        try:
+            test_container._container_argv("bwrap", command, linked, attempt, -1)
+        except ValueError as error:
+            assert str(error) == f"{linked}: the test container requires a checkout with its own .git directory"
+            print("linked checkout refused")
+        else:
+            raise AssertionError("The container accepted a linked checkout")
+        before = set(root.rglob("*"))
         job = gate.start_gate_job("lib", path, command, checkout, environment, log, container=True)
         try:
             status = job.process.wait(timeout=20)
@@ -333,6 +374,10 @@ with tempfile.TemporaryDirectory() as directory:
         assert status == 0
         assert (attempt / "state/witness").read_text() == "private"
         assert [path.name for path in state.iterdir()] == ["outside"]
+        assert set(root.rglob("*")) - before == {
+            log, attempt / "state", attempt / "state/witness", attempt / "descendant.lock",
+        }
+        print("no Git files copied")
         with (attempt / "descendant.lock").open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         print("scope empty")
