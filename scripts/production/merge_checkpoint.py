@@ -3086,7 +3086,7 @@ def _blocking_run(module: str, output: str, tested_tip: str) -> tuple[str, str]:
         (tip, run)
         for tip, run in zip(runs[::2], runs[1::2], strict=True)
         if (not tested_tip or tip == tested_tip)
-        and (module in checkpoint_gate.GATE_GREEN_ALONE.findall(run)
+        and (module in checkpoint_gate.gate_rerun_names(run)
              or any(match[1] == module and match[2] != "0" for match in checkpoint_gate.GATE_RED.finditer(run))
              or (module.startswith("select:")
                  and f"Selection failed for {module.removeprefix('select:')}" in run.splitlines()))
@@ -3135,13 +3135,13 @@ def _blocking_owner(module: str, tip: str, group_id: str, members: staff.StaffSn
 
 
 def _blocking_under_load(module: str, output: str) -> bool:
-    if (checkpoint_gate.GATE_GREEN_ALONE.findall(output) != [module]
+    if (checkpoint_gate.gate_rerun_names(output) != (module,)
             or any(match[2] != "0" and (match[1] != module or " rerun alone " in match[0])
                    for match in checkpoint_gate.GATE_RED.finditer(output))
             or re.search(r"^\w+_EXIT=[1-9-]", output, re.MULTILINE)):
         return False
     for run in re.split(r"(?=^Runner: )|^\w+_EXIT=\d+$", output, flags=re.MULTILINE):
-        if checkpoint_gate.GATE_GREEN_ALONE.search(run):
+        if checkpoint_gate.gate_rerun_names(run):
             capacity = re.match(r"Runner: \d+ modules, whole machine, ([1-9]\d*) CPUs$", run, re.MULTILINE)
             load = re.search(r"^One-minute load: start=\d+\.\d+ max=(\d+\.\d+) end=\d+\.\d+$", run, re.MULTILINE)
             return capacity is not None and load is not None and float(load[1]) > int(capacity[1])

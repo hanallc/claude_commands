@@ -524,13 +524,18 @@ def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[s
             and all(name.endswith(".py") and status == "1" for name, status in failures))
 
 
+def gate_rerun_names(output: str) -> tuple[str, ...]:
+    """Read each line that reports a module passed on rerun."""
+    return tuple(match[1] or match[2] for match in GATE_GREEN_ALONE.finditer(output))
+
+
 def gate_rerun_red(command: Sequence[str], output: str) -> frozenset[str]:
     """Read modules that failed before passing a rerun."""
     if not runs_gate(command):
         return frozenset()
     if outcomes := read_module_outcomes(output):
         return frozenset(name for name, outcome in outcomes.items() if outcome is ModuleOutcome.FLAKE)
-    return frozenset(match[1] or match[2] for match in GATE_GREEN_ALONE.finditer(output))
+    return frozenset(gate_rerun_names(output))
 
 
 def gate_command_words(command: Sequence[str]) -> Sequence[str]:
