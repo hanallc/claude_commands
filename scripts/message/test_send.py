@@ -7971,7 +7971,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         replacement = sessions.read_session(fixture)
         assert not isinstance(replacement, sessions.UnreadableSessionRecord)
         fixture.unlink()
-        old_pid = os.getppid()
+        old_process = self.enterContext(subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE))
+        old_pid = old_process.pid
         old_start = sessions.process_start(old_pid)
         assert old_start is not None
         new_pid = replacement["pid"]
