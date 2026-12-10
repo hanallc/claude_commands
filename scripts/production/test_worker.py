@@ -4410,7 +4410,7 @@ class WorkerCommandTests(unittest.TestCase):
             worker.DispatchPrompt(dispatch_id, include_stage_two=True), worker.DoneReply(dispatch_id))
         self.assertEqual(receipt.receipt, worker.DispatchSubmitted(stale_done))
 
-    def test_ended_pass_waits_for_the_saved_second_stage_reply_before_close(self) -> None:
+    def test_ended_pass_closes_before_the_second_stage_reply_and_recovers_it_later(self) -> None:
         for status in ("interrupted", "canceled"):
             for stopped in (False, True):
                 with self.subTest(status=status, stopped=stopped):
@@ -4445,22 +4445,18 @@ class WorkerCommandTests(unittest.TestCase):
                         self.assertNotIn(pane, self.fixture.world.locations)
                         self.assertEqual(staff.snapshot().by_id(row.id), row)
                         self.assertFalse(self.reply.exists())
-                    if status == "interrupted":
-                        self.assertIsInstance(worker_panes.close(parent, worker_name), worker_panes.Kept)
-                    final = f"The second stage is complete.\nDONE {second_id}"
-                    self.agent.append(pane, "assistant", final)
                     if stopped:
                         worker.save_reply(self.reply, f"DONE {instance}")
                         self.assertTrue(self.fixture.world.stop(row, self.fixture.world))
                         self.assertIsInstance(worker_panes.observe_worker(parent, row, staff.snapshot()),
                                               worker_panes.StoppedWorker)
-                        if status == "interrupted":
-                            with redirect_stderr(io.StringIO()):
-                                self.assertIs(worker.end(parent, worker_name), worker.ExitCode.KEPT)
-                            self.assertEqual(staff.snapshot().by_id(row.id), row)
-                            self.assertIn(pane, self.fixture.world.locations)
                     if status == "interrupted":
-                        self.assertIsInstance(worker_panes.close(parent, worker_name), worker_panes.Kept)
+                        self.assertIsInstance(worker_panes.close(parent, worker_name), worker_panes.Closed)
+                        self.assertNotIn(pane, self.fixture.world.locations)
+                        self.assertEqual(staff.snapshot().by_id(row.id), row)
+                    final = f"The second stage is complete.\nDONE {second_id}"
+                    self.agent.append(pane, "assistant", final)
+                    if status == "interrupted":
                         self.assertEqual(self.finish(name), turn_end.TurnOutcome.LATE_DONE)
                     else:
                         self.assertIsInstance(progress_history.hook_completion(

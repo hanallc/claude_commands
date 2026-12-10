@@ -249,6 +249,21 @@ WAIT_MEMORY_LABELS = ("Queue cap", "− Builds", "− Build reserved", "− Earl
 
 
 class MemoryHoverTests(unittest.TestCase):
+    def merge_step_tooltip(self, **group: object) -> list[object]:
+        row = {"key": "merge-step", "kind": "mac-build", "machine": "mac", "name": "fixture: test all",
+               "unit": "fixture", "repository": "hana", "used": 1.5, "started_at": 100, "read_at": 190,
+               "stage": {"kind": "MacBuilding"}, "merge_group": {"id": "g-fixture", "changes": 5, **group}}
+        return cast(list[object], self.page_expression(
+            "tooltipRows('row:merge-step', data).map(field => field.value)", {"read_at": 200, "walk": [row]}))
+
+    def test_step_tooltip_shows_the_merge_group_size(self) -> None:
+        fields = self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0)
+        self.assertIn("Merge group of 5 changes", fields)
+
+    def test_step_tooltip_shows_the_bisect_size_and_outcomes(self) -> None:
+        fields = self.merge_step_tooltip(subset="g-fixture/s4", round=3, active=2, merged=1, sent_back=1)
+        self.assertIn("Bisecting 2 of 5 changes: 1 merged, 1 sent back", fields)
+
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
         wait = limits_view.WaitGroup(limits_view.WaitWords("1 run waits for space.", "{count} runs wait for space."),
                                      ["Test <one>", "Test two"])
@@ -2552,7 +2567,7 @@ document.querySelector('#result').textContent = JSON.stringify(
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "waiters": [], "walk": [{
             "kind": "mac-unavailable", "name": "Mac builds", "unit": "—", "machine": "mac",
             "started_at": 0, "read_at": 0, "used": {"kind": "MacMemoryUnavailable"},
-            "stage": {"kind": "MacStageUnavailable"}, "status": "Mac reading is old · age unavailable"}]}
+            "stage": {"kind": "MacStageUnavailable"}, "status": "Mac not read yet"}]}
         result = cast(list[str], self.page_expression(
             "(renderWalk(data), [$('walk').innerHTML, tooltipHtml('row:fixture-run-0', data)])", data, walk=True))
         root = ElementTree.fromstring(f"<root>{result[0]}</root>")
@@ -2562,10 +2577,8 @@ document.querySelector('#result').textContent = JSON.stringify(
             self.assertEqual(row.findtext(f"td[@class='{column}']"), "—")
         self.assertIsNone(row.find("td[@class='pid']"))
         self.assertEqual(step_text(row, "th[@class='step']"), "")
-        # List 913: only the Mac reading status says unavailable, once, in the tooltip; the row cells do not.
-        self.assertNotIn("unavailable", result[0])
-        self.assertEqual(result[1].count("unavailable"), 1)
-        self.assertNotIn("Mac not read yet", result[0] + result[1])
+        self.assertNotIn("unavailable", result[0] + result[1])
+        self.assertEqual(result[1].count("Mac not read yet"), 1)
 
     def test_queue_notes_appear_once_in_their_row_tooltips(self) -> None:
         room = {"unavailable": "", "rows": [{"label": "Queue cap", "gib": 11.3},
