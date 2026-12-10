@@ -2315,11 +2315,43 @@ class ImageQuestionTests(ImagesFixture):
         for number in reversed(range(3, 11)):
             images.answer_question(self.root, record['id'], f'Q{number}', f'Answer number {number}.')
         source = images.render(self.status).decode()
-        positions = [source.index(f'data-question="Q{number}"') for number in range(1, 11)]
-        self.assertEqual(positions, sorted(positions))
+        before_fold, fold = source.split('<div class="list-log-fold"', 1)
+        fold_content = fold.split('</div>', 1)[0]
+        self.assertEqual(re.findall(r'data-question="(Q\d+)"', before_fold), ['Q10'])
+        self.assertEqual(re.findall(r'data-question="(Q\d+)"', fold_content), [f'Q{number}' for number in range(1, 10)])
         self.assertIn('<h3>Answer</h3><p>First answer</p>', source)
         self.assertIn('<h3>Answer</h3><p>Second answer</p>', source)
         self.assertEqual(images.waiting_images(console.NewsRequest(self.root)), frozenset((record['id']+':Q10',)))
+
+    def test_a_card_without_questions_has_no_fold(self) -> None:
+        record = self.register()
+        content = images.render(self.status).decode()
+        card = content.split(f'<article id="image-{record["id"]}"', 1)[1].split('</article>', 1)[0]
+        self.assertNotIn('data-question=', card)
+        self.assertNotIn('data-log-toggle', card)
+
+    def test_an_earlier_failed_question_stays_above_the_fold(self) -> None:
+        record = self.register()
+        with (patch.object(change_page, "send_question", return_value=question_outcome("refused", "owner offline")),
+              patch.object(change_page, "alert_delivery_failures")):
+            self.ask(record, 'Which send failed?')
+        self.ask(record, 'Which check is open?')
+        self.ask(record, 'Which check has an answer?')
+        self.ask(record, 'Which check is newest?')
+        images.answer_question(self.root, record['id'], 'Q3', 'The earlier answer.')
+        images.answer_question(self.root, record['id'], 'Q4', 'The newest answer.')
+
+        content = images.render(self.status).decode()
+        card = content.split(f'<article id="image-{record["id"]}"', 1)[1].split('</article>', 1)[0]
+        visible, history = card.split('<div class="list-log-fold"', 1)
+        self.assertEqual(re.findall(r'data-question="(Q\d+)"', visible), ['Q4', 'Q1'])
+        self.assertIn('<h3>Answer</h3><p>The newest answer.</p>', visible)
+        self.assertIn('<p>Which send failed?</p>' + change_page.question_failure_html(True), visible)
+        self.assertIn('Earlier questions <b>2</b>', visible)
+        self.assertEqual(re.findall(r'data-question="(Q\d+)"', history), ['Q2', 'Q3'])
+        self.assertIn('<h3>Question — waiting for an answer</h3><p>Which check is open?</p>', history)
+        self.assertIn('<h3>Answer</h3><p>The earlier answer.</p>', history)
+        self.assertNotIn('data-question-delivery-failed', history)
 
     def test_a_failed_question_send_keeps_the_record_and_retries_the_same_question(self) -> None:
         record = self.register()
@@ -2665,6 +2697,61 @@ async (find, whenPageShows, check) => {
         self.assertEqual(len(self.sent), 3)
         self.assertIn('Change review delivery needs attention', self.sent[1][2])
         self.assertIn('--question Q2', self.sent[2][2])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
+    def test_earlier_questions_fold_under_the_newest_question_and_keep_their_state(self) -> None:
+        history = self.register('Three questions')
+        single = self.register('One question')
+        for number in range(1, 4):
+            self.ask(history, f'Question number {number}?')
+        for number in (2, 3, 1):
+            images.answer_question(self.root, history['id'], f'Q{number}', f'Answer number {number}.')
+        self.ask(single, 'The only question?')
+        images.answer_question(self.root, single['id'], 'Q1', 'The only answer.')
+
+        probe = r'''
+async (find, whenPageShows, check, controlRefresh) => {
+ const refresh = controlRefresh();
+ const card = () => find('Three questions');
+ const buttons = () => [...card().querySelectorAll('button')].filter(
+  control => control.textContent.includes('Earlier questions'));
+ const button = () => buttons()[0];
+ const shown = element => !!element.getClientRects().length;
+ const questions = root => [...root.querySelectorAll('[data-question]')];
+ const visible = () => questions(card()).filter(shown).map(question => question.dataset.question).join();
+ check(visible() === 'Q3', 'The card starts with only Q3 visible.');
+ check(questions(card())[0].textContent.includes('Answer number 3.'), 'The newest answer is visible.');
+ check(questions(find('One question')).filter(shown).length === 1, 'The single question is visible.');
+ check(!find('One question').querySelector('button[aria-controls]'), 'A single question has no fold.');
+ check(buttons().length === 1, 'The card has one Earlier questions control.');
+ const toggle = button();
+ check(toggle?.textContent.includes('Earlier questions 2'), 'The fold shows the number of earlier questions.');
+ if (!toggle) return;
+ const panel = document.getElementById(toggle.getAttribute('aria-controls'));
+ check(panel?.hidden && toggle.getAttribute('aria-expanded') === 'false', 'The fold starts closed.');
+ if (!panel) return;
+ check(questions(panel).map(question => question.dataset.question).join() === 'Q1,Q2',
+       'The fold contains Q1 and Q2 in order.');
+ toggle.click();
+ check(visible() === 'Q3,Q1,Q2' && toggle.getAttribute('aria-expanded') === 'true',
+       'A click shows the earlier questions.');
+ toggle.focus();
+ const previous = card();
+ await refresh();
+ await whenPageShows('the refreshed card', () => card() && card() !== previous);
+ check(visible() === 'Q3,Q1,Q2' && button()?.getAttribute('aria-expanded') === 'true',
+       'The refresh keeps the fold open.');
+ check(document.activeElement === button(), 'The refresh keeps focus on the fold button.');
+ button().click();
+ check(visible() === 'Q3' && button().getAttribute('aria-expanded') === 'false',
+       'A second click hides the earlier questions.');
+ const closed = card();
+ await refresh();
+ await whenPageShows('the refreshed card with the closed fold', () => card() && card() !== closed);
+ check(visible() === 'Q3' && button()?.getAttribute('aria-expanded') === 'false',
+       'The refresh keeps the fold closed.');
+}'''
+        _ = self.run_question_browser(self.question_probe(probe))
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
     def test_browser_removes_a_saved_question_after_an_incomplete_success_body(self) -> None:

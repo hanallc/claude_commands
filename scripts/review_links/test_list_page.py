@@ -1203,7 +1203,8 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         places = [panel.index(marker) for marker in order]
         self.assertEqual(places, sorted(places))
         self.assertRegex(panel, r'<button type="button" class="list-log-toggle" data-log-toggle aria-expanded="false"'
-                         + r' aria-controls="log-[^"]+-panel"><span class="list-chevron" aria-hidden="true">›</span>Log <b>\d+</b></button>')
+                         + r' aria-controls="(log-[^"]+-panel)" id="\1-toggle">'
+                         + r'<span class="list-chevron" aria-hidden="true">›</span>Log <b>\d+</b></button>')
         self.assertRegex(panel, r'<div class="list-log-fold" id="log-[^"]+-panel" hidden>')
         composer = panel.split('<div class="list-composer">', 1)[1]
         self.assertLess(composer.index('<div class="list-composer-bar"><div class="list-actions">'),
@@ -8159,7 +8160,9 @@ document.body.append(result);
             _ = the_list.update(MORTY.id, item.id, {"next_step": "The newest step."}, source="morty")
             fresh = self.render_card_fixture(self.root / "reviews").decode()
         steps = r"""
- recordDetails(row).querySelector('[data-log-toggle]').click();
+ const toggle=recordDetails(row).querySelector('[data-log-toggle]');
+ toggle.click();
+ toggle.focus({preventScroll:true});
  const log=recordDetails(row).querySelector('.list-log-scroll');
  row.scrollIntoView({block:'start',behavior:'instant'});
  scrollBy({top:-40,behavior:'instant'});
@@ -8172,9 +8175,11 @@ document.body.append(result);
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
  const freshLog=recordDetails(row).querySelector('.list-log-scroll');
+ const freshToggle=recordDetails(row).querySelector('[data-log-toggle]');
  check(freshLog.querySelectorAll('[data-log-index]').length>entries,'The refresh adds the new log entry.');
- check(recordDetails(row).querySelector('[data-log-toggle]').getAttribute('aria-expanded')==='true' &&
+ check(freshToggle.getAttribute('aria-expanded')==='true' &&
   !freshLog.closest('.list-log-fold').hidden,'The refresh keeps the log open.');
+ check(document.activeElement===freshToggle,'The refresh keeps focus on the Log button.');
  check(row.getBoundingClientRect().top===top,
   'The open row keeps its place. Expected '+top+' px, found '+row.getBoundingClientRect().top+' px.');
  const entry=freshLog.querySelector('[data-log-index="'+index+'"]');
