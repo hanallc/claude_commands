@@ -277,7 +277,8 @@ def restore_profile_work(launch: ProfileSwitchLaunch, source: staff.StaffRow, pu
 
 def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                            settings: models_registry.LaunchSettings, label: str, operation: str, *,
-                           resume_source: bool = False) -> ProfileSwitchLaunch:
+                           resume_source: bool = False,
+                           configuration: models_registry.LaunchModelConfiguration | None = None) -> ProfileSwitchLaunch:
     """Check the enrolled role, launch host and account before changing its owner."""
     from scripts.agents import remote
     from scripts.herdr import worker_panes
@@ -299,12 +300,14 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                    else accounts.NamedAccount(label, row.home.path))
     else:
         account = accounts.check_profile_switch_account(settings.kind, label)
-    configuration = models_registry.current_launch_snapshot()
+    if configuration is None:
+        configuration = models_registry.current_launch_snapshot()
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission = DirectorSwitchAdmission()
     identity = str(row.current_session) if resume_source else ""
     if row.kind == "worker":
         admission = worker_admission.admit_switch_worker(row, worker_panes.worker_run(row, record=record))
-        checked = worker_panes.checked_role_policy(worker_panes.dispatch_role(row), settings.kind)
+        checked = worker_panes.checked_role_policy(
+            worker_panes.dispatch_role(row), settings.kind, configuration=configuration, member=row)
         if isinstance(checked, worker_panes.StartRefused):
             raise ValueError(checked.detail)
         policy = replace(checked.launch, settings=settings)
@@ -330,7 +333,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                          if isinstance(row.code_mode, staff.CodeMode) else ["--remote-control", row.name, "--name", row.name])
                 arguments = [*names, "--model", settings.model,
                              *(["--effort", settings.effort] if settings.effort else []),
-                             *models_registry.compact_window_arguments(row.kind, configuration=configuration),
+                             *models_registry.compact_window_arguments(row.kind, member=row, record=record, configuration=configuration),
                              "--settings", '{"disableAgentView": true}']
             if resume_source:
                 arguments = ["--resume", identity, *arguments]
@@ -1468,7 +1471,7 @@ def producer_arguments(name: str, settings: models_registry.LaunchSettings,
         effort = ["--effort", settings.effort] if settings.effort else []
         arguments = [*naming,
                      "--model", settings.model, *effort,
-                     *models_registry.compact_window_arguments("producer", configuration=configuration),
+                     *models_registry.compact_window_arguments("producer", instance=name, configuration=configuration),
                      "--settings", '{"disableAgentView": true}']
     return arguments
 
@@ -1858,7 +1861,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 environment = configuration.environment(environment)
                 if row.kind != "session":
                     arguments = [*arguments, *models_registry.compact_window_arguments(
-                        row.kind, session_id=row.current_session, configuration=configuration)]
+                        row.kind, member=row, record=record, session_id=row.current_session, configuration=configuration)]
         if kind == "claude" and isinstance(switch, code_mode.ResumeConversation) and isinstance(pending, code_mode.DirectorOpeningDelivery):
             _place_conversation(row, Path(folder))
         mode = (row.code_mode if isinstance(switch, code_mode.CodeModeSwitch) or isinstance(pending, code_mode.PendingDirectorOpening)
@@ -2779,7 +2782,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         for row in selected:
             if row.kind != "worker":
                 continue
-            policy = checked_role_policy(dispatch_role(row))
+            policy = checked_role_policy(dispatch_role(row), member=row)
             if isinstance(policy, StartRefused):
                 _anomaly(row, f"{policy.reason.value}: {policy.detail}")
                 refused_workers.add(row.id)
