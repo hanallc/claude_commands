@@ -6846,7 +6846,6 @@ def _run(options: CommandLine) -> int:
             if rows:
                 print("\n".join(rows))
         case "add-changes":
-            # List 2607 (Opus read point 9): the pre-push hook names this command for a push with no showrunner.
             if not options.merged:
                 raise ChangeReviewError("add-changes needs --merged <the tip that goes to main>")
             for row in add_changes(Path(options.repo), production_doc(options.production), "main", options.merged):

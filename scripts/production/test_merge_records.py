@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
-from scripts.production import change_review, delivery_store, merge_records, showrunners, staff, the_list
+from scripts.production import change_review, delivery_store, merge_records, the_list
 from scripts.production.merge_records import DeliveryKind, MergeRecordRefused
 
 
@@ -289,70 +289,6 @@ class MergeRecordTests(unittest.TestCase):
         verdict.assert_called_once_with(self.root / "list.md", "C7",
                                         f"works: {delivery_store.NO_VISIBLE_CHANGE}, confirmed by astra",
                                         date(2026, 12, 9), self.root)
-
-    def test_a_main_push_with_an_unrecorded_delivery_is_refused(self) -> None:
-        old = self.git("rev-parse", "HEAD")
-        source, merge = self.unit_merge("work for List 12")
-        url = "git@example.invalid:owner/repo"
-        update = [f"refs/heads/main {merge} refs/heads/main {old}"]
-        missing = merge_records.unrecorded_pushes(self.repo, url, update)
-        self.assertEqual([row.commit for row in missing], [merge])
-        self.assertEqual(merge_records.unrecorded_pushes(self.repo, str(self.root / "origin"), update), [])
-        self.assertEqual(merge_records.unrecorded_pushes(self.repo, url, [f"refs/heads/x {merge} refs/heads/x {old}"]), [])
-        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
-        self.assertEqual(merge_records.unrecorded_pushes(self.repo, url, update), [])
-
-    def test_the_push_hook_records_a_revert_that_names_its_item(self) -> None:
-        old = self.git("rev-parse", "HEAD")
-        revert = self.commit("revert.txt", "Revert the alpha merge (List 12)")
-        bare = self.commit("bare.txt", "fix a typo")
-        missing = merge_records.unrecorded_pushes(self.repo, "git@example.invalid:o/r", [f"refs/heads/main {bare} refs/heads/main {old}"])
-        self.assertEqual([row.commit for row in merge_records.record_missing(self.repo, missing)], [bare])
-        record, = merge_records.records()
-        self.assertEqual((record.kind, record.item, record.merge), (DeliveryKind.REVERT, "L12", revert))
-
-    def test_a_main_push_adds_the_missing_entries_for_the_calling_showrunner(self) -> None:
-        """Opus read point 9: the hook adds the rows; with no calling showrunner it refuses with the fix command."""
-        tip = "a" * 40
-        update = [f"refs/heads/main {tip} refs/heads/main {'b' * 40}"]
-        url = "git@example.invalid:o/r"
-        doc = self.root / "production.md"
-        with (mock.patch.object(change_review, "recorded_merges", return_value=[tip]),
-              mock.patch.object(change_review, "unadded_merges", return_value=[tip]),
-              mock.patch.object(change_review, "add_changes", return_value=[]) as add):
-            with (mock.patch.object(staff, "runtime_id", return_value="session-1") as caller,
-                  mock.patch.object(showrunners, "production_of", return_value=doc)):
-                self.assertEqual(merge_records.add_pushed_changes(self.repo, url, update), [])
-            # Opus read tip 2c, point 4: the hook asks for a proved caller, never an exported Codex thread id.
-            caller.assert_called_once_with(proved=True)
-            add.assert_called_once_with(self.repo, doc, "main", tip)
-            with mock.patch.object(staff, "runtime_id", return_value=""):
-                refused = merge_records.add_pushed_changes(self.repo, url, update)
-            self.assertEqual(add.call_count, 1)
-            self.assertIn(f"  {tip[:10]}", refused)
-            self.assertIn(f"change_review.py add-changes --repo {self.repo} --production <name> --merged {tip}", refused[-1])
-            self.assertEqual(merge_records.add_pushed_changes(self.repo, str(self.root / "origin"), update), [])
-        with (mock.patch.object(change_review, "recorded_merges", return_value=[tip]),
-              mock.patch.object(staff, "runtime_id", return_value=""),
-              mock.patch.object(change_review, "unadded_merges", side_effect=change_review.ChangeReviewError("fetch failed"))):
-            self.assertEqual(merge_records.add_pushed_changes(self.repo, url, update), ["pre-push: main refused: fetch failed"])
-        # List 2607 tip 4: a hung git step stops at its time limit, so the push stops and frees the main push lock.
-        # The time limit stops the real git step, and the step gives a refusal, not a traceback.
-        with (mock.patch.object(change_review, "git_step_timeout", return_value=300.0),
-              mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 300))):
-            refused, = merge_records.add_pushed_changes(self.repo, url, update)
-            self.assertIn("pre-push: main refused: git -C", refused)
-            self.assertIn("no answer after 300 s", refused)
-
-    def test_a_proved_caller_ignores_an_exported_codex_thread_id(self) -> None:
-        """Opus read tip 2c, point 4: any process can export CODEX_THREAD_ID, so the proved caller skips it."""
-        def native(value: str) -> str:
-            return f"native-{value}"
-
-        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "thread-exported-by-anyone"}), \
-                mock.patch.object(staff, "native_id", side_effect=native):
-            self.assertEqual(staff.runtime_id(), "native-thread-exported-by-anyone")
-            self.assertNotIn("thread-exported-by-anyone", staff.runtime_id(proved=True))
 
     def test_the_merge_checkpoint_fetch_takes_main_with_the_merge_branch(self) -> None:
         from types import SimpleNamespace

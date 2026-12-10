@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import cast
 
 from scripts.lib import conf
-from scripts.production import change_review, showrunners, staff
+from scripts.production import change_review
 from scripts.production.delivery_store import NO_VISIBLE_CHANGE as NO_VISIBLE_CHANGE
 from scripts.production.delivery_store import DeliveryKind as DeliveryKind
 from scripts.production.delivery_store import DeliveryRecord as DeliveryRecord
@@ -397,31 +397,6 @@ def count(repo: Path, since: str, saved: Sequence[DeliveryRecord] | None = None,
                  tuple(missing), tuple(unresolved), tuple(duplicates), tuple(not_added), tuple(off_main))
 
 
-MAIN_REF = "refs/heads/main"
-_NO_COMMIT = "0" * 40
-_REMOTE_URL = re.compile(r"^[^/]+://|^[^/:]+:")
-
-
-def _main_pushes(url: str, updates: Iterable[str]) -> list[tuple[str, str]]:
-    """The (new, old) commits of each update to main. A push to a local path, such as a test origin, is free."""
-    if url.startswith("file://") or not _REMOTE_URL.match(url):
-        return []
-    return [(words[1], words[3]) for words in (update.split() for update in updates)
-            if len(words) == 4 and words[2] == MAIN_REF and words[1] != _NO_COMMIT]
-
-
-def unrecorded_pushes(repo: Path, url: str, updates: Iterable[str],
-                      saved: Sequence[DeliveryRecord] | None = None) -> list[Delivery]:
-    """The deliveries a push to main carries with no record. A push to a local path, such as a test origin, is free."""
-    index: _Index | None = None
-    missing: list[Delivery] = []
-    for tip, old in _main_pushes(url, updates):
-        index = index or _Index(records() if saved is None else saved)
-        revisions = (tip,) if old == _NO_COMMIT else (f"{old}..{tip}",)
-        missing.extend(delivery for delivery in _deliveries(repo, revisions).deliveries if not index.find(delivery))
-    return missing
-
-
 def _plan_commit(repo: Path, kind: DeliveryKind, commit: str, branch: str, item: str = "") -> _Planned:
     """Plan the records of one delivery commit; a merge records its second parent's commits."""
     parents = _git(repo, "rev-list", "--parents", "-n", "1", commit, "--").split()
@@ -510,59 +485,6 @@ def backfill_report(rows: Sequence[Backfill], *, write: bool) -> list[str]:
     return lines
 
 
-def record_missing(repo: Path, missing: Sequence[Delivery]) -> list[Delivery]:
-    """The pre-push writer: record each delivery that names its List item; return the ones that name none.
-
-    A revert or direct commit then needs no hand step (review finding 5). The record is on disk before main moves.
-    """
-    left: list[Delivery] = []
-    for delivery in missing:
-        try:
-            _ = record_commit(repo, delivery.kind, delivery.commit, "main")
-        except MergeRecordRefused as error:
-            print(f"pre-push: {delivery.commit[:10]}: {error}", file=sys.stderr)
-            left.append(delivery)
-    return left
-
-
-def add_pushed_changes(repo: Path, url: str, updates: Iterable[str]) -> list[str]:
-    """List 2607 (Opus read point 9): a main push adds the entries that its recorded merges do not have yet.
-
-    The calling showrunner's production gets the rows. With no calling showrunner, the push is refused with the
-    command that adds the rows. Return the refusal lines; none when main may move.
-    """
-    for tip, _old in _main_pushes(url, updates):
-        try:
-            # A push with no recorded merge reads no production and fetches nothing.
-            if not change_review.recorded_merges(repo, tip):
-                continue
-            # Opus read tip 2c, point 4: only a Claude session proved by its registry pid names the production.
-            # An exported Codex thread id is no proof, so that caller runs add-changes with --production.
-            identity = staff.runtime_id(proved=True)
-            production = showrunners.production_of(identity) if identity else None
-            if production is None:
-                # Opus read tip 2c, point 5: one fetch of origin main for each push, in add_changes or here.
-                if not (pending := change_review.unadded_merges(repo, tip)):
-                    continue
-                return [f"pre-push: main refused; {len(pending)} merge(s) have a record but no entry on their item (List 2607):",
-                        *(f"  {sha[:10]}" for sha in pending),
-                        f"Fix: run change_review.py add-changes --repo {repo} --production <name> --merged {tip}, "
-                        + "then push again."]
-            _ = change_review.add_changes(repo, production, "main", tip)
-        except (change_review.ChangeReviewError, OSError, UnicodeError) as error:
-            # A hung git step stops at git_step_timeout_seconds, so the push stops and the main push lock is freed.
-            return [f"pre-push: main refused: {error}"]
-    return []
-
-
-def push_refusal(missing: Sequence[Delivery]) -> list[str]:
-    lines = [f"pre-push: main refused; {len(missing)} delivery(s) have no record (List 2607):"]
-    lines.extend(f"  {row.kind} {row.commit[:10]} {row.subject}" for row in missing)
-    lines.append("Fix: merge with merge_checkpoint, gate.py or fast_track, or run "
-                 + "merge_records.py record --kind <kind> --commit <sha> before the push.")
-    return lines
-
-
 def report(result: Count) -> list[str]:
     lines = [f"deliveries {result.deliveries} = entries {result.entries} + {NO_VISIBLE_CHANGE} {result.no_visible}"
              + f" + tune {result.tunes} + tool {result.tools}; missing {len(result.missing)}, unresolved {len(result.unresolved)}, duplicates {len(result.duplicates)}"]
@@ -588,9 +510,6 @@ def main(argv: list[str]) -> int:
     _ = recording.add_argument("--branch", default="main")
     _ = recording.add_argument("--item", default="", help="the List item when the subject names none, such as L123")
     _ = recording.add_argument("--repo", type=Path, default=Path.cwd())
-    pushing = commands.add_parser("pre-push", help="the git pre-push hook: refuse a main push with no record")
-    _ = pushing.add_argument("remote")
-    _ = pushing.add_argument("url")
     filling = commands.add_parser("backfill", help="plan, or with --write save, a record for each delivery with none")
     _ = filling.add_argument("--since", required=True)
     _ = filling.add_argument("--write", action="store_true")
@@ -617,14 +536,6 @@ def main(argv: list[str]) -> int:
             writing = cast(bool, options.write)
             print("\n".join(backfill_report(backfill(cast(Path, options.repo), cast(str, options.since), write=writing),
                                              write=writing)))
-            return 0
-        if command == "pre-push":
-            updates = sys.stdin.read().splitlines()
-            missing = record_missing(Path.cwd(), unrecorded_pushes(Path.cwd(), cast(str, options.url), updates))
-            refused = push_refusal(missing) if missing else add_pushed_changes(Path.cwd(), cast(str, options.url), updates)
-            if refused:
-                print("\n".join(refused), file=sys.stderr)
-                return 1
             return 0
         if command == "record":
             item = cast(str, options.item)
