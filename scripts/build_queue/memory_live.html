@@ -4095,7 +4095,6 @@ function refreshMergeGroup() {
 function closeMergeGroup() {
   if (!openMergeGroup) return;
   const {id, key} = openMergeGroup;
-  // A refresh leaves the list closed if Escape arrives before the final outcomes.
   openMergeGroup = null;
   mergeGroupDialog.close();
   window.studioCard?.release();
@@ -4312,20 +4311,11 @@ $("merge-group-members").addEventListener("click", event => {
     return;
   }
   event.preventDefault();
-  const group = openMergeGroup, member = link.dataset.mergeMember;
-  // Keep the list state while the item is open so it can receive final outcomes.
+  const group = openMergeGroup;
+  // Track the queue row while the item card is open.
   mergeGroupDialog.close();
   focusMergeGroupQueue(group.id, group.key);
-  host.open(link.dataset.mergeItem, {focus() {
-    host.release();
-    if (group.outcomes) {
-      mergeGroupDialog.showModal();
-      focusMergeMember(member);
-    } else {
-      openMergeGroup = null;
-      focusMergeGroupQueue(group.id, group.key);
-    }
-  }});
+  host.open(link.dataset.mergeItem, {focus:closeMergeGroup});
 });
 window.addEventListener("resize", () => { if (openMergeGroup) requestAnimationFrame(refreshMergeGroup); });
 window.addEventListener("scroll", () => { if (openMergeGroup) refreshMergeGroup(); }, {passive:true});

@@ -9952,20 +9952,25 @@ class BuildsMergeGroupTests(unittest.TestCase):
             with self.subTest(during_item=during_item):
                 browser = self.merge_group_browser(finish=True)
                 self.assertEqual(self.evaluate(browser, f"""(async () => {{
+                  const duringItem = {json.dumps(during_item)};
                   document.querySelector('#walk .merge-group-icon').click();
                   const dialog = document.querySelector('#merge-group-dialog');
                   const link = () => dialog.querySelector('tbody tr:nth-child(2) a');
                   link().focus();
-                  if ({json.dumps(during_item)}) link().click();
+                  if (duringItem) link().click();
                   const reading = fixtureReadings[1];
                   reading.read_at = fixtureReading.read_at + 1;
                   fixtureReading = reading;
                   await pageRefresh.refresh(true);
-                  if ({json.dumps(during_item)}) studioReturn.focus();
+                  if (duringItem) {{
+                    studioReturn.focus();
+                    return [dialog.open, document.activeElement === document.querySelector('#walk-title')];
+                  }}
                   return [dialog.open, document.activeElement === link(),
                     [...dialog.querySelectorAll('tbody tr')].map(row => row.cells[2].textContent)];
-                }})()"""), [True, True, ["Merged", "Sent back", "Merged"]])
-                self.press_escape(browser)
+                }})()"""), [False, True] if during_item else [True, True, ["Merged", "Sent back", "Merged"]])
+                if not during_item:
+                    self.press_escape(browser)
                 self.assertEqual(self.evaluate(browser, """[
                   document.querySelector('#merge-group-dialog').open,
                   document.activeElement === document.querySelector('#walk-title')
