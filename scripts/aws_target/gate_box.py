@@ -738,20 +738,8 @@ box_usage() {
 
 
 def box_start_log() -> str:
-    """Read box facts before the first log upload."""
-    return BOX_USAGE_LOG + r'''(
-    cpu_fact() {
-        awk -F: -v name="$1" '$1 ~ ("^" name "[[:space:]]*$") {
-            sub(/^[^:]*:[[:space:]]*/, "")
-            if (length($0)) {print; exit}
-        }' /proc/cpuinfo
-    }
-    box_fact 'box_start cpu_model' cpu_fact 'model name'
-    box_fact 'box_start microcode' cpu_fact microcode
-    box_fact 'box_start cpu_mhz' cpu_fact 'cpu MHz'
-    box_fact 'box_start kernel_release' uname -r
-    box_fact 'box_start kernel_cmdline' cat /proc/cmdline
-    box_usage start /proc
+    """Read local box facts and start the metadata reads in the background."""
+    return r'''(
     metadata=http://169.254.169.254/latest
     metadata_token=$(curl --disable --noproxy '*' --silent --fail --max-time 2 -X PUT \
         -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$metadata/api/token") || metadata_token=
@@ -765,27 +753,128 @@ def box_start_log() -> str:
         hash=$(printf '%s' "$ami" | sha256sum) || return 1
         printf '%.12s\n' "$hash"
     }
-    box_fact 'box_start instance_life_cycle' read_metadata instance-life-cycle
-    box_fact 'box_start instance_type' read_metadata instance-type
-    box_fact 'box_start availability_zone_id' read_metadata placement/availability-zone-id
-    box_fact 'box_start ami_hash' ami_hash
+    facts=$(
+        box_fact 'box_start instance_life_cycle' read_metadata instance-life-cycle
+        box_fact 'box_start instance_type' read_metadata instance-type
+        box_fact 'box_start availability_zone_id' read_metadata placement/availability-zone-id
+        box_fact 'box_start ami_hash' ami_hash
+    )
+    printf '%s\n' "$facts"
+) </dev/null &
+metadata_pid=$!
+(
+    cpu_fact() {
+        awk -F: -v name="$1" '$1 ~ ("^" name "[[:space:]]*$") {
+            sub(/^[^:]*:[[:space:]]*/, "")
+            if (length($0)) {print; exit}
+        }' /proc/cpuinfo
+    }
+    kernel_cmdline() {
+        awk '{
+            for (i=1; i<=NF; i++) {
+                if ($i ~ /(ami|i)-[[:xdigit:]]{8}/ || $i ~ /(^|[^0-9])[0-9]{12}([^0-9]|$)/) $i="<id>"
+            }
+            if (NF) print
+        }' /proc/cmdline
+    }
+    cpu_idle_states() {
+        sep=
+        for path in /sys/devices/system/cpu/cpu0/cpuidle/state*/name; do
+            [ -f "$path" ] || continue
+            state=$(cat "$path" 2>/dev/null) && [ -n "$state" ] || state=unavailable
+            printf '%s%s' "$sep" "$state"
+            sep=' '
+        done
+    }
+    cpu_vulnerabilities() {
+        sep=
+        for path in /sys/devices/system/cpu/vulnerabilities/*; do
+            [ -f "$path" ] || continue
+            value=$(cat "$path" 2>/dev/null) && [ -n "$value" ] || value=unavailable
+            printf '%s%s=%s' "$sep" "${path##*/}" "$value"
+            sep='; '
+        done
+    }
+    box_fact 'box_start cpu_model' cpu_fact 'model name'
+    box_fact 'box_start microcode' cpu_fact microcode
+    box_fact 'box_start cpu_mhz' cpu_fact 'cpu MHz'
+    box_fact 'box_start kernel_release' uname -r
+    box_fact 'box_start kernel_cmdline' kernel_cmdline
+    box_usage start /proc
+    box_fact 'box_start cpufreq_driver' cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver
+    box_fact 'box_start cpufreq_governor' cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+    box_fact 'box_start cpuidle_driver' cat /sys/devices/system/cpu/cpuidle/current_driver
+    box_fact 'box_start cpuidle_states' cpu_idle_states
+    box_fact 'box_start cpu_vulnerabilities' cpu_vulnerabilities
+    box_fact 'box_start transparent_hugepage_enabled' cat /sys/kernel/mm/transparent_hugepage/enabled
+    box_fact 'box_start transparent_hugepage_defrag' cat /sys/kernel/mm/transparent_hugepage/defrag
 ) || :
 '''
 
 
-def log_box_end(root: Path, proc: str | Path = '/proc') -> None:
+def log_box_cpu_work(root: Path) -> None:
+    """Time the same CPU work on one core and on every available core."""
+    from concurrent.futures import ThreadPoolExecutor
+    from hashlib import pbkdf2_hmac
+    from threading import Event
+    from time import monotonic
+
+    def work() -> None:
+        _ = pbkdf2_hmac('sha256', b'gate', b'cpu', 4_500_000)
+
+    one = all_cores = 'unavailable'
+    try:
+        started = monotonic()
+        work()
+        one = f'{monotonic() - started:.3f}'
+        start_work = Event()
+
+        def work_after_start() -> None:
+            _ = start_work.wait()
+            work()
+
+        cores = os.process_cpu_count() or 1
+        with ThreadPoolExecutor(max_workers=cores) as pool:
+            try:
+                workers = [pool.submit(work_after_start) for _ in range(cores)]
+                started = monotonic()
+            finally:
+                start_work.set()
+            for worker in workers:
+                worker.result()
+        all_cores = f'{monotonic() - started:.3f}'
+    except (OSError, RuntimeError, ValueError):
+        pass
+    try:
+        with (root / 'boot.log').open('a') as output:
+            _ = output.write(f'box_start cpu_work_one_s={one}\nbox_start cpu_work_all_s={all_cores}\n')
+    except OSError:
+        pass
+
+
+def log_box_end(root: Path, proc: str | Path = '/proc', *, fallback: bool = False) -> bool:
     """Append the final CPU counters and swap total to the boot log."""
+    if fallback:
+        try:
+            with (root / 'boot.log').open() as log:
+                if any(line.startswith('box_end cpu_ticks=') for line in log):
+                    return False
+        except OSError:
+            pass
     try:
         facts = subprocess.check_output(
             ['sh', '-c', BOX_USAGE_LOG + 'box_usage end "$1"\n', 'box_usage', str(proc)],
             stderr=subprocess.DEVNULL, timeout=2, text=True)
     except (OSError, subprocess.SubprocessError):
         facts = 'box_end cpu_ticks=unavailable\nbox_end swap_total_kib=unavailable\n'
+    if fallback:
+        facts = facts.replace('\n', ' supervisor=unavailable\n', 1)
     try:
         with (root / 'boot.log').open('a') as output:
             _ = output.write(facts)
     except OSError:
         pass
+    return True
 
 
 # The live bootstrap verifies the tree before it calls the candidate entry point.
@@ -815,6 +904,7 @@ for metadata_path in ('/etc/ec2-metadata/instance-identity-document', '/run/clou
     break
 ''' + GUEST_TRANSFERS + CURRENT_FILES_GUEST_SOURCE + '\n' + _SOURCE_COPY_GUEST
          + f'from pathlib import Path\nBOX_USAGE_LOG = {BOX_USAGE_LOG!r}\n{inspect.getsource(log_box_end)}\n'
+         + inspect.getsource(log_box_cpu_work) + '\n'
          + r'''links['boot'] = 'warm' if (root / 'prepared').exists() else 'cold'
 result = {**timestamps, 'verdict': 'ready', 'tests': 0, 'skips': 0, 'failed_modules': [], 'memory_peak_bytes': None}
 if links.get('production') and links['step'] == 'size' and gate_request.get('task') != 'paired':
@@ -831,6 +921,7 @@ def finish_timing_process(process):
             process.kill()
         process.wait()
 try:
+    log_box_cpu_work(root)
     if not (links.get('production') and gate_request.get('task') == 'paired'):
         result['tools'] = {}
         def tool_version(name):
@@ -931,13 +1022,12 @@ except Exception as error:
         put('boot_error', record)
 finally:
     timing_transfer.close()
-    if not (links.get('production') and gate_request.get('task') == 'paired'):
-        if 'gate_started_at' in result:
-            log_box_end(root)
+    paired = links.get('production') and gate_request.get('task') == 'paired'
+    if log_box_end(root, fallback=paired):
         try:
             with tempfile.TemporaryFile(dir=root) as filtered:
                 with timed(result, 'log_collection'):
-                    if links.get('production'):
+                    if links.get('production') and not paired:
                         with log.open('a') as output:
                             output.write('Cloud gate: uploading\n')
                     footer = b''
@@ -1066,7 +1156,7 @@ def boot_trap(cold: str, warm: str, *, production: bool, private_tools: bool = F
         destination += f'\n        if [ -e "$box_dir/prepared" ]; then destination="$box_dir/{warm}.curl"; fi'
     poweroff = '    shutdown -h now || :\n' if production else ''
     tool_failure = 'GateToolsUnavailable' if private_tools else 'Tool preparation failed'
-    return fr'''boot_failed() {{
+    return BOX_USAGE_LOG + fr'''boot_failed() {{
     status=$?
     set +e
     trap - EXIT
@@ -1076,9 +1166,19 @@ def boot_trap(cold: str, warm: str, *, production: bool, private_tools: bool = F
         # An upload that runs lives on after its loop; it must end before the final log PUT.
         flock -x "$box_dir/upload.lock" true 2>/dev/null || :
     fi
+    end_missing=no
+    if ! grep -q '^box_end cpu_ticks=' "$box_dir/boot.log"; then
+        end_missing=yes
+        box_usage end /proc | sed '1s/$/ supervisor=unavailable/' >> "$box_dir/boot.log"
+    fi
+    if [ "$status" -ne 0 ] || [ "$end_missing" = yes ]; then
+        if [ -n "${{metadata_pid:-}}" ]; then
+            wait "$metadata_pid" 2>/dev/null || :
+        fi
+        {log_upload(retry=False)}
+    fi
     if [ "$status" -ne 0 ]; then
         {destination}
-        {log_upload(retry=False)}
         stage=$(sed -n 's/^[0-9T:Z-]\{{20\}} stage=//p' "$box_dir/boot.log" | tail -n 1)
         if [ "$stage" = 'tool preparation' ]; then
             message='{tool_failure}'
