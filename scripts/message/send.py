@@ -103,6 +103,10 @@ message text as one JSON line in STATE/log.jsonl:
   REFUSED: why   rejected before delivery; not kept              exit 2
   HELD: not sent, failed review; revise and resend, no fallback     exit 4
         The detail gives the template for an auto-mode refusal or paid credit use.
+  HELD: repeat guard: copy N held; owner notice queued             exit 4
+        The same text went to the same receiver too often. The guard holds
+        this copy and tells the owner. It is not a failed send: a caller that
+        sends a notice goes on with its work.
         For a Go request, open the ask with the_list.py ask.
         Then send session.needs_go with the List item number.
 `retire --to user` forgets the key's last send to the user and removes queued and kept copies without a Question reference.
