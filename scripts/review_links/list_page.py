@@ -2632,9 +2632,15 @@ def change_verdict_icon(name: str) -> str:
             + VERDICT_THUMBS[name] + '</svg>')
 
 
-def change_verdict_cell(state: review_items.ReviewState, verdict: str, actions: tuple[str, ...],
-                        identity: str, fault_route: str) -> str:
-    selected = 'validate' if state is review_items.ReviewState.VALIDATING else verdict
+def change_verdict_cell(state: review_items.ReviewState,
+                        action_pressed: page_frame.VerdictAction | review_page.NoMatchingVerdictAction,
+                        backfill_words: str, actions: tuple[str, ...], identity: str, fault_route: str) -> str:
+    selected = 'validate' if state is review_items.ReviewState.VALIDATING else action_pressed
+    text = ''
+    if backfill_words:
+        selected = review_page.NoMatchingVerdictAction.ABSENT
+        words = html.escape(backfill_words)
+        text = f'<span class="change-verdict-text" title="{words}">{words}</span>'
     buttons: list[str] = []
     for action, label, icon in (('works', 'Works', 'thumbs-up'), ('not works', 'Does not work', 'thumbs-down'),
                                 ('validate', 'Showrunner checks', 'clapperboard')):
@@ -2646,7 +2652,7 @@ def change_verdict_cell(state: review_items.ReviewState, verdict: str, actions: 
                        + f' id="change-{identity}-{icon}" aria-label="{label}"'
                        + f' aria-pressed="{str(selected == action).lower()}">{change_verdict_icon(icon)}</button>'
                        + f'<span class="change-verdict-tip" aria-hidden="true">{label}</span></span>')
-    return '<div class="change-verdicts">' + ''.join(buttons) + '</div>'
+    return '<div class="change-verdicts">' + ''.join(buttons) + text + '</div>'
 
 
 def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
@@ -2661,14 +2667,17 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         result = linked_validation_result(item, change)
         key = html.escape(change.key, quote=True)
         identity = html.escape(f'{target.keeper}-{target.item}-{change.key}', quote=True)
-        verdict = review_page.linked_change_verdict(change)
         state = review_page.linked_change_state(change)
-        works = state is review_items.ReviewState.DONE and verdict == 'works'
-        closed += works
         marker = question_path.NEW_ANSWER_HTML if change.key in unread else ''
         actions = review_page.linked_change_actions(change) if browser is not None else ()
         source = change.source
         assert isinstance(source, review_items.ChangeSource)
+        verdict = change_review.current_verdict(source.row)
+        action = review_page.linked_verdict_action(change)
+        backfill_closed = verdict.kind is change_review.ChangeVerdictKind.BACKFILL_CLOSED
+        works = state is review_items.ReviewState.DONE and action is page_frame.VerdictAction.WORKS
+        is_closed = backfill_closed or works
+        closed += is_closed
         # List 2607: read from main; a change added before its push shows not yet until main has the merge.
         on_main = ('<span class="link-main">on main</span>' if main.on_main(source.row.get('Merged', ''))
                    else NOT_ON_MAIN) + NO_ETA
@@ -2676,11 +2685,13 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         fault_route = f' data-send-receiver="{html.escape(fault_receiver, quote=True)}"' if fault_receiver else ''
         fields = (html.escape(json.dumps(review_page.linked_change_fields(change, target, browser)), quote=True)
                   if browser is not None else '')
-        title_class = ' class="change-closed"' if works else ''
+        title_class = ' class="change-closed"' if is_closed else ''
+        verdict_cell = change_verdict_cell(state, action, verdict.words if backfill_closed else '', actions,
+                                          identity, fault_route)
         rows.append(f'<li data-studio-change="{key}"><details><summary id="change-{identity}">'
                     + f'<span class="list-chevron" aria-hidden="true">›</span><span{title_class}>'
                     + html.escape(change.title) + '</span>' + marker
-                    + '</summary></details>' + on_main + change_verdict_cell(state, verdict, actions, identity, fault_route)
+                    + '</summary></details>' + on_main + verdict_cell
                     + '<div data-change-card></div>'
                     + f'<form hidden data-change-quick="{fields}"></form>'
                     + '<span class="change-notice" role="status" data-change-notice hidden></span>'
@@ -5606,7 +5617,9 @@ stroke-linejoin:round}
 .list-changes .link-table>li>:is([data-change-card],.change-notice,.change-result){grid-column:1/-1;justify-self:stretch}
 .list-changes .link-table>li:has(>details:not([open]))>[data-change-card]{display:none}
 .list-changes .link-head>:last-child{justify-self:start}
-.change-verdicts{display:flex;align-items:center;gap:5px}
+.change-verdicts{display:flex;flex-wrap:wrap;align-items:center;gap:5px}
+.change-verdict-text{flex:0 0 100%;min-inline-size:0;max-inline-size:112px;
+ overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .change-verdict-choice{position:relative;display:inline-flex}
 .change-verdicts button{display:grid;place-items:center;width:30px;min-height:28px;margin:0;padding:0;
  border:1px solid transparent;border-radius:5px;background:none;color:var(--ink-3);cursor:pointer}
