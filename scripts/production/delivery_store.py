@@ -54,6 +54,7 @@ class _SavedRecord(TypedDict):
     no_visible_change: _SavedNoVisible | None
     made_at: str
     repo: NotRequired[str]
+    backfilled: NotRequired[bool]
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,7 @@ class DeliveryRecord:
     no_visible_change: NoVisibleChange | None
     made_at: str
     repo: str = ""  # the checkout that made the merge; a record from before Dec 9 has none
+    backfilled: bool = False  # List 2649: backfill --write saved it, for a merge from before the merge tools recorded
 
     def words(self) -> str:
         """The merged commits in plain words, with the merge hash."""
@@ -103,7 +105,7 @@ def save(record: DeliveryRecord) -> None:
         "review_lines": list(record.review_lines),
         "no_visible_change": (None if record.no_visible_change is None else
                               {"reason": record.no_visible_change.reason, "reviewer": record.no_visible_change.reviewer}),
-        "made_at": record.made_at, "repo": record.repo}
+        "made_at": record.made_at, "repo": record.repo, "backfilled": record.backfilled}
     path = record_path(record.source, record.item)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,7 +120,7 @@ def load(path: Path) -> DeliveryRecord:
     return DeliveryRecord(saved["source"], saved["item"], DeliveryKind(saved["kind"]), saved["merge"], saved["branch"],
                           tuple((row["sha"], row["subject"]) for row in saved["commits"]), tuple(saved["review_lines"]),
                           None if hidden is None else NoVisibleChange(hidden["reason"], hidden["reviewer"]),
-                          saved["made_at"], saved.get("repo", ""))
+                          saved["made_at"], saved.get("repo", ""), saved.get("backfilled", False))
 
 
 def records() -> list[DeliveryRecord]:

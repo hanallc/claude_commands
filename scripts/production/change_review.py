@@ -3292,11 +3292,13 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
 BACKFILL_CLOSER = "List 2649 backfill"
 
 
-def close_backfilled_entries(keys: Collection[tuple[str, str]], verdict: str, production: Path, day: date) -> list[str]:
+def close_backfilled_entries(keys: Collection[tuple[str, str]], verdict: str, production: Path, day: date, *,
+                             write: bool = True) -> list[str]:
     """List 2649: move each open entry row of keys to Reviewed as the backfill tool, not as nate.
 
     keys holds (item, short merge) pairs. Only a row with the check words of a record entry and no verdict moves.
-    No verdict exchange runs, so no verdict message goes to a unit or a showrunner. Return the closed row ids.
+    No verdict exchange runs, so no verdict message goes to a unit or a showrunner. Return the closed row ids;
+    without write, return the ids that would close and change nothing.
     """
     folder = lists_directory()
     closed: list[str] = []
@@ -3306,7 +3308,8 @@ def close_backfilled_entries(keys: Collection[tuple[str, str]], verdict: str, pr
             if (found is None or (_plain(row.get(ITEM, "")), found[0][:SHORT]) not in keys
                     or row.get("Verdict") or not record_entry(row.get(CHECK, ""))):
                 continue
-            if _edit(path, production, day, _backfill_close(path, row["#"], verdict, day), lambda _: f"backfill close {row['#']}"):
+            if not write or _edit(path, production, day, _backfill_close(path, row["#"], verdict, day),
+                                  lambda _: f"backfill close {row['#']}"):
                 closed.append(f"{_owner(path)}/{row['#']}")
     return closed
 

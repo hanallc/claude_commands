@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import cast, override
@@ -285,6 +286,8 @@ class MergeRecordTests(unittest.TestCase):
         _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, seen_source, f"{seen}^1", seen, "main", phase="l12")
         plain_source, plain = self.unit_merge("work for List 13", phase="l13")
         _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, plain_source, f"{plain}^1", plain, "main", phase="l13")
+        for record in delivery_store.records():
+            delivery_store.save(replace(record, backfilled=True))
         return seen, plain
 
     def test_the_entry_rehearsal_names_each_missing_entry_and_writes_nothing(self) -> None:
@@ -294,10 +297,11 @@ class MergeRecordTests(unittest.TestCase):
               mock.patch.object(change_review, "list_ready_rows") as add):
             lines = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=False, branch="main")
         add.assert_not_called()
-        self.assertEqual([line.split("\t")[:3] for line in lines[:-1]],
+        self.assertEqual([line.split("\t")[:3] for line in lines[:-2]],
                          [["open", "L12", seen[:10]], ["reviewed", "L13", plain[:10]]])
-        self.assertEqual(lines[-1], "2 entry(s) not added: would add 1 open row(s) and 1 Reviewed row(s) "
+        self.assertEqual(lines[-2], "2 entry(s) not added: would add 1 open row(s) and 1 Reviewed row(s) "
                                     + f"({merge_records.EARLIER_VERDICT})")
+        self.assertEqual(lines[-1], "open now, a rerun would close 0 row(s): none")
 
     def test_a_confirmed_hidden_entry_closes_as_reviewed(self) -> None:
         source, merge = self.unit_merge("runner work\n\nChange-Review: none — test runner only", phase="l14")

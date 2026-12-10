@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -460,7 +460,8 @@ def backfill(repo: Path, since: str, *, write: bool, branch: str = "origin/main"
     if write:
         for row in planned:
             for record in row.records:
-                save(record)
+                # List 2649: only a backfilled record's row can close as "before Dec 10, no check".
+                save(replace(record, backfilled=True))
     return planned
 
 
@@ -491,7 +492,10 @@ EARLIER_VERDICT = "before Dec 10, no check"
 
 @dataclass(frozen=True)
 class EntryAdd:
-    """One saved record with no entry on its item. open: it has Visible lines, so its row stays in To review."""
+    """One saved record with no entry on its item. open: its row stays in To review.
+
+    Only a backfilled record with no Visible line gets a closed row; a record of a merge tool keeps its row open.
+    """
 
     record: DeliveryRecord
     open: bool
@@ -505,16 +509,17 @@ def entries_to_add(repo: Path, since: str, *, branch: str = "origin/main",
     have = change_review.entry_keys()
     found = [record for record in (records() if saved is None else saved)
              if record.merge in order and not _added(record, have)]
-    return [EntryAdd(record, bool(record.review_lines)) for record in sorted(found, key=lambda record: order[record.merge])]
+    return [EntryAdd(record, bool(record.review_lines) or not record.backfilled) for record in sorted(found, key=lambda record: order[record.merge])]
 
 
 def add_entries(repo: Path, production: Path, since: str, *, write: bool,
                 branch: str = "origin/main") -> list[str]:
     """List 2649: add the entry of each record with none; without write this is the rehearsal and changes nothing.
 
-    A record with Visible lines gets an open row. The backfill tool closes each other row as EARLIER_VERDICT,
-    with no verdict exchange. Each row goes to the list of its merge's producer, as at a main push;
-    production is the list for a merge with no known producer. A rerun closes rows that a stop left open.
+    A record with Visible lines gets an open row. The backfill tool closes the row of each backfilled record with
+    no Visible line as EARLIER_VERDICT, with no verdict exchange. A merge tool's record keeps its row open.
+    Each row goes to the list of its merge's producer, as at a main push; production is the list for a merge
+    with no known producer. A rerun closes rows that a stop left open; the rehearsal names them.
     """
     pending = entries_to_add(repo, since, branch=branch)
     lines = [f"{'open' if row.open else 'reviewed'}\t{row.record.item}\t{row.record.merge[:10]}\t"
@@ -523,15 +528,18 @@ def add_entries(repo: Path, production: Path, since: str, *, write: bool,
     verb = "added" if write else "would add"
     lines.append(f"{len(pending)} entry(s) not added: {verb} {opened} open row(s) and {len(pending) - opened} "
                  + f"Reviewed row(s) ({EARLIER_VERDICT})")
+    on_main = set(_main_since(repo, since, branch))
+    backfilled = {(record.item, record.merge[:change_review.SHORT]) for record in records()
+                  if record.backfilled and record.merge in on_main and not record.review_lines}
+    day = change_review.now().date()
     if not write:
+        left = change_review.close_backfilled_entries(backfilled, EARLIER_VERDICT, production, day, write=False)
+        lines.append(f"open now, a rerun would close {len(left)} row(s): " + (", ".join(left) or "none"))
         return lines
     if pending:
         merges = tuple(dict.fromkeys(row.record.merge for row in pending))
         _ = change_review.list_ready_rows(repo, production, "main", selection=change_review.AddBeforePush(merges))
-    on_main = set(_main_since(repo, since, branch))
-    hidden = {(record.item, record.merge[:change_review.SHORT]) for record in records()
-              if record.merge in on_main and not record.review_lines}
-    closed = change_review.close_backfilled_entries(hidden, EARLIER_VERDICT, production, change_review.now().date())
+    closed = change_review.close_backfilled_entries(backfilled, EARLIER_VERDICT, production, day)
     lines.append(f"closed {len(closed)} row(s) as {EARLIER_VERDICT}: " + (", ".join(closed) or "none"))
     return lines
 

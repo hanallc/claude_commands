@@ -1908,7 +1908,7 @@ class ReadyListTests(ProducerFixture):
 
     def backfilled_pair(self) -> tuple[str, str, str, str]:
         """List 2649: two recorded merges on main, one with a Visible line and one with none: (items and merges)."""
-        from scripts.production import merge_records
+        from scripts.production import delivery_store, merge_records
 
         seen, seen_merge = self.recorded_merge("Work with a Visible line", branch="seen-branch")
         work = the_list.add(KEEPER_ID, "Work with no Visible line", owner=self.unit.id, source="test", changes={})
@@ -1916,6 +1916,9 @@ class ReadyListTests(ProducerFixture):
                                         branch="plain-branch")
         _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, self.git("rev-parse", "HEAD^2"),
                                           f"{plain_merge}^1", plain_merge, "integration")
+        # backfill --write marks each record it saves; only those rows close.
+        for record in delivery_store.records():
+            delivery_store.save(replace(record, backfilled=True))
         self.promote()
         _ = self.git("fetch", "origin", "main")
         return seen, seen_merge, work.id, plain_merge
@@ -1932,7 +1935,7 @@ class ReadyListTests(ProducerFixture):
 
         seen, seen_merge, plain, plain_merge = self.backfilled_pair()
         rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
-        self.assertEqual([line.split("\t")[:3] for line in rehearsal[:-1]],
+        self.assertEqual([line.split("\t")[:3] for line in rehearsal[:-2]],
                          [["open", seen, seen_merge[:10]], ["reviewed", plain, plain_merge[:10]]])
         self.assertEqual(change_review.entry_keys(), set(), "the rehearsal writes nothing")
         lines = self.backfill()
@@ -1954,12 +1957,37 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(rerun[0].split(":")[0], "0 entry(s) not added")
         self.assertEqual(rerun[-1], f"closed 0 row(s) as {merge_records.EARLIER_VERDICT}: none")
 
+    def test_a_row_that_a_merge_tool_added_stays_open(self) -> None:
+        """List 2649: a merge recorded by a merge tool, with no Visible line, keeps its row open for nate."""
+        from scripts.production import merge_records
+
+        _, _, plain, plain_merge = self.backfilled_pair()
+        work = the_list.add(KEEPER_ID, "Work after the merge tools recorded", owner=self.unit.id, source="test", changes={})
+        later = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: none — runner only", branch="later-branch")
+        _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, self.git("rev-parse", "HEAD^2"),
+                                          f"{later}^1", later, "integration")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", later)
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+        rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
+        self.assertEqual(rehearsal[-1], "open now, a rerun would close 0 row(s): none")
+        for _ in range(2):
+            _ = self.backfill()
+            pending = change_review.pending(self.listing)
+            self.assertTrue(any(work.id in row.get(change_review.ITEM, "") for row in pending), "the later row stays open")
+            self.assertFalse(any(plain in row.get(change_review.ITEM, "") for row in pending))
+        del plain_merge
+
     def test_a_rerun_closes_a_backfill_row_that_a_stop_left_open(self) -> None:
         _, _, plain, plain_merge = self.backfilled_pair()
         # The stop came after the row write and before the close.
         _ = change_review.list_ready_rows(self.repo, self.doc, "main",
                                           selection=change_review.AddBeforePush((plain_merge,)))
         self.assertTrue(any(plain in row.get(change_review.ITEM, "") for row in change_review.pending(self.listing)))
+        from scripts.production import merge_records
+
+        rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
+        self.assertTrue(rehearsal[-1].startswith("open now, a rerun would close 1 row(s): "), rehearsal)
         lines = self.backfill()
         self.assertTrue(lines[-1].startswith("closed 1 row(s)"), lines)
         self.assertFalse(any(plain in row.get(change_review.ITEM, "") for row in change_review.pending(self.listing)))
