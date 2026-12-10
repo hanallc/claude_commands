@@ -1560,10 +1560,15 @@ class ScheduledWorkersMove:
 type WorkersMoveTarget = next_moves.CodexWorkersTarget | next_moves.ClaudeWorkersTarget | next_moves.WorkersToClaude
 
 
+def _worker_default_profiles() -> tuple[models_registry.RoleProfile, ...]:
+    text = models_registry.registry_text()
+    row = registry_rows.rows(text).get(("roles", "worker"))
+    return models_registry.parse_role_profiles(row.value) if row is not None else ()
+
+
 def _worker_family() -> str:
-    path = models_registry.registry_path()
-    text = models_registry.registry_text(path)
-    return registry_assignments(text).get("worker", "")
+    profiles = _worker_default_profiles()
+    return profiles[0].family if profiles else ""
 
 
 def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
@@ -1578,11 +1583,9 @@ def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept |
 
 
 def _worker_default_kept(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
-    text = models_registry.registry_text()
-    if (row := registry_rows.rows(text).get(("roles", "worker"))) is not None:
-        profiles = models_registry.parse_role_profiles(row.value)
-        if all(profile.family != family for profile in profiles):
-            return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for direct.impl")
+    profiles = _worker_default_profiles()
+    if profiles and all(profile.family != family for profile in profiles):
+        return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for direct.impl")
     return None
 
 

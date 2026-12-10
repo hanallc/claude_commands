@@ -895,7 +895,7 @@ def reviewer_environment(group: accounts.ClaudeGroup = "units") -> tuple[dict[st
 def reviewer_assignment(runner: ProcessRunner, environment: dict[str, str],
                         timeout: float) -> tuple[str, str]:
     try:
-        result = runner(["bash", "-c", 'source "$1" && agents_resolve_print message_review.reviewer', "review-model",
+        result = runner(["bash", "-c", 'source "$1" && _agents_resolve_print_in_family production.director claude', "review-model",
                          str(Path(__file__).resolve().parents[1] / "agents/models_config.sh")],
                         timeout=timeout, env=environment)
         fields = dict(item.split("=", 1) for item in result.stdout.split() if "=" in item)

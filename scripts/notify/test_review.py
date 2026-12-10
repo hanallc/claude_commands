@@ -141,7 +141,7 @@ class FakeReviewer:
                                                "Loaded push rules" if self.guide_ok else "", "")
         if argv[0] == "bash":
             return subprocess.CompletedProcess(argv, 0 if self.assignment_ok else 1,
-                                               "task=message_review.reviewer agent=sonnet effort=high", "")
+                                               "task=production.director family=claude agent=sonnet effort=high", "")
         if Path(argv[0]).name != "claude":
             raise AssertionError(f"unexpected process: {argv}")
         if self.failure == "timeout":
@@ -3030,8 +3030,17 @@ class LocalReviewTests(unittest.TestCase):
             self.assertIn(f"Code-counted length failures: {expected}", command[-1])
             self.assertNotIn("\nno action\n", command[-1])
 
+    def test_reviewer_assignment_uses_the_approved_claude_unit_profile(self) -> None:
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {
+            "roles": {"unit": "codex:sol:high, claude:sonnet:high"},
+        })
+        def run_lookup(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            return REAL_PROCESS_RUN(argv, timeout=timeout, env=env, capture_output=True, text=True, check=False)
+
+        self.assertEqual(review.reviewer_assignment(run_lookup, dict(os.environ), 5), ("sonnet", "high"))
+
     def test_unresolved_registry_uses_opus_medium(self) -> None:
-        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf")
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"roles": {"unit": None}})
         caller = claude_catalog_environment(self.root / "caller-review", {"opus": "claude-opus-caller-fixture"})
         binary = self.root / "bin/claude"
         _ = binary.write_text("#!/bin/sh\nprintf '2.1.319 (Claude Code)\\n'\n")

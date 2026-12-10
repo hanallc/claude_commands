@@ -9389,6 +9389,23 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(len(self.fixture.world.launches), before + 1)
         self.assertEqual(self.agent.submitted, [])
 
+    def test_assign_resumes_an_inheriting_worker_with_the_explicit_model(self) -> None:
+        name = "i1716-fixture-inherited-model"
+        row = self.fixture.worker(name, family="codex")
+        current = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
+        self.fixture.world.add(current, "w1:p1", family="codex", live=False)
+        _ = write_registry(self.fixture.root / "conf/models.conf", {
+            "roles": {"worker.implement": "codex:gpt-fixture:high"},
+            "codex.agents": {"gpt-fixture": "high", "gpt-override": "high"},
+        }, update=True)
+        code, _, errors = self.command("assign", "impl", str(self.prompt), "--session-dir", str(self.run_dir),
+            "--slot", name, "--phase", "8", "--kind", "impl", "--launcher-command", '["assign.sh"]',
+            "--name", name, "--model", "gpt-override")
+        self.assertEqual(code, worker.ExitCode.OK, errors)
+        _, arguments, _ = self.fixture.world.requests[-1]
+        self.assertEqual(arguments[:2], ["resume", str(current.current_session)])
+        self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-override")
+
     def test_assign_binds_and_records_explicit_worker_model_and_effort(self) -> None:
         name = "i1716-00e4a339-6-explicit-model"
         row = self.fixture.worker(name, family="codex")

@@ -618,7 +618,7 @@ _agents_validate_pair() {
 
 _agents_validate_pair_from_table() {
     local context="$1" family="$2" pair="$3"
-    local word model effort allowed_efforts allowed_agents
+    local word model effort
 
     word="${pair%%:*}"
     if [[ "$family" == "claude" ]]; then
@@ -635,6 +635,14 @@ _agents_validate_pair_from_table() {
         fi
     fi
 
+    _agents_validate_model_effort "$context" "$family" "$model" "$effort" || return 1
+    AGENT_MODEL="$model"
+    AGENT_WORD="$word"
+    AGENT_EFFORT="$effort"
+}
+
+_agents_validate_model_effort() {
+    local context="$1" family="$2" model="$3" effort="$4" allowed_efforts allowed_agents
     if ! _models_registry_has_key "$family.agents" "$model"; then
         allowed_agents="$(_agents_section_keys_inline "$family.agents")"
         echo "ERROR: [$context] agent '$model' is not allowed for family '$family'." >&2
@@ -647,10 +655,6 @@ _agents_validate_pair_from_table() {
         echo "       Allowed efforts in $MODELS_REGISTRY_PATH [$family.agents] $model: $allowed_efforts" >&2
         return 1
     fi
-
-    AGENT_MODEL="$model"
-    AGENT_WORD="$word"
-    AGENT_EFFORT="$effort"
 }
 
 agents_resolve() {
@@ -980,7 +984,7 @@ agents_list_function() {
 
 _agents_list_function_from_table() {
     local function="$1" active="" family line subtask pair model effort
-    local row_family row_active tier word_field resolved_model live_families=""
+    local row_family row_active tier word_field resolved_model catalog_model live_families=""
     for family in codex claude; do
         _models_config_has_section "$function.$family" || continue
         while IFS= read -r line; do
@@ -989,18 +993,24 @@ _agents_list_function_from_table() {
             [[ -n "$row_family" ]] || continue
             models_config_trim "${line#*=}" pair
             model="${pair%%:*}"
+            catalog_model="$model"
             word_field=""
             if _models_registry_has_key "$family.families" "$model"; then
                 word_field=" word=$model"
                 if resolved_model="$(_agents_model_slug "$family" "$model" 2>&1)"; then
                     model="$resolved_model"
+                    [[ "$family" != codex ]] || catalog_model="$resolved_model"
                 else
                     model="$model (unresolved: $resolved_model)"
+                    catalog_model=""
                 fi
             fi
             effort=""
             [[ "$pair" == *:* ]] && effort="${pair#*:}"
             if [[ "$row_family" == "$family" ]]; then
+                if [[ "$function" != cli && -n "$catalog_model" ]]; then
+                    _agents_validate_model_effort "$function.$subtask" "$family" "$catalog_model" "$effort" || return 1
+                fi
                 row_active="yes"
                 live_families="$live_families $family"
             else

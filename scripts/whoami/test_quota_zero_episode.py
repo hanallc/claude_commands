@@ -404,6 +404,14 @@ class ManualQuotaRecoveryTests(support.CodexZeroEpisodeFixture):
 class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
     now: datetime
 
+    def test_worker_move_ignores_a_malformed_producer_profile(self) -> None:
+        _ = write_registry(conf.path("models"), {"roles": {"producer": "invalid"}}, update=True)
+
+        quota_alert.move_workers_now("codex2", "Fixture worker move.")
+
+        self.swap.assert_called_once()
+        self.assertEqual(self.swap.call_args.args, ("workers", "codex2"))
+
     def test_test_role_skips_a_queued_claude_move_with_a_shared_registry(self) -> None:
         entry = next_moves.add_next_move("workers", 1, "claude")
         role = support.manual_role_name("unit")

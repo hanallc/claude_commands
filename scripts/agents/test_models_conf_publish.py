@@ -251,6 +251,46 @@ class CliPublicationTests(RegistryFixture):
         self.assertEqual(self.committed("config/cli.conf"), original)
         self.assertNotIn("[cli.options]", self.committed("config/models.conf"))
 
+    def test_retry_after_a_refused_cli_tier_save_keeps_the_published_registry_rows(self) -> None:
+        original = self.cli.read_text()
+        blocked_cli = self.cli.with_suffix(".blocked")
+        binary = self.root / "git"
+        _ = binary.write_text("""#!/bin/bash
+set -eu
+"$TEST_REAL_GIT" "$@"
+for argument do
+    if [[ "$argument" == push && ! -e "$TEST_RACE_MARK" ]]; then
+        mv "$TEST_CLI" "$TEST_BLOCKED_CLI"
+        mkdir "$TEST_CLI"
+        touch "$TEST_RACE_MARK"
+        break
+    fi
+done
+""")
+        binary.chmod(0o755)
+        self.environment.update(TEST_REAL_GIT=GIT, TEST_CLI=str(self.cli), TEST_BLOCKED_CLI=str(blocked_cli),
+                                TEST_RACE_MARK=str(self.root / "race"), PATH=str(self.root) + os.pathsep + self.environment["PATH"])
+
+        first = self.default_models("fast")
+        self.assertNotEqual(first.returncode, 0, first.stdout)
+        self.assertIn("Saved models.conf rows:", first.stderr)
+        self.assertIn("[service_tiers] worker", first.stderr)
+        self.cli.rmdir()
+        _ = blocked_cli.rename(self.cli)
+        self.assertEqual(self.committed("config/cli.conf"), original)
+        self.assertEqual(registry_rows.parse_registry(self.committed("config/models.conf"))["service_tiers"]["worker"], "fast")
+        registry_commit = self.command(GIT, "log", "-1", "--format=%H", "origin/main", "--", "config/models.conf")
+        self.assert_ok(registry_commit)
+        self.assertTrue(registry_commit.stdout.strip())
+
+        self.assert_ok(self.default_models("fast"))
+        cli = self.committed("config/cli.conf")
+        self.assertIn("merge_branch.codex.service_tier=fast", cli)
+        self.assertIn("interactive.codex.service_tier=fast", cli)
+        after_retry = self.command(GIT, "log", "-1", "--format=%H", "origin/main", "--", "config/models.conf")
+        self.assert_ok(after_retry)
+        self.assertEqual(after_retry.stdout, registry_commit.stdout)
+
     def approved_defaults(self) -> models_registry.ConfigurationPair:
         return models_registry.ConfigurationPair(self.registry.read_text(), self.cli.read_text())
 

@@ -448,7 +448,7 @@ The command prints `100 percent` only after the default save and all required pa
 - An empty effort omits the effort flag. A trailing colon with no effort is invalid.
 - Catalog entries with no effort values admit only a bare model name.
 - A family switch validates every target row before publication. A single-family function stays pinned.
-- A row edit changes the model and effort without changing the active family.
+- A row edit makes the selected model's family active and keeps the other family entry.
 - A service-tier edit changes no family or model. An absent tier inherits the Codex config.
 - Editor validation and transformation use one exact base. Locked replay preserves concurrent unrelated edits.
 - Shell output uses safe quoting. Dotted keys use literal comparisons.

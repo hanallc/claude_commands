@@ -47,6 +47,18 @@ assert_fails() {
     fi
 }
 
+test_status_rejects_invalid_role_effort() (
+    CONF_DIR="$TEST_DIR/invalid-status-effort"
+    write_test_registry "$CONF_DIR/models.conf" --replace-section roles roles/worker=claude:opus:bad
+    local output
+    if output="$(bash "$SCRIPT_DIR/default_models.sh" direct 2>&1)"; then
+        fail "direct status accepted an invalid worker effort"
+    fi
+    [[ "$output" == *"effort 'bad' is not allowed for agent 'opus'"* ]] \
+        || fail "direct status gave the wrong effort error: $output"
+)
+test_status_rejects_invalid_role_effort
+
 # Compare every semantic row so edits outside the requested target fail.
 assert_registry_matches() {
     diff -u <(registry_records < "$1") <(models_registry_text | registry_records)
