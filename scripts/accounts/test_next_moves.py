@@ -206,7 +206,7 @@ class NextMovesTests(unittest.TestCase):
             self.assertEqual(next_moves.read_profile_next_moves(), ())
             self.assertEqual(next_moves.read_next_moves(), (account,))
 
-    def test_invalid_profile_row_stays_in_the_log_without_blocking_other_moves(self) -> None:
+    def test_invalid_profile_row_reports_once_and_can_be_removed(self) -> None:
         account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
         profile = self.profile_entry(next_moves.TargetReset(NOW))
         invalid = next_moves.encode_profile_next_move(replace(profile, id="invalid-profile"))
@@ -217,12 +217,20 @@ class NextMovesTests(unittest.TestCase):
         _ = path.write_text(json.dumps([invalid, *known, next_moves.encode_profile_next_move(profile)]))
         with redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(next_moves.read_next_moves(), (account,))
-        self.assertIn("skipped entries for unknown groups 'profile-moves'", errors.getvalue())
+            self.assertEqual(next_moves.read_next_moves(), (account,))
+        self.assertEqual(errors.getvalue().splitlines(), [
+            "next: set aside profile row 1. Remove it with next remove profile-moves 1.",
+        ])
         self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
         with next_moves.next_moves_lock():
-            next_moves.write_next_moves(())
-        self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+            next_moves.write_next_moves((account,))
         self.assertIn(invalid, cast(list[dict[str, object]], json.loads(path.read_text())))
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(accounts.main(["next", "remove", "profile-moves", "1"]), 0)
+        self.assertEqual(output.getvalue().strip(), "removed profile-moves 1")
+        self.assertEqual(next_moves.read_next_moves(), (account,))
+        self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
+        self.assertNotIn(invalid, cast(list[dict[str, object]], json.loads(path.read_text())))
 
     def test_duplicate_profile_rows_do_not_block_account_or_profile_moves(self) -> None:
         account = next_moves.ClaudeGroupMove("account", "units", 0, 0, "claude2", NOW)
@@ -234,12 +242,12 @@ class NextMovesTests(unittest.TestCase):
         path = next_moves.next_moves_file()
         path.parent.mkdir(parents=True)
 
-        for rows in ([collision, account_row], [account_row, collision]):
+        for index, rows in enumerate(([collision, account_row], [account_row, collision])):
             with self.subTest(first=rows[0]["kind"] if "kind" in rows[0] else "account"):
                 _ = path.write_text(json.dumps([*rows, current, duplicate]))
                 with redirect_stderr(io.StringIO()) as errors:
                     self.assertEqual(next_moves.read_next_moves(), (account,))
-                self.assertIn("skipped entries for unknown groups 'profile-moves'", errors.getvalue())
+                self.assertEqual(len(errors.getvalue().splitlines()), 2 if index == 0 else 0)
                 self.assertEqual(next_moves.read_profile_next_moves(), (profile,))
                 with next_moves.next_moves_lock():
                     next_moves.write_next_moves(())

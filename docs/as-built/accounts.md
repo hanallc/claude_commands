@@ -1403,7 +1403,10 @@ An account note read error leaves the move pending for retry.
 A lasting destination error, such as a removed account note, ends the move before it starts.
 **Queued profile moves** shows the pending reason or final refusal. **Cancel move** is available before the controller accepts the request.
 The queue runs and cancels each scope separately when profile requests share an ID.
-The queue log preserves invalid rows and repeated rows for the same ID and scope.
+The queue sets aside invalid profile rows and repeated profile rows with the same ID and scope.
+Each machine reports a set-aside row once.
+Use `accounts.py next remove profile-moves <position>` to remove a set-aside row.
+The position counts only set-aside profile rows in the order in the queue.
 An account move retains its ID if a profile move uses the same ID.
 
 ## Token end dates
