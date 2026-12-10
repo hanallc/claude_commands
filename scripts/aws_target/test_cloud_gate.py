@@ -476,7 +476,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         state = self.book.read_snapshot()
         booking, = state.gate_reservations
         settled, = state.gpu_closure_copies
-        self.assertIsInstance(booking.state, ledger.GateLaunchPending)
+        self.assertEqual(booking.state, ledger.GateAbsent(expires))
         self.assertEqual(settled.state, ledger.GpuClosureCopyCompleted(expires))
 
     def test_confirmed_scaler_decline_closes_the_booking_without_a_terminal_report(self) -> None:
@@ -1118,7 +1118,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         read_startup.assert_not_called()
         self.assertEqual(self.now, started + 1201)
         self.assertEqual(self.fake.launches, [])
-        self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
+        self.assertEqual(self.book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent(int(self.now)))
 
     def test_refusal_wait_leaves_no_time_for_another_launch(self) -> None:
         self.record_gate_startup()
@@ -4913,6 +4913,18 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.fake.state = 'terminated'
         self.assertEqual(self.execute(), {'status': 'machine-lost', 'reason': 'The instance stopped without a final result'})
         self.assertTrue(self.fake.terminated)
+
+    def test_confirmed_termination_keeps_machine_loss_when_settlement_is_pending(self) -> None:
+        self.fake.has_result = False
+        self.fake.state = 'terminated'
+        with mock.patch.object(cloud_gate.GateWorker, 'settle_gate', return_value=False) as settle:
+            outcome = self.execute()
+
+        self.assertEqual(outcome, {'status': 'machine-lost', 'reason': 'The instance stopped without a final result'})
+        self.assertTrue(self.fake.terminated)
+        settle.assert_called_once()
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(booking.cleanup, ledger.GateCleanupPending)
 
     def test_a_silent_box_ends_as_unreachable_and_frees_its_place(self) -> None:
         _ = write_config_fixture(self.root / 'build_targets.conf', f'{target_config.UNREACHABLE_WAIT_KEY}=30\n')
