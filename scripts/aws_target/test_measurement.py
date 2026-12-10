@@ -414,8 +414,7 @@ class MeasurementTests(MeasurementFixture):
         self.seed_cost()
         self.seed_previous_day(hours=0)
         fetch = self.charge_fetch(Decimal("1.25"))
-        with mock.patch.object(ledger.CostLedger, "_save", side_effect=OSError("ledger write failed")), \
-             self.assertRaises(OSError):
+        with fail_reconciliation_write(self.book(), "ledger write failed"), self.assertRaises(OSError):
             _ = measurement.read_charges(self.settings, self.state, NOW, fetch)
         result = measurement.read_charges(self.settings, self.state, NOW + 1, fetch)
         self.assertIsInstance(result, measurement.ChargeRead)
