@@ -1257,6 +1257,8 @@ Git, executable stand-ins, and selected unit and child-handoff cases retain real
 ### Land line
 
 The showrunner records the producer's go for the exact commit with `add --approved-by` or `approve --by`.
+`add` and `migrate` refuse an invalid review trial line before they save the request.
+`claim-group` returns an eligible saved request with an invalid review trial line. It prints the `send` notice to stderr and continues with the other requests.
 `list` shows why a row cannot enter a group.
 It shows `waits for approve` when the row needs approval.
 It adds `by <producer>` when it can find the linked List item's producer.

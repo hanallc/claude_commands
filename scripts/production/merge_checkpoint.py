@@ -5186,7 +5186,8 @@ def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None
                                            requested=batch.requests.keys())
         except land_queue.Refusal as error:
             raise Refusal(str(error)) from error
-        assert claim is not None
+        if claim is None:
+            return 1
         group = merge_group_record.load(claim.group_id)
     elif group_id is None:
         group = land_queue.reconcile_group(group.group_id)

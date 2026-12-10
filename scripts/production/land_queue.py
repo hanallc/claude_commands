@@ -94,6 +94,7 @@ class BatchEntry(NamedTuple):
     row: BatchCommit
     invocation: str
     item: str
+    review_trial_refusal: str = ""
 
 
 @dataclass(frozen=True)
@@ -389,7 +390,20 @@ def _invocation_entry(invocation: str, *, bump: bool) -> BatchEntry:
     if values["bump"] and not bump:
         raise Refusal("Set --bump on the queue row for a bump invocation.")
     item = values["list_item"]
-    return BatchEntry(BatchCommit(unit, phase, commit), shlex.join(words), item if isinstance(item, str) else "")
+    refusal = ""
+    if isinstance(trial := values["review_trial"], str):
+        try:
+            _ = merge_checkpoint.review_numbers(trial)
+        except CheckpointRefusal as error:
+            refusal = str(error)
+    return BatchEntry(BatchCommit(unit, phase, commit), shlex.join(words), item if isinstance(item, str) else "", refusal)
+
+
+def _new_invocation_entry(invocation: str, *, bump: bool) -> BatchEntry:
+    entry = _invocation_entry(invocation, bump=bump)
+    if entry.review_trial_refusal:
+        raise Refusal(entry.review_trial_refusal)
+    return entry
 
 
 def _request_entry(row: LineItem) -> BatchEntry | None:
@@ -424,7 +438,7 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
     commits = [] if commits is None else commits
     request = None
     if invocation:
-        entry = _invocation_entry(invocation, bump=bump)
+        entry = _new_invocation_entry(invocation, bump=bump)
         request = entry.row
         if not all(value.strip() for value in (destination, branch, policy)) or batch:
             raise Refusal("Give destination, branch, and policy with an invocation. Use one checkpoint per row.")
@@ -595,13 +609,13 @@ def migrate(label: str, *, destination: str, branch: str, policy: str, invocatio
                 if production.merge_branch != branch:
                     raise Refusal(f"The destination branch is {production.merge_branch}.")
                 checkout = production.checkout
-            entries = tuple(_invocation_entry(
+            entries = tuple(_new_invocation_entry(
                 _expand_checkpoint(entry, checkout) if checkout is not None and len(entry.row.commit) < 40
                 else entry.invocation.strip(), bump=False) for entry in batch)
         else:
             if not invocation or len(set(row["commits"])) != 1:
                 raise Refusal("Supply --invocation for a legacy row with one commit.")
-            entries = (_invocation_entry(invocation, bump=False),)
+            entries = (_new_invocation_entry(invocation, bump=False),)
         commits = {entry.row.commit for entry in entries}
         if len(commits) != len(entries):
             raise Refusal("The old batch must contain one invocation per commit.")
@@ -775,19 +789,29 @@ def _claim_request(row: LineItem) -> BatchEntry | None:
     return None
 
 
-def _checked_claim_request(row: LineItem) -> BatchEntry | str:
+def _claim_problem(row: LineItem, entry: BatchEntry | None) -> str:
     from scripts.production.merge_checkpoint import validate_queued_checkpoint
 
-    entry = _claim_request(row)
     if entry is None:
         return "invalid checkpoint request or missing destination, branch, or policy"
+    if entry.review_trial_refusal:
+        return entry.review_trial_refusal
     if not row.get("bump"):
         destination, branch, _ = _target(row)
         try:
             validate_queued_checkpoint(entry.row.unit, destination, branch)
         except (CheckpointRefusal, OSError, ValueError, staff.StaffRefused) as error:
             return f"{entry.row.unit}: {error}"
-    return entry
+    return ""
+
+
+def _return_bad_review_trial(items: list[LineItem], row: LineItem, entry: BatchEntry) -> None:
+    unit, phase, commit = entry.row
+    reason = entry.review_trial_refusal
+    land_runs.record_result(commit=commit, production=_target(row)[0], unit=unit, phase=phase,
+                            landed=False, step="input", state="returned", detail=reason)
+    _remove_request(items, row, "withdraw")
+    print(f"send {unit}: phase {phase} ({commit[:12]}): {reason}", file=sys.stderr, flush=True)
 
 
 def _claim_file(destination: str, branch: str, lines: str) -> Path:
@@ -817,16 +841,27 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
     with _reconciled() as (items, groups):
         _release_item_holds(items, groups, retry_filing=retry_filing)
         pending = _pending_bump()
+        eligible: list[tuple[LineItem, BatchEntry]] = []
+        returned: set[BatchCommit] = set()
         with _check_holds(items, retry_filing) as held:
-            eligible = [(row, entry) for row in items if _approved(row) and not held(row)
-                        and not row.get("bump", False) and isinstance(entry := _checked_claim_request(row), BatchEntry)
-                        and not _bump_owns(pending, *_target(row)[:2], entry.row)]
+            for row in tuple(items):
+                if not _approved(row) or held(row) or row.get("bump", False):
+                    continue
+                entry = _claim_request(row)
+                if entry is None or _bump_owns(pending, *_target(row)[:2], entry.row):
+                    continue
+                if entry.review_trial_refusal:
+                    _return_bad_review_trial(items, row, entry)
+                    if destination == _target(row)[:2]:
+                        returned.add(entry.row)
+                elif not _claim_problem(row, entry):
+                    eligible.append((row, entry))
         target = _target(eligible[0][0]) if eligible else ("", "", "")
         rows = [(row, entry) for row, entry in eligible if _target(row) == target]
         selected: set[BatchCommit] = {entry.row for _, entry in rows} if destination == target[:2] else set()
-        if missing := [request.commit for request in requested if request not in selected]:
+        if missing := [request.commit for request in requested if request not in selected and request not in returned]:
             raise Refusal(f"Unapproved checkpoints or checkpoints outside the next group: {', '.join(missing)}.")
-        if not rows:
+        if not rows or (requested and destination != target[:2]):
             return None
         if recovery := _recoverable_group(groups):
             raise Refusal(f"Run group {recovery.group_id} before claiming another group.")
@@ -1297,7 +1332,7 @@ def listing() -> str:
                 reason = f"claimed by group {group_id}"
             elif not item.get("invocation"):
                 reason = "old row: no invocation, run migrate"
-            elif isinstance(problem := _checked_claim_request(item), str):
+            elif problem := _claim_problem(item, _claim_request(item)):
                 reason = problem
             elif blockers := held(item):
                 names = ["a failure receipt" if hold.startswith(_FILING_FAILED) else hold for hold in blockers]

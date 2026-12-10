@@ -30,6 +30,11 @@ from scripts.production.staff_test_support import isolated_staff_file
 from zoneinfo import ZoneInfo
 
 
+BAD_TRIAL = "review trial: none (docs only, director-written)"
+TRIAL_REFUSAL = ("--review-trial must read: review trial: ux <N> findings, code <N> findings, "
+                 "review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>")
+
+
 class _ClaimInterrupted(BaseException):
     """Stop the claim without running error recovery."""
 
@@ -406,16 +411,17 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(land_queue.places(), {})
 
     @staticmethod
-    def _invocation(label: str, commit: str, item: str, *, bump: bool = False) -> str:
+    def _invocation(label: str, commit: str, item: str, *, bump: bool = False, review_trial: str = TRIAL) -> str:
         words = (*label.split(), commit, "--list-item", item, "--started", STARTED,
-                 "--review-trial", TRIAL, "--delivers", "Queue fixture change")
+                 "--review-trial", review_trial, "--delivers", "Queue fixture change")
         return shlex.join((*words, "--bump") if bump else words)
 
     @staticmethod
     def _row_args(label: str, commit: str, *, item: str = "L1", destination: str = "example",
-                  branch: str = "production", policy: str = "full", bump: bool = False) -> tuple[str, ...]:
+                  branch: str = "production", policy: str = "full", bump: bool = False,
+                  review_trial: str = TRIAL) -> tuple[str, ...]:
         fields = (label, "--commit", commit, "--item", item,
-                  "--invocation", LandQueueTests._invocation(label, commit, item, bump=bump),
+                  "--invocation", LandQueueTests._invocation(label, commit, item, bump=bump, review_trial=review_trial),
                   "--destination", destination, "--branch", branch, "--policy", policy)
         return (*fields, "--bump") if bump else fields
 
@@ -451,6 +457,34 @@ class LandQueueTests(unittest.TestCase):
                                       completion_receipt="merged")
         _ = group.close()
         land_queue.release_group(group_id)
+
+    def test_add_refuses_a_bad_review_trial_before_writing(self) -> None:
+        args = self._row_args("alpha l1", "a" * 40, review_trial=BAD_TRIAL)
+        self.assertEqual(self.run_line("add", *args), (1, "", f"land_queue: {TRIAL_REFUSAL}\n"))
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_add_accepts_a_valid_review_trial(self) -> None:
+        label, commit = "alpha l1", "a" * 40
+        self.assertEqual(self.run_line("add", *self._row_args(label, commit)), (0, "", ""))
+        self.assertEqual(self._rows()[label].get("invocation"), self._invocation(label, commit, "L1"))
+
+    def test_claim_group_returns_only_the_saved_row_with_a_bad_review_trial(self) -> None:
+        broken, valid = ("alpha l1", "a" * 40), ("beta l1", "b" * 40)
+        self._add_approved(*broken)
+        self._add_approved(*valid)
+        with land_queue.edited() as rows:
+            rows[0]["invocation"] = self._invocation(*broken, "L1", review_trial=BAD_TRIAL)
+
+        status, output, error = self.run_line("claim-group")
+
+        group, = self._live_groups()
+        self.assertEqual((status, output), (0, group.group_id + "\n"))
+        self.assertEqual(error, f"send alpha: phase l1 ({broken[1][:12]}): {TRIAL_REFUSAL}\n")
+        self.assertEqual(self._claimed_labels(group.group_id), [valid[0]])
+        self.assertEqual(list(self._rows()), [valid[0]])
+        receipt = land_runs.last_results()[broken[1]]
+        self.assertEqual((receipt["step"], receipt["state"], receipt["detail"]), ("input", "returned", TRIAL_REFUSAL))
+        self.assertEqual(self.run_line("claim-group"), (0, "", ""))
 
     def test_group_claims_five_compatible_rows_in_line_order(self) -> None:
         self._private_list()

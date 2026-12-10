@@ -2469,6 +2469,26 @@ class MergeGroupBatchTests(GroupBatchFixture):
                          [(alpha.commit, alpha.item), (beta.commit, beta.item)])
         self.assert_group_entries(alpha, beta)
 
+    def test_direct_batch_lands_the_other_rows_after_returning_a_bad_review_trial(self) -> None:
+        alpha, beta, delta = self.row("alpha", 1), self.row("beta", 2), self.row("delta", 3)
+        self.queue_rows(alpha, beta, delta)
+        bad_trial = "review trial: none (docs only, director-written)"
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}), land_queue.edited() as rows:
+            saved_beta = rows[1]
+            self.assertEqual(saved_beta["commits"], [beta.commit])
+            invocation = saved_beta.get("invocation", "")
+            saved_beta["invocation"] = invocation.replace(shlex.quote(TRIAL), shlex.quote(bad_trial))
+
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, beta, delta, approve=False)
+
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertIn(f"send beta: phase 2 ({beta.commit[:12]}): --review-trial must read:", result.stderr)
+        tested, = self.gates
+        self.assertEqual(tested.present, frozenset({"alpha", "delta"}))
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, delta=merge_bisect.Outcome.MERGED)
+        self.assert_group_entries(alpha, delta)
+
     def test_direct_batch_claim_skips_invalid_invocations_and_lists_the_reasons(self) -> None:
         alpha, beta = self.row("alpha", 1), self.row("beta", 2)
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
