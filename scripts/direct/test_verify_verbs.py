@@ -60,7 +60,7 @@ class VerifyVerbTests(VerifyLintCacheFixture):
         self.assertEqual([line.split()[0] for line in flags.splitlines()], [
             "--test", "--name", "--check", "--saved", "--tree",
             "--filter", "--gpu-tests", "--run-ignored", "--features", "--no-cache", "--attached",
-            "--target", "--macos", "--this-host", "--session-dir",
+            "--target", "--item", "--macos", "--this-host", "--session-dir",
         ])
 
     def test_each_command_has_separate_help(self) -> None:

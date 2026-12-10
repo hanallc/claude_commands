@@ -163,7 +163,8 @@ class QueueDiskRecoveryTests(unittest.TestCase):
                 self.assertEqual((assignment.episode, assignment.since), (request.episode, request.since))
                 self.assertEqual(fixture.server.run_places, original_place)
                 self.assertEqual(fixture.server.priority, original_priority)
-                self.assertEqual(fixture.server.placement_requests[request.episode], request)
+                self.assertEqual(fixture.server.placement_requests[request.episode],
+                                 replace(request, identity=replace(request.identity, item=records.MISSING_ITEM)))
                 claim = adopt_assignment(fixture, request, assignment)
                 consume = consume_permission("disk-ready", assignment, claim)
                 authorization, = fixture.connect(consume).replies()

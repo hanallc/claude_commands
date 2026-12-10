@@ -77,6 +77,8 @@ from scripts.lib import conf, process_stat
 from scripts.lib.atomic_file import atomic_sample, write_text_atomic
 
 BUILDS_SESSION = "builds"
+ITEM_ENV = "BUILDLOG_ITEM"
+ITEM_SOURCE_ENV = "BUILDLOG_ITEM_SOURCE"
 LAUNCH_WAIT_LIMIT_REASON = "launch wait limit reached without admission"
 LOADED_ADMISSION_CODE_VERSION = os.environ.get("BUILDLOG_ADMISSION_CODE_VERSION") or admission_code.admission_code_version()
 
@@ -980,6 +982,14 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
         reason = nested_reservation_reason()
         if reason:
             return refuse(reason)
+        try:
+            if isinstance(request, wire.ServiceEstimateRequest):
+                if request.item is None and (item := _request_item()) is not None:
+                    request = replace(request, item=item)
+            elif request.identity.item is None and (item := _request_item()) is not None:
+                request = replace(request, identity=replace(request.identity, item=item))
+        except ValueError as error:
+            return refuse(str(error), checker=True)
     acquisition = _is_placement_control(request) or isinstance(request, (wire.AdmitRequest, wire.ServiceEstimateRequest, wire.LaunchRequest,
         wire.BuildHistoryRequest, wire.PlacementRequest, wire.PrerequisiteReport))
     retry = _ACQUISITION_RETRY.get() if acquisition else None
@@ -1007,6 +1017,9 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
             reply = _run_admission(request, on_wait, refresh, attempt, retry, resolved, refuse)
         else:
             reply = _control_reply(request, retry, resolved, refuse)
+        if (isinstance(request, wire.PlacementRequest) and isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted))
+                and reply.item is None and request.identity.item is not None):
+            reply = replace(reply, item=request.identity.item)
         if not report_refusal and not isinstance(reply, wire.Refused) and isinstance(resolved, records.MemoryConfig):
             records.warn_configuration_diagnostics(resolved.diagnostics)
         return reply
@@ -1712,6 +1725,21 @@ def reload_service(session: str, words: str) -> wire.Ok | wire.Refused:
                                               lambda waiting: None, report_refusal=False))
 
 
+def _view_after_reload() -> records.QueueRead | wire.CloudQueueRead:
+    """Read the queue from the new service, which answers only when it is ready."""
+    from scripts.build_queue import admission_protocol as wire, admission_records as records
+
+    configuration = records.read_memory_config()
+    deadline = CLOCK.monotonic() + configuration.unreachable_limit_seconds
+    while True:
+        try:
+            return view()
+        except wire.AdmissionUnavailable:
+            if CLOCK.monotonic() >= deadline:
+                raise
+            CLOCK.sleep(configuration.query_timeout_seconds)
+
+
 def _print_reload(words: str | wire.WordsNotGiven) -> int:
     """Reload the service, then show the reload time and the queue counts before and after it."""
     from scripts.build_queue import admission_records as records
@@ -1731,7 +1759,7 @@ def _print_reload(words: str | wire.WordsNotGiven) -> int:
         print(f"Refused: {answer.reason}.", file=sys.stderr)
         return 2
     # The old process answers nothing after it accepts the reload, so this answer comes from the new code.
-    after = view().view
+    after = _view_after_reload().view
     seconds = CLOCK.monotonic() - started
     zone = user_zone.user_zone()
     revision = subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short=10", "HEAD"],
@@ -2257,13 +2285,31 @@ def end_step_plan(run: wire.RunIdentity) -> None:
         pass
 
 
+def _request_item(item: records.ItemRecord | str | None = None) -> records.ItemRecord | None:
+    if item is None:
+        item = os.environ.get(ITEM_ENV)
+        if not item:
+            return None
+        source = os.environ.get(ITEM_SOURCE_ENV, "SUBMITTED")
+    elif isinstance(item, str):
+        source = "SUBMITTED"
+    else:
+        if item.source == "MISSING":
+            raise ValueError("Use --item L<number> to name the List item.")
+        return item
+    from scripts.build_queue.admission_records import ItemRecord
+
+    return ItemRecord.from_source(item, source)
+
+
 def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sidecar: str,
                  episode: str, profile: records.InferFromArgv | wire.Profile | InferProfileAtUse = INFER_PROFILE_AT_USE,
-                 *, run: wire.RunIdentity | wire.NoRun = wire.NO_RUN
+                 *, run: wire.RunIdentity | wire.NoRun = wire.NO_RUN, item: records.ItemRecord | str | None = None
                  ) -> wire.AdmitRequest:
     from scripts.build_queue import step_estimator, admission_records as records
     from scripts.buildlog import store
 
+    recorded_item = _request_item(item)
     if isinstance(run, wire.NoRun):
         run = parse_run_identity(os.environ.get("BUILDLOG_RUN", ""))
     plan = caller_step_plan()
@@ -2282,7 +2328,8 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
     call = os.environ.get("BUILDLOG_CALL_ID", "")
     caller = records.request_owner(estimate.profile.worktree or os.getcwd())
     refuse_unowned(caller)
-    identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller), verify=verify_call())
+    identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller),
+                       verify=verify_call(), item=recorded_item)
     if isinstance(estimate.profile, records.ProgramProfile):
         identity = replace(identity, folder=estimate.profile.worktree)
     return wire.AdmitRequest(episode, owner, tuple(argv), cwd, since, sidecar,
@@ -2411,6 +2458,7 @@ class ClientArguments(argparse.Namespace):
     gpu_test_targets: str = ""
     region: str = ""
     run: str = ""
+    item: str | None = None
     parent_episode: str = ""
     call_started: float = 0.0
     assignment_file: Path = Path()
@@ -2420,7 +2468,6 @@ class ClientArguments(argparse.Namespace):
     local_only: bool = False
     local_reason: str = ""
     mac_only: bool = False
-    mac_queue: bool = False
     needs: list[target_config.StepFact] = []
     pinned_refusals: bool = False
     once: bool = False
@@ -2523,7 +2570,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                 already_queued = already_queued or assigned.assignment.episode == episode
         def refresh_local() -> wire.AdmitRequest:
             return step_request(step_argv, os.getcwd(), wire.Owner(args.pid, start), args.since,
-                                args.sidecar, episode, run=parse_run_identity(args.run))
+                                args.sidecar, episode, run=parse_run_identity(args.run), item=args.item)
 
         cargo_folder: placement.CargoFolder | placement.NoCargoFolder = placement.NoCargoFolder()
         if args.cargo_folder is not None:
@@ -2544,8 +2591,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         if registry is not None and target_config.StepFact.GPU in needs and not gpu_test_targets:
             gpu_test_targets = target_config.gpu_targets(registry)
         # A Mac-only step is pinned to the configured macOS target, so the routing rule lets a build leave natedev.
-        selection = (step_selection.Pinned(target_config.MAC_TARGET) if args.mac_queue else
-                     step_selection.Pinned(args.target) if args.target else
+        selection = (step_selection.Pinned(args.target) if args.target else
                      step_selection.Pinned(target_config.macos_target(registry)) if registry is not None and mac_only
                      else step_selection.ROUTED)
         routing = (target_config.LocalRequired(local_reason) if local_reason else
@@ -2575,7 +2621,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                         token_prerequisite(args.token) if args.token in TOKEN_REQUIRED_CHOICES else
                         placement.TokenHeld() if args.token == "held" else placement.TokenNotRequired())
         asked_route = target_config.step_route(local=args.local_only, mac_only=mac_only, target=args.target,
-            writes_tree=args.writes_tree, local_reason=local_reason, mac_queue=args.mac_queue)
+            writes_tree=args.writes_tree, local_reason=local_reason)
         request = wire.PlacementRequest(episode, owner, args.since, local.profile, constraints,
             identity=identity, run=local.run, plan=local.plan if not args.parent_episode else records.NoStepPlan(),
             local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
@@ -2712,6 +2758,7 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("episode", "repo-root", "package", "kind", "source-key", "target", "session-id", "run", "sidecar", "parent-episode"):
         _ = placement_parser.add_argument("--" + name, default="")
     _ = placement_parser.add_argument("--region", default="")
+    _ = placement_parser.add_argument("--item", metavar="LNNNN")
     _ = placement_parser.add_argument("--gpu-test-targets", default="")
     _ = placement_parser.add_argument("--cargo-folder", type=Path)
     _ = placement_parser.add_argument("--pid", type=int, default=os.getppid())
@@ -2730,7 +2777,6 @@ def main(argv: list[str] | None = None) -> int:
     _ = placement_parser.add_argument("--needs", action="append", type=target_config.StepFact,
                                       choices=tuple(target_config.StepFact), default=[])
     # mac_queue_run.py: the Mac queue route, pinned to the Mac target (List 845).
-    _ = placement_parser.add_argument("--mac-queue", action="store_true")
     _ = placement_parser.add_argument("--once", action="store_true")
     _ = placement_parser.add_argument("--wait-events", action="store_true")
     _ = placement_parser.add_argument("--pinned-refusals", action="store_true")

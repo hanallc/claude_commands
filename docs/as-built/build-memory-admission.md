@@ -1468,9 +1468,9 @@ The config reader resolves the margin once. Each reservation retains its selecte
 `record.read_test_phase` supplies the observed test window and test peak.
 On natedev, the sampler also recognizes nextest test binaries under `build/<crate>/<hash>/out/`.
 It requires `--exact` for this layout so that nextest's test listing does not start the test phase.
-After tests start, need equals `max(test peak so far, test-phase estimate) × stored margin`, rounded up to a whole byte.
-The estimate uses the stored test-phase need by default.
-A matching `test:1` progress window with a current swap-backed reading uses its window peak as the estimate.
+After tests start, need equals `max(test peak so far, stored test-phase need) × stored margin`, rounded up to a whole byte.
+A matching `test:1` progress window with a current swap-backed reading replaces that need with `window peak × stored margin`.
+The test peak so far does not raise it: the window peak covers the tests that remain, the same rule as a check step.
 Without a stored need or observed test window, need remains the full step estimate.
 The existing keep-aside formula remains `max(0, need − swap-backed use)`.
 With no matching window, a 12 GiB step with 3 GiB test use and 3 GiB stored need uses 3.6 GiB at margin 1.2.
@@ -1705,7 +1705,9 @@ On acceptance the service writes the actor, the staff id and the words in the jo
 It answers no other request after that.
 When the `Ok` has left the caller's connection, it saves its state and runs the same `execv` reload.
 The journal line before `execv` names the actor and the words.
-The client then reads the view from the new process and prints three lines:
+The client then reads the view from the new process.
+The new process answers only when it is ready, so the client asks again each `query_timeout_seconds` until `unreachable_limit_seconds` ends.
+It then prints three lines:
 the request time in the user zone with the actor and the words,
 the reload time and the source revision,
 and the waiting and running run counts before and after the reload.
@@ -3681,7 +3683,7 @@ A move gives the moved row a new anchor and keeps its former successor in place.
 Absent and unnamed waits stay in the full order.
 The page omits waits with no name source.
 Placement, memory admission, and continuation claims use the eligible rows in this order.
-The head-stall snapshot uses the order of local waits.
+The head-stall check uses the first waiter that can run on natedev.
 The grant pass shows a newly granted row in Waiting without a move handle.
 The first pass that counts its reservation shows the row in Running and includes the memory charge.
 When run times tie, the earlier step arrival comes first. PID breaks a tie in step arrival.

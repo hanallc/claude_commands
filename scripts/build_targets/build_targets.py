@@ -529,9 +529,15 @@ def current_fixed_eligibility(constraints: placement.PlacementConstraints, route
         fresh = fixed_placement_constraints(repo_root, constraints.package, kind,
             constraints.command, constraints.session, constraints.source_key, routing,
             Pinned(pinned) if pinned else ROUTED, writes_tree=route == WRITES_TREE)
+        # A Hana GPU candidate comes from the caller's command, repository and region at the ask; it keeps that reading.
+        from scripts.aws_target import hana_placement
+        hana_gpu = {target.name for target in read_targets(selected=pinned, purpose=RegistryRead.PLACEMENT)
+                    if not isinstance(target, LocalTarget)
+                    and isinstance(hana_placement.read_execution_transport(target), HanaGpuNextestTransport)}
     except (OSError, conf.Unusable, ConfigError, ValueError):
         return {}
-    return {candidate.destination.target: candidate.eligibility for candidate in fresh.candidates}
+    return {candidate.destination.target: candidate.eligibility for candidate in fresh.candidates
+            if candidate.destination.target not in hana_gpu}
 
 
 def fixed_remote_candidates(

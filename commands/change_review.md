@@ -242,9 +242,8 @@ A hash outside `origin/main` takes the same refusal as `add --merged`.
 
 ## add-changes
 
-The git pre-push hook adds the entries of a main push for the calling showrunner's production.
-The hook knows the caller only from a Claude session found by its process.
-A Codex caller, or a caller that is no showrunner, gets a refusal that names this command:
+Each merge tool adds the entries of its main push.
+This command adds them again by hand, for example after a withdraw with `--off-item`:
 
 ```sh
 … add-changes --repo <checkout> --production <showrunner> --merged <tip>
@@ -254,7 +253,6 @@ It fetches `origin main`, then adds an entry for each recorded merge in `origin/
 A merge with a change for an item stops the push when the production has no change list.
 The refusal names the fix: the `- **Change review:**` line and a root showrunner on staff.
 A repeated call adds nothing.
-Push again after it.
 Each git step of the add stops after `git_step_timeout_seconds` in `config/change_review.conf`.
 The push then stops, and the main push lock is free again.
 

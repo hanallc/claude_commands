@@ -24,7 +24,7 @@ from typing import Literal, cast, override
 from urllib.parse import parse_qs
 
 from scripts.console_text import check as console_text
-from scripts.notify.review import CaptionLayout
+from scripts.notify.review import CaptionLayout, ConsoleDraft
 
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import shown_time
@@ -158,6 +158,36 @@ def waiting_images(request: console.NewsRequest, *, status: change_page.Delivery
     return frozenset(waiting)
 
 
+@dataclass(frozen=True)
+class ImageCaption:
+    title: str
+    look_for: tuple[str, ...]
+
+    @property
+    def text(self) -> str:
+        return "\n".join((self.title, *(f"Look for: {line}" for line in self.look_for)))
+
+
+def _caption_fields(title: str, look_for: tuple[str, ...], limit: int) -> ImageCaption:
+    title = title.strip()
+    if title.splitlines() != [title]:
+        raise ValueError("The image title must be one nonempty line.")
+    if len(title) > limit:
+        raise ValueError(f"--title has {len(title)} characters. The limit is {limit}. Put the details in --look-for lines.")
+    lines = tuple(line.strip() for line in look_for)
+    if any(line.splitlines() != [line] for line in lines):
+        raise ValueError("Each --look-for value must be one nonempty line.")
+    return ImageCaption(title, lines)
+
+
+def _prepare_caption_rewrite(draft: ConsoleDraft, limit: int) -> ConsoleDraft:
+    title, *lines = draft.text.splitlines()
+    if any(not line.startswith("Look for:") for line in lines):
+        raise ValueError("The caption needs a title and Look for lines.")
+    caption = _caption_fields(title, tuple(line.removeprefix("Look for:") for line in lines), limit)
+    return ConsoleDraft(caption.text)
+
+
 def register(image: Path, title: str, owner: staff.StaffId, subject: str,
              *, look_for: tuple[str, ...] = (), before: Path | None = None,
              list_item: str | None = None, two_halves: bool = False,
@@ -166,15 +196,8 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
 
     A sequence names every image in order, and image is its first image.
     """
-    title = title.strip()
-    if title.splitlines() != [title]:
-        raise ValueError("The image title must be one nonempty line.")
     limit = conf.read("review_links").whole("max_chars.image_title")
-    if len(title) > limit:
-        raise ValueError(f"--title has {len(title)} characters. The limit is {limit}. Put the details in --look-for lines.")
-    lines = tuple(line.strip() for line in look_for)
-    if any(line.splitlines() != [line] for line in lines):
-        raise ValueError("Each --look-for value must be one nonempty line.")
+    caption = _caption_fields(title, look_for, limit)
     if staff.snapshot().by_id(owner) is None:
         raise ValueError(f"no staff record for owner {owner}")
     if two_halves and (before is not None or sequence):
@@ -193,16 +216,16 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
         layout = "picture with two halves"
     elif sequence:
         layout = "sequence of images"
-    caption = "\n".join((title, *(f"Look for: {line}" for line in lines)))
     directory = images_root(review_link.review_root().resolve())
     files = (image, *(path for path, _ in sequence), *((before,) if before is not None else ()))
     key = console_text.draft_key("image-caption", str(directory), owner, list_item or "", layout,
                                  *(str(path.resolve()) for path in files))
     console_text.require(names, "list field")
-    console_text.require(caption, "image caption", identity=key, caption_layout=layout)
+    console_text.require(caption.text, "image caption", identity=key, caption_layout=layout,
+                         prepare_rewrite=lambda draft: _prepare_caption_rewrite(draft, limit))
     with record_store.list_destination_lock() if list_item is not None else nullcontext():
         keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
-        record = image_store.register_file(image, directory, title, str(owner), subject, look_for=lines, before=before,
+        record = image_store.register_file(image, directory, caption.title, str(owner), subject, look_for=caption.look_for, before=before,
                                            list_item=list_item, list_keeper=keeper, sequence=sequence)
     console_text.clear_refusal(key)
     return record
@@ -847,7 +870,8 @@ class ImageReplyStore(image_store.ImageQuestionStore):
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
         key = console_text.key_for_identity("reply", f"image/{item}/{question_id}")
         # List 2495: an answer to a question of nate saves at the first call, in its simple form when it fails.
-        answer = replace(answer, text=console_text.settle(answer.text, "reply", key=key).words)
+        answer = replace(answer, text=console_text.settle(
+            answer.text, "reply", key=key, prepare_rewrite=lambda draft: replace(draft, text=draft.text.strip())).words)
         super().set_answer(item, question_id, answer)
         console_text.clear_refusal(key)
 
