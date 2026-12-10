@@ -145,7 +145,7 @@ Other <WorkerRuns/> cancellation rules apply after rollout.
 | Merge, fetch, push, and promotion commands, including compound shells | Merge worker |
 | Long notification loops | Authorized notification worker or the existing group messaging command |
 | `ci_points.py` | CI worker |
-| `mac_run.sh` | Build worker |
+| `mac_run.sh` | Build worker, after a producer gives the Mac permission with `admission_client.py allow-machine` |
 | `validate_and_push.sh` | Merge worker |
 | `production_lifecycle.py promote-main` | Merge worker |
 

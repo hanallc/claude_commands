@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+import os
 from pathlib import Path
 import re
 
@@ -34,8 +35,10 @@ CODEX_PROCESS_PREFIX = "codex"
 DETACHED_RECORD_ENVIRONMENT = "UNIT_DETACHED_RECORD"
 # The nightly timer's service. A session process is never in its cgroup.
 NIGHTLY_SERVICE = f"{NIGHTLY_UNIT}.service"
-# The folder sweep's system service; its Mac command needs macOS by its job (List 2602).
-FOLDER_SWEEP_SERVICE = "build-folder-sweep.service"
+# The full cgroup of the nightly run: a unit of this user's manager, the user the queue runs as (bob 17:00).
+NIGHTLY_CGROUP = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/{NIGHTLY_SERVICE}"
+# The full cgroup of the folder sweep: a system unit; its Mac command needs macOS by its job (List 2602).
+FOLDER_SWEEP_CGROUP = "/system.slice/build-folder-sweep.service"
 
 
 @dataclass(frozen=True)
@@ -50,8 +53,11 @@ class NotProducer:
     """No producer session is proved for the request.
 
     member_id names the caller's staff row when the chain proves one; a producer permission can be held by it (List 2602).
-    mac_job is true when the caller is in the cgroup of a system service with a Mac job: the nightly run or the folder sweep.
-    A caller cannot write its cgroup. The Mac smoke has no such service, so it needs a producer's permission (bob, 16:20).
+    mac_job is true when the caller is in the full cgroup of a service with a Mac job: the nightly run or the folder sweep.
+    The full path is compared, so a unit of the same name in another tree is not a Mac job (bob 17:00).
+    Root sets the system cgroup of the folder sweep. The user can start a unit in its own tree, so the nightly proof
+    holds against our tools' flags, arguments and fields, not against a process that forges its unit on purpose.
+    The Mac smoke has no such service, so it needs a producer's permission (bob, 16:20).
     session_id is the current session of that staff row, read from the staff record and not from the request.
     """
 
@@ -230,13 +236,13 @@ def _detached_role(proc: Path, chain: dict[int, str], owner: MemberReader) -> Ca
     return _role(owner(record["staff_id"]), "a detached run with no staff row")
 
 
-def in_service(pid: int, *, proc: Path, service: str = NIGHTLY_SERVICE) -> bool:
-    """True when the process's cgroup is this systemd service; a look-alike name or a scope below it is not."""
+def in_service(pid: int, *, proc: Path, cgroup: str = NIGHTLY_CGROUP) -> bool:
+    """True when the process's cgroup is exactly this one; another tree, a look-alike name or a scope below it is not."""
     try:
         lines = (proc / str(pid) / "cgroup").read_text().splitlines()
     except (OSError, UnicodeDecodeError):
         return False
-    return any(line.startswith("0::") and line.rpartition("/")[2] == service for line in lines)
+    return f"0::{cgroup}" in lines
 
 
 def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader, owner: MemberReader) -> CallerRole:
@@ -247,7 +253,7 @@ def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader, o
     """
     role, _ = _walk(pid, proc=proc, sessions=sessions, member=member, owner=owner)
     if isinstance(role, NotProducer) and (in_service(pid, proc=proc)
-                                           or in_service(pid, proc=proc, service=FOLDER_SWEEP_SERVICE)):
+                                           or in_service(pid, proc=proc, cgroup=FOLDER_SWEEP_CGROUP)):
         return replace(role, mac_job=True)
     return role
 

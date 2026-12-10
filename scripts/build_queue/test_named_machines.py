@@ -147,9 +147,12 @@ class CallerRoleTests(unittest.TestCase):
                 self.assertEqual(chain.role(TOOL_PID), role)
 
     def test_only_the_nightly_service_cgroup_is_in_the_service(self) -> None:
-        unit = "/user.slice/user-1000.slice/user@1000.service/app.slice"
+        unit = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice"
         cases = {
             "the nightly timer": (f"{unit}/claude-nightly.service", True),
+            "the nightly name in the system tree": ("/system.slice/claude-nightly.service", False),
+            "the nightly name in another user's tree": (
+                f"/user.slice/user-{os.getuid() + 1}.slice/user@{os.getuid() + 1}.service/app.slice/claude-nightly.service", False),
             "a unit session": (f"{unit}/app-agents.slice/run-p1-i2.scope", False),
             "a look-alike service name": (f"{unit}/evil-claude-nightly.service", False),
             "a scope below the nightly service": (f"{unit}/claude-nightly.service/run-p1-i2.scope", False),
@@ -166,12 +169,15 @@ class CallerRoleTests(unittest.TestCase):
             self.assertFalse(named_machines.in_service(TOOL_PID, proc=chain.proc))
 
     def test_only_the_cgroup_of_a_mac_job_service_is_a_mac_job(self) -> None:
-        # A caller can write its command words; it cannot write its cgroup (bob 16:14, E1 blocker 1).
+        # A caller can write its command words; the full cgroup path is the proof (bob 16:14 and 17:00, E1 blocker 1).
         smoke = ("/home/fixture/.claude/scripts/mac_test/mac_queue_run.py", "--kind", "run", "--lifecycle-script",
                  "/home/fixture/.claude/scripts/production/mac_run.sh", "--", "/repo", "abc", "60")
         cases = {
-            "the nightly service": (f"/system.slice/{named_machines.NIGHTLY_SERVICE}", True),
-            "the folder sweep service": (f"/system.slice/{named_machines.FOLDER_SWEEP_SERVICE}", True),
+            "the nightly service": (named_machines.NIGHTLY_CGROUP, True),
+            "the folder sweep service": ("/system.slice/build-folder-sweep.service", True),
+            "the nightly name in the system tree": (f"/system.slice/{named_machines.NIGHTLY_SERVICE}", False),
+            "the folder sweep name in the user tree": (
+                f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/build-folder-sweep.service", False),
             "a session with the Mac smoke words": ("/user.slice/app-agents.slice/session.scope", False),
         }
         for label, (cgroup, job) in cases.items():
@@ -346,15 +352,15 @@ class StepFactProofTests(unittest.TestCase):
     def fixture(self) -> PlacementFixture:
         return self.enterContext(PlacementFixture())
 
-    def unit_step(self, request: wire.PlacementRequest, *, mac_job: bool = False) -> list[str]:
+    def unit_step(self, request: wire.PlacementRequest, *, mac_job: bool = False, session: str = "unit-session") -> list[str]:
         """Send the step from a unit; return the List 2602 refusals."""
         case = ServiceCase(self.fixture)
-        case.role_for(named_machines.NotProducer("the unit verify", mac_job=mac_job))
+        case.role_for(named_machines.NotProducer("the unit verify", mac_job=mac_job, session_id=session))
         return named_refusals(case.replies(request))
 
-    def lint_request(self) -> wire.PlacementRequest:
+    def lint_request(self, command: tuple[str, ...] = ("cargo", "clippy", "--workspace")) -> wire.PlacementRequest:
         request = placement_request(self.fixture)
-        return replace(request, constraints=replace(request.constraints, command_kind="lint"))
+        return replace(request, constraints=replace(request.constraints, command_kind="lint", command=command))
 
     def finish_on_mac(self, request: wire.PlacementRequest, status: int) -> None:
         """Run the step on the Mac through the queue, and report its exit status."""
@@ -390,9 +396,18 @@ class StepFactProofTests(unittest.TestCase):
         holders = self.fixture.root / "holders"
         holders.mkdir(parents=True, exist_ok=True)
         _ = (holders / "other").write_text("test hold\n")
+        # The peer of the request is this process; the hold proof reads its start time.
+        write_process(self.fixture.proc.path, os.getpid(), parent=1, name="python3")
         self.assertEqual(self.unit_step(request), [])
         self.assertEqual(self.unit_step(replace(placement_request(self.fixture), route=target_config.MAC_ONLY)),
                          [MAC_FACT_REFUSAL], "a hold proves macos only for a lint step")
+        # The command words decide a lint step; the kind is the caller's claim (bob 17:00, E1 blocker 2).
+        self.assertEqual(self.unit_step(replace(self.lint_request(("cargo", "build")), route=target_config.MAC_ONLY)),
+                         [MAC_FACT_REFUSAL], "kind lint with another command")
+        self.assertEqual(self.unit_step(request, session=""), [MAC_FACT_REFUSAL], "a caller with no staff session")
+        from scripts.build_hold import build_hold
+        with mock.patch.object(build_hold, "process_start_time", return_value=""):
+            self.assertEqual(self.unit_step(request), [MAC_FACT_REFUSAL], "a gone peer")
         (holders / "other").unlink()
         self.assertEqual(self.unit_step(request), [MAC_FACT_REFUSAL], "the hold ended")
 
@@ -453,6 +468,19 @@ class CommandWritesTreeTests(unittest.TestCase):
         for command, writes in cases.items():
             with self.subTest(" ".join(command)):
                 self.assertEqual(target_config.command_writes_tree(command), writes)
+
+    def test_a_lint_step_is_read_from_its_command_words(self) -> None:
+        # bob 17:00, E1 blocker 2: the kind is the caller's claim; the words decide a lint step.
+        cases = {
+            ("cargo", "clippy", "--workspace"): True,
+            ("env", "A=1", "cargo", "+nightly", "mend", "--all-targets"): True,
+            ("cargo", "clippy", "--fix"): False,
+            ("cargo", "build"): False,
+            ("bash", "-c", "cargo clippy"): False,
+        }
+        for command, lint in cases.items():
+            with self.subTest(" ".join(command)):
+                self.assertEqual(target_config.command_is_lint(command), lint)
 
 
 class MachinePermissionTests(unittest.TestCase):
@@ -662,6 +690,30 @@ class FailedPinTests(unittest.TestCase):
             self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
         self.assertEqual(fixture.server.machine_permissions, {})
         self.assertIn("The mac reservation failed (the Mac is busy), so the run stops.", sent[0])
+
+    def test_a_decline_on_another_machine_keeps_the_permission(self) -> None:
+        # bob 17:00, E1 point 3: only a step declined on the permission's own machine ends it.
+        fixture = self.enterContext(PlacementFixture())
+        request = placement_request(fixture)
+        assert isinstance(request.run, wire.RunIdentity)
+        permission = wire.MachinePermission("unit-id", "builds", "bob", "hana-gpu", "proof", fixture.clock.now() + 60,
+                                            request.run)
+        fixture.server.machine_permissions["unit-id"] = permission
+        sent: list[str] = []
+
+        def send(recipient: str, message: str, once_key: str = "") -> bool:
+            del once_key
+            sent.append(f"{recipient}: {message}")
+            return True
+
+        with mock.patch.object(service, "send_admission_alert", send), redirect_stderr(io.StringIO()):
+            fixture.clock.advance(120)
+            authorized = authorize_mac(fixture, request)
+            _ = fixture.server.handle_request(wire.ExecutionReport("declined", authorized.assignment, authorized.claim,
+                execution_identity.ExecutionEvidenceUnavailable("the Mac declined", fixture.clock.now()),
+                placement.AttemptDeclined("the Mac is busy"), placement.DispatchPathSettled()))
+        self.assertEqual(fixture.server.machine_permissions, {"unit-id": permission})
+        self.assertEqual(sent, [])
 
 
 class PermissionEndTests(unittest.TestCase):

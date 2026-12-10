@@ -10055,7 +10055,7 @@ done
         macos: a Mac command from the cgroup of a Mac job service (the nightly run, the folder sweep), an earlier
         lint step of the run failed on the Mac, or a natedev hold applies to the caller of a lint step, so its judgment goes
         to the Mac. The hold proof reads the kernel's peer process and the staff row's session, not the request.
-        The command kind alone is the caller's claim and proves nothing.
+        The command words decide a lint step, as they decide a tree write; the command kind is the caller's claim.
         linux-only: an earlier lint step of the run failed on natedev, or an earlier step ran on a macOS target that skips
         Linux-only code of this package.
         """
@@ -10065,7 +10065,8 @@ done
         if fact == target_config.StepFact.MACOS:
             if ((request.constraints.command_kind in placement.MAC_RUN_KINDS and role.mac_job)
                     or any(step.step == "lint" and step.macos and step.status != 0 for step in steps)
-                    or request.constraints.command_kind == "lint" and self._local_hold_applies(peer, role.session_id)):
+                    or target_config.command_is_lint(request.constraints.command)
+                    and self._local_hold_applies(peer, role.session_id)):
                 return ""
             return ("it is not a Mac job of the code (the nightly run or the folder sweep), "
                     + "no earlier lint step of this run failed on the Mac, and it is not a lint step under a natedev hold")
@@ -10077,10 +10078,16 @@ done
                 + "skipped Linux-only code of this package")
 
     def _local_hold_applies(self, peer: int, session: str) -> bool:
-        """Check whether a natedev hold in force applies to the peer process, as its lint hold wait read it (List 2602)."""
+        """Check whether a natedev hold in force applies to the peer process, as its lint hold wait read it (List 2602).
+
+        A caller with no staff session, or a peer that is gone, proves nothing (bob 17:00).
+        """
         from scripts.build_hold import build_hold
         from scripts.build_targets import build_targets
 
+        started = build_hold.process_start_time(peer, self.proc.path)
+        if not session or not started:
+            return False
         try:
             directory = build_hold.holder_directory()
             holds = build_hold.home_holds(directory)
@@ -10089,7 +10096,7 @@ done
             return False
         if not holds.in_force:
             return False
-        lineage = build_targets.read_caller_lineage(self.proc.path, peer, build_hold.process_start_time(peer, self.proc.path))
+        lineage = build_targets.read_caller_lineage(self.proc.path, peer, started)
         return isinstance(build_targets.blocking_hold(holds, own_key, lineage), build_hold.Holder)
 
     def _record_step(self, assignment: placement.PlacementAssignment, status: int) -> None:
@@ -10145,8 +10152,11 @@ done
         if request is None or not isinstance(request.run, wire.RunIdentity):
             return
         now = self.clock.now()
+        # Only a step declined on the permission's own machine ends it (bob 17:00, point 3).
+        destination = assignment.destination
+        machine = named_machines.local_machine() if destination.provider == "local" else destination.target
         ended = {holder: permission for holder, permission in self.machine_permissions.items()
-                 if permission.run == request.run and now >= permission.until}
+                 if permission.run == request.run and permission.machine == machine and now >= permission.until}
         for holder, permission in ended.items():
             del self.machine_permissions[holder]
             end = datetime.fromtimestamp(permission.until, user_zone()).strftime("%Y-%m-%d %H:%M %Z")
