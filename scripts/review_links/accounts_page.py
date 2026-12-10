@@ -3779,7 +3779,9 @@ function refreshPilotMove(){
  source.style.color=moveTargets.find(([label])=>label===sourceAccount)?.[2] ?? '';
  const ready=moveEndpoint.capacity[targetFamily+':'+pilotModelKey] ?? [];
  const compatible=new Set(ready.map(choice=>choice.label));
- const canRun=label=>!profile || compatible.has(label) || pilotEntry.retry?.target.account===label;
+ const scheduled=pilotEntry.timing!=='now';
+ const canRun=label=>!profile || pilotEntry.retry?.target.account===label ||
+  (scheduled ? pilotAccountFamily(label)===targetFamily : compatible.has(label));
  const preferred=profile ? undefined : ready.find(choice=>choice.picked)?.label;
  const choices=entry==='remove' || scope.profile_key ? [] : moveTargets;
  const selected=account ?? preferred ?? '';

@@ -5858,31 +5858,34 @@ window.fetch=async(path,options)=>{
  const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
  const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
- const account='codex1', profile='codex:sol:high';
- const summary='Save moves 14 units to Codex · gpt-6.2-sol · high · codex1';
+ const profile='codex:sol:high';
+ const summary='Save moves 14 units to Codex · gpt-6.2-sol · high · ';
  const reset=FIXTURE_RESET;
  const cases=[
-  ['reset','all-models',{reset},' when codex1 resets.'],
-  ['percent','all-models',{source:'claude1',percent:7,measure:'all-models'},' when claude1 has 7% left of all models.'],
-  ['percent','fable',{source:'claude1',percent:7,measure:'fable'},' when claude1 has 7% left of Fable.'],
-  ['now','all-models',undefined,' now.'],
+  ['reset','all-models','codex3',{reset},' when codex3 resets.'],
+  ['percent','all-models','codex3',{source:'claude1',percent:7,measure:'all-models'},' when claude1 has 7% left of all models.'],
+  ['percent','fable','codex1',{source:'claude1',percent:7,measure:'fable'},' when claude1 has 7% left of Fable.'],
+  ['now','all-models','codex1',undefined,' now.'],
  ];
  try{
   await flush();
-  for(const [when,measure,expected,words] of cases){
+  for(const [when,measure,account,expected,words] of cases){
    document.querySelector('[data-next-button][data-move-group=units]').click();
    const model=field('[data-pilot-model]');
    model.value='g62sl';model.dispatchEvent(new Event('input',{bubbles:true}));
    model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
    check(field('[name=target][value=codex3]').disabled,'Now disables the exhausted account.');
-   field('[name=target][value=codex1]').click();
    const percent=field('[name=percent]');
    percent.value='7';
    field('[name=measure][value='+measure+']').click();
    field('[name=when][value='+when+']').click();
+   if(when!=='now'){
+    check(!field('[name=target][value=codex3]').disabled,'Scheduled moves allow an exhausted account.');
+    check(field('[name=target][value=claude2]').disabled,'Scheduled moves disable the other family.');
+   }
+   field('[name=target][value='+account+']').click();
    await flush();
-   if(when!=='now') check(field('[name=target][value=codex3]').disabled,'Timing keeps the model constraint.');
-   check(field('[data-move-hint]').textContent===summary+words,'Show the '+when+' summary.');
+   check(field('[data-move-hint]').textContent===summary+account+words,'Show the '+when+' summary.');
    field('[data-move-submit]').click();await flush();
    const applied=submits.at(-1);
    check(!dialog.open && applied?.target.profile===profile && applied?.target.account===account &&

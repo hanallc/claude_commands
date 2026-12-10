@@ -89,6 +89,7 @@ For Fable, the list shows the Fable percent left.
 Keep the current profile and select an account in the same family to move only the account.
 A profile move saves the family, model, effort, and destination account together.
 Choose Now, the destination account's weekly reset, or a percent of the all models or Fable quota.
+For a scheduled move, the account list offers destinations that the account queue accepts.
 The queue checks capacity when the move is due.
 After a destination reset, the queue refreshes that account's quota before it checks capacity.
 The move stays pending until a reading from after the reset is available.
