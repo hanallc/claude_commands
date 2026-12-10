@@ -1201,7 +1201,8 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                         kinds: tuple[ReviewType, ...] = INVESTIGATION_TYPES,
                         owner_options: dict[staff.StaffId, str] | None = None,
                         selection: ReviewSelection = ALL_RECORDS, zone: ZoneInfo | None = None,
-                        history: LinkedInvestigationHistory | AllInvestigationHistory = AllInvestigationHistory.RETAIN
+                        history: LinkedInvestigationHistory | AllInvestigationHistory = AllInvestigationHistory.RETAIN,
+                        linked_ids: Mapping[staff.StaffId, set[str]] | None = None
                         ) -> list[ReviewItem]:
     zone = zone or user_zone()
     root = investigation.state_root()
@@ -1228,19 +1229,25 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                 with guard_record(path, sources, skip=(FileNotFoundError, investigation.InvestigationError)) as readable:
                     if not readable or not path.is_file():
                         continue
-                    if isinstance(sources, ReviewSourceStamps) or isinstance(history, LinkedInvestigationHistory):
+                    if (isinstance(sources, ReviewSourceStamps) or isinstance(history, LinkedInvestigationHistory)
+                            or linked_ids is not None):
                         with path.open(encoding='utf-8', newline='\n') as stream:
                             header = issue_store.numbered_header_fields(issue_store.read_numbered_header(stream))
+                        number = header['id'].text
+                        if linked_ids is not None and number not in linked_ids[identity]:
+                            continue
                         if header['state'].text == investigation.InvestigationState.READ:
                             if ReviewState.DONE not in states:
                                 continue
                             if (isinstance(history, LinkedInvestigationHistory)
-                                    and f"investigation/{identity}/{header['id'].text}" not in history.keys
+                                    and f'investigation/{identity}/{number}' not in history.keys
                                     and 'list_destination' not in header and 'list_move' not in header):
                                 continue
                         if (isinstance(sources, ReviewSourceStamps)
                                 and (encoded := header.get('review_submission')) is not None):
-                            track_reply_proof(sources, new_item_dialog.decode_submission(encoded.text), header['id'].text)
+                            proof = new_item_dialog.saved_submission_proof_identity(encoded.text, number)
+                            if proof is not None:
+                                sources.append(reply_proofs.path_for(proof))
                     elif ReviewState.DONE not in states:
                         fields = issue_store.frontmatter(path, sources=sources, keys=frozenset({'state'}))
                         if fields.get('state') == [investigation.InvestigationState.READ]:

@@ -1145,7 +1145,7 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
                                 history_scope: record_store.HistoryScope) -> list[ReviewItem]:
     """Read the Review stores that can supply the requested List links."""
     questions: dict[staff.StaffId, set[str]] = {}
-    reports: set[staff.StaffId] = set()
+    reports: dict[staff.StaffId, set[str]] = {}
     projects: dict[ReviewType, dict[Path, set[str]]] = {ReviewType.PROPOSAL: {}, ReviewType.EFFICIENCY: {}}
     for key in keys:
         kind, _, value = key.partition('/')
@@ -1156,7 +1156,7 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
         elif kind == 'investigation':
             owner, _, identity = value.partition('/')
             if owner and identity:
-                reports.add(staff.StaffId(owner))
+                reports.setdefault(staff.StaffId(owner), set()).add(identity)
         elif kind == 'proposal':
             path = Path(value.removeprefix(proposals_table.BACKLOG_KEY).split(': ', 1)[0]
                         if value.startswith(proposals_table.BACKLOG_KEY) else value)
@@ -1173,7 +1173,8 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
         items.extend(review_items.question_items(members, (), zone=zone, sources=sources,
                                                  linked_questions=questions, history_scope=history_scope))
     if reports:
-        items.extend(review_items.investigation_items(members, owners=tuple(sorted(reports)), zone=zone, sources=sources))
+        items.extend(review_items.investigation_items(members, owners=tuple(sorted(reports)), zone=zone, sources=sources,
+                                                      linked_ids=reports))
     proposals, efficiencies = projects[ReviewType.PROPOSAL], projects[ReviewType.EFFICIENCY]
     documents = review_items.local_review_documents(members) if proposals or efficiencies else ()
     if proposals:
