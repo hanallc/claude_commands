@@ -2400,7 +2400,7 @@ def down_alert() -> int:
                    f"If the user must act, push the phone with this command: {restart}")
         try:
             recipient = duty_alert.recipient(staff.Duty.BUILD_QUEUE_ALERTS)
-            session_outcome = send(session_send_argv(recipient.address, sender="build-admission", lint_settings=settings),
+            session_outcome = send(session_send_argv(recipient.address, sender="build-admission", lint_settings=settings, urgent=False),
                                    recipient.message(message))
         except (OSError, ValueError) as error:
             print(f"build admission: outage alert failed: {error}", file=sys.stderr)

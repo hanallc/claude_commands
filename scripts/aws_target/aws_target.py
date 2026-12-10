@@ -382,11 +382,10 @@ def send_hours_gap(message: str, delivery_timeout: float) -> bool:
 def send_duty_notice(duty: staff.Duty, sender: str, message: str, delivery_timeout: float, *, urgent: bool = False) -> bool:
     from scripts.production import duty_alert
 
-    flags = ('--urgent',) if urgent else ()
     try:
         recipient = duty_alert.recipient(duty)
         command = send_argv('--to', recipient.address, '--from', sender,
-                            '--timeout', f'{delivery_timeout:g}', *flags, '--text', recipient.message(message))
+                            '--timeout', f'{delivery_timeout:g}', '--text', recipient.message(message), urgent=urgent)
         result = subprocess.run(command, capture_output=True, text=True, check=False,
                                 timeout=send_budget.seconds(delivery_timeout))
     except (OSError, ValueError, subprocess.SubprocessError):

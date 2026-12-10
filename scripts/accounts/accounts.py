@@ -68,7 +68,7 @@ from scripts.accounts.refusals import (  # noqa: E402
 
 from scripts.accounts import next_moves
 from scripts.agents import member_launch, remote, stop_results
-from scripts.message import send_result
+from scripts.message import send_result, session_send
 from scripts.accounts.role_map import (  # noqa: E402
     RoleMap as RoleMap, RoleMapChange as RoleMapChange,
     StoredGroupSelection as StoredGroupSelection, StoredGroupSelections as StoredGroupSelections,
@@ -8331,8 +8331,9 @@ def _send_launch_warning(report: LaunchWarningReport) -> None:
 
     recipient = duty_alert.recipient(staff.Duty.ACCOUNT_LAUNCH_WARNINGS)
     key = f"accounts-launch-warning:{report.kind.name}:{report.day.isoformat()}"
-    result = subprocess.run([sys.executable, str(SCRIPTS / "message/send.py"), "--to", recipient.address, "--from", "accounts",
-                             "--key", key, "--once-per-key", "--text", recipient.message(report.text)],
+    result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "accounts",
+                                                   "--key", key, "--once-per-key", "--text", recipient.message(report.text),
+                                                   urgent=False, send_script=SCRIPTS / "message/send.py"),
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):

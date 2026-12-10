@@ -783,7 +783,7 @@ print("placement image", flush=True)
                 _ = fixture_worker("reader", parent.id)
                 _ = staff.move_duty(staff.Duty.BUILD_QUEUE_ALERTS, runner.id)
                 command = session_send_argv(f"staff:{runner.id}", sender="build-admission",
-                    lint_settings=conf.read("lint"))
+                    lint_settings=conf.read("lint"), urgent=False)
                 child_environment = dict(os.environ)
                 _ = child_environment.pop("TEST_SENDER_GUARD", None)
                 _ = child_environment.pop("HERDR_BIN", None)

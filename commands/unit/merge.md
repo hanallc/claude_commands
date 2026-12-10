@@ -184,7 +184,8 @@ For sdlc, the production's merge tests replace CI, smoke, and Mac-run steps.
 Apply `commands/showrunner/bump.md` when the order's showrunner bumps a checkpoint.
 Dispatch the urgent checkpoint with `--bump` under <MergeCheckpoint/>.
 Keep the existing independent `bump_gate.py` supervisor and its receipt for the pushed tip.
-Require the worker to return that receipt, pushed tip, and gate log.
+Require the worker to return that receipt and the pushed tip.
+Read the gate result from buildlog `gate_runs` by the tip commit, not from a log.
 Adopt an existing supervisor after restart; do not start a second gate for its tip.
 Keep the urgent order active until its required gate passes.
 </MergeBumps>

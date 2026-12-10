@@ -278,7 +278,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
         request.assert_called_once_with("")
         delivery.assert_called_once()
         self.assertEqual(delivery.call_args.args, (session_send.send_argv(
-            "--to", f"session:{caller}", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}"),))
+            "--to", f"session:{caller}", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}", urgent=False),))
         self.assertEqual(delivery.call_args.kwargs["input"], "time limit: limit 10 s; elapsed 11 s\nFull report: the gate output")
 
     def test_cpu_token_wait_returns_to_the_runner_at_its_deadline(self) -> None:
@@ -333,7 +333,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 mock.patch.object(gate, "gate_output_path", return_value="/fixture/gate.log"):
             gate.tell_time_limit("fixture", self.checkout, run)
         self.assertEqual(tell.call_args.args, (session_send.send_argv(
-            "--to", "fixture", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}"),))
+            "--to", "fixture", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}", urgent=False),))
         self.assertEqual(tell.call_args.kwargs["input"], "\n".join((
             "time limit: limit 2 s; elapsed 3.000 s", "Failed: 1 modules: message/test_red.py",
             "Full report: /fixture/gate.log")))

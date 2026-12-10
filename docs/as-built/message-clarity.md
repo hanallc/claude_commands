@@ -86,7 +86,10 @@ The recipient is an active Claude showrunner or unit director.
 `send.py` checks the owner of the live socket before it stores each message.
 The first message starts the delay in `session_batch_minutes`, which defaults to 15 minutes.
 The release sends one message with the text, sender, and time of each entry.
-If the formatted group would exceed `director_batch_bytes` in `config/send.conf`, `send.py` releases the current group before it stores the next message.
+The size check counts the full notice in UTF-8 bytes, with the sender, Sent, and receipt lines that the delivery adds.
+If the notice would exceed `director_batch_bytes` in `config/send.conf`, `send.py` releases the current group before it stores the next message.
+The save repeats the check under the group lock. A message that two senders race past the limit uses direct delivery.
+A reservation saved before a lower limit is released whole.
 A message larger than the group limit uses direct delivery.
 Urgent messages and messages with `--key` bypass the group.
 The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
@@ -95,6 +98,14 @@ A director group waits while nate types in a showrunner's session.
 A group for a paused director moves to the pause hold.
 An offline director receives the group in the staff mailbox. A later clear keeps the same mailbox.
 A retired director can receive the group while the original process still owns the conversation.
+Retirement tries the director's supervisors in reporting order after a confirmed miss at the original conversation.
+Retirement also sends unread groups from the retired director's staff mailbox to a supervisor.
+A confirmed socket miss permits retirement to try the next supervisor.
+A proved peer mismatch before the relay writes any bytes is a confirmed miss.
+An unreadable peer identity keeps the group pending for the same recipient.
+An uncertain send stays with its recorded recipient until a receipt confirms acceptance.
+Retirement removes an unread mailbox entry after the supervisor accepts its group.
+Retirement keeps its cleanup journal and the saved group while delivery is incomplete.
 If the group has no verified recipient, the system archives it and sends one notice per saved sender staff ID.
 If staff admission reuses a sender's ID, the notice can reach the replacement (List 2315).
 If an older group lacks proof of a sender's staff ID, that notice stays pending.
@@ -154,23 +165,47 @@ The timer skips the report for an existing archive.
 
 **Known limits.** If direct delivery succeeds and its receipt write fails, a later release can send a second copy (List 2315).
 The recipient still receives the message.
-A final socket write can finish after a clear changes the conversation owner (List 2315).
-A director can retire after queue acceptance and leave an unread group in the mailbox (List 2315).
+If the deadline passes after the final socket write starts, the group waits for the owner process to exit (List 2315).
+After exit, a receipt can confirm one delivery.
+The relay checks the director and conversation before it completes the socket frame.
+If a clear changes the conversation before that check, the relay leaves the frame incomplete.
+A retry checks the current conversation and sends the saved group after a confirmed miss.
 
 A transient systemd user timer runs `send.py release-producer-batch`.
 Producer batches use the staff ID. Director batches use the conversation ID and save the staff ID for delivery.
+The Codex daemon does not drop a second queue request with the same `clientUserMessageId`.
+So a new copy of a group goes only after a complete read finds no copy.
+After an uncertain Codex submission, the release reads the saved daemon queue and every turn page of the saved thread.
+This check also runs before the release recovers an unfinished retry through Claude.
+A copy in the queue or in a turn settles the group.
+A failed read or a deadline during the read keeps the group pending for the next release.
+A complete read with no copy lets the release send the group again at once with the same ID.
+When no daemon listens on the saved socket, the release reads the thread transcript instead.
+A submission whose owner process is still alive stays pending.
+An urgent message joins a saved group only when the group can go at once.
+Otherwise the urgent message goes alone at once, and the group stays for its next release.
+The conversation lock for a staff recipient waits at most the delivery timeout.
+Then the message goes to the recipient's queue with the result "queued", and the recipient reads it at its next turn.
+A group release or a pause message has its own store, so its send fails with the reason.
 An early timer schedules the current release time when necessary.
 An early director callback returns after it schedules the later release.
 If a director group timer cannot start, the new message uses normal delivery.
+Typed input and session start update batches by staff ID. Director groups use separate keys.
+Session start arms a recurring timer for the director's staff ID before it tries delivery.
+Session start also arms one scan timer, but only when a file read finds a saved director group.
+The scan arms the timer of each owner. When no group or retirement journal waits, the scan stops its own timer.
+The timer checks saved conversations for that staff ID in sent order.
+The release checks current staff ownership and the live process before it sends.
+An earlier pending group delays a later group.
 The timer stops when the batch has no waiting group, reserved group, or pause transfer that needs recovery.
-A pending receipt keeps the timer active until the group settles or reaches its saved limit.
+A busy lock, a pending receipt or an unreadable receipt keeps the timer active.
 After a failed try, the timer tries again after `director_batch_retry_seconds`.
 A busy lock prints one `director group timer:` line to stderr.
-Typed input and session start update batches by staff ID. Director groups use separate keys.
+A timer start failure reports an error and keeps the saved groups.
 A normal send checks for a due group before it saves the new message.
 
 An active producer receives a message marked `--urgent` or prefixed with `URGENT:` at once.
-The delivery includes any saved group.
+The delivery includes any saved group that can go at once.
 A paused producer receives the messages with the pause continuation.
 The pause lock protects the transfer.
 
@@ -179,6 +214,7 @@ The delivery notice names the file and the release section.
 Each section lists the messages in sent order with the sender, sent time, and native ID.
 The urgent text appears in the delivery.
 A delivery retry uses the same release section and receipt.
+A changed reservation gets a new section built from its saved entries.
 A normal send with a key already in the batch reports `SKIPPED`.
 The repeat window starts when the group reaches the producer.
 

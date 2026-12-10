@@ -1065,12 +1065,29 @@ If the body request or index reports a missing item, the browser closes the card
 The Show chips replace the right count text.
 All includes active Review records and open For you actions.
 The Review build also retains the records that open List items need for their details.
-The build uses the saved Review keys to read those records from their existing stores.
-The build records the same notice as the full reader when a linked record has a read error.
-The build uses the full reader's order to select a record when more than one file has the same key.
-List detail uses the retained records from the current snapshot.
-Changes to these records alone keep the browser index version.
-A List handoff refresh reads the current List links and updates the retained records.
+The build reads each Question and Investigation queue once for Review cards and List detail.
+Publication and the deferred cache send all ordered candidates to the resolver.
+The resolver selects the last copy of each key.
+The build records the same read notices, including errors in Investigations with old filenames.
+One resolver selects Review copies for Studio, the full List item page, List detail, save responses, and deferred updates.
+A partial Review update keeps the selection until a complete read replaces it.
+When the lookup has the linked records, opening the item makes no full Review read.
+A full disk read selects from the current files.
+New links to Questions and Investigations use the full queue order before publication.
+The deferred cache checks only the links that the snapshot does not cover.
+For a Question, this check includes all Git history even when the checkout has a copy.
+The List dialog opens the source shown in the detail.
+The dialog preserves a source selector from a generated or pasted link.
+For a pasted Review key, the dialog uses the same publication as List detail.
+Report answers use the Investigation selected for the List item.
+Report attachments carry the selector for that Investigation.
+Linked Change cards pass all matching rows to the resolver.
+The dialog and attachments use the resolver to read that source, including edits before publication.
+An edit to that source keeps actions and refresh on the current card.
+The dialog shows a historical copy without Review actions.
+A linked copy change updates the Studio version and ETag.
+Changes to these records alone keep the Review index version.
+A List handoff refresh reuses the Question and Investigation candidates and reads the current List links.
 The Review build watches the source files and updates the records when a source changes.
 Old completed Change and Investigation links open the saved result or history.
 The filters-hide notice clears when the current filters include the item.
@@ -1991,6 +2008,19 @@ Its focus, draft and text selection stay.
 The List measures the open row before and after an update or a save result, then scrolls by the difference.
 If the frozen top grows during refresh, a visible row moves below it after the picture tabs or the status line change.
 At a scroll limit, it adds space to keep the row in place.
+
+### The Studio item overlay on other pages
+
+A page outside the Studio shows one List item in the Studio item overlay (List 2626).
+`page_frame.STUDIO_CARD_HOST` adds the `studioCard` host to the page. The Builds page has it.
+- `studioCard.prepare()` loads the Studio in a hidden full-page frame. Call it when a list of items opens.
+- `studioCard.open(key, returnTo)` shows the item for the List key `<keeper>/L<number>`.
+- `studioCard.release()` removes the frame.
+In the frame, the Studio hides its page and shows only the item overlay (`data-list-card-only`).
+The hidden List table takes no layout, so the overlay opens without a style pass over the whole List.
+The item is editable exactly as in the Studio overlay, because it is the same code.
+Esc or Close closes the item, and focus goes back to `returnTo`.
+A page that has the host has no copy of the overlay markup, style or script.
 The List keeps the open row in place while another row changes height during an animation.
 It reserves space below the list before a row shrinks near the bottom.
 User scrolling ends the correction and removes the extra space.
@@ -2001,7 +2031,9 @@ If the row closes with an action result, the page notice keeps the result until 
 The footer gets fresh counts from the other pages on each refresh.
 The List discards a result if a newer snapshot has replaced its source.
 The open row's log scrolls in its own area.
-The log is folded under the buttons (List 1084). Select **Log N** to open or fold it.
+The log starts closed under the buttons (List 1084).
+Select **Log N** to open or close the log.
+Studio and Mockups share the fold in `scripts/review_links/page_frame.py`.
 The open log is at most `list_log_max_height_rem` tall, which each render reads.
 A refresh or a save that replaces the item keeps an open log open.
 A refresh, a save result, a sort or a filter change keeps the log's first visible entry at the same place.
@@ -2399,6 +2431,9 @@ A summary for zero or multiple available reviews is plain text.
 The List loads the card document only when the dialog opens.
 The existing Review body route supplies the title, metadata, body, and controls.
 The window uses the Studio card route to show a review whose answer has moved to the List.
+For a report with a submission scope, the List selects that submission for the report's evidence key.
+Other List items can link to a different copy with the same Review key.
+Studio includes report evidence in the row version so a refresh reloads changed answers and attachments.
 The standalone card link still redirects to the item with the filed answer.
 The Review table and the dialog use the same body renderer and action code.
 The window heading shows the item number and title as `Item 499 · The review link of an item opens a window`.
@@ -3812,6 +3847,13 @@ The page also hides an image while the server recovers its verified delivery on 
 A failed or unconfirmed delivery returns the card.
 Only a confirmed failure shows the shared question failure line.
 When the owner answers the last open question, the card returns and the console shows a new update.
+The card shows the newest question and its answer, if available.
+An earlier unanswered question whose send failed stays above the fold with its failure line.
+Select **Earlier questions** to see the other earlier questions, oldest first.
+The button shows how many questions the fold contains.
+The fold starts closed.
+A refresh keeps the fold state.
+The button appears only when the fold contains at least one question.
 The first line names the answer: `From the user (via the Mockups page): ` and then `your image is approved.` or `your image is not approved. The feedback follows.`
 The Images command checks replies to questions before it takes the image write lock.
 The writer checks that the question is still open.
@@ -3837,9 +3879,14 @@ The question message also includes the title, the look-for points and the same c
 For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
-A private answer record outside the picture folder saves the words, delivery key and confirmed recipients.
-A retry uses the saved delivery key and sends only to recipients that have no confirmation.
-The live picture gets `feedback_at` after all recipients confirm the send.
+A private answer record outside the picture folder saves the words, delivery key and recipients whose messages the transport accepted.
+A retry uses the saved delivery key. It sends only to recipients whose messages the transport has yet to accept.
+An accepted pause hold completes the handoff for that recipient.
+A retry uses Send's saved acceptance result for the same delivery key.
+If Send cannot confirm acceptance, Mockups keeps the draft and returns HTTP 202.
+Mockups shows any wait that Send reports.
+The message system releases the original words with the resume continuation.
+The live picture gets `feedback_at` after the transport accepts the answer for every recipient.
 The page then hides the card unless a new question answer needs review.
 Delete creates the empty `removed_from_mockups` file in the picture folder while it holds `images/.review-link-images.lock`.
 The Mockups page and the waiting count skip records whose folders have this file.
@@ -3865,11 +3912,14 @@ Recovery closes unsent questions for removed pictures.
 An open card can still send an answer after deletion.
 The page shows only the fading Undo message, which names the recipients.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
-On reload, each pending answer for a removed picture shows its saved title and look-for points.
-It also shows the saved words, **Not sent yet**, and a **Retry** button.
+On reload, one card groups the saved attempts for a removed picture under one title and set of look-for points.
+Each attempt shows its saved words, **Not sent yet**, and a **Retry** button.
+The same card shows a different draft when the draft can still be sent.
+The card folds earlier questions when the picture record remains.
+An image link opens the picture on that card with its saved attempts and draft.
 Older records without a saved title show the picture id.
 The page also shows Retry if the picture folder remains after its record is removed.
-The retry card leaves the page when delivery is confirmed.
+When a send succeeds, the card keeps any other saved attempt and its Retry button.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
@@ -3884,17 +3934,16 @@ A server restart loses the receipts.
 The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
 Mockups and Review check the script version before the snapshot sequence so a rollback can reload the page.
 A reload restores the drafts, including drafts for removed pictures.
-A complete snapshot shows a draft for a removed picture in the read-only card if no retry remains.
-A read-only **Unsent feedback** card keeps the draft words available to copy.
-A refresh keeps keyboard focus on **Delete** if its draft card remains.
-**Delete** removes the draft from memory and session storage.
-The browser removes the card at once and sends no request.
-The card list keeps its column when no picture card is left, so a draft card for a removed picture keeps the full width.
+A complete snapshot restores an editable draft for a removed picture.
+The signed card reference supplies the picture owner and List item when the picture record disappears.
+When the picture or List record is missing, feedback goes to the owner without a List write.
+Feedback goes to the admin-console unit if the card has no known owner.
+The tab saves a failed draft's error with its words and shows both after a reload.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
 The buttons remain disabled until response handling and card removal finish.
 Other pictures can accept a request during this time.
-A confirmed send or Retry clears its matching draft if the draft has the same revision.
+A send or Retry clears the matching draft only when HTTP 200 confirms completion and the draft has the same revision.
 A refresh keeps each Retry error with its saved attempt.
 The linked answer stays in the List log if delivery fails or the owner deletes the image.
 A timeout shows **No answer in N s. The save can still finish.**

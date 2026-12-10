@@ -91,6 +91,18 @@ class FindStallTests(unittest.TestCase):
         self.assertEqual(stall.waited, 3600)
         self.assertEqual(head_stall.find_stall(snapshot([mac], running), 0.0, NOW, LIMIT), head_stall.NoStall())
 
+    def test_a_head_with_nothing_of_ours_running_names_the_agent_sessions(self) -> None:
+        # natedev 16:04 HKT Dec 10: app-agents.slice held 27.3 GiB plus 20.5 GiB swap (List 2671).
+        agents = records.MeasuredMemory(int(27.3 * GIB), swap_bytes=int(20.5 * GIB))
+        stall = head_stall.find_stall(snapshot([waiter(NOW - 3600)], ()), 0.0, NOW, LIMIT, agents)
+        assert isinstance(stall, head_stall.HeadStall)
+        self.assertEqual(head_stall.builds_text(stall).splitlines()[2:], [
+            "natedev memory is held outside the build queue: 47.8 GiB in agent sessions.",
+            "The head starts when the agent sessions free memory."])
+        unread = records.ReadingUnavailable("agents' memory unavailable")
+        self.assertEqual(head_stall.find_stall(snapshot([waiter(NOW - 3600)], ()), 0.0, NOW, LIMIT, unread),
+                         head_stall.NoStall())
+
     def test_holder_time_starts_at_admission(self) -> None:
         queue = snapshot([waiter(NOW - 3600)], (holder(NOW - 62 * 60),))
         stall = head_stall.find_stall(queue, NOW - 3600, NOW, LIMIT)
@@ -282,7 +294,9 @@ class WatchTests(unittest.TestCase):
         self.paths = head_stall.StallPaths(Path(folder) / "admission", Path(folder) / "head_stall.json")
         self.paths.admission.mkdir()
         config = Path(folder) / "config"
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(config))))
+        # The agents' slice is absent here, so the stall check reads no live memory.
+        _ = cast(object, self.enterContext(mock.patch.dict(
+            os.environ, {**config_environment(config), "BUILDLOG_USER_CGROUP": str(Path(folder) / "user")})))
         write_tail_limit(config, 1024)
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((HOLDER,))))

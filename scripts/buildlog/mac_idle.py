@@ -244,7 +244,7 @@ def notify_build_queue(text: str, *, identity: OutageMessage | RepairMessage = R
         duty = staff.Duty.BUILD_QUEUE_ALERTS
         recipient = duty_alert.recipient(duty)
         command = session_send.send_argv("--to", recipient.address, "--from", "Mac idle watch",
-                                         "--text", recipient.message(text))
+                                         "--text", recipient.message(text), urgent=False)
         if isinstance(identity, OutageMessage):
             window = outage_repeat_minutes(identity.since, identity.now, mac_idle_alert.read_idle_config())
             command.extend(["--key", identity.key, "--repeat-minutes", str(window),
