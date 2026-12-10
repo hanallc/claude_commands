@@ -57,9 +57,11 @@ def _alternate_mounts(objects: Path, installed: Path, live_state: Path) -> list[
 
 
 def _git_mounts(checkout: Path, installed: Path, live_state: Path, run_folder: Path) -> list[str]:
+    installed_source = installed.resolve()
+    live_state = live_state.resolve()
     dot_git = checkout / ".git"
     if dot_git.is_dir() and not dot_git.is_symlink() and not os.path.lexists(dot_git / "commondir"):
-        return _alternate_mounts(dot_git / "objects", installed, live_state)
+        return _alternate_mounts(dot_git / "objects", installed_source, live_state)
     if dot_git.is_symlink() or not dot_git.is_file():
         raise ValueError(f"{checkout}: the test container requires a Git checkout")
 
@@ -67,7 +69,7 @@ def _git_mounts(checkout: Path, installed: Path, live_state: Path, run_folder: P
     common = linked.common_dir
     if linked.git_dir.parent != common / "worktrees":
         raise ValueError(f"{checkout}: invalid linked worktree registration")
-    if common == installed / ".git":
+    if common == installed_source / ".git":
         # The checkout mount hides the original path of the shared Git directory.
         if ((linked.git_dir / "commondir").read_text().strip() != "../.."
                 or os.path.lexists(common / "objects/info/alternates")):
@@ -78,11 +80,11 @@ def _git_mounts(checkout: Path, installed: Path, live_state: Path, run_folder: P
         alternates: list[str] = []
     else:
         if any(common.is_relative_to(root) or root.is_relative_to(common)
-               for root in (checkout, installed, live_state, run_folder)):
+               for root in (checkout, installed_source, live_state, run_folder)):
             raise ValueError(f"{common}: the shared Git directory overlaps a protected folder")
         registration = linked.git_dir
         registration_root = common
-        alternates = _alternate_mounts(common / "objects", installed, live_state)
+        alternates = _alternate_mounts(common / "objects", installed_source, live_state)
     pointer = run_folder / "gitfile"
     _ = pointer.write_bytes(b"gitdir: " + os.fsencode(registration) + b"\n")
     return ["--ro-bind", str(common), str(registration_root),
@@ -101,19 +103,42 @@ def _account_home() -> Path:
 
 def _container_argv(executable: str, argv: Sequence[str], checkout: Path, run_folder: Path,
                     ready_fd: int) -> list[str]:
-    home = _account_home()
-    installed = (home / ".claude").resolve()
-    live_state = (home / ".local" / "state").resolve()
+    home = _account_home().resolve()
+    installed = home / ".claude"
+    live_state = home / ".local/state"
     checkout = checkout.resolve()
-    if checkout.is_relative_to(installed):
+    run_folder = run_folder.resolve()
+    if checkout.is_relative_to(installed.resolve()):
         raise ValueError("A test container requires a copy of the installed checkout")
     git_mounts = _git_mounts(checkout, installed, live_state, run_folder)
     state = run_folder / "state"
     state.mkdir(mode=0o700)
+    runtime = f"/run/user/{os.getuid()}"
+    private_paths = ("/tmp", "/var/tmp", "/dev/shm")
+    hidden_paths = tuple(path for path in ("/build", "/session", "/run/fcp-server", "/run/nvidia-xdriver")
+                         if os.path.isdir(path))
+    # Make the private mounts first. Restore the checkout and attempt at their original paths.
     return [
-        executable, "--die-with-parent", "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc",
-        "--bind", str(state), str(live_state), "--ro-bind", str(checkout), str(installed),
-        *git_mounts, "--info-fd", str(ready_fd), "--", *argv,
+        executable, "--die-with-parent", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+        *(word for path in private_paths for word in ("--tmpfs", path, "--chmod", "1777", path)),
+        "--mqueue", "/dev/mqueue",
+        *(word for path in hidden_paths for word in ("--tmpfs", path)),
+        "--tmpfs", "/run/user", "--dir", runtime, "--chmod", "0700", runtime,
+        "--tmpfs", str(home), "--chmod", "0700", str(home),
+        *(word for name in (".cache", ".config", ".local/share", ".local/bin", ".cargo", ".rustup")
+          for word in ("--dir", str(home / name))),
+        *(word for name in (".cargo/bin", ".rustup/toolchains", ".nix-profile")
+          for word in ("--ro-bind-try", str(home / name), str(home / name))),
+        "--ro-bind", str(checkout), str(checkout), "--ro-bind", str(checkout), str(installed),
+        "--bind", str(run_folder), str(run_folder), "--bind", str(state), str(live_state),
+        *git_mounts,
+        *(("--remount-ro", "/build") if "/build" in hidden_paths else ()),
+        "--setenv", "HOME", str(home), "--setenv", "XDG_CACHE_HOME", str(home / ".cache"),
+        "--setenv", "XDG_CONFIG_HOME", str(home / ".config"), "--setenv", "XDG_DATA_HOME", str(home / ".local/share"),
+        "--setenv", "XDG_STATE_HOME", str(state), "--setenv", "XDG_RUNTIME_DIR", runtime,
+        "--setenv", "CARGO_HOME", str(home / ".cargo"), "--setenv", "RUSTUP_HOME", str(home / ".rustup"),
+        "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "SSH_AUTH_SOCK",
+        "--chdir", str(checkout), "--info-fd", str(ready_fd), "--", *argv,
     ]
 
 
@@ -323,9 +348,47 @@ class StateFolderCanary(unittest.TestCase):
         _ = (state / witness).write_text("private state\n", encoding="utf-8")
         self.assertEqual((private_state / witness).read_text(encoding="utf-8"), "private state\n")
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux mount namespaces")
+    def test_private_mounts_use_a_fixture_home_and_checkout(self) -> None:
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            self.skipTest("requires Bubblewrap")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            checkout = home / "worktrees/run"
+            (checkout / ".git").mkdir(parents=True)
+            fixture_paths = (".cache", ".config", ".local/share", ".local/bin", ".local/state",
+                             ".claude1", ".codex", ".ssh", ".gnupg", ".1password", "session", "rust",
+                             "worktrees/other", ".cargo/bin", ".rustup/toolchains")
+            for name in fixture_paths:
+                folder = home / name
+                folder.mkdir(parents=True)
+                _ = (folder / "outside").write_text("fixture\n", encoding="utf-8")
+            ipc = str(Path("/proc/self/ns/ipc").stat().st_ino)
+            prepare_ns: list[int] = []
+            with patch.object(sys.modules[__name__], "_account_home", return_value=home):
+                for index in range(7):
+                    folder = root / f"prepare-{index}"
+                    folder.mkdir()
+                    started = time.thread_time_ns()
+                    _ = _container_argv(bwrap, (), checkout, folder, 2)
+                    prepare_ns.append(time.thread_time_ns() - started)
+            self.assertLess(sorted(prepare_ns)[3], 1_000_000, f"Mount preparation CPU time in ns: {prepare_ns}")
+            attempt = root / "attempt"
+            attempt.mkdir()
+            probe = [sys.executable, "-I", "-S", "-c", _PRIVATE_MOUNTS_PROBE, str(checkout), str(attempt), ipc]
+            with patch.object(sys.modules[__name__], "_account_home", return_value=home):
+                command = _container_argv(bwrap, probe, checkout, attempt, 2)
+            result = process_supervisor.run(command, cwd=checkout, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertEqual((attempt / "state/inside").read_text(encoding="utf-8"), "private\n")
+            for name in fixture_paths:
+                self.assertEqual(list((home / name).iterdir()), [home / name / "outside"])
+
     def test_gate_parent_through_bwrap(self) -> None:
-        if sys.platform != "linux" or conf.local_host_key_name() != "natedev":
-            self.skipTest("requires the natedev Linux container route")
+        if sys.platform != "linux" or not os.environ.get("GATE_CONTROLLER_INPUTS"):
+            self.skipTest("requires the AWS gate fixture user manager")
         if not all(shutil.which(program) for program in ("bwrap", "systemd-run", "systemctl")):
             self.skipTest("requires Bubblewrap and a systemd user manager")
         try:
@@ -359,6 +422,35 @@ class StateFolderCanary(unittest.TestCase):
         command = [str(source / "scripts/lib/py"), "-c", _RECOVERY_FIXTURE]
         result = process_supervisor.run(command, cwd=source, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+
+_PRIVATE_MOUNTS_PROBE = """
+import os
+from pathlib import Path
+import sys
+
+checkout, attempt = map(Path, sys.argv[1:3])
+home = Path.home()
+assert Path.cwd() == checkout
+assert (home / ".claude").samefile(checkout)
+for folder in (checkout, home / ".claude", home / ".cargo/bin", home / ".rustup/toolchains"):
+    assert os.statvfs(folder).f_flag & os.ST_RDONLY, folder
+for name in (".claude1", ".codex", ".ssh", ".gnupg", ".1password", "session", "rust", "worktrees/other"):
+    assert not (home / name).exists(), name
+for name in ("XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
+    folder = Path(os.environ[name])
+    assert not (folder / "outside").exists(), name
+    (folder / "inside").write_text("private\\n")
+for name in ("/tmp", "/var/tmp", "/dev/shm"):
+    (Path(name) / "inside").write_text("private\\n")
+assert Path("/proc/self/ns/ipc").stat().st_ino != int(sys.argv[3])
+assert Path("/dev/mqueue").is_mount()
+assert "DBUS_SESSION_BUS_ADDRESS" not in os.environ
+assert (home / ".local/state").samefile(attempt / "state")
+if Path("/build").exists():
+    assert os.statvfs("/build").f_flag & os.ST_RDONLY
+assert not os.statvfs(attempt).f_flag & os.ST_RDONLY
+"""
 
 
 _RECOVERY_FIXTURE = """
@@ -421,17 +513,16 @@ with tempfile.TemporaryDirectory() as directory:
 _PROBE = """
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
-source, home, checkout, attempt = map(Path, sys.argv[1:])
-sys.path.insert(0, str(source))
+home, checkout, attempt = map(Path, sys.argv[1:4])
+sys.path.insert(0, str(checkout))
 from scripts.lib.python_startup.runtime_test_proof import VerifiedContainerGateParent, gate_parent, process_cgroup
 
-from scripts.lib.test_container import _SCOPE_PATTERN
-
 assert os.environ["BUILDLOG_SCOPE"] == "0"
-assert _SCOPE_PATTERN.fullmatch(Path(process_cgroup(os.getpid())).name)
+assert re.fullmatch(sys.argv[4], Path(process_cgroup(os.getpid())).name)
 print("scope active with BUILDLOG_SCOPE=0", flush=True)
 
 parent = gate_parent()
@@ -501,6 +592,7 @@ select.select([], [], [], 30)
 _GATE_FIXTURE = """
 import fcntl
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -533,7 +625,6 @@ with tempfile.TemporaryDirectory() as directory:
     git("clone", "--shared", str(installed), str(checkout), cwd=root)
     (checkout / "fixture").write_text("local Git object")
     git("commit", "-am", "Change fixture", cwd=checkout)
-    (checkout / "scripts").symlink_to(source / "scripts", target_is_directory=True)
     assert (checkout / ".git/objects/info/alternates").is_file()
     borrowed = git("rev-parse", "HEAD^:fixture", cwd=checkout).strip()
     object_name = Path(".git/objects") / borrowed[:2] / borrowed[2:]
@@ -548,16 +639,18 @@ with tempfile.TemporaryDirectory() as directory:
     (linked_state / "outside").write_text("host fixture")
     git("clone", "--no-local", str(checkout), str(linked_home / ".claude"), cwd=root)
     git("worktree", "add", "--detach", str(linked), cwd=linked_home / ".claude")
-    (linked / "scripts").symlink_to(source / "scripts", target_is_directory=True)
-
     for tree, account in ((checkout, home), (linked, linked_home)):
+        proof = Path("scripts/lib/python_startup/runtime_test_proof.py")
+        (tree / proof).parent.mkdir(parents=True)
+        shutil.copyfile(source / proof, tree / proof)
         path = tree / "scripts/lib/test_container.py"
         attempt = root / f"attempt-{tree.name}"
         attempt.mkdir()
         log = attempt / "output.log"
         command = [sys.executable, "-I", "-S", "-c", sys.argv[1],
-                   str(source), str(account), str(tree), str(attempt)]
-        with patch.object(test_container, "_account_home", return_value=account):
+                   str(account), str(tree), str(attempt), test_container._SCOPE_PATTERN.pattern]
+        with (patch.object(test_container, "_account_home", return_value=account),
+              patch.object(gate, "python_shim", return_value=Path(sys.executable))):
             before = set(root.rglob("*"))
             job = gate.start_gate_job("lib", path, command, tree, environment, log, container=True)
             try:
@@ -581,9 +674,10 @@ with tempfile.TemporaryDirectory() as directory:
 
     def other_launcher(_expected, _argv, _checkout, _attempt, ready):
         return [sys.executable, "-I", "-S", "-c", sys.argv[2], str(ready)]
-    with patch.object(test_container, "_container_argv", other_launcher):
+    with (patch.object(test_container, "_container_argv", other_launcher),
+          patch.object(gate, "python_shim", return_value=Path(sys.executable))):
         try:
-            job = gate.start_gate_job("lib", path, command, checkout, environment, log, container=True)
+            job = gate.start_gate_job("lib", path, command, tree, environment, log, container=True)
         except ValueError as error:
             assert str(error) == "The test container has a different executable", error
             print("refused")
