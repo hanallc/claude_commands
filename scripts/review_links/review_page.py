@@ -1072,8 +1072,7 @@ def moved_question(item: ReviewItem) -> bool:
 def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
                             sources: ReviewSourceStamps) -> SnapshotReviewRecords:
     """Read the numbered queues once for Review cards and List detail."""
-    documents = tuple(dict.fromkeys(doc for member in members.rows if isinstance(member.doc, staff.LiveDoc)
-                                    if (doc := record_store.local_document(member)) is not None))
+    documents = review_items.local_review_documents(members)
     questions = review_items.question_items(members, documents, zone=zone, sources=sources)
     active = review_items.selected_states('active')
     changes = review_items.change_items(root, members, zone=zone, states=active, sources=sources)
@@ -1141,14 +1140,19 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
                                 zone: ZoneInfo, sources: ReviewSourceStamps,
                                 history_scope: record_store.HistoryScope) -> list[ReviewItem]:
     """Read the Review stores that can supply the requested List links."""
-    owners: dict[str, set[staff.StaffId]] = {'question': set(), 'investigation': set()}
+    questions: dict[staff.StaffId, set[str]] = {}
+    reports: set[staff.StaffId] = set()
     projects: dict[ReviewType, dict[Path, set[str]]] = {ReviewType.PROPOSAL: {}, ReviewType.EFFICIENCY: {}}
     for key in keys:
         kind, _, value = key.partition('/')
-        if kind in owners:
-            owner, separator, _ = value.partition('/')
-            if separator:
-                owners[kind].add(staff.StaffId(owner))
+        if kind == 'question':
+            owner, _, name = value.partition('/')
+            if name:
+                questions.setdefault(staff.StaffId(owner), set()).add(name)
+        elif kind == 'investigation':
+            owner, _, identity = value.partition('/')
+            if owner and identity:
+                reports.add(staff.StaffId(owner))
         elif kind == 'proposal':
             path = Path(value.removeprefix(proposals_table.BACKLOG_KEY).split(': ', 1)[0]
                         if value.startswith(proposals_table.BACKLOG_KEY) else value)
@@ -1159,17 +1163,24 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
             if path.is_absolute():
                 projects[ReviewType.EFFICIENCY].setdefault(path, set()).add(key)
 
-    items = list(read_linked_change_candidates(root, keys, members, zone=zone, sources=sources))
-    if questions := owners['question']:
+    items: list[ReviewItem] = []
+    if changes := linked_change_paths(keys):
+        selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in changes.items()})
+        items.extend(review_items.change_items(root, members, zone=zone, sources=sources, selection=selection))
+    if questions:
         items.extend(review_items.question_items(members, (), zone=zone, sources=sources,
-                                                 linked_owners=frozenset(questions), history_scope=history_scope))
-    if reports := owners['investigation']:
+                                                 linked_questions=questions, history_scope=history_scope))
+    if reports:
         items.extend(review_items.investigation_items(members, owners=tuple(sorted(reports)), zone=zone, sources=sources))
-    for kind, paths in projects.items():
-        if paths:
-            selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in paths.items()})
-            items.extend(review_items.project(root, members, (kind,), review_items.REVIEW_STATES, None, sources,
-                                              selection, zone, history_scope=history_scope))
+    proposals, efficiencies = projects[ReviewType.PROPOSAL], projects[ReviewType.EFFICIENCY]
+    documents = review_items.local_review_documents(members) if proposals or efficiencies else ()
+    if proposals:
+        selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in proposals.items()})
+        items.extend(review_items.proposal_items(members, documents, sources=sources, include_registered=True,
+                                                 zone=zone, selection=selection, history_scope=history_scope))
+    if efficiencies:
+        selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in efficiencies.items()})
+        items.extend(review_items.efficiency_items(members, documents, zone=zone, sources=sources, selection=selection))
     ordered = review_items.ordered(review_items.with_later(items, sources, zone=zone), sources, zone)
     return review_items.apply_list_handoffs([item for item in ordered if item.key in keys], zone,
                                             sources=sources, members=members)
@@ -2415,14 +2426,18 @@ def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot
         root, frozenset(keys), members, zone=zone, sources=sources)}
 
 
-def read_linked_change_candidates(root: Path, keys: frozenset[str], members: staff.StaffSnapshot, *, zone: ZoneInfo,
-                                  sources: ReviewSourceStamps | None = None) -> Iterator[ReviewItem]:
+def linked_change_paths(keys: frozenset[str]) -> dict[Path, set[str]]:
     selected: dict[Path, set[str]] = {}
     for key in keys:
         if match := re.fullmatch(r'([^/\\]+)/C[1-9][0-9]*', key):
             selected.setdefault(change_review.list_file(match[1]), set()).add(key)
+    return selected
+
+
+def read_linked_change_candidates(root: Path, keys: frozenset[str], members: staff.StaffSnapshot, *, zone: ZoneInfo,
+                                  sources: ReviewSourceStamps | None = None) -> Iterator[ReviewItem]:
     sources = ReviewSourceStamps() if sources is None else sources
-    for path, wanted in selected.items():
+    for path, wanted in linked_change_paths(keys).items():
         selection = LinkedChangeRecords(path, '', staff.StaffId(''), keys=frozenset(wanted))
         for item in review_items.change_items(root, members, zone=zone, sources=sources, selection=selection):
             yield review_items.normalize_times(item, zone)

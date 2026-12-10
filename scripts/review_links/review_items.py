@@ -813,6 +813,8 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
             sources.append(document)
     elif isinstance(selection, ExactReviewRecord):
         paths = [selection.path]
+    elif isinstance(selection, ReviewRecordPaths):
+        paths = sorted(selection.paths)
     else:
         paths = sorted(source_paths(folder, change_review.PREFIX+'*.md', sources=sources))
     snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
@@ -1029,15 +1031,15 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                    selection: ReviewSelection = ALL_RECORDS, retain_moved_questions: bool = False,
                    count_shared_legacy: bool = False,
                    history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL,
-                   linked_owners: frozenset[staff.StaffId] | None = None,
+                   linked_questions: Mapping[staff.StaffId, set[str]] | None = None,
                    document_lines: Mapping[Path, list[str]] | None = None) -> list[ReviewItem]:
     selected = owners or tuple(member for member in members.rows if member.kind == 'producer' or
         member.kind == 'showrunner' and (include_unowned or
             isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) and member.doc.path in documents))
     if isinstance(selection, ExactReviewRecord):
         selected = tuple(member for member in selected if member.id == selection.owner)
-    elif linked_owners is not None and history_scope is record_store.HistoryScope.CHECKOUT:
-        selected = tuple(member for member in selected if member.id in linked_owners)
+    elif linked_questions is not None and history_scope is record_store.HistoryScope.CHECKOUT:
+        selected = tuple(member for member in selected if member.id in linked_questions)
     found: list[ReviewItem] = []
     identities_found: set[staff.StaffId] = set()
     statuses = tuple(status for status in ('open', 'closed')
@@ -1045,7 +1047,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                          else states != (ReviewState.DONE,)))
 
     def append(record: update_registration.QuestionRecord, *, unowned: bool = False) -> None:
-        if linked_owners is not None and record.owner not in linked_owners:
+        if linked_questions is not None and record.owner not in linked_questions:
             return
         if question_state(record) not in states and not (
                 retain_moved_questions and any(list_move_event(event)
@@ -1094,15 +1096,15 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                                                        strict=sources is not None, sources=sources)
                 for identity, member in registered.items():
                     if ((member is None or member.kind not in ('showrunner', 'producer'))
-                            and (linked_owners is None or history_scope is record_store.HistoryScope.ALL
-                                 or identity in linked_owners)):
+                            and (linked_questions is None or history_scope is record_store.HistoryScope.ALL
+                                 or identity in linked_questions)):
                         unowned_ids.add(identity)
                         add_owner(identity, None)
         paths: dict[Path, list[staff.StaffId]] = {}
         # History must detect shared stores before it assigns a legacy owner.
         other_archives: dict[Path, list[staff.StaffId]] = {}
         for folder, identities_in_folder in scopes.items():
-            if linked_owners is not None and linked_owners.isdisjoint(identities_in_folder):
+            if linked_questions is not None and linked_questions.keys().isdisjoint(identities_in_folder):
                 for archive in record_store.archive_folders((folder,)):
                     other_archives.setdefault(archive, []).extend(identities_in_folder)
                 continue
@@ -1113,6 +1115,18 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 owners_for_path.extend(scopes.get(path.parent, ()))
                 for parent in path.parents:
                     owners_for_path.extend(other_archives.get(parent, ()))
+        if linked_questions is not None:
+            matches = {owner: set[str]() for owner in linked_questions}
+            duplicates: set[staff.StaffId] = set()
+            for path, identities_in_path in paths.items():
+                for owner in dict.fromkeys(identities_in_path):
+                    if path.name in linked_questions.get(owner, ()):
+                        if path.name in matches[owner]:
+                            duplicates.add(owner)
+                        matches[owner].add(path.name)
+            # Use the whole owner queue when a second copy can change the order.
+            paths = {path: ids for path, ids in paths.items() if any(
+                owner in duplicates or path.name in linked_questions.get(owner, ()) for owner in ids)}
     for path, identities_in_path in paths.items():
         with guard_record(path, sources, skip=(FileNotFoundError,)) as readable:
             if not readable:
@@ -1926,13 +1940,17 @@ def read(root: Path, *, members: staff.StaffSnapshot | None = None,
     return items
 
 
+def local_review_documents(members: staff.StaffSnapshot) -> tuple[Path, ...]:
+    return tuple(dict.fromkeys(doc for member in members.rows if isinstance(member.doc, staff.LiveDoc)
+                               if (doc := record_store.local_document(member)) is not None))
+
+
 def project(root: Path, members: staff.StaffSnapshot, kinds: tuple[ReviewType, ...], states: tuple[ReviewState, ...],
             owner_options: dict[staff.StaffId, str] | None, sources: list[Path] | None,
             selection: ReviewSelection, zone: ZoneInfo, *, retain_moved_questions: bool = False,
             history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL) -> list[ReviewItem]:
     """Select the requested records and apply the shared projection."""
-    documents = tuple(dict.fromkeys(doc for member in members.rows if isinstance(member.doc, staff.LiveDoc)
-                                    if (doc := record_store.local_document(member)) is not None))
+    documents = local_review_documents(members)
     items: list[ReviewItem] = []
     question_kinds = tuple(kind for kind in kinds if kind in QUESTION_TYPES)
     if question_kinds:
