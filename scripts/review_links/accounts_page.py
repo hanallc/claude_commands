@@ -4335,16 +4335,18 @@ document.addEventListener('click',async event=>{
  if(!button || moveButton) return;
  if(moveEndpoint && !moveEndpoint.ready && isPilotNext(button)){
   await readMoveReceipts();
-  if(!moveEndpoint.ready){
-   showActionFailure(message,'The Accounts move data could not be read. Try again.');
-   return;
-  }
   if(!button.isConnected){
    const group=button.dataset.moveGroup;
    button=[...view.querySelectorAll('[data-next-button]')].find(next=>next.dataset.moveGroup===group);
   }
  }
- if(button && !moveButton) openMoveDialog(button);
+ if(button && !moveButton){
+  openMoveDialog(button);
+  if(moveEndpoint && !moveEndpoint.ready && isPilotNext(button)){
+   showActionFailure(moveError,'The Accounts move data could not be read.');
+   positionMoveDialog();
+  }
+ }
 });
 document.addEventListener('keydown',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-next-button]') : null;

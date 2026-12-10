@@ -5434,8 +5434,13 @@ window.fetch=async(path,options)=>{
    if(!failed){
     failMoveData=true;releaseMoveData();await flush();
     next('units').click();await flush();
-    check(!dialog.open && document.querySelector('[data-color-save-error]')?.textContent.includes('Try again.'),
-     'A failed pilot read stops only the pilot form.');
+    const error=field('[data-move-error]');
+    check(dialog.open && !error.hidden && error.textContent==='The Accounts move data could not be read.',
+     'The dialog shows the pilot read error.');
+    field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
+    field('[data-move-submit]').click();await flush();
+    check(!dialog.open && accountPosts.at(-1)?.group==='units' && accountPosts.at(-1)?.move_now==='claude2' &&
+     !requests.length,'The account controls still save the move.');
    }
   }
  }catch(error){failures.push(String(error));}
