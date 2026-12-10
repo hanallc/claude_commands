@@ -2019,7 +2019,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             snapshot = review_page.refresh_card_owner(root, snapshot, key)
                             include_done = view is not review_page.ReviewBodyView.TABLE or fields.get('saved') == ['1']
                             legacy = fields.get('legacy', [''])[0]
-                            content = (snapshot.linked_card(root, key, view=view, legacy=legacy)
+                            list_item = fields.get('list-item', [''])[0]
+                            selection = (self.list_review_selection(server, list_item, key)
+                                         if view is review_page.ReviewBodyView.STUDIO_QUESTION and list_item
+                                         else review_page.ListReviewCopySelection.BY_KEY)
+                            content = (snapshot.linked_card(root, key, view=view, legacy=legacy, selection=selection,
+                                                           list_item=list_item)
                                        if include_done else snapshot.body(key))
                         except LookupError as error:
                             status = 404

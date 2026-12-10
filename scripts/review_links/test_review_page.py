@@ -3874,6 +3874,29 @@ function installCardTransport(view){
         rebuilt = review_page.build_snapshot(self.root, question_queue=queue)
         self.assertEqual(review_items.source_path(rebuilt.list_detail_records[key]), current.path)
 
+    def test_linked_done_question_checks_its_copy_and_search_folders(self) -> None:
+        _, _, key, current, archive = self.linked_question_copies()
+        current.path.unlink()
+        other = self.question('Can we change the other Question?')
+        other_path = self.question_path(other)
+        queue = review_items.QuestionQueueCache()
+        snapshot = review_page.build_snapshot(self.root, question_queue=queue)
+        _ = other_path.write_bytes(other_path.read_bytes().replace(b'change the other', b'edit the other'))
+        keys = frozenset((key,))
+        cache = list_page.LinkedReviewCache(queue)
+        with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+            done, = cache.read(self.root, snapshot.members, keys=keys)
+        read.assert_not_called()
+        self.assertEqual(review_items.source_path(done), archive)
+        self.assertIs(done.state, review_items.ReviewState.DONE)
+
+        update_registration.write_question_record(current)
+        copies = cache.read(self.root, snapshot.members, keys=keys)
+        opened = review_page.pick_list_review(copies, snapshot.members)
+        assert opened is not None
+        self.assertEqual(review_items.source_path(opened), current.path)
+        self.assertIs(opened.state, review_items.ReviewState.OPEN)
+
     def test_unlinked_question_can_change_the_linked_duplicate_choice(self) -> None:
         _, _, key, current, archived = self.linked_question_copies()
         update_registration.write_question_record(replace(current, status='closed'))
@@ -4348,7 +4371,7 @@ function installCardTransport(view){
             self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
             cache.synchronize()
             cheap.assert_not_called()
-            full.assert_called_once_with(self.root)
+            full.assert_called_once_with(self.root, question_queue=cache.question_queue)
             self.assertIn(key, cache.get().records)
             self.assertNotIn('page-owner/C1', {entry['key'] for entry in cache.get().entries})
 
@@ -4399,7 +4422,7 @@ function installCardTransport(view){
             self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
             cache.synchronize()
             cache.close()
-            full.assert_called_once_with(self.root)
+            full.assert_called_once_with(self.root, question_queue=cache.question_queue)
         current = cache.get()
         self.assertIn(f'Could not load {failed}.', current.notices)
         self.assertIn(f'Could not load {unknown_folder}.', current.notices)
