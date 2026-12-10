@@ -76,6 +76,28 @@ class MergeRecordTests(unittest.TestCase):
         self.assertEqual(merge_records.resolve_items("2", ["work\n\nChange-Review-Item: L5\n"], ["List 9"]), ("L5",))
         self.assertEqual(merge_records.resolve_items("2", ["work"], ["fix the gate (List 9)"]), ("L9",))
 
+    def test_the_request_item_is_a_checked_fallback(self) -> None:
+        source, merge = self.unit_merge("work for List 9\n\nChange-Review-Item: L5")
+        base = f"{merge}^1"
+        for phase, item in (("l2607", "L2607"), ("2", "L5")):
+            with self.subTest(phase=phase):
+                items = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, base, phase=phase,
+                                                     list_item=item)
+                self.assertEqual(items, (item,))
+        saved = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, base, merge, "main",
+                                              phase="2", list_item="L5")
+        self.assertEqual(tuple(record.item for record in saved), ("L5",))
+        plain, plain_merge = self.unit_merge("plain work", phase="3")
+        plain_base = f"{plain_merge}^1"
+        self.assertEqual(merge_records.delivery_items(self.repo, DeliveryKind.MERGE, plain, plain_base,
+                                                      list_item="L6"), ("L6",))
+        with self.assertRaisesRegex(MergeRecordRefused, "names L9, but --list-item is L6; send it again with one item"):
+            _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, plain, plain_base,
+                                             subject="Deliver List 9", list_item="L6")
+        with self.assertRaisesRegex(MergeRecordRefused, "names L99999, which is not on the List"):
+            _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, plain, plain_base,
+                                             list_item="L99999")
+
     def test_a_merge_that_names_no_item_is_refused_with_its_fix(self) -> None:
         _ = self.git("checkout", "-q", "-b", "unit")
         source = self.commit("a.txt", "plain work")

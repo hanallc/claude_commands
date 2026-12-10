@@ -102,11 +102,26 @@ def phase_item(phase: str) -> str:
     return f"L{match[1]}" if match else ""
 
 
-def resolve_items(phase: str, messages: Sequence[str], subjects: Sequence[str]) -> tuple[str, ...]:
-    """The phase record first, then item trailers, then List N in the subjects."""
-    if named := phase_item(phase):
-        return (named,)
-    return tuple(sorted(change_review.named_work_items(messages, subjects)))
+class DeliveryItemConflict(MergeRecordRefused):
+    """The request item disagrees with the delivery metadata."""
+
+
+def resolve_items(phase: str, messages: Sequence[str], subjects: Sequence[str], *,
+                  list_item: str | None = None, commit: str = "", merge_message: str = "") -> tuple[str, ...]:
+    """Use the request item only when the delivery metadata names no item."""
+    phase_name = phase_item(phase)
+    saved = tuple(sorted(change_review.named_work_items((merge_message,), ()))) if merge_message else ()
+    if phase_name:
+        inferred = (phase_name,)
+    else:
+        inferred = (tuple(sorted(change_review.named_work_items(messages, ()))) or saved
+                    or tuple(sorted(change_review.named_work_items((), subjects))))
+    if list_item:
+        for named in (saved, inferred):
+            if named and list_item not in named:
+                raise DeliveryItemConflict(f"{commit[:10]} names {', '.join(named)}, but --list-item is {list_item}; "
+                                           + "send it again with one item")
+    return inferred or ((list_item,) if list_item else ())
 
 
 def refusal(kind: DeliveryKind, source: str) -> str:
@@ -173,10 +188,11 @@ def _confirmed(source: str, item: str, hidden: NoVisibleChange | None) -> NoVisi
 
 
 def delivery_items(repo: Path, kind: DeliveryKind, source: str, base: str, *, phase: str = "",
-                   subject: str = "") -> tuple[str, ...]:
+                   subject: str = "", list_item: str | None = None) -> tuple[str, ...]:
     """The List items of a delivery; refuse before the merge when it names none."""
     incoming = _incoming(repo, source, base)
-    items = resolve_items(phase, [message for _, _, message in incoming], [subject, *(row[1] for row in incoming)])
+    items = resolve_items(phase, [message for _, _, message in incoming], [subject, *(row[1] for row in incoming)],
+                          list_item=list_item, commit=source, merge_message=subject)
     if not items:
         raise MergeRecordRefused(refusal(kind, source))
     return _require_listed(kind, source, items)
@@ -190,14 +206,15 @@ class _Planned:
 
 
 def _plan_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge: str, branch: str, *,
-                   phase: str = "", subject: str = "") -> _Planned:
+                   phase: str = "", subject: str = "", list_item: str | None = None) -> _Planned:
     """The records of one delivery, one per List item, not yet saved. Raise MergeRecordRefused when it names none."""
     source = _git(repo, "rev-parse", "--verify", f"{source}^{{commit}}").strip()
     merge = _git(repo, "rev-parse", "--verify", f"{merge}^{{commit}}").strip()
     kept = {record.item: record for record in records_for_merge(merge) if record.source == source}
     incoming = _incoming(repo, source, base, merge)
     messages = [message for _, _, message in incoming]
-    items = resolve_items(phase, messages, [subject, *(row[1] for row in incoming)])
+    items = resolve_items(phase, messages, [subject, *(row[1] for row in incoming)], list_item=list_item,
+                          commit=source, merge_message=subject)
     if not items and not kept:
         raise MergeRecordRefused(refusal(kind, source))
     missing = tuple(item for item in items if item not in kept)
@@ -213,12 +230,12 @@ def _plan_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge
 
 
 def record_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge: str, branch: str, *,
-                    phase: str = "", subject: str = "") -> tuple[DeliveryRecord, ...]:
+                    phase: str = "", subject: str = "", list_item: str | None = None) -> tuple[DeliveryRecord, ...]:
     """Write one durable record per List item before main moves. Raise MergeRecordRefused to stop the merge.
 
     Records that already name this merge stay as they are, so a resume writes only the missing ones.
     """
-    planned = _plan_delivery(repo, kind, source, base, merge, branch, phase=phase, subject=subject)
+    planned = _plan_delivery(repo, kind, source, base, merge, branch, phase=phase, subject=subject, list_item=list_item)
     for record in planned.unsaved:
         save(record)
     return planned.records

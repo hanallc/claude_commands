@@ -1294,6 +1294,12 @@ Each nonempty line contains the arguments for one checkpoint.
 Batch lines refuse `--bump`, `--from-child` and `--checkpoint`.
 A batch can contain one checkpoint.
 
+A merge uses the phase item first, then the commit trailers and subjects.
+Use `--list-item` when the merge metadata names no item.
+The merge refuses a flag that conflicts with its metadata.
+A resume reads the saved merge trailer and refuses a conflicting flag.
+A child hand-off with `--list-item` saves delivery records before the push.
+
 1. Take the production merge lock. Record all running checkpoint commits in `land_runs`.
 2. Fetch the merge branch, main and the unit branches. Resolve each checkpoint to its exact commit.
 3. Open the private gate checkout. Load the saved group or create a `CLAIMED` record with the resolved commits.
