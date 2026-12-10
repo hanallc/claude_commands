@@ -308,6 +308,7 @@ class ListPageDeliveryTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_answer_alerts_the_team_without_a_delivery_line(self) -> None:
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, OWNER.id)
         item = self.studio_team_question()
         alerted = threading.Event()
 
@@ -318,7 +319,6 @@ class ListPageDeliveryTests(ListPageFixture):
             alerted.set()
 
         with (patch.object(change_page, "send_to_staff", side_effect=send),
-              patch.object(change_page, "review_alert_showrunners", return_value=(OWNER.id,)),
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin, "#show=question")
             self.studio_review_check(r"""
@@ -385,6 +385,7 @@ class ListPageDeliveryTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_overlay_hides_delivery_failure_after_form_reload(self) -> None:
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, OWNER.id)
         item = self.studio_team_question()
         source = self.add("Read the linked question", number=2)
         _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
@@ -397,7 +398,6 @@ class ListPageDeliveryTests(ListPageFixture):
             alerted.set()
 
         with (patch.object(change_page, "send_to_staff", side_effect=send),
-              patch.object(change_page, "review_alert_showrunners", return_value=(OWNER.id,)),
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
@@ -2238,12 +2238,11 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  submit(ACTION);
  const body=words=>'<p>'+words+'</p>'+html;
  const fresh=(revision,words)=>{
-  const page=document.createElement('template');
-  page.innerHTML=list().outerHTML;
-  const fresh=page.content.querySelector('[data-list-item]');
+  const page=list().cloneNode(true);
+  const fresh=page.querySelector('[data-list-item]');
   fresh.dataset.detailRevision=revision;
   recordDetails(fresh).innerHTML=body(words);
-  return page.innerHTML;
+  return studioFixtureMarkup(page);
  };
  const ask=ACTION==='question';
  const savedBody='Saved '+(ask ? 'question' : 'feedback')+'.';
