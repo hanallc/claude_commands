@@ -390,6 +390,11 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
          'pid = os.getppid()'),
     )),
     *kept_sites("scripts/message/test_send.py", Access.PROCESS, Effect.READ,
+                "Use the runner’s parent PID as a live supervisor that does not own the retired socket.", (
+        ("test_retirement_skips_a_wrong_socket_peer_and_delivers_to_the_next_supervisor",
+         'other_pid = os.getppid()'),
+    )),
+    *kept_sites("scripts/message/test_send.py", Access.PROCESS, Effect.READ,
                 "Reads the runner parent's PID for a relay record.", (
         ("test_a_reply_to_a_relay_socket_finds_the_real_sender_while_another_relay_is_live",
          'record["pid"] = os.getppid()'),

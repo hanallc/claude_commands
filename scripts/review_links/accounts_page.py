@@ -1561,8 +1561,6 @@ def models_board(reading: accounts.StatusReading) -> str:
     colors = accounts.role_colors()
     table = accounts.models_board(reading, colors)
     jobs = tuple(role for role in DOCUMENT_ROLES if any(role in row.roles for row in reading.rows))
-    for role in jobs:
-        _add_model_job_column(table, reading, role)
     columns = (*accounts.MODEL_COLUMNS[:-1],
                *(accounts.BoardColumn(key=job, heading=job, align="right") for job in jobs),
                accounts.MODEL_COLUMNS[-1])
@@ -1580,43 +1578,6 @@ def models_board(reading: accounts.StatusReading) -> str:
             + 'data-detail-columns="0,1">'
             + f'<h2>Models</h2><div class="scroll"><table aria-label="Models"><thead><tr>{head}</tr></thead>'
             + f'<tbody>{rows}</tbody></table></div></section>')
-
-
-def _add_model_job_column(table: accounts.ModelsBoard, reading: accounts.StatusReading, role: str) -> None:
-    counts: Counter[tuple[str, str]] = Counter()
-    names: dict[tuple[str, str], list[str]] = {}
-    for row in reading.rows:
-        for model, count in row.models_by_role.get(role, Counter[accounts.ObservedSessionModel]()).items():
-            effort = model.effort + ("-launch" if model.launch_only else "")
-            counts[model.model, effort] += count
-        if role not in row.roles:
-            continue
-        index = row.roles.index(role)
-        activity = row.role_counts[index] if index < len(row.role_counts) else accounts.NoRoleCount()
-        if isinstance(activity, accounts.RoleSessionCounts):
-            counts["unknown", "-"] += activity.total - row.models_by_role.get(role, Counter()).total()
-        for model, sessions in row.model_names_by_role.get(role, {}).items():
-            key = ((model.model, model.effort + ("-launch" if model.launch_only else ""))
-                   if isinstance(model, accounts.ObservedSessionModel) else ("unknown", "-"))
-            names.setdefault(key, []).extend(sessions.names)
-    counts["total", ""] = counts.total()
-    names["total", ""] = [name for sessions in names.values() for name in sessions]
-    keys = [(row["model_name"], row["effort"]) for row in table.rows]
-    for row, key in zip(table.rows, keys):
-        row["cells"][role] = [accounts.BoardSpan(text=str(counts[key]), kind="fact",
-                                                tone="default" if counts[key] else "inactive")]
-        if sessions := names.get(key):
-            row["session_names"][role] = tuple(sorted(sessions, key=str.casefold))
-            row["session_names"]["total"] = tuple(sorted((*row["session_names"].get("total", ()), *sessions),
-                                                         key=str.casefold))
-    for suffix, descending in (("", True), ("-reverse", False)):
-        order: list[accounts.AccountRowPlacement] = []
-        previous = ""
-        for index in sorted(range(len(keys) - 1), key=lambda index: counts[keys[index]], reverse=descending):
-            name = keys[index][0]
-            order.append(accounts.AccountRowPlacement(index=index, details=name != previous))
-            previous = name
-        table.orders[role + suffix] = order
 
 
 def _step_markup(step: token_expiry.RenewalStep) -> str:

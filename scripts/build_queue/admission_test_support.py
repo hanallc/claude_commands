@@ -16,6 +16,7 @@ import errno
 import math
 import os
 import json
+import re
 from pathlib import Path
 import select
 from selectors import EVENT_READ, EVENT_WRITE
@@ -781,11 +782,23 @@ class AdmissionFixture(ExitStack):
                 return [wire.parse_reply(stream.readline())]
 
     def occupy_host(self) -> wire.Admitted:
-        """Keep one measured run active without another memory keep-aside."""
+        """Keep one measured run active without another memory keep-aside.
+
+        The scenery run gets room to start, then the test's own memory reading returns (List 2671).
+        """
+        meminfo = self.readings.host_path
+        saved = meminfo.read_text() if meminfo.exists() else None
+        if saved is not None:
+            _ = meminfo.write_text(re.sub(r"^MemAvailable:.*$", "MemAvailable: " + str(60 * GIB // 1024) + " kB",
+                                          saved, flags=re.MULTILINE))
         with self.loop_turn():
             request = self.request(need=GIB, run=self.run_owner())
             request = replace(request, sidecar=str(self.scope(request.owner)))
-            grant = only_admitted(self.server.handle_request(request))
+            try:
+                grant = only_admitted(self.server.handle_request(request))
+            finally:
+                if saved is not None:
+                    _ = meminfo.write_text(saved)
             self.scenery_reservations.add(grant.reservation)
             self.allow_next_start()
             return grant

@@ -1308,6 +1308,26 @@ document.querySelector('#result').textContent = JSON.stringify({
         self.assertEqual(testing["duration"].get("style"), "--dur-h:4.0;--dur-s:92.0%;--dur-l:56.0%")
         self.assertIsNone(other["duration"].get("data-dur"))
 
+    def test_running_duration_turns_yellow_at_20_minutes_and_red_after_40_minutes(self) -> None:
+        cases = (
+            (20 * 60 - 1, "--dur-h:105.0;--dur-s:60.0%;--dur-l:55.0%"),
+            (20 * 60, "--dur-h:58.0;--dur-s:88.0%;--dur-l:57.0%"),
+            (40 * 60, "--dur-h:46.0;--dur-s:88.0%;--dur-l:57.0%"),
+            (40 * 60 + 1, "--dur-h:4.0;--dur-s:55.0%;--dur-l:64.0%"),
+        )
+        read_at = 3700
+        data = {"total": 64, "cap": 48, "taken": 4, "read_at": read_at, "waiters": [],
+                "walk": [{"name": f"run at {seconds} seconds", "queued": True, "started_at": read_at - seconds,
+                          "used": 1, "reserved": 0, "counted": 1} for seconds, _ in cases]}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        root = ElementTree.fromstring(f"<root>{rendered}</root>")
+        for index, (seconds, style) in enumerate(cases):
+            with self.subTest(seconds=seconds):
+                cell = root.find(f".//tr[@data-tip='row:fixture-run-{index}']/td[@class='duration']")
+                assert cell is not None
+                self.assertEqual(cell.get("data-dur"), "")
+                self.assertEqual(cell.get("style"), style)
+
     def test_a_waiting_row_note_shows_only_its_reason_and_the_hover_shows_the_job_start(self) -> None:
         started = "10:14 PST · 1h 10m ago"
         held = "natedev is held by fps for Phase 3 timing; waiting for release"
@@ -2577,7 +2597,7 @@ document.querySelector('#result').textContent = JSON.stringify(
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "waiters": [], "walk": [{
             "kind": "mac-unavailable", "name": "Mac builds", "unit": "—", "machine": "mac",
             "started_at": 0, "read_at": 0, "used": {"kind": "MacMemoryUnavailable"},
-            "stage": {"kind": "MacStageUnavailable"}, "status": "Mac reading is old · age unavailable"}]}
+            "stage": {"kind": "MacStageUnavailable"}, "status": "Mac not read yet"}]}
         result = cast(list[str], self.page_expression(
             "(renderWalk(data), [$('walk').innerHTML, tooltipHtml('row:fixture-run-0', data)])", data, walk=True))
         root = ElementTree.fromstring(f"<root>{result[0]}</root>")
@@ -2587,10 +2607,8 @@ document.querySelector('#result').textContent = JSON.stringify(
             self.assertEqual(row.findtext(f"td[@class='{column}']"), "—")
         self.assertIsNone(row.find("td[@class='pid']"))
         self.assertEqual(step_text(row, "th[@class='step']"), "")
-        # List 913: only the Mac reading status says unavailable, once, in the tooltip; the row cells do not.
-        self.assertNotIn("unavailable", result[0])
-        self.assertEqual(result[1].count("unavailable"), 1)
-        self.assertNotIn("Mac not read yet", result[0] + result[1])
+        self.assertNotIn("unavailable", result[0] + result[1])
+        self.assertEqual(result[1].count("Mac not read yet"), 1)
 
     def test_queue_notes_appear_once_in_their_row_tooltips(self) -> None:
         room = {"unavailable": "", "rows": [{"label": "Queue cap", "gib": 11.3},
