@@ -4738,6 +4738,18 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     with self.assertRaisesRegex(ValueError, 'The result has a different module list'):
                         cloud_gate.validate_run_modules(run, request)
 
+    def test_result_requires_the_requested_import_check(self) -> None:
+        test = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, 'OK')
+        check = gate.GateJobResult('imports', 'python', 1, 1, 'Import failed', kind=gate.GateJobKind.IMPORT_CHECK)
+        request = {**self.request, 'imports': ['scripts/fixture/item.py']}
+        run = gate_box.decode_run(gate_box.encode_run(gate.GateRun((test, check), 1, 1)))
+        cloud_gate.validate_run_modules(run, request)
+        self.assertFalse(run.passed)
+        for jobs in ((test,), (test, check, check)):
+            with self.subTest(jobs=jobs):
+                with self.assertRaisesRegex(ValueError, 'different Python import job list'):
+                    cloud_gate.validate_run_modules(gate.GateRun(jobs, 1, 1), request)
+
     def test_missing_final_log_uses_the_machine_loss_retry(self) -> None:
         self.fake.has_log = False
         self.assertEqual(self.execute()['status'], 'machine-lost')

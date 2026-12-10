@@ -57,10 +57,10 @@ from scripts.mac_test.claim_state import (
     PLACED_GUEST_ATTEMPT_PREFIX,
     placed_guest_attempt as _placed_guest_attempt,
 )
-from scripts.production.gate_modules import GateRefused, discover_test_modules
+from scripts.production.gate_modules import GateRefused, discover_test_modules, read_import_paths
 from scripts.production.gate_routes import (
     AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, NoGateRecord,
-    RecordSelection, SuiteMode, TreeSelection,
+    RecordSelection, SuiteMode, TreeSelection, validate_import_job,
 )
 from scripts.test_times import gate_record
 from scripts.test_times.gate_record import TYPE_CHECK_JOB
@@ -462,6 +462,7 @@ class GuestRequest(GuestRunRequest):
     mode: str
     full: bool
     selection: list[str] | Literal['all']
+    imports: NotRequired[list[str]]
     type_dirs: list[str]
     # natedev's basedpyright as a pip requirement; the guest installs it, as the AWS box does.
     type_checker: str
@@ -3430,7 +3431,9 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
     modules = tuple(f'scripts/{job.suite}/{job.module}' for job in test_jobs)
     if len(modules) != len(source.modules) or frozenset(modules) != source.modules:
         raise GuestUnavailable('the guest result has a different module list')
-    type_jobs = tuple((job.kind, job.suite, job.module) for job in run.jobs if job.kind is not GateJobKind.TEST_MODULE)
+    validate_import_job(run, expected=bool(request.get('imports')))
+    type_jobs = tuple((job.kind, job.suite, job.module) for job in run.jobs
+                      if job.kind not in (GateJobKind.TEST_MODULE, GateJobKind.IMPORT_CHECK))
     expected = ((GateJobKind.TYPE_CHECK, *TYPE_CHECK_JOB),) if request['type_dirs'] else ()
     if type_jobs != expected:
         raise GuestUnavailable('the guest result has a different type-check job list')
@@ -3634,6 +3637,8 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                                type_checker=(gate.type_checker_requirement() or '') if relative_type_dirs else '',
                                module_time_limit_s=module_time_limit_s, run_time_limit_seconds=run_time_limit_seconds,
                                jobs=settings.jobs, unit=unit)
+        if isinstance(selected, TreeSelection) and selected.imports:
+            request['imports'] = list(selected.imports)
         try:
             with reservation() as claim:
                 try:
@@ -4411,6 +4416,8 @@ def run_copy(request_path: Path, reply: int) -> None:
                 suites = gate.run_suites
                 if hasattr(gate, 'MacLinuxGuestGateParent'):
                     suites = partial(suites, suite_location=gate.MacLinuxGuestGateParent(gate_parent, home))
+                if 'imports' in request:
+                    suites = partial(suites, imports=read_import_paths(request['imports']))
                 with report_guest_memory(request['attempt'], reply, report.lock):
                     run = suites(repo, type_dirs=tuple(map(str, type_dirs)), full=request['full'],
                                  mode=SuiteMode(request['mode']), machine=machine,

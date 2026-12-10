@@ -9,7 +9,7 @@ except FileNotFoundError:
 
 import argparse
 from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import fcntl
@@ -21,25 +21,21 @@ import os
 from pathlib import Path
 import re
 import shlex
-import signal
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Literal, TypedDict, cast
 from uuid import uuid4
-
-from scripts.lib import process_group
 
 from scripts.lib import build_folders, conf
 from scripts.lib.copy_record import CopyError
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_failure import failure_detail
+from scripts.production.gate_modules import FAST_TRACK_IMPORTS, read_import_paths
 
 
 CHECK_ENV_EXCLUSIONS = ("PYTHONUNBUFFERED", "REFUSAL_WATCH_INVENTORY", "STAFF_OPERATION_FD")
-CHECK_LIMIT_REFUSAL = "over the fast-track time limit; use the normal path"
 
 
 class Refused(Exception):
@@ -54,7 +50,6 @@ class PublishedFailure(Exception):
 class FastTrackLimits:
     max_changed_lines: int
     max_files: int
-    check_time_limit_seconds: float
     max_push_attempts: int
     refused_paths: tuple[str, ...]
 
@@ -122,7 +117,6 @@ def limits(settings_read: conf.ConfigRead) -> FastTrackLimits:
     return FastTrackLimits(
         max_changed_lines=settings_read.whole("max_changed_lines"),
         max_files=settings_read.whole("max_files"),
-        check_time_limit_seconds=settings_read.number("check_time_limit_seconds"),
         max_push_attempts=settings_read.whole("max_push_attempts"),
         refused_paths=settings_read.words("refused_paths"),
     )
@@ -367,32 +361,14 @@ def mark_reviewed(unit: str, commits: list[str], review_pass: str) -> None:
                 save_attempt(path, attempt)
 
 
-def check_command(command: list[str], repo: Path, environment: dict[str, str], deadline: float) -> None:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise Refused(CHECK_LIMIT_REFUSAL)
-    with tempfile.TemporaryFile() as output:
-        process = subprocess.Popen(command, cwd=repo, env=environment, stdout=output,
-                                   stderr=subprocess.STDOUT, start_new_session=True, pass_fds=COMMAND_LOCKS.get())
-        try:
-            _ = process.wait(timeout=remaining)
-        except subprocess.TimeoutExpired as error:
-            with suppress(ProcessLookupError):
-                process_group.send_process_group(process.pid, signal.SIGKILL)
-            _ = process.wait()
-            raise Refused(CHECK_LIMIT_REFUSAL) from error
-        _ = output.seek(0)
-        text = output.read().decode(errors="replace")
-    print(text, end="" if text.endswith("\n") else "\n")
-    if process.returncode != 0:
-        raise Refused(f"fast check failed: {' '.join(command)}")
-
-
-def check_modules(repo: Path, commit: str, owner: str, modules: set[Path]) -> None:
+def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], imports: tuple[str, ...]) -> None:
     from scripts.build_queue.first_step import FirstStepRefused
     from scripts.copies import copies
 
-    command = ["./scripts/lib/py", "scripts/production/gate.py", "--tests-only"]
+    gate_script = "scripts/production/gate.py"
+    if imports and "FAST_TRACK_IMPORTS" not in (repo / gate_script).read_text(encoding="utf-8"):
+        raise Refused("The candidate gate cannot check imports. Merge main first.")
+    command = ["./scripts/lib/py", gate_script, "--tests-only"]
     for module in sorted(modules):
         if not module.is_relative_to("scripts") or len(module.parts) < 3:
             raise Refused(f"test module must be in a suite folder under scripts/: {module}")
@@ -400,7 +376,9 @@ def check_modules(repo: Path, commit: str, owner: str, modules: set[Path]) -> No
     args = copies.CopyArguments(repo=str(repo), owner=owner)
     excluded = {key: os.environ.pop(key) for key in CHECK_ENV_EXCLUSIONS if key in os.environ}
     try:
-        status = copies.run_copy(args, command, copies.CommittedSource(commit), copies.NO_MERGE)
+        assignments = {FAST_TRACK_IMPORTS: json.dumps(imports)} if imports else None
+        status = copies.run_copy(args, command, copies.CommittedSource(commit), copies.NO_MERGE,
+                                 assignments=assignments)
     except copies.RunTerminated as error:
         raise Refused("the queued fast check was stopped") from error
     except FirstStepRefused as error:
@@ -414,22 +392,18 @@ def check_modules(repo: Path, commit: str, owner: str, modules: set[Path]) -> No
 def fast_check(repo: Path, commit: str, owner: str, paths: list[str], config: FastTrackLimits) -> None:
     check_paths(paths, config)
     python_paths = [Path(p) for p in paths if p.endswith(".py")]
-    python_files = [p for p in python_paths if (repo / p).is_file()]
+    try:
+        imports = read_import_paths([p.as_posix() for p in python_paths if (repo / p).is_file()])
+    except ValueError as error:
+        raise Refused(str(error)) from error
     modules: set[Path] = set()
     for path in python_paths:
         if path.name.startswith("test_") and (repo / path).is_file():
             modules.add(path)
         for pattern in (f"test_{path.stem}.py", f"test_{path.stem}_*.py"):
             modules.update(p.relative_to(repo) for p in (repo / path.parent).glob(pattern))
-    if modules:
-        check_modules(repo, commit, owner, modules)
-    deadline = time.monotonic() + config.check_time_limit_seconds
-    environment = {key: value for key, value in os.environ.items() if key not in CHECK_ENV_EXCLUSIONS}
-    for path in python_files:
-        module = ".".join(path.with_suffix("").parts)
-        if not all(part.isidentifier() for part in module.split(".")):
-            raise Refused(f"not a Python package module: {path}")
-        check_command([sys.executable, "-c", f"import {module}"], repo, environment, deadline)
+    if modules or imports:
+        check_modules(repo, commit, owner, modules, imports)
 
 
 def drop_recovery_refs(runner: GitRunner, repo: Path, prefix: str) -> None:

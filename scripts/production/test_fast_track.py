@@ -43,7 +43,6 @@ COMMAND = REPOSITORY / "scripts/production/fast_track.py"
 FAST_TRACK_LIMITS = {
     "max_changed_lines": "# whole: 1..\n",
     "max_files": "# whole: 1..\n",
-    "check_time_limit_seconds": "# range: 5e-324..\n",
     "max_push_attempts": "# whole: 1..\n",
     "fetch_lock_attempts": "# whole: 1..\n",
     "fetch_lock_wait_seconds": "# range: 0..\n",
@@ -92,39 +91,49 @@ class ChangedValueTests(unittest.TestCase):
             output.write(json.dumps(row) + "\\n")
 '''.replace("__HANG_GUARD__", str(TEST_HANG_GUARD_SECS))
 
-FIXTURE_GATE_RUNNER = '''from collections.abc import Sequence
-import json
+FIXTURE_GATE_RUNNER = '''import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 
+from scripts.aws_target import cloud_gate
 from scripts.build_queue import admission_wire
 from scripts.production import gate
+from scripts.production.gate_modules import FAST_TRACK_IMPORTS, read_import_paths
 from scripts.test_times.gate_record import NoGateTimeLimit
 
-def run_named_modules(repo: Path, names: Sequence[str], mode: gate.SuiteMode) -> gate.GateRun:
+def checked_gate_target(args):
+    assert args.prepared_copy
+    assert FAST_TRACK_IMPORTS not in os.environ
     assignment = admission_wire.read_assignment(Path(os.environ["BUILDLOG_PLACEMENT_FILE"])).assignment
     assert assignment.episode == os.environ["BUILDLOG_PLACEMENT_EPISODE"]
-    destination = assignment.destination
-    commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-    with Path(os.environ["FAST_TRACK_TEST_EVENTS"]).open("a") as output:
-        output.write(json.dumps({"kind": "gate", "cwd": str(repo), "modules": list(names), "commit": commit,
-                                 "target": destination.target, "provider": destination.provider}) + "\\n")
-    # Run the suite locally to simulate the AWS guest.
-    return gate.run_suites(repo, mode=mode, machine=gate.WholeMachine(),
-                           selected=gate.NamedModules(tuple("scripts/" + name for name in names)),
-                           time_limit=NoGateTimeLimit("named modules"))
+    return gate.AwsGateAssignment(assignment)
 
-gate.run_named_modules = run_named_modules
-gate.checked_gate_target = lambda args: "natedev"
+def run_guest(repo, *, assignment, selected, mode, module_time_limit_s, **options):
+    destination = assignment.destination
+    assert destination.target == "claude-aws"
+    request = cloud_gate.prepare_request(repo, Path(os.environ["FAST_TRACK_TEST_CONTROL"]) / "aws-request",
+                                         mode, module_time_limit_s, selected=selected)
+    with Path(os.environ["FAST_TRACK_TEST_EVENTS"]).open("a") as output:
+        output.write(json.dumps({"kind": "gate", "cwd": str(repo),
+                                 "modules": [name.removeprefix("scripts/") for name in request["modules"]],
+                                 "imports": request.get("imports", []), "commit": request["commit"],
+                                 "target": destination.target, "provider": destination.provider}) + "\\n")
+    run = gate.run_suites(repo, mode=mode, machine=gate.WholeMachine(),
+                          selected=gate.SelectedModules(tuple(request["modules"])),
+                          imports=read_import_paths(request.get("imports", [])),
+                          module_time_limit_s=request["module_time_limit_s"],
+                          time_limit=NoGateTimeLimit("the fixture has no gate history"))
+    cloud_gate.validate_run_modules(run, request)
+    return run
+
+cloud_gate.route = run_guest
+gate.checked_gate_target = checked_gate_target
 raise SystemExit(gate.main())
 '''
 GATE_FIXTURE = f'''import os
 import sys
 
-with os.fdopen(int(os.environ.pop("BUILDLOG_PREPARED_GATE_FD")), "rb") as handoff:
-    assert handoff.read(32) == f"{{os.getpid()}}\\n".encode("ascii")
 checkout = os.getcwd()
 os.chdir({str(REPOSITORY)!r})
 shim = {str(REPOSITORY / "scripts/lib/py")!r}
@@ -432,7 +441,7 @@ class FastTrackTests(MergeCheckpointFixture):
         })
         _ = self.env.pop("FAST_TRACK_TEST_RECORD_GIT", None)
         self.settings = {
-            "max_changed_lines": 100, "max_files": 10, "check_time_limit_seconds": 30,
+            "max_changed_lines": 100, "max_files": 10,
             "max_push_attempts": 2, "fetch_lock_attempts": 3, "fetch_lock_wait_seconds": 0,
             "refused_paths": ["scripts/production/add_unit.py", "scripts/production/gate.py",
                               "scripts/production/staff.py", "scripts/agents/*.py", "private-hooks/", "**/staff.json"],
@@ -482,7 +491,7 @@ owner.verify=verify
 targets=claude-aws,mac-linux,natedev
 enabled.claude-aws=on
 lanes.claude-aws.claude_commands=1
-enabled.natedev=on
+enabled.natedev=off
 lanes.natedev.claude_commands=0
 enabled.mac-linux=off
 """)
@@ -1290,6 +1299,7 @@ enabled.mac-linux=off
         tests = self.observations("test")
         self.assertEqual(self.observations("gate"), [{
             "kind": "gate", "cwd": tests[0]["cwd"], "modules": ["sample/test_item.py", "sample/test_item_extra.py"],
+            "imports": ["scripts/sample/item.py"],
             "commit": tip, "target": "claude-aws", "provider": "scaler",
         }])
         self.assertEqual({row["module"] for row in tests}, {"test_item", "test_item_extra"})
@@ -1303,6 +1313,7 @@ enabled.mac-linux=off
         self.assertEqual(self.observations("types"), [])
         checks = self.observations("check")
         self.assertEqual(len(checks), 1)
+        self.assertEqual(checks[0]["cwd"], tests[0]["cwd"])
         self.assertFalse(checks[0]["lock_held"], checks)
         self.assertTrue(any(row["value"] == "after" for row in self.observations("import")))
         for row in [*tests, *checks]:
@@ -1330,10 +1341,17 @@ enabled.mac-linux=off
         self.assertEqual(self.observations("types"), [])
         self.assertEqual([row["module"] for row in self.observations("test")], ["test_added"])
 
+    @process_boundary
     def test_import_with_empty_suite_text_and_nonzero_exit_refuses_the_patch(self) -> None:
         path = "scripts/sample/added.py"
-        self.write(self.unit, path, "print('Ran 0 tests')\nraise SystemExit(5)\n")
-        self.assert_refused(self.fast_track(path), "fast check failed")
+        self.write(self.unit, path, "print('Ran 0 tests in 0.0s\\nNO TESTS RAN')\nraise SystemExit(5)\n")
+        self.write(self.unit, "scripts/sample/test_added.py", "# This module has no tests.\n")
+        result = self.fast_track(path, "scripts/sample/test_added.py")
+        self.assert_refused(result, f"Python import failed: {path}")
+        self.assertIn("sample/test_added.py exit=0", result.stdout)
+        run, = self.observations("gate")
+        self.assertEqual(run["modules"], ["sample/test_added.py"])
+        self.assertEqual(run["imports"], [path, "scripts/sample/test_added.py"])
         self.assertEqual(self.observations("types"), [])
 
     @process_boundary
@@ -1347,11 +1365,15 @@ enabled.mac-linux=off
         self.assertIn("scripts/sample/added.py", self.git("ls-tree", "-r", "--name-only", "main", cwd=self.origin))
         self.assertFalse((self.unit / path).exists())
 
+    @process_boundary
     def test_import_failure_without_a_direct_test_refuses_the_patch(self) -> None:
         path = "scripts/sample/added.py"
         self.write(self.unit, path, "raise RuntimeError('broken package import')\n")
-        self.assert_refused(self.fast_track(path))
-        self.assertEqual(self.observations("gate"), [])
+        self.assert_refused(self.fast_track(path), "broken package import")
+        run, = self.observations("gate")
+        self.assertEqual((run["target"], run["modules"], run["imports"]), ("claude-aws", [], [path]))
+        self.assertEqual(self.git("show", f"{run['commit']}:{path}", cwd=self.unit),
+                         "raise RuntimeError('broken package import')")
 
     def test_no_change_and_outside_paths_are_refused_without_a_push(self) -> None:
         self.assert_refused(self.fast_track())
@@ -1375,7 +1397,6 @@ enabled.mac-linux=off
         valid = self.settings.copy()
         invalid: dict[str, list[object]] = {
             "max_changed_lines": [0, -1, 1.5, "many", True], "max_files": [0, -1, 1.5, "many", True],
-            "check_time_limit_seconds": [0, -1, "soon", True],
             "max_push_attempts": [0, -1, 1.5, "many", True], "refused_paths": ["", "   "],
         }
         for key, values in invalid.items():
@@ -1444,24 +1465,6 @@ enabled.mac-linux=off
         self.assert_refused(result)
         self.assertEqual(result.stderr, "fast-track: No eligible gate target. The queue is closed.\n")
 
-    def test_local_import_deadline_starts_after_the_queued_tests(self) -> None:
-        path = "scripts/sample/item.py"
-        config = fast_track.FastTrackLimits(100, 10, 5, 1, ())
-        now = 100.0
-
-        def finish_tests(*_args: object) -> None:
-            nonlocal now
-            now = 106.0
-
-        clock = SimpleNamespace(monotonic=lambda: now)
-        with (patch.object(fast_track, "time", clock),
-              patch.object(fast_track, "check_modules", side_effect=finish_tests) as tests,
-              patch.object(fast_track, "check_command") as imports):
-            fast_track.fast_check(self.unit, self.initial, "alpha", [path], config)
-        tests.assert_called_once_with(self.unit, self.initial, "alpha",
-                                      {Path("scripts/sample/test_item.py"), Path("scripts/sample/test_item_extra.py")})
-        self.assertEqual(imports.call_args.args[-1], 111.0)
-
     @process_boundary
     def test_gate_tripwire_markers_prevent_the_push(self) -> None:
         path = "scripts/sample/test_added.py"
@@ -1499,9 +1502,9 @@ enabled.mac-linux=off
         self.assertEqual(len(self.observations("check")), 1)
         self.assertEqual(self.records(), [])
 
-    def test_check_time_limit_stops_the_check_process_group(self) -> None:
-        self.settings["check_time_limit_seconds"] = 5
-        self.save_config()
+    @process_boundary
+    def test_aws_module_time_limit_stops_the_import_process_group(self) -> None:
+        _ = write_config_fixture(self.config.parent / "cloud_gate.conf", "module_time_limit_s=5\n")
         pid_file = self.root / "check-descendant.pid"
         self.env["FAST_TRACK_DESCENDANT_PID"] = str(pid_file)
         # The alarm is longer than the test deadline.
@@ -1519,7 +1522,7 @@ signal.alarm(int(os.environ["FAST_TRACK_FIXTURE_ALARM_SECS"]))
 signal.pause()
 ''')
         result = self.fast_track(path)
-        self.assert_refused(result, "over the fast-track time limit; use the normal path")
+        self.assert_refused(result, "still running after 5 s, the module time limit")
         self.assertTrue(pid_file.exists(), "the limit must stop a running check")
         pid = int(pid_file.read_text())
 
