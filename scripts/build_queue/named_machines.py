@@ -95,6 +95,13 @@ def _local_by_code(request: wire.PlacementRequest) -> bool:
     return request.route == target_config.WRITES_TREE and target_config.command_writes_tree(request.constraints.command)
 
 
+def permission_route(permission: wire.MachinePermission) -> target_config.StepRoute:
+    """The route of a step that a producer pinned: natedev runs it on the local route; another machine is a pin."""
+    if permission.machine == LOCAL_MACHINE:
+        return target_config.LocalRequired(f"producer {permission.producer} pinned this run to natedev")
+    return target_config.PinnedTarget(permission.machine)
+
+
 def refusal(machines: tuple[str, ...], role: NotProducer) -> str:
     return f"{wire.NAMED_MACHINES_RULE} This run asks for {', '.join(machines)}, and the caller is {role.reason}."
 

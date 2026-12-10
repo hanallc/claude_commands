@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from functools import cached_property
 import io
 import json
@@ -14,6 +15,7 @@ import unittest
 from unittest import mock
 import uuid
 
+from scripts.build_queue import admission_client as client
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import named_machines, placement
@@ -335,7 +337,7 @@ class CommandWritesTreeTests(unittest.TestCase):
 
 
 class MachinePermissionTests(unittest.TestCase):
-    """List 2602: a producer lets the next run of one staff member name machines."""
+    """List 2602: a producer pins the next run of one staff member to one machine; the run passes no flag."""
 
     showrunner: staff.StaffRow = staff_row("showrunner", "builds", SHOWRUNNER_SESSION)
 
@@ -343,68 +345,93 @@ class MachinePermissionTests(unittest.TestCase):
     def case(self) -> ServiceCase:
         case = ServiceCase(self.enterContext(AdmissionFixture()))
         case.fixture.member_row = lambda reference: self.showrunner if reference == "builds" else None
-        path = case.fixture.root / "build_admission.conf"
-        _ = path.write_text(path.read_text() + "# whole: 1..1440\nnamed_machine_permission.unused_minutes=60\n")
-        case.fixture.restart()
         return case
 
-    def allow(self, member: str = "builds", machines: tuple[str, ...] = ("mac",),
+    def allow(self, member: str = "builds", machine: str = "mac", minutes: float = 60,
               words: str = "Mac proof for List 2602") -> list[wire.Reply]:
         self.case.role_for(named_machines.ProducerCaller("bob"))
         peer, other = socket.socketpair()
         with peer, other:
-            return self.case.fixture.server.handle_request(
-                wire.MachinePermissionRequest(uuid.uuid4().hex, member, machines, words), service.Connection(peer))
+            return self.case.fixture.server.handle_request(wire.MachinePermissionRequest(
+                uuid.uuid4().hex, member, machine, self.case.fixture.clock.now() + minutes * 60, words),
+                service.Connection(peer))
 
     def as_showrunner(self) -> None:
         self.case.role_for(named_machines.NotProducer("the showrunner builds", str(self.showrunner.id)))
 
-    def mac_request(self, run: wire.RunIdentity | wire.NoRun | None = None) -> wire.PlacementRequest:
-        request = self.case.request(caller_supplied=True, names=("mac",))
-        return request if run is None else replace(request, run=run)
-
-    def test_a_showrunner_run_with_permission_is_admitted_and_its_later_steps_keep_it(self) -> None:
-        self.assertEqual(self.allow(), [wire.MachinePermissionGranted("builds", ("mac",), self.case.fixture.clock.now() + 3600)])
-        self.as_showrunner()
-        first = self.mac_request()
+    def step(self, run: wire.RunIdentity | wire.NoRun | None = None) -> tuple[wire.PlacementRequest, str]:
+        """Send one step with no machine in it; return the request and the service's log."""
+        request = self.case.request(names=None)
+        request = request if run is None else replace(request, run=run)
         stderr = io.StringIO()
         with redirect_stderr(stderr):
-            self.assertEqual(named_refusals(self.case.replies(first)), [])
-        written = stderr.getvalue()
-        self.assertIn("admitted: builds names mac; producer bob allowed this run: Mac proof for List 2602", written)
-        self.assertEqual(named_refusals(self.case.replies(self.mac_request(first.run))), [], "a later step of the same run")
-        refusal, = named_refusals(self.case.replies(self.mac_request()))
-        self.assertTrue(refusal.startswith(REFUSAL_HEAD))
+            self.assertEqual(named_refusals(self.case.replies(request)), [])
+        return request, stderr.getvalue()
 
-    def test_the_permission_covers_only_the_machines_it_names(self) -> None:
+    def test_the_permission_pins_the_next_run_and_its_later_steps(self) -> None:
+        until = self.case.fixture.clock.now() + 3600
+        self.assertEqual(self.allow(), [wire.MachinePermissionGranted("builds", "mac", until)])
+        self.as_showrunner()
+        first, written = self.step()
+        self.assertIn("producer bob pinned this run of builds to mac: Mac proof for List 2602", written)
+        permission = self.case.fixture.server.machine_permissions[str(self.showrunner.id)]
+        self.assertEqual(permission.run, first.run, "the first step binds the run")
+        self.assertEqual(named_machines.permission_route(permission), target_config.PinnedTarget("mac"))
+        _ = self.step(first.run)
+        self.assertIn(str(self.showrunner.id), self.case.fixture.server.machine_permissions, "a later step of the same run")
+        _, written = self.step(wire.RunIdentity(first.owner.pid + 1, first.owner.start_time))
+        self.assertNotIn("pinned", written, "another run of the member is not pinned while the first lives")
+
+    def test_a_flag_that_asks_for_the_permitted_machine_is_still_refused(self) -> None:
         _ = self.allow()
         self.as_showrunner()
-        self.assertEqual(len(named_refusals(self.case.replies(self.case.request(caller_supplied=True)))), 1)
+        self.assertEqual(len(named_refusals(self.case.replies(self.case.request(caller_supplied=True, names=("mac",))))), 1)
 
-    def test_an_unused_permission_ends_after_the_configured_minutes(self) -> None:
+    def test_an_unused_permission_ends_at_its_time(self) -> None:
         _ = self.allow()
         self.case.fixture.clock.advance(3600)
         self.as_showrunner()
-        self.assertEqual(len(named_refusals(self.case.replies(self.mac_request()))), 1)
+        _, written = self.step()
+        self.assertNotIn("pinned", written)
         self.assertEqual(self.case.fixture.server.machine_permissions, {})
 
-    def test_only_a_producer_gives_a_permission_to_a_known_member(self) -> None:
+    def test_natedev_is_the_local_route(self) -> None:
+        permission = wire.MachinePermission("1", "builds", "bob", "natedev", "proof", 0.0)
+        self.assertEqual(named_machines.permission_route(permission),
+                         target_config.LocalRequired("producer bob pinned this run to natedev"))
+
+    def test_only_a_producer_gives_a_permission_to_a_known_member_for_a_known_machine(self) -> None:
         peer, other = socket.socketpair()
         with peer, other:
             self.as_showrunner()
             self.assertEqual(self.case.fixture.server.handle_request(
-                wire.MachinePermissionRequest("r", "builds", ("mac",), "proof"), service.Connection(peer)),
+                wire.MachinePermissionRequest("r", "builds", "mac", self.case.fixture.clock.now() + 60, "proof"),
+                service.Connection(peer)),
                 [wire.Refused("only a producer can give a machine permission; the caller is the showrunner builds")])
         self.assertEqual(self.allow(member="nobody"), [wire.Refused("no staff member is named nobody")])
         self.assertEqual(self.allow(words=" "), [wire.Refused(
-            "a machine permission needs a staff member, at least one machine and the reason in words")])
+            "a machine permission needs a staff member, a machine and the reason in words")])
+        self.assertEqual(self.allow(minutes=0), [wire.Refused("a machine permission needs an end time in the future")])
+        refusal, = self.allow(machine="mars")
+        self.assertIsInstance(refusal, wire.Refused)
+        self.assertTrue(isinstance(refusal, wire.Refused) and refusal.reason.startswith("no machine is named mars"))
         self.assertEqual(self.case.fixture.server.machine_permissions, {})
 
     def test_the_permission_survives_a_service_restart(self) -> None:
         _ = self.allow()
         self.case.fixture.restart()
         self.as_showrunner()
-        self.assertEqual(named_refusals(self.case.replies(self.mac_request())), [])
+        _, written = self.step()
+        self.assertIn("pinned this run of builds to mac", written)
+
+
+class PermissionEndTests(unittest.TestCase):
+    def test_the_end_is_the_next_clock_time(self) -> None:
+        now = datetime(2026, 12, 9, 23, 30, tzinfo=UTC)
+        self.assertEqual(client.permission_end("23:45", now), datetime(2026, 12, 9, 23, 45, tzinfo=UTC))
+        self.assertEqual(client.permission_end("01:00", now), datetime(2026, 12, 10, 1, 0, tzinfo=UTC))
+        self.assertIsNone(client.permission_end("25:00", now))
+        self.assertIsNone(client.permission_end("soon", now))
 
 
 if __name__ == "__main__":

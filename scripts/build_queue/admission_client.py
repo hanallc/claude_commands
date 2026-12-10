@@ -7,7 +7,7 @@ from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 from importlib import import_module
 import errno
@@ -1750,24 +1750,37 @@ def _print_reload(words: str | wire.WordsNotGiven) -> int:
     return 0
 
 
-def allow_machines(member: str, machines: tuple[str, ...], words: str) -> wire.MachinePermissionGranted | wire.Refused:
-    """Ask the service to let the next run of one staff member name machines; only a producer can (List 2602)."""
+def allow_machine(member: str, machine: str, until: float, words: str) -> wire.MachinePermissionGranted | wire.Refused:
+    """Ask the service to pin the next run of one staff member to one machine; only a producer can (List 2602)."""
     return cast(wire.MachinePermissionGranted | wire.Refused,
-                _call(wire.MachinePermissionRequest(uuid.uuid4().hex, member, machines, words),
+                _call(wire.MachinePermissionRequest(uuid.uuid4().hex, member, machine, until, words),
                       lambda waiting: None, report_refusal=False))
 
 
-def _print_machine_permission(member: str, machines: str, words: str | wire.WordsNotGiven) -> int:
-    """Give the permission, then say who may name which machines and when an unused permission ends."""
+def permission_end(clock_time: str, now: datetime) -> datetime | None:
+    """The next HH:MM in the user's zone after now, or None when the text is not a time."""
+    try:
+        hour, minute = (int(part) for part in clock_time.split(":"))
+        end = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    except ValueError:
+        return None
+    return end if end > now else end + timedelta(days=1)
+
+
+def _print_machine_permission(member: str, machine: str, until: str, words: str) -> int:
+    """Give the permission, then say whose next run goes to which machine and when an unused permission ends."""
     from scripts.lib import user_zone
 
-    answer = allow_machines(member, tuple(name.strip() for name in machines.split(",")),
-                            "" if isinstance(words, wire.WordsNotGiven) else words)
+    end = permission_end(until, datetime.now(user_zone.user_zone()))
+    if end is None:
+        print(f"Refused: --until needs a time as HH:MM in the user's zone, not {until}.", file=sys.stderr)
+        return 2
+    answer = allow_machine(member, machine, end.timestamp(), words)
     if isinstance(answer, wire.Refused):
         print(f"Refused: {answer.reason}.", file=sys.stderr)
         return 2
-    ends = datetime.fromtimestamp(answer.ends_at, UTC).astimezone(user_zone.user_zone()).strftime("%H:%M %Z")
-    print(f"Allowed: the next run of {answer.member} may name {', '.join(answer.machines)}. "
+    ends = datetime.fromtimestamp(answer.until, UTC).astimezone(user_zone.user_zone()).strftime("%H:%M %Z")
+    print(f"Allowed: the next run of {answer.member} goes to {answer.machine}. "
           + f"The permission ends at {ends} if no run uses it.")
     return 0
 
@@ -2392,7 +2405,8 @@ class ClientArguments(argparse.Namespace):
     words: str | wire.WordsNotGiven = wire.WORDS_NOT_GIVEN
     unit: str = ""
     member: str = ""
-    machines: str = ""
+    machine: str = ""
+    until: str = ""
     pid: int = 0
     since: float = 0.0
     sidecar: str = ""
@@ -2763,9 +2777,10 @@ def main(argv: list[str] | None = None) -> int:
     for words_parser in (priority_parser, clear_parser, reload_parser):
         _ = words_parser.add_argument("--words", default=wire.WORDS_NOT_GIVEN, help="the user's words")
     allow_parser = subcommands.add_parser(
-        "allow-machines", help="a producer lets the next run of one staff member name machines (List 2602)")
-    _ = allow_parser.add_argument("member", help="the staff member whose next run may name the machines")
-    _ = allow_parser.add_argument("machines", help="the machine names, separated by commas")
+        "allow-machine", help="a producer pins the next run of one staff member to one machine (List 2602)")
+    _ = allow_parser.add_argument("member", help="the staff member whose next run goes to the machine")
+    _ = allow_parser.add_argument("machine", help="the machine name")
+    _ = allow_parser.add_argument("--until", required=True, help="HH:MM in the user's zone; an unused permission ends then")
     _ = allow_parser.add_argument("words", help="the reason in words")
     args = parser.parse_args(argv, namespace=ClientArguments())
     if args.command in ("check-nested", "place-step"):
@@ -2821,8 +2836,9 @@ def main(argv: list[str] | None = None) -> int:
             return _place_step(args, output)
         if args.command == "reload":
             return _print_reload(args.words)
-        if args.command == "allow-machines":
-            return _print_machine_permission(args.member, args.machines, args.words)
+        if args.command == "allow-machine":
+            return _print_machine_permission(args.member, args.machine, args.until,
+                                             "" if isinstance(args.words, wire.WordsNotGiven) else args.words)
         def command_actor() -> str:
             from scripts.build_queue import admission_records as records
             return records.queue_command_actor()

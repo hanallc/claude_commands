@@ -425,25 +425,26 @@ class ServiceReloadRequest(CallerCode):
 
 @dataclass(frozen=True)
 class MachinePermissionRequest(CallerCode):
-    """A producer lets the next run of one staff member name machines (List 2602)."""
+    """A producer pins the next run of one staff member to one machine until a time (List 2602)."""
     request_id: str
     member: str
-    machines: tuple[str, ...]
+    machine: str
+    until: float
     words: str
 
 
 @dataclass(frozen=True)
 class MachinePermission:
-    """A producer let one run of a staff member name these machines (List 2602).
+    """A producer pins one run of a staff member to one machine (List 2602).
 
-    The first run that names them takes the permission. Later steps of that run keep it until the run ends.
+    The next run of the member takes the permission before `until`. Later steps of that run keep the pin until the run ends.
     """
     member_id: str
     member: str
     producer: str
-    machines: tuple[str, ...]
+    machine: str
     words: str
-    granted_at: float
+    until: float
     run: RunIdentity | NoRun = NO_RUN
 
 
@@ -597,10 +598,10 @@ class Ok:
 
 @dataclass(frozen=True)
 class MachinePermissionGranted:
-    """The reply names the permission and the time at which it ends if no run uses it."""
+    """The reply names the member, the machine and the time at which the permission ends if no run uses it."""
     member: str
-    machines: tuple[str, ...]
-    ends_at: float
+    machine: str
+    until: float
 
 
 @dataclass(frozen=True)

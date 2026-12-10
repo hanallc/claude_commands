@@ -3169,6 +3169,11 @@ def peer_uid(connection: Connection | NoConnection) -> int:
     return struct.unpack("3i", credentials)[1]
 
 
+def _peer_pid(connection: Connection) -> int:
+    """The kernel's pid of the peer process; a caller cannot change it."""
+    return struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+
+
 def process_uid(pid: int, proc: Path) -> int | OwnerProcessGone | OwnerProcessUnreadable:
     try:
         for line in read_proc_text(proc / str(pid) / "status").splitlines():
@@ -9897,72 +9902,64 @@ done
         return [self._placement_status(assignment, check_lifetime=False)]
 
     def _named_machine_refusal(self, request: wire.Request, connection: Connection | NoConnection) -> str:
-        """Refuse named machines unless the peer's process chain proves a producer session."""
+        """Refuse a run that asks for a machine unless the peer's process chain proves a producer session."""
         if isinstance(connection, NoConnection) or not (machines := named_machines.requested_machines(request)):
             return ""
-        pid, _, _ = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        pid = _peer_pid(connection)
         # The nightly Mac run needs macOS by its job; the kernel puts its process in the nightly service (List 2602).
         if (isinstance(request, wire.PlacementRequest) and isinstance(request.route, target_config.MacOnly)
                 and self.nightly_caller(pid)):
             return ""
         role = self.caller_role(pid)
-        if not isinstance(role, named_machines.NotProducer) or self._use_machine_permission(request, machines, role):
-            return ""
-        return named_machines.refusal(machines, role)
+        return named_machines.refusal(machines, role) if isinstance(role, named_machines.NotProducer) else ""
 
-    def _permission_unused_seconds(self) -> float | None:
-        configuration = self.last_usable_configuration
-        if not isinstance(configuration, records.MemoryConfig):
-            return None
-        setting = configuration.named_machine_permission
-        return setting.unused_seconds if isinstance(setting, records.NamedMachinePermission) else None
-
-    def _use_machine_permission(self, request: wire.Request, machines: tuple[str, ...],
-                                role: named_machines.NotProducer) -> bool:
-        """True when a producer let this run name these machines; the first run that names them takes the permission."""
-        permission = self.machine_permissions.get(role.member_id) if role.member_id else None
-        if permission is None or not set(machines) <= set(permission.machines):
-            return False
-        run = request.run if isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)) else wire.NO_RUN
+    def _pinned_by_permission(self, request: wire.Request, connection: Connection | NoConnection) -> wire.Request:
+        """Pin a step of the member's permitted run to the producer's machine; the caller passes no flag (List 2602)."""
+        if (not self.machine_permissions or not isinstance(request, wire.PlacementRequest)
+                or isinstance(connection, NoConnection)):
+            return request
+        role = self.caller_role(_peer_pid(connection))
+        if not isinstance(role, named_machines.NotProducer) or not role.member_id:
+            return request
+        permission = self.machine_permissions.get(role.member_id)
+        if permission is None:
+            return request
         if isinstance(permission.run, wire.RunIdentity):
-            if run == permission.run:
-                return True
-            if self._run_alive(permission.run):
-                return False
-            del self.machine_permissions[role.member_id]
-            self.persist()
-            return False
-        unused_seconds = self._permission_unused_seconds()
-        if unused_seconds is None or self.clock.now() >= permission.granted_at + unused_seconds:
-            del self.machine_permissions[role.member_id]
-            self.persist()
-            return False
-        if isinstance(run, wire.RunIdentity):
-            self.machine_permissions[role.member_id] = replace(permission, run=run)
-        else:
-            # A step outside a run uses the permission one time.
-            del self.machine_permissions[role.member_id]
-        print(f"memory admission: admitted: {permission.member} names {', '.join(machines)}; "
-              + f"producer {permission.producer} allowed this run: {permission.words}", file=sys.stderr, flush=True)
+            if request.run == permission.run:
+                return replace(request, route=named_machines.permission_route(permission))
+            if not self._run_alive(permission.run):
+                del self.machine_permissions[role.member_id]
+                self.persist()
+            return request
+        del self.machine_permissions[role.member_id]
+        if self.clock.now() < permission.until:
+            if isinstance(request.run, wire.RunIdentity):
+                self.machine_permissions[role.member_id] = replace(permission, run=request.run)
+            print(f"memory admission: producer {permission.producer} pinned this run of {permission.member} "
+                  + f"to {permission.machine}: {permission.words}", file=sys.stderr, flush=True)
+            request = replace(request, route=named_machines.permission_route(permission))
         self.persist()
-        return True
+        return request
 
     def _grant_machine_permission(self, request: wire.MachinePermissionRequest,
                                   connection: Connection | NoConnection) -> wire.MachinePermissionGranted | wire.Refused:
-        """A producer lets the next run of one staff member name machines (List 2602)."""
-        unused_seconds = self._permission_unused_seconds()
-        if unused_seconds is None:
-            return wire.Refused(f"the configuration has no {records.NAMED_MACHINE_PERMISSION_KEY}, so no permission was given")
-        words = request.words.strip()
-        machines = tuple(dict.fromkeys(name.strip() for name in request.machines if name.strip()))
-        if not words or not machines:
-            return wire.Refused("a machine permission needs a staff member, at least one machine and the reason in words")
+        """A producer pins the next run of one staff member to one machine until a time (List 2602)."""
+        words, machine, now = request.words.strip(), request.machine.strip(), self.clock.now()
+        if not words or not machine:
+            return wire.Refused("a machine permission needs a staff member, a machine and the reason in words")
+        if request.until <= now:
+            return wire.Refused("a machine permission needs an end time in the future")
         if isinstance(connection, NoConnection):
             return wire.Refused("a machine permission needs a local connection")
-        pid, _, _ = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        role = self.caller_role(pid)
+        role = self.caller_role(_peer_pid(connection))
         if isinstance(role, named_machines.NotProducer):
             return wire.Refused(f"only a producer can give a machine permission; the caller is {role.reason}")
+        try:
+            machines = (named_machines.LOCAL_MACHINE, *target_config.pinned_target_names(target_config.read_registry()))
+        except target_config.ConfigError as error:
+            return wire.Refused(f"the build targets cannot be read, so no permission was given: {error}")
+        if machine not in machines:
+            return wire.Refused(f"no machine is named {machine}; the machines are {', '.join(machines)}")
         try:
             row = self.member_row(request.member)
         except staff.StaffUnreadable as error:
@@ -9971,13 +9968,12 @@ done
             return wire.Refused(f"no staff member is named {request.member}")
         if row.kind == "producer":
             return wire.Refused(f"{row.name} is a producer and needs no permission")
-        now = self.clock.now()
         self.machine_permissions[str(row.id)] = wire.MachinePermission(
-            str(row.id), row.name, role.name, machines, words, now)
-        print(f"memory admission: producer {role.name} lets the next run of {row.name} name {', '.join(machines)}: {words}",
+            str(row.id), row.name, role.name, machine, words, request.until)
+        print(f"memory admission: producer {role.name} pins the next run of {row.name} to {machine}: {words}",
               file=sys.stderr, flush=True)
         self.persist()
-        return wire.MachinePermissionGranted(row.name, machines, now + unused_seconds)
+        return wire.MachinePermissionGranted(row.name, machine, request.until)
 
     def _authorize(self, request: wire.Request, uid: int) -> str:
         if isinstance(request, (status_wire.PlacementStatusRequest, status_wire.ParentGateTargets)):
@@ -10204,6 +10200,7 @@ done
         refusal = self._authorize(request, uid) or self._named_machine_refusal(request, connection)
         if refusal:
             return [wire.Refused(refusal)]
+        request = self._pinned_by_permission(request, connection)
         if isinstance(request, status_wire.PlacementStatusRequest):
             saved = self._saved_assignment(request.episode, request.attempt)
             if isinstance(saved, status_wire.UnknownPlacementStatus):
