@@ -124,6 +124,7 @@ class ForYouTests(unittest.TestCase):
         self.assertIn('data-count="1" data-count-confirmed', markup)
         self.assertIn('This question is not ready to answer yet. It is tried again each minute.', markup)
         self.assertIn('<time datetime="2026-12-05T09:00:00-08:00">Dec 05, 2026, 09:00 PST</time>', markup)
+        self.assertNotIn('data-review-item-link=""', markup)
         self.assertIn('data-for-you-partial role="status" hidden', markup)
         self.assertIn('data-for-you-sources role="status" hidden', markup)
         with patch.object(staff, "snapshot", return_value=members):

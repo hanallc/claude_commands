@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
 from pathlib import Path
 import os
 from typing import Literal
@@ -97,26 +97,45 @@ class PinnedTarget:
     target: str
 
 
-# The Mac target. The Mac queue route pins each Mac command to it.
+# The Mac target, when the registry names no macOS target.
 MAC_TARGET = "mac"
 
 
-@dataclass(frozen=True)
-class MacQueueRoute(PinnedTarget):
-    """mac_queue_run.py --mac-queue: the Mac queue route of a Mac command.
+class StepFact(StrEnum):
+    """What a step needs, with no machine name; the queue derives the place (List 2602)."""
 
-    It places as a pin to the Mac target. List 845 lets it pass with no showrunner only when the
-    nightly service (claude-nightly.service) runs the installed mac_queue_run.py on the caller's chain.
-    """
+    MACOS = "macos"
+    THIS_HOST = "this-host"
+    GPU = "gpu"
+    NO_COPY = "no-copy"
+
+
+# The reason each fact gives when it keeps a step on this host.
+STEP_FACT_LOCAL_REASONS = {StepFact.THIS_HOST: "needs this host", StepFact.NO_COPY: "cannot use a copy"}
+
+
+def step_fact_local_reason(facts: frozenset[StepFact]) -> str:
+    """The local reason of the facts that keep a step on this host, or empty."""
+    return "; ".join(reason for fact, reason in STEP_FACT_LOCAL_REASONS.items() if fact in facts)
+
+
+def macos_target(registry: conf.ConfigRead) -> str:
+    """The configured macOS target, which a step that needs macOS uses."""
+    return next((target.name for target in read_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)
+                 if target.platform == "macos"), MAC_TARGET)
+
+
+def gpu_targets(registry: conf.ConfigRead) -> tuple[str, ...]:
+    """The configured targets with a GPU (gpu_test_targets)."""
+    return tuple(registry.text("gpu_test_targets").split())
 
 
 # Where a step can run, as the caller asked. The placement request carries it to the queue's waiter record.
-StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget | MacQueueRoute
+StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget
 MAC_ONLY = MacOnly()
 
 
-def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "",
-               mac_queue: bool = False) -> StepRoute:
+def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "") -> StepRoute:
     """Apply the placement client's order: tree writes and --local stay on natedev, then --mac-only, then a pin."""
     if local_reason:
         return LocalRequired(local_reason)
@@ -126,8 +145,6 @@ def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, l
         return LOCAL_CALLER
     if mac_only:
         return MAC_ONLY
-    if mac_queue:
-        return MacQueueRoute(MAC_TARGET)
     if target:
         return PinnedTarget(target)
     return ANY_ELIGIBLE_TARGET

@@ -627,7 +627,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     with self.assertRaises(subprocess.TimeoutExpired):
                         _ = mac_linux.read_guest_main(guest, runner=ssh_answer)
                 elif case in ("authenticated answer", "answer then failure"):
-                    with mock.patch.object(mac_linux, "time_ns", return_value=int((after_retry - 0.5) * 1_000_000_000)):
+                    with mock.patch.object(offload, "probe_start_ns", return_value=int((after_retry - 0.5) * 1_000_000_000)):
                         _ = mac_linux.read_guest_main(guest, runner=ssh_answer)
                     if case == "answer then failure":
                         offload.write_backoff(after_retry + notice + 1, "mac-linux", strict=True)

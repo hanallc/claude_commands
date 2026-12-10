@@ -645,7 +645,7 @@ class MergeGateLedgerTests(MergeGateFixture):
         from scripts.agents import remote
 
         production = self.checkout / "quiet-production.md"
-        self.write(production, "# Quiet production\n")
+        self.write(production, "# Quiet production\n\n- **Change review:**\n")
         output = io.StringIO()
         environment = {**self.environment, "CLAUDE_CODE_SESSION_ID": "", "STAFF_FILE": str(self.root / "staff.json")}
         with mock.patch.dict(os.environ, environment):

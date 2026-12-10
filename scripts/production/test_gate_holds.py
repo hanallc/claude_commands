@@ -75,7 +75,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
         arguments = ["--repo", str(self.gate.checkout), "--merge-branch", "integration",
                      "--unit-branch", "unit-phase", "--checkpoint", self.gate.checkpoint,
                      "--previous-checkpoint", self.gate.base, "--unit", "fixture",
-                     "--phase", "hold",
+                     "--phase", "l3",
                      "--production", "quiet",
                           "--main-repo", str(self.gate.main), "--ssh", str(self.gate.bin / "ssh")]
         for mode in ([], ["--tests-only"], ["--promote-only"]):
@@ -190,7 +190,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
             code = gate.main([
                 "--repo", str(self.gate.checkout), "--merge-branch", "integration",
                 "--unit-branch", "unit-phase", "--checkpoint", self.gate.checkpoint,
-                "--previous-checkpoint", self.gate.base, "--unit", "fixture", "--phase", "hold",
+                "--previous-checkpoint", self.gate.base, "--unit", "fixture", "--phase", "l3",
                 "--production", "quiet",
             ])
         self.assertNotEqual(code, 0, output.getvalue())

@@ -11,12 +11,10 @@ from typing import cast
 import unittest
 from unittest import mock
 
-from scripts.aws_target import gate_pin
 from scripts.build_hold import build_hold
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_records as records, execution_identity, memory_feed, queue_place
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_wire, first_step, placement
-from scripts.build_queue.named_machines import NotShowrunner
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_targets import gate_targets, target_config
 from scripts.buildlog import treekey
@@ -427,21 +425,6 @@ class FirstStepTests(unittest.TestCase):
                   self.assertRaisesRegex(first_step.FirstStepRefused, "not a deployed gate type")):
                 _ = first_step.gate_targets(command, source=source)
 
-    def test_box_type_without_machine_names_passes_the_named_machine_check(self) -> None:
-        with PlacementFixture() as fixture:
-            source = gate_source(fixture, "claude_commands")
-            scaler = register_scaler(fixture)
-            fixture.caller_role = lambda _pid: NotShowrunner("the unit director fixture")
-            command = (*GATE_COMMAND, "--box-type", "c7a.8xlarge")
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch("scripts.aws_target.gate_pin.read_pin_refusal", return_value=None)):
-                selected = first_step.gate_targets(command, source)
-            request = placement_request(fixture)
-            request = replace(request, identity=replace(request.identity, gate_targets=selected),
-                constraints=replace(request.constraints, command=command, candidates=(scaler,)))
-            reply, = fixture.connect(request).replies()
-            self.assertIsInstance(reply, wire.PlacementWait)
-
     def test_copies_run_nested_named_gate_reuses_the_parent_with_target_overrides(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
@@ -547,11 +530,10 @@ class FirstStepTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
             _ = register_scaler(fixture)
-            for explicit, pin in (("", ()), ("natedev", ()), ("", ("--box-type", "c7a.8xlarge"))):
-                command = (*GATE_COMMAND[:2], "--nightly", *pin)
-                with (self.subTest(explicit=explicit, pin=pin),
-                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
-                      mock.patch.object(gate_pin, "read_pin_refusal", return_value=None)):
+            command = (*GATE_COMMAND[:2], "--nightly")
+            for explicit in ("", "natedev"):
+                with (self.subTest(explicit=explicit),
+                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"})):
                     self.assertEqual(first_step.gate_targets(command, source, explicit).names,
                                      (SCALER_TARGET_NAME, "mac-linux", "natedev"))
 
@@ -563,13 +545,12 @@ class FirstStepTests(unittest.TestCase):
             _ = write_config_fixture(registry, "settings.mac-linux=mac_linux.conf\n"
                 + "enabled.natedev=off\nenabled.mac-linux=off\nenabled.claude-aws=off\n")
             owner = fixture.fixture_owner(os.getpid(), "123")
-            nightly = (*GATE_COMMAND[:2], "--nightly", "--merge-branch", "main", "--unit", "fixture")
-            command = (*nightly, "--box-type", "fixture-box", "--region=fixture-region")
+            command = (*GATE_COMMAND[:2], "--nightly", "--merge-branch", "main", "--unit", "fixture")
 
             def wait_then_grant(request: wire.PlacementRequest, _reason: str,
                                 **_options: object) -> wire.Assignment:
                 self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
-                self.assertEqual(request.constraints.command, nightly)
+                self.assertEqual(request.constraints.command, command)
                 self.assertEqual(tuple(item.destination.target for item in request.constraints.candidates),
                                  ("claude-aws", "mac-linux", "natedev"))
 

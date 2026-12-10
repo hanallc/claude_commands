@@ -130,8 +130,9 @@ def parser() -> argparse.ArgumentParser:
     _ = gpu.add_argument("--package", required=True)
     _ = gpu.add_argument("--result-file", required=True)
     _ = gpu.add_argument("--kind", default="test")
-    _ = gpu.add_argument(BOX_TYPE_FLAG, dest="box_type", default="")
-    _ = gpu.add_argument(REGION_FLAG, dest="region", default="")
+    # The Builds page uses this parser to read older runner commands.
+    _ = gpu.add_argument(BOX_TYPE_FLAG, dest="box_type", default="", help=argparse.SUPPRESS)
+    _ = gpu.add_argument(REGION_FLAG, dest="region", default="", help=argparse.SUPPRESS)
     _ = gpu.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="")
     _ = gpu.add_argument("argv", nargs=argparse.REMAINDER)
     stop_gpu = commands.add_parser("stop-hana-gpu")
@@ -211,6 +212,7 @@ from scripts.build_targets.target_config import (
     RegistryRead,
     SshTarget,
     WRITES_TREE,
+    StepRoute,
     read_targets,
 )
 from scripts.direct.step_selection import Pinned, ROUTED, TargetSelection
@@ -500,6 +502,43 @@ def fixed_placement_constraints(
     return placement.PlacementConstraints(source, command, str(repo_root), package, session, tuple(candidates),
         placement.PinnedHost(selection.target) if isinstance(selection, Pinned) else placement.ConfiguredOrder(),
         command_kind=kind)
+
+
+def current_fixed_eligibility(constraints: placement.PlacementConstraints, route: StepRoute,
+                              *, local_from_configuration: bool = False
+                              ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
+    """Read the fixed eligibility of each target again from the live configuration (List 2602).
+
+    A waiting request keeps only the set of places it can use. The queue calls this at each pass, so a
+    configuration change reaches a waiting step at the next pass. An empty answer keeps the saved reading.
+    """
+    from scripts.build_queue import placement
+    from scripts.build_targets import target_config
+
+    repo_root = Path(constraints.repository)
+    kind = constraints.command_kind
+    if not repo_root.is_absolute() or not repo_root.is_dir() or isinstance(kind, placement.CommandKindNotSent):
+        return {}
+    selection = constraints.selection
+    # The client turns the route local when every remote candidate was excluded at the ask; that route is a reading too.
+    # A route that the caller chose (--local, a step fact, a tree write) stays.
+    routing = ANY_ELIGIBLE_TARGET if local_from_configuration or not isinstance(route, LocalRequired) else route
+    try:
+        pinned = (selection.target if isinstance(selection, placement.PinnedHost) else
+                  target_config.macos_target(target_config.read_registry())
+                  if isinstance(selection, placement.MacOnlyHost) else "")
+        fresh = fixed_placement_constraints(repo_root, constraints.package, kind,
+            constraints.command, constraints.session, constraints.source_key, routing,
+            Pinned(pinned) if pinned else ROUTED, writes_tree=route == WRITES_TREE)
+        # A Hana GPU candidate comes from the caller's command, repository and region at the ask; it keeps that reading.
+        from scripts.aws_target import hana_placement
+        hana_gpu = {target.name for target in read_targets(selected=pinned, purpose=RegistryRead.PLACEMENT)
+                    if not isinstance(target, LocalTarget)
+                    and isinstance(hana_placement.read_execution_transport(target), HanaGpuNextestTransport)}
+    except (OSError, conf.Unusable, ConfigError, ValueError):
+        return {}
+    return {candidate.destination.target: candidate.eligibility for candidate in fresh.candidates
+            if candidate.destination.target not in hana_gpu}
 
 
 def fixed_remote_candidates(
@@ -921,7 +960,7 @@ def command_probe_backoff(name: str, *, probe: bool) -> int:
     # A target without an offload probe keeps its backoff until its own route clears it.
     if isinstance(config, ExcludedTarget):
         return 1
-    probe_started_ns = time.time_ns()
+    probe_started_ns = offload.probe_start_ns(name)
     if isinstance(offload.probe_reachability(offload.ProcessController(), config), offload.UnreachableHost):
         return 1
     offload.record_reachable(name, probe_started_ns=probe_started_ns)
@@ -2065,7 +2104,6 @@ def main() -> int:
         if args.command == "run-hana-gpu":
             from scripts.aws_target import hana_placement
             from scripts.aws_target.daily_limit import daily_limit_scope
-            from scripts.aws_target.gate_pin import gate_pin
             from scripts.build_queue import admission_wire as wire
 
             saved = wire.read_assignment(Path(args.assignment_file))
@@ -2073,7 +2111,6 @@ def main() -> int:
                 raise ValueError("The Hana GPU runner requires a remote assignment and a command")
             return hana_placement.run_gpu_assignment(saved.assignment, Path(args.repo_root), args.package,
                                       tuple(args.argv[1:]), Path(args.result_file), kind=args.kind,
-                                      pin=gate_pin(args.box_type, args.region),
                                       daily_limit=daily_limit_scope(args.daily_limit_words))
         if args.command == "assigned-info":
             from scripts.build_queue import admission_protocol as wire

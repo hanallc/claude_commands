@@ -47,9 +47,6 @@ class RunPin(Protocol):
 
 
 class _GatePinModule(Protocol):
-    BOX_TYPE_FLAG: str
-    REGION_FLAG: str
-
     def command_pin(self, command: Sequence[str]) -> RunPin: ...
 
     def read_pin_refusal(self, pin: RunPin) -> str | None: ...
@@ -501,31 +498,12 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
         yield
 
 
-def _gate_placement_command(command: Sequence[str]) -> tuple[str, ...]:
-    """Remove box type and region pins from a nightly placement request."""
-    program = parse_command_program(command)
-    if isinstance(program, OtherCommand) or '--nightly' not in program[1]:
-        return tuple(command)
-    pins = _gate_pin_module()
-    flags = (pins.BOX_TYPE_FLAG, pins.REGION_FLAG)
-    words = iter(command)
-    arguments: list[str] = []
-    for word in words:
-        name, equals, _ = word.partition('=')
-        if name in flags:
-            if not equals:
-                _ = next(words, None)
-        else:
-            arguments.append(word)
-    return tuple(arguments)
-
-
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
                   sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.PlacementRequest:
     from scripts.build_targets.gate_targets import is_gate_scaler, local_only_flag, requested_scaler_candidate
 
-    arguments = _gate_placement_command(command)
+    arguments = tuple(command)
     if (flag := local_only_flag(arguments)) is not None:
         targets = restrict_local_gate_targets(targets, flag)
     local = replace(_program_request(command, source, owner, position, run, replaces=replaces).refresh(), sidecar=str(sidecar),

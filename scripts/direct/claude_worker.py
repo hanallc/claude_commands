@@ -202,7 +202,9 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
         model = turn.model
     if model and not isinstance(configuration, models_registry.UnreadableLaunchModelConfiguration):
         model = models_registry.claude_model(model, configuration.environment(loaded.env))
-    window = models_registry.compact_window_arguments("worker", configuration=configuration)
+    window = models_registry.compact_window_arguments(
+        "worker", configuration=configuration, instance=turn.staff_id,
+        worker_kind=role.value if isinstance(role, staff.KnownWorkerRole) else "")
     return PreparedClaudeLaunch(model, environment, loaded, tuple(window), role)
 
 
