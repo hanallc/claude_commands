@@ -4006,15 +4006,21 @@ function installCardTransport(view){
                          [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.CHECKOUT,
                           record_store.HistoryScope.ALL])
 
-    def test_saved_question_publication_keeps_the_fresh_copy_ahead_of_a_closed_archive(self) -> None:
+    def test_saved_question_publication_keeps_the_copy_after_an_edit_and_close(self) -> None:
         keeper, identity, key, current, archive = self.linked_question_copies()
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         self.addCleanup(cache.close)
         before = cache.get()
         self.assertEqual(review_items.source_path(before.list_detail_records[key]), current.path)
         self.assertEqual(before.list_detail_records[key].state, review_items.ReviewState.OPEN)
+        copy = review_page.list_review_copy(before.list_detail_records[key])
+        current = replace(current, item={**current.item, 'text': 'Edited question copy'})
+        update_registration.write_question_record(current)
+        edited, _ = cache.publish_record(before, key)
+        self.assertEqual(review_page.list_review_copy(edited.list_detail_records[key]), copy)
+        self.assertEqual(edited.list_detail_records[key].title, 'Edited question copy')
         update_registration.write_question_record(replace(current, status='closed'))
-        partial, _ = cache.publish_record(before, key)
+        partial, _ = cache.publish_record(edited, key)
         self.assertTrue(partial.partial)
         entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
         self.assertTrue(archive.is_file())
@@ -4024,10 +4030,9 @@ function installCardTransport(view){
                                          review_records=partial.records)
         detail = list_page.render_item_detail(self.root, entry, status=self.status, review_records=partial.records)
         assert saved is not None
-        copy = f'list-copy={review_page.list_review_copy(before.list_detail_records[key])}'
         for markup in (saved.get('detail_html', ''), detail.decode()):
             self.assertIn('Reviews done', markup)
-            self.assertIn(copy, markup)
+            self.assertIn(f'list-copy={copy}', markup)
             self.assertNotIn('1 review for you', markup)
 
     def test_deferred_list_updates_find_an_open_question_in_history(self) -> None:
@@ -4064,6 +4069,9 @@ function installCardTransport(view){
         checkout = [call.args[:2] for call in folders.call_args_list
                     if call.kwargs.get('history_scope') is record_store.HistoryScope.CHECKOUT]
         self.assertEqual(checkout, [(record_store.RecordKind.QUESTION, current.owner)])
+        history_reads = [call.args[:2] for call in folders.call_args_list
+                         if call.kwargs.get('history_scope') is record_store.HistoryScope.ALL]
+        self.assertEqual(history_reads, [(record_store.RecordKind.QUESTION, current.owner)])
 
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         self.addCleanup(cache.close)

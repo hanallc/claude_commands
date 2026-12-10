@@ -393,7 +393,7 @@ def select_list_reviews(items: Iterable[ReviewItem], keys: frozenset[ListReviewK
     active: dict[ListReviewKey, ReviewItem] = {}
     report_keys = {scope.key for scope in keys if isinstance(scope, ListReportReview)}
     for item in items:
-        opened = item.state is not ReviewState.DONE and item.key.startswith(('question/', 'investigation/'))
+        opened = numbered_review(item) and item.state is not ReviewState.DONE
         if item.key in keys:
             selected[item.key] = item
             if opened:
@@ -1069,6 +1069,10 @@ def moved_question(item: ReviewItem) -> bool:
         review_items.list_move_event(event) for event in review_events.decode(source.record.item.get('review_log', '')))
 
 
+def numbered_review(item: ReviewItem) -> bool:
+    return item.type in (*review_items.QUESTION_TYPES, *review_items.INVESTIGATION_TYPES)
+
+
 def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
                             sources: ReviewSourceStamps) -> SnapshotReviewRecords:
     """Read the numbered queues once for Review cards and List detail."""
@@ -1084,15 +1088,15 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
     efficiencies = review_items.efficiency_items(members, documents, zone=zone, states=active, sources=sources)
     items = review_items.with_later([*questions, *changes, *reports, *proposals, *efficiencies], sources, zone=zone)
     cards = review_items.ordered([item for item in items if item.state in active or moved_question(item)], sources, zone)
-    open_keys = {item.key for item in cards if item.state is not ReviewState.DONE}
     for item in reports:
-        if (item.state == ReviewState.DONE and item.key not in open_keys
+        if (item.state == ReviewState.DONE
                 and isinstance(source := item.source, review_items.InvestigationSource)
                 and (isinstance(source.record.list_destination, investigation.ListDestination)
                      or isinstance(source.record.list_move, investigation.PendingListMove))):
             cards.append(item)
-    numbered = review_items.ordered([item for item in items
-                                     if item.type in (*review_items.QUESTION_TYPES, *review_items.INVESTIGATION_TYPES)],
+    open_keys = {item.key for item in cards if numbered_review(item) and item.state is not ReviewState.DONE}
+    cards = [item for item in cards if item.state is not ReviewState.DONE or item.key not in open_keys]
+    numbered = review_items.ordered([item for item in items if numbered_review(item)],
                                     sources, zone)
     return SnapshotReviewRecords(cards, tuple(numbered), list_publication)
 
@@ -1164,9 +1168,7 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
                 projects[ReviewType.EFFICIENCY].setdefault(path, set()).add(key)
 
     items: list[ReviewItem] = []
-    if changes := linked_change_paths(keys):
-        selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in changes.items()})
-        items.extend(review_items.change_items(root, members, zone=zone, sources=sources, selection=selection))
+    items.extend(read_linked_change_candidates(root, keys, members, zone=zone, sources=sources))
     if questions:
         items.extend(review_items.question_items(members, (), zone=zone, sources=sources,
                                                  linked_questions=questions, history_scope=history_scope))
@@ -1240,23 +1242,27 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
 
 def saved_list_reviews(root: Path, previous: Mapping[ListReviewKey, ReviewItem],
                        keys: set[str], saved: ReviewItem | ReviewRecordNotPublished, members: staff.StaffSnapshot,
-                       zone: ZoneInfo, sources: ReviewSourceStamps) -> dict[ListReviewKey, ReviewItem]:
-    """Keep the saved copy when a Review closes on an open List item."""
+                       zone: ZoneInfo, sources: ReviewSourceStamps
+                       ) -> tuple[dict[ListReviewKey, ReviewItem], ReviewItem | ReviewRecordNotPublished]:
+    """Keep List links across edits and find an open copy when one closes."""
     retained = {key: item for key, item in previous.items() if review_key(key) not in keys}
-    if (not isinstance(saved, ReviewItem) or saved.state is not ReviewState.DONE
-            or not saved.key.startswith(('question/', 'investigation/'))):
-        return retained
+    if not isinstance(saved, ReviewItem) or not numbered_review(saved):
+        return retained, saved
     scope = report_review_source(saved)
     links = frozenset(key for key in previous if review_key(key) == saved.key and (isinstance(key, str) or key == scope))
-    if not links:
-        return retained
-
+    retained.update({key: item for key, item in previous.items() if review_key(key) == saved.key and key not in links})
     saved = review_items.normalize_times(saved, zone)
+    if saved.state is not ReviewState.DONE:
+        copy = list_review_copy(saved)
+        retained.update({key: saved if (previous[key].state is ReviewState.DONE
+                                        or list_review_copy(previous[key]) == copy) else previous[key] for key in links})
+        return retained, saved
+
     copies = read_requested_list_reviews(root, frozenset((saved.key,)), members, zone, sources,
                                           record_store.HistoryScope.ALL)
-    _, opened = select_list_reviews(copies, links)
+    _, opened = select_list_reviews(copies, links | {saved.key})
     retained.update({key: opened.get(key, saved) for key in links})
-    return retained
+    return retained, opened.get(saved.key, saved)
 
 
 @record_store.shared_record_folders()
@@ -1829,11 +1835,8 @@ class ReviewSnapshotCache:
                 _ = submission_keys.pop(previous_origin.request_id, None)
         names = staff_names.StaffNames(members)
         sources = ReviewSourceStamps(review_save_bug.file_source_failure)
-        list_records = saved_list_reviews(self.root, current.list_detail_records, {key, previous_key},
-                                          item, members, current.zone, sources)
-        if (isinstance(item, ReviewItem) and item.state is ReviewState.DONE
-                and (opened := list_records.get(key)) is not None and opened.state is not ReviewState.DONE):
-            item = opened
+        list_records, item = saved_list_reviews(self.root, current.list_detail_records, {key, previous_key},
+                                                item, members, current.zone, sources)
         if isinstance(item, ReviewRecordNotPublished) or (
                 item.state == ReviewState.DONE and (item.type == ReviewType.FOR_YOU or (
                     not review_items.on_list(item) and review_items.pending_list_move(item) is investigation.NoListMove.ABSENT
@@ -2409,15 +2412,6 @@ def studio_question_receivers(target: review_actions.StudioQuestionTarget,
     return dict.fromkeys(('answer', 'question', 'later'), receiver)
 
 
-@dataclass(frozen=True)
-class LinkedChangeRecords(review_items.ExactReviewRecord):
-    keys: frozenset[str] = frozenset()
-
-    @override
-    def includes(self, path: Path, key: str = '') -> bool:
-        return self.path == path and (not key or key in self.keys)
-
-
 def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot, *, zone: ZoneInfo,
                         sources: ReviewSourceStamps | None = None) -> Mapping[str, ReviewItem]:
     return {item.key: item for item in read_linked_change_candidates(
@@ -2435,10 +2429,20 @@ def linked_change_paths(keys: frozenset[str]) -> dict[Path, set[str]]:
 def read_linked_change_candidates(root: Path, keys: frozenset[str], members: staff.StaffSnapshot, *, zone: ZoneInfo,
                                   sources: ReviewSourceStamps | None = None) -> Iterator[ReviewItem]:
     sources = ReviewSourceStamps() if sources is None else sources
-    for path, wanted in linked_change_paths(keys).items():
-        selection = LinkedChangeRecords(path, '', staff.StaffId(''), keys=frozenset(wanted))
-        for item in review_items.change_items(root, members, zone=zone, sources=sources, selection=selection):
-            yield review_items.normalize_times(item, zone)
+    linked = sources if isinstance(sources, review_items.LinkedReviewSourceStamps) else None
+    remaining = keys if linked is None else keys - linked.requested_changes
+    changes = linked_change_paths(remaining)
+    if changes:
+        selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in changes.items()})
+        items = [review_items.normalize_times(item, zone) for item in
+                 review_items.change_items(root, members, zone=zone, sources=sources, selection=selection)]
+        if linked is None:
+            yield from items
+            return
+        linked.projected_changes.update((item.key, item) for item in items)
+        linked.requested_changes.update(key for wanted in changes.values() for key in wanted)
+    if linked is not None:
+        yield from (item for key, item in linked.projected_changes.items() if key in keys)
 
 
 def linked_change_verdict(item: ReviewItem) -> str:

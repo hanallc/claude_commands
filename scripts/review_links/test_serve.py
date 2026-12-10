@@ -16550,10 +16550,12 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         with (patch.object(self.server, "root", case.root),
               patch.object(list_page, "counts_strip", return_value=""),
               patch.object(self.server, "list_review_records", return_value=disk),
+              patch.object(review_items, "change_items", wraps=review_items.change_items) as changes,
               patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read):
             cold = self.request(path)
             self.assertEqual(cold.status, 200)
             self.assertIn(b"1 change for you", cold.body)
+            changes.assert_called_once()
             self.assertEqual(self.request(path).body, cold.body)
             read.assert_called_once()
             delivery = change_routing.delivery_path(case.root, case.fixture.review_list, "C1")
@@ -16640,6 +16642,28 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(dialog.status, 200)
         self.assertIn(b'Archived question copy', dialog.body)
         self.assertNotIn(b'Current question copy', dialog.body)
+
+    def test_studio_question_dialog_keeps_actions_when_a_completed_copy_has_a_list_move(self) -> None:
+        case = self.review_fixture()
+        _, identity, key, current, archive = case.linked_question_copies()
+        completed = update_registration.read_question_record(archive)
+        move = review_events.ReviewLog(completed.parsed_snapshot().since, 'nate',
+                                      f'moved to List item {identity.removeprefix("L")}')
+        update_registration.write_question_record(
+            replace(completed, item={**completed.item, 'review_log': review_events.encode((move,))}))
+
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        snapshot = cache.get()
+        selected = snapshot.list_detail_records[key]
+        self.assertEqual(review_items.source_path(selected), current.path)
+        self.assertEqual(review_items.source_path(snapshot.records[key]), current.path)
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache)):
+            dialog = self.request(list_page.review_card_url(selected))
+        self.assertEqual(dialog.status, 200)
+        self.assertIn(b'Current question copy', dialog.body)
+        self.assertNotIn(b'Archived question copy', dialog.body)
+        self.assertIn(b'<form method="post" data-review-form', dialog.body)
 
     def test_studio_investigation_dialog_keeps_actions_when_a_completed_copy_has_a_list_destination(self) -> None:
         case = self.review_fixture()
@@ -16806,7 +16830,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         current = replace(current, item={**current.item, 'text': 'First edit to the current copy'})
         update_registration.write_question_record(current)
         partial, _ = cache.publish_record(initial, key)
-        self.assertNotIn(key, partial.list_detail_records)
+        self.assertEqual(review_page.list_review_copy(partial.list_detail_records[key]), copy)
         self.assertEqual(review_page.list_review_copy(partial.records[key]), copy)
         with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache)):
             url = review_page.card_url(key, studio_question=True, list_copy=copy)

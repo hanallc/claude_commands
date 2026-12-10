@@ -69,7 +69,8 @@ class ReviewSourceStamps(record_store.DerivedSources):
         self.notices: dict[tuple[Path, str], str] = {}
         self.folder_entries: dict[Path, tuple[Path, ...]] = {}
 
-    def record_files(self, folder: Path, *, recursive: bool = False) -> Iterator[Path]:
+    def record_files(self, folder: Path, *, recursive: bool = False,
+                     names: set[str] | None = None) -> Iterator[Path]:
         """Read each native directory once per snapshot, including missing directories."""
         if folder not in self.folder_entries:
             self.folder_entries[folder] = ()
@@ -79,12 +80,12 @@ class ReviewSourceStamps(record_store.DerivedSources):
                 except FileNotFoundError:
                     pass
         for path in self.folder_entries[folder]:
-            if not recursive and path.suffix != '.md':
+            if not recursive and (path.suffix != '.md' or names is not None and path.name not in names):
                 continue
             with guard_source(path, self):
                 if recursive and not path.is_symlink() and path.is_dir():
-                    yield from self.record_files(path, recursive=True)
-                elif path.suffix == '.md' and path.is_file():
+                    yield from self.record_files(path, recursive=True, names=names)
+                elif path.suffix == '.md' and (names is None or path.name in names) and path.is_file():
                     yield path
 
     def skipped(self, path: Path, entry: str, error: Exception, *,
@@ -136,6 +137,8 @@ class LinkedReviewSourceStamps(ReviewSourceStamps):
         super().__init__(failure_filer)
         self.failed_records: set[tuple[Path, str]] = set()
         self.change_lists: dict[tuple[Path, bool], change_review.ReviewListSnapshot] = {}
+        self.requested_changes: set[str] = set()
+        self.projected_changes: dict[str, ReviewItem] = {}
 
     @override
     def skipped_record(self, path: Path, entry: str, error: Exception) -> None:
@@ -1003,23 +1006,25 @@ def question_item(record: update_registration.QuestionRecord, members: staff.Sta
         followup_log_copies=tuple(followup_log_copies), question_answer_due=answer_due)
 
 
-def store_paths(folders: tuple[Path, ...], sources: list[Path] | None) -> Iterator[Path]:
+def store_paths(folders: tuple[Path, ...], sources: list[Path] | None, *,
+                names: set[str] | None = None) -> Iterator[Path]:
     """Watch each store and archive before reading its paths."""
     seen: set[Path] = set()
     for folder in folders:
         with guard_source(folder, sources):
-            paths = (snapshot_store_paths(folder, sources) if isinstance(sources, ReviewSourceStamps)
+            paths = (snapshot_store_paths(folder, sources, names=names) if isinstance(sources, ReviewSourceStamps)
                      else record_store.stored_paths((folder,), sources=sources, strict=sources is not None))
             for path in paths:
-                if path not in seen:
+                if path not in seen and (names is None or path.name in names):
                     seen.add(path)
                     yield path
 
 
-def snapshot_store_paths(folder: Path, sources: ReviewSourceStamps) -> Iterator[Path]:
-    yield from sources.record_files(folder)
+def snapshot_store_paths(folder: Path, sources: ReviewSourceStamps, *,
+                         names: set[str] | None = None) -> Iterator[Path]:
+    yield from sources.record_files(folder, names=names)
     for archive in record_store.archive_folders((folder,)):
-        yield from sources.record_files(archive, recursive=True)
+        yield from sources.record_files(archive, recursive=True, names=names)
 
 
 def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *, zone: ZoneInfo,
@@ -1038,8 +1043,6 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) and member.doc.path in documents))
     if isinstance(selection, ExactReviewRecord):
         selected = tuple(member for member in selected if member.id == selection.owner)
-    elif linked_questions is not None and history_scope is record_store.HistoryScope.CHECKOUT:
-        selected = tuple(member for member in selected if member.id in linked_questions)
     found: list[ReviewItem] = []
     identities_found: set[staff.StaffId] = set()
     statuses = tuple(status for status in ('open', 'closed')
@@ -1061,9 +1064,13 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             found.append(item)
 
     scopes: dict[Path, list[staff.StaffId]] = {}
+    archive_owners: dict[Path, set[staff.StaffId]] = {}
     unowned_ids: set[staff.StaffId] = set()
+    other_owners: dict[staff.StaffId, Path | None] = {}
+    other_scopes: dict[Path, list[staff.StaffId]] | None = None
+    other_archives: set[Path] = set()
 
-    def add_owner(identity: staff.StaffId, document: Path | None) -> None:
+    def add_owner(index: dict[Path, list[staff.StaffId]], identity: staff.StaffId, document: Path | None) -> None:
         location = document if document is not None else state_root()
         current: tuple[Path, ...] = ()
         if document is not None:
@@ -1076,7 +1083,36 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             for folder in record_store.known_folders(record_store.RecordKind.QUESTION, identity, current,
                                                      document=document, strict=sources is not None, sources=sources,
                                                      history_scope=history_scope):
-                scopes.setdefault(folder, []).append(identity)
+                index.setdefault(folder, []).append(identity)
+
+    def index_owner(identity: staff.StaffId, document: Path | None) -> None:
+        if linked_questions is None or identity in linked_questions:
+            add_owner(scopes, identity, document)
+        elif history_scope is record_store.HistoryScope.ALL:
+            other_owners[identity] = document
+
+    def shared_store(path: Path, owner: staff.StaffId) -> bool:
+        """Index other owners only when a legacy Question needs proof of ownership."""
+        if any(identity != owner for identity in scopes.get(path.parent, ())):
+            return True
+        if any(archive_owners.get(parent, set()) - {owner} for parent in path.parents):
+            return True
+        nonlocal other_scopes
+        if other_scopes is None:
+            other_scopes = {}
+            for identity, document in other_owners.items():
+                add_owner(other_scopes, identity, document)
+            other_archives.update(record_store.archive_folders(other_scopes))
+        return path.parent in other_scopes or not other_archives.isdisjoint(path.parents)
+
+    def index_paths(whole_queues: set[staff.StaffId]) -> dict[Path, list[staff.StaffId]]:
+        paths: dict[Path, list[staff.StaffId]] = {}
+        for folder, identities in scopes.items():
+            names = None if linked_questions is None or not whole_queues.isdisjoint(identities) else {
+                name for owner in identities for name in linked_questions[owner]}
+            for path in store_paths((folder,), sources, names=names):
+                paths.setdefault(path, []).extend(identities)
+        return paths
 
     if isinstance(selection, ExactReviewRecord):
         if include_unowned and not selected:
@@ -1089,33 +1125,21 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                     and not include_unowned):
                 print(f'questions: {owner.name}: ownership evidence is unavailable', file=sys.stderr)
                 continue
-            add_owner(owner.id, doc)
+            index_owner(owner.id, doc)
         if include_unowned:
             with guard_source(state_root() / "review-folders", sources):
                 registered = record_store.store_owners(record_store.RecordKind.QUESTION, members,
                                                        strict=sources is not None, sources=sources)
                 for identity, member in registered.items():
-                    if ((member is None or member.kind not in ('showrunner', 'producer'))
-                            and (linked_questions is None or history_scope is record_store.HistoryScope.ALL
-                                 or identity in linked_questions)):
+                    if member is None or member.kind not in ('showrunner', 'producer'):
                         unowned_ids.add(identity)
-                        add_owner(identity, None)
-        paths: dict[Path, list[staff.StaffId]] = {}
-        # History must detect shared stores before it assigns a legacy owner.
-        other_archives: dict[Path, list[staff.StaffId]] = {}
-        for folder, identities_in_folder in scopes.items():
-            if linked_questions is not None and linked_questions.keys().isdisjoint(identities_in_folder):
-                for archive in record_store.archive_folders((folder,)):
-                    other_archives.setdefault(archive, []).extend(identities_in_folder)
-                continue
-            for path in store_paths((folder,), sources):
-                paths.setdefault(path, []).extend(identities_in_folder)
-        if other_archives:
-            for path, owners_for_path in paths.items():
-                owners_for_path.extend(scopes.get(path.parent, ()))
-                for parent in path.parents:
-                    owners_for_path.extend(other_archives.get(parent, ()))
+                        index_owner(identity, None)
+        paths = index_paths(set())
         if linked_questions is not None:
+            if history_scope is record_store.HistoryScope.ALL:
+                for folder, identities in scopes.items():
+                    for archive in record_store.archive_folders((folder,)):
+                        archive_owners.setdefault(archive, set()).update(identities)
             matches = {owner: set[str]() for owner in linked_questions}
             duplicates: set[staff.StaffId] = set()
             for path, identities_in_path in paths.items():
@@ -1125,8 +1149,9 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                             duplicates.add(owner)
                         matches[owner].add(path.name)
             # Use the whole owner queue when a second copy can change the order.
-            paths = {path: ids for path, ids in paths.items() if any(
-                owner in duplicates or path.name in linked_questions.get(owner, ()) for owner in ids)}
+            if duplicates:
+                paths = {path: ids for path, ids in index_paths(duplicates).items() if any(
+                    owner in duplicates or path.name in linked_questions[owner] for owner in ids)}
     for path, identities_in_path in paths.items():
         with guard_record(path, sources, skip=(FileNotFoundError,)) as readable:
             if not readable:
@@ -1134,6 +1159,13 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             allowed = tuple(dict.fromkeys(identities_in_path))
             # Another ref can link this store to a second owner.
             legacy_owner = allowed[0] if len(allowed) == 1 and history_scope is record_store.HistoryScope.ALL else ''
+            if legacy_owner and linked_questions is not None:
+                fields = record_store.read_header(path, sources=sources, keys=frozenset(('record_type', 'production_id')),
+                                                  strict=sources is not None)
+                header = Issue(path, fields)
+                if (header.value('record_type') == 'question' and not header.value('production_id')
+                        and shared_store(path, legacy_owner)):
+                    legacy_owner = ''
             shared = count_shared_legacy and len(allowed) > 1
             for record in update_registration.selected_question_records(
                     [path], statuses, identities_found, sources, legacy_owner, strict=sources is not None,
