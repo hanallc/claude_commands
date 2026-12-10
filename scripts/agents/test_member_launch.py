@@ -959,6 +959,50 @@ class ConfiguredLaunchTests(unittest.TestCase):
                               current_session=staff.StaffId(self.conversation),
                               worktree=staff.PresentWorktree("fixture-machine", self.unit))
 
+    def test_approved_worker_launch_uses_staff_id_kind_then_default(self) -> None:
+        from scripts.lib import registry_rows
+
+        text = """\
+[roles]
+worker=claude:opus:high, codex:gpt-test:medium
+worker.test=codex:gpt-test:high, claude:opus:high
+worker.fixture-worker=codex:gpt-test:medium, claude:opus:high
+
+[service_tiers]
+worker=default
+worker.test=flex
+worker.fixture-worker=fast
+
+[compact_windows]
+worker=300000
+worker.test=310000
+worker.fixture-worker=320000
+
+[claude.agents]
+opus=high
+
+[codex.agents]
+gpt-test=medium,high
+"""
+        cli = models_registry.CliConfiguration(self.root / "cli.conf", "")
+        configuration = models_registry.LaunchModelConfiguration(
+            self.registry, text, registry_rows.configuration_rows(text), cli)
+        cases: tuple[tuple[str, staff.WorkerRole, str, str, str, str], ...] = (
+            ("fixture-worker", "test", "codex", "medium", "fast", "320000"),
+            ("fixture-test", "test", "codex", "high", "flex", "310000"),
+            ("fixture-fix", "fix", "claude", "high", "", "300000"),
+        )
+        with patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+            for identity, kind, family, effort, tier, window in cases:
+                with self.subTest(identity=identity):
+                    row = staff.StaffRow(staff.StaffId(identity), "worker", "unused", staff.StaffRoot(),
+                                         current_session=staff.StaffId(identity), role=staff.KnownWorkerRole(kind))
+                    launch = member_launch.staff_launch_settings(row, staff.StaffSnapshot((row,)), configuration)
+                    self.assertEqual((launch.kind, launch.effort, launch.service_tier), (family, effort, tier))
+                    self.assertEqual(models_registry.compact_window_arguments(
+                        "worker", instance=identity, worker_kind=kind, configuration=configuration),
+                        ["--autocompact", window])
+
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -1152,7 +1196,7 @@ class ConfiguredLaunchTests(unittest.TestCase):
 
     def test_nix_codex_exec_uses_the_configured_producer_account_and_settings(self) -> None:
         row = replace(self.row, kind="producer")
-        _ = self.registry.write_text("[producer_defaults]\nmodel=codex:gpt-6.2-sol:medium\n"
+        _ = self.registry.write_text("[assignments]\ndirect=codex\n\n[producer_defaults]\nmodel=codex:gpt-6.2-sol:medium\n"
                                      + f"[roles]\nproducer.{row.name}.model=claude:opus:xhigh\n"
                                      + "[codex.agents]\ngpt-6.2-sol=medium\n")
         program = self.root / "codex"
