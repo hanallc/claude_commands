@@ -634,6 +634,21 @@ Reconciliation and the expiry sweep retain their existing end times.
 Results include `kernel_boot_at` from `/proc/stat` and `user_data_started_at` from the first user data command.
 Each timestamp is a UTC epoch time from the box.
 Results include `instance_running_at` when a cached instance identity document supplies `pendingTime`.
+At boot, the box log records the first CPU model, microcode and MHz values from `/proc/cpuinfo`.
+It records the kernel release and command line.
+It replaces command line tokens that contain an AMI ID, instance ID, or 12-digit number with `<id>`.
+It reads the instance life cycle, instance type, and availability zone ID in the background with IMDSv2.
+It records the first 12 hexadecimal characters of the AMI ID's SHA-256 hash.
+The guest times a fixed CPU workload on one core, then on all available cores at once.
+It runs the workload after the tools are ready and before it starts the metadata reads or copies the source.
+Periodic log uploads start after the first boot log upload, before tool preparation.
+The boot log records the cpufreq driver and governor, the cpuidle driver and states, and the CPU vulnerability status.
+It also records the transparent huge page settings for enablement and defragmentation.
+At boot and after tests, the log records the aggregate CPU counters in kernel ticks and the total swap in KiB.
+The guest takes the final sample before it waits for the metadata reads.
+The existing final upload carries the sample.
+If the supervisor omits the final sample, the bootstrap or boot shell records it locally with `supervisor=unavailable`.
+A failed read records `unavailable` for that value.
 For a public clone, the result records the start and end of each source step that runs.
 The steps use the prefixes `source_clone`, `source_bundle_get`, `source_bundle_fetch`, `source_checkout`, and `source_tree_check`.
 The result also records `result_summary`, `log_collection`, and `log_put` start and end times for those steps.
@@ -1256,6 +1271,9 @@ Startup timing skips damaged rows. Spending checks still require valid rows.
 Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
 For each module, admission uses its slowest recent pass at the candidate vCPU count.
 The estimate uses the larger of the longest module time and the sum of module times divided by the vCPU count.
+The worker increases this estimate by `estimate_headroom_percent` for one box and for each split part.
+The default is 25%.
+Set the value to 0 to keep the previous estimate.
 Admission keeps each known module time when other modules have no measured pass.
 It estimates each missing time from its share of the previous admission estimate, when available.
 The previous estimate uses the history stop limit divided by `gate_time_limit_factor`.
@@ -1263,13 +1281,14 @@ The worker omits startup time when startup history is missing.
 It skips the reserve check when neither estimate is available.
 A variant that passes the median check can still need more time than the request has left.
 The worker skips that variant and checks the next one.
-If no variant fits the estimate, the caller can split an initial request with at least two modules.
+If no single box fits, the caller can split an initial request with at least two modules.
 The worker balances the two parts with the same module times it uses for admission.
 It checks both parts against a fresh launch budget and saves the lists before either part starts.
 It runs each part on a separate box in order under the same assignment.
 Each part has its own request lifetime and checks its own launch budget.
-If the slow estimate cannot fit a request or split, the worker logs the fallback and uses the previous admission check.
-A confirmed refusal from a later variant still permits the worker to try a deferred variant.
+If the pass with headroom ends because no plan fits in time, the worker repeats placement without headroom.
+A capacity or API refusal in the first pass prevents the second pass.
+If neither plan fits without headroom, the worker logs the fallback and uses the previous admission check.
 The caller joins both results and reports each box and test time.
 One red part makes the joined result red.
 If a guest error ends a part, the caller marks the split plan complete and returns a red result.

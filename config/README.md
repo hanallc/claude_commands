@@ -515,8 +515,12 @@ The gate reads `needs.claude-aws.claude_commands` and `cap.claude-aws.claude_com
 Hana routes read `needs.hana-gpu.*` and `cap.hana-gpu.*` from the same file.
 If the live file lacks one of these keys, the reader uses the value from the tested checkout.
 This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
-If `CONF_DIR` selects a fixture file, a missing key in that file causes a refusal.
+If `CONF_DIR` selects a fixture file, any key without repository fallback must exist in that fixture.
 An invalid live value also causes a refusal.
+The gate increases its slow-history runtime estimate by `estimate_headroom_percent`.
+If no plan fits in time, the gate checks again without headroom.
+A capacity or API refusal in the first pass prevents the second pass.
+The gate uses the checkout value when the installed file lacks this key.
 It uses the cheapest live Spot offer within the cap.
 List order breaks an exact price tie.
 Test machine trials use `test_machines` and `cap.trial=1.00`.

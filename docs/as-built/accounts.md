@@ -82,8 +82,20 @@ The newest saved reading must be at most 15 minutes old.
 The weekly balance used for the forecast must come from the current weekly window.
 An in-use Claude account qualifies when its remaining weekly quota is at or below the threshold and the forecast falls before its weekly reset.
 The quota check sends at most one expiry push per account per weekly period.
-Both pushes use the same scheduled move coverage rule.
+Both pushes stay silent when each Claude group on the account has a queued move to a target with capacity.
+The capacity check applies to moves set at 0% and uses only target evidence.
+The check includes producers, showrunners, and units.
+The low quota push requires units or showrunners on the account.
+The low quota check reads the current role selections after it runs due moves.
+It excludes roles that now select a different account.
 Role history removes consumed entries from coverage.
+Both pushes stay silent when the move queue is unreadable.
+The check reports unavailable role history and leaves recovery to the move runner.
+It uses the target's login end time and quota from the usage store.
+A target with an expired login or an applicable unresolved refusal does not cover the move.
+A passed target reset counts as a full window.
+The check starts no live quota read and changes no move.
+When a target cannot accept the role, the push names the target and gives the reason.
 The phone push title names the account, its roles, and the estimated time, for example `claude1 (units) runs out Mon 18:59`.
 The roles use the Accounts page names and order.
 The title shows the time alone for today and the weekday and time for later days.
@@ -1335,6 +1347,44 @@ While a move waits for the quota check, the card and row show the same wait mess
 The page keeps the card closed across refreshes.
 When the move ends, the dialog replaces progress with the result and enables **Clear**.
 The card expires after `accounts_moves_shown_after_end_minutes`, which defaults to 10 minutes.
+
+### Profile pilot
+
+The pilot view at `?view=move-form` uses the same dialog for profile changes and account moves.
+The Role profiles card lists the configured role defaults and test members.
+The Accounts table and the matching Role profiles line open the same pilot form after the pilot data loads.
+Next opens the existing account form immediately for groups outside the pilot.
+Each test member has its own Move control.
+The listener enables role default changes when `ACCOUNTS_PROFILE_PILOT_REGISTRY` names its active registry.
+The installed registry cannot serve as the pilot registry.
+A role change applies the new default to test members that inherit it.
+A member change saves a named row in `config/models.conf` through the registry resolver.
+Remove deletes the named row and uses the inherited profile.
+Named designer and reviewer changes supply the profile for the next job.
+
+The family, model, and effort identify the destination profile.
+The Accounts picker lists account capacity for the chosen model and selects the destination.
+An editable role default can list account capacity when the test roster is empty.
+The list includes the picker's fallback when it selects one without fresh readings.
+Fable rows show the percent left in the Fable weekly window.
+The profile preview binds the member IDs, registry revision and destination.
+Accounts saves the original request and result in `profile-move-requests` beside the move journal.
+The publication record lets another listener recover the original request.
+The setting `profile_publication.peer_timeout_seconds` limits that read to 5 seconds by default.
+Move results show pending status until the controller can prove the destination or save a terminal result.
+
+When a Claude group profile stays the same, Save sends the existing account move request.
+Save can move now, schedule a move at a percent or reset, or clear the first scheduled move.
+The form lists the group's test members in the current family.
+A Codex pilot group uses Now and sends the scoped account request.
+The queue schedules moves to Codex accounts only for the aggregate workers group.
+A family, model, or effort change shows only Now and sends a profile move request.
+Restoring the original profile restores the previous account and timing choices.
+Member moves and worker role moves keep their exact scope and use Now.
+For a scoped account move, the controller selects test members in the destination family, including members with profile overrides.
+The preview shows the destination account and the profile each member keeps.
+The form checks for account changes in the preview. Save uses the same preview.
+The aggregate workers line uses the existing account controls.
 
 ## Token end dates
 

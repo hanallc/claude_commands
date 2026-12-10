@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
 from scripts.lib.conf_fixture import write_session_retries_fixture
-from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment, write_config_fixture
 
 import sys
@@ -874,6 +874,44 @@ class AccountsTests(unittest.TestCase):
         return self.live.get(config_dir, agent_accounts.Report(
             "Claude", problem="Account unavailable (claude auth status failed)",
         ))
+
+    def test_reset_refresh_reads_only_the_destination_even_with_a_recent_prereset_reading(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        reset = now - timedelta(seconds=30)
+        before = reset - timedelta(seconds=30)
+        next_reset = now + timedelta(days=7)
+        destinations = (("claude2", "target@example.invalid"), ("claude3", "other@example.invalid"))
+        for label, login in destinations:
+            self.login_directory(label, login)
+        usage_store.write({login: {"weekly": usage_store.StoredWindow(left=0, at=before.isoformat(), resets=reset.isoformat())}
+                           for _, login in destinations})
+        target = self.home / ".claude2"
+        self.live[target] = agent_accounts.Report("Claude", email="target@example.invalid",
+            quotas=[agent_accounts.Quota("Weekly", 10, next_reset)])
+        reading = accounts.read_status(source=accounts.RefreshResetUsage("claude2", reset, False),
+                                      include_upcoming_move_lines=False)
+        self.live_reads.assert_called_once_with(target)
+        self.codex_reads.assert_not_called()
+        row = next(row for row in reading.rows if row.label == "claude2")
+        self.assertEqual((row.weekly_left_percent, row.resets_at), (90, next_reset))
+
+    def test_reset_refresh_accepts_current_weekly_and_fable_readings_without_reset_times(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        reset = now - timedelta(seconds=30)
+        login = "target@example.invalid"
+        self.login_directory("claude2", login)
+        weekly = usage_store.StoredWindow(left=80, at=now.isoformat(), resets="")
+        fable = usage_store.StoredWindow(left=90, at=now.isoformat(), resets="")
+        usage_store.write({login: {"weekly": weekly, "weekly_fable": fable}})
+        reading = accounts.read_status(source=accounts.RefreshResetUsage("claude2", reset, True),
+                                      include_upcoming_move_lines=False)
+        row = next(row for row in reading.rows if row.label == "claude2")
+        self.assertEqual(row.weekly_left_percent, 80)
+        self.assertEqual(row.fable_left_percent, 90)
+        self.assertIsInstance(row.resets_at, accounts.StatusUnavailable)
+        self.assertEqual(row.fable_observation_time, accounts.FableObservationTime(now, note_file.NoResetKnown()))
+        self.live_reads.assert_not_called()
+        self.codex_reads.assert_not_called()
 
     def test_mac_weekly_status_returns_saved_readings_for_exact_logins(self) -> None:
         login = "fixture@example.invalid"
@@ -9840,14 +9878,44 @@ NO_PICK_EXCLUSIONS: frozenset[str] = frozenset()
 NO_PICK_KEEP = accounts.NoKeep()
 
 
+def write_pane_move_staff_settings(config: Path, *, system_root: Path | None = None) -> dict[str, str]:
+    """Write private settings for the staff fixture before it starts."""
+    _ = (config / "staff.conf").write_text(
+        "# range: 0.01..60\noperation_lock_seconds=5\n"
+        + "# range: 0.01..60\nremote_seconds=5\n"
+        + f"producer_workspace=producers\nproducer_folder_root={config / 'docs'}\n", encoding="utf-8")
+    _ = (config / "build_folders.conf").write_text(
+        f"roots.build={config / 'build'}\nroots.session={config / 'sessions'}\n"
+        + f"roots.system={system_root or config}\nroots.workspace={config / 'worktrees'}\n"
+        + "# whole: 1..\nnames.suffix_length=8\n"
+        + "names.suffix_characters=abcdefghijklmnopqrstuvwxyz0123456789\n"
+        + "patterns.legacy-unique={purpose}{suffix}\n"
+        + "# range: 0..\nlocks.probe_wait_seconds=0.25\n"
+        + "# range: 0.001..\nlocks.probe_retry_seconds=0.005\n", encoding="utf-8")
+    return {"CONF_DIR": str(config), "MODELS_CONFIG_FILE": ""}
+
+
+PANE_WORKER_MOVE_CONFIG = FixtureConfiguration((
+    ("accounts.conf", b"# whole: 1..\nrole_map_timeout_seconds=20\n"
+                      + b"# whole: 1..\nremote_group_registration_expiry_seconds=600\n"
+                      + b"# range: 0..\nrole_map_busy_retry_seconds=0\n"
+                      + b"# whole: 1..\ntranscript_chunk_bytes=65536\n"
+                      + b"# whole: 1..\ngroup_stop_drain_seconds=60\n"
+                      + b"# whole: 1..\nusage_stale_minutes=10\n"
+                      + b"codex_credit_accounts=none\n"),
+    ("statusline.conf", b""),
+))
+
+
 @final
 class PaneWorkerMoveTests(unittest.TestCase):
     """Move native workers with isolated staff, accounts, processes, and panes."""
 
-    def __init__(self, methodName: str = "runTest") -> None:
+    def __init__(self, methodName: str = "runTest", *, configuration: FixtureConfiguration = PANE_WORKER_MOVE_CONFIG) -> None:
         from scripts.agents import restart
 
         super().__init__(methodName)
+        self.configuration = configuration
         self.fixture = StaffTestCase()
         self.root = Path()
         self.world = pane_move_fixture()
@@ -9872,8 +9940,9 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        from scripts.production.staff_test_support import StaffTestCase
+        from scripts.production import staff_test_support
 
+        _ = self.enterContext(patch.object(staff_test_support, "config_environment", write_pane_move_staff_settings))
         self.fixture = set_up_fixture(self.addCleanup, StaffTestCase())
         self.root = self.fixture.root
         from scripts.agents import restart
@@ -9890,18 +9959,27 @@ class PaneWorkerMoveTests(unittest.TestCase):
                                       json.dumps({unit_runs.OWNER_FIELD: self.owner_id}))
         self.world.add(self.owner, "w1:p0")
         config = self.root / "conf"
-        config.mkdir()
+        self.configuration.copy_to(config)
+        system_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="move-", dir="/tmp")))
+        _ = write_pane_move_staff_settings(config, system_root=system_root)
+        _ = (config / "detached_runs.conf").write_text("# whole: 1..\nprocess_check_seconds=5\n", encoding="utf-8")
+        _ = (config / "postmaster.conf").write_text(
+            "# range: 0..\nwait_seconds=3\n"
+            + "# range: 0..\nclaim_grace_seconds=15\n"
+            + "# range: 0..\nheartbeat_max_age_seconds=2\n"
+            + "# range: 0.001..\npoll_seconds=0.05\n", encoding="utf-8")
         write_session_retries_fixture(config)
-        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
-                                     config / "accounts.conf")
-        for name in ("detached_runs.conf", "postmaster.conf", "staff.conf"):
-            _ = write_config_fixture(config / name)
         _ = (config / "direct.conf").write_text("# range: 0.1..0.9\nworker_split_ratio=0.667\n"
                                                + "# whole: 1..\nunit_compact_above_tokens=43000\n"
                                                + "# range: 1..1800\nworker_compact_seconds=300\n"
                                                + "# range: 0.01..600\nworker_publish_lock_seconds=15\n"
                                                + "# range: 1..600\npane_agent_start_seconds=90\n")
-        _ = (config / "shutdown.conf").write_text("# whole: 1..300\nstop_grace_seconds=2\n# whole: 1..300\nkill_grace_seconds=5\n# whole: 1..300\nmove_stop_margin_seconds=10\n")
+        _ = (config / "shutdown.conf").write_text(
+            "# whole: 1..300\nstop_grace_seconds=2\n"
+            + "# whole: 1..300\nkill_grace_seconds=5\n"
+            + "# whole: 1..300\nmove_stop_margin_seconds=10\n"
+            + "# range: 0..300\nstart_seconds=20\n"
+            + "# range: 0..300\nstay_seconds=10\n", encoding="utf-8")
         _ = write_registry(config / "models.conf")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(config), "MODELS_CONFIG_PUBLISH": "0",
@@ -10529,8 +10607,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
         row = self.worker("w74", live=False)
         self.dispatch(row)
-        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/shutdown.conf",
-                                     self.root / "conf/shutdown.conf")
         pane_record.write(self.world.session, pane_record.launch("w1:p1", str(row.current_session), str(self.root),
             {"CLAUDE_CONFIG_DIR": str(self.root / ".claude1")}, ["claude", "-n", row.name]))
         result_path = self.run_dir / f"detached_runs/{row.name}.json"
