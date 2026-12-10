@@ -1772,8 +1772,11 @@ class LedgerTests(CostFixture):
                                          instance_type='m7a.4xlarge', region='us-east-2')
         ended = replace(booking, attempt='ended', at=self.start, expires=midnight,
                         state=ledger.GateTerminated(midnight, 'i-fixture'), usd_per_hour=Decimal('.01'))
+        pool = ledger.SpotQuotaPool(booking.region, ledger.SpotQuotaClass.STANDARD)
+        quota = ledger.GateQuotaRefusal(pool, 16, now)
         with self.book.transaction() as state:
             state.gate_reservations.extend((booking, ended))
+            state.gate_quota_refusals.append(quota)
 
         self.assertEqual(self.book.recheck_gate_booking(self.settings, booking.attempt, now), '')
         before = self.root / 'before'
@@ -1785,6 +1788,10 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.book.recheck_gate_booking(self.settings, booking.attempt, now), 'monthly_limit')
         after = self.root / 'after'
         self.book.stage_gate_start(after, self.settings, now)
+        (after / 'charges').mkdir()
+        bill, = self.book.bill_paths()
+        _ = (after / 'charges' / bill.name).write_bytes(bill.read_bytes())
+        proposal = replace(booking, attempt='next', at=now, expires=now + 600)
         for folder, allows in ((before, True), (after, False)):
             with self.subTest(allows=allows):
                 document = ledger.mapping(cast(object, json.loads((folder / self.book.path.name).read_text())))
@@ -1795,6 +1802,13 @@ class LedgerTests(CostFixture):
                 row, = ledger.rows(document, 'gate_reservations')
                 self.assertEqual(row['attempt'], booking.attempt)
                 self.assertEqual(row['booking_number'], 1)
+                with mock.patch.object(sqlite3, 'connect', side_effect=AssertionError('the open read used history')):
+                    snapshot = ledger.CostLedger(folder).read_open_gate_evidence()
+                self.assertEqual([saved.attempt for saved in snapshot.gate_reservations], [booking.attempt])
+                self.assertEqual(snapshot.gate_quota_refusals, [quota])
+                reader = ledger.GateSpendingReader(folder)
+                self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, proposal),
+                                 '' if allows else 'monthly_limit')
                 with closing(sqlite3.connect(folder / 'cost-ledger-history.sqlite')) as db:
                     with closing(db.execute('SELECT booking_id, attempt, usage_start, usage_end, seconds, outcome '
                                             + 'FROM bookings')) as result:
@@ -1856,6 +1870,7 @@ class LedgerTests(CostFixture):
             state.gate_reservations.append(open_row)
         staging = self.root / 'staging'
         self.book.stage_gate_start(staging, self.settings, now)
+        staged_book = ledger.CostLedger(staging)
         path = staging / self.book.path.name
         previous = path.read_bytes()
         outcome = ledger.GateTerminated(midnight, 'i-fixture')
@@ -1863,6 +1878,10 @@ class LedgerTests(CostFixture):
             with self.assertRaisesRegex(OSError, 'interrupted the close'):
                 self.book.close_staged_gate(staging, self.settings, open_row.attempt, outcome, now)
         self.assertEqual(path.read_bytes(), previous)
+        pending = staged_book.read_gate_booking(open_row.attempt)
+        self.assertIsNotNone(pending)
+        assert pending is not None
+        self.assertEqual(pending.state, open_row.state)
 
         self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', now, self.start, midnight,
             Decimal(10), Decimal(0), Decimal(0), (
@@ -1874,6 +1893,11 @@ class LedgerTests(CostFixture):
         final = ledger.mapping(cast(object, json.loads(saved)))
         self.assertEqual(final['revision'], 1)
         self.assertEqual(ledger.rows(final, 'gate_reservations'), ())
+        ended = staged_book.read_gate_booking(open_row.attempt)
+        self.assertIsNotNone(ended)
+        assert ended is not None
+        self.assertEqual(ended.state, outcome)
+        self.assertIsNone(staged_book.read_gate_booking('missing'))
         with closing(sqlite3.connect(staging / 'cost-ledger-history.sqlite')) as db:
             with closing(db.execute('SELECT booking_number, usage_end, outcome FROM bookings')) as result:
                 self.assertEqual(result.fetchall(), [(1, midnight, 'terminated')])

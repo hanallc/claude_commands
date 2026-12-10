@@ -1349,7 +1349,7 @@ class GateWorker:
         A failed service start cleans up in this process, as before.
         """
         now = int(self.clock())
-        if not any(cleanup_due(row, now) for row in self.book.read_snapshot().gate_reservations):
+        if not any(cleanup_due(row, now) for row in self.book.read_open_gate_evidence().gate_reservations):
             return
         try:
             start_reconcile_service(reconcile_command(self.book.directory, start_only=True, account=self.settings_path),
@@ -1361,7 +1361,7 @@ class GateWorker:
     def reconcile(self) -> None:
         """Clean expired or dead attempts while preserving live workers."""
         attempts: list[GateCleanupAttempt] = []
-        for reservation in self.book.read_snapshot().gate_reservations:
+        for reservation in self.book.read_open_gate_evidence().gate_reservations:
             if not self.cleanup_due(reservation):
                 continue
             launch: dict[str, object] = {}
@@ -1522,7 +1522,7 @@ class GateWorker:
             print(f'Cloud gate skips {size} in {region}: its median gate time {run_cost.median_run_time([box])} '
                   + f'is above max_gate_minutes={cap}.', flush=True)
         try:
-            snapshot = self.book.read_snapshot()
+            snapshot = self.book.read_open_gate_evidence()
         except ledger.LedgerUnavailable:
             snapshot = ledger.LedgerEvidence()
         quotas = gate_quota_capacity(self.book.directory, snapshot, now,
@@ -2022,7 +2022,7 @@ class GateWorker:
                 else:
                     self.reconcile()
             with step('read_snapshot'):
-                previous = next((row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt), None)
+                previous = self.book.read_gate_booking(attempt)
             if previous is not None and isinstance(previous.state, (ledger.GateAbsent, ledger.GateTerminated)):
                 return {'status': 'fallback', 'reason': 'The saved attempt has ended'}
             claim = request.get('placement_claim')
