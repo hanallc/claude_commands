@@ -9949,10 +9949,10 @@ done
                  if isinstance(run, wire.RunIdentity) else ())
         if fact == target_config.StepFact.MACOS:
             if (request.constraints.command_kind in placement.MAC_RUN_KINDS
-                    or any(step.kind == "lint" and step.macos and step.status != 0 for step in steps)):
+                    or any(step.step == "lint" and step.macos and step.status != 0 for step in steps)):
                 return ""
             return "it is not a Mac command, and no earlier lint step of this run failed on the Mac"
-        if any(step.kind == "lint" and step.target == named_machines.LOCAL_MACHINE and step.status != 0 for step in steps):
+        if any(step.step == "lint" and step.target == named_machines.LOCAL_MACHINE and step.status != 0 for step in steps):
             return ""
         if any(step.macos and self.linux_only_after_mac(step.target, request.constraints) for step in steps):
             return ""

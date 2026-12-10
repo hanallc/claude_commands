@@ -456,8 +456,8 @@ class MachinePermission:
 
 @dataclass(frozen=True)
 class StepResult:
-    """A completed step of a run: its kind, its target, and its exit status (List 2602)."""
-    kind: str
+    """A completed step of a run: its command kind, its target, and its exit status (List 2602)."""
+    step: str
     target: str
     macos: bool
     status: int
