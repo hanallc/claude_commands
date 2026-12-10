@@ -56,12 +56,14 @@ def main() -> None:
         except OSError as error:
             print(f"director group: {error}", file=sys.stderr)
     previous = previous_session_for_clear(payload, record, session)
-    member_session = previous if row is None and previous else session
-    key = review_hold_delivery.key_in(record, member_session)
+    member = row or (record.by_current_session(previous) if previous else None)
+    if previous and member is not None:
+        review_hold.remember_legacy_hold_owner(member.id, previous)
+    key = review_hold_delivery.key_in(record, member.current_session if member is not None else session)
     if isinstance(key, review_hold.BatchRecipientKey):
         review_hold.deliver_at_session_start(key, session=session, previous_session=previous)
     elif previous:
-        keys = review_hold.direct_review_keys(session, record.by_current_session(member_session), previous_session=previous)
+        keys = review_hold.direct_review_keys(session, member, previous_session=previous)
         if any(review_hold.has_saved_review(key) for key in keys):
             review_hold.start_legacy_review_release(session, previous_session=previous)
     else:

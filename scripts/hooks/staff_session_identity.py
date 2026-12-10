@@ -138,6 +138,10 @@ def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> Cle
     if payload.get("hook_event_name") != "SessionEnd":
         owner = record.by_current_session(proof.old_id)
         try:
+            if owner is not None and proof.old_id != proof.new_id:
+                from scripts.message import review_hold
+
+                review_hold.remember_legacy_hold_owner(owner.id, proof.old_id)
             if owner is not None and isinstance(owner.ownership, staff.RecordedOwnership):
                 start = staff.NativeOwnerStart("claude", remote.local_machine(), datetime.now(timezone.utc))
                 _ = staff.update_current_session(proof.old_id, proof.new_id, expected_owner=owner, owner_start=start)

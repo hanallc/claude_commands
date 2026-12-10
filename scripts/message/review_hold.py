@@ -213,12 +213,38 @@ def legacy_review_keys(*identities: str) -> tuple[LegacyReviewHoldKey, ...]:
     return tuple(LegacyReviewHoldKey(identity) for identity in dict.fromkeys(identities) if identity)
 
 
+def _legacy_hold_owner_directory(identity: str) -> Path:
+    return _legacy_hold_directory() / ".staff" / BatchRecipientKey(identity).value
+
+
+def remember_legacy_hold_owner(identity: StaffId, session: str) -> None:
+    """Keep the source of a legacy hold under its fixed staff ID."""
+    if identity == session or not LegacyReviewHoldKey(session).state_path.exists():
+        return
+    source = _legacy_hold_owner_directory(identity) / session
+    if not source.exists():
+        write_text_atomic(source, "", new_file_mode=0o600)
+
+
+def staff_legacy_review_keys(identity: str, *sessions: str) -> tuple[LegacyReviewHoldKey, ...]:
+    directory = _legacy_hold_owner_directory(identity)
+    try:
+        retained = sorted(path.name for path in directory.iterdir() if not path.name.startswith("."))
+    except FileNotFoundError:
+        retained = []
+    except OSError as error:
+        print(f"saved review messages: {directory}: {error}", file=sys.stderr)
+        retained = []
+    return legacy_review_keys(identity, *sessions, *retained)
+
+
 def direct_review_keys(session: str, member: StaffRow | None, *, previous_session: str = ""
                        ) -> tuple[BatchRecipientKey, ...]:
-    if member is not None and isinstance(batch_wait(member.kind), BatchWait):
+    if member is None:
+        return BatchRecipientKey(session), *legacy_review_keys(session, previous_session)
+    if isinstance(batch_wait(member.kind), BatchWait):
         return ()
-    identity = session if member is None else member.id
-    return BatchRecipientKey(identity), *legacy_review_keys(identity, previous_session)
+    return BatchRecipientKey(member.id), *staff_legacy_review_keys(member.id, session, previous_session)
 
 
 @dataclass(frozen=True)
@@ -1226,7 +1252,7 @@ def record_user_prompt(key: BatchRecipientKey, at: float) -> None:
 
 def deliver_at_session_start(key: BatchRecipientKey, *, session: str = "", previous_session: str = "") -> None:
     path = key.state_path
-    due = any(has_saved_review(hold) for hold in legacy_review_keys(key.value, session, previous_session))
+    due = any(has_saved_review(hold) for hold in staff_legacy_review_keys(key.value, session, previous_session))
     try:
         with read_and_format_review(path):
             if path.exists():

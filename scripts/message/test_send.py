@@ -3022,7 +3022,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         for report in (*saved, *held):
             self.assertEqual(delivered.count(report), 1)
 
-    def test_clear_releases_a_legacy_hold_from_the_previous_session(self) -> None:
+    def test_clear_retries_the_previous_sessions_legacy_hold_by_staff_id(self) -> None:
         from scripts.hooks import staff_session_identity
 
         at = self.producer_batch().timestamp()
@@ -3042,8 +3042,30 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             main()
             launch.assert_called_once()
             command = cast(list[str], launch.call_args.args[0])[2:]
-            self.assertEqual(send.main(command), 0, output.getvalue())
-            self.assertEqual(send.main(command), 0, output.getvalue())
+            self.outcome = send.Result("failed", "fixture refused delivery")
+            self.assertEqual(send.main(command), send.EXIT["failed"], output.getvalue())
+            self.assertTrue(review_hold.has_producer_batch(hold))
+            self.relayed.clear()
+            self.outcome = send.Result("sent", "fixture accepted delivery")
+            retry = ["release-producer-batch", row.id]
+            self.assertEqual(send.main(retry), 0, output.getvalue())
+            self.assertEqual(send.main(retry), 0, output.getvalue())
+        self.assertEqual(len(self.relayed), 1)
+        delivered, = self.relayed
+        self.assertEqual(delivered.to, f"uds:{self.root / 'recipient.sock'}")
+        for report in reports:
+            self.assertEqual(self.batch_text(delivered).count(report), 1)
+        self.assertFalse(review_hold.has_producer_batch(hold))
+
+    def test_direct_review_releases_a_legacy_hold_named_for_the_current_session(self) -> None:
+        self.session("recipient", "Recipient")
+        row = replace(self.staff_rows["recipient"], id=staff.StaffId("fixed-recipient"))
+        self.staff_rows["recipient"] = row
+        hold = review_hold.LegacyReviewHoldKey(row.current_session)
+        reports = write_legacy_hold(hold.state_path, send.now().timestamp())
+
+        self.release_legacy_hold_from_hook(row.current_session, "session-start")
+
         delivered, = self.relayed
         self.assertEqual(delivered.to, f"uds:{self.root / 'recipient.sock'}")
         for report in reports:

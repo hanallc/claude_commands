@@ -8246,7 +8246,8 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
         previous = membership.by_current_session(previous_session) if previous_session else None
         if previous is not None and previous.id != row.id:
             return Result("refused", "the previous session belongs to another staff member")
-        keys = (key, *review_hold.legacy_review_keys(identity, row.current_session, previous_session))
+        legacy = review_hold.staff_legacy_review_keys(identity, row.current_session, previous_session)
+        keys = (key, *review_keys_for_owner(legacy, identity, membership))
         return release_review_files(keys, FixedStaffLookup.for_member(row, membership),
                                     review_hold.director_pause(row, directory=STATE),
                                     grouped=True, urgent_id=urgent_id, timer_unit=timer_unit)
@@ -8864,9 +8865,19 @@ def release_legacy_review(session: str, membership: staff.StaffSnapshot, *, prev
     identity = staff.StaffId(session) if row is None else row.id
     with review_hold.pause_lock(identity):
         selection = RosterLookup(f"session:{session}") if row is None else FixedStaffLookup.for_member(row, membership)
-        current = staff.authority_snapshot().by_id(identity) if row is not None else None
-        hold = review_hold.NoDirectorPause() if current is None else review_hold.director_pause(current, directory=STATE)
+        if row is None:
+            hold = review_hold.NoDirectorPause()
+        else:
+            authority = staff.authority_snapshot()
+            current = authority.by_id(identity)
+            keys = review_keys_for_owner(keys, identity, authority)
+            hold = review_hold.NoDirectorPause() if current is None else review_hold.director_pause(current, directory=STATE)
         return release_review_files(keys, selection, hold, grouped=False)
+
+
+def review_keys_for_owner(keys: tuple[review_hold.BatchRecipientKey, ...], identity: staff.StaffId,
+                          membership: staff.StaffSnapshot) -> tuple[review_hold.BatchRecipientKey, ...]:
+    return tuple(key for key in keys if (owner := membership.by_member_reference(key.value)) is None or owner.id == identity)
 
 
 def review_files_present(keys: tuple[review_hold.BatchRecipientKey, ...]) -> bool:

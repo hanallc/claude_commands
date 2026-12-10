@@ -21,6 +21,7 @@ from unittest import mock
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold
 from scripts.production import staff
+from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 
 FIRST_AT = datetime(2026, 11, 30, 7, tzinfo=timezone.utc).timestamp()
 STAFF_ID = staff.StaffId("producer-fixed")
@@ -370,6 +371,55 @@ class ProducerBatchTests(unittest.TestCase):
         self.assertEqual(review_hold.scan_director_batches().unreadable, (path,))
         self.assertTrue(review_hold.director_batch_needs_retry("director"))
 
+
+
+class ClearReviewHoldTests(StaffTestCase):
+    def test_review_hook_finds_an_old_hold_after_the_pane_hook_publishes(self) -> None:
+        from scripts.agents import pane_record
+        from scripts.herdr import herdr, pane_launch
+        from scripts.herdr.test_herdr import ClaudeForegroundSocket
+        from scripts.message import sessions
+
+        row = fixture_member("producer", name="Planner")
+        previous = staff.native_id(fixture_runtime_id("review-hold-before-clear"))
+        row = staff.update_current_session(row.current_session, previous)
+        self.assertNotEqual(row.id, row.current_session)
+        new_session = fixture_runtime_id("review-hold-after-clear")
+        hold = review_hold.LegacyReviewHoldKey(row.current_session)
+        _ = write_legacy_hold(hold.state_path, FIRST_AT)
+        saved = hold.state_path.read_bytes()
+        environment = {"HERDR_ENV": "1", "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p1"}
+        payload = json.dumps({"hook_event_name": "SessionStart", "source": "clear",
+                              "session_id": new_session, "cwd": str(self.root)})
+        pid = os.getpid()
+        started = sessions.process_start(pid)
+        assert started is not None
+        entry = pane_launch.retained_launch(pane_record.launch("w1:p1", row.current_session, str(self.root),
+                                                              environment, ["claude"]), staff.initial_snapshot())
+        entry.update(pid=pid, proc_start=started)
+        self.write_json(pane_record.record_path("agents"), {"w1:p1": entry})
+        hooks = Path(__file__).resolve().parents[1] / "hooks"
+        record_pane = cast(Callable[[], None], runpy.run_path(str(hooks / "session-start-pane-record.py"))["main"])
+        release_review = cast(Callable[[], None], runpy.run_path(str(hooks / "session-start-review-hold.py"))["main"])
+        foreground = ClaudeForegroundSocket("agents", "w1:p1", pid)
+        with (mock.patch.dict(os.environ, environment),
+              mock.patch.object(os, "getppid", return_value=pid),
+              mock.patch.object(staff, "runtime_id", return_value=new_session),
+              mock.patch.object(herdr, "session_socket_request", side_effect=foreground.request),
+              mock.patch.object(pane_record, "process_arguments", return_value=["claude"]),
+              mock.patch.object(review_hold, "_start_release") as launch):
+            with mock.patch("sys.stdin", io.StringIO(payload)):
+                record_pane()
+            current = staff.by_id(row.id)
+            assert current is not None
+            self.assertEqual(current.current_session, new_session)
+            with mock.patch("sys.stdin", io.StringIO(payload)):
+                release_review()
+
+        launch.assert_called_once()
+        command = cast(list[str], launch.call_args.args[0])
+        self.assertEqual(command[2:], ["release-producer-batch", row.id])
+        self.assertEqual(hold.state_path.read_bytes(), saved)
 
 
 class DirectorBatchNoticeSizeTests(unittest.TestCase):
