@@ -2192,10 +2192,16 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
         preview_id = preview["preview_id"]
     else:
         preview_id = saved.preview_id
-    _ = apply_move(preview_id, request, scope=entry.scope, target=entry.target,
-                   family=entry.family, pilot=True, admission=next_moves.profile_queue_admission(entry))
+    result = apply_move(preview_id, request, scope=entry.scope, target=entry.target,
+                        family=entry.family, pilot=True, admission=next_moves.profile_queue_admission(entry))
     saved = moves.profile_submission_for_request(request)
-    return saved is not None and bool(saved.result)
+    if saved is not None and saved.result:
+        return True
+    reason = next((member["reason"] for member in result.report.get("members", ())
+                   if member["status"] == "pending" and member["reason"]), result.report["reason"])
+    if reason:
+        print(reason, file=sys.stderr)
+    return False
 
 
 def _run_queued_profile_move(entry: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
@@ -2239,7 +2245,7 @@ def _complete_queued_profiles(entries: tuple[next_moves.ProfileNextMove, ...]) -
     with next_moves.next_moves_lock():
         for entry in next_moves.read_profile_next_moves():
             if entry.id in completed:
-                next_moves.update_profile_next_move(entry, replace(entry, outcome="completed"))
+                next_moves.update_profile_next_move(entry, replace(entry, outcome="completed", reason=""))
                 _queued_profile_receipt(entry).unlink(missing_ok=True)
                 lines.append(f"{entry.scope.role}: ran profile move to {entry.target.account}")
     return lines
@@ -2310,8 +2316,7 @@ def _run_due_profile_moves(identities: tuple[str, ...]) -> list[str]:
             try:
                 result = _run_queued_profile_move(entry)
             except OSError as error:
-                lines.append(f"{entry.scope.role}: {error}")
-                continue
+                result = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=str(error))
             reason = result.stderr.strip()
             with next_moves.next_moves_lock():
                 current = next((item for item in next_moves.read_profile_next_moves() if item.id == entry.id), None)
@@ -2325,6 +2330,8 @@ def _run_due_profile_moves(identities: tuple[str, ...]) -> list[str]:
                     continue
                 if result.returncode == 3 and not next_moves.profile_move_admitted(current):
                     next_moves.update_profile_next_move(current, replace(current, outcome="refused", reason=reason))
+                elif reason and reason != current.reason:
+                    next_moves.update_profile_next_move(current, replace(current, reason=reason))
             lines.append(f"{entry.scope.role}: {reason or 'The profile move is pending.'}")
     return lines
 

@@ -276,9 +276,9 @@ class NextMovesTests(unittest.TestCase):
                   accounts.ProfileAccountCapacity("", ()), accounts.ProfileAccountCapacity(ready.label, (ready,))]),
               patch.object(accounts, "preview_move", side_effect=staff.StaffSlotBusy("Fixture row is busy."))):
             self.assertEqual(self.run_profile_queue(NOW), ["unit: codex2: no capacity for sol"])
-            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason="codex2: no capacity for sol"),))
             self.assertEqual(self.run_profile_queue(NOW), ["unit: Fixture row is busy."])
-            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason="Fixture row is busy."),))
 
     def test_remote_profile_edits_go_to_the_queue_host(self) -> None:
         entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), registry_host="registry-fixture")

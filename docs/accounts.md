@@ -107,6 +107,7 @@ The watcher skips the start if the service is active.
 If `systemd-run` is absent, the watcher starts a detached process.
 The next watcher pass reads the receipt and marks the move complete.
 Open **Queued profile moves** to see pending requests and terminal refusals after a restart.
+The row shows the reason when a move remains pending.
 Select **Cancel move** before the controller accepts the request.
 If the move or schedule result is unavailable, select **Save** to check the same request before you change the timing.
 For a same-family move, the controller verifies the destination account before it publishes the new profile.

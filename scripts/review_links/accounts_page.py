@@ -4027,10 +4027,14 @@ function renderQueuedProfiles(){
    ' when '+source+' has '+percent+'% left of '+(measure==='fable' ? 'Fable' : 'all models');
   row.textContent=name+' → '+profile+' · '+entry.to+timing+' ';
   if(entry.outcome==='refused') row.append(entry.reason || 'Move refused.');
-  else if(entry.started) row.append('Move started.');
   else{
-   cancel.type='button';cancel.textContent='Cancel move';cancel.dataset.cancelProfileNext=entry.id;
-   row.append(cancel);
+   if(entry.reason) row.append(entry.reason+' ');
+   if(entry.started){
+    if(!entry.reason) row.append('Move started.');
+   }else{
+    cancel.type='button';cancel.textContent='Cancel move';cancel.dataset.cancelProfileNext=entry.id;
+    row.append(cancel);
+   }
   }
   return row;
  });
