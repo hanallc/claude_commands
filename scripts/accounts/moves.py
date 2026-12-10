@@ -2129,7 +2129,7 @@ def native_group_claim(development_member: staff.StaffId, identity: str) -> Memb
 def member_move_claim(member: staff.StaffId, identity: str) -> MemberMoveClaim | NoAdmittedMemberMove:
     claim = read_member_move_claims(member).admitted
     if isinstance(claim, MemberMoveClaim) and move_claim_matches_member(claim.request, member, identity):
-        with suppress(FileNotFoundError):
+        with suppress(FileNotFoundError, conf.Unusable):
             if _read_admitted_claim_lease(_member_move_claim_path(member)).is_fresh():
                 return claim
     return NoAdmittedMemberMove.NONE

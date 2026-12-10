@@ -718,9 +718,20 @@ class CodexHardStopTests(unittest.TestCase):
                 with (self.subTest(retained=retained, age=age),
                       mock.patch.object(time, "time", return_value=stamp + age),
                       mock.patch.object(herdr, "native_process", side_effect=[native, OSError("no session")])):
-                    report, signals = self._mac_codex_claim_stop(read)
+                    report, signals = self._mac_codex_claim_stop(read, claim_check_seconds=5)
                     self.assertEqual(signals, expected)
                     self.assertEqual(report.killed, expected)
+
+    def test_member_move_claim_is_not_held_when_the_lease_key_is_unusable(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        identity = self._move_claim()
+        member = staff.StaffId("01a145de-ed00-7000-8000-000000000002")
+        missing = root / "missing-lease.conf"
+        _ = missing.write_text("# whole: 1..\nkill_grace_seconds=2\n")
+        for settings, held in ((_mac_codex_shutdown_settings(root), True), (conf.read(missing), False)):
+            with self.subTest(held=held), mock.patch.object(conf, "read", return_value=settings):
+                claim = moves.member_move_claim(member, identity)
+                self.assertEqual(isinstance(claim, moves.MemberMoveClaim), held)
 
     def test_mac_codex_stop_starts_a_fresh_claim_check_after_a_slow_leader(self) -> None:
         identity = self._move_claim()
@@ -792,7 +803,7 @@ class CodexHardStopTests(unittest.TestCase):
                 with mock.patch.object(herdr, "native_process", side_effect=[
                     herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {}), OSError("no session"),
                 ]):
-                    report, signals = self._mac_codex_claim_stop(read)
+                    report, signals = self._mac_codex_claim_stop(read, claim_check_seconds=5)
                 self.assertEqual(signals, (31001, 31002, 31003) if pending else (31002,))
                 self.assertEqual(report.killed, signals)
                 self.assertEqual([failure.pid for failure in report.failures], [] if pending else [31001, 31003])
