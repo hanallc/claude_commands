@@ -29,6 +29,7 @@ from scripts.lib import build_folders, conf, zone
 from scripts.build_queue import admission_client, admission_wire, first_step, placement, queue_place
 from scripts.build_targets import gate_targets
 from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib.process_supervisor import run as managed_run
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture
@@ -516,9 +517,8 @@ enabled.mac-linux=off
 
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         if process_boundary_for_case(self):
-            return subprocess.run(fixture_cli(*arguments), cwd=self.unit,
-                                  env=self.env, capture_output=True, text=True, start_new_session=True,
-                                  timeout=TEST_HANG_GUARD_SECS)
+            return managed_run(fixture_cli(*arguments), cwd=self.unit, env=self.env,
+                               timeout=TEST_HANG_GUARD_SECS)
         if (self.control / "stop-git").exists():
             return self.interrupted_command(arguments)
         return self.invoke_command(arguments)
