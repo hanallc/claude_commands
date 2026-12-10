@@ -4534,7 +4534,8 @@ worker.{row.id}=320000
         self.assertEqual(self.prompts(), [])
         self.assertNotIn(claude.id, scan.found)
         self.assertEqual(scan.unknown, [herdr.UnknownPane(
-            pane, "w1:t1", "agent argv is unavailable. Foreground programs are codex, claude")])
+            pane, "w1:t1", "agent argv is unavailable: herdr omitted it; /proc read ENOENT. "
+            + "Foreground programs are codex, claude")])
         self.assertEqual(delivery, send.Result("sent", "fixture holder"))
         holder.assert_called_once()
         options = cast(send.Options, holder.call_args.args[0])
@@ -4555,29 +4556,29 @@ worker.{row.id}=320000
             herdr.EnvironmentThread(claude.current_session), "fixture-generation", {})
         location = self.world.locations[pane]
         terminal = str(location["terminal_id"])
-        codex_process: dict[str, object] = {"pid": pid, "name": "codex"}
+        codex_process: dict[str, object] = {"pid": pid, "name": "codex", "argv": codex_arguments}
         child_process = {"pid": child, "name": "claude", "argv": claude_arguments}
         reply = {"process_info": {"shell_pid": pid - 1, "foreground_process_group_id": pid,
                                   "foreground_processes": [child_process, codex_process]}}
         with (patch.object(self.world, "result", return_value=reply),
               patch.object(self.world, "pane_row", return_value=location)):
-            for has_argv in (True, False):
-                if has_argv:
-                    codex_process["argv"] = codex_arguments
-                else:
+            for source in ("herdr", "proc", "unavailable"):
+                if source == "proc":
                     del codex_process["argv"]
-                with self.subTest(reader="pane_agent_process", has_argv=has_argv):
-                    if has_argv:
+                if source == "unavailable":
+                    (self.world.process_root / str(pid) / "cmdline").unlink()
+                with self.subTest(reader="pane_agent_process", source=source):
+                    if source != "unavailable":
                         self.assertEqual(self.world.pane_agent_process(pane, terminal),
                                          herdr.AgentProcessIdentity(pid, 1))
                     else:
-                        with self.assertRaisesRegex(herdr_types.HerdrFailure, "argv is unavailable"):
+                        with self.assertRaisesRegex(herdr_types.HerdrFailure, "argv is unavailable.*ENOENT"):
                             _ = self.world.pane_agent_process(pane, terminal)
-                with self.subTest(reader="retained launch", has_argv=has_argv):
-                    if has_argv:
+                with self.subTest(reader="retained launch", source=source):
+                    if source != "unavailable":
                         self.assertEqual(pane_launch.native_sessions(self.world, location), {codex.current_session})
                     else:
-                        with self.assertRaisesRegex(herdr_types.HerdrFailure, "argv is unavailable"):
+                        with self.assertRaisesRegex(herdr_types.HerdrFailure, "argv is unavailable.*ENOENT"):
                             _ = pane_launch.native_sessions(self.world, location)
 
     def test_codex_result_checks_descendant_stdin_without_losing_pane_identity(self) -> None:
