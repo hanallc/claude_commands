@@ -2418,10 +2418,7 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                            'zone': snapshot.zone.key, 'later': dict(snapshot.later),
                            'requestTimeoutSeconds': snapshot.request_timeout_seconds,
                            'typingQuietSeconds': page_frame.typing_quiet_seconds()})
-    content = (f'<div data-review-card {snapshot.card_motion.attributes()}>'
-               + '<div class="review-card-status" data-review-card-updates>'
-               + '<span role="status" data-review-card-notice></span>'
-               + '<button type="button" data-show-record-updates hidden>Show updates</button></div></div>'
+    content = (f'<div data-review-card {snapshot.card_motion.attributes()}></div>'
                + record_table.STYLE + record_table.DATE_TIME_STYLE + STYLE + CARD_VIEW_STYLE
                + '<template data-card-body>' + body + '</template>' + page_frame.LIST_ITEM_DIALOG
                + '<div data-card-settings hidden>' + html.escape(settings) + '</div>'
@@ -2431,7 +2428,7 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                + page_frame.LIST_ITEM_DIALOG_SCRIPT + '</script>')
     # Register the load check before the title so it runs if the card body never arrives.
     start = ('<script>' + page_frame.ACTION_STATUS_SCRIPT + page_frame.DETAIL_END_SCRIPT + CARD_START_SCRIPT + '</script>').encode()
-    return page_frame.complete_detail(change_page.document(content, 'Review card').replace(b'<title>', start + b'<title>', 1))
+    return change_page.document(content, 'Review card').replace(b'<title>', start + b'<title>', 1)
 
 
 def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: float) -> bytes:
@@ -2463,8 +2460,7 @@ def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: 
         +''.join('<li>'+html.escape(notice)+'</li>' for notice in snapshot.action_notices)+'</ul>'
         +'<script type="application/json" data-review-index>'+index+'</script><script>'+CARD_REQUEST_SCRIPT+'</script>'
         +SHELL_TABLE+record_table.render_inline_detail()+DRAFT_CONTROLS+'<script>'+SCRIPT+'</script>')
-    return page_frame.complete_detail(page_frame.rendered(
-        change_page.document(content, 'Review'), started, read_at, sequence=snapshot.sequence))
+    return page_frame.rendered(change_page.document(content, 'Review'), started, read_at, sequence=snapshot.sequence)
 
 
 def review_fields(body: str) -> dict[str, list[str]]:
@@ -3609,11 +3605,13 @@ REVIEW_CARD_SCRIPT = REVIEW_CARD_BODY_SCRIPT + REVIEW_FORM_SCRIPT
 
 CARD_START_SCRIPT = r'''let startReviewCard;
 document.addEventListener('DOMContentLoaded',()=>{
- if(hasDetailEnd(document.body.lastElementChild?.outerHTML ?? '')) startReviewCard?.();
- else{
-  const notice=document.querySelector('[data-review-card-notice]');
-  if(notice) showActionFailure(notice,'The card is unavailable.');
- }
+ const complete=hasDetailEnd(document.body.lastElementChild?.outerHTML ?? '');
+ const card=document.querySelector('[data-review-card]') ?? document.querySelector('main') ?? document.body;
+ card.insertAdjacentHTML('afterbegin','<div class="review-card-status" data-review-card-updates>'+
+  '<span role="status" data-review-card-notice></span>'+
+  '<button type="button" data-show-record-updates hidden>Show updates</button></div>');
+ if(complete) startReviewCard?.();
+ else showActionFailure(card.querySelector('[data-review-card-notice]'),'The card is unavailable.');
  window.frameElement?.dispatchEvent(new Event('review-card-parsed'));
 },{once:true});
 '''
