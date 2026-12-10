@@ -4172,14 +4172,13 @@ Each verdict saves the text from **Your words** as its comment.
 The existing `change_review.lands` function decides whether the verdict lands or returns the row.
 
 An open Studio item shows the changes that name the item and have a saved link on it.
-The **Changes** heading counts changes whose current verdict is **Works** or a backfill closure.
-The current verdict comes from Studio, a validator, a showrunner, or the backfill.
-The backfill closes only changes with no verdict.
-This rule also ignores an old backfill closure after a saved **Does not work** verdict.
+The **Changes** heading counts **Done** rows with a **Works** verdict and rows with a current backfill closure.
+The backfill skips rows with a saved verdict, including a validator's fault.
 Each change row shows its number and title, On main, ETA and Verdict.
 A change always has its merged commit, so On main reads **on main** or **not yet** and ETA shows —.
 The Verdict column has three icon buttons with labels that show on hover and focus.
-The column shows the stored verdict text below the buttons when the change has a verdict.
+For a backfill closure, the column shows the saved verdict on one line below the buttons.
+The line uses an ellipsis when the text does not fit. Its tooltip shows the full text.
 Unselected icons are grey. The selected icon uses green for **Works**, red for **Does not work**, or blue for **Showrunner checks**.
 An unavailable button has `aria-disabled="true"` and keeps its color. It shows its label on focus and ignores activation.
 The thumbs set or change a verdict without opening the change card.

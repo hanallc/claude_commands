@@ -4727,11 +4727,18 @@ def linked_verdict_for_attempt(row: Mapping[str, str], attempt: str) -> str:
     return ''
 
 
+def linked_verdict_words(row: Mapping[str, str]) -> str:
+    """Read the saved verdict for the linked change controls."""
+    if cell := row.get('Verdict'):
+        return cell
+    return next((event.words for event in reversed(review_events.decode(row.get('Review log', '')))
+                 if _is_linked_verdict(event)), '')
+
+
 def linked_reviewed_fault(row: Mapping[str, str]) -> bool:
-    """Check if a linked Reviewed row can return for another check."""
-    return bool(row.get(ITEM) and row.get('Verdict') and current_verdict(row).kind in (
-        ChangeVerdictKind.NOT_WORKS, ChangeVerdictKind.BACKFILL_CLOSED,
-    ))
+    """Check if a linked row has a failed verdict in the Reviewed table."""
+    verdict = row.get('Verdict', '')
+    return bool(row.get(ITEM) and verdict and verdict != WITHDRAWN and not lands(verdict))
 
 
 def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime) -> None:
@@ -4796,7 +4803,7 @@ def reopen_linked_fault(path: Path, row: Mapping[str, str], production: Path) ->
     day = today()
     local_row = row['#']
     _ = _edit(path, production, day,
-              lambda lines: _write_linked_verdict(path, lines, local_row, current_verdict(row).words, day, None),
+              lambda lines: _write_linked_verdict(path, lines, local_row, linked_verdict_words(row), day, None),
               lambda _: f'reopen {local_row}')
 
 

@@ -1716,9 +1716,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
         return ''
     selected = NoMatchingVerdictAction.ABSENT
     if linked is not None:
-        source = item.source
-        assert isinstance(source, review_items.ChangeSource)
-        selected = linked_verdict_action(change_review.current_verdict(source.row))
+        selected = linked_verdict_action(item)
     for index, action in enumerate(actions):
         if (action == 'read' and isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
                 and not item.unread_answer):
@@ -2058,12 +2056,13 @@ class NoMatchingVerdictAction(Enum):
     ABSENT = 'no matching verdict action'
 
 
-def linked_verdict_action(verdict: change_review.CurrentChangeVerdict) -> page_frame.VerdictAction | NoMatchingVerdictAction:
-    if verdict.kind is change_review.ChangeVerdictKind.WORKS:
+def linked_verdict_action(item: ReviewItem) -> page_frame.VerdictAction | NoMatchingVerdictAction:
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    words = change_review.linked_verdict_words(source.row)
+    if change_review.lands(words):
         return page_frame.VerdictAction.WORKS
-    if verdict.kind is change_review.ChangeVerdictKind.NOT_WORKS and re.match(
-        r'^not works(?:\s|:|$)', verdict.words, re.IGNORECASE,
-    ):
+    if re.match(r'^not works(?:\s|:|$)', words, re.IGNORECASE):
         return page_frame.VerdictAction.NOT_FIXED
     return NoMatchingVerdictAction.ABSENT
 
