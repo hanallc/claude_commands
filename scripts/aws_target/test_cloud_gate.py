@@ -1912,8 +1912,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.gate_history([(slow, east, limit + 1), (slow, west, limit - 1)])
         self.variant_prices(variants, {})
         self.west_quota(31)
+        expired = {'attempt': 'expired', 'mode': 'gate', 'region': east, 'instance_type': large,
+                   'availability_zone': east + 'a'}
+        cloud_gate.append_launch(self.state, {**expired, 'time': self.now - limit, 'result': 'launched'},
+                                 gate_job=StepJob('test-all'))
+        cloud_gate.append_launch(self.state, {**expired, 'time': self.now - 1, 'result': 'expired'},
+                                 gate_job=GATE_JOB_NOT_RECORDED)
         for event, size, zone, code in (
-            ('expired', large, east + 'a', ''),
             (run_cost.SPOT_INTERRUPTED_RESULT, small, east + 'b', 'Server.SpotInstanceTermination'),
             ('refused', small, east + 'a', 'InsufficientInstanceCapacity'),
         ):
