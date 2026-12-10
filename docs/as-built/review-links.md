@@ -1232,6 +1232,10 @@ If a limit is unusable, Send gets a 503 response and the dialog keeps the draft.
 The console unavailable view omits the owner controls and the dialog.
 
 Review and Accounts reuse gzip bytes for an unchanged page with its current owner control.
+A New item dialog is 700 px wide when space permits and keeps a 16 px margin on narrow screens.
+**Type** shows seven icons in alphabetical order at the left with 8 px gaps.
+Each type name appears in a tooltip on hover and keyboard focus.
+The type name is also the accessible name for its radio button.
 A Bug with a screenshot also includes the viewport.
 A new draft selects the page's default assignee when one is available.
 **Where it goes** shows one arrow from **You** to the assignment.
@@ -1832,11 +1836,14 @@ The other arrows use the column gap without adding to the table width.
 The column gap and arrow scale with the root font size.
 The viewer's sort choice stays through refreshes.
 The Models card below the accounts table uses the same sort controls.
+The card shows one row per model and effort, including workers whose pair comes from launch arguments (List 2408).
 Its role headings use the same colors as role labels in the Accounts table.
 It stores the viewer's sort choice separately and starts in model order.
 The card shows the model ID and its swatch at the start of each consecutive group of that model.
 The model ID and swatch use the theme ink color when no model color is set.
 The two tables have the same total.
+Each total tooltip lists one name per session, including sessions with the same name.
+The designer and reviewer tooltips remain available for verified counts when the Claude session registry is unreadable.
 The Tokens card below Models shows the renewal steps of each token in a closed `details` element.
 Each `details` element carries its token key in `data-token`.
 Before a refresh replaces the view, `keepOpenSteps()` opens the fresh steps of each token that the viewer opened.
@@ -2008,6 +2015,19 @@ Its focus, draft and text selection stay.
 The List measures the open row before and after an update or a save result, then scrolls by the difference.
 If the frozen top grows during refresh, a visible row moves below it after the picture tabs or the status line change.
 At a scroll limit, it adds space to keep the row in place.
+
+### The Studio item overlay on other pages
+
+A page outside the Studio shows one List item in the Studio item overlay (List 2626).
+`page_frame.STUDIO_CARD_HOST` adds the `studioCard` host to the page. The Builds page has it.
+- `studioCard.prepare()` loads the Studio in a hidden full-page frame. Call it when a list of items opens.
+- `studioCard.open(key, returnTo)` shows the item for the List key `<keeper>/L<number>`.
+- `studioCard.release()` removes the frame.
+In the frame, the Studio hides its page and shows only the item overlay (`data-list-card-only`).
+The hidden List table takes no layout, so the overlay opens without a style pass over the whole List.
+The item is editable exactly as in the Studio overlay, because it is the same code.
+Esc or Close closes the item, and focus goes back to `returnTo`.
+A page that has the host has no copy of the overlay markup, style or script.
 The List keeps the open row in place while another row changes height during an animation.
 It reserves space below the list before a row shrinks near the bottom.
 User scrolling ends the correction and removes the extra space.

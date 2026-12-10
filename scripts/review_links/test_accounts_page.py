@@ -4142,6 +4142,66 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
         page = rendered.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>")
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
+    def test_models_table_counts_launch_arguments_in_the_usual_effort_row(self) -> None:
+        home = self.review_root.parent / ".codex1"
+        reader = accounts.SessionModelReader()
+        model = "gpt-6.2-sol"
+        arguments = ["codex", f"--model={model}", "--config=model_reasoning_effort=high"]
+        with (patch.object(reader, "_footer", side_effect=[(f"{model} high · fixture",), ()]),
+              patch.object(reader, "_worker_launch", return_value=(arguments, accounts.NoRunningSessionStart()))):
+            footer = reader.worker(home, "fixture-footer", "codex", staff_pane="fixture:footer")
+            launch = reader.worker(home, "fixture-launch", "codex", staff_pane="fixture:launch")
+        assert isinstance(footer, accounts.ObservedSessionModel)
+        assert isinstance(launch, accounts.ObservedSessionModel)
+        workers = Counter((footer, launch))
+        names: dict[accounts.SessionModel, accounts.ModelSessionNames] = {}
+        for pair, name in ((footer, "footer-worker"), (launch, "launch-worker")):
+            names.setdefault(pair, accounts.ModelSessionNames()).names.append(name)
+        row = replace(status_row("codex1"), tool="codex", folder=str(home), roles=("workers", "designer"),
+                      role_counts=(accounts.RoleSessionCounts(0, 2, 0, 0), accounts.RoleSessionCounts(1, 0, 0, 0)),
+                      models_by_role={"workers": workers, "designer": Counter({launch: 1})},
+                      model_names_by_role={"workers": names, "designer": {launch: accounts.ModelSessionNames(["design-job"])}})
+        markup = accounts_page.models_board(accounts.StatusReading((row,), (), (), timezone.utc, AT))
+        self.assertNotIn("(launch settings)", markup)
+        model_row, summary = markup.split("<tbody>", 1)[1].split("<tr data-summary>", 1)
+        self.assertEqual(model_row.count("</tr>"), 1)
+        self.assertIn(f">{model}</span>", model_row)
+        self.assertIn(">high</span>", model_row)
+        self.assertIn(f'id="model-count-{model}-high-workers" tabindex="0" aria-label="2: footer-worker, launch-worker"',
+                      model_row)
+        self.assertIn(f'id="model-count-{model}-high-designer" tabindex="0" aria-label="1: design-job"', model_row)
+        self.assertIn(">total</span>", summary)
+
+    def test_models_table_total_tooltips_use_each_session_name_once(self) -> None:
+        model = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
+        roles = ("workers", "designer", "reviewer")
+        row = replace(status_row("codex1"), tool="codex", roles=roles,
+                      role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0),) * len(roles),
+                      models_by_role={role: Counter({model: 1}) for role in roles},
+                      model_names_by_role={
+                          role: {model: accounts.ModelSessionNames([name])}
+                          for role, name in zip(roles, ("worker", "design-job", "review-job"), strict=True)
+                      })
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        markup = accounts_page.models_board(reading)
+        for cell_id in ("model-count-gpt-6.2-sol-high-total", "model-count-total--total"):
+            with self.subTest(cell_id=cell_id):
+                self.assertIn(f'id="{cell_id}" tabindex="0" aria-label="3: design-job, review-job, worker"'
+                              + ' data-model-sessions="design-job\nreview-job\nworker"', markup)
+
+    def test_models_table_total_tooltips_list_distinct_sessions_with_the_same_name(self) -> None:
+        model = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
+        row = replace(status_row("codex1"), tool="codex", roles=("workers",),
+                      role_counts=(accounts.RoleSessionCounts(2, 0, 0, 0),),
+                      models_by_role={"workers": Counter({model: 2})},
+                      model_names_by_role={"workers": {model: accounts.ModelSessionNames(["worker", "worker"])}})
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        markup = accounts_page.models_board(reading)
+        for cell_id in ("model-count-gpt-6.2-sol-high-total", "model-count-total--total"):
+            with self.subTest(cell_id=cell_id):
+                self.assertIn(f'id="{cell_id}" tabindex="0" aria-label="2: worker, worker"'
+                              + ' data-model-sessions="worker\nworker"', markup)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_model_counts_show_session_names_on_hover_and_focus(self) -> None:
         model = accounts.ObservedSessionModel("claude-opus-5-5", "low")
