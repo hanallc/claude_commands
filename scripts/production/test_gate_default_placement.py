@@ -842,7 +842,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                                             return_value=nullcontext(inherited_admission(assignment))) as admit,
                           mock.patch.object(gate, "current_gate_placement",
                                             side_effect=[gate.NO_GATE_ASSIGNMENT, assignment])):
-                        args = copies.CopyArguments(repo=directory)
+                        args = copies.CopyArguments(repo=directory, item="L2482")
                         status = copies.run_copy(args, command, copies.CommittedSource("HEAD"), copies.NO_MERGE)
                         self.assertEqual(status, 0)
                     admit.assert_called_once_with(("gate.py", *entry),
