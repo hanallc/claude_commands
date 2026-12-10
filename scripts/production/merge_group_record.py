@@ -6,7 +6,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, Unpack, cast
@@ -21,6 +21,7 @@ from scripts.production.merge_bisect import _Observation  # pyright: ignore[repo
 type _JsonValue = None | bool | int | float | str | list[_JsonValue] | dict[str, _JsonValue]
 
 _GROUP_ID = re.compile(r"g-[0-9]{8}T[0-9]{6}-[0-9a-f]{8}")
+_GROUP_ID_SECONDS = 60
 _DONE_LIMIT = 300
 
 
@@ -862,17 +863,20 @@ def create(members: Sequence[Member], pinned: Pinned, *, contains: dict[str, fro
         raise ValueError("Each group member needs a distinct row.")
     if any(not member.approved_by or member.approved_commit != member.row.commit for member in members):
         raise ValueError("Each group member needs approval for its exact commit.")
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    group_id = f"g-{stamp}-{rows[0].commit[:8].lower()}"
-    path = _path(group_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock.exclusive(path.with_suffix(".lock")):
-        if path.exists() or (path.parent / "done" / path.name).exists():
-            raise FileExistsError(f"Group {group_id} already exists.")
-        record = GroupRecord(group_id, tuple(members), pinned, pinned.start_tip, upstream_commit=upstream_commit,
-                             contains=contains, scope=frozenset() if scope is None else scope)
-        _write(path, record)
-    return record
+    started = datetime.now(timezone.utc).replace(microsecond=0)
+    # A group that ends in its first second leaves its ID. A new claim of the same first row takes the next free second.
+    for offset in range(_GROUP_ID_SECONDS):
+        group_id = f"g-{started + timedelta(seconds=offset):%Y%m%dT%H%M%S}-{rows[0].commit[:8].lower()}"
+        path = _path(group_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock.exclusive(path.with_suffix(".lock")):
+            if path.exists() or (path.parent / "done" / path.name).exists():
+                continue
+            record = GroupRecord(group_id, tuple(members), pinned, pinned.start_tip, upstream_commit=upstream_commit,
+                                 contains=contains, scope=frozenset() if scope is None else scope)
+            _write(path, record)
+            return record
+    raise FileExistsError(f"Groups of {rows[0].commit[:10]} exist for each second from {started:%Y%m%dT%H%M%S}.")
 
 
 def load(group_id: str) -> GroupRecord:

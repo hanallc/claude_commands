@@ -1265,6 +1265,7 @@ Each request gets a stable ID when it enters the line.
 Migration gives each resulting request a new ID.
 The showrunner supplies the target and any missing invocation, then records approval for each exact commit.
 `next` is an alias for `claim-group`. It prints the group ID, or prints nothing when no rows qualify.
+A group ID holds the claim second and the first row's commit. When that ID exists, the group takes the next free second.
 `take-bump` saves the approved single checkpoint claim before it removes the row.
 Run `take-bump` again to recover the arguments if dispatch stops.
 One worker holds the bump execution lock from input validation through completion.

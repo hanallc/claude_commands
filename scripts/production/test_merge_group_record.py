@@ -11,7 +11,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast, final, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import merge_bisect as bisect, merge_group_record
@@ -72,6 +72,14 @@ class MergeGroupRecordTests(unittest.TestCase):
         members = tuple(_member(row, f"L{2467 + index}") for index, row in enumerate(rows))
         pinned = Pinned("integration", "destination", {"merge_tests": [["verify.sh", "test"]]}, _MAIN, _MAIN)
         return create(members, pinned)
+
+    def test_a_new_group_of_the_same_first_row_in_the_same_second_gets_its_own_id(self) -> None:
+        stamp = datetime(2026, 12, 10, 15, 8, 17, tzinfo=timezone.utc)
+        with patch.object(merge_group_record, "datetime", Mock(wraps=datetime, now=Mock(return_value=stamp))):
+            first = self._create(_A)
+            second = self._create(_A, _B)
+        self.assertEqual((first.group_id, second.group_id),
+                         (f"g-20261210T150817-{_A.commit[:8]}", f"g-20261210T150818-{_A.commit[:8]}"))
 
     def test_create_saves_the_approved_invocations_and_pinned_inputs(self) -> None:
         before = datetime.now(timezone.utc)
