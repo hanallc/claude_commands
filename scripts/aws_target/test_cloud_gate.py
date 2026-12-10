@@ -47,7 +47,7 @@ from scripts.aws_target.test_gate_box import unpack_boot_script
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, OutsideDailyLimit
-from scripts.aws_target.gate_pin import BOX_TYPE_PIN, REGION_PIN, gate_pin
+from scripts.aws_target.gate_pin import BOX_TYPE_PIN, REGION_PIN, GatePin, gate_pin
 from scripts.aws_target.ledger_test_support import (
     CostFixture, account_fixture_path, account_reply, install_aws_fixture_settings, install_cost_settings, instant,
     numeric_settings, override_fixture_settings, text_setting,
@@ -1822,6 +1822,66 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(calls), 4)
         self.assertEqual(self.fake.launches, [])
 
+    def test_prelaunch_declines_keep_their_reason_after_a_close_conflict(self) -> None:
+        worker, _ = self.live_price_fixture()
+        attempt = ledger.text(self.request, 'attempt')
+        for pin_off, persistent in ((True, False), (False, True)):
+            with self.subTest(pin_off=pin_off, persistent=persistent):
+                poll = cloud_gate.settings().number('result_poll_s')
+                request = {**self.request, 'expires': int(self.now + 2 * poll + 1)}
+                reason = 'The pinned type is off' if pin_off else (
+                    'No gate variant has a live Spot offer within the cap and available capacity')
+                staging = self.root / f'staged-{pin_off}'
+                self.book.stage_gate_start(staging, self.settings, int(self.now))
+                worker.book = ledger.CostLedger(staging)
+                close = worker.book.resolve_gate
+                calls = 0
+
+                def conflict(*_args: object, **_kwargs: object) -> object:
+                    nonlocal calls
+                    calls += 1
+                    if persistent or calls == 1:
+                        raise ledger.SpendingInputsChanged('The bill changed')
+                    return cast(object, mock.DEFAULT)
+
+                with (mock.patch.object(GatePin, 'off_box_refusal', return_value=reason if pin_off else None),
+                      mock.patch.object(worker, 'live_spot_prices', return_value=()),
+                      mock.patch.object(worker, 'rank_variants', return_value=()),
+                      mock.patch.object(worker.book, 'resolve_gate', wraps=close, side_effect=conflict)):
+                    outcome = worker.launch(self.folder, request, self.deployment)
+
+                self.assertIsInstance(outcome, cloud_gate.CloudDeclined)
+                assert isinstance(outcome, cloud_gate.CloudDeclined)
+                self.assertEqual(outcome.reason, reason)
+                self.assertGreater(calls, 1)
+                booking = worker.book.read_gate_booking(attempt)
+                assert booking is not None
+                self.assertIsInstance(booking.state, ledger.GateLaunchPending if persistent else ledger.GateAbsent)
+                self.assertFalse(self.fake.launches)
+
+    def test_prelaunch_close_checks_new_launch_evidence_after_a_conflict(self) -> None:
+        worker, _ = self.live_price_fixture()
+        attempt = ledger.text(self.request, 'attempt')
+        close = worker.book.resolve_gate
+
+        def launched_during_close(_attempt: str, outcome: ledger.GateAbsent | ledger.GateRunning,
+                                  **_kwargs: object) -> object:
+            if isinstance(outcome, ledger.GateAbsent) and isinstance(
+                    worker.book.read_open_gate_evidence().gate_reservations[0].state, ledger.GateLaunchPending):
+                close(attempt, ledger.GateRunning('i-new'))
+                raise ledger.SpendingInputsChanged('The booking changed')
+            return cast(object, mock.DEFAULT)
+
+        with (mock.patch.object(GatePin, 'off_box_refusal', return_value='The pinned type is off'),
+              mock.patch.object(worker.book, 'resolve_gate', wraps=close, side_effect=launched_during_close)):
+            outcome = worker.launch(self.folder, self.request, self.deployment)
+
+        self.assertEqual(outcome, cloud_gate.CloudDeclined('The pinned type is off', 'aws_closed'))
+        booking = worker.book.read_gate_booking(attempt)
+        assert booking is not None
+        self.assertEqual(booking.state, ledger.GateRunning('i-new'))
+        self.assertFalse(self.fake.launches)
+
     def test_resumed_launch_keeps_live_price_evidence_and_does_not_read_again(self) -> None:
         worker, _ = self.live_price_fixture()
         self.fake.launch_timeouts = 1
@@ -3491,6 +3551,34 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.fake.commands, saved_calls)
         self.assertEqual(self.book.read_snapshot().gate_reservations[0].state,
                          ledger.GateTerminated(int(self.now), 'i-group', ('i-extra',)))
+
+    def test_confirmed_cleanup_retries_only_the_local_close(self) -> None:
+        region = 'fixture-region'
+        self.record_running_gate('cleanup', 'm7a.8xlarge', region)
+        staging = self.root / 'staged-cleanup'
+        self.book.stage_gate_start(staging, self.settings, int(self.now))
+        book = ledger.CostLedger(staging)
+        worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=self.fake),
+            book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        box = cloud_gate.GateTermination('cleanup', ledger.GateCleanupTargets(region, ('i-cleanup',)),
+                                        ledger.GateOwnerUnknown())
+        deadline = self.now + 60
+        progress = worker.request_terminations((box,), deadline)
+        close = book.resolve_gate
+
+        def conflict(*_args: object, **_kwargs: object) -> object:
+            if self.now == started:
+                raise ledger.SpendingInputsChanged('The bill changed')
+            return cast(object, mock.DEFAULT)
+
+        started = self.now
+        with mock.patch.object(book, 'resolve_gate', wraps=close, side_effect=conflict) as resolve:
+            self.assertTrue(worker.confirm_terminations(progress.pending, deadline))
+        self.assertEqual(resolve.call_count, 2)
+        self.assertEqual(sum('describe-instances' in call for call in self.fake.commands), 1)
+        booking = book.read_gate_booking('cleanup')
+        assert booking is not None
+        self.assertEqual(booking.state, ledger.GateTerminated(int(started), 'i-cleanup'))
 
     def test_cleanup_reports_last_states_without_instance_ids(self) -> None:
         region = 'fixture-region'

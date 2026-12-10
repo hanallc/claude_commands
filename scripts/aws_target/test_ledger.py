@@ -1869,6 +1869,18 @@ class LedgerTests(CostFixture):
         self.assertFalse(live.exists())
         self.assertEqual(list(existing.iterdir()), [])
 
+    def test_migration_preserves_pending_copy_records(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        transfer = ledger.GpuClosureCopy('copy', ledger.GateTrialBudget('trial', Decimal(5)),
+            'bucket', 'key', ledger.GpuBundleTransfer(100, Decimal('0.1')), self.start,
+            COUNTED_IN_DAILY_LIMIT)
+        with self.book.transaction() as state:
+            state.gpu_closure_copies.append(transfer)
+        staging = self.root / 'migrated'
+        ledger.CostLedger.migrate_gate_start_copy(self.state, staging, self.settings, self.start)
+        self.assertEqual(ledger.CostLedger(staging).read_snapshot().gpu_closure_copies, [transfer])
+
     def test_migration_keeps_the_legacy_monthly_rounding_order(self) -> None:
         midnight = self.start + 86400
         now = midnight + 600

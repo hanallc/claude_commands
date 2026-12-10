@@ -18,7 +18,7 @@ import json
 from math import ceil, inf, isfinite, isnan
 import os
 from pathlib import Path
-from shutil import rmtree
+from shutil import copy2, copytree, rmtree
 import sqlite3
 import stat
 import subprocess
@@ -3894,6 +3894,113 @@ class CostLedger:
             _ = staging.rename(target)
             sync_folder(target.parent)
 
+    def gate_start_migration_report(self, settings_path: Path, gate_settings: conf.ConfigRead,
+                                    now: int) -> tuple[dict[str, object], bool]:
+        """Compare a scratch copy and its migrated ledger at the same spending time."""
+        inputs = self.gate_start_inputs(settings_path)
+        with TemporaryDirectory(prefix='ledger-dry-run-') as temporary:
+            root = Path(temporary)
+            copy = CostLedger(root / 'source')
+            copy.directory.mkdir()
+            policy = root / settings_path.name
+            _ = copy2(settings_path, policy)
+            for path, version in inputs.publication:
+                if not path.is_relative_to(self.directory) or isinstance(version, _SpendingFileMissing):
+                    continue
+                target = copy.directory / path.relative_to(self.directory)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if path.is_dir():
+                    _ = copytree(path, target)
+                else:
+                    _ = copy2(path, target)
+            if self.gate_start_inputs(settings_path) != inputs:
+                raise SpendingInputsChanged('Cost files changed during the migration copy')
+
+            legacy = copy._read()
+            now = _gate_start_time(now, legacy.gate_reservations)
+            with ExitStack() as locks:
+                if any(isinstance(row.state, GpuClosureCopyPending) for row in legacy.gpu_closure_copies):
+                    # Keep the saved reserves. A scratch folder cannot tell if a live copy is active.
+                    controller = copy._gpu_upload_directory / 'controller.lock'
+                    controller.parent.mkdir(parents=True)
+                    _ = locks.enter_context(exclusive(controller))
+                return copy._compare_gate_start_migration(root / 'version-3', policy, gate_settings, legacy, now)
+
+    def _compare_gate_start_migration(self, staging: Path, settings_path: Path, gate_settings: conf.ConfigRead,
+                                      legacy: LedgerEvidence, now: int) -> tuple[dict[str, object], bool]:
+        self.migrate_gate_start_copy(self.directory, staging, settings_path, now)
+        settings = read_settings(settings_path)
+        inputs = self.gate_start_inputs(settings_path)
+
+        def trial_totals(state: LedgerEvidence) -> dict[str, dict[str, str]]:
+            trials = {row.trial.trial_id: row.trial for row in state.gate_reservations
+                      if isinstance(row.trial, GateTrialBudget)}
+            trials.update((row.trial.trial_id, row.trial) for row in state.gpu_closure_copies)
+            return {key: _encode_gate_trial_total(_gpu_trial_budget(state, trial, settings.box_minimum_seconds))
+                    for key, trial in sorted(trials.items())}
+
+        before_priced = replace(legacy)
+        template = _GateStartRecord('', 0, 0, inputs.spending_revision, now, (), {}, {}, {})
+        before_record = self._price_gate_start(template, before_priced, settings_path)
+        before_totals = mapping(before_record.encode()['spending_totals'])
+        before_trials = trial_totals(before_priced)
+        lifetime = gate_settings.whole('lifetime_minutes') * 60
+        probe = gate_booking(gate_settings, f'migration-{uuid4().hex}', now, now + lifetime)
+        exempt = replace(probe, daily_limit=OutsideDailyLimit('migration dry run'))
+        day = datetime.fromtimestamp(now, settings.accounting_zone).date()
+        month = day.replace(day=1)
+        boundaries = (period_bounds(day, settings.accounting_zone)[1], _month_bounds(month, settings.accounting_zone)[1])
+        probes = {
+            'ordinary': probe,
+            'exempt': exempt,
+            'day_boundary': replace(probe, expires=max(probe.expires, boundaries[0] + 1)),
+            'month_boundary': replace(exempt, expires=max(exempt.expires, boundaries[1] + 1)),
+        }
+        before = {kind: self.gate_booking_refusal(replace(legacy, gate_reservations=legacy.gate_reservations.copy()),
+                                                settings_path, request) for kind, request in probes.items()}
+        if self.gate_start_inputs(settings_path) != inputs:
+            raise SpendingInputsChanged('Cost files changed during the migration comparison')
+
+        # Use the same copied pricing inputs for both formats.
+        _ = (staging / GATE_BOOKING_HISTORY_NAME).rename(self.directory / GATE_BOOKING_HISTORY_NAME)
+        _ = (staging / self.path.name).replace(self.path)
+        migrated = self.read_snapshot()
+        reader = GateSpendingReader(self.directory)
+        after = {kind: reader.gate_booking_refusal(reader.read_snapshot(), settings_path, request)
+                 for kind, request in probes.items()}
+        record = _GateStartRecord.decode(mapping(cast(object, json.loads(self.path.read_text()))))
+        after_totals = mapping(record.encode()['spending_totals'])
+        after_trials = trial_totals(self.priced_snapshot(now))
+        if (record.spending_inputs != inputs.spending_revision
+                or self.gate_start_inputs(settings_path).spending_revision != inputs.spending_revision):
+            raise SpendingInputsChanged('Cost files changed during the migration comparison')
+
+        old_rows, new_rows = legacy.gate_reservations, migrated.gate_reservations
+        matches = {
+            'booking_identities': [(row.attempt, row.placement_claim) for row in old_rows]
+                == [(row.attempt, row.placement_claim) for row in new_rows],
+            'open_states': [row for row in old_rows if gate_is_open(row)]
+                == [row for row in new_rows if gate_is_open(row)],
+            'end_facts': [row for row in old_rows if not gate_is_open(row)]
+                == [row for row in new_rows if not gate_is_open(row)],
+            'account_records': replace(legacy, gate_reservations=[]) == replace(migrated, gate_reservations=[]),
+            **{period: before_totals[period] == after_totals[period] for period in ('daily', 'monthly', 'trials')},
+            'all_trial_totals': before_trials == after_trials,
+            'admission': before == after,
+        }
+        return ({
+            'as_of': now,
+            'bookings': len(old_rows),
+            'open_bookings': sum(gate_is_open(row) for row in old_rows),
+            'matches': matches,
+            'version_2_totals': before_totals,
+            'version_3_totals': after_totals,
+            'version_2_all_trial_totals': before_trials,
+            'version_3_all_trial_totals': after_trials,
+            'admission': {kind: {'version_2': before[kind] or 'allowed', 'version_3': after[kind] or 'allowed'}
+                          for kind in probes},
+        }, all(matches.values()))
+
     def stage_gate_start(self, staging: Path, settings_path: Path, now: int) -> None:
         """Stage the start record and its history without replacing the live ledger."""
         if staging.resolve() == self.directory.resolve() or (staging / self.path.name).exists():
@@ -3963,9 +4070,11 @@ class CostLedger:
         inputs = self.gate_start_inputs(settings_path)
         if keep_booking_facts:
             state = self._read()
+            account = _encode(replace(state, gate_reservations=[]))
             _ = self.reconcile_gpu_closure_copies(state, now)
         else:
             state = self._reconciled_snapshot(now)
+            account = _encode(replace(state, gate_reservations=[]))
         saved_bookings = state.gate_reservations
         record = _GateStartRecord(uuid4().hex, 0, len(saved_bookings), inputs.spending_revision, now, (), {}, {}, {})
         record = self._price_gate_start(record, state, settings_path)
@@ -3978,8 +4087,7 @@ class CostLedger:
             raise SpendingInputsChanged('Cost files changed during the spending check')
         record = replace(record, bookings=tuple(open_bookings), quota_refusals=tuple(state.gate_quota_refusals))
         record = record.with_shared_evidence(state)
-        return _PreparedGateStart(inputs, record, tuple(ended),
-                                  _encode(replace(state, gate_reservations=[])))
+        return _PreparedGateStart(inputs, record, tuple(ended), account)
 
     def _price_gate_start(self, record: _GateStartRecord, state: LedgerEvidence, settings_path: Path) -> _GateStartRecord:
         now = _gate_start_time(record.as_of, state.gate_reservations)
@@ -4757,9 +4865,9 @@ class CostLedger:
         return WithinLimits()
 
 
-    def require_gate_launchable(self, attempt: str) -> None:
+    def require_gate_launchable(self, attempt: str) -> GateReservation:
         """Refuse a saved launch while cleanup owns the booking."""
-        _ = self._launchable_gate(self.read_open_gate_evidence(), attempt)
+        return self._launchable_gate(self.read_open_gate_evidence(), attempt)
 
     @staticmethod
     def _launchable_gate(state: LedgerEvidence, attempt: str) -> GateReservation:
@@ -4825,20 +4933,22 @@ class CostLedger:
                      launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND,
                      observation: GateRuntimeObservation | None = None,
                      instance_not_found: bool = False,
+                     require_unsent: bool = False,
                      lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available',
                      settings_path: Path | None = None) -> None:
         """Preserve termination and clear quota refusals only with a later launch send."""
         if not isinstance(outcome, GateRunning) and self._has_gate_start():
             update = partial(self._update_gate_resolution, attempt=attempt, outcome=outcome, instance_type=instance_type,
                 expected_owner=expected_owner, cleanup=cleanup, launch_sent_at=launch_sent_at,
-                observation=observation, instance_not_found=instance_not_found, price=False)
+                observation=observation, instance_not_found=instance_not_found, require_unsent=require_unsent, price=False)
             self._close_gate_start(self.directory, settings_path or account_settings_path(), attempt, outcome.at,
                                    update, lock_wait=lock_wait)
             return
         with self._locked(lock_wait=lock_wait, gate_only=True) as state:
             if self._update_gate_resolution(state, attempt, outcome, instance_type=instance_type,
                     expected_owner=expected_owner, cleanup=cleanup, launch_sent_at=launch_sent_at,
-                    observation=observation, instance_not_found=instance_not_found, price=state.gate_start_record is None):
+                    observation=observation, instance_not_found=instance_not_found, require_unsent=require_unsent,
+                    price=state.gate_start_record is None):
                 self._save(state)
 
     def _update_gate_resolution(self, state: LedgerEvidence, attempt: str,
@@ -4847,16 +4957,20 @@ class CostLedger:
                                 cleanup: GateCleanupTargets | GateCleanupNotStarted = GATE_CLEANUP_NOT_STARTED,
                                 launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND,
                                 observation: GateRuntimeObservation | None = None, instance_not_found: bool = False,
-                                price: bool = True) -> bool:
-        if isinstance(expected_owner, NoGateCleanupOwnerCheck):
-            booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)
-        else:
+                                require_unsent: bool = False, price: bool = True) -> bool:
+        booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)
+        if not isinstance(expected_owner, NoGateCleanupOwnerCheck) and not (
+                isinstance(cleanup, GateCleanupTargets) and booking is not None
+                and isinstance(booking.state, GateTerminated)):
             booking = require_gate_cleanup_owner(state, attempt, expected_owner)
         if booking is not None and isinstance(booking.state, GateTerminated):
             if isinstance(cleanup, GateCleanupTargets) and (booking.region != cleanup.region
                     or not booking.state.confirms(cleanup.instances)):
                 raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
             return False
+        if require_unsent and (booking is None or not isinstance(booking.state, GateLaunchPending)
+                              or booking.client_token):
+            raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the booking has launch evidence')
         termination_observed_at = outcome.at if isinstance(outcome, GateTerminated) else None
         running_started_at: int | None = None
         instance_last_seen_at: int | None = None

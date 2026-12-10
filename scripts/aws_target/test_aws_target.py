@@ -70,6 +70,52 @@ class GateLockReportTests(CostFixture):
         self.assertEqual(output.getvalue(), 'No cost-ledger lock samples in the last 24 hours.\n')
 
 
+class LedgerMigrationTests(CostFixture):
+    def test_migration_dry_run_compares_the_copy_and_reports_installed_writers(self) -> None:
+        now = instant('2026-01-31T23:59:30+00:00')
+        self.text_setting('accounting_zone', 'UTC')
+        book = ledger.CostLedger(self.state)
+        book.observe(ledger.InstanceObservation(now - 1, 'terminated', 'fixture'))
+        book.record_inventory(ledger.ResourceInventory(
+            now - 1, (ledger.PricedResource('fixture-fixed', Decimal(0)),), 'fixture'))
+        pending = ledger.GateReservation('pending', now, now + 120, Decimal('0.1'), Decimal('0.01'),
+            region='us-east-2', instance_type='m7a.4xlarge', mode='gpu-size-trial',
+            trial=ledger.GateTrialBudget('fixture-trial', Decimal(10)))
+        with book.transaction() as state:
+            state.gate_reservations.extend((pending, replace(pending, attempt='ended', at=now - 120,
+                                                           trial=ledger.GateTrialBudget('ended-trial', Decimal(5)),
+                                                           state=ledger.GateTerminated(now - 60, 'i-ended'))))
+        installed = self.root / '.claude/scripts/aws_target/aws_target.py'
+        installed.parent.mkdir(parents=True)
+        installed.touch()
+        previous = {path.name: path.read_bytes() for path in self.state.iterdir()}
+        args = ['aws_target.py', 'migrate-ledger', '--directory', str(self.state), '--settings', str(self.settings)]
+        with (mock.patch.object(sys, 'argv', args), mock.patch('scripts.aws_target.aws_target.time.time', return_value=now),
+              mock.patch.object(subprocess, 'run', side_effect=AssertionError('No external command')),
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(aws_target.main(), 0)
+
+        report = ledger.mapping(cast(object, json.loads(output.getvalue())))
+        self.assertEqual(report['bookings'], 2)
+        self.assertEqual(report['open_bookings'], 1)
+        self.assertTrue(all(ledger.mapping(report['matches']).values()))
+        self.assertIn('fixture-trial', ledger.mapping(ledger.mapping(report['version_3_totals'])['trials']))
+        self.assertEqual(report['version_2_totals'], report['version_3_totals'])
+        self.assertEqual(set(ledger.mapping(report['version_3_all_trial_totals'])), {'fixture-trial', 'ended-trial'})
+        self.assertEqual(set(ledger.mapping(report['admission'])), {'ordinary', 'exempt', 'day_boundary', 'month_boundary'})
+        self.assertEqual(set(ledger.mapping(report['installed_writers_without_version_3'])), {str(installed)})
+        self.assertEqual({path.name: path.read_bytes() for path in self.state.iterdir()}, previous)
+
+    def test_apply_refuses_before_it_reads_the_ledger(self) -> None:
+        with (mock.patch.object(sys, 'argv', ['aws_target.py', 'migrate-ledger', '--apply']),
+              mock.patch.object(ledger.CostLedger, 'gate_start_migration_report') as report,
+              redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as refusal):
+            _ = aws_target.main()
+        self.assertEqual(refusal.exception.code, 2)
+        self.assertIn('part 2b', errors.getvalue())
+        report.assert_not_called()
+
+
 class ConfigNumberReaderTests(unittest.TestCase):
     def test_literal_numeric_readers_match_the_config_notes(self) -> None:
         root = Path(__file__).resolve().parents[2]

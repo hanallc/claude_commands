@@ -721,8 +721,15 @@ The launch journal lock protects launch appends and Spot snapshot replacements.
 The Spot refresh syncs the temporary file before it takes the launch journal lock.
 The check compares the bill and Hana provider directory versions without scanning their files under the ledger lock.
 Cleanup writes the confirmed outcome to history before it replaces the start record.
-A retry keeps the first outcome for the same open booking and owner.
-A change to the booking can invalidate a saved outcome before cleanup commits it.
+A retry keeps the first outcome for an unchanged booking.
+A history row can change only if the booking ID matches, the open booking changed, and the close revision is newer.
+A crash can leave a provisional absence in history while the booking stays open.
+The worker retries a conflicted close within the request or cleanup deadline.
+The worker keeps the launch decline if settlement remains pending.
+Confirmed termination retries use the same termination evidence.
+`aws_target.py migrate-ledger` compares versions 2 and 3 on a temporary copy.
+It reports the exact spending totals, admission decisions, and installed writers that need version 3 support.
+`--apply` requires part 2b.
 An older request uses the record's spending time if that time is later.
 The start record stores the closed charges for trials with open bookings.
 The worker uses that subtotal while the spending inputs match.
