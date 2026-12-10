@@ -2998,7 +2998,7 @@ class LedgerTests(CostFixture):
             _ = self.book.refresh_charges(self.settings, at + 60, fetch)
         sender.assert_called_once_with(config.read_settings(self.settings), at, 'First failure',
                                        measurement.MeasurementUnavailable('No account bill was read'),
-                                       on_sent=mock.ANY)
+                                       settings_path=self.settings, on_sent=mock.ANY)
         self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.ChargeReadNoticeDelivered(at))
 
     def test_setup_read_and_both_cost_notices_release_the_ledger_lock(self) -> None:
