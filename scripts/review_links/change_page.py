@@ -2731,6 +2731,9 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
     if (isinstance(outcome, (UnprovedDelivery, send_result.UnconfirmedSendOutcome))
             or outcome.header.outcome == "retry"):
         return "pending"
+    if on_handoff is not None and outcome.header.outcome == "held":
+        on_handoff(send_result.HandoffWait.HELD)
+        return "pending"
     if on_handoff is not None and (wait := send_result.handoff_wait(outcome.header)) is not None:
         on_handoff(wait)
         return "skipped" if outcome.header.outcome == "skipped" else None

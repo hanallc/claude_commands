@@ -233,6 +233,40 @@ def _read_page_answers(directory: Path, identity: str, _stamp: tuple[int, ...]) 
 
 
 @dataclass(frozen=True)
+class PageAnswerIndex:
+    """Saved attempts and read errors for one version of the picture directory."""
+
+    answers: dict[str, ImageAnswers]
+    errors: dict[str, str]
+
+
+def page_answer_index(directory: Path) -> PageAnswerIndex:
+    try:
+        info = directory.stat()
+    except FileNotFoundError:
+        return PageAnswerIndex({}, {})
+    return _page_answer_index(directory, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+
+
+@lru_cache(maxsize=4)
+def _page_answer_index(directory: Path, _stamp: tuple[int, ...]) -> PageAnswerIndex:
+    # Atomic answer writes change the directory stamp.
+    answers: dict[str, ImageAnswers] = {}
+    errors: dict[str, str] = {}
+    for identity in saved_answer_ids(directory):
+        try:
+            saved = read_page_answers(directory, identity)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError) as error:
+            errors[identity] = str(error)
+        else:
+            if saved["attempts"]:
+                answers[identity] = saved
+    return PageAnswerIndex(answers, errors)
+
+
+@dataclass(frozen=True)
 class LivePicture:
     identity: str
 
@@ -243,6 +277,10 @@ class PictureUnavailable(Enum):
 
 class PictureRecordReadError(OSError):
     """An existing picture has an unreadable record."""
+
+    def __init__(self, folder: Path) -> None:
+        super().__init__(f"Cannot read the picture record in {folder}.")
+        self.identity: str = folder.name
 
 
 def picture_replacement_chain(directory: Path, identity: str) -> Iterator[str]:
@@ -266,12 +304,14 @@ def picture_link_destination(directory: Path, identity: str) -> LivePicture | Pi
             mode = folder.lstat().st_mode
         except FileNotFoundError:
             continue
+        except OSError as error:
+            raise PictureRecordReadError(folder) from error
         try:
             if not stat.S_ISDIR(mode):
                 raise ValueError("Expected a picture folder.")
             _ = read_record(folder)
-        except (OSError, ValueError, RecursionError) as error:
-            raise PictureRecordReadError(f"Cannot read the picture record in {folder}.") from error
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+            raise PictureRecordReadError(folder) from error
         return LivePicture(current)
     return PictureUnavailable.DELETED
 

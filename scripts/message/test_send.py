@@ -8404,6 +8404,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         outcomes = [send.send(local_options(plain)).outcome for _ in range(2)]
         outcomes += [send.send(local_options(keyed)).outcome for _ in range(2)]
         self.assertEqual(outcomes, ["sent", "sent", "held", "skipped"])
+        review = send.send(local_options([*keyed, "--review-delivery"]))
+        self.assertEqual(review.outcome, "held", review.detail)
         self.assertEqual(len(self.relayed), 2)
         result = send.send(local_options([*keyed, "--announcement"]))
         self.assertEqual(result.outcome, "sent", result.detail)
@@ -11190,6 +11192,21 @@ with open(sys.argv[1], "a") as lock:
         self.assertEqual(send.pending("session:recipient").count("The unit is back."), 1)
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(self.claims("result"), {"session:recipient": started.isoformat()})
+
+    def test_review_send_replays_the_saved_queue_wait(self) -> None:
+        self.session("recipient", "Recipient")
+        args = ["--here", "--to", "session:recipient", "--from", "images",
+                "--key", "review:picture", "--recipient-key", "fixture-owner",
+                "--repeat-minutes", "30", "--review-delivery", "--text", "Use a darker border."]
+        self.outcome = send.Result("queued", "Relay unavailable.")
+        for expected in ("queued", "skipped"):
+            with redirect_stdout(io.StringIO()) as output:
+                code = send.main(args)
+            reply = send_result.send_outcome(code, output.getvalue())
+            assert isinstance(reply, send_result.ConfirmedSendOutcome)
+            self.assertEqual(reply.header.outcome, expected)
+            self.assertIs(send_result.handoff_wait(reply.header), send_result.HandoffWait.QUEUED)
+        self.assertEqual(len(self.relayed), 1)
 
     def test_staff_successor_can_retry_after_a_definite_failure(self) -> None:
         self.session("bogus", "bogus")

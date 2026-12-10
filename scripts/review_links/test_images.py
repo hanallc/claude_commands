@@ -4707,6 +4707,128 @@ function refreshImages() {
                 self.assertIn(words, attempt.get("words", ""))
                 self.assertIn(f'data-image="{identity}"'.encode(), self.http("GET", images.PAGE_PATH)[2])
 
+    def test_repeat_guard_hold_keeps_feedback_pending_until_send_accepts_it(self) -> None:
+        record = self.register()
+        identity = record["id"]
+        key_token = images.request_token(images.console_token(self.root), identity)
+        directory = images.images_root(self.root)
+        replies = ((send_result.send_outcome(4, "HELD: repeat guard"), ""),
+                   (send_result.send_outcome(0, "SENT: Delivered."), ""))
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(unrouted_alert, "message_outcome", side_effect=replies)):
+            status, _, payload = self.http("POST", images.PAGE_PATH, self.feedback_body(record, "Keep the border."))
+            self.assertEqual(status, 202, payload)
+            self.assertEqual(json.loads(payload), {
+                "state": "pending", "reason": images.ANSWER_PENDING,
+                "waits": [{"recipient": "shot-owner", "wait": "held"}],
+            })
+            page = self.http("GET", images.PAGE_PATH)[2]
+            self.assertIn(b"Send holds the message.", page)
+            self.assertNotIn(b'value="retry"', page)
+            key, = image_store.read_answers(directory, identity)["attempts"]
+            check = urlencode({"image": identity, "token": key_token, "action": "check", "retry_key": key})
+            status, _, payload = self.http("POST", images.PAGE_PATH, check)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(json.loads(payload), {"state": "done", "accepted": ["shot-owner"]})
+        self.assertNotIn("waits", image_store.read_answers(directory, identity)["attempts"][key])
+
+    def test_the_latest_answer_without_a_wait_clears_the_earlier_wait(self) -> None:
+        record = self.register()
+        replies = ((send_result.send_outcome(0, "SKIPPED: Key accepted.\nSEND_HANDOFF: queued"), ""),
+                   (send_result.send_outcome(0, "SENT: Delivered."), ""))
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(unrouted_alert, "message_outcome", side_effect=replies)):
+            status, _, payload = self.http("POST", images.PAGE_PATH, self.feedback_body(record, "First answer."))
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(json.loads(payload)["waits"], [{"recipient": "shot-owner", "wait": "queued"}])
+            earlier = self.http("GET", images.PAGE_PATH)[2]
+            self.assertIn(f'data-answer-waits="{{&quot;{record["id"]}&quot;:'.encode(), earlier)
+            status, _, payload = self.http("POST", images.PAGE_PATH, self.feedback_body(record, "Second answer."))
+        self.assertEqual(status, 200, payload)
+        self.assertIn(b'data-answer-waits="{}"', self.http("GET", images.PAGE_PATH)[2])
+
+    def test_permission_error_keeps_the_linked_card_and_saved_retry_available(self) -> None:
+        record = self.register()
+        identity = record["id"]
+        directory = images.images_root(self.root)
+        path = images.PAGE_PATH + "?" + urlencode({"image": identity})
+        token = images.request_token(images.console_token(self.root), identity)
+        with patch.object(change_page, "send_message", side_effect=RuntimeError("Owner offline.")):
+            status, _, payload = self.http("POST", images.PAGE_PATH, self.feedback_body(record, "Keep the border."))
+        self.assertEqual(status, 503, payload)
+        key, = image_store.read_answers(directory, identity)["attempts"]
+        real_read = image_store.read_record
+
+        def read(folder: Path) -> image_store.ImageRecord:
+            if folder == directory / identity:
+                raise PermissionError(folder)
+            return real_read(folder)
+
+        with patch.object(image_store, "read_record", side_effect=read):
+            status, _, page = self.http("GET", path)
+            self.assertEqual(status, 200, page)
+            self.assertIn(f'id="image-{identity}"'.encode(), page)
+            self.assertIn(f"Unreadable picture {identity}".encode(), page)
+            self.assertIn(b"Keep the border.", page)
+            retry = urlencode({"image": identity, "token": token, "action": "retry", "retry_key": key})
+            status, _, payload = self.http("POST", images.PAGE_PATH, retry)
+        self.assertEqual(status, 200, payload)
+        (_, _, message), = self.sent
+        self.assertIn("Keep the border.", message)
+
+    def test_answer_index_reads_again_only_after_an_answer_write(self) -> None:
+        record = self.register()
+        identity = record["id"]
+        directory = images.images_root(self.root)
+        image_store.write_answers(directory, image_store.new_answers(record))
+        with patch.object(image_store, "read_page_answers", wraps=image_store.read_page_answers) as read:
+            self.assertEqual(image_store.page_answer_index(directory).answers, {})
+            self.assertEqual(image_store.page_answer_index(directory).answers, {})
+            read.assert_called_once_with(directory, identity)
+            read.reset_mock()
+            with patch.object(change_page, "send_message", return_value="pending"):
+                status, _, payload = self.http("POST", images.PAGE_PATH, self.feedback_body(record, "Keep the border."))
+            self.assertEqual(status, 202, payload)
+            self.assertIn(identity, image_store.page_answer_index(directory).answers)
+            self.assertIn(identity, image_store.page_answer_index(directory).answers)
+            read.assert_called_once_with(directory, identity)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_waiting_question_keeps_pending_feedback_and_the_refresh_names_the_recipient(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=60\n")
+        record = self.register()
+        identity = record["id"]
+        token = images.request_token(images.console_token(self.root), identity)
+        with patch.object(change_page, "send_message", return_value="pending"):
+            status, _, payload = self.http("POST", images.PAGE_PATH, self.feedback_body(record, "Keep the border."))
+        self.assertEqual(status, 202, payload)
+        question = urlencode({"image": identity, "token": token, "action": "question", "feedback": "Which check passed?"})
+        self.assertEqual(self.http("POST", images.PAGE_PATH, question)[0], 200)
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+        browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}?image={identity}#image={identity}")
+        with patch.object(change_page, "send_message", return_value=None) as sender:
+            result = browser.command("Runtime.evaluate", {"expression": """(async () => {
+ const marker = document.querySelector('[data-image-send-check]');
+ if (!marker?.getClientRects().length) throw new Error('The pending feedback is hidden.');
+ if (marker.closest('article').querySelector('form')) throw new Error('The waiting card offers a new action.');
+ const words = marker.previousElementSibling.textContent;
+ const receipt = new Promise((resolve, reject) => {
+   const timer = setTimeout(() => { observer.disconnect(); reject(Error('No receipt.')); }, 5000);
+   const observer = new MutationObserver(() => {
+     const toast = document.querySelector('[data-report-receipt]');
+     if (toast) { clearTimeout(timer); observer.disconnect(); resolve(toast.textContent); }
+   });
+   observer.observe(document.body, {subtree:true, childList:true, attributes:true});
+ });
+ window.dispatchEvent(new MessageEvent('message', {source:window, origin:location.origin, data:'console-shown'}));
+ return [words, await receipt];
+})()""", "awaitPromise": True, "returnByValue": True}, browser.session)
+            sender.assert_called_once()
+        self.assertNotIn("exceptionDetails", result, result)
+        self.assertEqual(cast(dict[str, object], result["result"])["value"],
+                         [f"Image {identity}: {images.ANSWERS['feedback']}\nKeep the border.", "Sent to shot-owner."])
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_refresh_checks_saved_pending_words_and_restores_the_wait(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
