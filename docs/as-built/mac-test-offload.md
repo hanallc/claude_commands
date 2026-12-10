@@ -609,7 +609,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   After success, the runner sends the full output and deletes the file.
   After failure, it reports the saved path and sends a tail of `nextest_failure_tail_bytes` bytes (65,536 by default).
   It also sends the last nextest Summary line, up to `nextest_failure_summary_bytes` bytes (1,024 by default).
-  The hourly Mac `tmp_sweep.py` job lists closed, owned logs for vetted manual removal after `nextest_failure_log_days` days (seven by default).
+  `tmp_sweep.py`, run by hand on the Mac, lists closed, owned logs for vetted manual removal after `nextest_failure_log_days` days (seven by default).
   It measures age from the failure time or, for an interrupted run, the last write time.
   On the Mac, read a saved log with `~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/nextest_log.py read PATH`.
   The reader holds a shared lock until the copy ends.
@@ -928,7 +928,7 @@ Cleanup removes the token before `stop-checkout` scans the copy.
 The copy stays kept if `stop-checkout` cannot confirm it is clear.
 The Mac wrapper removes any old `status` file before it starts `copies.py run`.
 The file path is `<scratch root>/mac-smoke-<episode>/status` on the Mac.
-If SSH leaves the folder behind, the hourly scratch sweep lists it for vetted manual removal after its default lifetime.
+If SSH leaves the folder behind, `tmp_sweep.py` on the Mac lists it for vetted manual removal after its default lifetime.
 The test and cleanup read stdin from `/dev/null`.
 After remote cleanup, the worker reports readiness and holds the copy until it receives a newline after local cleanup.
 SSH EOF before the newline stops active work and prevents a zero exit code.

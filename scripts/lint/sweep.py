@@ -5877,6 +5877,19 @@ def sweep_unused_folders_all_machines() -> int:
     return status
 
 
+def sweep_scratch_folders() -> int:
+    """List idle scratch once a day and send the list to each scratch-folder-cleaner (List 749)."""
+    from scripts.lint import tmp_sweep
+
+    try:
+        settings = conf.read("lint")
+    except conf.Unusable as error:
+        print(f"lint sweep: {error}", file=sys.stderr)
+        return 2
+    return report_assessment(lambda: tmp_sweep.run_if_due(False, lint_settings=settings, notify_cleaners=True),
+                             TemporarySweepFailureScope(), False, settings)
+
+
 class UnusedFolderArguments(argparse.Namespace):
     all_machines: bool = False
     dry_run: bool = False
@@ -5892,7 +5905,8 @@ def unused_folders_main(argv: list[str]) -> int:
     if args.all_machines:
         if args.dry_run or args.repo is not None:
             parser.error("--all-machines cannot be used with --dry-run or --repo")
-        return sweep_unused_folders_all_machines()
+        status = sweep_unused_folders_all_machines()
+        return sweep_scratch_folders() or status
     try:
         scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS
         if args.repo is not None:
