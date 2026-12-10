@@ -7233,6 +7233,7 @@ print('200', end='')
 
     def run_gate_with_slow_history(self, seconds: float, *, red_part: int = 0, missing_history: bool = False,
                                   current_files: bool = False, full_history_seconds: float = 700,
+                                  worker_remaining_s: int | None = None,
                                   interrupted_boxes: Sequence[int] = (), guest_error: str = '',
                                   guest_error_part: int = 1,
                                   repeat_after_error: Literal['current', 'legacy'] | None = None,
@@ -7268,6 +7269,9 @@ print('200', end='')
         def service(command: Sequence[str]) -> int:
             folder = Path(command[command.index('--worker') + 1])
             request = cloud_gate.read(folder / 'request.json')
+            worker_now = now
+            if worker_remaining_s is not None:
+                worker_now = float(ledger.instant(request, 'expires') - worker_remaining_s)
             modules = cast(list[str], request['modules'])
             number = len(boxes) + 1
             status = int(red_part == number)
@@ -7302,7 +7306,7 @@ print('200', end='')
                 return fake(arguments, **options)
 
             worker = cloud_gate.GateWorker(AwsCli('fixture-scaler', region, 1, execute=transport), book,
-                self.settings, sidecar, clock=lambda: now, pause=lambda _: None)
+                self.settings, sidecar, clock=lambda: worker_now, pause=lambda _: None)
             with mock.patch.object(book, '_recover_saved_bills'):
                 outcome = worker.execute(folder, request, deployment, outcome_path=folder / 'outcome.json')
             if request.get('deadline_part') is True:
@@ -7408,7 +7412,8 @@ print('200', end='')
 
     def test_current_files_gate_splits_when_the_full_pack_deadline_has_passed(self) -> None:
         with mock.patch.object(target_config, 'build_targets_state_root', return_value=self.root / 'build-targets'):
-            outcome, boxes, _ = self.run_gate_with_slow_history(900, current_files=True, full_history_seconds=1140)
+            outcome, boxes, _ = self.run_gate_with_slow_history(
+                900, current_files=True, full_history_seconds=1140, worker_remaining_s=1200)
         assert isinstance(outcome, cloud_gate.CloudCompleted)
         self.assertTrue(outcome.run.passed)
         self.assertEqual([len(box) for box in boxes], [12, 12])
