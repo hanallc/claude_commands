@@ -1642,6 +1642,7 @@ class MachineRun(TypedDict):
 
 
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields):
+    item: admission_records.ItemRecord
     assignment_target: NotRequired[str]
     preparation_target: NotRequired[str]
     run_key: NotRequired[str]
@@ -1890,6 +1891,7 @@ class WaitingMachineFields(TypedDict):
 
 
 class WaitRow(RowQueueNotes, NamedQueueRow, WaitingMachineFields):
+    item: admission_records.ItemRecord
     showrunner: str
     unit: str
     pid: int
@@ -1969,6 +1971,7 @@ class TooltipOwnerOverride(TypedDict):
 
 class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields):
     kind: Literal["mac-build"]
+    item: admission_records.ItemRecord
     kill_ref: NotRequired[str]
     row_owner: QueueRowName
     cpu: NotRequired[CpuUse]
@@ -2003,6 +2006,7 @@ class MacReadingUnavailableRow(RowQueueNotes, NamedQueueRow, RunningMachineField
 
 
 class CloudWorkRow(RowQueueNotes, NamedQueueRow):
+    item: admission_records.ItemRecord
     activity: str
     stage: str
     location: str
@@ -2488,6 +2492,7 @@ def between_steps_run_row(step: admission_records.RunningStep, memory: admission
     """Show a live queue run between its steps with its owner, in the form of a hold between steps."""
     assert isinstance(activity := memory.activity, ScopeProcesses) and isinstance(run := activity.run, LiveBuildRun)
     return {**process_row_labels(ProcessName(leftover_program(step.pid, activity.program))),
+            "item": step.item or admission_records.MISSING_ITEM,
             **owner.fields(), "between_steps": True, "state": "", "pid": run.pid,
             "detail": SWAP_NAMES["between"], "used": gib(memory.bytes), "run_folder": RunFolderNotReported(),
             "counted": 0.0, "reserved": 0.0, "started_at": step.started_at, "progress": row_progress_reading,
@@ -2616,6 +2621,7 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
         except ValueError:
             pass
     row: MacBuildRow = {"kind": "mac-build", "row_owner": QueueRowName.owner_only(who), "row_step": row_step,
+            "item": (placed_step.item if placed_step is not None else None) or admission_records.MISSING_ITEM,
             **queue_row_labels(title_step, display_name, unit=unit, ci_label=label, caller=caller),
             **call_notes(verify, placed_step.step if placed_step is not None else verb, words),
             **job_notes(NotGateStep(), names, step=verb, verify=verify, ci=ci),
@@ -4875,6 +4881,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if slot is None or isinstance(slot.identity, admission_records.HoldPredatesStepFacts):
                 # Older holds contribute to the RAM totals without a separate row.
                 continue
+            item = slot.identity.item or admission_records.MISSING_ITEM
             if isinstance(lifetime := slot.lifetime, admission_records.PlannedHold):
                 plan = lifetime.plan
             if isinstance(slot.identity.job, StepJob):
@@ -4892,6 +4899,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                      if isinstance(owner.unit, StaffUnitName) and owner.unit == display_name else [])
         else:
             step, reservation = running
+            item = step.item or reservation.get("item") or admission_records.MISSING_ITEM
             ci_label = recorded_ci_label(step, ci_runners)
             job = NotGateStep() if ci_label else local_job(step)
             reservation_caller = reservation.get("queue_waiter", {}).get("session_name", reservation.get("session_name", ""))
@@ -4913,6 +4921,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         step_home = run_homes.get(step_host, "")
         run_key = hashlib.sha256(hold.memory.owner.encode()).hexdigest()[:24]
         walk.append({**row_labels,
+                     "item": item,
                      "run_key": run_key,
                      "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                      **owner.fields(ci_label=ci_label), "between_steps": step is None,
@@ -5037,6 +5046,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 row_labels["title"]["step"] = named.title
             call = call_notes(step.verify, step.step)
             remote_row: RunRow = {**row_labels,
+                "item": step.item or admission_records.MISSING_ITEM,
                 "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                 **owner.fields(),
                 "state": ("running" if guest_gate or scaler is not None
@@ -5137,6 +5147,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             row_labels = process_row_labels(ProcessName(name))
             kind = "unowned-processes"
         row: RunRow = {**row_labels, **job_notes(NotGateStep(), names, kind=kind),
+                       "item": admission_records.MISSING_ITEM,
                        "showrunner": "", "unit": "", "state": state, "pid": (step.run.pid if isinstance(step.run, LiveBuildRun) else step.pid), "detail": detail, "used": gib(memory.bytes),
                        "counted": 0.0, "reserved": 0.0, "started_at": step.started_at,
                        "age": queue_view.duration_text(explanation.now - step.started_at) if step.started_at else "not recorded",
@@ -5158,6 +5169,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         amount = sum(row["used"] for row in group_members if isinstance(row["used"], float))
         group_name = ProcessName(f"{name} ({len(group_members)})")
         walk.append({**process_row_labels(group_name), "showrunner": "", "unit": "", "state": "", "pid": admission_records.PidNotRecorded(), "detail": "each under 0.5 GiB",
+                     "item": admission_records.MISSING_ITEM,
                      **job_notes(NotGateStep(), names, kind="codex-servers" if name == "Codex servers" else "unowned-processes"),
                      "used": amount, "counted": 0.0, "reserved": 0.0, "started_at": 0,
                      "queued": False, "keep_text": "Memory these processes hold. The queue did not start them.",
@@ -5259,6 +5271,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         wait_reasons[place] = machine_wait_reasons(waiter, notes, mac_routes_by_target, note_routes)
         call = local_call_notes(waiter)
         waiters[place] = {**queue_row_labels(named.title, named.name, unit=owner.unit, ci_label=ci_label, caller=owner.caller),
+                        "item": waiter.item or admission_records.MISSING_ITEM,
                         "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                         **owner.fields(ci_label=ci_label),
                         "pid": (waiter.run.pid if isinstance(waiter.run, LiveBuildRun) else waiter.pid), "detail": "" if ci_label else identity.unit,
@@ -5392,6 +5405,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             activity = reported_stage or ("testing" if isinstance(cloud.counter, progress.ProgressCounter) else information.state)
             owner_arguments = live_process_arguments(PROC / str(cloud.owner.pid), cloud.owner.start_time)
             values: CloudWorkRow = {"kind": "cloud", **queue_row_labels(title_step, display_name, unit=unit, caller=caller),
+                "item": recorded.item or admission_records.MISSING_ITEM,
                 "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                 **page_owner_labels(identity, unit=unit, caller=caller), "pid": cloud.owner.pid,
                 **call_notes(cloud.identity.verify, cloud.identity.step,

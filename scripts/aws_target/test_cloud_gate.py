@@ -53,7 +53,7 @@ from scripts.aws_target.ledger_test_support import (
     numeric_settings, override_fixture_settings, text_setting,
 )
 from scripts.build_queue import admission_client, admission_wire, admission_protocol as wire, cloud_progress, execution_identity, placement, progress_profile, queue_place
-from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
+from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, ItemRecord, StepJob
 from scripts.build_queue.admission_wire import CloudGroup, Owner, ReservedCloudSlot
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
 from scripts.build_queue.placement_test_support import PlacementFixture, assignment_for, aws_gate_request, read_aws_gate_evidence
@@ -9206,6 +9206,7 @@ print('200', end='')
             + 'needs.aws.claude_commands=cpu\ncap.aws.claude_commands=0.80\n')
         binding, sidecar = self.route_binding(assignment)
         claim = binding.claim
+        item = ItemRecord('L2467', 'SUBMITTED')
         journal = gate_dispatch.GateDispatchJournal(binding.journal)
         book = ledger.CostLedger(binding.directory)
         book.record_inventory(ledger.ResourceInventory(int(time.time()), (), 'fixture', builder_removed=True))
@@ -9230,13 +9231,15 @@ print('200', end='')
             self.assertEqual(journal.read().folders, (folder,))
             request = cloud_gate.read(folder / 'request.json')
             self.assertEqual(request['placement_claim'], claim.claim_id)
+            self.assertEqual(request['item'], {'item': 'L2467', 'source': 'SUBMITTED'})
             with mock.patch.object(sys, 'argv', ['cloud_gate', *command[command.index('--worker'):]]):
                 return cloud_gate.main()
 
         api = AwsCli('fixture', 'us-east-2', 1, execute=transport)
         with (mock.patch.dict(os.environ, {'BUILDLOG_PLACEMENT_SIDECAR': str(sidecar),
                                           'BUILDLOG_PLACEMENT_FILE': str(self.root / 'assignment.json')}),
-              mock.patch.object(admission_client, 'consume_permission', return_value=wire.FirstAuthorization(assignment, claim)),
+              mock.patch.object(admission_client, 'consume_permission',
+                                return_value=wire.FirstAuthorization(assignment, claim, item=item)),
               mock.patch.object(admission_client, 'report_execution') as report,
               mock.patch.object(cloud_gate, 'run', side_effect=partial(cloud_gate.run, service=service)),
               mock.patch.object(cloud_gate, 'cloud_reservation') as legacy,

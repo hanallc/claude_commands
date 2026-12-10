@@ -3266,7 +3266,7 @@ document.getElementById("result").textContent =
                 claim = adopt_assignment(fixture, request, assignment)
                 with mock.patch.object(mac_run, "claim_held", return_value=True):
                     granted, = fixture.server.handle_request(consume_permission("guest-launch", assignment, claim))
-                self.assertEqual(granted, wire.FirstAuthorization(assignment, claim))
+                self.assertEqual(granted, wire.FirstAuthorization(assignment, claim, item=admission_records.MISSING_ITEM))
                 folder = "/home/gate-runner/build/claude/guest/8"
                 started = execution_identity.GuestExecution("mac-linux", assignment.attempt, folder, "/home/gate-runner")
                 report = wire.ExecutionReport("guest-started", assignment, claim, execution_identity.ObservedExecution(started))
@@ -7741,6 +7741,54 @@ const refresh = createPageRefresh(tick);
                 for cloud_row in (running[0], *waiting[1:]):
                     self.assertEqual(cloud_row["name"], "fixture unit: nextest")
                     self.assertEqual(cloud_row["title"], {"unit": "fixture unit", "step": "nextest"})
+
+    def test_local_and_cloud_rows_show_each_item_source(self) -> None:
+        self._check_item_rows(old_record=False)
+
+    def test_rows_from_an_old_record_show_no_item(self) -> None:
+        self._check_item_rows(old_record=True)
+
+    def _check_item_rows(self, *, old_record: bool) -> None:
+        submitted = admission_records.ItemRecord("L2467", "SUBMITTED")
+        delivery = admission_records.ItemRecord("L2468", "DELIVERY_RECORD")
+        phase = admission_records.ItemRecord("L2469", "PHASE")
+        standing = admission_records.ItemRecord("L2470", "STANDING")
+
+        initial = reservation_reading()
+        inputs = initial.explanation.decided_from
+        running, = inputs.running
+        assert isinstance(running.run, LiveBuildRun)
+        reading = gate.queue_read_from(replace(inputs, running=(replace(running, item=submitted),)),
+                                       admission_policy_fixture())
+        reading = with_wait_reason(reading, admission_records.ReadyForAdmission())
+        waiting, = reading.view.waiting
+        local = replace(reading, view=replace(reading.view, waiting=(replace(waiting, item=delivery),)))
+        cloud = cloud_reading(local)
+        cloud_running, cloud_waiting = cloud.cloud
+        cloud = replace(cloud, cloud=(replace(cloud_running, identity=replace(cloud_running.identity, item=phase)),
+                                     replace(cloud_waiting, identity=replace(cloud_waiting.identity, item=standing))))
+        reply = wire.encode_reply(wire.ViewReply(cloud))
+        if old_record:
+            def remove_item(record: dict[str, object]) -> dict[str, object]:
+                if record.get("kind") in ("RunningStep", "WaitingStep", "Identity"):
+                    _ = record.pop("item", None)
+                return record
+
+            reply = json.dumps(cast(object, json.loads(reply, object_hook=remove_item)))
+        directory = self.root / "buildlog/admission"
+        directory.mkdir(parents=True)
+        queue_snapshot.write_view_snapshot(directory, inputs.now, inputs.now + 30, reply.encode())
+        page = memory_feed.reading()
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        running_rows = cast(list[dict[str, object]], payload["walk"])
+        waiting_rows = cast(list[dict[str, object]], payload["waiters"])
+        for pid, expected, rows in ((running.run.pid, submitted, running_rows), (waiting.pid, delivery, waiting_rows),
+                                    (cloud_running.owner.pid, phase, running_rows),
+                                    (cloud_waiting.owner.pid, standing, waiting_rows)):
+            with self.subTest(pid=pid, old_record=old_record):
+                row, = [row for row in rows if row["pid"] == pid]
+                item = admission_records.MISSING_ITEM if old_record else expected
+                self.assertEqual(row["item"], {"kind": "ItemRecord", **item.payload()})
 
     def caller_selection_page(self, *, stored_caller: str | None = None,
                               reservation_caller: str = "") -> memory_feed.MemoryPage:

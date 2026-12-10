@@ -186,7 +186,7 @@ def delivery_items(repo: Path, kind: DeliveryKind, source: str, base: str, *, ph
 class _Planned:
     records: tuple[DeliveryRecord, ...]
     incoming: list[tuple[str, str, str]]
-    kept: bool
+    unsaved: tuple[DeliveryRecord, ...]
 
 
 def _plan_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge: str, branch: str, *,
@@ -194,32 +194,33 @@ def _plan_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge
     """The records of one delivery, one per List item, not yet saved. Raise MergeRecordRefused when it names none."""
     source = _git(repo, "rev-parse", "--verify", f"{source}^{{commit}}").strip()
     merge = _git(repo, "rev-parse", "--verify", f"{merge}^{{commit}}").strip()
-    if kept := tuple(record for record in records_for_merge(merge) if record.source == source):
-        return _Planned(kept, [], True)
+    kept = {record.item: record for record in records_for_merge(merge) if record.source == source}
     incoming = _incoming(repo, source, base, merge)
     messages = [message for _, _, message in incoming]
     items = resolve_items(phase, messages, [subject, *(row[1] for row in incoming)])
-    if not items:
+    if not items and not kept:
         raise MergeRecordRefused(refusal(kind, source))
-    _ = _require_listed(kind, source, items)
+    missing = tuple(item for item in items if item not in kept)
+    if not missing:
+        return _Planned(tuple(kept.values()), incoming, ())
+    _ = _require_listed(kind, source, missing)
     made = datetime.now(UTC).isoformat(timespec="seconds")
     hidden = _no_visible(messages)
-    return _Planned(tuple(DeliveryRecord(source, item, kind, merge, branch, tuple((sha, line) for sha, line, _ in incoming),
-                                         _review_lines(messages), _confirmed(source, item, hidden), made,
-                                         str(repo.resolve()))
-                          for item in items), incoming, False)
+    unsaved = tuple(DeliveryRecord(source, item, kind, merge, branch, tuple((sha, line) for sha, line, _ in incoming),
+                                   _review_lines(messages), _confirmed(source, item, hidden), made, str(repo.resolve()))
+                    for item in missing)
+    return _Planned((*kept.values(), *unsaved), incoming, unsaved)
 
 
 def record_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge: str, branch: str, *,
                     phase: str = "", subject: str = "") -> tuple[DeliveryRecord, ...]:
     """Write one durable record per List item before main moves. Raise MergeRecordRefused to stop the merge.
 
-    Records that already name this merge stay as they are, so a resume never rewrites them.
+    Records that already name this merge stay as they are, so a resume writes only the missing ones.
     """
     planned = _plan_delivery(repo, kind, source, base, merge, branch, phase=phase, subject=subject)
-    if not planned.kept:
-        for record in planned.records:
-            save(record)
+    for record in planned.unsaved:
+        save(record)
     return planned.records
 
 
@@ -433,9 +434,8 @@ def _plan_commit(repo: Path, kind: DeliveryKind, commit: str, branch: str, item:
 def record_commit(repo: Path, kind: DeliveryKind, commit: str, branch: str, item: str = "") -> tuple[DeliveryRecord, ...]:
     """Record one delivery commit; a merge records its second parent's commits."""
     planned = _plan_commit(repo, kind, commit, branch, item)
-    if not planned.kept:
-        for record in planned.records:
-            save(record)
+    for record in planned.unsaved:
+        save(record)
     return planned.records
 
 

@@ -5,7 +5,7 @@ line, and the commits it lands: the third field of each line of its batch file, 
 The units board reads the line to show the place of a checkpoint that waits to land.
 
 Usage:
-  land_queue.py add LABEL [--batch PATH] [--commit HASH ...] [--first | --before LABEL]
+  land_queue.py add LABEL [--batch PATH] [--commit HASH ...] [--item LNUMBER|KEEPER/LNUMBER] [--first | --before LABEL]
   land_queue.py move LABEL (--first | --before LABEL)
   land_queue.py remove LABEL
   land_queue.py next
@@ -17,17 +17,25 @@ import argparse
 import json
 import re
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum, StrEnum, auto
+from functools import cache
 from pathlib import Path
-from typing import NamedTuple, TypedDict, cast
+from typing import NamedTuple, NotRequired, TypedDict, cast
 
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.production import land_runs, waits_on
+from scripts.production import land_runs, staff, the_list, waits_on
+from scripts.production.investigation import ListDestination as ListDestination
 
 HASH = re.compile(r"[0-9a-f]{7,40}")
+_ITEM_NUMBER = re.compile(r"L?([1-9][0-9]*)")
+_ITEM_REFERENCE = re.compile(r"([^/\s]+)/L([1-9][0-9]*)")
+_FILING_FAILED = "filing-failed:"
+_BLOCKING_TAG = the_list.Tag("merge blocking")
 
 
 class LineItem(TypedDict):
@@ -35,6 +43,31 @@ class LineItem(TypedDict):
     batch: str
     commits: list[str]
     added: str
+    item: NotRequired[str]
+    held_on: NotRequired[list[str]]
+
+
+class BlockingCause(StrEnum):
+    """The failure that needs a blocking List item."""
+
+    INTERMITTENT = "intermittent"
+    MAIN_RED = "main red"
+
+
+@dataclass(frozen=True)
+class FiledBlockingItem:
+    destination: ListDestination
+
+    def __post_init__(self) -> None:
+        _ = _item_reference(self.destination)
+
+
+class FilingFailed(Enum):
+    STILL_UNFILED = auto()
+
+
+type FilingResult = FiledBlockingItem | FilingFailed
+type RetryFiling = Callable[[str, Path, str, BlockingCause], FilingResult]
 
 
 class BatchCommit(NamedTuple):
@@ -228,7 +261,42 @@ def check_batch_path(batch: str) -> None:
         raise Refusal(f"batch path {batch!r} must have no white space")
 
 
-def add(label: str, *, batch: str, commits: list[str], first: bool, before: str | None) -> None:
+def _item_destination(reference: str) -> ListDestination | None:
+    match = _ITEM_REFERENCE.fullmatch(reference)
+    if match is None or match[1] in (".", "..") or reference.startswith(_FILING_FAILED):
+        return None
+    return ListDestination(staff.StaffId(match[1]), int(match[2]))
+
+
+def _item_reference(destination: ListDestination) -> str:
+    reference = f"{destination.keeper}/L{destination.number}"
+    if _item_destination(reference) is None:
+        raise Refusal("Use a List item reference such as keeper/L123.")
+    return reference
+
+
+def _load_list_item(destination: ListDestination) -> the_list.ListItem | None:
+    try:
+        return the_list.load(destination.keeper, f"L{destination.number}")
+    except (OSError, the_list.ListError):
+        return None
+
+
+def _find_list_item(reference: str) -> the_list.ScannedListRow | None:
+    if (destination := _item_destination(reference)) is not None:
+        item = _load_list_item(destination)
+        return the_list.ScannedListRow(destination.keeper, item) if item is not None else None
+    if (number := _ITEM_NUMBER.fullmatch(reference)) is None:
+        return None
+    matches = the_list.display_list_records(include_closed=True, only_items=frozenset({f"L{number[1]}"}))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _open_blocking(row: the_list.ScannedListRow | None) -> bool:
+    return row is not None and row.item.state != the_list.ItemState.CLOSED and _BLOCKING_TAG in row.item.tags
+
+
+def add(label: str, *, batch: str, commits: list[str], first: bool, before: str | None, item: str = "") -> None:
     check_label(label)
     check_batch_path(batch)
     batch_path = str(Path(batch).resolve()) if batch else ""
@@ -240,12 +308,27 @@ def add(label: str, *, batch: str, commits: list[str], first: bool, before: str 
     bad = [commit for commit in commits if not HASH.fullmatch(commit)]
     if bad:
         raise Refusal(f"not a commit hash: {', '.join(bad)}")
-    item: LineItem = {"label": label, "batch": batch_path, "commits": commits,
-                      "added": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    row: LineItem = {"label": label, "batch": batch_path, "commits": commits, "held_on": [],
+                     "added": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    if item:
+        if (match := _ITEM_NUMBER.fullmatch(item)) is not None:
+            item = f"L{match[1]}"
+        elif _item_destination(item) is None:
+            raise Refusal("Use a List item reference such as L123 or keeper/L123.")
     with edited() as items:
         if any(entry["label"] == label for entry in items):
             raise Refusal(f"item {label!r} is already in the land line")
-        insert(items, item, first=first, before=before)
+        if item:
+            found = _find_list_item(item)
+            row["item"] = _item_reference(found.destination) if found is not None else item
+            if _open_blocking(found):
+                fixes: list[LineItem] = []
+                others: list[LineItem] = []
+                for entry in items:
+                    (fixes if _open_blocking(_find_list_item(entry.get("item", ""))) else others).append(entry)
+                items[:] = [*fixes, row, *others]
+                return
+        insert(items, row, first=first, before=before)
 
 
 def move(label: str, *, first: bool, before: str | None) -> None:
@@ -259,17 +342,74 @@ def remove(label: str) -> None:
         _ = items.pop(position(items, label))
 
 
-def take_next() -> str:
-    """Return the saved batch path unchanged so integration can resume the same batch."""
+def _add_holds(labels: Iterable[str], blockers: tuple[str, ...]) -> None:
     with edited() as items:
-        if not items:
-            return ""
-        item = items[0]
-        label, batch = item["label"], item["batch"]
-        check_label(label)
-        check_batch_path(batch)
-        _ = items.pop(0)
-        return f"{label} {batch}" if batch else label
+        for label in labels:
+            row = items[position(items, label)]
+            row["held_on"] = list(dict.fromkeys((*row.get("held_on", ()), *blockers)))
+
+
+def hold_rows(labels: Iterable[str], blockers: Iterable[ListDestination]) -> None:
+    """Add the blockers to all named rows in one write."""
+    _add_holds(labels, tuple(map(_item_reference, blockers)))
+
+
+def hold_filing_failure(labels: Iterable[str], module: str, merge_unit: str, *,
+                        cause: BlockingCause, group_id: str, log: Path) -> None:
+    """Hold the rows after a filing failure and report it to the merge unit."""
+    evidence = json.dumps([group_id, str(log.absolute()), cause, module])
+    _add_holds(labels, (f"{_FILING_FAILED}{evidence}",))
+    print(f"send {merge_unit}: Filing the blocking List item for {module} failed.", flush=True)
+
+
+def _retry_failed_filings(blockers: Iterable[str], retries: dict[str, str], retry_filing: RetryFiling) -> None:
+    for hold in blockers:
+        if hold in retries or not hold.startswith(_FILING_FAILED):
+            continue
+        try:
+            match cast(object, json.loads(hold.removeprefix(_FILING_FAILED))):
+                case [str(group_id), str(log), str(cause_text), str(module)] if group_id and log and module:
+                    cause = BlockingCause(cause_text)
+                case _:
+                    continue
+        except ValueError:
+            continue
+        result = retry_filing(module, Path(log), group_id, cause)
+        retries[hold] = hold if isinstance(result, FilingFailed) else _item_reference(result.destination)
+
+
+def take_next(*, retry_filing: RetryFiling | None = None) -> str:
+    """Take the first row with all blockers closed. Keep its saved batch path.
+
+    The retry receives the module, log path, group ID, and cause.
+    """
+    @cache
+    def closed(reference: str) -> bool:
+        if (destination := _item_destination(reference)) is None:
+            return False
+        item = _load_list_item(destination)
+        return item is not None and item.state == the_list.ItemState.CLOSED
+
+    with edited() as items:
+        retries: dict[str, str] = {}
+        output = ""
+        for index, item in enumerate(items):
+            if blockers := item.get("held_on"):
+                if retry_filing is not None:
+                    _retry_failed_filings(blockers, retries, retry_filing)
+                if not all(closed(retries.get(blocker, blocker)) for blocker in blockers):
+                    continue
+            label, batch = item["label"], item["batch"]
+            check_label(label)
+            check_batch_path(batch)
+            _ = items.pop(index)
+            output = f"{label} {batch}" if batch else label
+            break
+        if retries:
+            for item in items:
+                if blockers := item.get("held_on"):
+                    item["held_on"] = list(dict.fromkeys(retries.get(blocker, blocker) for blocker in blockers))
+        return output
 
 
 def listing() -> str:
@@ -287,10 +427,11 @@ def listing() -> str:
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description="Keep the line of checkpoint lands.")
     commands = root.add_subparsers(dest="command", required=True)
-    added = commands.add_parser("add", help="add an item to the end of the line, or at a named place")
+    added = commands.add_parser("add", help="add a row to the line")
     _ = added.add_argument("label")
     _ = added.add_argument("--batch", default="")
     _ = added.add_argument("--commit", action="append")
+    _ = added.add_argument("--item", default="", help="List item for this row, as L123 or keeper/L123")
     moved = commands.add_parser("move", help="move an item to a named place")
     _ = moved.add_argument("label")
     for command in (added, moved):
@@ -299,7 +440,7 @@ def parser() -> argparse.ArgumentParser:
         _ = where.add_argument("--before")
     removed = commands.add_parser("remove", help="remove an item")
     _ = removed.add_argument("label")
-    _ = commands.add_parser("next", help="remove the first item and print its label and any batch path")
+    _ = commands.add_parser("next", help="remove the first eligible row and print its label and any batch path")
     _ = commands.add_parser("list", help="print the line")
     return root
 
@@ -309,6 +450,7 @@ class Arguments(argparse.Namespace):
     label: str = ""
     batch: str = ""
     commit: list[str] | None = None
+    item: str = ""
     first: bool = False
     before: str | None = None
 
@@ -318,7 +460,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         match args.command:
             case "add":
-                add(args.label, batch=args.batch, commits=args.commit or [], first=args.first, before=args.before)
+                add(args.label, batch=args.batch, commits=args.commit or [], first=args.first, before=args.before,
+                    item=args.item)
             case "move":
                 move(args.label, first=args.first, before=args.before)
             case "remove":
