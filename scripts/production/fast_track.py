@@ -25,14 +25,13 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
 from scripts.lib import process_group
 
-from scripts.lib import build_folders, cancellation, conf
+from scripts.lib import build_folders, conf
 from scripts.lib.copy_record import CopyError
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.atomic_file import write_text_atomic
@@ -389,7 +388,7 @@ def check_command(command: list[str], repo: Path, environment: dict[str, str], d
         raise Refused(f"fast check failed: {' '.join(command)}")
 
 
-def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], deadline: float) -> None:
+def check_modules(repo: Path, commit: str, owner: str, modules: set[Path]) -> None:
     from scripts.build_queue.first_step import FirstStepRefused
     from scripts.copies import copies
 
@@ -399,38 +398,20 @@ def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], deadl
             raise Refused(f"test module must be in a suite folder under scripts/: {module}")
         command.extend(("--module", module.relative_to("scripts").as_posix()))
     args = copies.CopyArguments(repo=str(repo), owner=owner)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise Refused(CHECK_LIMIT_REFUSAL)
-    timer = threading.Timer(remaining, signal.pthread_kill, (threading.get_ident(), signal.SIGTERM))
     excluded = {key: os.environ.pop(key) for key in CHECK_ENV_EXCLUSIONS if key in os.environ}
     try:
-        # Catch TERM before run_copy installs its own handler for placement and the gate child.
-        with copies.term_ends_run():
-            try:
-                cancellation.start_masked_thread(timer)
-                status = copies.run_copy(args, command, copies.CommittedSource(commit), copies.NO_MERGE)
-            finally:
-                with cancellation.defer_cleanup_signals():
-                    timer.cancel()
-                    if timer.ident is not None:
-                        timer.join()
+        status = copies.run_copy(args, command, copies.CommittedSource(commit), copies.NO_MERGE)
     except copies.RunTerminated as error:
-        if time.monotonic() >= deadline:
-            raise Refused(CHECK_LIMIT_REFUSAL) from error
         raise Refused("the queued fast check was stopped") from error
     except FirstStepRefused as error:
         raise Refused(" ".join(str(error).splitlines())) from error
     finally:
         os.environ.update(excluded)
-    if time.monotonic() >= deadline:
-        raise Refused(CHECK_LIMIT_REFUSAL)
     if status:
         raise Refused(f"fast check failed (exit {status}): {' '.join(command)}")
 
 
 def fast_check(repo: Path, commit: str, owner: str, paths: list[str], config: FastTrackLimits) -> None:
-    deadline = time.monotonic() + config.check_time_limit_seconds
     check_paths(paths, config)
     python_paths = [Path(p) for p in paths if p.endswith(".py")]
     python_files = [p for p in python_paths if (repo / p).is_file()]
@@ -441,7 +422,8 @@ def fast_check(repo: Path, commit: str, owner: str, paths: list[str], config: Fa
         for pattern in (f"test_{path.stem}.py", f"test_{path.stem}_*.py"):
             modules.update(p.relative_to(repo) for p in (repo / path.parent).glob(pattern))
     if modules:
-        check_modules(repo, commit, owner, modules, deadline)
+        check_modules(repo, commit, owner, modules)
+    deadline = time.monotonic() + config.check_time_limit_seconds
     environment = {key: value for key, value in os.environ.items() if key not in CHECK_ENV_EXCLUSIONS}
     for path in python_files:
         module = ".".join(path.with_suffix("").parts)

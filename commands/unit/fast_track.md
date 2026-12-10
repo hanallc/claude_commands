@@ -33,8 +33,9 @@ refuses the request. Use the normal phase path when a limit is exceeded.
 The command applies and commits the patch in a shared clone of origin/main.
 It submits the matching Python test modules through `copies.py run` on that commit.
 The queue selects an eligible machine.
+The AWS run uses the standard test time limits and cost records.
 The command checks Python package imports in the local copy.
-The queued tests and local imports share `check_time_limit_seconds`.
+`check_time_limit_seconds` applies only to these local checks.
 A failed check leaves the worktree edits in place and publishes nothing.
 The nightly run checks types.
 The command pushes main fast-forward only and installs that commit through the production's promotion targets. A moved

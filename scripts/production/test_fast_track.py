@@ -1444,22 +1444,23 @@ enabled.mac-linux=off
         self.assert_refused(result)
         self.assertEqual(result.stderr, "fast-track: No eligible gate target. The queue is closed.\n")
 
-    def test_queued_tests_and_local_imports_share_the_check_deadline(self) -> None:
+    def test_local_import_deadline_starts_after_the_queued_tests(self) -> None:
         path = "scripts/sample/item.py"
         config = fast_track.FastTrackLimits(100, 10, 5, 1, ())
         now = 100.0
 
         def finish_tests(*_args: object) -> None:
             nonlocal now
-            now = 104.0
+            now = 106.0
 
         clock = SimpleNamespace(monotonic=lambda: now)
         with (patch.object(fast_track, "time", clock),
               patch.object(fast_track, "check_modules", side_effect=finish_tests) as tests,
               patch.object(fast_track, "check_command") as imports):
             fast_track.fast_check(self.unit, self.initial, "alpha", [path], config)
-        self.assertEqual(tests.call_args.args[-1], 105.0)
-        self.assertEqual(imports.call_args.args[-1], 105.0)
+        tests.assert_called_once_with(self.unit, self.initial, "alpha",
+                                      {Path("scripts/sample/test_item.py"), Path("scripts/sample/test_item_extra.py")})
+        self.assertEqual(imports.call_args.args[-1], 111.0)
 
     @process_boundary
     def test_gate_tripwire_markers_prevent_the_push(self) -> None:
