@@ -538,7 +538,7 @@ run_step_attempt() {
         tty=1
         set +e
         buildlog_exec_with_progress ${LINT_PREBUILD_PREFIX[@]+"${LINT_PREBUILD_PREFIX[@]}"} \
-            ${holder[@]+"${holder[@]}"} "$@" 9>&-
+            ${holder[@]+"${holder[@]}"} "$@"
         status=$?
     else
         # $RANDOM too: a background sweep's run() shares this shell's $$.
@@ -549,7 +549,7 @@ run_step_attempt() {
         # Keep output streaming for heartbeat_watch.sh and the watching worker.
         set +e
         buildlog_exec_with_progress ${LINT_PREBUILD_PREFIX[@]+"${LINT_PREBUILD_PREFIX[@]}"} \
-            ${holder[@]+"${holder[@]}"} "$@" 9>&- 2>&1 | tee -a "$log" | without_progress_frames
+            ${holder[@]+"${holder[@]}"} "$@" 2>&1 | tee -a "$log" | without_progress_frames
         status=${PIPESTATUS[0]}
     fi
     set -e

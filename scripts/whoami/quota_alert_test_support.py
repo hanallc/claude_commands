@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import base64
-import hashlib
 import json
 import os
 import subprocess
@@ -28,7 +27,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.message import session_send
 from scripts.lib.test_models_registry import ExactRows, registry_text, write_registry
 from scripts.whoami.credit_accounts_test_support import hold_credit_accounts, set_credits
-from scripts.whoami.account_test_support import create_claude_account
+from scripts.whoami.account_test_support import create_claude_account, store_usage
 
 
 from scripts.whoami import quota_alert
@@ -77,27 +76,15 @@ def manual_role_name(role: str) -> str:
     return f"i1716-{uuid4().hex[:8]}-1-{role}"
 
 
-def set_workers_move_to_claude(setting: Literal["on", "off"]) -> None:
-    path = conf.path("accounts")
-    assert path.resolve().is_relative_to(Path.home().resolve())
-    _ = write_config_fixture(path, f"# one of: on, off\ncodex_workers.move_to_claude={setting}\n")
-
-
 @contextmanager
 def manual_quota_role(name: str) -> Generator[None]:
     with mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": name}):
         assert quota_alert.quota_test_role() == name
-        path = conf.path("accounts")
-        original = path.read_bytes()
-        set_workers_move_to_claude("off")
-        try:
-            yield
-        finally:
-            _ = path.write_bytes(original)
+        yield
 
 
 def seed_legacy_family_change(owner: agent_accounts.KnownCodexAccount, at: datetime,
-                              kind: Literal["switch", "restoration"]) -> dict[str, dict[str, str]]:
+                              kind: Literal["switch", "restoration"]) -> None:
     """Save the old quota state without running its family editor."""
     stamp = at.isoformat(timespec="seconds")
     fallback = {"at": stamp, "moved": ["direct", "design_roles"], "owner": {
@@ -113,13 +100,6 @@ def seed_legacy_family_change(owner: agent_accounts.KnownCodexAccount, at: datet
             "owner": owner.label, "outcome": "restored", "restored": ["direct"], "kept": [], "failed": [],
         }, "notice": "Codex recovered: work moved back to Codex."}
     _ = quota_alert.STATE.write_text(json.dumps({"episodes": {}, **changes}))
-    receipts: dict[str, dict[str, str]] = {}
-    for change, state in changes.items():
-        identity = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
-        receipts[f"{change}:{identity}"] = {
-            "kind": change, "identity": identity, "disposition": "closed under manual family selection",
-        }
-    return receipts
 
 
 QuotaEntry = Literal["alert", "blocked", "refresh", "timer"]
@@ -324,21 +304,25 @@ def setUpModule() -> None:
 
 
 def fixture_configuration(root: Path) -> dict[str, str]:
-    """Copy the config and set the worker-mode messages that these tests assert."""
+    """Set the private model, CLI and worker mode fixtures."""
     configuration = root / "config"
+    if not (configuration / "models.conf").exists():
+        _ = write_registry(configuration / "models.conf", base_text=REGISTRY)
+    if not (configuration / "cli.conf").exists():
+        write_quota_cli_fixture(configuration / "cli.conf")
     environment = config_environment(configuration)
     _ = write_config_fixture(configuration / "accounts.conf",
         "no_worker_mode_on=Codex workers have no capacity. Send no assign. Do your current work yourself: "
         + "write the code, run the tests and do the reviews directly. Keep to this rule until the workers-back notice arrives.\n"
         + "no_worker_mode_off=Codex workers are up again. Use workers again. This notice ends no-worker mode.\n"
         + "no_worker_mode_fyi=morty dwight\nusage_stale_minutes=10\nrefusal_reset_wait_minutes=20\n"
-        + "half_point_pace_minutes=30\nhold_default_minutes=40\ncodex_workers.move_to_claude=on\n")
+        + "half_point_pace_minutes=30\nhold_default_minutes=40\n")
     return environment
 
 
 def write_quota_cli_fixture(path: Path) -> None:
     """Supply model rows for both CLI families in quota tests."""
-    _ = write_config_fixture(path,
+    _ = path.write_text(
         "merge_branch.codex.model=gpt-6-sol:high\ninteractive.codex.model=gpt-6-sol:high\n"
         + "merge_branch.claude.model=sonnet:high\ninteractive.claude.model=opus:max\n")
 
@@ -417,7 +401,7 @@ class QuotaReminderFixture(unittest.TestCase):
 threshold_percent=1
 # range: 0..
 stall_minutes=5
-faults_to=natedev
+faults_to=showrunner-faults
 always=natedev
 """))
         _ = write_registry(self.root / "config/models.conf", base_text=REGISTRY)
@@ -552,13 +536,28 @@ always=natedev
             create_claude_account(label, login)
         self.set_claude_activity("claude3")
 
+    def configure_reminder_models(self, *, producer: str = "opus") -> None:
+        _ = write_registry(conf.path("models"), {
+            "claude.agents": {"fable": "high"},
+            "claude.families": {"opus": "opus", "fable": "fable"},
+            "production.claude": {"director": "opus:high", "showrunner": "opus:high"},
+            "roles": {"producer.model": f"claude:{producer}:high"},
+        }, update=True)
+
+    def save_reminder_target(self, label: str, left: float, at: datetime, *, fable: float | None = None,
+                             reset: datetime | None = None, login_ends_at: datetime | None = None) -> None:
+        login = f"{label}@example.invalid"
+        directory = accounts.account_dir(label)
+        if not directory.is_dir():
+            create_claude_account(label, login)
+        window = usage_store.StoredWindow(left=left, at=at.isoformat(), resets=(reset or at + timedelta(days=1)).isoformat())
+        usage = usage_store.StoredUsage(weekly=window, login_ends_at=(login_ends_at or at + timedelta(days=2)).isoformat())
+        if fable is not None:
+            usage["weekly_fable"] = {**window, "left": fable}
+        store_usage("Claude", login, usage)
+
     def assignments(self) -> dict[str, str]:
         return quota_alert.registry_assignments()
-
-    def refuse(self) -> str:
-        """Codex refused work for quota while codex1 is out of its week; the first log line."""
-        return next(line for line in self.block([self.note("codex1.md", "active", "0")], self.now)
-                    if line.startswith(("switched to claude", "switch to claude")))
 
     def routing_entries(self) -> list[dict[str, object]]:
         path = moves.store_file()
@@ -650,7 +649,7 @@ class CodexZeroEpisodeFixture(unittest.TestCase):
 threshold_percent=1
 # range: 0..
 stall_minutes=5
-faults_to=director
+faults_to=showrunner-faults
 always=director
 """))
         _ = write_registry(registry, base_text=REGISTRY)
@@ -758,25 +757,24 @@ always=director
 
     def assert_queued_credits_wait_without_a_fallback_promise(self, target: str) -> None:
         head = next_moves.add_next_move("workers", 1, target)
-        with mock.patch.object(quota_alert, "switch_to_claude", side_effect=AssertionError("queued credits routed work")):
-            # An alternative target has no current reading, so the head cannot run.
-            for minute in (0, 2):
-                now = self.now + timedelta(minutes=minute)
-                _ = quota_alert.alert([self.note(1), self.note(2), self.note(3)], now,
-                    selection=ClaudeAccountsInUse(agent_accounts.UnreadableIdentity(
-                        self.root / ".claude", "fixture identity unavailable"), False, (), frozenset()),
-                    codex_readings=self.stale_workers_target_readings(now))
-            push, = self.zero_pushes()
-            self.assertEqual(push.id, "quota.paid_credits_queued")
-            self.assertEqual(push.title, "codex1 uses credits until move: 6,370 left")
-            self.assertEqual(push.body, "")
-            from scripts.notify.push_texts import render
-            self.assertEqual(push, render("quota.paid_credits_queued", **push.values))
-            self.assertEqual(set(push.values), {"sender", "account", "machine", "credits", "refill", "credit_accounts"})
-            self.assertEqual(push.values["credit_accounts"], "codex2 codex3 codex4")
-            _ = self.note(1, "off")
-            _ = self.alert(self.now + timedelta(minutes=4),
-                spare_accounts=((3, 0, "0"),))
+        # An alternative target has no current reading, so the head cannot run.
+        for minute in (0, 2):
+            now = self.now + timedelta(minutes=minute)
+            _ = quota_alert.alert([self.note(1), self.note(2), self.note(3)], now,
+                selection=ClaudeAccountsInUse(agent_accounts.UnreadableIdentity(
+                    self.root / ".claude", "fixture identity unavailable"), False, (), frozenset()),
+                codex_readings=self.stale_workers_target_readings(now))
+        push, = self.zero_pushes()
+        self.assertEqual(push.id, "quota.paid_credits_queued")
+        self.assertEqual(push.title, "codex1 uses credits until move: 6,370 left")
+        self.assertEqual(push.body, "")
+        from scripts.notify.push_texts import render
+        self.assertEqual(push, render("quota.paid_credits_queued", **push.values))
+        self.assertEqual(set(push.values), {"sender", "account", "machine", "credits", "refill", "credit_accounts"})
+        self.assertEqual(push.values["credit_accounts"], "codex2 codex3 codex4")
+        _ = self.note(1, "off")
+        _ = self.alert(self.now + timedelta(minutes=4),
+            spare_accounts=((3, 0, "0"),))
         self.swap.assert_not_called()
         self.assertFalse(any(row["kind"] == "requested" for row in moves.read_moves()))
         self.assertEqual(accounts.role_account("workers").label, "codex1")
@@ -817,7 +815,7 @@ class CodexRerunFixture(CodexZeroEpisodeFixture):
             checked_homes.append(replace(checked, report=replace(checked.report, quotas=quotas)))
         return replace(readings, checked_homes=tuple(checked_homes))
 
-    def read_assignments(self) -> dict[str, str]:
+    def read_assignments(self, _text: str | None = None) -> dict[str, str]:
         return cast(dict[str, str], json.loads((self.root / "rerun-assignments.json").read_text()))
 
     def edit_assignments(self, editor: str, *arguments: str) -> str | None:
