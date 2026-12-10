@@ -431,16 +431,26 @@ class MergeGateLedgerTests(MergeGateFixture):
         first = self.run_gate("--tests-only")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.clear_gate_events()
+        blocked = self.run_gate("--tests-only")
+        self.assertEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
+        self.assertEqual(blocked.stdout.count("reuse: off (no evidence run since "), 1)
+        self.assertNotIn("tests reused from", blocked.stdout)
+        self.assert_all_modules_started()
+        self.record_recent_evidence()
+        self.clear_gate_events()
         self.environment["USER_ZONE"] = "America/New_York"
         second = self.run_gate("--tests-only")
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertEqual(self.module_events(), [])
-        record, = self.pass_records()
+        records = self.pass_records()
+        self.assertEqual(len(records), 2)
+        record = records[-1]
         when = datetime.fromisoformat(cast(str, record["at"])).astimezone(
             ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S %Z")
         self.assertIn(f"tests reused from {cast(str, record['tree'])[:12]} ({when}, tests-only, {self.checkout})", second.stdout)
 
     def test_checkpoint_reuses_unit_tree_without_running_types(self) -> None:
+        self.record_recent_evidence()
         first = self.run_gate("--tests-only", "--repo", str(self.unit))
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.clear_gate_events()
@@ -453,6 +463,7 @@ class MergeGateLedgerTests(MergeGateFixture):
 
     @gate_suites("lib", "hooks")
     def test_checkpoint_full_pass_records_and_tests_only_reuses_it(self) -> None:
+        self.record_recent_evidence()
         first = self.run_gate()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assert_all_modules_started()
@@ -467,6 +478,7 @@ class MergeGateLedgerTests(MergeGateFixture):
 
     @gate_suites("lib", "hooks")
     def test_dirty_host_or_suite_mismatch_runs_all_modules(self) -> None:
+        self.record_recent_evidence()
         first = self.run_gate("--tests-only")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         original = self.pass_records()[0]
@@ -794,6 +806,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                 _ = self.git(self.checkout, "restore", "subject.txt")
 
     def test_checkpoint_with_reused_tests_does_not_run_a_red_type_check(self) -> None:
+        self.record_recent_evidence()
         first = self.run_gate("--tests-only", "--repo", str(self.unit))
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.clear_gate_events()

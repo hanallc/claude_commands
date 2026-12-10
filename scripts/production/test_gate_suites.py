@@ -1418,6 +1418,7 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
 
     @gate_suites("hooks", "notify")
     def test_whole_tree_reuse_rejects_a_later_named_module_failure(self) -> None:
+        self.record_recent_evidence()
         first = self.run_gate("--tests-only")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
 
@@ -1443,6 +1444,7 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
 
     @gate_suites("hooks")
     def test_whole_tree_reuse_checks_the_tree_of_a_later_gate_failure(self) -> None:
+        self.record_recent_evidence()
         first = self.run_gate("--tests-only")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         original = self.git(self.checkout, "rev-parse", "HEAD")
@@ -1467,6 +1469,7 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
 
     @gate_suites("hooks", "notify")
     def test_full_gate_runs_the_changed_module_and_reuses_the_other_pass(self) -> None:
+        self.record_recent_evidence()
         for runner in affected_modules.MODULE_RUNNER_FILES:
             path = self.checkout / runner
             if not path.exists():
@@ -1512,7 +1515,12 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
                 changed = self.checkout / paths[0]
                 self.write(changed, changed.read_text() + "\n# Change the module input.\n")
                 _ = self.commit(self.checkout, "Change one test module")
-                mixed = gate.run_suites(self.checkout, full=True, time_limit=limit)
+                with mock.patch.object(gate, "test_module_environment", wraps=gate.test_module_environment) as job:
+                    mixed = gate.run_suites(self.checkout, full=True, time_limit=limit)
+                job.assert_called_once()
+                job_environment = cast(dict[str, str], job.call_args.args[1])
+                self.assertNotIn(module_run.RECORD_USED_READS, job_environment)
+                self.assertNotIn(module_run.RECORD_MODULE_INPUTS, job_environment)
                 self.assertTrue(mixed.passed, output.getvalue())
                 self.assertCountEqual(mixed.test_module_paths(), paths)
                 self.assertEqual([job.name for job in mixed.executions], ["hooks/test_first.py"])
@@ -1550,6 +1558,21 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
             self.assertCountEqual(guest.test_module_paths(), paths)
             self.assertEqual([job.name for job in guest.executions], ["hooks/test_first.py"])
             self.assertEqual(guest.reused_modules, (aws_proof[1].module,))
+
+            with (mock.patch.dict(os.environ, {"GATE_CONTROLLER_INPUTS": "fixture", module_run.RECORD_USED_READS: "1"}),
+                  conf_fixture.host_account_home(self.root / "home"),
+                  mock.patch.object(gate, "gate_module_tool_profile", return_value=aws_profile),
+                  mock.patch.object(gate, "test_module_environment", wraps=gate.test_module_environment) as jobs,
+                  contextlib.redirect_stdout(io.StringIO())):
+                daily = gate.run_suites(self.checkout, full=True, time_limit=limit, machine=gate.WholeMachine(),
+                                        suite_location=gate.GateBoxParent(box_root),
+                                        selected=gate.SelectedModules(tuple(paths)))
+            self.assertTrue(daily.passed)
+            self.assertEqual(jobs.call_count, len(paths))
+            for call in jobs.call_args_list:
+                job_environment = cast(dict[str, str], call.args[1])
+                self.assertEqual(job_environment.get(module_run.RECORD_USED_READS), "1")
+                self.assertEqual(job_environment.get(module_run.RECORD_MODULE_INPUTS), "1")
 
     def test_a_test_file_directly_under_scripts_is_refused_before_jobs_start(self) -> None:
         self.write(self.checkout / "scripts/test_x.py", SUITE_MODULE)
@@ -1644,6 +1667,7 @@ class ChildImports(unittest.TestCase):
         self.assertEqual(list((caller_log / "admission").glob("*.waiting")), [])
 
     def test_tests_only_reuses_results_without_running_a_red_type_check(self) -> None:
+        self.record_recent_evidence()
         first = self.run_gate("--tests-only")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         records = self.pass_records()

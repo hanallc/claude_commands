@@ -1457,6 +1457,25 @@ def used_reads_due() -> bool:
         return gate_record.used_reads_due(connection, day_start)
 
 
+def gate_reuse_allowed() -> bool:
+    """Require a finished evidence run since the start of the previous user day."""
+    from scripts.buildlog import index
+
+    today = datetime.now(user_zone()).replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff = today - timedelta(days=1)
+    try:
+        path = index.index_path()
+        if path.exists() or any(store.root().glob("*/*.jsonl")):
+            _ = index.update()
+            with closing(sqlite3.connect(index.read_only_path_uri(path), uri=True)) as connection:
+                if gate_record.has_recent_evidence(connection, cutoff):
+                    return True
+    except (OSError, sqlite3.Error, ValueError) as error:
+        print(f"Evidence run history unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
+    print(f"reuse: off (no evidence run since {cutoff.date()})", flush=True)
+    return False
+
+
 def failure_log_tail(output: str) -> str:
     """Keep the same output limit as the saved failure log."""
     limit = conf.read("test_times").whole("gate_failure_log_kib") * 1024
@@ -1942,11 +1961,14 @@ class PassedTreeLedger:
                 records.append(record)
         return records
 
-    def reuse(self, *, report: bool = True) -> bool:
+    def reuse(self, *, allowed: bool = True, report: bool = True) -> bool:
         if isinstance(self.tree, UnrecordableTestTree) or not matches_routed_gate_tree(self.repo, self.tree.tree):
             return False
         try:
             records = reversed(self.records())
+            # Check the ledger before a passing run can add a new record.
+            if not allowed:
+                return False
             with cancellation.deferred_stops():
                 for record in records:
                     cancellation.check()
@@ -2459,13 +2481,16 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     ledger: PassedTreeLedger | None = None
     required: FullSuite | NoFullRunRequired = NO_FULL_RUN_REQUIRED
     reused = False
+    reuse_allowed = True
     selection: AffectedSelection | FullSuite | SelectedModules | NamedModules = (
         selected if isinstance(selected, (SelectedModules, NamedModules)) else FullSuite("whole machine"))
     if shared and not (named or evidence):
         ledger = PassedTreeLedger(repo, source, tested_tree, suites)
         if isinstance(selected, AllModules):
+            if mode is SuiteMode.GATE:
+                reuse_allowed = gate_reuse_allowed()
             required = full_required() if mode is SuiteMode.GATE else NO_FULL_RUN_REQUIRED
-            reused = not full and isinstance(required, NoFullRunRequired) and ledger.reuse()
+            reused = not full and isinstance(required, NoFullRunRequired) and ledger.reuse(allowed=reuse_allowed)
             selection = FullSuite("passed tree reused")
             if not reused:
                 if isinstance(required, FullSuite):
@@ -2489,9 +2514,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     config_watch: module_run.ChildReadWatch | None = None
     reused_modules: tuple[gate_record.ReusedModule, ...] = ()
     evidence_matches: tuple[gate_record.ReusedModule, ...] = ()
-    full_local = shared and isinstance(selection, FullSuite) and not reused
-    reuse_local = full_local and isinstance(required, NoFullRunRequired)
+    full_local = shared and isinstance(selection, FullSuite) and not (reused or evidence)
+    reuse_local = full_local and isinstance(required, NoFullRunRequired) and (
+        gate_reuse_allowed() if mode is SuiteMode.TARGETED else reuse_allowed)
     full_box = record_box and isinstance(selected, SelectedModules) and mode is SuiteMode.GATE
+    record_reads = evidence or os.environ.get(module_run.RECORD_USED_READS) == "1"
     record_inputs = False
     module_progress = machine.module_progress if isinstance(machine, WholeMachine) else None
 
@@ -2689,8 +2716,15 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
            gate_reservation(repo, temporary, hold_check, type_dirs=type_dirs, mode=mode) if needs_shared_slots
            else nullcontext(None)) as reservation,
           (cpu_pool_scope() if needs_shared_slots else nullcontext(NoSharedCPU())) as cpu_pool):
+        proof: tuple[gate_record.ModulePass, ...] = ()
+        module_paths = {path.relative_to(repo).as_posix() for _, path in modules}
         if record_attempts and isinstance(tested_tree, CleanTestTree):
-            tool_profile = gate_module_tool_profile(repo, suite_location)
+            if reuse_local:
+                proof = recorded_module_passes(sorted(module_paths), store.host_name(), refresh=False)
+            elif full_box or evidence:
+                proof = module_passes
+            if record_reads or proof:
+                tool_profile = gate_module_tool_profile(repo, suite_location)
         # The wall time and the time limit start here, after the queue admits the gate.
         began = time.monotonic()
         started_at = datetime.now(UTC).timestamp()
@@ -2703,28 +2737,28 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 try:
                     checkout_watch = module_run.ChildReadWatch(input_tree.repository, checkout_folders=input_tree.parents)
                     _ = input_watches.callback(checkout_watch.close)
-                    record_inputs = checkout_watch.complete and clean_test_tree(repo) == tested_tree
+                    if checkout_watch.complete and clean_test_tree(repo) == tested_tree:
+                        record_inputs = record_reads
+                    else:
+                        input_tree = module_run.UnknownModuleInput.UNKNOWN
                 except (GateRefused, OSError) as error:
+                    input_tree = module_run.UnknownModuleInput.UNKNOWN
                     print(f"Module reads unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
-        if (record_inputs and (reuse_local or full_box or evidence) and isinstance(input_tree, affected_modules.ModuleInputTree)
+        if (proof and isinstance(input_tree, affected_modules.ModuleInputTree)
                 and isinstance(tool_profile, module_run.ModuleToolProfile)):
-            module_paths = {path.relative_to(repo).as_posix() for _, path in modules}
-            proof = (recorded_module_passes(sorted(module_paths), store.host_name(), refresh=True)
-                     if reuse_local else module_passes)
-            if proof:
-                try:
-                    if checkout_checks_all_tracked_files(repo):
-                        if input_tree.config_directory != input_tree.repository_config:
-                            config_watch = module_run.ChildReadWatch(input_tree.config_directory, checkout_folders=(".",))
-                            _ = input_watches.callback(config_watch.close)
-                        matches = matching_module_passes(proof, module_paths, input_tree, tool_profile)
-                        if reuse_inputs_unchanged():
-                            if evidence:
-                                evidence_matches = matches
-                            else:
-                                reused_modules = matches
-                except (GateRefused, OSError) as error:
-                    print(f"Module passes unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
+            try:
+                if checkout_checks_all_tracked_files(repo):
+                    if input_tree.config_directory != input_tree.repository_config:
+                        config_watch = module_run.ChildReadWatch(input_tree.config_directory, checkout_folders=(".",))
+                        _ = input_watches.callback(config_watch.close)
+                    matches = matching_module_passes(proof, module_paths, input_tree, tool_profile)
+                    if reuse_inputs_unchanged():
+                        if evidence:
+                            evidence_matches = matches
+                        else:
+                            reused_modules = matches
+            except (GateRefused, OSError) as error:
+                print(f"Module passes unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
         if not reused:
             reused_paths = {repo / module.path for module in reused_modules}
             runnable = [(suite, path) for suite, path in modules if path not in reused_paths]
@@ -2732,11 +2766,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                            for suite, path in module_order(runnable, timings, repo))
         caller = SuiteMode.GATE.value if evidence else mode.value
         environment = {**os.environ, "TMPDIR": str(temporary), "BUILDLOG_CALLER": caller}
-        if not box_gate:
-            _ = environment.pop(module_run.RECORD_USED_READS, None)
+        _ = environment.pop(module_run.RECORD_USED_READS, None)
         _ = environment.pop(module_run.RECORD_MODULE_INPUTS, None)
+        if record_reads:
+            environment[module_run.RECORD_USED_READS] = "1"
         if record_inputs:
-            environment.update({module_run.RECORD_USED_READS: "1", module_run.RECORD_MODULE_INPUTS: "1"})
+            environment[module_run.RECORD_MODULE_INPUTS] = "1"
         if placed:
             local_grant.mark_children(environment)
         elif reservation is not None:
@@ -5392,6 +5427,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             run = run_selected(selection, NoGateRecord())
             return replace(run, selection_certified=False, coverage=ModuleCoverage.SUBSET)
         if mode in (SuiteMode.GATE, SuiteMode.EVIDENCE):
+            if mode is SuiteMode.GATE and isinstance(target, MacLinuxAssignment):
+                _ = gate_reuse_allowed()
             return run_selected(ALL_MODULES, RecordSelection("full"))
 
         selected: AllModules | TreeSelection = ALL_MODULES

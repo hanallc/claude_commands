@@ -14,6 +14,7 @@ from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES, copies_envi
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from textwrap import dedent
 import json
 import contextlib
@@ -44,7 +45,7 @@ from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.staff_test_support import build_fixture_sessions, fixture_member, isolated_staff_file
 from scripts.production.cli_fixture import invoke_cli
 from scripts.test_times.gate_record import GateRunRecord
-from scripts.buildlog import index
+from scripts.buildlog import index, store
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 
@@ -898,6 +899,14 @@ class MergeGateFixture(unittest.TestCase):
         paths = sorted(Path(self.environment["BUILDLOG_DIR"]).glob("*/*.jsonl"))
         return [cast(GateRunRecord, cast(object, row))
                 for row in sweep.build_log_rows(paths) if row.get("kind") == "gate_run"]
+
+    def record_recent_evidence(self) -> None:
+        now = datetime.now(UTC)
+        with mock.patch.dict(os.environ, self.environment):
+            store.append_line(store.host_file(store.CLOUD_GATE_PLACE, now.timestamp()), {
+                "kind": "gate_run", "id": "gate-fixture-evidence", "step": gate.SuiteMode.EVIDENCE.value,
+                "started_at": now.isoformat(), "ended_at": now.isoformat(), "aborted": False, "status": 0,
+            })
 
     def prepare_affected_subject(self) -> tuple[Path, str]:
         subject = self.checkout / "scripts/hooks/affected_subject.py"

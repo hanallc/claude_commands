@@ -1181,7 +1181,8 @@ class DirectGatePlacementTests(unittest.TestCase):
             assignment = admission_wire.read_assignment(admitted.assignment_file).assignment
             armed = mac_linux.ArmedGuestAttempt("fixture-arm", "f" * 32, "boot-id", 10, "user", "/fixture")
             failure = mac_linux.GuestEndUnproven("fixture guest end remains unproven", armed)
-            with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
+            environment = {"PATH": os.environ["PATH"], "USER_ZONE": "UTC", "BUILDLOG_DIR": str(Path(folder) / "buildlog")}
+            with (mock.patch.dict(os.environ, environment, clear=True),
                   mock.patch.object(first_step, "gate_targets",
                       return_value=caller_gate_targets(("mac-linux",))),
                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)),

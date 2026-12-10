@@ -253,6 +253,25 @@ class GateRecordTests(unittest.TestCase):
         connection.execute("UPDATE gate_modules SET used_reads_set = 2 WHERE run_id = 'green'").close()
         self.assertFalse(gate_record.used_reads_due(connection, day_start))
 
+    def test_only_a_finished_recent_evidence_run_allows_reuse(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        index.create_schema(connection)
+        cutoff = datetime(2026, 12, 1, tzinfo=ZoneInfo("America/New_York"))
+        self.assertFalse(gate_record.has_recent_evidence(connection, cutoff))
+        for identity, step, started, ended, aborted, reason in (
+                ("old", "evidence-run", "04:59:59", "05:10:00", 0, "evidence run"),
+                ("gate", "gate", "05:00:00", "05:10:00", 0, "cloud gate"),
+                ("open", "evidence-run", "05:00:00", None, 0, "evidence run"),
+                ("abort", "evidence-run", "05:00:00", "05:10:00", 1, "evidence run"),
+                ("limit", "evidence-run", "05:00:00", "05:10:00", 0, "time limit"),
+                ("red", "evidence-run", "05:00:00", "05:10:00", 0, "evidence run")):
+            with self.subTest(identity=identity):
+                connection.execute("""INSERT INTO gate_runs (id, step, started_at, ended_at, status, aborted, reason)
+                    VALUES (?, ?, ?, ?, 1, ?, ?)""", (identity, step, f"2026-12-01T{started}+00:00",
+                    f"2026-12-01T{ended}+00:00" if ended else None, aborted, reason)).close()
+                self.assertEqual(gate_record.has_recent_evidence(connection, cutoff), identity == "red")
+
     def test_full_time_limit_skips_runs_of_the_type_check_alone(self) -> None:
         """Five passing --full runs of the type check alone set a 175 s limit that cut the 11-15 nightly."""
         _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=1.5")

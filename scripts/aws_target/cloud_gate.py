@@ -60,7 +60,7 @@ from scripts.lib.process_start import process_start, Started, Unreadable
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.build_queue import admission_records
-from scripts.production import affected_modules
+from scripts.production import affected_modules, duty_alert, staff
 from scripts.production.gate_modules import GateRefused, is_test_module
 from scripts.production.gate_routes import (
     GatePlacementIncomplete, GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome,
@@ -102,19 +102,19 @@ class AwsGateUnavailable(GatePlacementIncomplete):
         return GATE_MACHINE_FAILURE_STATUS
 
 
-def alert_gate_fault(key: str, message: str) -> None:
-    """Send bob one alert for this AWS gate fault."""
+def alert_gate_fault(key: str, message: str, *, recipient: str = 'bob') -> None:
+    """Send one alert for this AWS gate fault."""
     try:
         values = conf.read_or_repository('lint')
-        command = session_send.session_send_argv('bob', sender='AWS gate', lint_settings=values, once_key=key)
+        command = session_send.session_send_argv(recipient, sender='AWS gate', lint_settings=values, once_key=key)
         result = subprocess.run(command, input=message, capture_output=True, text=True, check=False,
                                 timeout=send_budget.seconds(values.number('sweep_sender_timeout_seconds')))
         outcome = send_result.send_outcome(result.returncode, result.stdout)
         if not isinstance(outcome, send_result.ConfirmedSendOutcome) or outcome.header.outcome not in (
                 'sent', 'kept', 'queued', 'skipped'):
-            print(f'AWS gate alert did not reach bob (exit {result.returncode})', file=sys.stderr, flush=True)
+            print(f'AWS gate alert did not reach {recipient} (exit {result.returncode})', file=sys.stderr, flush=True)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f'AWS gate alert did not reach bob ({type(error).__name__})', file=sys.stderr, flush=True)
+        print(f'AWS gate alert did not reach {recipient} ({type(error).__name__})', file=sys.stderr, flush=True)
 
 
 class GateRequestRefused(GateRefused):
@@ -2746,12 +2746,14 @@ def report_evidence_result(run: gate.GateRun, record_id: str, commit: str) -> No
         modules = f'{first} and {len(other)} more' if other else first
         message = f'The evidence run found a red with the same input key as a saved pass: {modules}.'
         detail = f'Run {record_id} tested main at {commit[:12]}.'
-        alert_gate_fault(f'evidence-run:{record_id}', f'{message}\n{detail}')
         try:
+            recipient = duty_alert.recipient(staff.Duty.AWS_NOTICES)
+            alert_gate_fault(f'evidence-run:{record_id}', recipient.message(f'{message}\n{detail}'),
+                             recipient=recipient.address)
             active.record(registry.EVIDENCE_RUN_ALERT, active.ActiveAlert(
-                message, time.time(), 'Read the evidence run in the build log.', detail, 'bob',
+                message, time.time(), 'Read the evidence run in the build log.', detail, recipient.staff_id,
                 'The next passing evidence run clears this alert.'))
-        except OSError as error:
+        except (OSError, conf.Unusable) as error:
             gate_record.report_not_written(error, record_name='evidence alert')
     elif run.passed:
         try:
@@ -3080,6 +3082,7 @@ def publish_first_counter(sidecar: Path, request: dict[str, object]) -> None:
 def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
                     selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
                     type_dirs: Sequence[str] = (),
+                    allow_reuse: bool | None = None,
                     evidence_passes: tuple[gate_record.ModulePass, ...] | None = None) -> dict[str, object]:
     head = gate.checked_git(repo, 'rev-parse', 'HEAD')
     tree, dirty = working_tree(repo)
@@ -3115,11 +3118,13 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
                  if evidence_passes is None else evidence_passes)
         if proof:
             request['evidence_passes'] = [entry.row() for entry in proof]
-    if (mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules) and not dirty
-            and isinstance(gate.full_required(), gate.NoFullRunRequired)):
-        proof = gate.recorded_module_passes(modules, store.CLOUD_GATE_PLACE, refresh=False)
-        if proof:
-            request['module_passes'] = [entry.row() for entry in proof]
+    if mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules):
+        if allow_reuse is None:
+            allow_reuse = gate.gate_reuse_allowed()
+        if allow_reuse and not dirty and isinstance(gate.full_required(), gate.NoFullRunRequired):
+            proof = gate.recorded_module_passes(modules, store.CLOUD_GATE_PLACE, refresh=False)
+            if proof:
+                request['module_passes'] = [entry.row() for entry in proof]
     return request
 
 
@@ -3128,7 +3133,7 @@ class IncompatibleSavedGateRequest(ValueError):
 
 
 def read_saved_request(repo: Path, path: Path, head: str, tree: str,
-                       selected: gate.AllModules | gate.TreeSelection) -> dict[str, object]:
+                       selected: gate.AllModules | gate.TreeSelection, *, allow_reuse: bool = True) -> dict[str, object]:
     request = read(path)
     if request.get('attempt', path.parent.name) != path.parent.name:
         raise ValueError('The saved request differs from the current cloud attempt')
@@ -3142,6 +3147,8 @@ def read_saved_request(repo: Path, path: Path, head: str, tree: str,
         raise IncompatibleSavedGateRequest('The saved request has a different module list')
     if request.get('module_passes') and not isinstance(gate.full_required(), gate.NoFullRunRequired):
         raise IncompatibleSavedGateRequest('The nightly marker requires a full run')
+    if request.get('module_passes') and not allow_reuse:
+        raise IncompatibleSavedGateRequest('A recent evidence run is required for reuse')
     return request
 
 
@@ -3326,9 +3333,10 @@ def prepare(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
             gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
             source: gate_source.CurrentFilesSource | gate_source.PublicCloneSource = gate_source.PUBLIC_CLONE_SOURCE,
             type_dirs: Sequence[str] = (),
+            allow_reuse: bool | None = None,
             evidence_passes: tuple[gate_record.ModulePass, ...] | None = None) -> dict[str, object]:
     request = prepare_request(repo, folder, mode, limit, selected=selected, type_dirs=type_dirs,
-                              evidence_passes=evidence_passes)
+                              allow_reuse=allow_reuse, evidence_passes=evidence_passes)
     commit, base = (ledger.text(request, key) for key in ('commit', 'origin_main'))
     if isinstance(source, gate_source.CurrentFilesSource):
         request['source_form'] = gate_source.SOURCE_FORM
@@ -3556,7 +3564,9 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
             if not claim_aws_gate_request(dispatch, identity, service):
                 return CloudDeclined('The previous AWS dispatch for this gate remains current')
             current = root / f'{dispatch.binding.claim.claim_id}.json'
-        submit = partial(run_cloud_request, repo, root, mode=mode, full=full,
+        allow_reuse = (mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules)
+                       and gate.gate_reuse_allowed())
+        submit = partial(run_cloud_request, repo, root, mode=mode, full=full, allow_reuse=allow_reuse,
                          module_time_limit_s=module_time_limit_s, service=service, attempt=attempt)
         outcome = submit(current, identity, selected=selected, type_dirs=type_dirs)
         if not isinstance(outcome, CloudSplitRequired):
@@ -3593,6 +3603,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                       mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
                       service: Callable[[Sequence[str]], int], attempt: CloudAttempt,
                       selected: gate.AllModules | gate.TreeSelection, type_dirs: Sequence[str],
+                      allow_reuse: bool,
                       deadline_part: bool = False, previous_part: Path | None = None) -> CloudDeclined | CloudCompleted:
     directory = attempt.directory
     command_job = attempt.gate_job
@@ -3632,7 +3643,8 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
     if (same_request and lost_send is None and (not assigned or saved_result.get('status') == 'complete')
             and (folder / 'request.json').exists()):
         try:
-            saved_request = read_saved_request(repo, folder / 'request.json', head, tree, selected)
+            saved_request = read_saved_request(repo, folder / 'request.json', head, tree, selected,
+                                              allow_reuse=allow_reuse or saved_result.get('status') == 'complete')
         except IncompatibleSavedGateRequest:
             if not assigned and not settle_incompatible_attempt(folder, book, service):
                 attempt.identifier = folder.name
@@ -3751,7 +3763,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                 attempt_deployment = read(saved_deployment) if saved_request and saved_deployment.is_file() else deployment
                 request = saved_request or prepare(repo, folder, mode, module_time_limit_s,
                     selected=selected, gate_job=attempt.gate_job, source=gate_source.deployment_source(attempt_deployment),
-                    type_dirs=type_dirs, evidence_passes=evidence_passes)
+                    type_dirs=type_dirs, allow_reuse=allow_reuse, evidence_passes=evidence_passes)
                 if not saved_request:
                     keep_lost_passes(request, lost_boxes)
                 if request['tree'] != identity['tree'] or request['head'] != identity['commit']:

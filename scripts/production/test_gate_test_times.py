@@ -388,10 +388,11 @@ store._write_all = arm_after_append
         full = self.only_record()
         self.assertEqual((full["selection"], full["source"], full["status"]), ("full", "checkpoint", 0))
         self.assertEqual(full["sha"], self.git(self.checkout, "rev-parse", "HEAD"))
+        self.record_recent_evidence()
         self.clear_gate_events()
         second = self.run_gate("--tests-only")
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
-        records = self.gate_run_records()
+        records = [record for record in self.gate_run_records() if record.get("step") == gate.SuiteMode.GATE.value]
         self.assertEqual(len(records), 2)
         reused = records[1]
         self.assertEqual((reused["selection"], reused["reason"], reused["source"], reused["status"]),

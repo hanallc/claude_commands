@@ -1071,6 +1071,16 @@ def used_reads_due(connection: sqlite3.Connection, day_start: datetime) -> bool:
         (CLOUD_GATE_SOURCE, day_start.astimezone(UTC).isoformat())).fetchone() is None
 
 
+def has_recent_evidence(connection: sqlite3.Connection, cutoff: datetime) -> bool:
+    """Check for a finished evidence run from the allowed start time."""
+    return connection.execute(
+        """SELECT 1 FROM gate_runs
+           WHERE step = 'evidence-run' AND started_at >= ? AND ended_at >= started_at
+             AND aborted = 0 AND status IN (0, 1) AND reason IS NOT 'time limit'
+           LIMIT 1""",
+        (cutoff.astimezone(UTC).isoformat(),)).fetchone() is not None
+
+
 _MODULE_SECONDS_SQL = """SELECT requested.suite || '/' || requested.module, (
     SELECT gate_history_median(wall_s) FROM (
         SELECT m.wall_s FROM gate_modules AS m

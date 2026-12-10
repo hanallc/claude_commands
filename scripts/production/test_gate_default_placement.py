@@ -814,6 +814,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
         for target in ('natedev', 'mac-linux', 'aws'):
             assignment = placed(target)
             with (self.subTest(target=target),
+                  mock.patch.dict(os.environ, {'USER_ZONE': 'UTC'}),
                   mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
                   mock.patch.object(gate, 'checked_git', return_value='fixture-commit'),
                   mock.patch.object(conf, 'read', return_value=mock.Mock(value=mock.Mock(return_value=True))),
@@ -1001,6 +1002,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             for target, tools in (('natedev', False), ('mac-linux', True), ('mac-linux', False), ('aws', False)):
                 assignment = placed(target)
                 with (self.subTest(target=target, tools=tools),
+                      mock.patch.dict(os.environ, {'USER_ZONE': 'UTC', 'BUILDLOG_DIR': str(repo / 'buildlog')}),
                       mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
                       mock.patch.object(gate, 'checked_git', return_value='fixture-commit'),
                       mock.patch.object(conf, 'read', return_value=mock.Mock(value=mock.Mock(return_value=True))),

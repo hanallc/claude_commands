@@ -61,7 +61,7 @@ from scripts.build_queue.placement_test_support import PlacementFixture, assignm
 from scripts.buildlog import aws_report, index, store
 from scripts.build_targets import target_config
 from scripts.production import affected_modules
-from scripts.production import change_review, gate, nightly_run, the_list
+from scripts.production import change_review, duty_alert, gate, nightly_run, staff, the_list
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GatePlacementIncomplete, GateTookNoRun, ModuleDidNotRun
 from scripts.production.gate_test_support import nightly_child_checkout
@@ -8237,7 +8237,7 @@ print('200', end='')
 
     def test_only_a_gate_records_used_reads_and_only_before_the_first_green_one_of_the_day(self) -> None:
         with mock.patch.object(gate, 'used_reads_due', return_value=True), redirect_stdout(StringIO()) as output:
-            due = cloud_gate.prepare_request(self.repo, self.root / 'due', gate.SuiteMode.GATE, 1800)
+            due = cloud_gate.prepare_request(self.repo, self.root / 'due', gate.SuiteMode.GATE, 1800, allow_reuse=False)
             targeted = cloud_gate.prepare_request(self.repo, self.root / 'targeted', gate.SuiteMode.TARGETED, 1800)
         with mock.patch.object(gate, 'used_reads_due', return_value=False):
             done = cloud_gate.prepare_request(self.repo, self.root / 'done', gate.SuiteMode.GATE, 1800)
@@ -8255,6 +8255,17 @@ print('200', end='')
         with (mock.patch.object(gate, "used_reads_due", return_value=False),
               mock.patch.object(gate, "gate_state_dir", return_value=self.root),
               mock.patch.object(gate, "recorded_module_passes", return_value=(proof,)) as previous):
+            with redirect_stdout(StringIO()) as output:
+                blocked = cloud_gate.prepare_request(self.repo, self.root / "blocked", gate.SuiteMode.GATE, 1800)
+            self.assertNotIn("module_passes", blocked)
+            previous.assert_not_called()
+            self.assertRegex(output.getvalue(), r"\Areuse: off \(no evidence run since \d{4}-\d{2}-\d{2}\)\n\Z")
+
+            at = time.time()
+            evidence = gate_box.completion_record(gate.GateRun((gate.GateJobResult(suite, filename, 1, 1, ''),), 1, 0),
+                                                  'fixture-evidence', 'commit', 'tree', 'guest', at - 1, at,
+                                                  gate.SuiteMode.EVIDENCE.value)
+            store.append_line(store.host_file(store.CLOUD_GATE_PLACE, at), evidence)
             request = cloud_gate.prepare_request(self.repo, self.root / "full", gate.SuiteMode.GATE, 1800)
             previous.assert_called_once_with(request["modules"], store.CLOUD_GATE_PLACE, refresh=False)
             self.assertEqual(gate_box.requested_module_passes(request), (proof,))
@@ -8263,6 +8274,9 @@ print('200', end='')
                                                 selected=selected)
             self.assertNotIn("module_passes", subset)
             cloud_gate.save(self.root / "full/request.json", request)
+            with self.assertRaisesRegex(cloud_gate.IncompatibleSavedGateRequest, "recent evidence run"):
+                _ = cloud_gate.read_saved_request(self.repo, self.root / "full/request.json", str(request["head"]),
+                                                  str(request["tree"]), gate.ALL_MODULES, allow_reuse=False)
             _ = (self.root / "full-required").write_text('{"tree": "fixture", "at": "yesterday"}\n')
             required = cloud_gate.prepare_request(self.repo, self.root / "required", gate.SuiteMode.GATE, 1800)
             self.assertNotIn("module_passes", required)
@@ -8275,10 +8289,10 @@ print('200', end='')
             dirty = cloud_gate.prepare_request(self.repo, self.root / "dirty", gate.SuiteMode.GATE, 1800)
             self.assertNotIn("module_passes", dirty)
 
-    def test_evidence_result_invalidates_the_saved_pass_and_alerts_bob(self) -> None:
+    def test_evidence_result_invalidates_the_saved_pass_and_alerts_the_duty_holder(self) -> None:
         self.check_evidence_result()
 
-    def test_evidence_result_alerts_bob_when_the_index_refresh_fails(self) -> None:
+    def test_evidence_result_alerts_the_duty_holder_when_the_index_refresh_fails(self) -> None:
         self.check_evidence_result(index_error=PermissionError('Fixture index permission denied'))
 
     def check_evidence_result(self, *, index_error: OSError | None = None) -> None:
@@ -8322,7 +8336,10 @@ print('200', end='')
         _ = (folder / 'gate.log').write_text('fixture evidence log\n')
         cloud_gate.save(folder / 'outcome.json', {'status': 'complete', 'result': row})
 
-        def check_invalidation(_alert_key: str, _message: str) -> None:
+        target = duty_alert.Recipient(staff.StaffId('fixture-notices'))
+
+        def check_invalidation(_alert_key: str, _message: str, *, recipient: str) -> None:
+            self.assertEqual(recipient, target.address)
             with closing(index.read_only()) as database:
                 self.assertEqual(database.execute('SELECT input_key FROM gate_clean_passes').fetchall(), [])
                 self.assertEqual(database.execute(
@@ -8330,6 +8347,7 @@ print('200', end='')
                 ).fetchall(), [(key,)])
 
         with (mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state')}),
+              mock.patch.object(duty_alert, 'recipient', return_value=target) as duty,
               mock.patch.object(cloud_gate, 'alert_gate_fault',
                                 side_effect=check_invalidation if index_error is None else None) as alert,
               redirect_stderr(StringIO()) as errors):
@@ -8341,10 +8359,12 @@ print('200', end='')
             self.assertIsInstance(outcome, cloud_gate.CloudCompleted, outcome)
             self.assertEqual(cloud_gate.read(folder / 'imported.json')['id'], 'gate-evidence')
             found = active.active()[registry.EVIDENCE_RUN_ALERT]
-            self.assertEqual(found.sent_to, 'bob')
+            self.assertEqual(found.sent_to, target.staff_id)
             self.assertIn(proof.module.name, found.happened)
             self.assertIn(f'id="alert-{registry.EVIDENCE_RUN_ALERT}" data-state="red"', alerts_page.content())
             alert.assert_called_once()
+            self.assertEqual(alert.call_args.kwargs['recipient'], target.address)
+            duty.assert_called_once_with(staff.Duty.AWS_NOTICES)
             self.assertIn(proof.module.name, cast(str, alert.call_args.args[1]))
         _ = index.update()
         with closing(index.read_only()) as database:
@@ -8436,7 +8456,9 @@ print('200', end='')
             if path.name == 'current.json' and row.get('spot_interruptions') == 1:
                 raise SystemExit('fixture restart')
 
+        target = duty_alert.Recipient(staff.StaffId('fixture-notices'))
         with (mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state')}),
+              mock.patch.object(duty_alert, 'recipient', return_value=target),
               mock.patch.object(cloud_gate, 'booking_terminated', return_value=True),
               mock.patch.object(cloud_gate, 'alert_gate_fault') as alert):
             with mock.patch.object(cloud_gate, 'save', side_effect=interrupt_after_save), self.assertRaises(SystemExit):
@@ -8445,7 +8467,7 @@ print('200', end='')
             self.assertEqual(len(folders), 2)
             assert isinstance(outcome, cloud_gate.CloudCompleted), outcome
             self.assertEqual(outcome.run.false_evidence, (original,))
-            self.assertEqual(active.active()[registry.EVIDENCE_RUN_ALERT].sent_to, 'bob')
+            self.assertEqual(active.active()[registry.EVIDENCE_RUN_ALERT].sent_to, target.staff_id)
             alert.assert_called_once()
 
     def test_working_tree_reads_a_same_size_edit_at_the_index_mtime(self) -> None:

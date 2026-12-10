@@ -318,7 +318,7 @@ SECTIONS: tuple[Section, ...] = (
         Alert(65, "Build hold notices", "A hold starts or ends", NONE, "Holder", _fixed("Per hold"), "Hold released",
               "scripts/build_hold/build_hold.py"),
         Alert(EVIDENCE_RUN_ALERT, "Evidence run", "A red module has the same input key as a saved pass",
-              NONE, "bob", _fixed("Once per run"), "Next passing evidence run", "scripts/aws_target/cloud_gate.py",
+              NONE, "aws-notices", _fixed("Once per run"), "Next passing evidence run", "scripts/aws_target/cloud_gate.py",
               switch=Switch.ALWAYS),
     )),
     Section("AWS", (

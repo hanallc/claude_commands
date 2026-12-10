@@ -834,7 +834,20 @@ Types, admission, isolated reruns, and later checks on the merge keep their exis
 
 ### Evidence run
 
-The claude-nightly job starts the evidence run after the daily type check.
+A full gate requires a finished evidence run before it can reuse saved passes.
+The evidence run must start at or after midnight of the previous day in the user zone.
+A finished red evidence run counts. An aborted run or a run that reaches its time limit does not count.
+Without a recent evidence run, the gate prints `reuse: off (no evidence run since <date>)` once and runs the full selection.
+
+The daily used-reads run is the only regular gate that records used reads and module inputs.
+An evidence run or a run that requests recording also records them.
+The AWS controller requests the daily recording until a passing full gate records used reads that day.
+
+Bob's review record point 517 gives the source of pass reuse and the rule to stop at the first confirmed failure.
+Nate approved reuse at 22:48 EST on Dec 6, 2026.
+Nate said “okay” to stop at the first failure at 22:56 EST on Dec 6, 2026.
+
+The nightly Claude job calls the evidence run after the daily type check only after Nate applies the NixOS patch in List 2542.
 
 ```sh
 "$claude/scripts/lib/py" "$claude/scripts/production/gate.py" --evidence --repo "$claude" --production "$production" </dev/null
@@ -849,7 +862,8 @@ The evidence run writes no merge pass or whole-tree pass.
 
 The AWS guest checks saved input keys against the prepared checkout.
 When a module with a matching key stays red, the recorded failure invalidates its saved pass.
-The AWS controller alerts bob and marks the Evidence run row on the Alerts page.
+The AWS controller alerts the staff member who holds the `aws-notices` duty.
+The Alerts page marks the Evidence run row.
 The next passing evidence run clears the alert.
 A confirmed red with a changed key uses the main red notice path.
 
@@ -1358,6 +1372,10 @@ It releases the lock after the local main push and before the Mac pull.
 #### Blocking List items
 
 `file_blocking` files a Bug for an intermittent failure or a red test on main.
+`checkpoint_gate.py` blocks a checkpoint when a module fails and then passes alone.
+The rule also applies in retry mode.
+The Builds go condition at 22:58 EST on Dec 6, 2026 sets this rule.
+Nate's List 2628 rule makes every test failure under load a blocking bug.
 It records the failed test, the group, and the gate log.
 It reuses an open Bug for the same test and cause and adds the new log.
 It assigns the Bug to the unit that last changed the module file when the merge record identifies an active unit.
@@ -1365,7 +1383,7 @@ The merge showrunner owns the Bug when the module has no known owner.
 The title uses `under load` when the test passes its only internal retry and the measured load exceeds the runner's CPU count.
 The `merge blocking` List tag identifies these Bugs.
 
-The merge group rules require a Bug for every intermittent failure, even when the rerun passes and the change can merge.
+The merge group rules require a Bug for every intermittent failure, even when the rerun passes.
 Keep the test in the gate.
 A failure that does not reproduce by itself leaves other merges eligible.
 A test that fails on main holds every pending row in the group.
