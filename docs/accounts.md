@@ -111,8 +111,7 @@ If the move or schedule result is unavailable, select **Save** to check the same
 For a same-family move, the controller verifies the destination account before it publishes the new profile.
 If publication is interrupted, the same request resumes from the verified account.
 A paused member stays paused while the controller publishes the profile and account pin.
-Resume waits for publication to finish before it clears the pause or sends the continuation.
-If publication is interrupted, retry the same move before you resume the member.
+If publication is interrupted, Resume completes the saved publication before it clears the pause or sends the continuation.
 If you restore the original profile, the form restores your account and timing choices.
 Review the test members and select **Save**.
 For a scoped account move, each member keeps its own profile.

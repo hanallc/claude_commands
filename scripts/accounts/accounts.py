@@ -10123,6 +10123,9 @@ def _member_pin_command(arguments: list[str]) -> int:
             pin = moves.member_pin(staff.StaffId(identity), group, test_pin=bool(mode))
             if isinstance(pin, note_file.NumberedAccountLabel):
                 print(pin.label)
+        case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group,
+              "test-role", "paused-profile"] if moves.development_move_member(identity):
+            print(moves.paused_profile_operation(staff.StaffId(identity), group))
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label, *mode] if mode in ([], ["rollback"]):
             action = moves.MemberPinAction.ROLLBACK if mode else moves.MemberPinAction.MOVE
             _ = moves.pin_member(staff.StaffId(identity), group, label, action=action, test_pin=False)

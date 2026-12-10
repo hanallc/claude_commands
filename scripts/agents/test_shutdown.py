@@ -702,6 +702,57 @@ class PauseWorkersTests(StaffTestCase):
 
 
 class ProductionResumeTests(StaffTestCase):
+    def test_resume_publishes_the_staged_profile_before_starting_a_worker(self) -> None:
+        from datetime import datetime, timezone
+
+        from scripts.accounts import accounts, moves, role_map
+        from scripts.accounts.test_moves import ProfileWorkerGroupTests
+        from scripts.agents import member_launch
+        from scripts.agents.test_set_model import set_up_pane_move
+        from scripts.lib import models_registry
+
+        fixture = set_up_pane_move(self, self.root / "move-templates")
+        member = fixture.worker("i1716-fixture-paused-publication", live=False)
+        fixture.dispatch(member, status="completed")
+        registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
+        at = datetime.now(timezone.utc).isoformat()
+        _ = staff.set_hold(member.id, staff.Paused(at, "", "Fixture pause."))
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
+        self.assertTrue(moves.pin_member(member.id, "showrunners", "claude1", test_pin=True))
+        scope = moves.ProfileMoveScope("worker", member.id)
+        target = moves.ProfileMoveTarget("opus", "medium", "claude2")
+        request = "paused-profile-resume-fixture"
+        preview = accounts.preview_move(scope, target, request)
+        self.assertTrue(preview["eligible"], preview)
+        before = registry.read_bytes()
+
+        with patch.object(models_registry, "apply_profile_edit", side_effect=OSError("Fixture interruption.")):
+            with self.assertRaisesRegex(OSError, "Fixture interruption"):
+                _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+        self.assertEqual(registry.read_bytes(), before)
+        self.assertTrue(moves.paused_profile_operation(member.id, "showrunners"))
+
+        def start(_identity: str, **_options: object) -> stop_resume.ClaudeUp:
+            launch = member_launch.configured_launch(member.id)
+            self.assertEqual((launch.account.label, launch.effort), ("claude2", "medium"))
+            self.assertEqual(moves.paused_profile_operation(member.id, "showrunners"), "")
+            return stop_resume.ClaudeUp(member.current_session, "w1:p0", "claude2")
+
+        with (patch.object(stop_resume, "member_machine", return_value=remote.local_machine()),
+              patch.object(shutdown, "unit_machine_is_local", return_value=True),
+              patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+              patch.object(shutdown, "_paused_resume_needs_message", return_value=False),
+              patch.object(stop_resume, "resume", side_effect=start) as resume,
+              patch.object(quota_state, "no_worker_mode", return_value=False),
+              patch.object(shutdown, "_message", return_value={"kind": "accepted"}),
+              patch.object(shutdown_record, "remove_started"), redirect_stdout(io.StringIO()),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["resume", member.name]), 0, errors.getvalue())
+        resume.assert_called_once()
+        current = staff.by_id(member.id)
+        assert current is not None
+        self.assertIsInstance(current.paused, staff.Active)
+
     def test_resume_recovers_a_saved_continuation_before_the_active_path(self) -> None:
         director = local_unit("selected", fixture_member("showrunner", name="production").id)
         pause = staff.Paused("2026-11-24T08:31:00-08:00", "director", "review")

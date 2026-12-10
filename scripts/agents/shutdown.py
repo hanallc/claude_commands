@@ -671,6 +671,31 @@ def _remote_keep_workers_check(identity: str, session: str) -> int:
     return 0
 
 
+def _finish_paused_profile_publication(row: staff.StaffRow) -> None:
+    group = moves.member_group(row)
+    operation = moves.paused_profile_operation(row.id, group)
+    if not operation:
+        return
+    saved = next((receipt for receipt in moves.profile_submissions()
+                  if receipt.operation_id == operation and not receipt.result), None)
+    if saved is None:
+        raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
+    scope, target = saved.request_target()
+    with ExitStack() as environment:
+        if saved.registry:
+            for key, value in (("MODELS_CONFIG_FILE", saved.registry),
+                               (moves.PROFILE_PILOT_REGISTRY_ENV, saved.registry if saved.pilot else "")):
+                previous = os.environ.get(key)
+                if previous is None:
+                    _ = environment.callback(os.environ.pop, key, None)
+                else:
+                    _ = environment.callback(os.environ.__setitem__, key, previous)
+                os.environ[key] = value
+        _ = set_model.apply_move(saved.preview_id, saved.request_id, scope=scope, target=target, pilot=saved.pilot)
+    if moves.paused_profile_operation(row.id, group):
+        raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
+
+
 def _lifecycle(options: CommandLine) -> int:
     from scripts.production import session_staff
 
@@ -688,6 +713,10 @@ def _lifecycle(options: CommandLine) -> int:
         matches = [member for member in record.rows if member.kind == "unit" and member.name == options.session]
         row = (record.by_member_reference(options.session)
                or (matches[0] if len(matches) == 1 else record.by_path(options.session)))
+        if row is None and options.command == "resume":
+            named = [member for member in record.rows if member.name == options.session]
+            if len(named) == 1 and moves.is_test_profile_member(named[0], named[0].kind):
+                row = named[0]
         rows = [row] if row is not None else []
         if not rows:
             if options.command == "resume":
@@ -732,13 +761,9 @@ def _lifecycle(options: CommandLine) -> int:
                 if ((isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending))
                         and moves.is_test_profile_member(row, row.kind)):
                     try:
-                        waiting = moves.paused_profile_publication_pending(row)
+                        _finish_paused_profile_publication(row)
                     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                         print(f"{row.name}: {error}", file=sys.stderr)
-                        code = max(code, 1)
-                        continue
-                    if waiting:
-                        print(f"{row.name}: {moves.PAUSED_PROFILE_PUBLICATION_PENDING}", file=sys.stderr)
                         code = max(code, 1)
                         continue
                 started: stop_resume.ClaudeUp | None = None
