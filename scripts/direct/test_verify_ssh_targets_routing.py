@@ -296,7 +296,7 @@ printf 'free_gib=1000\\nhost=test-mac\\nrc=0\\n'
         result = self.verify("test", "sample", "--target", "mac",
                              extra={"TEST_SSH_MODES": '{"mac":"nextest-setup-failed"}'})
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("test --mac refused: the Mac claim state cannot be read; nothing ran on natedev.", result.stderr)
+        self.assertIn("test on the Mac refused: the Mac claim state cannot be read; nothing ran on natedev.", result.stderr)
         self.assertIn("not running on the mac (state)", result.stdout + result.stderr)
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.admission.history(), [])

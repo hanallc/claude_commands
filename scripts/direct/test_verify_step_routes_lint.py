@@ -64,8 +64,8 @@ lint_config_enabled() {
             result = self.run_verify("lint", "sample", "--no-cache")
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
-        # List 2602: a held natedev is no macOS need, so the judgment takes the configured order.
-        self.assertEqual(refused, [placement.ConfiguredOrder()])
+        # List 2602: a held natedev sends the judgment to the Mac; the queue proves the need from the hold.
+        self.assertEqual(refused, [placement.MacOnlyHost()])
         self.assertNotIn(reason, output)
         local = [event["args"] for event in self.fixture.cargo_events()]
         self.assertTrue(any(args[:1] == ["mend"] and "--fix" in args for args in local), local)

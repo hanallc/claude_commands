@@ -444,7 +444,7 @@ class PinnedLintTests(VerifyStepRoutesFixture):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertTrue(any("mend" in event["args"] and "--fix" in event["args"]
                             for event in self.fixture.cargo_events()))
-        self.assertIn("lint --mac refused", result.stderr)
+        self.assertIn("lint on the Mac refused", result.stderr)
         self.assertNotIn("nothing ran on natedev", result.stderr)
 
     def test_mac_pin_keeps_repairs_on_natedev_and_judges_on_the_mac(self) -> None:

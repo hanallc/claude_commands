@@ -336,8 +336,8 @@ class NamedMachineServiceTests(unittest.TestCase):
 
 
 MAC_FACT_REFUSAL = (REFUSAL_HEAD + "This run asks for macos, and the queue cannot prove it: it is not a Mac job of the "
-                    + "code (the nightly run, the Mac smoke or the Mac folder sweep), and no earlier lint step of this "
-                    + "run failed on the Mac.")
+                    + "code (the nightly run, the Mac smoke or the Mac folder sweep), no earlier lint step of this "
+                    + "run failed on the Mac, and no natedev hold applies to it.")
 LINUX_FACT_REFUSAL = (REFUSAL_HEAD + "This run asks for linux-only, and the queue cannot prove it: no earlier lint step "
                       + "of this run failed on natedev, and no earlier Mac step of this run skipped Linux-only code of "
                       + "this package.")
@@ -390,6 +390,15 @@ class StepFactProofTests(unittest.TestCase):
         self.assertEqual(self.unit_step(self.later_step(first, target_config.MAC_ONLY)), [])
         other = replace(self.later_step(first, target_config.MAC_ONLY), run=wire.RunIdentity(first.owner.pid + 1, "other"))
         self.assertEqual(self.unit_step(other), [MAC_FACT_REFUSAL], "another run has no proof")
+
+    def test_a_natedev_hold_on_the_caller_proves_macos(self) -> None:
+        request = replace(self.lint_request(), route=target_config.MAC_ONLY)
+        holders = self.fixture.root / "holders"
+        holders.mkdir(parents=True, exist_ok=True)
+        _ = (holders / "other").write_text("test hold\n")
+        self.assertEqual(self.unit_step(request), [])
+        (holders / "other").unlink()
+        self.assertEqual(self.unit_step(request), [MAC_FACT_REFUSAL], "the hold ended")
 
     def test_a_lint_step_that_passed_on_the_mac_proves_nothing(self) -> None:
         first = self.lint_request()
@@ -529,6 +538,10 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertEqual(self.allow(words=" "), [wire.Refused(
             "a machine permission needs a staff member, a machine and the reason in words")])
         self.assertEqual(self.allow(minutes=0), [wire.Refused("a machine permission needs an end time in the future")])
+        self.assertEqual(self.allow(machine="natedev", words="Mac reserved for the shots"), [wire.Refused(
+            'a natedev permission needs a test that cannot pass on macOS ("Mac reserved for the shots"). '
+            + "To keep tests off the Mac, use /build:mac block <why>. Tests skip a held Mac. "
+            + "/build:status shows the hold. The hold ends at its expiry")])
         refusal, = self.allow(machine="mars")
         self.assertIsInstance(refusal, wire.Refused)
         self.assertTrue(isinstance(refusal, wire.Refused) and refusal.reason.startswith("no machine is named mars"))

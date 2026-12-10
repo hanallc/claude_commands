@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
+import re
 
 from scripts.agents import detached_run_record, worker_lifecycle
 from scripts.build_queue import admission_wire as wire
@@ -24,6 +25,9 @@ from scripts.message import session_records
 from scripts.production import staff
 from scripts.production.nightly_schedule import NIGHTLY_UNIT
 
+# A natedev permission given as a reservation never ends its purpose; a Mac hold keeps tests off the Mac (user, 2026-10-18).
+RESERVATION_WORDS = re.compile(
+    r"(^|[^a-z])(reserve|reserved|reservation|hold|holds|held|blocked|claim|claims|busy|showrunner|ruling)([^a-z]|$)")
 # Codex names its processes codex and codex-code-mode; a worker runs below them.
 CODEX_PROCESS_PREFIX = "codex"
 # detached_runs sets this in the command environment of each detached run.

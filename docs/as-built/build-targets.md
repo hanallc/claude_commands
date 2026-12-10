@@ -76,6 +76,7 @@ The next request of that holder that the rule lets through takes the permission.
 Later steps of the same run keep the permission until the run ends.
 A permitted request that asks for nothing keeps only the candidates on the permitted machine, pinned to that machine.
 An unused permission ends at its `--until` time.
+A natedev permission whose words name a reservation (reserve, hold, blocked, claim, busy, showrunner, ruling) is refused. To keep tests off the Mac, use `/build:mac block` (user, 2026-10-18).
 A machine reservation of the pinned run that fails after the `--until` time ends the permission. The run's next request gets the one-line refusal, so the run stops, and the producer gets one notice.
 The service log names the producer each time a run takes a permission.
 A direct Codex call gets no permission. A detached Codex run uses the staff row in its run record.
@@ -87,6 +88,8 @@ The configured default needs no proof.
 `mac_queue_run.py` sends each Mac command with `--needs macos`. The queue proves macOS for a Mac command kind (`shot`, `install`, `probe`, `run`) only for a Mac job of the code:
 the nightly service, the installed `mac_queue_run.py` with the installed `mac_run.sh` (the Mac smoke), or the Mac folder sweep command.
 The command kind alone is the caller's claim and proves nothing. A hand Mac command needs a producer or a producer's permission for the Mac.
+A lint step that names `macos` is proved when an earlier lint step of its run failed on the Mac, or when a natedev hold applies to its caller.
+A held natedev sends the lint judgment to the Mac. The Mac fix pass judges the formatted tree on the Mac with the same proof.
 `--gpu-targets` keeps the configured `gpu_test_targets`; a caller cannot name the GPU targets.
 Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.

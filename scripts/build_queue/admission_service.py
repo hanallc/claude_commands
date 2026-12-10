@@ -10046,8 +10046,9 @@ done
                        role: named_machines.NotProducer) -> str:
         """Why the queue cannot prove the step fact from the caller or the earlier steps of this run, or empty when it can (List 2602).
 
-        macos: a Mac command of a Mac job of the code (the nightly service, the Mac smoke, the Mac folder sweep), or an earlier
-        lint step of the run failed on the Mac. The command kind alone is the caller's claim and proves nothing.
+        macos: a Mac command of a Mac job of the code (the nightly service, the Mac smoke, the Mac folder sweep), an earlier
+        lint step of the run failed on the Mac, or a natedev hold applies to the caller, so its lint judgment goes to the Mac.
+        The command kind alone is the caller's claim and proves nothing.
         linux-only: an earlier lint step of the run failed on natedev, or an earlier step ran on a macOS target that skips
         Linux-only code of this package.
         """
@@ -10056,16 +10057,36 @@ done
                  if isinstance(run, wire.RunIdentity) else ())
         if fact == target_config.StepFact.MACOS:
             if ((request.constraints.command_kind in placement.MAC_RUN_KINDS and role.mac_job)
-                    or any(step.step == "lint" and step.macos and step.status != 0 for step in steps)):
+                    or any(step.step == "lint" and step.macos and step.status != 0 for step in steps)
+                    or self._local_hold_applies(request)):
                 return ""
             return ("it is not a Mac job of the code (the nightly run, the Mac smoke or the Mac folder sweep), "
-                    + "and no earlier lint step of this run failed on the Mac")
+                    + "no earlier lint step of this run failed on the Mac, and no natedev hold applies to it")
         if any(step.step == "lint" and step.target == named_machines.local_machine() and step.status != 0 for step in steps):
             return ""
         if any(step.macos and self.linux_only_after_mac(step.target, request.constraints) for step in steps):
             return ""
         return ("no earlier lint step of this run failed on natedev, and no earlier Mac step of this run "
                 + "skipped Linux-only code of this package")
+
+    def _local_hold_applies(self, request: wire.PlacementRequest) -> bool:
+        """Check whether a natedev hold in force applies to the local caller, as its lint hold wait read it (List 2602)."""
+        if request.owner.host != self.host:
+            return False
+        from scripts.build_hold import build_hold
+        from scripts.build_targets import build_targets
+
+        session = request.identity.session_id
+        try:
+            directory = build_hold.holder_directory()
+            holds = build_hold.home_holds(directory)
+            own_key = build_targets.own_hold_key(OwningSession(session) if session else NoOwningSession(), directory)
+        except OSError:
+            return False
+        if not holds.in_force:
+            return False
+        lineage = build_targets.read_caller_lineage(self.proc.path, request.owner.pid, request.owner.start_time)
+        return isinstance(build_targets.blocking_hold(holds, own_key, lineage), build_hold.Holder)
 
     def _record_step(self, assignment: placement.PlacementAssignment, status: int) -> None:
         """Keep the completed step of a run, so a later step of the run can prove a step fact (List 2602)."""
@@ -10170,6 +10191,10 @@ done
             return wire.Refused(f"the build targets cannot be read, so no permission was given: {error}")
         if machine not in machines:
             return wire.Refused(f"no machine is named {machine}; the machines are {', '.join(machines)}")
+        if machine == named_machines.local_machine() and named_machines.RESERVATION_WORDS.search(words.lower()):
+            return wire.Refused(f"a {machine} permission needs a test that cannot pass on macOS (\"{words}\"). "
+                                + "To keep tests off the Mac, use /build:mac block <why>. Tests skip a held Mac. "
+                                + "/build:status shows the hold. The hold ends at its expiry")
         try:
             row = self.member_row(request.member)
         except staff.StaffUnreadable as error:

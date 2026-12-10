@@ -564,7 +564,7 @@ def fixed_remote_candidates(
             if isinstance(rule, NatedevOnly):
                 policy = placement.FixedExclusion(rule.reason)
             elif not isinstance(selection, Pinned) or selection.target != target.name:
-                policy = placement.FixedExclusion('This target requires --target hana-gpu')
+                policy = placement.FixedExclusion("This target requires a producer's hana-gpu permission")
             else:
                 # The adapter loads the Hana box module, so only a Hana target imports it.
                 from scripts.aws_target import hana_placement_adapter
@@ -1127,7 +1127,7 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
         if isinstance(routing, LocalRequired):
             return ExcludedTarget(target, routing.reason)
         if not isinstance(selection, Pinned) or selection.target != target.name:
-            return ExcludedTarget(target, 'This target requires --target hana-gpu')
+            return ExcludedTarget(target, "This target requires a producer's hana-gpu permission")
         identity = eligibility.repository_identity(repo_root)
         # The adapter loads the Hana box module, so only a Hana target imports it.
         from scripts.aws_target import hana_placement_adapter

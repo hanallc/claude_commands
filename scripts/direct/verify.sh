@@ -3912,9 +3912,9 @@ mac_only_refuse() {
     esac
     export BUILDLOG_TARGET=""
     if [[ "$CMD" == lint ]]; then
-        printf 'verify.sh: %s --mac refused: %s.\n' "$CMD" "$text" >&2
+        printf 'verify.sh: %s on the Mac refused: %s.\n' "$CMD" "$text" >&2
     else
-        printf 'verify.sh: %s --mac refused: %s; nothing ran on natedev.\n' "$CMD" "$text" >&2
+        printf 'verify.sh: %s on the Mac refused: %s; nothing ran on natedev.\n' "$CMD" "$text" >&2
     fi
     note_event failed "$SECONDS" 0 "" 0 2
     exit 2
@@ -5962,9 +5962,10 @@ run_lint_judgment() {
 
 judge_formatted_mac_fix() {
     # The fix pass judged the Mac copy before natedev formatted the returned files.
-    local PINNED_TARGET=$1 LINT_MAC_FIX=0
+    # The failed Mac lint step of this run proves the macOS need to the queue.
+    local STEP_FORCE_MAC=1 LINT_MAC_FIX=0
     lint_compile_judgment || return $?
-    PINNED_TARGET="" run_natedev_followup lint_compile_judgment
+    STEP_FORCE_MAC=0 run_natedev_followup lint_compile_judgment
 }
 
 lint_compile_judgment() {
@@ -5978,7 +5979,7 @@ lint_compile_judgment() {
 # The Mac runs mend --fix and then clippy on its copy in one run. offload.py
 # returns fixes only if the worktree still matches the copied tree.
 run_mac_lint_fix() {
-    local STEP_FORCE_MAC=1 LINT_MAC_FIX=1 fix_status=0 fix_target
+    local STEP_FORCE_MAC=1 LINT_MAC_FIX=1 fix_status=0
     local followup=0 source
     MAC_FIX_RESULT=""
     echo 'verify.sh: mend found findings on the Mac; running the fix pass there.'
@@ -5995,7 +5996,6 @@ run_mac_lint_fix() {
         echo 'verify.sh: the Mac fix pass did not finish; natedev repairs the tree.'
         return 1
     fi
-    fix_target=$BUILDLOG_TARGET
     if needs_natedev_followup; then followup=1; fi
     # Format the returned files with natedev's rustfmt, then judge this tree.
     lint_copy_begin
@@ -6003,7 +6003,7 @@ run_mac_lint_fix() {
     lint_copy_return || exit 1
     if (( followup )); then
         source=$(current_coverage_source) || coverage_source_unavailable
-        judge_coverage_tree "$source" judge_formatted_mac_fix "$fix_target" || exit "$?"
+        judge_coverage_tree "$source" judge_formatted_mac_fix || exit "$?"
     fi
     if [[ -n "${RUN_LOG}" ]]; then
         set_verdict_keys
@@ -6011,8 +6011,9 @@ run_mac_lint_fix() {
     echo 'verify.sh: the Mac fix pass passed; the worktree has its files.'
 }
 
-# List 2602: a held natedev is no macOS need, so the judgment names no fact; the queue picks a free target.
+# A held natedev sends the judgment to the Mac; the queue proves the macOS need from the hold (List 2602).
 run_lint_held_sequence() {
+    local STEP_FORCE_MAC=${1:-0}
     LINT_HELD_CLIPPY_FAILED=0
     # Format locally; the Mac judges the resulting tree without fixes.
     lint_copy_begin
@@ -6125,7 +6126,9 @@ run_lint_sequence() {
             if (( mend_status == LINT_LEFT_QUEUE_STATUS )); then
                 # mend left the queue before it ran, so the copy has no fix yet.
                 lint_copy_drop
-                run_lint_held_sequence
+                local force_mac=1
+                if [[ "$LINT_MEMORY_JUDGMENT" == 1 ]]; then force_mac=0; fi
+                run_lint_held_sequence "$force_mac"
                 if (( lint_status == 0 )); then
                     rm -f "$MEND_LOG"
                     exit 0

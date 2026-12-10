@@ -295,7 +295,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         controls.set_host("mac", placement.AllowedHost())
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 2, output + errors)
-        self.assertIn("verify.sh: test --mac refused: the Mac is blocked (/build:status names the holder and when it lifts); nothing ran on natedev.\n", errors)
+        self.assertIn("verify.sh: test on the Mac refused: the Mac is blocked (/build:status names the holder and when it lifts); nothing ran on natedev.\n", errors)
         self.assertEqual(len(self.runner_events()), 2)
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.last_call()["mac_reason"], "blocked")
@@ -445,7 +445,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         texts = self.refusal_texts(list(reasons))
         for reason, text in reasons.items():
             with self.subTest(reason=reason):
-                self.assertEqual(texts[reason], f"verify.sh: test --mac refused: {text}; nothing ran on natedev.\n")
+                self.assertEqual(texts[reason], f"verify.sh: test on the Mac refused: {text}; nothing ran on natedev.\n")
         for reason in ("off", "blocked", "lost", "runner"):
             text = reasons[reason]
             with self.subTest(reason=reason, run="full"):
@@ -454,7 +454,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
                 result = self.mac_result(extra={
                     "TEST_RUNNER_MAC": mode, "TEST_RUNNER_REASON": reason, "TEST_RUNNER_STATUS": "75"})
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn(f"verify.sh: test --mac refused: {text}; nothing ran on natedev.\n", result.stderr)
+                self.assertIn(f"verify.sh: test on the Mac refused: {text}; nothing ran on natedev.\n", result.stderr)
                 self.assertEqual(len(self.runner_events()), 1)
                 self.assertEqual(self.local_runs(), [])
                 self.assertEqual(self.routing_record()["target"], "")
@@ -483,7 +483,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
             (self.runner_state / "continue-sleep").touch()
             result = self.finish_verify(process)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertNotIn("verify.sh: test --mac refused:", result.stderr)
+            self.assertNotIn("verify.sh: test on the Mac refused:", result.stderr)
             events = self.runner_events()
             self.assertEqual(len(events), 2)
             files = {event["args"][event["args"].index("--assignment-file") + 1] for event in events}
