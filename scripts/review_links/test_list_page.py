@@ -352,12 +352,13 @@ class ListPageTests(ListPageFixture):
             OWNER.id, OWNER.id, "Check this proposal", review_items.ReviewState.OPEN,
             review_items.ReviewTimes(NOW, NOW), (), (), source)
         for state in review_items.ReviewState:
-            with self.subTest(state=state):
-                review = replace(ready, state=state)
+            for kind in (review_items.ReviewType.PROPOSAL, review_items.ReviewType.EFFICIENCY):
+                review = replace(ready, state=state, type=kind)
                 link = ElementTree.fromstring(list_page.review_card(review.key, {review.key: review}))
                 place = urlsplit(link.attrib["href"])
-                self.assertEqual(place.path, "/console/studio/card")
-                self.assertEqual(parse_qs(place.query), {"body": [review.key]})
+                self.assertEqual(place.path, list_page.STUDIO_CARD_PATH)
+                self.assertEqual(parse_qs(place.query), {"body": [review.key],
+                                                        "list-copy": [review_page.list_review_copy(review)]})
                 self.assertFalse(place.fragment)
                 self.assertNotIn("target", link.attrib)
                 self.assertEqual(link.attrib["aria-haspopup"], "dialog")
@@ -378,6 +379,21 @@ class ListPageTests(ListPageFixture):
                 summary = list_page.review_summary(item, reviews, NOW)
                 self.assertIn(list_page.REVIEW_UNAVAILABLE, summary)
                 self.assertNotIn("Reviews done", summary)
+
+    def test_linked_change_card_uses_the_last_row_for_its_key(self) -> None:
+        item, _, status = self.linked_change_records()
+        key = 'sdlc/C1'
+        current = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
+        source = current.source
+        assert isinstance(source, review_items.ChangeSource)
+        old_check = 'Check the earlier version.'
+        earlier = replace(current, source=replace(source, row={**source.row, 'How to check': old_check}))
+        _ = change_page.console_folder(status.root)
+        with patch.object(review_items, 'change_items', return_value=[earlier, current]) as read:
+            body = list_page.linked_change_card(status.root, f'{MORTY.id}/{item.id}', key)
+        read.assert_called_once()
+        self.assertIn(source.row['How to check'], body)
+        self.assertNotIn(old_check, body)
 
     def test_list_ids_use_the_shared_no_wrap_cell(self) -> None:
         _ = self.add("Readable item number")
@@ -2372,6 +2388,53 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  check(!opened().querySelector('.list-top-mark') && !row(2).querySelector('.list-top-mark'),
   'Clear removes both priority flags.');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_card_host_opens_the_studio_item_overlay_on_another_page(self) -> None:
+        """dwight 12-10 (List 2626): another page shows a List item in the Studio's own overlay, and Esc closes one level."""
+        item = self.add("Show the item from the Builds page", number=2626)
+        style, script = (re.search(f"<{tag}>(.*?)</{tag}>", page_frame.STUDIO_CARD_HOST, re.S) for tag in ("style", "script"))
+        assert style is not None and script is not None
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.chrome().navigate(origin + "/studio-card-host")
+            self.studio_review_check(r"""
+ document.head.insertAdjacentHTML('beforeend','<style>'+__STYLE__+'</style>');
+ document.body.innerHTML='<button id="opener">Open</button>';
+ (0,eval)(__SCRIPT__);
+ let parentEscapes=0;
+ document.addEventListener('keydown',event=>{if(event.key==='Escape') parentEscapes++;});
+ const wait=async(predicate,message)=>{
+  for(const end=performance.now()+10000;!predicate();await new Promise(resolve=>setTimeout(resolve,10)))
+   if(performance.now()>end) throw new Error(message);
+ };
+ const opener=document.querySelector('#opener');
+ opener.focus();
+ studioCard.open(__KEY__,opener);
+ const frame=document.querySelector('iframe[data-studio-card-host]');
+ const studio=()=>frame.contentDocument;
+ const overlay=()=>studio()?.querySelector('[data-list-linked-overlay]');
+ await wait(()=>frame.hasAttribute('data-open') && overlay()?.querySelector('[data-list-item-content]'),
+  'The item does not open in the Studio overlay.');
+ check(studio().documentElement.hasAttribute('data-list-card-only'),'The frame shows the Studio in item-only mode.');
+ check(studio().querySelector('[data-list-review-dialog]').open,'The Studio item overlay is open.');
+ check(overlay().querySelector('[data-list-item]').dataset.number==='2626','The overlay shows the asked item.');
+ check(overlay().querySelector('[data-title-editor]'),'The item is editable as in the Studio overlay.');
+ check(getComputedStyle(studio().querySelector('[data-list]')).display==='none','The Studio table takes no layout.');
+ check(frame.contentWindow.getComputedStyle(studio().body).visibility==='hidden','The Studio page stays hidden.');
+ (studio().activeElement || studio().body).dispatchEvent(
+  new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ await wait(()=>!frame.hasAttribute('data-open'),'Escape does not close the item.');
+ check(document.activeElement===opener,'Focus goes back to the opener.');
+ check(parentEscapes===0,'Escape closes only the item and does not reach the page.');
+ studioCard.open(__KEY__,opener);
+ await wait(()=>frame.hasAttribute('data-open') && overlay()?.querySelector('[data-list-item-content]'),
+  'The prepared frame does not open the item again.');
+ check(document.querySelectorAll('iframe[data-studio-card-host]').length===1,'A second open keeps one frame.');
+ studioCard.release();
+ check(!document.querySelector('iframe[data-studio-card-host]'),'Release removes the frame.');
+""".replace("__STYLE__", json.dumps(style.group(1))).replace("__SCRIPT__", json.dumps(script.group(1)))
+                .replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_overlay_close_handles_missing_item_and_returns_focus(self) -> None:
@@ -7167,7 +7230,9 @@ window.fetch=()=>new Promise(resolve=>{
             self.studio_review_check(r"""
  const link=()=>row(1)?.querySelector('[data-list-review-summary] a[data-list-review-card]');
  await until(link);
+ const copy=new URL(link().href).searchParams.get('list-copy');
  const doc=await open(link());
+ check(copy && new URL(doc.URL).searchParams.get('list-copy')===copy,'The dialog requests the copy from the link.');
  check(!!doc.querySelector('[data-review-form] button[value="read"]'),'The linked answer starts unread.');
 """)
             _ = investigation.mark_read(review.owner, review.id)
@@ -7186,6 +7251,63 @@ window.fetch=()=>new Promise(resolve=>{
   observer.observe(doc.body,{subtree:true,childList:true,attributes:true});check();
  });
  check(dialog.open,'The linked card stays open after its update.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_keeps_the_copy_on_a_pasted_review_link(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        item = self.add("Open the pasted Review link", number=1)
+        key = review_items.investigation_record_key(review)
+        _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+        with self.studio_review_server() as origin:
+            snapshot = review_page.build_snapshot(self.root / "reviews")
+            copy = review_page.list_review_copy(snapshot.list_detail_records[key])
+            url = origin + review_page.card_url(key, list_copy=copy)
+            _ = the_list.update(MORTY.id, item.id, {"latest_status": f"Read {url}"}, source="morty")
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ await until(()=>row(1));
+ const details=await openRow(row(1));
+ const link=details.querySelector('.list-field-latest_status a.item-url');
+ check(link && !link.hasAttribute('data-list-review-card'),'The link comes from pasted text.');
+ const place=new URL(link.href).searchParams.get('at.studio');
+ const copy=new URL(place,link.href).searchParams.get('list-copy');
+ const doc=await open(link);
+ check(copy===EXPECTED_COPY && new URL(doc.URL).searchParams.get('list-copy')===copy,'The pasted link keeps its copy.');
+""".replace('EXPECTED_COPY', json.dumps(copy)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_resolves_a_pasted_review_key_for_its_list_item(self) -> None:
+        folder = record_store.default_question_folder(MORTY.id)
+        question = update_registration.OutstandingItem(
+            since="2026-11-12T12:00", text="Current question copy", question="Which copy is open?", asked_by=DWIGHT.id)
+        current = update_registration.QuestionRecord(folder / f"question-{DWIGHT.id}-copy.md",
+                                                     MORTY.id, DWIGHT.id, question, "open")
+        folder.mkdir(parents=True, exist_ok=True)
+        update_registration.write_question_record(current)
+        archive = folder / "archive" / current.path.name
+        archive.parent.mkdir()
+        update_registration.write_question_record(replace(
+            current, path=archive, status="closed",
+            item={**question, "since": "2026-11-13T12:00", "text": "Archived question copy"}))
+        key = review_items.question_record_key(current)
+        item = self.add("Open an older Review link", number=1)
+        _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+        with self.studio_review_server() as origin:
+            snapshot = review_page.build_snapshot(self.root / "reviews")
+            self.assertEqual(review_items.source_path(snapshot.records[key]), current.path)
+            self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), current.path)
+            url = origin + review_page.PAGE_PATH + "?" + urlencode({"jump": key})
+            _ = the_list.update(MORTY.id, item.id, {"latest_status": f"Read {url}"}, source="morty")
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ await until(()=>row(1));
+ const details=await openRow(row(1));
+ const link=details.querySelector('.list-field-latest_status a.item-url');
+ check(link && !new URL(link.href).searchParams.has('list-copy'),'The pasted URL has no copy selector.');
+ const doc=await open(link);
+ check(doc.body.textContent.includes('Current question copy'),'The pasted key opens the List copy.');
+ check(doc.querySelector('[data-review-form]'),'The open copy has Review actions.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -7958,6 +8080,41 @@ window.fetch=()=>new Promise(resolve=>{
                 if shows_status:
                     self.assertIn(f"<p>{status}</p>", left)
 
+    def test_report_only_review_changes_the_studio_row_version(self) -> None:
+        root = self.root / "reviews"
+        request = new_item_dialog.NewItemRequest(
+            f"r1-{uuid4().hex}-bug-{MORTY.id}", new_item_dialog.SubmissionKind.BUG, MORTY.id,
+            "The menu hides choices.", new_item_dialog.NoEvidence())
+        saved = review_submissions.submit(request)
+        native = saved.record
+        assert isinstance(native, investigation.Investigation)
+        key = review_items.investigation_record_key(native)
+        report = the_list.ListReport(the_list.ReportKind.BUG, key, request.words, native.submission_scope)
+        destination = the_list.file_report(MORTY.id, report, native.title, owner=OWNER.id, producer=DWIGHT.id,
+                                           unit="", source="nate")
+        entry = list_page.ListRecord(MORTY.id, the_list.load(MORTY.id, f"L{destination.number}"))
+        self.assertNotIn(key, entry.item.reviews)
+        snapshot = review_page.build_snapshot(root)
+        scope = review_page.ListReportReview(key, native.submission_scope)
+        review = snapshot.list_detail_records[scope]
+        source = review.source
+        assert isinstance(source, review_items.InvestigationSource)
+        submission = source.record.submission
+        assert isinstance(submission, new_item_dialog.ReviewSubmission)
+        answer = replace(source.record, answer="The menu has a new answer.")
+        image = new_item_dialog.ImageReference("a123456789ab", "changed.png")
+        attachment = replace(answer, submission=replace(submission, images=(image,)))
+        versions: list[bytes] = []
+        for record in (source.record, answer, attachment):
+            reviews = {scope: replace(review, source=replace(source, record=record))}
+            published = replace(snapshot, list_detail_records=reviews)
+            body = list_page.render(root, defer_counts=True, review_records=published.records)
+            row = body.split(f'data-key="{entry.key}"'.encode(), 1)[1].split(b">", 1)[0]
+            self.assertNotIn(b'data-list-review-keys', row)
+            version = row.split(b'data-list-card-version="', 1)[1].split(b'"', 1)[0]
+            versions.append(version)
+        self.assertEqual(len(set(versions)), 3)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_report_shows_the_screenshot_without_page_details_or_data(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
@@ -8641,6 +8798,12 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             ((change("C10"), change("C11", waiting), change("C12", done)), "1 change for you"),
         )
         reviews.append(answer)
+        by_key = {review.key: review for review in reviews}
+
+        def card_url(key: str) -> str:
+            query = urlencode({"body": key, "list-copy": review_page.list_review_copy(by_key[key])})
+            return "/console/studio/card?" + query
+
         items: list[the_list.ListItem] = []
         for index, (identities, _) in enumerate(cases):
             item = self.add(f"Review group {index}")
@@ -8670,20 +8833,20 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
                 if len(found) != 1:
                     self.assertNotIn('<a ', state)
                 else:
-                    href = html.escape("/console/studio/card?" + urlencode({"body": found[0]}), quote=True)
+                    href = html.escape(card_url(found[0]), quote=True)
                     self.assertIn(f'href="{href}" data-list-review-card="" aria-haspopup="dialog">{expected}</a>', state)
                 detail = row.split('<div class="list-panel list-panel-column"><div>', 1)[1]
                 self.assertLess(detail.index(expected), detail.index('<form method="post" data-feedback-form'))
                 positions: list[int] = []
                 for identity in identities:
                     matching = [review for review in reviews if review.key == identity]
-                    href = html.escape("/console/studio/card?" + urlencode({"body": identity}), quote=True)
-                    anchor = f'<a href="{href}" data-list-review-card="" aria-haspopup="dialog">'
                     if matching:
+                        href = html.escape(card_url(identity), quote=True)
+                        anchor = f'<a href="{href}" data-list-review-card="" aria-haspopup="dialog">'
                         card = f'{anchor}{html.escape(matching[0].id)}</a>'
                     else:
                         card = html.escape(identity)
-                        self.assertNotIn(f'{anchor}{card}</a>', detail)
+                        self.assertNotIn(f'>{card}</a>', detail)
                     self.assertIn(card, detail)
                     positions.append(detail.index(card))
                 self.assertEqual(positions, sorted(positions))
@@ -8757,7 +8920,8 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
                 read.assert_called_once()
                 row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('</tbody>', 1)[0]
                 self.assertIn(expected, row)
-                card = "/console/studio/card?" + urlencode({"body": review.key})
+                query = urlencode({"body": review.key, "list-copy": review_page.list_review_copy(review)})
+                card = "/console/studio/card?" + query
                 if review.type in review_page.TYPES:
                     self.assertIn(f'<a href="{html.escape(card, quote=True)}" data-list-review-card="" '
                                   + f'aria-haspopup="dialog">{review.id}</a>', row)
