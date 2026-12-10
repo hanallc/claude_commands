@@ -279,18 +279,22 @@ def publish_render(target: Path, key: str, fields: dict[str, str], sources: Rend
             _ = temporary.replace(target)
 
 
+def render_cache_file(session_id: str) -> Path | None:
+    """Give the cache file for a session ID that fits a file name."""
+    safe_session = len(session_id) <= 128 and all(
+        value.isascii() and (value.isalnum() or value in "-_") for value in session_id)
+    # Save renders below counts to preserve the watched state directory's modification time.
+    return state_directory() / "counts" / "statusline-render-v2" / f"s-{session_id}" if safe_session else None
+
+
 def render_status(*, remote: bool) -> None:
     payload = cast(dict[str, object], json.load(sys.stdin))
     file = Path(os.environ["STAFF_FILE"])
     session_id = str(payload.get("session_id", ""))
     key = os.environ.get("STATUSLINE_RENDER_KEY", "")
-    safe_session = len(session_id) <= 128 and all(
-        value.isascii() and (value.isalnum() or value in "-_") for value in session_id)
     sources = RenderSources()
-    cacheable = bool(key and safe_session and not remote)
-    # Save renders below counts to preserve the watched state directory's modification time.
-    target = state_directory() / "counts" / "statusline-render-v2" / f"s-{session_id}"
-    if cacheable:
+    target = render_cache_file(session_id) if key and not remote else None
+    if target is not None:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             watch_implementation(sources)
@@ -316,13 +320,13 @@ def render_status(*, remote: bool) -> None:
             )
         except OSError:
             pass
-    if cacheable:
+    if target is not None:
         from scripts.lib import conf
 
         sources.watch(conf.path("user_zone"))
     fields = dict(assignment=label, role=role, branch=branch.value,
                   adhoc=adhoc.value, for_you=actions.value.other_count, rebuild=actions.value.waiting_rebuilds)
-    if cacheable:
+    if target is not None:
         for read in (members, branch, adhoc, actions):
             sources.merge(read.sources)
         with suppress(OSError, ValueError, OverflowError):

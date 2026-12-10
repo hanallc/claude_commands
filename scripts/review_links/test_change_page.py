@@ -1,7 +1,7 @@
 """Test page publication, HTTP forms, verdict calls and checkpoint routing."""
 from __future__ import annotations
 
-from scripts.console_text.test_support import accepting_console_text, rewriting_reader
+from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, rewriting_reader, using_console_reviewer
 from scripts.console_text import check as console_text
 from scripts.notify import review
 from scripts.production.change_review_test_support import fixture_image, fixture_row_image, pictured_changes, registered_fixture_image
@@ -1702,6 +1702,24 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(status.slots(page, row).question,
                          change_page.AnsweredQuestion("Q1", "Which layout?", answer))
 
+    def test_change_answer_saves_a_checked_rewrite_with_crlf_and_outer_whitespace(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        question = status.ask(self.page, "C1", "Which check passed?")
+        assert isinstance(question, change_page.QuestionDelivery)
+        body = "The report is ready.\nThe layout check passed."
+        rewrite = "\r\n" + body.replace("\n", "\r\n") + "\r\n "
+        runner = ConsoleEditingReviewer((
+            {"title": "", "text": rewrite},
+            {"verdict": "send", "title": "", "action": None, "body": rewrite, "questions": [],
+             "failed_rules": [], "preserves_original": True},
+        ))
+        with using_console_reviewer(runner, self.temporary):
+            self.assertTrue(status.answer_question(self.page, "C1", question.question_id, "Read /tmp/report.txt."))
+            self.assertFalse(status.answer_question(self.page, "C1", question.question_id, f"  {body}\n"))
+        self.assertEqual(len(runner.prompts), 2)
+        self.assertEqual(status.slots(self.page, "C1").question,
+                         change_page.AnsweredQuestion(question.question_id, question.text, body))
+
     def test_answer_question_keeps_internal_line_breaks_and_an_identical_rerun_changes_nothing(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         question = status.ask(self.page, 'C1', 'Which steps?')
@@ -1871,6 +1889,7 @@ class ChangePageTests(unittest.TestCase):
             self.unit = staff.StaffRow(unit_id, "unit", "builder-unit", staff.ReportsTo(runner_id),
                                        worktree=worktree, current_session=unit_id, unit_type=staff.UnitDetails("direct"))
             _ = staff.record_path().write_text(staff.StaffSnapshot((runner, self.unit)).encode())
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, runner.id)
         self.showrunner_id = runner.id
         if list_keeper:
             keeper = fixture_member("producer", name="morty")
@@ -2379,7 +2398,7 @@ class ChangePageTests(unittest.TestCase):
 
     def test_submission_message_recovery_reuses_the_claim_and_receipt(self) -> None:
         recipient = fixture_member('producer', name='producer')
-        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=page-owner\n")
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
         runner = showrunners.owner_for("page-owner")
         kind = new_item_dialog.SubmissionKind.BUG
         request = new_item_dialog.NewItemRequest(f'r1-{uuid4().hex}-{kind}-{recipient.id}', kind,
@@ -2485,7 +2504,7 @@ class ChangePageTests(unittest.TestCase):
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         for header in (send_result.OutcomeHeader("kept", "page-owner is in a review; held in held.md", ""),
-                       send_result.OutcomeHeader("skipped", "key 'review:fixture' is already held for page-owner", "")):
+                       send_result.OutcomeHeader("skipped", "The batch already has the words.", "", send_result.HandoffWait.BATCH)):
             with self.subTest(outcome=header.outcome):
                 kept = send_result.ConfirmedSendOutcome(header)
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
@@ -2760,7 +2779,7 @@ class ChangePageTests(unittest.TestCase):
             "| C1 | First orphan | | Read the first change |",
             "| C2 | Second orphan | | Read the second change |", "")))
         settings = Path(os.environ["CONF_DIR"]) / "review_links.conf"
-        _ = write_config_fixture(settings, "unrouted_alert_recipient=page-owner\n")
+        _ = write_config_fixture(settings, "unrouted_alert_recipient=unrouted-alerts\n")
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         browser = change_page.ReviewBrowser("orphan-token")
@@ -3451,7 +3470,7 @@ class ChangePageTests(unittest.TestCase):
     def test_failed_question_answer_alerts_the_tab_showrunner(self) -> None:
         producer = fixture_member("producer", name="bob")
         showrunner = showrunners.owner_for("page-owner")
-        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=page-owner\n")
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
         showrunner_key = self.file_user_question(asker=producer)
         path = record_store.default_question_folder(producer.id) / "question-from-bob.md"
         path.parent.mkdir(parents=True)
@@ -3573,6 +3592,38 @@ class ChangePageTests(unittest.TestCase):
         command = cast(list[str], run.call_args.args[0])
         self.assertEqual(command[command.index("--key") + 1], alert["key"])
 
+    def test_pending_review_alert_uses_the_current_duty_holder_on_retry(self) -> None:
+        producer = fixture_member("producer", name="offline-producer")
+        successor = fixture_member("producer", name="alert-producer")
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.MessageDelivery(self.page, "C1", (producer.id,), "Saved words.", "review-attempt")
+        path = status.closeout_path(self.page, delivery.row)
+        failures = [change_page.DeliveryFailure(producer.id, "Offline")]
+        targets = change_page.review_alert_showrunners(producer.id)
+        alerts = change_page.pending_delivery_alerts(delivery, failures, 3, targets)
+        with status.locked():
+            status.record_result_locked(delivery, change_page.NO_FAILED_DELIVERY, alerts)
+            status.record_result_locked(delivery, change_page.NO_FAILED_DELIVERY, alerts)
+        alert, = status.closeout_fields(self.page, delivery.row).get("pending_alerts", [])
+        assert "duty" in alert
+        self.assertEqual(alert["duty"], "unrouted-alerts")
+        self.assertNotIn("recipient", alert)
+        self.assertNotIn(self.showrunner_id, path.read_text())
+        with patch.object(change_page, "send_to_staff", side_effect=[
+            change_page.DeliveryUnconfirmed(), change_page.DeliveryConfirmed(),
+        ]) as send:
+            status.send_pending_alerts(path)
+            self.assertTrue(status.has_deferred_alerts())
+            _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, successor.id)
+            status.recover_deferred_alerts()
+        first, second = send.call_args_list
+        self.assertEqual((first.args[0], second.args[0]), (self.showrunner_id, successor.id))
+        self.assertEqual(first.args[1:], second.args[1:])
+        self.assertEqual(first.kwargs, second.kwargs)
+        self.assertEqual(second.kwargs["key"], alert.get("key"))
+        self.assertEqual(status.closeout_fields(self.page, delivery.row).get("pending_alerts"), [])
+
     def test_alert_transport_releases_the_delivery_lock_and_preserves_later_writes(self) -> None:
         showrunner = showrunners.owner_for("page-owner")
         status = change_page.DeliveryStatus(self.root)
@@ -3601,7 +3652,7 @@ class ChangePageTests(unittest.TestCase):
     def test_studio_alert_uses_a_separate_fallback_when_the_showrunner_is_the_owner(self) -> None:
         failed = fixture_member("showrunner", name="offline-owner")
         fallback = showrunners.owner_for("page-owner")
-        _ = write_config_fixture(conf.path("review_links"), f"unrouted_alert_recipient={fallback.name}\n")
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.MessageDelivery(self.page, "C1", (failed.id,), "Use the tool clock.", "studio-attempt")
         with patch.object(change_page, "send_to_staff", return_value=None) as send:
@@ -3611,11 +3662,30 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(send.call_args.args[:2], (fallback.id, change_page.SENDER))
         self.assertIn(delivery.message, cast(str, send.call_args.args[2]))
 
+    def test_studio_alert_uses_the_console_owner_when_its_words_to_the_owner_failed(self) -> None:
+        owner = showrunners.owner_for("page-owner")
+        record = staff.snapshot()
+        without_holder = replace(record, rows=tuple(
+            replace(row, duties=()) if row.id == owner.id else row for row in record.rows))
+        _ = write_config_fixture(conf.path("console"), f"owner.default={owner.id}\n")
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.MessageDelivery(self.page, "C1", (owner.id,), "Saved words.", "studio-attempt")
+        with (staff.supplied_snapshot(without_holder),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send):
+            reached = status.alert_studio_failure(delivery, [change_page.DeliveryFailure(owner.id, "Offline")], 3)
+        self.assertEqual(reached, (owner.id,))
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[:2], (owner.id, change_page.SENDER))
+        self.assertTrue(cast(str, send.call_args.args[2]).startswith(
+            "No staff row holds unrouted-alerts; run agents duty move unrouted-alerts --to STAFF.\n"))
+        self.assertEqual(status.closeout_fields(self.page, delivery.row).get("pending_alerts"), [])
+
     def test_studio_alert_reaches_the_fallback_when_the_first_send_is_unconfirmed(self) -> None:
         primary = fixture_member("showrunner", name="primary-team")
         fallback = showrunners.owner_for("page-owner")
         owner = fixture_member("unit", name="offline-unit", parent=primary.id)
-        _ = write_config_fixture(conf.path("review_links"), f"unrouted_alert_recipient={fallback.name}\n")
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
         status = change_page.DeliveryStatus(self.root)
         failures = [change_page.DeliveryFailure(owner.id, "Offline")]
         for index, result in enumerate((change_page.DeliveryUnconfirmed(), change_page.UnconfirmedSend("Unconfirmed"))):
@@ -3635,7 +3705,7 @@ class ChangePageTests(unittest.TestCase):
 
     def test_studio_alert_without_a_route_records_the_case_in_the_service_journal(self) -> None:
         owner = fixture_member("producer", name="offline-producer")
-        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=missing-showrunner\n")
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=backup-alerts\n")
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.MessageDelivery(self.page, "C1/Studio/attempt", (owner.id,),
                                                "Use the tool clock.", "studio-attempt")
@@ -3644,7 +3714,7 @@ class ChangePageTests(unittest.TestCase):
             restarted = change_page.DeliveryStatus(self.root)
             restarted.send_pending_alerts(restarted.closeout_path(self.page, delivery.row))
         send.assert_not_called()
-        entry, = journal.getvalue().splitlines()
+        entry = next(line for line in journal.getvalue().splitlines() if "with no team route" in line)
         header, _, message = entry.partition(": ")
         alert, = restarted.closeout_fields(self.page, delivery.row).get("pending_alerts", [])
         assert "failed_recipient" in alert
@@ -3657,7 +3727,7 @@ class ChangePageTests(unittest.TestCase):
     def test_studio_terminal_alert_failure_keeps_the_team_record_until_confirmation(self) -> None:
         team = showrunners.owner_for("page-owner")
         producer = fixture_member("producer", name="offline-producer")
-        _ = write_config_fixture(conf.path("review_links"), f"unrouted_alert_recipient={team.name}\n")
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.MessageDelivery(self.page, "C1", (producer.id,), "Use the tool clock.", "studio-attempt")
         failures = [change_page.DeliveryFailure(producer.id, "Offline")]
@@ -6073,6 +6143,7 @@ class ChangePageTests(unittest.TestCase):
     def test_an_unknown_production_is_refused_before_saving(self) -> None:
         owner = fixture_member("showrunner", name="missing-owner",
                                doc=staff.LiveDoc(local_machine(), self.temporary / "missing-production.md"))
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, owner.id)
         _ = change_review.append_rows(self.review_list, pictured_changes([change_review.Visible("Unknown owner", "Run", "Proof")]),
                                       date(2026, 11, 1), "", self.production, producers=[owner.id], record=staff.snapshot())
         _ = change_review.set_row_kind(self.review_list, "C4", "Read only", self.production)

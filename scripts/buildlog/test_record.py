@@ -902,8 +902,9 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
         cases["unreadable"].mkdir()
         _ = cases["no available line"].write_text("MemFree: 1000 kB\n")
         _ = cases["non-numeric available"].write_text("MemAvailable: unknown kB\n")
-        _ = cases["at floor"].write_text("MemAvailable: 12582912 kB\n")
-        _ = cases["above floor"].write_text("MemAvailable: 13631488 kB\n")
+        # The floor is the 12 GiB need plus the 3 GiB safety; a step alone no longer starts below it (List 2671).
+        _ = cases["at floor"].write_text("MemAvailable: 15728640 kB\n")
+        _ = cases["above floor"].write_text("MemAvailable: 16777216 kB\n")
         for name, meminfo in cases.items():
             with self.subTest(name=name):
                 result = subprocess.run(
@@ -957,7 +958,8 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
             _ = threading.Event().wait(1.1)
             descriptor = os.open(meminfo, os.O_WRONLY | os.O_NONBLOCK)
             try:
-                _ = os.write(descriptor, b"MemAvailable: 12582912 kB\n")
+                # At the floor: the 12 GiB need plus the 3 GiB safety (List 2671).
+                _ = os.write(descriptor, b"MemAvailable: 15728640 kB\n")
             finally:
                 os.close(descriptor)
             output, errors = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
