@@ -469,7 +469,7 @@ curl() {
         _, script = unpack_boot_script(script)
         self.assertIn('--on-calendar=@1800000000', script)
         self.assertIn('shutdown -h now', script)
-        self.assertIn('while sleep 5;', script)
+        self.assertRegex(script, r'while sleep 5(?:;| &&)')
         self.assertNotIn('aws s3 cp', script)
         self.assertNotIn('instance-id', script)
         self.assertIn('github:NixOS/nixpkgs/fixture-revision#awscli2', script)
@@ -590,10 +590,7 @@ curl() {
         self.assertNotIn('"modules"', script)
         self.assertNotIn(base64.b64encode(gate_box.GUEST.encode()).decode(), script)
         session = trial_tests.boot_session(script)
-        downloads = session[:session.index('chown -R')]
-        start = downloads.index('push_logs &')
-        end = downloads.index("gate_curl 'GET guest'")
-        downloads = (downloads[:start] + downloads[end:]).replace('4_500_000', '1')
+        downloads = session[:session.index('chown -R')].replace('4_500_000', '1')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _ = (root / 'source.py').write_text(gate_box.GUEST)
@@ -1149,12 +1146,17 @@ esac
                     boot = boot.replace('"error":"%s (exit %s)"', '"error":"%s (exit %s)","detail":"%s"')
                     boot = boot.replace('"$message" "$status" > "$file"',
                                             '"$message" "$status" "$FIXTURE_SIGNED_LINK" > "$file"')
+                boot_sequence = boot.split('trap boot_failed EXIT\n', 1)[1]
+                periodic = boot_sequence.index('push_logs &')
+                self.assertLess(boot_sequence.index("gate_curl 'PUT log'"), periodic)
+                self.assertLess(periodic, boot_sequence.index('stage=tool preparation'))
                 if image_tools:
                     self.assertNotIn('#awscli2', boot)
                 else:
                     session = trial_tests.boot_session(boot)
-                    self.assertLess(session.index('log_box_cpu_work(Path'), session.index('push_logs &'))
-                    self.assertLess(session.index('push_logs &'), session.index("gate_curl 'GET guest'"))
+                    self.assertNotIn('push_logs &', session)
+                    self.assertIn('\npython3 -I -c ', session)
+                    self.assertLess(session.index('log_box_cpu_work(Path'), session.index("gate_curl 'GET guest'"))
                     self.assertIn('github:NixOS/nixpkgs/' + 'f' * 40 + '#awscli2', boot)
                 self.assertNotIn('instance-id', boot)
                 script = script.replace(packed, base64.b64encode(gzip.compress(boot.encode(), mtime=0)).decode()) if packed else boot

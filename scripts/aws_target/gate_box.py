@@ -1270,16 +1270,12 @@ fi
     # The boot script's 077 protects its files; tests expect the normal umask.
     cpu_work = ('import os\nfrom pathlib import Path\n' + inspect.getsource(log_box_cpu_work)
                 + "\nlog_box_cpu_work(Path(os.environ['box_dir']))\n")
-    record_filter = f'''safe_gate_record() {{
-    perl -e {shlex.quote(GATE_RECORD_FILTER)} "$box_dir/transfer-secrets" -
-}}
-'''
     session = '''set +x +v
 umask 022
-''' + SHELL_CURL + record_filter + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
+''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
 ''' + f'''python3 -I -c {shlex.quote(cpu_work)} ||
     printf '%s\\n' 'box_start cpu_work_one_s=unavailable' 'box_start cpu_work_all_s=unavailable' >> "$box_dir/boot.log" || :
-''' + box_metadata_log() + log_push_loop(links, log_push_s) + downloads
+''' + box_metadata_log() + downloads
     profile_tools = '''cp -af /etc/gate-tools/profile/bin/. "$box_dir/tool-profile/"
 tool_folders=
 tool_outputs=$(readlink -f /etc/gate-tools/profile) || tool_outputs=
@@ -1374,9 +1370,12 @@ done <<'GATE_LINKS'
 {link_rows}
 GATE_LINKS
 printf '\\n}}\\n' >> "$box_dir/links.json"
-{record_filter}{SHELL_CURL}{boot_trap(cold, warm, production=production, private_tools=bool(tool_paths))}printf '%s stage=boot\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
+safe_gate_record() {{
+    perl -e {shlex.quote(GATE_RECORD_FILTER)} "$box_dir/transfer-secrets" -
+}}
+{SHELL_CURL}{boot_trap(cold, warm, production=production, private_tools=bool(tool_paths))}printf '%s stage=boot\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
 {box_start_log()}{log_upload()}
-touch "$box_dir/timeline.log"
+{log_push_loop(links, log_push_s)}touch "$box_dir/timeline.log"
 id -u gate-trial >/dev/null 2>&1 || useradd -m -g users gate-trial
 loginctl enable-linger gate-trial
 export PYTHONUNBUFFERED=1
