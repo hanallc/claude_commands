@@ -2988,17 +2988,24 @@ def copy_tracked_scripts(controller: ProcessController, config: OffloadConfig) -
     return False
 
 
-# Linux <time.h> CLOCK_REALTIME_COARSE; the time module does not export it.
-CLOCK_REALTIME_COARSE = 5
+def probe_start_ns(target: str = "mac") -> int:
+    """Return a probe start time that orders with the file times of the probe records.
 
-
-def probe_start_ns() -> int:
-    """Return a probe start time that a record written during the probe never predates.
-
-    Linux stamps a file with the coarse clock, which can trail time.time_ns() by a few milliseconds.
-    record_reachable keeps a backoff written after the probe started, so the start comes from the same clock.
+    Linux 6.13 and later stamp a file with a fine time, and every clock reading can trail that time by one tick.
+    record_reachable keeps a record written after the probe started, so the start is the file time of a new file
+    in the record folder (List 2628).
     """
-    return time.clock_gettime_ns(CLOCK_REALTIME_COARSE) if sys.platform == "linux" else time.time_ns()
+    folder = eligibility.backoff_path(target).parent
+    folder.mkdir(parents=True, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(prefix=".probe-start-", dir=folder)
+    try:
+        # The first write after a file time read gets a new fine file time, later than every earlier record.
+        _ = os.fstat(descriptor)
+        _ = os.write(descriptor, b"\n")
+        return os.fstat(descriptor).st_mtime_ns
+    finally:
+        os.close(descriptor)
+        os.unlink(name)
 
 
 def record_reachable(target: str, *, probe_started_ns: int) -> None:
@@ -3158,7 +3165,7 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                 f""") && [ -z "$scan_errors" ] && printf 'mirror_empty={index}\\n'""",
                 ') 3>&1 || :'))
         script.append("fi")
-    started_ns = probe_start_ns()
+    started_ns = probe_start_ns(target)
     result = mac_transport.run_mac_command(ssh_prefix(config), "\n".join(script),
                                            lambda argv: controller.capture(argv, CommandTimeLimit(timeout)))
     if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
@@ -3203,7 +3210,7 @@ def probe_mac(
 
     if not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
         return UnavailableProbe(eligibility.LINUX_SSH_OFFLOAD_REFUSED)
-    probe_started_ns = probe_start_ns()
+    probe_started_ns = probe_start_ns(target)
     script = probe_script(repository, target, slot)
     timeout_s = config.probe_timeout_s
     identity = controller.claim_identity
@@ -4558,7 +4565,7 @@ def reconnect_mac_attempt(controller: ProcessController, config: OffloadConfig |
     original_boot = boot.session_uuid if verdict_already_received or watching_claim else ""
     command = shlex.join(["python3", "-c", MAC_RECONNECT_PROGRAM, original_boot,
                          str(relative), boot.machine_id, str(timeout)])
-    probe_started_ns = probe_start_ns()
+    probe_started_ns = probe_start_ns(target)
     try:
         if watching_claim:
             observed = mac_transport.run_mac_command(
