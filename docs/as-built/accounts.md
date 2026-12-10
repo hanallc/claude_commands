@@ -1409,7 +1409,7 @@ The queue runs and cancels each scope separately when profile requests share an 
 The queue sets aside invalid profile rows and repeated profile rows with the same ID and scope.
 Outside `next list`, each machine reports a set-aside row once.
 The list shows the warning on each request, including requests from the other machine.
-The set-aside rows appear in queue order in `accounts.py next list`.
+The decoder can change the order of set-aside rows in `accounts.py next list`.
 Use `accounts.py next remove profile-moves <key>` to remove a set-aside row.
 Each key is a hash of the row contents.
 Identical rows share a key. Each removal deletes one row.
