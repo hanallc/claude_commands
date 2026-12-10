@@ -49,6 +49,7 @@ ANSWERS = {"approved": image_store.APPROVED_ANSWER, "feedback": "your image is n
 # A page loaded before the answer buttons existed can still post delete.
 ACTIONS = frozenset(("delete", "question", "retry", *ANSWERS))
 ANSWER_PREFIX = image_store.ANSWER_PREFIX
+ANSWER_PENDING = "Send has not confirmed acceptance yet."
 NEW_PICTURE_REQUEST = "Show the user a new picture unless the feedback asks you to skip it."
 
 
@@ -74,6 +75,7 @@ class AnswerNotSent(Exception):
 class ImageAnswerSent:
     draft_confirmed: bool = False
     keep_picture: bool = False
+    pending: bool = False
     waits: tuple[tuple[staff.StaffId, send_result.HandoffWait], ...] = ()
 
 
@@ -208,8 +210,7 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
     with record_store.list_destination_lock() if list_item is not None else nullcontext():
         keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
         record = image_store.register_file(image, directory, title, str(owner), subject, look_for=lines, before=before,
-                                           list_item=list_item, list_keeper=keeper, sequence=sequence,
-                                           keep_answer_reference=True)
+                                           list_item=list_item, list_keeper=keeper, sequence=sequence)
     console_text.clear_refusal(key)
     return record
 
@@ -226,6 +227,13 @@ def delete(root: Path, identity: str) -> None:
         if folder.is_symlink() or not folder.is_dir():
             raise ValueError(f"no image {identity}")
         try:
+            if image_store.is_removed(folder):
+                raise FileExistsError(identity)
+            record = image_store.read_record(folder)
+            try:
+                _ = image_store.read_answers(directory, identity)
+            except FileNotFoundError:
+                image_store.write_answers(directory, image_store.new_answers(record))
             (folder / image_store.REMOVED).touch(exist_ok=False)
         except (FileExistsError, FileNotFoundError) as error:
             raise ValueError(f"no image {identity}") from error
@@ -672,16 +680,18 @@ def _pending_answer_sections(root: Path, token: str, members: staff.StaffSnapsho
             else:
                 pending = pending_answer_recipients(answer, expected=(staff.StaffId(saved["owner"]),))
                 receiver = ImageAnswerRoute.resolve(members, pending).receiver
-            retry = page_frame.send_button("Retry", receiver, 'type="submit" name="action" value="retry"'
-                                           + _recipient_attributes(pending))
+            waiting = answer.get("pending", False)
+            retry = page_frame.send_button("Check send" if waiting else "Retry", receiver,
+                                           'type="submit" name="action" value="retry"' + _recipient_attributes(pending))
             words = html.escape(answer.get("words", answer["message"]))
+            status = ANSWER_PENDING if waiting else "Not sent yet"
             attempts.append('<section data-saved-image-answer>'
                             + f'<p class="image-answer-words">{words}</p>'
                             + '<form method="post" data-image-form>'
                             + f'<input type="hidden" name="image" value="{identity}">'
                             + f'<input type="hidden" name="token" value="{image_token}">'
                             + f'<input type="hidden" name="retry_key" value="{html.escape(key, quote=True)}">'
-                            + '<span role="status" data-image-status>Not sent yet</span>'
+                            + f'<span role="status" data-image-status>{status}</span>'
                             + f'<div>{retry}</div>'
                             + '</form></section>')
         if attempts:
@@ -945,7 +955,6 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
         record = image_store.read_record(folder)
     except FileNotFoundError:
         record = None
-    missing_record = record is None
     if record is None:
         try:
             saved = image_store.read_answers(directory, identity)
@@ -954,7 +963,6 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
     else:
         saved = _image_answers(directory, record)
         if image_store.is_removed(folder):
-            # An older form uses the removed picture's saved answer flow.
             record = None
 
     attempts = saved["attempts"]
@@ -975,14 +983,9 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
     owner_feedback = False
     if new_attempt:
         previous: set[str] = set()
-        owner_feedback = missing_record or (record is None and answer == "approved")
+        owner_feedback = record is None
         if record is None:
-            message = ANSWER_PREFIX + ANSWERS[answer] + f"\nPicture {identity} was removed."
-            if feedback:
-                message += "\nFeedback: " + feedback
-            if "list_item" in saved:
-                message += "\nList item: " + saved["list_item"]
-            message += "".join("\n" + line for line in picture_request(answer, feedback))
+            message = ""
         else:
             # Keep the original question round when a request started before the store moved.
             legacy = folder / (".review-link-feedback-" + key.removeprefix("review:"))
@@ -1133,23 +1136,31 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
     delivery_key = key.partition("/")[0]
     remaining = route.recipients
     failures: list[change_page.DeliveryFailure] = []
+    pending: set[staff.StaffId] = set()
     outbound = ImageAnswerDelivery(attempt["message"])
     if remaining:
         settings = conf.read("review_links")
         failures = change_page.send_with_retries(
             SENDER, remaining, lambda: outbound, settings.whole("delivery_tries"),
-            settings.number("delivery_pause_seconds"), key=delivery_key, confirm=True)
+            settings.number("delivery_pause_seconds"), key=delivery_key, pending_recipients=pending)
     failed = {failure.recipient for failure in failures}
     with file_lock.exclusive(lock):
         current = image_store.read_answers(directory, identity)
         delivery = current["attempts"][key]
-        confirmed = sorted(set(delivery["confirmed"]) | (set(remaining) - failed))
-        if delivery["confirmed"] != confirmed:
-            delivery["confirmed"] = confirmed
-            image_store.write_answers(directory, current)
+        confirmed = sorted(set(delivery["confirmed"]) | (set(remaining) - failed - pending))
         missing = set(delivery["recipients"]) - set(confirmed)
+        waiting = bool(missing) and missing <= pending
+        if delivery["confirmed"] != confirmed or delivery.get("pending", False) != waiting:
+            delivery["confirmed"] = confirmed
+            if waiting:
+                delivery["pending"] = True
+            else:
+                _ = delivery.pop("pending", None)
+            image_store.write_answers(directory, current)
+        waits = tuple((recipient, outbound.waits[recipient]) for recipient in remaining if recipient in outbound.waits)
+        if waiting:
+            return ImageAnswerSent(pending=True, waits=waits)
         if not missing:
-            waits = tuple((recipient, outbound.waits[recipient]) for recipient in remaining if recipient in outbound.waits)
             try:
                 record = None if image_store.is_removed(folder) else image_store.read_record(folder)
             except FileNotFoundError:
@@ -1237,6 +1248,11 @@ SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.
           + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT) + r"""(() => {
 const empty = document.querySelector('[data-empty]');
 const actionFailure = document.getElementById('image-action-failure');
+let sendNotice = '';
+function showImageResult(message, failed = false) {
+  actionFailure.classList.toggle('action-failure', failed);
+  showActionFailure(actionFailure, message);
+}
 const groups = document.querySelector('[data-image-groups]');
 const layout = document.querySelector('[data-image-layout]');
 const waiting = document.querySelector('[data-image-waiting]');
@@ -1569,6 +1585,8 @@ async function submit(event) {
   const field = form.elements.feedback;
   if (field) field.readOnly = true;
   if (!key) showActionFailure(status);
+  sendNotice = '';
+  showImageResult(sendNotice);
   saveDrafts();
   const card = form.closest('article');
   const hold = holdCard(card, hidden => { if (hidden) apply(); });
@@ -1587,9 +1605,27 @@ async function submit(event) {
       throw new Error(reason || 'HTTP ' + response.status);
     }
     const result = question ? {} : await response.json().catch(() => ({}));
+    const waitWords = {
+      resume: 'Waits for the recipient to resume.',
+      batch: 'Waits for the next batch.',
+      queued: 'Waits for the recipient to come online.',
+      held: 'Send holds the message.',
+    };
+    sendNotice = [
+      ...(result.waits ?? []).map(({recipient, wait}) => recipient + ' · ' + waitWords[wait]),
+      ...(result.state === 'pending' ? [result.reason] : []),
+    ].join('\n');
+    showImageResult(sendNotice);
     if (edit && edit.elements.feedback.value !== (state.draft?.words ?? '')) {
       readEdit(edit, state);
       saveDrafts();
+    }
+    if (result.state === 'pending') {
+      if (request.key) state.attempts.delete(request.key);
+      state.draftError = '';
+      saveDrafts();
+      hold.restore();
+      return;
     }
     const draftConfirmed = state.active === request && state.revision === request.revision
         && (!request.key || result.draft_confirmed === true);
@@ -1647,7 +1683,7 @@ async function submit(event) {
     pageRefresh.changed();
     if (question && !postFailed) void pageRefresh.refresh(true);
     else void refresh().catch(error => {
-      if (!postFailed || checkingSend) showActionFailure(actionFailure, 'Update failed: ' + error.message);
+      if (!postFailed || checkingSend) showImageResult('Update failed: ' + error.message, true);
     });
   }
 }
@@ -1690,7 +1726,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
         delete state.answerGeneration;
       }
     }
-    showActionFailure(actionFailure);
+    showImageResult(sendNotice);
     restoreForms(fresh, previous);
     questionFolds.restore(fresh);
     const top = scrollY;

@@ -5065,7 +5065,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(503, "Could not save the picture change. Try again.", error)
             return
         if isinstance(delivery, images.ImageAnswerSent):
-            result: dict[str, object] = {"state": "done"}
+            result: dict[str, object] = {"state": "pending" if delivery.pending else "done"}
+            if delivery.pending:
+                result["reason"] = images.ANSWER_PENDING
             if delivery.draft_confirmed:
                 result["draft_confirmed"] = True
             if delivery.keep_picture:
@@ -5074,7 +5076,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 members = staff.snapshot()
                 result["waits"] = [{"recipient": members.page_name(identity), "wait": wait}
                                    for identity, wait in delivery.waits]
-            self.json_response(200, result)
+            self.json_response(202 if delivery.pending else 200, result)
             return
         if self.headers.get(send_hold.REPLAY_HEADER) == "1" and isinstance(delivery, change_page.MessageDelivery):
             outcome = self.deliver_review(server, delivery, report_outcome=True)

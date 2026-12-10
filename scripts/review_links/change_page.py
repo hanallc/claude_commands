@@ -2674,7 +2674,7 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
         if (wait := send_result.handoff_wait(header)) is not None:
             if accept_handoff:
                 return outcome, error
-            if wait not in (send_result.HandoffWait.QUEUED, send_result.HandoffWait.PENDING):
+            if wait is not send_result.HandoffWait.QUEUED:
                 return UnprovedDelivery("The message is still held."), error
         if header.outcome == "skipped":
             detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail

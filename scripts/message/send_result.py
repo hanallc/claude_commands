@@ -19,7 +19,6 @@ class HandoffWait(StrEnum):
     BATCH = "batch"
     HELD = "held"
     QUEUED = "queued"
-    PENDING = "pending"
 
 
 @dataclass(frozen=True)
@@ -54,17 +53,15 @@ def parse_outcome(stdout: str) -> OutcomeHeader | NoOutcomeHeader:
 
 
 def handoff_wait(header: OutcomeHeader) -> HandoffWait | None:
-    """Name the wait when the sender has or may have the words."""
+    """Name the wait when the sender has the words."""
     match header.outcome:
         case "kept":
             return header.wait or HandoffWait.HELD
         case "skipped":
-            if header.wait is HandoffWait.BATCH or " is already held for " in header.detail:
+            if header.wait is HandoffWait.BATCH:
                 return HandoffWait.BATCH
         case "queued":
             return HandoffWait.QUEUED
-        case "pending":
-            return HandoffWait.PENDING
         case _:
             pass
     return None

@@ -77,6 +77,7 @@ class ImageAnswer(TypedDict):
     recipients: list[str]
     confirmed: list[str]
     owner_feedback: NotRequired[bool]
+    pending: NotRequired[bool]
 
 
 class ImageAnswers(ImageReference):
@@ -196,6 +197,8 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             saved["words"] = words
         if fields.get("owner_feedback") is True:
             saved["owner_feedback"] = True
+        if fields.get("pending") is True:
+            saved["pending"] = True
         answers["attempts"][key] = saved
     return answers
 
@@ -368,7 +371,7 @@ class ImageQuestionStore:
 def register_file(image: Path, folder: Path, title: str = "", owner: str = "", subject: str = "",
                   *, look_for: tuple[str, ...] = (), before: Path | None = None, identity: str = "",
                   private: bool = False, list_item: str | None = None, list_keeper: str | None = None,
-                  sequence: tuple[tuple[Path, str], ...] = (), keep_answer_reference: bool = False) -> ImageRecord:
+                  sequence: tuple[tuple[Path, str], ...] = ()) -> ImageRecord:
     """Publish one image, a pair or a sequence with one record and one atomic folder rename.
 
     A sequence names every image and its name in order, and image is its first image.
@@ -416,8 +419,6 @@ def register_file(image: Path, folder: Path, title: str = "", owner: str = "", s
             else:
                 _ = shutil.copyfile(source, target)
         write_record(draft, record)
-        if keep_answer_reference:
-            write_answers(folder, new_answers(record))
         # The page shows a folder only after its images and record are complete.
         _ = draft.rename(folder / identity)
     except BaseException:
