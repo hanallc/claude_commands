@@ -2067,7 +2067,8 @@ class LedgerTests(CostFixture):
         document = ledger.mapping(cast(object, json.loads(book.path.read_text())))
         self.assertEqual(ledger.mapping(document['spending_totals'])['trials'], {})
         self.assertNotIn('trials', ledger.mapping(document['closed_spending']))
-        self.assertEqual(book.reserve_gate(self.settings, replace(request, attempt='restarted', at=now + 600)),
+        restarted = replace(request, attempt='restarted', at=now + 600, expires=now + 4200, usd_per_hour=Decimal('.55'))
+        self.assertEqual(book.reserve_gate(self.settings, restarted),
                          ledger.GateCapReached('gpu_size_trial_limit_usd'))
 
     def test_compact_start_keeps_shared_costs_and_fits_ten_open_bookings(self) -> None:
