@@ -353,7 +353,9 @@ A push to main starts the sweep and `tips.py landed` by `systemd-run --user`. In
 The nightly sweep uses both hosts and all managed repositories. When the Mac is off by its switch (`enabled.mac=off`), the sweep prints one line and skips it. That is not a failure, so no alert goes out.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
 The sweep sends bob one keyed notice per folder that needs a person. It sends notices in report mode too.
-A finished worktree or an expired numbered copy with uncommitted work needs a person.
+A finished worktree with uncommitted work needs a person.
+An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, or ignored files that no tool makes again.
+bob gets one notice for each such copy; the sweep prints its "kept" line on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
 In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.
@@ -389,6 +391,9 @@ In `remove` mode, the sweep also removes expired numbered copies and resumes sav
 Numbered copies use the same Git and process checks as finished worktrees before listing and under the removal claim.
 The sweep keeps a copy if HEAD is outside `origin/main`, the checkout has changes, or a process works in it.
 The sweep also keeps a copy if it cannot complete the Git or process check.
+Each kept copy gets a line `kept '<copy>': <reason>`. A copy that a process uses gets the reason and the process.
+A saved removal passed the Git checks before it was saved. A delete that stopped leaves deleted files.
+So the sweep checks a saved removal for process use only, and then finishes it.
 The ignored `target/` folder and use stamp are generated files in a numbered copy.
 The sweep checks a saved checkout at its staging path if the checkout still exists there.
 The sweep checks expiry again under the claim and records each removal with the cause `copy release`.
