@@ -24,6 +24,10 @@ Use the `agents` program.
 - Use `agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]` to move Claude sessions to a numbered account.
 - Use `agents stop-move GROUP` to stop a running move of `units`, `showrunners`, or `producers`.
 - Use `agents retire NAME` to remove the staff record and tab. For an active unit, the command also starts checkout cleanup. It keeps conversation files.
+  Active unit retirement checks the checkout and its mirrors on the worktree host before it transfers duties or starts removal.
+  Update `copies.py` on the named host if the mirror check reports a usage error.
+  If a remote retirement reply is missing, run the command again with the same staff ID.
+  If live processes or a retained mirror block active checkout cleanup, retirement exits with status 1 and keeps the journal.
   For a showrunner, retire or transfer its units first. Detach or retire its child showrunners first.
   Use a staff ID when a unit and a showrunner have the same name.
   The command checks and removes old retired unit records before it retires the showrunner.

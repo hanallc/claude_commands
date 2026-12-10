@@ -3828,6 +3828,10 @@ def request_mirror_removal(mirror: RemoteMirror, *, mode: MirrorRemovalMode,
             detail = f"remote status is {answer.receipt.value}; {detail}"
         raise failure(f"{mirror.host}:{mirror.path}: {detail}")
     if answer.status != 0:
+        if (mode is MirrorRemovalMode.CHECK and answer.status == 2
+                and any(line.rstrip().endswith("unrecognized arguments: --check") for line in answer.stderr.splitlines())):
+            detail = f"Update copies.py on {mirror.host} and run retirement again."
+            raise CopyError(f"{mirror.host}:{mirror.path}: mirror check failed with a usage error. {detail}")
         command_result = subprocess.CompletedProcess(["ssh"], answer.status, answer.output, answer.stderr)
         raise CopyError(f"{mirror.host}:{mirror.path}: rc={answer.status}; {failure_detail(command_result)}")
 

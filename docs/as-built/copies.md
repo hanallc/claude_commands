@@ -296,6 +296,9 @@ Retirement and production cleanup use the same removal path.
 Removal of a retired staff record starts copy cleanup after the authority publishes its receipt.
 A pre-check reads the staff owner before copy creation or transfer.
 Publication holds the mirror lease, enters admission, then takes `records.lock`. Retirement holds the staff slots and tries the mirror leases without waiting.
+Active unit retirement checks the mirrors registered on the worktree host. Checkout cleanup uses that registry.
+The check contacts the host of each selected mirror. A usage error tells the user to update `copies.py` on that host.
+If a mirror check cannot reach its host, retirement reports incomplete checks before it changes the staff record.
 Publication waits for the staff slot up to `staff.operation_lock_seconds` or the caller's remaining deadline, whichever is shorter.
 After the wait, publication reads the staff owner again even if the slot remains busy.
 Publication refuses a pending cleanup receipt or an absent owner.
