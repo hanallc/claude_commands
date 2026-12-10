@@ -254,7 +254,8 @@ class RequestedBy(StrEnum):
     DWIGHT = "dwight"
 
 
-type ListRequester = RequestedBy | staff.StaffId
+SessionRequester = NewType("SessionRequester", str)
+type ListRequester = RequestedBy | staff.StaffId | SessionRequester
 
 
 def requester_for(member: staff.StaffRow) -> ListRequester:
@@ -1263,12 +1264,18 @@ def _added_review_link(added: ItemChange) -> str:
     return ""
 
 
+def item_filing(item: ListItem) -> new_item_dialog.CommandFiling | new_item_dialog.NoCommandFiling:
+    return (new_item_dialog.command_filing_source(item.log[0].source) if item.log
+            else new_item_dialog.NoCommandFiling.RECORDED)
+
+
 def original_question_link(item: ListItem) -> str:
     """Find the Review link saved when this List item was added."""
     if not item.log or isinstance(item.report, ListReport):
         return ""
     added = item.log[0]
-    if not is_page_source(added.source) and added.source not in ("nate via New item", "nate via /new_item"):
+    if (not is_page_source(added.source) and added.source not in ("nate via New item", "nate via /new_item")
+            and isinstance(item_filing(item), new_item_dialog.NoCommandFiling)):
         return ""
     if key := _added_review_link(added):
         return key
@@ -2130,6 +2137,10 @@ def _requester(value: str) -> ListRequester:
         return RequestedBy(value)
     if staff_record.valid_staff_id(value):
         return staff.StaffId(value)
+    if value.endswith(new_item_dialog.NO_STAFF_ROW):
+        session = value.removesuffix(new_item_dialog.NO_STAFF_ROW)
+        if new_item_dialog.valid_filing_session(session):
+            return SessionRequester(value)
     raise ListError("invalid requester")
 
 
@@ -4120,6 +4131,15 @@ def _new_item(number: int, title: str, owner: ItemOwner, keeper: staff.StaffId, 
               new_item_draft_id: list_draft.ListDraftOrigin = list_draft.NoNewItemDraft.ABSENT) -> ListItem:
     moment = now()
     defaults = _CREATION_DEFAULTS.copy()
+    filing = new_item_dialog.command_filing_source(source)
+    if isinstance(filing, new_item_dialog.CommandFiling):
+        if filing.words is new_item_dialog.FilingWords.NATE:
+            requested_by = RequestedBy.NATE
+        elif isinstance(filing.filer, new_item_dialog.StaffFiler):
+            if requested_by is RequestedBy.NATE:
+                requested_by = filing.filer.staff_id
+        else:
+            requested_by = SessionRequester(filing.filer.label)
     defaults["requested_by"] = requested_by
     item = ListItem(number, title, owner, keeper, unread_since=moment, opened=moment, updated=moment,
                     closed=NoTimestamp.UNSET, closed_by="", log=(), reviews=reviews,

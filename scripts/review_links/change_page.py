@@ -2397,6 +2397,25 @@ def review_question_failed(status: DeliveryStatus, page: ReviewPage, row: str,
     return re.fullmatch(r"C\d+", row) is not None
 
 
+def command_filer_html(filer: new_item_dialog.StaffFiler | new_item_dialog.SessionFiler,
+                       names: staff_names.StaffNames) -> str:
+    if isinstance(filer, new_item_dialog.StaffFiler):
+        return names.html(filer.staff_id, names.members.page_name(filer.staff_id, filer.staff_id))
+    return html.escape(filer.label)
+
+
+def command_filing_source_html(filing: new_item_dialog.CommandFiling, names: staff_names.StaffNames) -> str:
+    label = command_filer_html(filing.filer, names) + new_item_dialog.COMMAND_SOURCE
+    return label + (html.escape(new_item_dialog.NATE_WORDS_SOURCE) if filing.words is new_item_dialog.FilingWords.NATE else "")
+
+
+def filing_words_heading(heading: str, filing: new_item_dialog.CommandFiling | new_item_dialog.NoCommandFiling,
+                         names: staff_names.StaffNames) -> str:
+    if isinstance(filing, new_item_dialog.CommandFiling) and filing.words is new_item_dialog.FilingWords.FILER:
+        return "Words from " + command_filer_html(filing.filer, names)
+    return heading
+
+
 def question_html(question: NoQuestion | OpenQuestion | AnsweredQuestion, *, failed: bool = False,
                   names: staff_names.StaffNames | None = None) -> str:
     if isinstance(question, NoQuestion):

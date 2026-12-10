@@ -657,9 +657,9 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
         return ", ".join(f"#{number}" for number in cast(tuple[int, ...], value)) or "None"
     if field == "requested_by":
         requester = cast(the_list.ListRequester, value)
-        if isinstance(requester, the_list.RequestedBy):
+        if isinstance(requester, the_list.RequestedBy) or requester.endswith(new_item_dialog.NO_STAFF_ROW):
             return html.escape(requester)
-        return html.escape(owner_name(names.members, requester))
+        return html.escape(owner_name(names.members, staff.StaffId(requester)))
     if field == "state":
         return html.escape(cast(str, value)) or "Not recorded"
     if field == "start_delay_hours":
@@ -668,6 +668,9 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
 
 
 def source_label_html(source: str, names: staff_names.StaffNames) -> str:
+    filing = new_item_dialog.command_filing_source(source)
+    if isinstance(filing, new_item_dialog.CommandFiling):
+        return change_page.command_filing_source_html(filing, names)
     return names.html(source, owner_name(names.members, staff.StaffId(source)))
 
 
@@ -1712,12 +1715,16 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
                 for entry in item.log if isinstance(entry.what, the_list.ReturnedAnswer)}
     unshown_replies = set(unread_answers)
     native = item.question_kind is not the_list.NoQuestionItem.ORDINARY
+    filing = the_list.item_filing(item)
     cards: list[QuestionCard] = []
     open_cards: set[str] = set()
     for exchange in item.filed_exchanges:
         if exchange.source is list_exchange.Source.LIST or exchange.source_key in change_keys:
             continue
         asker = names.html(exchange.asker, owner_name(names.members, staff.StaffId(exchange.asker)))
+        if (isinstance(filing, new_item_dialog.CommandFiling) and filing.words is new_item_dialog.FilingWords.FILER
+                and exchange.exchange_id == "followup:1" and exchange.question == the_list.added_words(item)):
+            asker = change_page.command_filer_html(filing.filer, names)
         asked_at = exchange.asked_at if isinstance(exchange.asked_at, datetime) else None
         asked = time_html(asked_at, today) if asked_at is not None else ""
         question = question_text_html(exchange.question, answer_links)
@@ -2804,9 +2811,11 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
             exchange.source is not list_exchange.Source.LIST and exchange.source_key not in change_keys
             for exchange in item.filed_exchanges):
         description = ''
-    report = (review_page.section(item.report.kind.value, item.report.words)
-              if isinstance(item.report, the_list.ListReport)
-              and the_list.item_description(item).strip() != item.report.words.strip() else '')
+    report = ''
+    if (isinstance(item.report, the_list.ListReport)
+            and the_list.item_description(item).strip() != item.report.words.strip()):
+        heading = change_page.filing_words_heading(item.report.kind.value, the_list.item_filing(item), names)
+        report = review_page.section(heading, item.report.words)
     item_links = item_links_html(entry, log, progress.next_step, pictures)
     exchanges = ''.join(card.markup for card in shown_cards if not card.unread)
     if replies:
@@ -3190,7 +3199,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, replies, progress,
         ask_boxes(entry, secret, names), latest_answer=latest_answer, schedule=schedule,
         linked_items=linked_items, changes_html=changes_html,
-        change_keys=change_keys, description=description_section(entry, secret, links), links=links,
+        change_keys=change_keys, description=description_section(entry, secret, links, names), links=links,
         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
         failed_questions=failed, report_evidence=report_evidence(item, reviews))
 
@@ -3211,7 +3220,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
         sections += '<p role="status" data-send-status hidden></p>'
     sections += saved_words_retry_source(entry, secret)
     return detail_panel(entry, sections, today, names, replies, progress, linked_items=linked_items,
-                        change_keys=change_keys, description=description_section(entry, secret, links), links=links,
+                        change_keys=change_keys, description=description_section(entry, secret, links, names), links=links,
                         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
                         report_evidence=report_evidence(item, reviews))
 
@@ -3267,10 +3276,13 @@ def description_body_html(item: the_list.ListItem, links: AnswerLinks) -> str:
             else '<span class="description-empty">No description yet.</span>')
 
 
-def description_section(entry: ListRecord, secret: str, links: ListLinks) -> str:
+def description_section(entry: ListRecord, secret: str, links: ListLinks, names: staff_names.StaffNames) -> str:
     """Show the description of the ask; an open item also carries the signed editor."""
     item = entry.item
     before = html.escape(the_list.item_description(item), quote=True)
+    heading = "Description"
+    if not item.description:
+        heading = change_page.filing_words_heading(heading, the_list.item_filing(item), names)
     editor = button = ''
     if secret and item.state is not the_list.ItemState.CLOSED:
         request = secrets.token_hex(16)
@@ -3284,7 +3296,7 @@ def description_section(entry: ListRecord, secret: str, links: ListLinks) -> str
                   '<p data-description-error role="status" hidden></p>'
                   '<p data-description-held hidden></p>')
     description = description_body_html(item, AnswerLinks(entry.keeper, links))
-    return (f'<section class="list-field-description" data-description="{before}"><h3>Description{button}</h3>'
+    return (f'<section class="list-field-description" data-description="{before}"><h3>{heading}{button}</h3>'
             f'<div class="description-box" data-description-text>{description}</div>{editor}</section>')
 
 
