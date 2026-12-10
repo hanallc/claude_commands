@@ -1910,6 +1910,32 @@ class LedgerTests(CostFixture):
         expected = ledger.mapping(cast(object, json.loads((reference / path.name).read_text())))
         self.assertEqual(final['spending_totals'], expected['spending_totals'])
 
+    def test_compact_gate_reserves_once_and_counts_the_ended_trial_charge(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        now = self.start + 3600
+        trial = ledger.GateTrialBudget('trial', Decimal(1))
+        ended = ledger.GateReservation('ended', self.start, now, Decimal('.4'), Decimal(0),
+            ledger.GateTerminated(now, 'i-ended'), instance_type='m7a.4xlarge', region='us-east-2',
+            mode='gpu-size-trial', trial=trial)
+        with self.book.transaction() as state:
+            state.gate_reservations.append(ended)
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, now)
+        book = ledger.CostLedger(staging)
+        request = replace(ended, attempt='next', at=now, expires=now + 3600, state=ledger.GateLaunchPending())
+        booked = book.reserve_gate(self.settings, request)
+        self.assertIsInstance(booked, ledger.GateReserved)
+        assert isinstance(booked, ledger.GateReserved)
+        self.assertEqual(book.reserve_gate(self.settings, request), replace(booked, created=False))
+        self.assertEqual(book.reserve_gate(self.settings, replace(request, attempt=ended.attempt)), ledger.GateAttemptEnded())
+        self.assertEqual(book.reserve_gate(self.settings, replace(request, attempt='last')),
+                         ledger.GateCapReached('gpu_size_trial_limit_usd'))
+        document = ledger.mapping(cast(object, json.loads(book.path.read_text())))
+        self.assertEqual(document['revision'], 1)
+        self.assertEqual(document['last_booking_number'], 2)
+        self.assertEqual([row['attempt'] for row in ledger.rows(document, 'gate_reservations')], [request.attempt])
+
     def test_price_refresh_uses_the_configured_interval_across_restart(self) -> None:
         calls: list[int] = []
 
