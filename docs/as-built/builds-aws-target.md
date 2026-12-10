@@ -639,8 +639,14 @@ It records the kernel release and command line.
 It replaces command line tokens that contain an AMI ID, instance ID, or 12-digit number with `<id>`.
 It reads the instance life cycle, instance type, and availability zone ID in the background with IMDSv2.
 It records the first 12 hexadecimal characters of the AMI ID's SHA-256 hash.
-The guest times a fixed CPU workload on one core, then on all available cores at once.
+The guest times a fixed CPU workload on one core.
+A short calibration sets about five seconds of equal work on each available logical CPU.
+The log records the box load averages before and after the all-core sample.
+The log gives the minimum, median, and maximum for worker times and for MHz from `/proc/cpuinfo` at the midpoint.
+It also gives the MHz range from APERF and MPERF when it can read the counters and the nominal frequency.
+The log gives the logical CPU count, physical core count, reported cores per socket, threads per core, and socket count.
 It runs the workload after the tools are ready and before it starts the metadata reads or copies the source.
+The workload holds the upload lock to prevent overlap with a periodic upload.
 Periodic log uploads start after the first boot log upload, before tool preparation.
 The boot log records the cpufreq driver and governor, the cpuidle driver and states, and the CPU vulnerability status.
 It also records the transparent huge page settings for enablement and defragmentation.
