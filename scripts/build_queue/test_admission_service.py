@@ -4818,6 +4818,31 @@ class LocalHoldPlacementTests(unittest.TestCase):
                              [placement.EvidenceNeeded("provider evidence predates the retained claim report")])
             reader.assert_called_once_with(cached.key, configuration.waiting_pass_seconds)
 
+    def test_a_waiting_step_takes_the_fixed_eligibility_of_this_pass(self) -> None:
+        # List 2602: the request keeps the places; a configuration change reaches it at the next pass.
+        from scripts.build_queue.placement_test_support import placement_request
+        from scripts.build_targets import build_targets
+
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request = placement_request(fixture)
+            candidate, = request.constraints.candidates
+            request = replace(request, constraints=replace(request.constraints,
+                candidates=(replace(candidate, eligibility=placement.FixedExclusion("repo")),)))
+            key = server._placement_evidence_key(request, candidate.destination, {})  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(key, placement.HostEvidenceKey)
+            evidence = placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
+            for current, expected in (({}, placement.FixedExclusion("repo")),
+                                      ({"mac": placement.AllowedHost()}, placement.AllowedHost())):
+                with self.subTest(current=current), \
+                     mock.patch.object(build_targets, "current_fixed_eligibility", return_value=current), \
+                     mock.patch.object(server, "_request_host_evidence", return_value=evidence), \
+                     mock.patch.object(server, "_target_retry", return_value=placement.RetryAt(0)), \
+                     mock.patch.object(server, "_lane_eligibility", return_value=placement.AllowedHost()), \
+                     mock.patch.object(server, "retained_claim_eligibility", return_value=placement.AllowedHost()):
+                    candidates, _, _ = server._candidate_eligibility(request, {}, {})  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual([item.eligibility for item in candidates], [expected])
+
     def test_a_new_reading_clears_a_retained_report_wait_before_cache_expiry(self) -> None:
         from scripts.build_queue.placement_test_support import ManualEvidenceWorker
 

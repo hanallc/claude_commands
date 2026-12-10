@@ -5062,6 +5062,7 @@ class ProfileOperationReceipt:
     profiles: tuple[ProfileRowTransition, ...]
     stage: ProfileStage = ProfilePrepared()
     notice: ProfileNoticeState = ProfileNoticeState.UNSENT
+    approved_rename: bool = False
 
     @property
     def pending(self) -> bool:
@@ -5103,6 +5104,7 @@ class ProfileOperationReceipt:
             "registry": str(self.registry), "registry_revision": self.registry_revision,
             "profiles": [row.encode() for row in self.profiles], "stage": stage, "published_revision": revision,
             "notice": self.notice, "rejection": rejection,
+            **({"approved_rename": True} if self.approved_rename else {}),
         }) + "\n"
 
     @classmethod
@@ -5115,9 +5117,11 @@ class ProfileOperationReceipt:
                         for before, after, old_keys, new_keys in
                         cast(list[tuple[object, object, list[str], list[str]]], fields["members"]))
         parents = tuple(StaffRow.from_json(row) for row in cast(list[object], fields["parents"]))
-        if not members or not all(is_test_role(row.name) for member in members for row in (member.before, member.after)):
+        approved_rename = fields.get("approved_rename") is True and fields["kind"] == "rename"
+        if not members or (not approved_rename and not all(
+                is_test_role(row.name) for member in members for row in (member.before, member.after))):
             raise StaffRefused("the profile receipt does not contain only test members")
-        if not all(is_test_role(parent.name) for parent in parents):
+        if not approved_rename and not all(is_test_role(parent.name) for parent in parents):
             raise StaffRefused("the profile receipt does not contain only test parents")
         after = members[0].after
         match fields["kind"]:
@@ -5149,7 +5153,7 @@ class ProfileOperationReceipt:
                    tuple(ProfileRowTransition(section, key, profile_row_presence(before), profile_row_presence(after))
                          for section, key, before, after in
                          cast(list[tuple[str, str, str | None, str | None]], fields["profiles"])),
-                   stage, ProfileNoticeState(str(notice)))
+                   stage, ProfileNoticeState(str(notice)), approved_rename=approved_rename)
 
 
 def _profile_receipt_directory() -> Path:
@@ -5341,7 +5345,7 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
             edits.extend(registry_rows.move_role_rows(text, old_role, new_role, role_first=role_first))
     wanted = registry_rows.role_values(registry_rows.replay_role_edits(text, edits))
     return tuple(ProfileRowTransition(*registry_rows.role_write_address(registry_rows.parse_role_key(key),
-                                                                        role_first=role_first),
+            role_first=role_first, approved=registry_rows.approved_role_form(text)),
                                       profile_row_presence(saved.get(("roles", key))),
                                       profile_row_presence(wanted.get(("roles", key)))) for key in keys)
 
@@ -5472,7 +5476,9 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
                 _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> StaffRow | ProfileOperationReceipt:
         nonlocal legacy
         before = _required(rows, identity)
-        if not is_test_role(before.name) or before.kind not in ("unit", "showrunner", "producer"):
+        named_role = before.kind in ("unit", "showrunner", "producer")
+        approved_rename = named_role and isinstance(destination, ProfileRename) and _approved_registry_profiles()
+        if not named_role or (not approved_rename and not is_test_role(before.name)):
             legacy = True
             return edit(rows)
         proposed = list(rows)
@@ -5482,7 +5488,7 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
         member_ids = _tracked_profile_members(original, desired, identity, destination)
         parents = _profile_parents(original, desired, member_ids)
         affected = (*[row for row in (*rows, *proposed) if row.id in member_ids], *parents)
-        if not all(is_test_role(row.name) for row in affected):
+        if not approved_rename and not all(is_test_role(row.name) for row in affected):
             legacy = True
             rows[:] = proposed
             return after
@@ -5525,7 +5531,8 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
             return after
         receipt = ProfileOperationReceipt(attempt_id, request, members, parents,
                                           _profile_staff_revision(rows), path,
-                                          hashlib.sha256(text.encode()).hexdigest(), profiles)
+                                          hashlib.sha256(text.encode()).hexdigest(), profiles,
+                                          approved_rename=approved_rename)
         if pending_profile_owner(tuple(receipt.keys), identity):
             raise _profile_conflict(receipt, "profile change pending")
         _save_profile_receipt(receipt)
@@ -5537,10 +5544,19 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
     return _recover_profile_operation(result, publication) if isinstance(result, ProfileOperationReceipt) else result
 
 
+def _approved_registry_profiles() -> bool:
+    from scripts.lib.registry_rows import approved_role_form
+
+    try:
+        return approved_role_form(_profile_registry().registry_text())
+    except (OSError, UnicodeError):
+        return False
+
+
 def _find_profile_rename(old: str, new: str, *, recover: bool) -> StaffRow | None:
     from scripts.production.development_roles import is_test_role
 
-    if not is_test_role(new):
+    if not is_test_role(new) and not _approved_registry_profiles():
         return None
     if not is_owner():
         result = _remote(["profile-operation", "recover-rename" if recover else "pending-rename"],

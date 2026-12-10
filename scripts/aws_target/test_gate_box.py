@@ -552,7 +552,7 @@ subprocess.run = fail_log_put
         self.production_boot_stubs(('',), candidate_change='rename')
 
     def test_candidate_accepts_the_affected_suite_mode(self) -> None:
-        for deadline_stop in (False, True):
+        for deadline_stop in ('', 'history limit', 'request lifetime'):
             with self.subTest(deadline_stop=deadline_stop):
                 self.production_boot_stubs(('',), mode=gate.SuiteMode.TARGETED, deadline_stop=deadline_stop)
 
@@ -584,7 +584,7 @@ with mock.patch.object(gate, 'process_memory_mib'):
         self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
 
     def production_boot_stubs(self, failures: tuple[str, ...], *, candidate_change: str = '',
-                              mode: gate.SuiteMode = gate.SuiteMode.GATE, deadline_stop: bool = False) -> None:
+                              mode: gate.SuiteMode = gate.SuiteMode.GATE, deadline_stop: str = '') -> None:
         stages = ['boot', 'tool preparation', 'tools ready', 'bwrap ready', 'tools checked',
                   'source ready', 'tests start', 'result upload']
         boot_errors = {
@@ -928,7 +928,7 @@ esac
                          'boot_error': 'https://fixture.invalid/artifacts/attempt/boot-error.json'}
                 if failure == 'paired request download':
                     links['paired'] = 'true'
-                if failure == 'transient result upload':
+                if failure == 'transient result upload' or deadline_stop == 'request lifetime':
                     # With no history limit and a near box expiry, the box life less the result margin sets the limit.
                     del links['gate_time_limit_s']
                     links['expires'] = str(int(time.time()) + 90)
@@ -1121,7 +1121,7 @@ esac
                 if (failure in ('', 'overlap', 'overlap timing 503', 'saved guest', 'old summary', 'transient result upload')
                         and candidate_change not in ('missing', 'old transfer')):
                     limit = float((root / 'received-limit').read_text())
-                    if failure == 'transient result upload':
+                    if 'gate_time_limit_s' not in links:
                         self.assertGreater(limit, 0)
                         self.assertLessEqual(limit, 30)
                     else:
@@ -1189,7 +1189,8 @@ esac
                     self.assertEqual(record['dirty_paths'], ['scripts/fixture/test_one.py'])
                     self.assertEqual(record['dirty_path_count'], 1)
                     if deadline_stop:
-                        self.assertIs(result.get('history_limit_stopped'), True)
+                        self.assertIs(result.get('history_limit_stopped'), deadline_stop == 'history limit')
+                        self.assertIn(f'Gate stopped at the {deadline_stop}.\n', (box / 'gate.log').read_text())
                     if image_tools:
                         self.assertEqual(ledger.mapping(result['tools'])['cargo'], 'image cargo version')
                         self.assertIn('image git clone', trace)
