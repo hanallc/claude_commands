@@ -7,6 +7,7 @@ import re
 import shutil
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -14,6 +15,7 @@ from unittest.mock import patch
 from scripts.alerts import active, registry, switch
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
+from scripts.production import duty_alert, staff
 from scripts.review_links import alerts_page, console_tune
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.review_links.setting_controls_test_support import assert_shared_switches
@@ -22,6 +24,11 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 SPEND = active.ActiveAlert("AWS spend reached the daily limit: $21 of $20.", 1_000.0, "New AWS work drains to natedev.",
                            "AWS daily limit reached.", "builds", "The day ends.", until=10_000.0)
 DEGRADED = tuple(alert.number for alert in registry.alerts() if isinstance(alert.sender, registry.Missing))
+
+
+def member(name: str, kind: staff.Kind) -> staff.StaffRow:
+    return staff.StaffRow(staff.StaffId(name), kind, name, staff.StaffRoot(),
+                          current_session=staff.StaffId(f"{name}-session"))
 
 
 class AlertsPageTests(unittest.TestCase):
@@ -35,6 +42,7 @@ class AlertsPageTests(unittest.TestCase):
         config.mkdir()
         for name in ("console", "change_review", "review_links"):
             _ = write_config_fixture(config / f"{name}.conf")
+        _ = write_config_fixture(config / "console.conf", "owner.default=sdlc\n")
         _ = write_config_fixture(config / "machines.conf",
             "aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n"
             + "mac.platform=darwin\nmac.hosts=mac-host\n")
@@ -46,6 +54,13 @@ class AlertsPageTests(unittest.TestCase):
         for file, key in alerts_page.OWN_SETTINGS.values():
             _ = write_config_fixture(config / f"{file}.conf", f"{key}=on\n")
         _ = write_config_fixture(config / f"{switch.FILE}.conf", f"{switch.KEY}={switch.NONE}\n")
+        _ = write_config_fixture(config / "aws_target.conf",
+                                 "notification_recipient=aws-notices\ncost_explorer_change_recipient=aws-cost-changes\n")
+        _ = write_config_fixture(config / "review_links.conf", "unrouted_alert_recipient=unrouted-alerts\n")
+        _ = write_config_fixture(config / "production_backup.conf", "failure_alert_recipient=backup-alerts\n")
+        _ = write_config_fixture(config / "prompt_ledger.conf", "alert_to=prompt-ledger-alerts\n")
+        _ = write_config_fixture(config / "settings.conf", "local_key_notice_to=settings-key-notices\n")
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(config), "XDG_STATE_HOME": str(self.root / "state"), "USER_ZONE": "America/New_York",
             "REVIEW_LINKS_ROOT": str(self.root / "reviews")})))
@@ -136,6 +151,133 @@ class AlertsPageTests(unittest.TestCase):
         self.assertEqual(alerts_page.nav_alert(5_000.0), {"level": "warning", "name": f"{len(DEGRADED)} alerts degraded"})
         active.record(21, SPEND)
         self.assertEqual(alerts_page.nav_alert(5_000.0), {"level": "urgent", "name": "1 alert active"})
+
+    def test_receiver_rows_use_the_configured_duty_and_list_only_eligible_staff(self) -> None:
+        runner = replace(member("builds", "showrunner"), duties=(staff.Duty.AWS_NOTICES,))
+        producer = replace(member("bob", "producer"), duties=(staff.Duty.AWS_COST_CHANGES,))
+        unit = member("archive", "unit")
+        exited = replace(member("exited", "unit"), exited=staff.Exited("1", "test", "Ended"))
+        retired = replace(member("retired", "unit"), doc=staff.WrappedDoc("natedev", self.root / "retired.md"))
+        owner = member("sdlc", "showrunner")
+        staff_rows = staff.StaffSnapshot((runner, producer, unit, exited, retired, member("fix", "worker"), owner))
+        with patch.object(staff, "snapshot", return_value=staff_rows) as snapshot:
+            body = alerts_page.render().decode()
+            snapshot.assert_called_once_with()
+            self.assertIn('data-receiver-tip="builds holds the duty aws-notices"', self.row(body, 21))
+            self.assertIn('data-receiver-name>builds</span>', self.row(body, 21))
+            for number in (25, 26):
+                self.assertIn('data-receiver-tip="bob holds the duty aws-cost-changes"', self.row(body, number))
+            self.assertIn('data-receiver-name>sdlc</span>', self.row(body, 42))
+            self.assertIn('data-no-holder>No duty holder</span>', self.row(body, 42))
+            self.assertIn('data-duty="unrouted-alerts"', self.row(body, 42))
+            self.assertNotIn("data-receiver=", self.row(body, 22))
+            self.assertEqual(re.findall(r'data-recipient="([^"]+)"', body), ["builds", "sdlc", "bob", "archive"])
+            _ = write_config_fixture(self.root / "config" / "aws_target.conf", "notification_recipient=aws-cost-changes\n")
+            self.assertIn('data-receiver-tip="bob holds the duty aws-cost-changes"',
+                          self.row(alerts_page.render().decode(), 21))
+
+    def test_unassigned_duty_keeps_the_move_control_when_the_console_owner_is_missing(self) -> None:
+        record = staff.StaffSnapshot((member("builds", "showrunner"),))
+        with patch.object(staff, "snapshot", return_value=record):
+            body = alerts_page.render().decode()
+        row = self.row(body, 21)
+        self.assertIn('data-receiver="21" data-duty="aws-notices"', row)
+        self.assertIn('data-holder="" data-current=""', row)
+        self.assertIn('data-receiver-tip="No agent holds the duty aws-notices"', row)
+        self.assertIn('>No duty holder</span>', row)
+        self.assertIn('data-recipient="builds"', body)
+
+    def test_every_receiver_matches_the_route_before_the_alerts_control(self) -> None:
+        record = staff.StaffSnapshot((
+            replace(member("builds", "showrunner"), duties=(staff.Duty.AWS_NOTICES,)),
+            replace(member("bob", "producer"), duties=(staff.Duty.AWS_COST_CHANGES,)),
+            replace(member("linus", "showrunner"), duties=(staff.Duty.UNROUTED_ALERTS, staff.Duty.BACKUP_ALERTS)),
+            replace(member("sdlc", "showrunner"), duties=(staff.Duty.PROMPT_LEDGER_ALERTS,)),
+            member("natedev", "showrunner"),
+        ))
+        sender_duties = {21: staff.Duty.AWS_NOTICES, 25: staff.Duty.AWS_COST_CHANGES, 26: staff.Duty.AWS_COST_CHANGES,
+                         42: staff.Duty.UNROUTED_ALERTS, 43: staff.Duty.BACKUP_ALERTS,
+                         44: staff.Duty.PROMPT_LEDGER_ALERTS, 45: staff.Duty.SETTINGS_KEY_NOTICES}
+        with patch.object(staff, "snapshot", return_value=record):
+            body = alerts_page.render().decode()
+        configs = registry.Configs()
+        for alert in registry.alerts():
+            with self.subTest(alert=alert.number):
+                row = self.row(body, alert.number)
+                if alert.number in sender_duties:
+                    recipient = duty_alert.recipient(sender_duties[alert.number], record)
+                    self.assertIn(f'data-current="{recipient.staff_id}"', row)
+                    self.assertEqual('data-no-holder>' in row, recipient.missing_duty is not None)
+                else:
+                    assert not isinstance(alert.goes_to, registry.DutyRoute)
+                    label = registry.row_text(alert.goes_to, configs).casefold()
+                    self.assertIn(f'data-sort-to="{label}"', row)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_receiver_menu_searches_marks_the_holder_and_keeps_the_refusal_reason(self) -> None:
+        runner = replace(member("builds", "showrunner"), duties=(staff.Duty.AWS_NOTICES,))
+        record = staff.StaffSnapshot((runner, member("bob", "producer"), member("archive", "unit")))
+        _ = write_config_fixture(self.root / "config" / "console.conf", "owner.default=builds\n")
+        with patch.object(staff, "snapshot", return_value=record):
+            page = alerts_page.render().decode()
+        probe = """<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) throw new Error(label);};
+ const q=selector=>document.querySelector(selector);
+ const nativeFetch=fetch,requests=[];
+ window.fetch=async(url,options)=>{
+  if(options?.body instanceof URLSearchParams){
+   requests.push(Object.fromEntries(options.body));
+   if(requests.length===1) return new Response(JSON.stringify({reason:'bob: choose an active unit, showrunner, or producer'}),
+    {status:400});
+   return new Response(JSON.stringify({receiver:'bob'}));
+  }
+  if(url===location.pathname) return new Response('',{status:503});
+  return nativeFetch(url,options);
+ };
+ const changed=(node,done)=>new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(()=>{if(done()){observer.disconnect();clearTimeout(deadline);resolve();}});
+  const deadline=setTimeout(()=>{observer.disconnect();reject(new Error('The save did not update the page.'));},4000);
+  observer.observe(node,{childList:true,characterData:true,subtree:true,attributes:true});
+ });
+ try{
+  q('#alerts-aws').open=true;
+  const button=q('[data-receiver="21"]'),menu=q('#alert-receiver-menu'),tip=q('#alert-receiver-tip');
+  const main=q('main');
+  check(main.classList.contains('page-wide') && getComputedStyle(main).maxWidth==='none','Use the wide table.');
+  button.click();
+  check(!menu.hidden && document.activeElement===q('[data-receiver-search]'),'Open and focus search at once.');
+  check(!tip.hidden && tip.textContent==='builds holds the duty aws-notices','Show the duty tooltip.');
+  check(q('[data-recipient="builds"]').getAttribute('aria-pressed')==='true','Mark the current receiver.');
+  const counts=()=>[...menu.querySelectorAll('[data-receiver-count]')].map(node=>node.textContent).join(',');
+  check(counts()==='1,1,1','Show each group count.');
+  document.activeElement.value='BoB';document.activeElement.dispatchEvent(new Event('input'));
+  check(counts()==='0,1,0' && q('[data-recipient="builds"]').hidden,'Filter each group by the search.');
+  document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+  check(menu.hidden && document.activeElement===button,'Escape restores focus to the receiver.');
+  button.click();
+  check(counts()==='1,1,1','Reopen with an empty search.');
+  const status=q('#alert-receiver-failure-21');
+  check(status?.parentElement===button.parentElement && status.classList.contains('action-failure'),
+   'Put the error beside the receiver control.');
+  const refusal=changed(status,()=>!status.hidden);
+  q('[data-recipient="bob"]').click();
+  await refusal;
+  check(status.textContent.includes('bob: choose an active unit, showrunner, or producer'),'Show the refusal reason.');
+  check(q('#alert-action-failure').hidden,'Keep the error at the receiver.');
+  check(button.dataset.holder==='builds','Keep the holder after refusal.');
+  button.click();
+  const saved=changed(button,()=>button.dataset.holder==='bob');
+  q('[data-recipient="bob"]').click();
+  await saved;
+  check(button.querySelector('[data-receiver-name]').textContent==='bob','Show the saved receiver.');
+  check(status.hidden && requests.length===2 && requests.every(request=>
+   request.alert==='21' && request.duty==='aws-notices' && request.recipient==='bob'),'Save only the selected duty move.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode(),
+                                               window_size=(1440, 800)), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_filter_sort_fold_and_refresh_keep_what_the_user_chose(self) -> None:
