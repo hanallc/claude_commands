@@ -21719,6 +21719,10 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             status, _ = self.post(path, urlencode(form), origin=origin,
                                   headers={send_hold.REPLAY_HEADER: "1", send_hold.REPLAY_PROOF_HEADER: "wrong"})
             self.assertEqual(status, 409)
+            other_page = {"page": "settings", "key": "github_unlock_days", "value": "7", "token": self.server.new_item_token}
+            status, body = self.post(path, urlencode(other_page), origin=origin, headers=headers)
+            self.assertEqual(status, 400, body)
+            self.assertIn(b"Use Undo on the Builds page.", body)
             for undo in (True, False):
                 hold = send_hold.new_hold_id()
                 status, body = self.post(path, urlencode(form), origin=origin,
