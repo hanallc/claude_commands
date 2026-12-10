@@ -15,22 +15,23 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, redirect_stderr
+from contextlib import ExitStack, closing, contextmanager, redirect_stderr
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time
-from enum import IntEnum, StrEnum
+from enum import Enum, IntEnum, StrEnum
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from scripts.agents import catch_up
+from scripts.agents import catch_up, staff_record
 from scripts.lib import atomic_file, conf, main_publish, prompt_ledger, transcripts
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
 from scripts.production import (
-    investigation, nate_turns, producer_map, prompt_record, record_store, repeat_rule, staff, the_list, worker_admission,
+    investigation, list_exchange, nate_turns, producer_map, prompt_record, record_store, repeat_rule, staff, the_list,
+    worker_admission,
 )
 from scripts.production.development_roles import is_test_role
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, page_frame, review_actions, review_items, review_page, review_submissions
@@ -480,7 +481,7 @@ class StaleFilingCaller(record_store.SubmissionConflict):
 
 @dataclass(frozen=True)
 class FilingCaller:
-    """The native owner proof carried by a test caller."""
+    """The native session proof of a caller with recorded ownership."""
 
     address: str
     host: str
@@ -511,25 +512,61 @@ class FilingCaller:
         raise StaleFilingCaller("The New item caller is no longer the current owner.")
 
 
-def current_filing_caller(session: str, members: staff.StaffSnapshot) -> staff.StaffOwner | LegacyFilingCaller:
-    """Read the exported caller only when it belongs to a test role."""
-    row = members.by_current_session(session) if session else None
-    if row is None or not is_test_role(row.name):
-        return LegacyFilingCaller()
+@dataclass(frozen=True)
+class RegisteredFilingCaller:
+    """The current session of a caller with a legacy staff row."""
+
+    session: staff.StaffId
+    staff_id: staff.StaffId
+
+    def fields(self) -> dict[str, object]:
+        return {"session": self.session, "staff_id": self.staff_id}
+
+
+type FilingIdentity = FilingCaller | RegisteredFilingCaller | LegacyFilingCaller
+
+
+def filing_author(value: object, members: staff.StaffSnapshot) -> staff.StaffRow:
+    match value:
+        case {"session": str(session), "staff_id": str(identity)}:
+            owner = staff.resolve_native_owner(members, session)
+            if isinstance(owner, staff.LegacyOwner) and owner.row.id == identity:
+                return owner.row
+            raise StaleFilingCaller("The New item caller is no longer the current owner.")
+        case _:
+            pass
+    return FilingCaller.read(value).owner(members).row
+
+
+def current_filing_caller(session: str, members: staff.StaffSnapshot
+                          ) -> staff.StaffOwner | staff.LegacyOwner | LegacyFilingCaller:
+    """Resolve the exported session to the caller's staff row."""
+    if not session:
+        return LEGACY_FILING_CALLER
+    if members.by_current_session(session) is None:
+        raise StaleFilingCaller("The New item session has no staff row. Use --for-nate only to relay nate's request.")
     owner = staff.resolve_native_owner(members, session)
     if isinstance(owner, staff.LegacyOwner):
-        return LegacyFilingCaller()
+        return owner
     family = "codex" if os.environ.get("CODEX_THREAD_ID") else "claude"
     if isinstance(owner, staff.StaffOwner) and owner.family == family:
         return owner
     raise StaleFilingCaller("The New item caller has no current owner proof.")
 
 
+def filing_identity(caller: staff.StaffOwner | staff.LegacyOwner | LegacyFilingCaller) -> FilingIdentity:
+    if isinstance(caller, staff.StaffOwner):
+        return FilingCaller.from_owner(caller)
+    if isinstance(caller, staff.LegacyOwner):
+        return RegisteredFilingCaller(caller.row.current_session, caller.row.id)
+    return caller
+
+
 def request_body(options: Options, item_type: ItemType, recipient: staff.StaffId, words: str,
                  assignee: staff.StaffId, request_id: str, routing: new_item_dialog.PageRecipient, *,
                  filing: new_item_dialog.CommandFiling | new_item_dialog.NoCommandFiling =
                      new_item_dialog.NoCommandFiling.RECORDED,
-                 caller: FilingCaller | LegacyFilingCaller = LEGACY_FILING_CALLER) -> bytes:
+                 caller: FilingIdentity = LEGACY_FILING_CALLER) -> bytes:
     """Send the List window fields for a new List draft."""
     notice = new_item_dialog.SubmissionNotice("efficiency" if item_type is ItemType.EFFICIENCY
                                               else FILED_KINDS[item_type], True, filing)
@@ -539,7 +576,7 @@ def request_body(options: Options, item_type: ItemType, recipient: staff.StaffId
         "recipient_id": recipient, "words": words, "evidence": {"kind": "none"}, "images": [],
         "page": "list", "page_recipient": routing,
         ("assignee_id" if routing == new_item_dialog.PageRecipient.PRODUCER else "list_assignee"): assignee,
-        **({"caller": caller.fields()} if isinstance(caller, FilingCaller) else {}),
+        **({"caller": caller.fields()} if not isinstance(caller, LegacyFilingCaller) else {}),
         **({"mockup_first": mockup_first(words)} if item_type in (ItemType.BUG, ItemType.ENHANCEMENT) else {}),
     }).encode()
 
@@ -552,15 +589,27 @@ def mockup_first(words: str) -> bool:
     return _NO_MOCKUP.search(words) is None
 
 
+type DraftRequester = staff.StaffId | list_exchange.Nate
+
+
+class UnrecordedDraftRequester(Enum):
+    LEGACY_DRAFT = "legacy draft has no requester"
+
+
+def _draft_requester(caller: staff.StaffOwner | staff.LegacyOwner | LegacyFilingCaller) -> DraftRequester:
+    return list_exchange.Nate.USER if isinstance(caller, LegacyFilingCaller) else caller.row.id
+
+
 @dataclass(frozen=True)
 class PendingListDraft:
-    """Keep the original routing IDs while the result is uncertain."""
+    """Keep the requester and routing while the result is uncertain."""
 
     request_id: str
     recipient: staff.StaffId
     routing: new_item_dialog.PageRecipient
     assignee: staff.StaffId
     assignee_reference: str
+    requester: DraftRequester | UnrecordedDraftRequester
 
 
 @dataclass(frozen=True)
@@ -584,21 +633,32 @@ def draft_scope(address: for_you.ConsoleAddress, session: str, item_type: ItemTy
 
 
 def _parse_draft(fields: list[str]) -> PendingListDraft:
-    if (len(fields) != 5 or not re.fullmatch(r"r6-[0-9a-f]{32}", fields[0])
+    if (len(fields) not in (5, 6) or not re.fullmatch(r"r6-[0-9a-f]{32}", fields[0])
             or not all(fields[1:])
             or fields[2] not in (new_item_dialog.PageRecipient.SELECTED, new_item_dialog.PageRecipient.PRODUCER)):
         raise OSError("Cannot read the pending New item draft.")
+    requester: DraftRequester | UnrecordedDraftRequester = UnrecordedDraftRequester.LEGACY_DRAFT
+    if len(fields) == 6:
+        if fields[5] == list_exchange.Nate.USER:
+            requester = list_exchange.Nate.USER
+        elif staff_record.valid_staff_id(fields[5]):
+            requester = staff.StaffId(fields[5])
+        else:
+            raise OSError("Cannot read the requester of the pending New item draft.")
     return PendingListDraft(fields[0], staff.StaffId(fields[1]), new_item_dialog.PageRecipient(fields[2]),
-                            staff.StaffId(fields[3]), fields[4])
+                            staff.StaffId(fields[3]), fields[4], requester)
 
 
-def _draft_for_reference(scope: Path, reference: str, member: staff.StaffRow | producer_map.UnknownMember
+def _draft_for_reference(scope: Path, reference: str, member: staff.StaffRow | producer_map.UnknownMember,
+                         requester: DraftRequester,
                          ) -> tuple[Path, PendingListDraft | NoPendingListDraft]:
     """Prefer a typed fixed ID, then the saved spelling, then the resolved assignee."""
     by_member: tuple[Path, PendingListDraft | NoPendingListDraft] = (scope, NoPendingListDraft())
     by_reference = by_member
     for path in scope.glob("*.draft"):
         draft = _parse_draft(path.read_text(encoding="utf-8").splitlines())
+        if draft.requester not in (requester, UnrecordedDraftRequester.LEGACY_DRAFT):
+            continue
         if draft.assignee == reference:
             return path, draft
         if draft.assignee_reference == reference:
@@ -631,11 +691,10 @@ def _legacy_draft(address: for_you.ConsoleAddress, session: str, item_type: Item
         path = exact
         if isinstance(member, staff.StaffRow) and member.id == reference:
             assignee = member.id
+        elif staff_record.valid_staff_id(reference):
+            assignee = staff.StaffId(reference)
         else:
-            try:
-                assignee = staff.native_id(reference)
-            except staff.StaffRefused:
-                raise LegacyDraftAssigneeUnproven(reference) from None
+            raise LegacyDraftAssigneeUnproven(reference)
     else:
         if typed_reference != reference and existing_path(typed_reference).is_file():
             raise LegacyDraftAssigneeUnproven(reference)
@@ -648,6 +707,8 @@ def _legacy_draft(address: for_you.ConsoleAddress, session: str, item_type: Item
     fields = path.read_text(encoding="utf-8").splitlines()
     if len(fields) == 2:
         fields.append(new_item_dialog.PageRecipient.SELECTED.value)
+    if len(fields) != 3:
+        raise OSError("Cannot read the pending New item draft.")
     return path, _parse_draft([*fields, assignee, reference])
 
 
@@ -655,7 +716,7 @@ def post_item(address: for_you.ConsoleAddress, options: Options, item_type: Item
               draft: PendingListDraft, words: str, *,
               filing: new_item_dialog.CommandFiling | new_item_dialog.NoCommandFiling =
                   new_item_dialog.NoCommandFiling.RECORDED,
-              caller: FilingCaller | LegacyFilingCaller = LEGACY_FILING_CALLER) -> ServerReply:
+              caller: FilingIdentity = LEGACY_FILING_CALLER) -> ServerReply:
     """Retry an unconfirmed POST with the same draft ID and recipient."""
     def send(current: Options) -> ServerReply:
         return exchange(address, "POST", review_page.NEW_ITEM_PATH,
@@ -754,8 +815,10 @@ def file_bug(assignee: staff.StaffId, words: str, *, request_key: str) -> str:
     if isinstance(recipient, Refusal):
         raise record_store.SubmissionError(recipient.reason)
     request_id = "r6-" + hashlib.sha256(request_key.encode()).hexdigest()[:32]
-    draft = PendingListDraft(request_id, recipient.id, new_item_dialog.PageRecipient.PRODUCER, member.id, assignee)
-    reply = post_item(address, options, ItemType.BUG, draft, words)
+    caller = current_filing_caller(staff.caller_identity(), members)
+    draft = PendingListDraft(request_id, recipient.id, new_item_dialog.PageRecipient.PRODUCER, member.id, assignee,
+                             _draft_requester(caller))
+    reply = post_item(address, options, ItemType.BUG, draft, words, caller=filing_identity(caller))
     if reply.status == 200 or (reply.status == 409 and reply.fields.get("code") == "already_filed"):
         number = reply.fields.get("list_number")
         if type(number) is int and number > 0:
@@ -800,13 +863,15 @@ class ScheduledFiling:
     def save(self, *,
              new_item_draft_id: review_submissions.ListDraftOrigin = review_submissions.NoNewItemDraft.ABSENT,
              assignee_copy: the_list.ScheduledAssigneeCopy | the_list.NoScheduledAssigneeCopy = the_list.NoScheduledAssigneeCopy.ABSENT,
-             before_save: Callable[[int], None] | None = None, source: str = SOURCE) -> the_list.ListItem:
+             before_save: Callable[[int], None] | None = None, source: str = SOURCE,
+             requested_by: the_list.ListRequester = the_list.RequestedBy.NATE) -> the_list.ListItem:
         changes: the_list.ItemChanges = {
             "state": the_list.ItemState.SCHEDULED, "schedule": self.schedule, "producer": self.producer,
             "unit": self.member.name if self.member.kind == "unit" else "", "item_type": the_list.ItemType.TASK,
         }
         return the_list.add(self.keeper, self.title, owner=self.member.id, source=source, changes=changes,
-                            new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save)
+                            new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save,
+                            requested_by=requested_by)
 
 
 def prepare_scheduled(assignee: str | staff.StaffRow, schedule: Scheduled, members: staff.StaffSnapshot, *,
@@ -986,6 +1051,7 @@ def scheduled_notice(item: the_list.ListItem, keeper: staff.StaffId, members: st
 
 
 class Arguments(argparse.Namespace):
+    for_nate: bool = False
     item_type: str = ""
     assignee: str = ""
     description: str = ""
@@ -1068,7 +1134,7 @@ def test_filing_caller(session: str) -> bool:
 def forward_filing(arguments: list[str], session: str, ssh_program: str) -> int:
     """Carry the Mac hook identity to the natedev filing process."""
     variables = ["env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}"]
-    if test_filing_caller(session):
+    if "--for-nate" not in arguments and test_filing_caller(session):
         try:
             owner = current_filing_caller(session, staff.snapshot())
         except (OSError, record_store.SubmissionConflict) as error:
@@ -1112,6 +1178,7 @@ def main(arguments: list[str] | None = None) -> int:
     _ = parser.add_argument("extra", nargs="?", default="")
     _ = parser.add_argument("--session", default=session, help=argparse.SUPPRESS)
     _ = parser.add_argument("--forwarded-words", type=new_item_dialog.FilingWords, help=argparse.SUPPRESS)
+    _ = parser.add_argument("--for-nate", action="store_true", help="file a request from nate")
     _ = parser.add_argument("--preview", action="store_true", help="read a Scheduled start and repeat without saving")
     args = parser.parse_args(argv, namespace=Arguments())
     if not args.description.strip():
@@ -1124,7 +1191,7 @@ def main(arguments: list[str] | None = None) -> int:
         ):
             raise ValueError("Filing attribution must come from the forwarding session.")
         if on_mac:
-            if not args.preview and not os.environ.get("CODEX_THREAD_ID"):
+            if not args.preview and not args.for_nate and not os.environ.get("CODEX_THREAD_ID"):
                 words_author = _filing_words(session, args.description)
                 argv = [*argv, "--forwarded-words", words_author.value]
             return forward_filing(argv, session, ssh_program)
@@ -1133,16 +1200,24 @@ def main(arguments: list[str] | None = None) -> int:
             return Outcome.FILED
         members = staff.snapshot()
         proof = os.environ.get("NEW_ITEM_CALLER_PROOF", "")
-        if proof:
+        if args.for_nate:
+            caller = LEGACY_FILING_CALLER
+        elif proof:
             caller = FilingCaller.read(cast(object, json.loads(proof))).owner(members)
             if caller.native_session != session:
                 raise StaleFilingCaller("The forwarded New item caller does not match this session.")
         else:
             caller = current_filing_caller(session, members)
+        previous_scope = args.session
         if isinstance(caller, staff.StaffOwner):
             args.session = caller.staff_id
-        words_author = args.forwarded_words or _filing_words(session, args.description)
-        command_filing = _command_filing(session, words_author, members)
+        elif isinstance(caller, staff.LegacyOwner):
+            args.session = caller.row.id
+        command_filing: new_item_dialog.CommandFiling | new_item_dialog.NoCommandFiling = new_item_dialog.NoCommandFiling.RECORDED
+        if session:
+            words_author = (new_item_dialog.FilingWords.NATE if args.for_nate
+                            else args.forwarded_words or _filing_words(session, args.description))
+            command_filing = _command_filing(session, words_author, members)
         if args.item_type == new_item_dialog.SCHEDULED_KIND:
             words = f"{args.description} {args.extra}"
             schedule = _checked_schedule(words)
@@ -1151,7 +1226,10 @@ def main(arguments: list[str] | None = None) -> int:
             key = console_text.draft_key("new-item", args.session, filing.member.id, args.item_type)
             _review_draft(key, args.item_type, run.words)
             _say_schedule(filing.readback)
-            saved = filing.save(source=command_filing.source)
+            requester = (the_list.RequestedBy.NATE if isinstance(caller, LegacyFilingCaller)
+                         else the_list.requester_for(caller.row))
+            source = command_filing.source if isinstance(command_filing, new_item_dialog.CommandFiling) else SOURCE
+            saved = filing.save(source=source, requested_by=requester)
             console_text.clear_refusal(key)
             print(filing_receipt(filing.assignment, saved.id))
             warning = scheduled_notice(saved, filing.keeper, members)
@@ -1172,27 +1250,35 @@ def main(arguments: list[str] | None = None) -> int:
                 print(producer_question(member, mapped, members))
                 return Outcome.NO_PRODUCER
             raise
-        scope = draft_scope(address, args.session, item_type, words)
         reference = args.assignee if "/" in args.assignee else args.assignee.casefold()
+        requester = _draft_requester(caller)
+        sessions = (args.session, session, previous_scope) if isinstance(caller, staff.LegacyOwner) else (args.session,)
+        scopes = {identity: draft_scope(address, identity, item_type, words) for identity in sessions}
+        scope = scopes[args.session]
 
         def find_draft(assignee: staff.StaffRow | producer_map.UnknownMember
-                       ) -> tuple[Path, PendingListDraft | NoPendingListDraft]:
-            path, draft = _draft_for_reference(scope, reference, assignee)
-            if isinstance(draft, NoPendingListDraft):
-                return _legacy_draft(address, args.session, item_type, words, args.assignee, reference, assignee)
-            return path, draft
+                       ) -> tuple[str, Path, PendingListDraft | NoPendingListDraft]:
+            for draft_session, folder in scopes.items():
+                path, draft = _draft_for_reference(folder, reference, assignee, requester)
+                if isinstance(draft, NoPendingListDraft):
+                    path, draft = _legacy_draft(address, draft_session, item_type, words, args.assignee, reference, assignee)
+                if isinstance(draft, PendingListDraft):
+                    return draft_session, path, draft
+            return args.session, scope, NoPendingListDraft()
 
         title_refusal: the_list.ListError | None = None
         try:
             require_submitted_title(words, FILED_KINDS[item_type])
         except the_list.ListError as error:
-            if isinstance(find_draft(member)[1], NoPendingListDraft):
+            if isinstance(find_draft(member)[2], NoPendingListDraft):
                 raise
             title_refusal = error
         scope.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         producer_note = ""
-        with exclusive(scope.with_suffix(".lock")):
-            path, draft = find_draft(member)
+        with ExitStack() as locks:
+            for folder in sorted(scopes.values()):
+                _ = locks.enter_context(exclusive(folder.with_suffix(".lock")))
+            draft_session, path, draft = find_draft(member)
             if isinstance(draft, NoPendingListDraft):
                 if title_refusal is not None:
                     raise title_refusal
@@ -1211,26 +1297,27 @@ def main(arguments: list[str] | None = None) -> int:
                 key = console_text.draft_key("new-item", args.session, member.id, item_type)
                 _review_draft(key, item_type, words)
                 draft = PendingListDraft("r6-" + secrets.token_hex(16), recipient.id,
-                                         new_item_dialog.PageRecipient.PRODUCER, member.id, reference)
-                path = scope / draft_path(address, args.session, member.id, item_type, words).with_suffix(".draft").name
+                                         new_item_dialog.PageRecipient.PRODUCER, member.id, reference, requester)
+                path = scope / f"{draft.request_id}.draft"
                 scope.mkdir(mode=0o700, exist_ok=True)
-                atomic_file.write_text_atomic(
-                    path, f"{draft.request_id}\n{draft.recipient}\n{draft.routing}\n{draft.assignee}\n{draft.assignee_reference}\n",
-                    new_file_mode=0o600)
+                fields = (draft.request_id, draft.recipient, draft.routing, draft.assignee,
+                          draft.assignee_reference, requester, "")
+                atomic_file.write_text_atomic(path, "\n".join(fields), new_file_mode=0o600)
                 atomic_file.sync_folder(scope.parent)
                 producer_note = producer_line(member, mapped)
             else:
                 options = read_options(address)
-            caller_proof = FilingCaller.from_owner(caller) if isinstance(caller, staff.StaffOwner) else LEGACY_FILING_CALLER
-            reply = post_item(address, options, item_type, draft, words, filing=command_filing, caller=caller_proof)
+            reply = post_item(address, options, item_type, draft, words, filing=command_filing,
+                              caller=filing_identity(caller))
             refused = reply.status == 400 or (reply.status == 409 and not isinstance(caller, staff.StaffOwner)
                                               and reply.fields.get("code") != "already_filed")
             if reply.status == 200 or refused:
                 path.unlink()
-                if path.parent == scope and not any(scope.iterdir()):
-                    scope.rmdir()
+                folder = scopes[draft_session]
+                if path.parent == folder and not any(folder.iterdir()):
+                    folder.rmdir()
             if reply.status == 200:
-                key = console_text.draft_key("new-item", args.session, draft.assignee, item_type)
+                key = console_text.draft_key("new-item", draft_session, draft.assignee, item_type)
                 console_text.clear_refusal(key)
         if reply.status != 200:
             print(f"new_item: {_server_error(reply)}", file=sys.stderr)

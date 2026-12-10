@@ -42,7 +42,8 @@ For a queue attachment, the matching remove row is also required.
 A quote with no line is refused with words that say it is older than the record and that Nate types it again.
 The first typed prompt of each UTC day starts `prompt_ledger.py daily` in its own process.
 It checks the chain and that the last line of the last check is still in place.
-A break sends one message to `alert_to`. Run `./scripts/lib/py scripts/lib/prompt_ledger.py check` to read the chain.
+A break sends one message to the holder of the duty in `alert_to`.
+Run `./scripts/lib/py scripts/lib/prompt_ledger.py check` to read the chain.
 A script that writes the transcript and the record with a correct chain hash still gets past the check.
 The settings have no deny rule for agent writes to the conversation files or the record folder.
 Nate decides each deny rule.
