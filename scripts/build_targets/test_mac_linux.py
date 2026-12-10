@@ -3876,8 +3876,9 @@ with (patch.object(conf, 'read', read_config),
         for entry in Path('/proc').iterdir():
             if entry.name.isdigit():
                 with suppress(OSError):
-                    state, parent, group, session = entry.joinpath('stat').read_text().rpartition(')')[2].split()[:4]
-                    if state != 'Z':
+                    # The name in the stat line can hold bytes that are not UTF-8, so the line stays as bytes.
+                    state, parent, group, session = entry.joinpath('stat').read_bytes().rpartition(b')')[2].split()[:4]
+                    if state != b'Z':
                         found[int(entry.name)] = (int(parent), int(group), int(session))
         return found
 
