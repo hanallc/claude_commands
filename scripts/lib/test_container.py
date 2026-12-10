@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextlib import ExitStack, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from pwd import getpwuid
 from secrets import token_hex
@@ -16,9 +17,11 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
-from typing import cast, final
+from typing import BinaryIO, cast, final
 import unittest
+from unittest.mock import patch
 
 from scripts.lib import build_folders, conf, git_files, process_stop, process_supervisor
 from scripts.lib.python_startup import runtime_test_proof
@@ -37,18 +40,15 @@ def _git_mounts(checkout: Path, installed: Path, live_state: Path) -> list[str]:
     stores, _, unreadable = git_files.object_stores(objects, {}, deadline, on_missing_alternate=missing.add)
     if unreadable:
         raise ValueError(f"{objects}: {unreadable}")
-    alternates = sorted(stores - missing - {objects})
     installed_objects = installed / ".git/objects"
-    for store in alternates:
+    stores.discard(objects)
+    for store in sorted(stores):
         if (live_state.is_relative_to(store) or store.is_relative_to(live_state)
-                or (installed_objects.is_relative_to(store) and store != installed_objects)):
+                or (store != installed_objects
+                    and (store.is_relative_to(installed) or installed.is_relative_to(store)))):
             raise ValueError(f"{store}: a Git alternate overlaps a protected folder")
+    alternates = sorted(stores - missing)
     mounts: list[str] = []
-    needs_mountpoints = any(store.is_relative_to(installed)
-                           and not (checkout / store.relative_to(installed)).is_dir() for store in alternates)
-    if needs_mountpoints:
-        # Bubblewrap creates missing mount points in memory.
-        mounts.extend(("--overlay-src", str(checkout), "--tmp-overlay", str(installed)))
     for store in alternates:
         if store == installed_objects:
             # Keep local objects visible with the borrowed objects at the same path.
@@ -57,8 +57,6 @@ def _git_mounts(checkout: Path, installed: Path, live_state: Path) -> list[str]:
             mounts.extend(("--ro-overlay", str(store)))
         else:
             mounts.extend(("--ro-bind", str(store), str(store)))
-    if needs_mountpoints:
-        mounts.extend(("--remount-ro", str(installed)))
     return mounts
 
 
@@ -137,6 +135,30 @@ def stop_scope(unit: str, seconds: float, events: Path | None = None) -> None:
             _ = poller.poll(remaining * 1000)
 
 
+@dataclass(frozen=True)
+class _PreparingContainer:
+    executable: Path
+    parent: socket.socket
+    child: socket.socket
+    ready: BinaryIO
+    writer: BinaryIO
+    resources: ExitStack
+
+
+@dataclass(frozen=True)
+class _RunningContainer:
+    events: Path
+    supervisor: int
+
+
+class _ScopeCleanup:
+    """The launch retains only the scope name for cleanup."""
+
+
+class _StoppedContainer:
+    """The scope is empty."""
+
+
 @final
 class ContainerLaunch:
     """Prepare one module launch and keep its scope until cleanup completes."""
@@ -146,69 +168,115 @@ class ContainerLaunch:
         program = shutil.which("bwrap")
         if program is None:
             raise ValueError("A test container requires bwrap")
-        self._executable = Path(program).resolve(strict=True)
+        executable = Path(program).resolve(strict=True)
         self.unit = f"{_SCOPE_PREFIX}{token_hex(16)}.scope"
-        self._events: Path | None = None
-        self._supervisor: int | None = None
-        self._stopped = False
+        opened = resources.enter_context(ExitStack())
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        self._parent = resources.enter_context(parent)
-        self._child = resources.enter_context(child)
+        _ = opened.enter_context(parent)
+        _ = opened.enter_context(child)
         reader, writer = os.pipe()
-        self._ready = resources.enter_context(os.fdopen(reader, "rb", buffering=0))
-        self._writer = resources.enter_context(os.fdopen(writer, "wb", buffering=0))
+        ready = opened.enter_context(os.fdopen(reader, "rb", buffering=0))
+        ready_writer = opened.enter_context(os.fdopen(writer, "wb", buffering=0))
+        self._state: _PreparingContainer | _RunningContainer | _ScopeCleanup | _StoppedContainer
+        self._state = _PreparingContainer(executable, parent, child, ready, ready_writer, opened)
         scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
                  *process_stop.scope_slice_args("builds.slice", environment=environment), f"--unit={self.unit}", "--"]
-        self.argv = [*scope, *_container_argv(str(self._executable), argv, checkout, run_folder, writer)]
+        self.argv = [*scope, *_container_argv(str(executable), argv, checkout, run_folder, writer)]
         self.environment = {**environment, runtime_test_proof.GATE_CONTAINER_PROOF_FD: str(child.fileno())}
         self.descriptors = (*descriptors, child.fileno(), writer)
 
     def confirm(self, pid: int, source: int) -> None:
         """Check the launcher executable and find the supervisor in its scope."""
-        self._child.close()
-        self._writer.close()
-        if not select.select([self._ready], [], [], _START_SECONDS)[0]:
-            raise TimeoutError("The test container did not report that it started")
-        data = self._ready.read(4096)
-        if not data:
-            raise ValueError("The test container did not start")
-        proof = runtime_test_proof.container_parent_proof(pid, self._executable.stat(), source)
-        group = runtime_test_proof.process_cgroup(pid)
-        self._events = _scope_events(group, self.unit)
-        fields = cast(dict[str, object], json.loads(data))
-        supervisor = fields.get("child-pid")
-        if type(supervisor) is not int or supervisor <= 1:
-            raise ValueError("The test container did not report its supervisor")
-        descriptor = os.pidfd_open(supervisor)
-        try:
-            if os.getpgid(supervisor) != pid or runtime_test_proof.process_cgroup(supervisor) != group:
-                raise ValueError("The test supervisor is outside its module scope")
-            _ = self._parent.send(proof)
-        except BaseException:
-            os.close(descriptor)
-            raise
-        self._supervisor = descriptor
+        state = self._state
+        if not isinstance(state, _PreparingContainer):
+            raise ValueError("The test container is no longer preparing to start")
+        self._state = _ScopeCleanup()
+        with state.resources:
+            state.child.close()
+            state.writer.close()
+            if not select.select([state.ready], [], [], _START_SECONDS)[0]:
+                raise TimeoutError("The test container did not report that it started")
+            data = state.ready.read(4096)
+            if not data:
+                raise ValueError("The test container did not start")
+            proof = runtime_test_proof.container_parent_proof(pid, state.executable.stat(), source)
+            group = runtime_test_proof.process_cgroup(pid)
+            events = _scope_events(group, self.unit)
+            fields = cast(dict[str, object], json.loads(data))
+            supervisor = fields.get("child-pid")
+            if type(supervisor) is not int or supervisor <= 1:
+                raise ValueError("The test container did not report its supervisor")
+            descriptor = os.pidfd_open(supervisor)
+            try:
+                if os.getpgid(supervisor) != pid or runtime_test_proof.process_cgroup(supervisor) != group:
+                    raise ValueError("The test supervisor is outside its module scope")
+                _ = state.parent.send(proof)
+                self._state = _RunningContainer(events, descriptor)
+            except BaseException:
+                os.close(descriptor)
+                raise
 
     def terminate(self) -> None:
         """Give the supervisor time to clean up before the scope stops."""
-        if self._supervisor is not None:
+        state = self._state
+        if isinstance(state, _RunningContainer):
             with suppress(ProcessLookupError):
-                signal.pidfd_send_signal(self._supervisor, signal.SIGTERM)
+                signal.pidfd_send_signal(state.supervisor, signal.SIGTERM)
 
     def finish(self, seconds: float) -> None:
-        if self._stopped:
+        state = self._state
+        if isinstance(state, _StoppedContainer):
             return
-        try:
-            stop_scope(self.unit, seconds, self._events)
-        finally:
-            if self._supervisor is not None:
-                os.close(self._supervisor)
-                self._supervisor = None
-        self._stopped = True
+        self._state = _ScopeCleanup()
+        if isinstance(state, _RunningContainer):
+            try:
+                stop_scope(self.unit, seconds, state.events)
+            finally:
+                os.close(state.supervisor)
+        else:
+            if isinstance(state, _PreparingContainer):
+                state.resources.close()
+            stop_scope(self.unit, seconds)
+        self._state = _StoppedContainer()
 
 
 @final
 class StateFolderCanary(unittest.TestCase):
+    def test_refuse_alternate_overlapping_the_installed_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            installed = root / ".claude"
+            checkout = root / "copy"
+            alternates = checkout / ".git/objects/info/alternates"
+            alternates.parent.mkdir(parents=True)
+            for store in (installed / ".git/hooks", installed / ".git/objects/pack", installed.parent):
+                with self.subTest(store=store):
+                    store.mkdir(parents=True, exist_ok=True)
+                    _ = alternates.write_text(f"{store}\n", encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "a Git alternate overlaps a protected folder"):
+                        _ = _git_mounts(checkout, installed, root / "state")
+
+    def test_refuse_unverified_container_sender(self) -> None:
+        if sys.platform != "linux":
+            self.skipTest("requires Linux process credentials")
+        gate_source = Path(__file__).resolve().parents[1] / "production/gate.py"
+        proof = runtime_test_proof
+        parent = os.getppid()
+        launcher = os.getpid()
+        sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with (sender, receiver, gate_source.open("rb") as source,
+              patch.object(proof, "_parent_and_session", return_value=(parent, launcher)),
+              patch.object(os, "getppid", return_value=launcher)):
+            environment = {"GATE_PARENT_PID": str(parent),
+                           proof.GATE_CONTAINER_PROOF_FD: str(receiver.fileno()),
+                           proof.GATE_PARENT_SOURCE_FD: str(source.fileno())}
+            executable = Path(sys.executable).stat()
+            source_status = os.fstat(source.fileno())
+            fields = (launcher, executable.st_dev, executable.st_ino, source_status.st_dev, source_status.st_ino)
+            _ = sender.send(" ".join(map(str, fields)).encode("ascii"))
+            with patch.dict(os.environ, environment):
+                self.assertIsInstance(proof.gate_parent(), proof.UnverifiedGateParent)
+
     def test_state_is_private_and_writable(self) -> None:
         attempt = os.environ.get(build_folders.GATE_MODULE_TEMP_DIR)
         if not attempt or sys.platform != "linux" or conf.local_host_key_name() != "natedev":
@@ -225,12 +293,24 @@ class StateFolderCanary(unittest.TestCase):
         self.assertEqual((private_state / witness).read_text(encoding="utf-8"), "private state\n")
 
     def test_gate_parent_through_bwrap(self) -> None:
+        if sys.platform != "linux" or conf.local_host_key_name() != "natedev":
+            self.skipTest("requires the natedev Linux container route")
+        if not all(shutil.which(program) for program in ("bwrap", "systemd-run", "systemctl")):
+            self.skipTest("requires Bubblewrap and a systemd user manager")
+        try:
+            manager = subprocess.run(["systemctl", "--user", "show", "--property=Version", "--value"],
+                                     capture_output=True, check=False, timeout=5)
+        except subprocess.TimeoutExpired:
+            self.skipTest("requires a responsive systemd user manager")
+        if manager.returncode or not manager.stdout.strip():
+            self.skipTest("requires a systemd user manager")
         source = Path(__file__).resolve().parents[2]
         command = [str(source / "scripts/lib/py"), "-c", _GATE_FIXTURE, _PROBE, _OTHER_LAUNCHER]
         result = process_supervisor.run(command, cwd=source, timeout=90)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(result.stdout.splitlines(), [
             "linked checkout refused",
+            "scope active with BUILDLOG_SCOPE=0",
             "verified",
             "local and borrowed Git objects read from both checkout paths",
             "no Git files copied",
@@ -247,7 +327,13 @@ import sys
 
 source, home, checkout, attempt = map(Path, sys.argv[1:])
 sys.path.insert(0, str(source))
-from scripts.lib.python_startup.runtime_test_proof import VerifiedContainerGateParent, gate_parent
+from scripts.lib.python_startup.runtime_test_proof import VerifiedContainerGateParent, gate_parent, process_cgroup
+
+from scripts.lib.test_container import _SCOPE_PATTERN
+
+assert os.environ["BUILDLOG_SCOPE"] == "0"
+assert _SCOPE_PATTERN.fullmatch(Path(process_cgroup(os.getpid())).name)
+print("scope active with BUILDLOG_SCOPE=0", flush=True)
 
 parent = gate_parent()
 assert isinstance(parent, VerifiedContainerGateParent) and parent.pid
@@ -326,7 +412,7 @@ with tempfile.TemporaryDirectory() as directory:
     installed = home / ".claude"
     checkout = root / "checkout"
     seed = root / "seed"
-    environment = fixture_git_environment(root)
+    environment = {**fixture_git_environment(root), "BUILDLOG_SCOPE": "0"}
     def git(*words, cwd):
         return subprocess.check_output(
             ["git", *words], cwd=cwd, env=environment, stderr=subprocess.PIPE, text=True)
