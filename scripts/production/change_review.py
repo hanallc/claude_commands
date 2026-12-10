@@ -3288,6 +3288,43 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
     return [row.markdown for row in written]
 
 
+# List 2649: the Review log names this closer, so a row that the backfill closed never reads as nate's verdict.
+BACKFILL_CLOSER = "List 2649 backfill"
+
+
+def close_backfilled_entries(keys: Collection[tuple[str, str]], verdict: str, production: Path, day: date) -> list[str]:
+    """List 2649: move each open entry row of keys to Reviewed as the backfill tool, not as nate.
+
+    keys holds (item, short merge) pairs. Only a row with the check words of a record entry and no verdict moves.
+    No verdict exchange runs, so no verdict message goes to a unit or a showrunner. Return the closed row ids.
+    """
+    folder = lists_directory()
+    closed: list[str] = []
+    for path in sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []:
+        for row in review_snapshot(path).pending:
+            found = _HASH.search(row.get("Merged", ""))
+            if (found is None or (_plain(row.get(ITEM, "")), found[0][:SHORT]) not in keys
+                    or row.get("Verdict") or not record_entry(row.get(CHECK, ""))):
+                continue
+            if _edit(path, production, day, _backfill_close(path, row["#"], verdict, day), lambda _: f"backfill close {row['#']}"):
+                closed.append(f"{_owner(path)}/{row['#']}")
+    return closed
+
+
+def _backfill_close(path: Path, row: str, verdict: str, day: date) -> Callable[[list[str]], bool]:
+    def write(lines: list[str]) -> bool:
+        columns, first, end = _table(path, lines, SECTION)
+        index = next((index for index in range(first, end) if lines[index].startswith(f"| {row} |")), None)
+        if index is None:
+            return False
+        cells = dict(zip(columns, _table_cells(lines.pop(index), columns)))
+        append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), BACKFILL_CLOSER, f"closed: {verdict}"))
+        _move_to_reviewed(path, lines, cells, verdict, day)
+        return True
+
+    return write
+
+
 def remove_changes(merge: str, production: Path) -> list[str]:
     """List 2607: a merge that never reaches main takes back the entries it added before its push."""
     folder = lists_directory()

@@ -485,6 +485,68 @@ def backfill_report(rows: Sequence[Backfill], *, write: bool) -> list[str]:
     return lines
 
 
+# List 2649 form (b): nate's verdict for a backfilled entry whose merge gave no Visible line.
+EARLIER_VERDICT = "before Dec 10, no check"
+
+
+@dataclass(frozen=True)
+class EntryAdd:
+    """One saved record with no entry on its item. open: it has Visible lines, so its row stays in To review."""
+
+    record: DeliveryRecord
+    open: bool
+
+
+def entries_to_add(repo: Path, since: str, *, branch: str = "origin/main",
+                   saved: Sequence[DeliveryRecord] | None = None) -> list[EntryAdd]:
+    """List 2649: each record of a delivery to main since a date whose item has no entry for that merge."""
+    # The rows go on the list oldest first, as add_changes adds them.
+    order = {sha: place for place, sha in enumerate(_main_since(repo, since, branch))}
+    have = change_review.entry_keys()
+    found = [record for record in (records() if saved is None else saved)
+             if record.merge in order and not _added(record, have)]
+    return [EntryAdd(record, bool(record.review_lines)) for record in sorted(found, key=lambda record: order[record.merge])]
+
+
+def add_entries(repo: Path, production: Path, since: str, *, write: bool,
+                branch: str = "origin/main") -> list[str]:
+    """List 2649: add the entry of each record with none; without write this is the rehearsal and changes nothing.
+
+    A record with Visible lines gets an open row. The backfill tool closes each other row as EARLIER_VERDICT,
+    with no verdict exchange. Each row goes to the list of its merge's producer, as at a main push;
+    production is the list for a merge with no known producer. A rerun closes rows that a stop left open.
+    """
+    pending = entries_to_add(repo, since, branch=branch)
+    lines = [f"{'open' if row.open else 'reviewed'}\t{row.record.item}\t{row.record.merge[:10]}\t"
+             + f"{_row_production(row.record.merge, production)}\t{row.record.summary()}" for row in pending]
+    opened = sum(1 for row in pending if row.open)
+    verb = "added" if write else "would add"
+    lines.append(f"{len(pending)} entry(s) not added: {verb} {opened} open row(s) and {len(pending) - opened} "
+                 + f"Reviewed row(s) ({EARLIER_VERDICT})")
+    if not write:
+        return lines
+    if pending:
+        merges = tuple(dict.fromkeys(row.record.merge for row in pending))
+        _ = change_review.list_ready_rows(repo, production, "main", selection=change_review.AddBeforePush(merges))
+    on_main = set(_main_since(repo, since, branch))
+    hidden = {(record.item, record.merge[:change_review.SHORT]) for record in records()
+              if record.merge in on_main and not record.review_lines}
+    closed = change_review.close_backfilled_entries(hidden, EARLIER_VERDICT, production, change_review.now().date())
+    lines.append(f"closed {len(closed)} row(s) as {EARLIER_VERDICT}: " + (", ".join(closed) or "none"))
+    return lines
+
+
+def _main_since(repo: Path, since: str, branch: str) -> list[str]:
+    """Each commit on the branch since a date, oldest first: a record's merge is one of them when it is on main."""
+    return _git(repo, "rev-list", "--reverse", f"--since={since}", branch, "--").split()
+
+
+def _row_production(merge: str, production: Path) -> str:
+    """The producer whose list gets the row, or the given production when the merge has no known producer."""
+    producer = change_review.merge_producer(merge)
+    return f"producer {producer}" if isinstance(producer, str) else f"no producer: {production.stem}"
+
+
 def report(result: Count) -> list[str]:
     lines = [f"deliveries {result.deliveries} = entries {result.entries} + {NO_VISIBLE_CHANGE} {result.no_visible}"
              + f" + tune {result.tunes} + tool {result.tools}; missing {len(result.missing)}, unresolved {len(result.unresolved)}, duplicates {len(result.duplicates)}"]
@@ -514,6 +576,11 @@ def main(argv: list[str]) -> int:
     _ = filling.add_argument("--since", required=True)
     _ = filling.add_argument("--write", action="store_true")
     _ = filling.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
+    entering = commands.add_parser("add-entries", help="List 2649: rehearse, or with --write add, each missing entry")
+    _ = entering.add_argument("--since", required=True)
+    _ = entering.add_argument("--production", required=True, help="the showrunner whose list gets the rows")
+    _ = entering.add_argument("--write", action="store_true")
+    _ = entering.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
     hidden = commands.add_parser("no-visible-change")
     _ = hidden.add_argument("--source", required=True)
     _ = hidden.add_argument("--item", required=True)
@@ -536,6 +603,11 @@ def main(argv: list[str]) -> int:
             writing = cast(bool, options.write)
             print("\n".join(backfill_report(backfill(cast(Path, options.repo), cast(str, options.since), write=writing),
                                              write=writing)))
+            return 0
+        if command == "add-entries":
+            _ = _git(cast(Path, options.repo), "fetch", "-q", "origin", "main")
+            print("\n".join(add_entries(cast(Path, options.repo), change_review.production_doc(cast(str, options.production)),
+                                         cast(str, options.since), write=cast(bool, options.write))))
             return 0
         if command == "record":
             item = cast(str, options.item)

@@ -278,6 +278,27 @@ class MergeRecordTests(unittest.TestCase):
         self.assertTrue(change_review.record_entry("Ask the item's team for check steps. You see: x", hidden=False))
         self.assertFalse(change_review.record_entry("Nothing to check. You see: x", hidden=False))
 
+    def _two_recorded_merges(self) -> tuple[str, str]:
+        """One merge with a Visible line (L12) and one with none (L13)."""
+        seen_source, seen = self.unit_merge("work for List 12\n\nChange-Review: Clear numbers | Open the page | Plain numbers",
+                                            phase="l12")
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, seen_source, f"{seen}^1", seen, "main", phase="l12")
+        plain_source, plain = self.unit_merge("work for List 13", phase="l13")
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, plain_source, f"{plain}^1", plain, "main", phase="l13")
+        return seen, plain
+
+    def test_the_entry_rehearsal_names_each_missing_entry_and_writes_nothing(self) -> None:
+        """List 2649: a record with a Visible line gets an open row; the other goes to Reviewed."""
+        seen, plain = self._two_recorded_merges()
+        with (mock.patch.object(change_review, "entry_keys", return_value=set()),
+              mock.patch.object(change_review, "list_ready_rows") as add):
+            lines = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=False, branch="main")
+        add.assert_not_called()
+        self.assertEqual([line.split("\t")[:3] for line in lines[:-1]],
+                         [["open", "L12", seen[:10]], ["reviewed", "L13", plain[:10]]])
+        self.assertEqual(lines[-1], "2 entry(s) not added: would add 1 open row(s) and 1 Reviewed row(s) "
+                                    + f"({merge_records.EARLIER_VERDICT})")
+
     def test_a_confirmed_hidden_entry_closes_as_reviewed(self) -> None:
         source, merge = self.unit_merge("runner work\n\nChange-Review: none — test runner only", phase="l14")
         _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main", phase="l14")
