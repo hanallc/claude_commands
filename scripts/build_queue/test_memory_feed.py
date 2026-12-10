@@ -102,6 +102,7 @@ class _MergeFeedRows(TypedDict):
 REQUEST_TOKEN_DUMP = memory_feed.request_token_dump
 STEVIE_OUTPUT = memory_feed.stevie_output
 STEVE_JOURNAL = memory_feed.steve_journal
+SCHEDULE_REFRESH = scheduled_runs.ScheduledRuns.refresh
 FIXTURE_GUEST_REPORT_SECONDS = 2
 FIXTURE_GUEST_START_LIMIT = mac_linux.TRANSFER_ALLOWANCE_SECONDS + FIXTURE_GUEST_REPORT_SECONDS
 FIXTURE_GUEST_CPU_NOT_REPORTED = CpuNotReported()
@@ -5009,7 +5010,7 @@ const refresh = createPageRefresh(tick);
         report = cast(dict[str, object], json.loads((self.output / memory_feed.REPORT_NAME).read_text()))
         self.assertEqual(report["scheduled_runs"], {"error": "Scheduled runs are unavailable."})
 
-    def test_scheduled_runs_lists_the_director_group_scan_without_the_recovery_timers(self) -> None:
+    def test_scheduled_runs_excludes_the_director_group_scan_and_recovery_timers(self) -> None:
         _ = write_config_fixture(self.root / "machines.conf")
         scan = "director-group-scan-linux"
         recovery = (
@@ -5020,15 +5021,34 @@ const refresh = createPageRefresh(tick);
             "director-group-recovery-linux-e2f66caaee5c7f68cbaf7e28",
             "director-group-recovery-linux-582ff163bb6e67d144a7373b",
         )
-        fixture = TimerFixture((scan, *recovery))
+        fixture = TimerFixture((SYNC, scan, *recovery))
         with mock.patch.object(subprocess, "run", side_effect=fixture.run):
             timers = scheduled_runs.read_timers()
 
         self.assertEqual(timers.missing, [])
         timer, = timers.known
-        self.assertEqual((timer.name, timer.service, timer.label),
-                         (f"{scan}.timer", f"{scan}.service", "Director group scan"))
-        self.assertEqual(timer.description, "Restarts recovery for saved director message groups.")
+        self.assertEqual((timer.name, timer.service), (f"{SYNC}.timer", f"{SYNC}.service"))
+        self.assertFalse(any(scan in argument for command in fixture.commands for argument in command))
+
+    def test_a_scheduled_systemctl_timeout_publishes_the_card_error(self) -> None:
+        settings = memory_feed.read_configuration()
+        command = ("systemctl", "--user", "list-timers", "--all", "--output=json", "--no-pager")
+
+        def hung_timer_list(args: tuple[str, ...], *, timeout: int, **_options: object) -> None:
+            self.assertEqual(args, command)
+            self.assertEqual(timeout, settings.report_refresh_seconds)
+            raise subprocess.TimeoutExpired(args, timeout)
+
+        run = mock.Mock(side_effect=hung_timer_list)
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())),
+              mock.patch.object(scheduled_runs.ScheduledRuns, "refresh", new=SCHEDULE_REFRESH),
+              mock.patch.object(scheduled_runs, "subprocess", mock.Mock(wraps=subprocess, run=run))):
+            self.assertEqual(memory_feed.main(["--once"]), 0)
+
+        run.assert_called_once()
+        report = cast(dict[str, object], json.loads((self.output / memory_feed.REPORT_NAME).read_text()))
+        self.assertEqual(report["scheduled_runs"], {"error": "Scheduled runs are unavailable."})
 
     def test_mac_readings_follow_the_configured_refresh_window(self) -> None:
         for interval, expected in ((30, [710001, 710001, 710002]), (60, [710001, 710001, 710001])):
@@ -5966,6 +5986,8 @@ const refresh = createPageRefresh(tick);
                         getattr(memory_feed, sys.argv[2]).InstalledSchemaRevision)
                     with (mock.patch.object(memory_feed.program_memory_feed, 'configured_feed', return_value=None),
                           mock.patch.object(memory_feed.queue_view, 'refresh_mac_builds'),
+                          mock.patch.object(memory_feed.scheduled_runs.ScheduledRuns, 'refresh',
+                            return_value={'read_at': 200001, 'zone': 'UTC', 'jobs': []}),
                           mock.patch.object(memory_feed, 'STEVE_DUMP_COMMAND', (str(memory_feed.PROC / 'missing-steve'),)),
                           mock.patch.object(memory_feed, 'steve_journal', return_value=''),
                           mock.patch.object(memory_feed, 'report_reading',

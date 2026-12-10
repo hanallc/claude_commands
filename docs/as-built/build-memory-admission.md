@@ -3732,30 +3732,32 @@ The confirmation uses the table numbers, including the places of waits without h
 
 ### Scheduled runs
 
-The Builds page shows one timeline row for each natedev user timer except `producer-batch-*`.
+The Builds page shows one timeline row for each natedev user timer except `producer-batch-*` and `director-group-*`.
 It shows the last 24 hours by default. The second window shows the last seven days.
 Each green mark shows a passed invocation. Each red mark shows a failed invocation.
 The report combines overlapping marks at the display resolution and keeps exact run counts.
 Each row counts all invocations of the timer's service, including those from other triggers.
-An invocation gets a result when systemd records its end.
+A selected `Type=simple` service shows as running while systemd reports that invocation as active.
+Its start record does not count as a passed run. The timeline needs a completion record to count a result.
 The tooltip shows the job description, the systemd schedule, and the next run in the user’s time zone.
 The schedule also describes active path units that can start the same service.
-`scheduled_run_texts.py` holds the job names and descriptions.
+`scheduled_run_texts.py` holds the names and descriptions for the timers that the page shows.
 If a timer has no description, the page names that timer and shows the other jobs.
 
 The existing report refresh publishes the timeline in `report.json`.
-It uses three systemctl calls for timer inventory, timer properties, and active path units.
-It uses one journal read for invocation boundaries.
-The first refresh and each change to the service set read seven days.
-Other refreshes read from the previous refresh with a two-second overlap.
-The report refresh runs every 300 seconds by default.
+It uses three systemctl calls for timer inventory, timer and service properties, and active path units.
+The feed streams invocation boundaries from the journal and keeps seven days of results.
+It reads seven days of journal records for each new service. It reads retained services from the previous refresh time.
+`report_refresh_seconds` sets the refresh interval and the timeout for each systemctl and journalctl call.
+Its default is 300 seconds. A timed-out refresh shows an error in the card.
 The background task updates the marks for both time windows. The live memory refresh does not wait for it.
 
 A row selection requests the two newest excerpts from `/console/builds/scheduled-runs`.
 The route accepts same-origin GET requests on the Tailscale address.
 It rejects unknown timers and cursors outside the report's seven-day window.
 Each Load 10 more click requests up to ten older excerpts.
-The browser requests updated excerpts for the visible logs when the timeline refreshes.
+When the timeline refreshes, the browser requests only the newest log for the selected timer.
+The browser keeps older excerpts it has already loaded.
 The log reader reads service output for each selected invocation.
 For a nightly invocation, the reader shows the test failure and result lines when available.
 It joins a failed nightly invocation to the main red result that finished during it.

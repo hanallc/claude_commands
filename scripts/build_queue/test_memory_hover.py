@@ -429,7 +429,7 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(cast(dict[str, object], reply["result"])["value"], "Scheduled runs checked")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled runs view.")
-    def test_an_open_scheduled_row_refreshes_logs_and_fix_times(self) -> None:
+    def test_an_open_scheduled_row_refreshes_one_log_and_keeps_older_logs(self) -> None:
         from scripts.build_queue.test_scheduled_runs import NIGHTLY, READ_AT
 
         with tempfile.TemporaryDirectory(prefix="scheduled-refresh-") as directory:
@@ -457,7 +457,7 @@ class MemoryHoverTests(unittest.TestCase):
   await readReport("initial");
   const waitForLogs = () => new Promise(resolve => {
     const observer = new MutationObserver(() => {
-      if (document.querySelector("#scheduled-log-count").textContent.startsWith("Showing")) {
+      if (document.querySelector("#scheduled-log-count").textContent.includes("Showing")) {
         observer.disconnect();
         resolve();
       }
@@ -467,17 +467,25 @@ class MemoryHoverTests(unittest.TestCase):
   let displayed = waitForLogs();
   document.querySelector("[data-scheduled-timer]").click();
   await displayed;
+  displayed = waitForLogs();
+  document.querySelector("#scheduled-load-more").click();
+  await displayed;
   const picked = fixtureLogs[0];
   picked.fixed_at = picked.end + 120;
+  const refreshed = fixtureReport.scheduled_runs;
+  refreshed.read_at += 300;
+  displayed = waitForLogs();
+  renderScheduledRuns(structuredClone(refreshed));
+  await displayed;
   const newRun = {...picked, id: "f".repeat(32), start: picked.start + 60, end: picked.end + 60,
     lines: ["newest output"], fixed_at: null};
   fixtureLogs.unshift(newRun);
-  const refreshed = fixtureReport.scheduled_runs;
   refreshed.read_at += 300;
   refreshed.jobs[0].week.count = 4;
   refreshed.jobs[0].day.count = 4;
+  refreshed.jobs[0].week.running = 1;
   displayed = waitForLogs();
-  renderScheduledRuns(refreshed);
+  renderScheduledRuns(structuredClone(refreshed));
   await displayed;
   return {
     logRequests: fixtureLogRequests.map(batch => batch.length),
@@ -491,8 +499,8 @@ class MemoryHoverTests(unittest.TestCase):
                 _ = browser.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": hook["identifier"]}, session)
         self.assertNotIn("exceptionDetails", reply, reply)
         self.assertEqual(cast(dict[str, object], reply["result"])["value"], {
-            "logRequests": [2, 2], "shown": ["newest output", "fixture log 0"],
-            "fixed": True, "count": "Showing 2 of 4 runs.",
+            "logRequests": [2, 1, 1, 1], "shown": ["newest output", "fixture log 0", "fixture log 1", "fixture log 2"],
+            "fixed": True, "count": "Running. Showing 4 of 4 runs.",
         })
 
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:

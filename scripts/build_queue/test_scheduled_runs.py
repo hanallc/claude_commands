@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 import json
 import os
 import re
+import signal
 import subprocess
+import sys
+from textwrap import dedent
+import tracemalloc
 import unittest
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from collections.abc import Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast, override
@@ -55,6 +60,16 @@ class TimerFixture:
         self.journal: list[dict[str, str]] = []
         self.commands: list[tuple[str, ...]] = []
         self.paths: list[dict[str, str]] = []
+        self.service_properties: dict[str, dict[str, str]] = {}
+
+    @contextmanager
+    def commands_from_fixture(self) -> Generator[None]:
+        with (mock.patch.object(subprocess, "run", side_effect=self.run),
+              mock.patch.object(scheduled_runs, "journal_lines", side_effect=self.lines)):
+            yield
+
+    def lines(self, *command: str) -> Generator[bytes]:
+        yield from self.run(command).stdout.encode().splitlines()
 
     def run(self, command: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
         self.commands.append(tuple(command))
@@ -67,13 +82,16 @@ class TimerFixture:
         elif command[0] == "systemctl" and "list-paths" in command:
             output = json.dumps(self.paths)
         elif command[0] == "systemctl" and "show" in command:
-            output = "\n\n".join(
+            timer_properties = [
                 f"Id={timer}.timer\nUnit={timer}.service\nNextElapseUSecRealtime=@{timestamp // 1_000_000}\n"
                 + ("TimersCalendar={ OnCalendar=*-*-* 03:00:00 America/New_York ; next_elapse="
                    + f"@{timestamp // 1_000_000} }}\n" if timer == NIGHTLY else
                    "TimersMonotonic={ OnUnitInactiveUSec=15min ; next_elapse=1h }\n")
                 for timer in self.timers if f"{timer}.timer" in command
-            )
+            ]
+            services = ["\n".join([f"Id={name}", *(f"{key}={value}" for key, value in properties.items())])
+                        for name, properties in self.service_properties.items() if name in command]
+            output = "\n\n".join([*timer_properties, *services])
         elif command[0] == "journalctl":
             matches: dict[str, set[str]] = {}
             for argument in command:
@@ -120,6 +138,7 @@ class ScheduledRunsTests(unittest.TestCase):
         config = root / "config"
         _ = write_config_fixture(config / "the_list.conf")
         _ = write_config_fixture(config / "machines.conf")
+        _ = write_config_fixture(config / "memory_feed.conf")
         _ = self.enterContext(isolated_staff_file(root / "staff.json", {"CONF_DIR": str(config)}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "GATE_STATE_DIR": str(self.state), "USER_ZONE": "America/New_York",
@@ -137,7 +156,7 @@ class ScheduledRunsTests(unittest.TestCase):
         ):
             timers.journal.extend(journal_run(service, invocation, READ_AT - age, failed=failed))
         timers.journal.extend(journal_run(NIGHTLY, 9, READ_AT - timedelta(minutes=1))[:-1])
-        with mock.patch.object(subprocess, "run", side_effect=timers.run):
+        with timers.commands_from_fixture():
             report = scheduled_runs.ScheduledRuns().refresh(READ_AT)
 
         self.assertEqual(report["read_at"], READ_AT.timestamp())
@@ -170,7 +189,7 @@ class ScheduledRunsTests(unittest.TestCase):
                              "activates": "other.service"})
         for invocation, minutes in ((1, 10), (2, 9)):
             timers.journal.extend(journal_run(SYNC, invocation, READ_AT - timedelta(minutes=minutes), seconds=1))
-        with mock.patch.object(subprocess, "run", side_effect=timers.run):
+        with timers.commands_from_fixture():
             report = scheduled_runs.ScheduledRuns().refresh(READ_AT)
 
         jobs = {job["timer"]: job for job in report["jobs"]}
@@ -190,7 +209,7 @@ class ScheduledRunsTests(unittest.TestCase):
         timers.journal.extend(entries[:-1])
         reader = scheduled_runs.ScheduledRuns()
         later = READ_AT + timedelta(minutes=5)
-        with mock.patch.object(subprocess, "run", side_effect=timers.run):
+        with timers.commands_from_fixture():
             before = reader.refresh(READ_AT)
             timers.journal.append(entries[-1])
             after = reader.refresh(later)
@@ -203,17 +222,102 @@ class ScheduledRunsTests(unittest.TestCase):
             f"{SYNC}.service", start.timestamp(), (start + timedelta(minutes=5)).timestamp(), "passed"))
         history_reads = [command for command in timers.commands if command[0] == "journalctl"]
         self.assertEqual(len(history_reads), 2)
-        first, second = (int(command[command.index("--since") + 1].removeprefix("@"))
-                         for command in history_reads)
-        self.assertEqual(first, (READ_AT - timedelta(days=7)).timestamp())
-        self.assertLessEqual(READ_AT.timestamp() - 5, second)
-        self.assertLessEqual(second, READ_AT.timestamp())
+        first, second = (timers.boundary(command, "--since", 0) for command in history_reads)
+        self.assertEqual(first, (READ_AT - timedelta(days=7)).timestamp() * 1_000_000)
+        self.assertEqual(second, READ_AT.timestamp() * 1_000_000)
+
+    def test_scheduled_history_streams_a_live_size_journal(self) -> None:
+        service = f"{SYNC}.service"
+        at = READ_AT.timestamp()
+        since = at - scheduled_runs.HISTORY_SECONDS
+        runs = 138_013
+        source = dedent("""
+            import json
+            import sys
+
+            count, first, service, started, ended = sys.argv[1:]
+            write = sys.stdout.write
+            for invocation in range(int(count)):
+                moment = int(first) + invocation * 4_000_000
+                row = {"USER_UNIT": service, "USER_INVOCATION_ID": f"{invocation:032x}",
+                       "__CURSOR": "0" * 310}
+                for kind, timestamp in ((started, moment), (ended, moment + 1_000_000)):
+                    write(json.dumps({**row, "MESSAGE_ID": kind, "__REALTIME_TIMESTAMP": str(timestamp)}) + "\\n")
+        """)
+        command = (sys.executable, "-I", "-S", "-c", source, str(runs), str(round(since * 1_000_000)),
+                   service, scheduled_runs.STARTED, scheduled_runs.ACTIVATED)
+        reader = scheduled_runs.ScheduledRuns()
+        tracemalloc.start()
+        try:
+            with mock.patch.object(scheduled_runs, "journal_command", return_value=command):
+                reader.read_history({service}, set(), since, at)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(len(reader.invocations), runs)
+        self.assertIsInstance(reader.invocations[f"{runs - 1:032x}"], scheduled_runs.CompletedInvocation)
+        self.assertLess(peak, 64 * 1024**2)
+
+    def test_scheduled_journal_timeout_stops_the_reader_child(self) -> None:
+        command = (sys.executable, "-I", "-S", "-c", "import sys; sys.stdin.buffer.read()")
+        timeout = scheduled_runs.command_timeout()
+        clock = READ_AT.timestamp()
+        with (subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child,
+              mock.patch.object(scheduled_runs, "monotonic", side_effect=(clock, clock + timeout)),
+              mock.patch.object(subprocess, "Popen", return_value=child),
+              self.assertRaises(subprocess.TimeoutExpired) as expired):
+            _ = list(scheduled_runs.journal_lines(*command))
+        self.assertEqual(expired.exception.timeout, timeout)
+        self.assertEqual(child.returncode, -signal.SIGKILL)
+
+    def test_scheduled_history_reads_seven_days_only_for_new_services(self) -> None:
+        fixture = TimerFixture((SYNC,))
+        fixture.journal.extend(journal_run(SYNC, 1, READ_AT - timedelta(hours=1)))
+        fixture.journal.extend(journal_run(NIGHTLY, 2, READ_AT - timedelta(hours=1)))
+        reader = scheduled_runs.ScheduledRuns()
+
+        with fixture.commands_from_fixture():
+            before = reader.refresh(READ_AT)
+            fixture.timers += (NIGHTLY,)
+            after = reader.refresh(READ_AT + timedelta(minutes=5))
+
+        self.assertEqual({row["name"]: row["week"]["count"] for row in before["jobs"]}, {"Claude sync": 1})
+        self.assertEqual({row["name"]: row["week"]["count"] for row in after["jobs"]},
+                         {"Nightly check": 1, "Claude sync": 1})
+        history = [command for command in fixture.commands if command[0] == "journalctl"]
+        cutoff = int((READ_AT + timedelta(minutes=5, days=-7)).timestamp() * 1_000_000)
+        self.assertEqual([(fixture.boundary(command, "--since", 0),
+                           tuple(arg for arg in command if arg.startswith("USER_UNIT="))) for command in history[1:]],
+                         [(cutoff, (f"USER_UNIT={NIGHTLY}.service",)),
+                          (int(READ_AT.timestamp() * 1_000_000), (f"USER_UNIT={SYNC}.service",))])
+
+    def test_a_simple_service_only_passes_when_it_reports_deactivation(self) -> None:
+        service = f"{SYNC}.service"
+        identity = f"{1:032x}"
+        start = READ_AT - timedelta(minutes=1)
+        entries = journal_run(SYNC, 1, start)
+        fixture = TimerFixture((SYNC,))
+        fixture.journal.append({**entries[0], "MESSAGE_ID": scheduled_runs.ACTIVATED})
+        reader = scheduled_runs.ScheduledRuns()
+
+        fixture.service_properties[service] = {"Type": "simple", "ActiveState": "active", "InvocationID": identity}
+        with fixture.commands_from_fixture():
+            running = reader.refresh(READ_AT)
+            fixture.journal.append({**entries[-1], "MESSAGE_ID": scheduled_runs.DEACTIVATED})
+            fixture.service_properties[service]["ActiveState"] = "inactive"
+            done = reader.refresh(READ_AT + timedelta(minutes=5))
+
+        started, = running["jobs"]
+        ended, = done["jobs"]
+        self.assertEqual(started["week"], {"count": 0, "failed": 0, "marks": "", "running": 1})
+        self.assertEqual(ended["week"]["count"], 1)
+        self.assertNotIn("running", ended["week"])
 
     def test_refresh_keeps_a_small_timeline_and_does_not_read_or_write_excerpts(self) -> None:
         timers = TimerFixture((SYNC,))
         for invocation in range(1, 1801):
             timers.journal.extend(journal_run(SYNC, invocation, READ_AT - timedelta(seconds=400 + invocation)))
-        with mock.patch.object(subprocess, "run", side_effect=timers.run):
+        with timers.commands_from_fixture():
             report = scheduled_runs.ScheduledRuns().refresh(READ_AT)
         history, = [command for command in timers.commands if command[0] == "journalctl"]
         self.assertIn("--output-fields=USER_UNIT,USER_INVOCATION_ID,MESSAGE_ID", history)
@@ -232,7 +336,7 @@ class ScheduledRunsTests(unittest.TestCase):
         timers.journal.extend([*recent, *older, wrong_unit])
         at = int(READ_AT.timestamp() * 1_000_000)
         query = f"timer={SYNC}.timer&at={at}&before={at}&limit=1"
-        with mock.patch.object(subprocess, "run", side_effect=timers.run):
+        with timers.commands_from_fixture():
             first = scheduled_runs.log_page(query, READ_AT)
             before = first["before"]
             self.assertIsInstance(before, int)
@@ -250,7 +354,7 @@ class ScheduledRunsTests(unittest.TestCase):
         start = READ_AT - timedelta(minutes=1)
         timers.journal.extend(journal_run(SYNC, 31, start)[:-1])
         reader = scheduled_runs.ScheduledRuns()
-        with mock.patch.object(subprocess, "run", side_effect=timers.run):
+        with timers.commands_from_fixture():
             _ = reader.refresh(READ_AT)
         self.assertEqual(reader.invocations[f"{31:032x}"], scheduled_runs.RunningInvocation(f"{SYNC}.service", start.timestamp()))
 
@@ -291,7 +395,7 @@ class ScheduledRunsTests(unittest.TestCase):
             _ = the_list.close(keeper.id, similar.id, "Fixed a different error.", source="fixture")
 
         at = int(READ_AT.timestamp() * 1_000_000)
-        with mock.patch.object(subprocess, "run", side_effect=timers.run):
+        with timers.commands_from_fixture():
             page = scheduled_runs.log_page(f"timer={NIGHTLY}.timer&at={at}&before={at}&limit=2", READ_AT)
         logs = page["runs"]
         self.assertEqual((logs[0]["assigned_unit"], logs[0]["assigned_at"], logs[0]["fixed_at"]),
@@ -310,7 +414,7 @@ class ScheduledRunsTests(unittest.TestCase):
 
     def test_a_missing_description_keeps_the_known_jobs_visible(self) -> None:
         timers = TimerFixture((SYNC, "unknown-fixture-job"))
-        with mock.patch.object(subprocess, "run", side_effect=timers.run):
+        with timers.commands_from_fixture():
             report = scheduled_runs.ScheduledRuns().refresh(READ_AT)
         self.assertIn("unknown-fixture-job.timer", report.get("error", ""))
         job, = report["jobs"]

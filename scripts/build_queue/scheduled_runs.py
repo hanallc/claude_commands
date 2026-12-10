@@ -4,21 +4,24 @@ from __future__ import annotations
 
 from base64 import b64encode
 from collections import defaultdict
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Generator, Iterator
 from concurrent.futures import Future
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 import json
 import os
 import re
+from selectors import DefaultSelector, EVENT_READ
 import subprocess
 from threading import Thread
+from time import monotonic
 from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import parse_qs
 from zoneinfo import ZoneInfo
 
-from scripts.build_queue.scheduled_run_texts import TIMER_TEXT as SCHEDULED_TIMER_TEXT
-from scripts.lib import machines
+from scripts.build_queue.scheduled_run_texts import TIMER_TEXT
+from scripts.lib import conf, machines
 from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
 from scripts.production import land_runs, staff, the_list
@@ -30,17 +33,14 @@ LOG_PATH = "/console/builds/scheduled-runs"
 LOG_LINES = 40
 MAX_LOG_LINE = 500
 STARTED = "7d4958e842da4a758f6c1cdc7b36dcc5"
-PASSED = "39f53479d3a045ac8e11786248231fbf"
+ACTIVATED = "39f53479d3a045ac8e11786248231fbf"
+DEACTIVATED = "7ad2d189f7e94e70a38c781354912448"
 FAILED = "d9b373ed55a64feb8242e02dbe79a49c"
 NIGHTLY = "claude-nightly.service"
 INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
 NIGHTLY_RESULT_ID = re.compile(r"(?<![0-9A-Za-z_-])[0-9a-f]{24}(?![0-9A-Za-z_-])")
 NIGHTLY_OUTPUT = r"(--- [A-Za-z0-9_./-]+\.py exit=[0-9-]+ ---|claude-nightly: (red|green)( \(exit [0-9]+\))?)"
-TRANSIENT_TIMER_PREFIXES = ("producer-batch-", "director-group-recovery-")
-TIMER_TEXT = {
-    **SCHEDULED_TIMER_TEXT,
-    "director-group-scan-linux.timer": ("Director group scan", "Restarts recovery for saved director message groups."),
-}
+TRANSIENT_TIMER_PREFIXES = ("producer-batch-", "director-group-")
 
 type RunStatus = Literal["passed", "failed"]
 
@@ -56,6 +56,7 @@ class Marks(TypedDict):
     count: int
     failed: int
     marks: str
+    running: NotRequired[int]
 
 
 class JobRow(TypedDict):
@@ -103,6 +104,8 @@ class Timer:
     next_run: float | None
     label: str
     description: str
+    simple: bool = False
+    active_invocation: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,8 +131,12 @@ class Timers:
         return "Scheduled runs needs timer text for " + ", ".join(self.missing)
 
 
+def command_timeout() -> int:
+    return conf.read_or_repository("memory_feed", missing_keys_from_repository=True).whole("report_refresh_seconds")
+
+
 def command(*args: str, allow_no_matches: bool = False) -> str:
-    result = subprocess.run(args, capture_output=True, text=True, errors="replace", check=False,
+    result = subprocess.run(args, capture_output=True, text=True, errors="replace", check=False, timeout=command_timeout(),
                             env={**os.environ, "LC_ALL": "C"})
     if not (allow_no_matches and result.returncode == 1 and not result.stderr and not result.stdout):
         result.check_returncode()
@@ -155,17 +162,19 @@ def unix_seconds(value: object) -> float | None:
     return None
 
 
-def timer_properties(output: str) -> dict[str, list[str]]:
-    result: dict[str, list[str]] = {}
-    name = ""
-    for line in output.splitlines():
-        key, _, value = line.partition("=")
-        if key == "Id":
-            name = value
-        elif name and key in ("TimersCalendar", "TimersMonotonic"):
-            for match in re.finditer(r"(On\w+)=(.*?)\s+;\s+next_elapse=", value):
-                result.setdefault(name, []).append(f"{match[1]}={match[2]}")
+def unit_properties(properties: str, *units: str) -> dict[str, dict[str, str]]:
+    output = command("systemctl", "--user", "show", "--no-pager", "--property=Id," + properties, "--", *units)
+    result: dict[str, dict[str, str]] = {}
+    for section in output.split("\n\n"):
+        values = {key: value for key, sep, value in (line.partition("=") for line in section.splitlines()) if sep}
+        if "Id" in values:
+            result[values["Id"]] = values
     return result
+
+
+def timer_rules(properties: dict[str, str]) -> list[str]:
+    return [f"{match[1]}={match[2]}" for key in ("TimersCalendar", "TimersMonotonic")
+            for match in re.finditer(r"(On\w+)=(.*?)\s+;\s+next_elapse=", properties.get(key, ""))]
 
 
 def schedule_text(rules: Collection[str], path_conditions: Collection[str], linux_host: str) -> str:
@@ -222,8 +231,8 @@ def read_timers(*, require_text: bool = True) -> Timers:
         raise ValueError(result.diagnostic())
     if not known:
         return result
-    properties = timer_properties(command("systemctl", "--user", "show", "--no-pager",
-                                          "--property=Id,TimersCalendar,TimersMonotonic", "--", *known))
+    services = sorted({service for name in known if (service := text(timers[name], "activates")).endswith(".service")})
+    properties = unit_properties("TimersCalendar,TimersMonotonic,Type,ActiveState,InvocationID", *known, *services)
     paths = path_conditions_by_service()
     hosts = {workstation.platform: workstation.alias for workstation in machines.workstations()}
     linux_host = hosts.get("linux", "Linux")
@@ -231,15 +240,58 @@ def read_timers(*, require_text: bool = True) -> Timers:
     for name in known:
         service = text(timers[name], "activates")
         label, description = TIMER_TEXT[name]
-        schedule = schedule_text(properties.get(name, ()), paths.get(service, ()), linux_host)
+        schedule = schedule_text(timer_rules(properties.get(name, {})), paths.get(service, ()), linux_host)
+        service_properties = properties.get(service, {})
+        active = service_properties.get("InvocationID", "") if service_properties.get("ActiveState") in (
+            "activating", "active", "reloading", "deactivating") else ""
         result.known.append(Timer(name, service, schedule, unix_seconds(timers[name].get("next")), label,
-                                  description.format(linux_host=linux_host, mac_host=mac_host)))
+                                  description.format(linux_host=linux_host, mac_host=mac_host),
+                                  service_properties.get("Type") == "simple", active))
     return result
 
 
+def journal_lines(*args: str) -> Generator[bytes]:
+    timeout = command_timeout()
+    end = monotonic() + timeout
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env={**os.environ, "LC_ALL": "C"}) as child, DefaultSelector() as selector:
+        assert child.stdout is not None and child.stderr is not None
+        stdout, stderr = child.stdout.fileno(), child.stderr.fileno()
+        _ = selector.register(stdout, EVENT_READ)
+        _ = selector.register(stderr, EVENT_READ)
+        partial = b""
+        error = b""
+        try:
+            while selector.get_map():
+                remaining = end - monotonic()
+                if remaining <= 0 or not (ready := selector.select(remaining)):
+                    raise subprocess.TimeoutExpired(args, timeout)
+                for key, _events in ready:
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        _ = selector.unregister(key.fd)
+                    elif key.fd == stderr:
+                        error += chunk[:max(0, MAX_LOG_LINE - len(error))]
+                    else:
+                        lines = (partial + chunk).split(b"\n")
+                        partial = lines.pop()
+                        yield from lines
+            status = child.wait(timeout=max(0, end - monotonic()))
+        finally:
+            if child.returncode is None:
+                child.kill()
+        if status:
+            raise subprocess.CalledProcessError(status, args, stderr=error)
+        if partial:
+            yield partial
+
+
+def journal_command(fields: str, *args: str) -> tuple[str, ...]:
+    return "journalctl", "--user", "--no-pager", "--output=json", "--output-fields=" + fields, *args
+
+
 def journal_rows(fields: str, *args: str) -> Iterator[dict[str, object]]:
-    output = command("journalctl", "--user", "--no-pager", "--output=json",
-                     "--output-fields=" + fields, *args, allow_no_matches="--grep" in args)
+    output = command(*journal_command(fields, *args), allow_no_matches="--grep" in args)
     for line in output.splitlines():
         if line:
             yield json_object(cast(object, json.loads(line)))
@@ -317,6 +369,7 @@ class MarkWindow:
     bins: bytearray
     count: int = 0
     failed: int = 0
+    running: int = 0
 
     def add(self, run: CompletedInvocation) -> None:
         if run.start < self.since:
@@ -331,8 +384,11 @@ class MarkWindow:
         self.failed += failed
 
     def marks(self) -> Marks:
-        return {"count": self.count, "failed": self.failed,
-                "marks": b64encode(self.bins).decode("ascii") if self.count else ""}
+        marks: Marks = {"count": self.count, "failed": self.failed,
+                        "marks": b64encode(self.bins).decode("ascii") if self.count else ""}
+        if self.running:
+            marks["running"] = self.running
+        return marks
 
 
 BOUNDARY_FIELDS = "USER_UNIT,USER_INVOCATION_ID,MESSAGE_ID"
@@ -351,13 +407,18 @@ class ScheduledRuns:
         at = now.timestamp()
         cutoff = at - HISTORY_SECONDS
         services = frozenset(timer.service for timer in timers.known if timer.service.endswith(".service"))
-        since = cutoff if self.read_at is None or self.services != services else max(cutoff, self.read_at - 2)
-        if services:
-            self.read_history(services, since, at)
+        simple = frozenset(timer.service for timer in timers.known if timer.simple)
+        new = services - self.services
+        retained = services & self.services
+        if new:
+            self.read_history(new, simple, cutoff, at)
+        if retained and self.read_at is not None:
+            self.read_history(retained, simple, max(cutoff, self.read_at), at)
         self.read_at, self.services = at, services
         windows = {service: (MarkWindow(at - DAY_SECONDS, DAY_SECONDS, bytearray((MARK_COLUMNS + 3) // 4)),
                              MarkWindow(cutoff, HISTORY_SECONDS, bytearray((MARK_COLUMNS + 3) // 4)))
                    for service in {timer.service for timer in timers.known}}
+        active = {timer.service: timer.active_invocation for timer in timers.known}
         expired: list[str] = []
         for identity, run in self.invocations.items():
             if run.start < cutoff or run.service not in services:
@@ -366,6 +427,10 @@ class ScheduledRuns:
                 day, week = windows[run.service]
                 day.add(run)
                 week.add(run)
+            elif isinstance(run, RunningInvocation) and active[run.service] == identity:
+                day, week = windows[run.service]
+                day.running += day.since <= run.start <= at
+                week.running += run.start <= at
         for identity in expired:
             del self.invocations[identity]
 
@@ -380,21 +445,32 @@ class ScheduledRuns:
             timeline["error"] = timers.diagnostic()
         return timeline
 
-    def read_history(self, services: Collection[str], since: float, until: float) -> None:
-        units = [f"USER_UNIT={service}" for service in sorted(services)]
-        for row in journal_rows(BOUNDARY_FIELDS, "--since", f"@{int(since)}", *units,
-                                f"MESSAGE_ID={STARTED}", f"MESSAGE_ID={PASSED}", f"MESSAGE_ID={FAILED}"):
-            kind, service, identity = (text(row, key) for key in ("MESSAGE_ID", "USER_UNIT", "USER_INVOCATION_ID"))
-            at = unix_seconds(row.get("__REALTIME_TIMESTAMP"))
-            if (at is None or not since <= at <= until or service not in services
-                    or INVOCATION_ID.fullmatch(identity) is None):
-                continue
-            if kind == STARTED:
-                _ = self.invocations.setdefault(identity, RunningInvocation(service, at))
-            elif (kind in (PASSED, FAILED) and isinstance(run := self.invocations.get(identity), RunningInvocation)
-                  and run.service == service and run.start <= at):
-                self.invocations[identity] = CompletedInvocation(service, run.start, at,
-                                                                 "passed" if kind == PASSED else "failed")
+    def read_history(self, services: Collection[str], simple: Collection[str], since: float, until: float) -> None:
+        names = {service: service for service in services}
+        units = [f"USER_UNIT={service}" for service in sorted(names)]
+        args = journal_command(BOUNDARY_FIELDS, "--since", journal_time(round(since * 1_000_000)),
+                               "--until", journal_time(round(until * 1_000_000)), *units,
+                               f"MESSAGE_ID={STARTED}", f"MESSAGE_ID={ACTIVATED}",
+                               f"MESSAGE_ID={DEACTIVATED}", f"MESSAGE_ID={FAILED}")
+        with closing(journal_lines(*args)) as lines:
+            for line in lines:
+                if not line:
+                    continue
+                row = json_object(cast(object, json.loads(line.decode("utf-8", errors="replace"))))
+                kind = text(row, "MESSAGE_ID")
+                service = names.get(text(row, "USER_UNIT"))
+                identity = text(row, "USER_INVOCATION_ID")
+                at = unix_seconds(row.get("__REALTIME_TIMESTAMP"))
+                if (at is None or not since <= at <= until or service is None
+                        or INVOCATION_ID.fullmatch(identity) is None):
+                    continue
+                if kind == STARTED or (service in simple and kind == ACTIVATED):
+                    _ = self.invocations.setdefault(identity, RunningInvocation(service, at))
+                elif (kind in (DEACTIVATED if service in simple else ACTIVATED, FAILED)
+                      and isinstance(run := self.invocations.get(identity), RunningInvocation)
+                      and run.service == service and run.start <= at):
+                    self.invocations[identity] = CompletedInvocation(service, run.start, at,
+                                                                     "failed" if kind == FAILED else "passed")
 
 
 def start_refresh(reader: ScheduledRuns, now: datetime) -> Future[Timeline]:
@@ -438,28 +514,32 @@ def read_log_page(timer: str, at: int, before: int, limit: int) -> LogPage:
     service = text(timer_row, "activates")
     if not service.endswith(".service"):
         return {"runs": [], "before": None}
+    simple = unit_properties("Type", service).get(service, {}).get("Type") == "simple"
+    passed = DEACTIVATED if simple else ACTIVATED
     since = at - HISTORY_SECONDS * 1_000_000
     unit = f"USER_UNIT={service}"
     results: dict[str, tuple[int, RunStatus, str]] = {}
     for row in journal_rows(BOUNDARY_FIELDS + ",MESSAGE", "--reverse", f"--lines={limit}",
                             "--since", journal_time(since), "--until", journal_time(before),
-                            unit, f"MESSAGE_ID={PASSED}", f"MESSAGE_ID={FAILED}"):
+                            unit, f"MESSAGE_ID={passed}", f"MESSAGE_ID={FAILED}"):
         identity, kind = text(row, "USER_INVOCATION_ID"), text(row, "MESSAGE_ID")
         end = unix_seconds(row.get("__REALTIME_TIMESTAMP"))
-        if (end is not None and since <= round(end * 1_000_000) <= before and kind in (PASSED, FAILED)
+        if (end is not None and since <= round(end * 1_000_000) <= before and kind in (passed, FAILED)
                 and text(row, "USER_UNIT") == service and INVOCATION_ID.fullmatch(identity)):
-            results[identity] = round(end * 1_000_000), "passed" if kind == PASSED else "failed", text(row, "MESSAGE")
+            results[identity] = round(end * 1_000_000), "passed" if kind == passed else "failed", text(row, "MESSAGE")
     if not results:
         return {"runs": [], "before": None}
 
     starts: dict[str, tuple[float, str]] = {}
+    start_ids = (STARTED, ACTIVATED) if simple else (STARTED,)
     for row in journal_rows(BOUNDARY_FIELDS + ",MESSAGE", "--since", journal_time(since), unit,
-                            f"MESSAGE_ID={STARTED}", *(f"USER_INVOCATION_ID={identity}" for identity in results)):
+                            *(f"MESSAGE_ID={kind}" for kind in start_ids),
+                            *(f"USER_INVOCATION_ID={identity}" for identity in results)):
         identity = text(row, "USER_INVOCATION_ID")
         start = unix_seconds(row.get("__REALTIME_TIMESTAMP"))
-        if (start is not None and identity in results and text(row, "MESSAGE_ID") == STARTED
+        if (start is not None and identity in results and text(row, "MESSAGE_ID") in start_ids
                 and text(row, "USER_UNIT") == service and since / 1_000_000 <= start <= results[identity][0] / 1_000_000):
-            starts[identity] = start, text(row, "MESSAGE")
+            _ = starts.setdefault(identity, (start, text(row, "MESSAGE")))
 
     red = read_nightly_red(since / 1_000_000, at / 1_000_000) if (
         service == NIGHTLY and any(status == "failed" for _, status, _ in results.values())) else []

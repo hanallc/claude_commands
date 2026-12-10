@@ -3906,7 +3906,8 @@ function renderScheduledRuns(timeline) {
       $("scheduled-logs").hidden = true;
     } else if (changed) {
       selection.total = job.week.count;
-      void loadScheduledLogs(selection, Math.max(2, selection.runs.length, selection.target), true);
+      selection.running = job.week.running;
+      void loadScheduledLogs(selection, 1, "refresh");
     }
   }
   renderScheduledRows();
@@ -3927,16 +3928,15 @@ function scheduledLogEntry(selection, run) {
     <pre>${esc(run.lines.length ? run.lines.join("\n") : "Log unavailable.")}</pre></article>`;
 }
 
-async function loadScheduledLogs(selection, count, replace = false) {
-  if (selection.request && !replace) return;
-  selection.request?.abort();
+async function loadScheduledLogs(selection, count, mode = "more") {
+  if (selection.request) return;
   const request = new AbortController();
   selection.request = request;
-  const at = replace ? Math.round(scheduledTimeline.read_at * 1e6) : selection.at;
-  const runs = replace ? [] : [...selection.runs];
-  let before = replace ? at : selection.before;
+  const at = mode === "more" ? selection.at : Math.round(scheduledTimeline.read_at * 1e6);
+  const runs = mode === "more" ? [...selection.runs] : [];
+  let before = mode === "more" ? selection.before : at;
   const target = Math.min(selection.total, runs.length + count);
-  selection.target = target;
+  const seen = new Set(runs.map(run => run.id));
   $("scheduled-load-more").disabled = true;
   $("scheduled-log-count").textContent = "Loading logs…";
   try {
@@ -3945,16 +3945,28 @@ async function loadScheduledLogs(selection, count, replace = false) {
       const response = await fetch(`${scheduledLogPath}?${query}`, {signal: request.signal});
       if (!response.ok) throw new Error("Log request failed.");
       const page = await response.json();
-      runs.push(...page.runs);
+      for (const run of page.runs) {
+        if (!seen.has(run.id)) runs.push(run);
+        seen.add(run.id);
+      }
       before = page.before;
       if (request.signal.aborted) return;
+      if (mode === "refresh") break;
     }
     if (request.signal.aborted) return;
+    const newest = runs[0];
+    if (mode === "refresh" && newest && before !== null) {
+      const cutoff = at - 7 * scheduledDay * 1e6;
+      runs.push(...selection.runs.filter(run => run.id !== newest.id && run.start * 1e6 >= cutoff));
+      if (selection.runs[0]?.id === newest.id) before = selection.before >= cutoff ? selection.before : null;
+    }
+    runs.sort((left, right) => right.end - left.end);
     Object.assign(selection, {at, before, runs});
     $("scheduled-log-entries").innerHTML = runs.map(run => scheduledLogEntry(selection, run)).join("");
     $("scheduled-load-more").hidden = before === null || runs.length >= selection.total;
-    $("scheduled-log-count").textContent = selection.total ? `Showing ${runs.length} of ${selection.total} runs.`
+    const status = selection.total ? `Showing ${runs.length} of ${selection.total} runs.`
       : "No completed runs in the last 7 days.";
+    $("scheduled-log-count").textContent = selection.running ? `Running. ${status}` : status;
   } catch (error) {
     if (request.signal.aborted) return;
     $("scheduled-log-count").textContent = "Scheduled run logs are unavailable.";
@@ -3980,13 +3992,13 @@ $("scheduled-runs").addEventListener("click", event => {
   const job = scheduledTimeline.jobs.find(candidate => candidate.timer === button.dataset.scheduledTimer);
   if (!job) return;
   scheduledSelection?.request?.abort();
-  scheduledSelection = { timer: job.timer, total: job.week.count, runs: [], target: 0, request: null };
+  scheduledSelection = { timer: job.timer, total: job.week.count, running: job.week.running, runs: [], request: null };
   for (const row of $("scheduled-rows").querySelectorAll("[data-scheduled-timer]")) row.setAttribute("aria-expanded", String(row === button));
   $("scheduled-logs").hidden = false;
   $("scheduled-logs-title").textContent = `${job.name} · newest first`;
   $("scheduled-log-entries").textContent = "";
   $("scheduled-load-more").hidden = true;
-  void loadScheduledLogs(scheduledSelection, 2, true);
+  void loadScheduledLogs(scheduledSelection, 2, "open");
 });
 $("scheduled-load-more").addEventListener("click", () => void loadScheduledLogs(scheduledSelection, 10));
 
