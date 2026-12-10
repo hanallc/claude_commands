@@ -2131,18 +2131,17 @@ def apply_move(preview_id: str, request_id: str, *, scope: moves.ProfileMoveScop
 
 
 def replay_paused_profile(member: staff.StaffId, group: role_map.Role,
-                          publication: moves.PausedProfilePublication) -> bool:
+                          publication: moves.PausedProfilePublication, registry: Path) -> bool:
     """Finish the staged publication from the receipt on this host."""
     saved = next((receipt for receipt in moves.profile_submissions()
                   if receipt.operation_id == publication.operation and not receipt.result), None)
     if saved is None:
         return False
+    if not saved.registry or Path(saved.registry).resolve() != registry:
+        raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
     scope, target = saved.request_target()
-    registry = Path(saved.registry) if saved.registry else models_registry.registry_path().resolve()
     pilot = (publication.action is moves.MemberPinAction.PROFILE if publication.action is not None
              else saved.pilot if saved.pilot is not None else moves.is_profile_pilot_registry(registry))
-    if not saved.registry and not moves.is_profile_pilot_registry(registry):
-        raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
     keys = ("MODELS_CONFIG_FILE", moves.PROFILE_PILOT_REGISTRY_ENV)
     previous = {key: os.environ.get(key) for key in keys}
     try:
@@ -3449,16 +3448,7 @@ def profile_account_capacity(tool: member_launch.Family, model: str, model_famil
 def scheduled_profile_destination(label: str, family: member_launch.Family) -> str:
     """Use the account queue's destination checks without a quota check."""
     _ = numbered_account_label(label, family)
-    if family == "claude":
-        home = claude_workers_account(label).dir
-        try:
-            directory = stat.S_ISDIR(home.lstat().st_mode)
-        except FileNotFoundError:
-            directory = False
-        if not directory:
-            raise AccountsError(f"accounts: {label} has no usable account directory")
-    else:
-        validate_workers_move_target(label)
+    validate_workers_move_target(label)
     return label
 
 
@@ -10337,7 +10327,7 @@ def _resume_paused_profile(argv: list[str]) -> int:
     from scripts.production import staff
 
     match argv:
-        case [identity, "units" | "showrunners" | "producers" as group, operation]:
+        case [identity, "units" | "showrunners" | "producers" as group, operation, registry]:
             member = staff.StaffId(identity)
             pending = moves.paused_profile_publication(member, group)
             if pending is None:
@@ -10345,7 +10335,7 @@ def _resume_paused_profile(argv: list[str]) -> int:
             if pending.operation == operation:
                 row = staff.initial_snapshot().by_id(member)
                 if (row is not None and moves.is_test_profile_member(row, row.kind)
-                        and replay_paused_profile(member, group, pending)):
+                        and replay_paused_profile(member, group, pending, Path(registry))):
                     return 0
         case _:
             pass

@@ -1388,9 +1388,9 @@ The `profile_publication.peer_timeout_seconds` setting limits that read to five 
 After an immediate family switch, the next pilot form waits for fresh data and shows the current profile.
 Move results stay pending until the controller can verify the destination or record a final result.
 **Resume** finishes publication on the host that saved the receipt.
-It uses the registry in the receipt and the action in the staged pin.
-It finishes publication before it clears the pause or sends the continuation.
-If the host or receipt is unavailable, the member stays paused.
+The registry in the receipt must match the registry that **Resume** uses.
+**Resume** uses the action in the staged pin and starts the member with the new profile after publication.
+If the host, receipt, or registry match is unavailable, the member stays paused.
 
 The queue saves the registry host and path with each scheduled profile move.
 The registry host uses the same controller as **Now** when the move is due.
@@ -1399,7 +1399,8 @@ If `systemd-run` is unavailable, the watcher starts a detached process.
 For a reset trigger, the controller waits for a quota reading from after the reset before it checks capacity.
 A lack of capacity or a busy staff row leaves the move pending for retry.
 This includes quota loss at the launch check.
-If the destination account or its Claude home is absent before the move starts, the queue ends the move and reports the reason.
+The profile queue uses the account queue's destination checks.
+If these checks refuse a destination before the move starts, the queue records the reason and ends the move.
 **Queued profile moves** shows the pending reason or final refusal. **Cancel move** is available before the controller accepts the request.
 The queue runs and cancels each scope separately when profile requests share an ID.
 The queue log preserves invalid rows and repeated rows for the same ID and scope.

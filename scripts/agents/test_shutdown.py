@@ -12,6 +12,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -701,14 +702,25 @@ class PauseWorkersTests(StaffTestCase):
         self.assertEqual(output.getvalue(), "selected: active\n")
 
 
-class ProductionResumeTests(StaffTestCase):
+class ProfileResumeTests(StaffTestCase):
+    @override
+    def setUp(self) -> None:
+        from scripts.accounts.test_accounts import write_pane_move_staff_settings
+        from scripts.lib import testing_folders
+
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment = testing_folders.run_environment() | write_pane_move_staff_settings(config)
+        with (patch.dict(os.environ, {"CONF_DIR": str(config)}),
+              patch.object(testing_folders, "run_environment", return_value=environment)):
+            super().setUp()
+
     def test_resume_publishes_the_staged_profile_before_starting_a_worker(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=False)
 
-    def test_resume_replays_a_legacy_pilot_group_receipt(self) -> None:
+    def test_resume_refuses_a_legacy_pilot_receipt_without_a_registry(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=True)
 
-    def test_resume_uses_the_receipts_registry_for_a_cli_move_in_the_pilot(self) -> None:
+    def test_resume_refuses_a_receipt_from_another_registry(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=False, alternate_registry=True)
 
     def test_resume_finishes_publication_on_the_receipts_host(self) -> None:
@@ -729,14 +741,14 @@ class ProductionResumeTests(StaffTestCase):
         fixture.dispatch(member, status="completed")
         registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
         at = datetime.now(timezone.utc).isoformat()
-        _ = staff.set_hold(member.id, staff.Paused(at, "", "Fixture pause."))
+        member_with_pause = staff.set_hold(member.id, staff.Paused(at, "", "Fixture pause."))
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
         self.assertTrue(moves.pin_member(member.id, "showrunners", "claude1", test_pin=True))
         scope = (moves.ProfileMoveScope("impl") if legacy_group else
                  moves.ProfileMoveScope("worker", member.name if alternate_registry else member.id))
         if legacy_group or alternate_registry:
             _ = cast(object, self.enterContext(patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)})))
-        target = moves.ProfileMoveTarget("opus", "medium", "claude2")
+        target = moves.ProfileMoveTarget("sonnet", "medium", "claude2")
         request = "paused-profile-resume-fixture"
         preview = accounts.preview_move(scope, target, request, pilot=legacy_group)
         self.assertTrue(preview["eligible"], preview)
@@ -772,9 +784,9 @@ class ProductionResumeTests(StaffTestCase):
         def start(_identity: str, **_options: object) -> stop_resume.ClaudeUp:
             self.assertEqual(moves.paused_profile_operation(member.id, "showrunners"), "")
             self.assertNotEqual(registry.read_bytes(), before)
-            if not alternate_registry:
-                launch = member_launch.configured_launch(member.id)
-                self.assertEqual((launch.account.label, launch.effort), ("claude2", "medium"))
+            launch = member_launch.configured_launch(member.id)
+            self.assertEqual(launch.account.label, "claude2")
+            self.assertEqual(launch.arguments(), ["--model", "sonnet", "--effort", "medium"])
             return stop_resume.ClaudeUp(member.current_session, "w1:p0", "claude2")
 
         def authority(arguments: tuple[str, ...], **_options: object) -> str:
@@ -785,8 +797,10 @@ class ProductionResumeTests(StaffTestCase):
 
         def run_on_peer(host: str, *arguments: str) -> subprocess.CompletedProcess[str]:
             self.assertEqual(host, peer)
-            self.assertEqual(arguments, ("resume-paused-profile", member.id, "showrunners", marker.operation))
+            self.assertEqual(arguments, ("resume-paused-profile", member.id, "showrunners", marker.operation,
+                                         str(models_registry.registry_path().resolve())))
             with (patch.object(moves, "store_file", return_value=receipt_store),
+                  patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
                   redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
                 status = accounts.main(list(arguments))
             return subprocess.CompletedProcess(arguments, status, output.getvalue(), errors.getvalue())
@@ -803,6 +817,15 @@ class ProductionResumeTests(StaffTestCase):
               redirect_stderr(io.StringIO()) as errors):
             if alternate_registry:
                 _ = cast(object, stack.enter_context(patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(other_registry)})))
+            if alternate_registry or legacy_group:
+                self.assertEqual(shutdown.main(["resume", member.name]), 1, errors.getvalue())
+                resume.assert_not_called()
+                self.assertIn(moves.PAUSED_PROFILE_PUBLICATION_PENDING, errors.getvalue())
+                self.assertEqual(staff.by_id(member.id), member_with_pause)
+                self.assertEqual(registry.read_bytes(), before)
+                self.assertEqual(other_registry.read_bytes(), before)
+                self.assertEqual(moves.paused_profile_publication(member.id, "showrunners"), marker)
+                return
             if remote_receipt:
                 groups = role_map.groups_file()
                 data = cast(dict[str, object], json.loads(groups.read_text()))
@@ -824,6 +847,11 @@ class ProductionResumeTests(StaffTestCase):
                 assert current is not None
                 self.assertIsInstance(current.paused, staff.Paused)
                 routed.side_effect = run_on_peer
+                with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(other_registry)}):
+                    self.assertEqual(shutdown.main(["resume", member.name]), 1, errors.getvalue())
+                resume.assert_not_called()
+                self.assertIn(moves.PAUSED_PROFILE_PUBLICATION_PENDING, errors.getvalue())
+                self.assertEqual(registry.read_bytes(), before)
             self.assertEqual(shutdown.main(["resume", member.name]), 0, errors.getvalue())
             self.assertEqual(other_registry.read_bytes(), before)
         resume.assert_called_once()
@@ -871,6 +899,8 @@ class ProductionResumeTests(StaffTestCase):
             self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason=refusal.reason),))
             self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
 
+
+class ProductionResumeTests(StaffTestCase):
     def test_resume_recovers_a_saved_continuation_before_the_active_path(self) -> None:
         director = local_unit("selected", fixture_member("showrunner", name="production").id)
         pause = staff.Paused("2026-11-24T08:31:00-08:00", "director", "review")

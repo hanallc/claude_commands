@@ -95,7 +95,7 @@ Choose Now, the destination account's weekly reset, or a percent of the all mode
 For a scheduled move, the account list offers destinations that the account queue accepts.
 The queue checks capacity when the move is due.
 A temporary lack of capacity or a busy staff row keeps the move pending.
-If the destination account is removed before the move starts, the queue ends the move and reports the reason.
+If the account queue's checks refuse a destination before the move starts, the queue ends the move and reports the reason.
 After a destination reset, the queue refreshes that account's quota before it checks capacity.
 The move stays pending until a reading from after the reset is available.
 The reading can omit the next reset time. A reading for an expired window does not qualify.
@@ -117,9 +117,9 @@ If the move or schedule result is unavailable, select **Save** to check the same
 For a same-family move, the controller verifies the destination account before it publishes the new profile.
 If publication is interrupted, the same request resumes from the verified account.
 A paused member stays paused while the controller publishes the profile and account pin.
-**Resume** uses the registry in the receipt, on the host that saved it.
-If that host or receipt is unavailable, the member stays paused.
-Retry **Resume** when the host and receipt are available.
+**Resume** finishes publication on the host that saved the receipt and starts the member with the new profile.
+The receipt must name the same registry that **Resume** uses.
+If the host, receipt, or registry match is unavailable, the member stays paused.
 If you restore the original profile, the form restores your account and timing choices.
 Review the test members and select **Save**.
 The role preview also lists live members of the selected role. The profile move applies to test members.

@@ -384,41 +384,6 @@ class NextMovesTests(unittest.TestCase):
         self.assertEqual(record.outcome, "refused")
         self.assertIn("codex2", record.reason)
 
-    def test_removed_claude_home_ends_the_queued_move_with_its_note_intact(self) -> None:
-        from scripts.lib import models_registry
-        from scripts.whoami import note_file
-
-        label = "claude2"
-        notes = note_file.notes_dir()
-        notes.mkdir(parents=True)
-        _ = (notes / note_file.note_name(label)).write_text("---\nlogin: fixture-removed@example.invalid\n---\n")
-        account = accounts.claude_workers_account(label)
-        account.dir.mkdir()
-        _ = account.dir.rename(self.home / "removed-home")
-        self.assertEqual(accounts.claude_workers_account(label), account)
-        entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), family="claude",
-                        target=moves.ProfileMoveTarget("opus", "high", label))
-        next_moves.add_profile_next_move(entry)
-        settings = models_registry.LaunchSettings("claude", "opus", "high", "")
-        snapshot = models_registry.ReadOnlyProfileSnapshot(entry.registry, "", (), frozen_catalog=True)
-
-        def run_local(request: next_moves.ProfileNextMove) -> CompletedProcess[str]:
-            command = ["run-queued-profile", request.controller_request]
-            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
-                status = accounts.main(command)
-            return CompletedProcess(command, status, output.getvalue(), errors.getvalue())
-
-        with (patch.object(moves, "is_profile_pilot_registry", return_value=True),
-              patch.object(models_registry, "preview_snapshot", return_value=snapshot),
-              patch.object(models_registry, "requested_model", return_value=settings),
-              patch.object(accounts, "_profile_reset_usage_ready") as reset,
-              patch.object(accounts, "_run_queued_profile_move", side_effect=run_local)):
-            self.assertEqual(self.run_profile_queue(NOW),
-                             ["unit: accounts: claude2 has no usable account directory"])
-            reset.assert_not_called()
-        (record,) = next_moves.read_profile_next_moves(include_finished=True)
-        self.assertEqual((record.outcome, record.reason), ("refused", "accounts: claude2 has no usable account directory"))
-
     def test_remote_profile_edits_go_to_the_queue_host(self) -> None:
         entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), registry_host="registry-fixture")
 
