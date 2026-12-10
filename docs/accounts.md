@@ -82,6 +82,7 @@ For a group of test members, both controls open the same form after the pilot da
 An empty group in the pilot opens the same form with an empty member list.
 If the pilot data is unavailable, **Next** shows the read error and opens the account controls.
 If a group has a live member, **Next** opens the account form immediately.
+A request from the Role profiles line for that group applies only to test members.
 Select **Move** on a test member line to move that member.
 Search **Model** for a Claude or Codex model and select the effort.
 The form dims accounts that cannot run the selected model.
@@ -94,6 +95,7 @@ Choose Now, the destination account's weekly reset, or a percent of the all mode
 For a scheduled move, the account list offers destinations that the account queue accepts.
 The queue checks capacity when the move is due.
 A temporary lack of capacity or a busy staff row keeps the move pending.
+If the destination account is removed before the move starts, the queue ends the move and reports the reason.
 After a destination reset, the queue refreshes that account's quota before it checks capacity.
 The move stays pending until a reading from after the reset is available.
 The reading can omit the next reset time. A reading for an expired window does not qualify.
@@ -115,10 +117,11 @@ If the move or schedule result is unavailable, select **Save** to check the same
 For a same-family move, the controller verifies the destination account before it publishes the new profile.
 If publication is interrupted, the same request resumes from the verified account.
 A paused member stays paused while the controller publishes the profile and account pin.
-If publication is interrupted, Resume completes the saved publication before it clears the pause or sends the continuation.
+**Resume** can finish publication when the receipt is on this workstation and the move uses the active registry.
+If **Resume** cannot finish publication, retry the move from its registry host.
 If you restore the original profile, the form restores your account and timing choices.
 Review the test members and select **Save**.
-The role preview also lists live members. The profile move applies to test members.
+The role preview also lists live members of the selected role. The profile move applies to test members.
 For a scoped account move, each member keeps its own profile.
 Accounts marks a saved override on its member line and shows **Remove** on that line.
 A saved profile supplies settings for the next start.

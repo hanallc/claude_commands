@@ -74,6 +74,7 @@ from scripts.build_queue import admission_records
 from scripts.copies import copies
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, pane_launch, worker_panes
+from scripts.lib import models_registry
 from scripts.lib import process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders, waiting_rows
 from scripts.lib.file_lock import exclusive
 from scripts.lib.conf import UseConfiguredValue
@@ -680,18 +681,14 @@ def _finish_paused_profile_publication(row: staff.StaffRow) -> None:
                   if receipt.operation_id == operation and not receipt.result), None)
     if saved is None:
         raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
+    registry = models_registry.registry_path().resolve()
+    pilot = moves.is_profile_pilot_registry(registry)
+    if (saved.registry and Path(saved.registry).resolve() != registry
+            or not saved.registry and not pilot
+            or saved.pilot is not None and saved.pilot != pilot):
+        raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
     scope, target = saved.request_target()
-    with ExitStack() as environment:
-        if saved.registry:
-            for key, value in (("MODELS_CONFIG_FILE", saved.registry),
-                               (moves.PROFILE_PILOT_REGISTRY_ENV, saved.registry if saved.pilot else "")):
-                previous = os.environ.get(key)
-                if previous is None:
-                    _ = environment.callback(os.environ.pop, key, None)
-                else:
-                    _ = environment.callback(os.environ.__setitem__, key, previous)
-                os.environ[key] = value
-        _ = set_model.apply_move(saved.preview_id, saved.request_id, scope=scope, target=target, pilot=saved.pilot)
+    _ = set_model.apply_move(saved.preview_id, saved.request_id, scope=scope, target=target, pilot=pilot)
     if moves.paused_profile_operation(row.id, group):
         raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
 

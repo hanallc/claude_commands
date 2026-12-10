@@ -814,6 +814,8 @@ class AccountsPageTests(unittest.TestCase):
             self.test_pilot_move_without_model_edit_keeps_the_account_request.__name__,
             self.test_queued_profile_row_shows_the_pending_reason.__name__,
             self.test_pilot_preview_lists_live_members_of_the_role.__name__,
+            self.test_live_role_move_keeps_the_test_scope.__name__,
+            self.test_worker_role_preview_lists_only_its_live_members.__name__,
             self.test_empty_pilot_roster_opens_the_shared_form.__name__,
             self.test_reopen_after_a_family_switch_reads_the_new_profile.__name__,
             self.test_changed_profile_submits_each_when_choice.__name__,
@@ -5285,7 +5287,8 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
     def pilot_form_fixture(self, *, duplicate_names: bool = False, include_workers_choice: bool = False,
                            delay_move_data: bool = False, pilot_workers: bool = False,
-                           mixed_showrunners: bool = False, all_targets: bool = False, empty_units: bool = False) -> str:
+                           mixed_showrunners: bool = False, all_targets: bool = False, empty_units: bool = False,
+                           live_showrunner: bool = False, live_workers: bool = False) -> str:
         self.write_login_notes("claude2", "codex1", "codex2")
         if not include_workers_choice or all_targets:
             self.write_login_notes("claude1", "claude3", "codex3")
@@ -5307,14 +5310,20 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         roster = () if empty_units else (unit,)
         if mixed_showrunners:
             roster += (staff.StaffRow(staff.StaffId("test-showrunner"), "showrunner", "i1716-fixture-showrunner",
-                                     staff.StaffRoot(), current_session=staff.StaffId("test-showrunner-session")),
-                       staff.StaffRow(staff.StaffId("live-showrunner"), "showrunner", "live-showrunner",
-                                     staff.StaffRoot(), current_session=staff.StaffId("live-showrunner-session")))
+                                     staff.StaffRoot(), current_session=staff.StaffId("test-showrunner-session")),)
+        if mixed_showrunners or live_showrunner:
+            roster += (staff.StaffRow(staff.StaffId("live-showrunner"), "showrunner", "live-showrunner",
+                                     staff.StaffRoot(), current_session=staff.StaffId("live-showrunner-session")),)
         if pilot_workers:
             worker = staff.StaffRow(staff.StaffId("test-worker"), "worker", "i1716-fixture-worker", staff.ReportsTo(unit.id),
                                     current_session=staff.StaffId("fixture-worker-session"),
                                     role=staff.KnownWorkerRole("impl"))
             roster = (unit, worker)
+        if live_workers:
+            worker_roles: tuple[staff.WorkerRole, ...] = ("impl", "test", "fix", "review")
+            roster += tuple(staff.StaffRow(staff.StaffId(f"live-{role}"), "worker", f"live-{role}",
+                                          staff.ReportsTo(unit.id), current_session=staff.StaffId(f"live-{role}-session"),
+                                          role=staff.KnownWorkerRole(role)) for role in worker_roles)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: os.environ["MODELS_CONFIG_FILE"]}),
               patch.object(accounts, "account_for_unscoped_launch",
@@ -5431,8 +5440,8 @@ window.fetch=async(path,options)=>{
  const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
  try{
   await flush();
-  document.querySelector('[data-pilot-role=showrunner] [data-move-profile-entry]').click();
-  const names=()=>[...field('[data-move-preview-rows]').children].map(row=>row.textContent);
+  document.querySelector('[data-pilot-role=showrunner] [data-move-profile-entry]').click();await flush();
+  const names=()=>[...field('[data-move-preview-rows]').children].map(row=>row.firstChild.textContent);
   check(names().join(',')==='i1716-fixture-showrunner,live-showrunner · live member',
    'The preview lists the test and live members.');
   field('[name=target][value=codex1]').click();await flush();
@@ -5446,6 +5455,57 @@ window.fetch=async(path,options)=>{
 })();
 </script>"""
         page = self.pilot_form_fixture(mixed_showrunners=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_live_role_move_keeps_the_test_scope(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ try{
+  await flush();
+  document.querySelector('[data-pilot-role=showrunner] [data-move-profile-entry]').click();
+  const choices=[...field('[data-move-when]').querySelectorAll('input[name=when]')]
+   .filter(row=>!row.closest('.move-choice').hidden).map(row=>row.value);
+  check(choices.join(',')==='now','Role Move uses the scoped account controls.');
+  field('[name=target][value=claude2]').click();await flush();
+  check(requests.at(-1)?.scope.role==='showrunner' && requests.at(-1)?.target.account==='claude2',
+   'Role Move previews the scoped account request.');
+  field('[data-move-submit]').click();await flush();
+  check(!accountPosts.length,'Role Move sends no live account request.');
+  if(dialog.open) field('[data-move-cancel]').click();
+  document.querySelector('[data-next-button][data-move-group=showrunners]').click();
+  check(dialog.open && !dialog.hasAttribute('data-profile-mode'),'Next opens the existing account form.');
+  field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && JSON.stringify(accountPosts.at(-1))===JSON.stringify({group:'showrunners',move_now:'claude2'}),
+   'Next submits the existing account request.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(live_showrunner=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_worker_role_preview_lists_only_its_live_members(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  await flush();
+  document.querySelector('[data-pilot-role=impl] [data-move-profile-entry]').click();await flush();
+  const live=[...document.querySelectorAll('[data-move-preview-rows] [data-move-live-member]')];
+  if(live.map(row=>row.textContent).join(',')!=='live-impl · live member')
+   failures.push('The preview lists the live implementation worker.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(live_workers=True)
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")

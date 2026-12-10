@@ -1348,6 +1348,7 @@ The listener rejects the installed registry for pilot changes.
 **Next** in the Accounts table and **Move** on the Role profiles line open the same dialog for a pilot group of test members.
 An empty pilot group uses the same dialog with an empty member list.
 For groups outside the pilot, including groups with live members, **Next** opens the account form immediately.
+**Move** on the Role profiles line sends only test member requests for these groups.
 If Accounts cannot read the pilot data, **Next** opens the account form and shows the read error inside it.
 
 **Move to** lists the configured Claude and Codex destinations together.
@@ -1373,7 +1374,7 @@ A percent trigger uses the group's current account or the selected member's curr
 The **Fable** measure requires a Claude trigger account. The account-only workers queue uses **all models**.
 The profile queue can schedule either family for a pilot group.
 
-The role preview lists live members for reference. Its count and profile request include only test members.
+The preview lists live members of the selected role. Its count and profile request include only test members.
 A role default applies to test members that inherit it.
 Each test member has a **Move** control. Saving a member profile writes a named override in the active registry.
 **Remove** deletes the override and restores the inherited profile.
@@ -1386,9 +1387,10 @@ The `profile_publication.peer_timeout_seconds` setting limits that read to five 
 **Save** checks the same request if the move or schedule result is unavailable.
 After an immediate family switch, the next pilot form waits for fresh data and shows the current profile.
 Move results stay pending until the controller can verify the destination or record a final result.
-**Resume** uses the saved request to finish publishing the profile and account pin.
+**Resume** uses a local receipt to finish publishing the profile and account pin in the active registry.
 It finishes publication before it clears the pause or sends the continuation.
-If publication cannot complete, the member stays paused.
+If the receipt is on another workstation or the move uses another registry, the member stays paused.
+Retry the move from its registry host before resuming the member.
 
 The queue saves the registry host and path with each scheduled profile move.
 The registry host uses the same controller as **Now** when the move is due.
@@ -1396,8 +1398,10 @@ The refusal watcher starts the `accounts-queued-profile-moves` systemd user serv
 If `systemd-run` is unavailable, the watcher starts a detached process.
 For a reset trigger, the controller waits for a quota reading from after the reset before it checks capacity.
 A lack of capacity or a busy staff row leaves the move pending for retry.
+If the destination account is removed before the move starts, the queue ends the move and reports the reason.
 **Queued profile moves** shows the pending reason or final refusal. **Cancel move** is available before the controller accepts the request.
-The queue log preserves invalid profile rows. The runner continues to process valid rows.
+The queue log preserves invalid profile rows, including rows with duplicate IDs.
+The runner continues to process valid rows. An account move retains its ID if a profile move uses the same ID.
 
 ## Token end dates
 

@@ -2283,10 +2283,15 @@ def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.Re
 
 
 def _pilot_live_members(record: staff.StaffSnapshot) -> str:
-    groups: tuple[tuple[staff.Kind, str], ...] = (
-        ("unit", "units"), ("showrunner", "showrunners"), ("producer", "producers"), ("worker", "workers"))
-    names = {group: [row.name for row in staff.active(record, kind) if not moves.is_test_profile_member(row, kind)]
-             for kind, group in groups}
+    kinds: tuple[staff.Kind, ...] = ("unit", "showrunner", "producer", "worker")
+    names: dict[str, list[str]] = {}
+    for kind in kinds:
+        for row in staff.active(record, kind):
+            if moves.is_test_profile_member(row, kind):
+                continue
+            names.setdefault(kind, []).append(row.name)
+            if kind == "worker" and isinstance(row.role, staff.KnownWorkerRole):
+                names.setdefault(row.role.value, []).append(row.name)
     return '<div hidden data-pilot-live-members="' + html.escape(json.dumps(names), quote=True) + '"></div>'
 
 
@@ -3740,7 +3745,7 @@ function renderPilotMembers(rows,label){
 function pilotLiveMemberRows(){
  if(!pilotEntry.scope.role || pilotEntry.member || pilotEntry.scope.profile_key) return [];
  const source=view.querySelector('[data-pilot-live-members]');
- const names=source ? JSON.parse(source.dataset.pilotLiveMembers)[pilotEntry.role.group] ?? [] : [];
+ const names=source ? JSON.parse(source.dataset.pilotLiveMembers)[pilotEntry.scope.role] ?? [] : [];
  return names.map(name=>{
   const row=document.createElement('li');
   row.className='next-muted';row.dataset.moveLiveMember='';
@@ -4223,7 +4228,7 @@ function openMoveDialog(button){
   const role=moveEndpoint.roles.find(role=>role.role===group);
   if(role && pilotRoleForGroup(role.group)===role){
    moveAccountButton=[...view.querySelectorAll('[data-next-button]')]
-    .find(next=>next.dataset.moveGroup===role.group) ?? null;
+    .find(next=>next.dataset.moveGroup===role.group && isPilotNext(next)) ?? null;
   }
  }
  moveButton=button;button.setAttribute('aria-expanded','true');

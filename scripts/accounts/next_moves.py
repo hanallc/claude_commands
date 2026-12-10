@@ -462,7 +462,7 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
         if not isinstance(raw, list):
             raise NextMoveError("next: expected an entry list")
         entries: list[NextMove] = []
-        profiles: list[ProfileNextMove] = []
+        profile_rows: list[tuple[ProfileNextMove, dict[str, object]]] = []
         unknown_groups: dict[str, list[dict[str, object]]] = {}
         ids: set[str] = set()
         for item in cast(list[object], raw):
@@ -475,10 +475,7 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
                 except (ValueError, TypeError, OverflowError):
                     unknown_groups.setdefault("profile-moves", []).append(fields)
                     continue
-                if profile.id in ids:
-                    raise NextMoveError("next: duplicate entry id")
-                ids.add(profile.id)
-                profiles.append(profile)
+                profile_rows.append((profile, fields))
                 continue
             name, group, target, added = (fields.get(key) for key in ("id", "group", "to", "added_at"))
             if not isinstance(group, str) or not group:
@@ -525,6 +522,14 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
                 raise NextMoveError("next: duplicate entry id")
             ids.add(entry.id)
             entries.append(entry)
+        profiles: list[ProfileNextMove] = []
+        for profile, fields in profile_rows:
+            if profile.id in ids:
+                unknown_groups.setdefault("profile-moves", []).append(
+                    {"group": "profile-moves", "kind": "duplicate-profile", "entry": fields})
+                continue
+            ids.add(profile.id)
+            profiles.append(profile)
         return DecodedNextMoves(tuple(entries), unknown_groups, tuple(profiles))
     except (ValueError, TypeError, OverflowError) as error:
         raise NextMoveError(f"next: invalid log: {error}") from error

@@ -983,7 +983,7 @@ class ProfileSubmission:
     owner: ClaimOwner | None = None
     progress: str = ""
     registry: str = ""
-    pilot: bool = False
+    pilot: bool | None = None
 
     def request_target(self) -> tuple[ProfileMoveScope, ProfileMoveTarget]:
         """Read the original scope and target from a receipt."""
@@ -1031,12 +1031,12 @@ def _decode_profile_submission(fields: dict[str, object]) -> ProfileSubmission:
     saved_id, saved_inputs, saved_preview_id = fields.get("request_id"), fields.get("inputs"), fields.get("preview_id")
     operation, preview, result = fields.get("operation_id"), fields.get("preview"), fields.get("result", "")
     progress = fields.get("progress", "")
-    registry, pilot = fields.get("registry", ""), fields.get("pilot", False)
+    registry, pilot = fields.get("registry", ""), fields.get("pilot")
     pid, start = fields.get("pid"), fields.get("start")
     if (not isinstance(saved_id, str) or not isinstance(saved_inputs, str) or not isinstance(saved_preview_id, str)
             or not isinstance(operation, str) or not re.fullmatch(r"[a-f0-9]{32}", operation)
             or not isinstance(preview, str) or not isinstance(result, str) or not isinstance(progress, str)
-            or not isinstance(registry, str) or not isinstance(pilot, bool)):
+            or not isinstance(registry, str) or pilot is not None and not isinstance(pilot, bool)):
         raise ValueError("invalid profile move submission")
     if type(pid) is int and isinstance(start, str):
         owner = ClaimOwner(pid, start)
@@ -1129,7 +1129,9 @@ def _write_profile_submission(saved: ProfileSubmission) -> None:
     if saved.progress:
         fields["progress"] = saved.progress
     if saved.registry:
-        fields.update(registry=saved.registry, pilot=saved.pilot)
+        fields["registry"] = saved.registry
+    if saved.pilot is not None:
+        fields["pilot"] = saved.pilot
     write_text_atomic(_profile_submission_path(saved.request_id), json.dumps(fields), new_file_mode=0o600)
 
 

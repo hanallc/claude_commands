@@ -703,6 +703,12 @@ class PauseWorkersTests(StaffTestCase):
 
 class ProductionResumeTests(StaffTestCase):
     def test_resume_publishes_the_staged_profile_before_starting_a_worker(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False)
+
+    def test_resume_replays_a_legacy_pilot_group_receipt(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=True)
+
+    def assert_resume_publishes_the_staged_profile(self, *, legacy_group: bool) -> None:
         from datetime import datetime, timezone
 
         from scripts.accounts import accounts, moves, role_map
@@ -719,18 +725,30 @@ class ProductionResumeTests(StaffTestCase):
         _ = staff.set_hold(member.id, staff.Paused(at, "", "Fixture pause."))
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
         self.assertTrue(moves.pin_member(member.id, "showrunners", "claude1", test_pin=True))
-        scope = moves.ProfileMoveScope("worker", member.id)
+        scope = moves.ProfileMoveScope("impl") if legacy_group else moves.ProfileMoveScope("worker", member.id)
+        if legacy_group:
+            _ = cast(object, self.enterContext(patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)})))
         target = moves.ProfileMoveTarget("opus", "medium", "claude2")
         request = "paused-profile-resume-fixture"
-        preview = accounts.preview_move(scope, target, request)
+        preview = accounts.preview_move(scope, target, request, pilot=legacy_group)
         self.assertTrue(preview["eligible"], preview)
         before = registry.read_bytes()
 
         with patch.object(models_registry, "apply_profile_edit", side_effect=OSError("Fixture interruption.")):
             with self.assertRaisesRegex(OSError, "Fixture interruption"):
-                _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+                _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=legacy_group)
         self.assertEqual(registry.read_bytes(), before)
-        self.assertTrue(moves.paused_profile_operation(member.id, "showrunners"))
+        operation = moves.paused_profile_operation(member.id, "showrunners")
+        self.assertTrue(operation)
+        if legacy_group:
+            (receipt,) = (moves.store_file().parent / "profile-move-requests").glob("*.json")
+            data = cast(dict[str, object], json.loads(receipt.read_text()))
+            del data["pilot"]
+            del data["registry"]
+            _ = receipt.write_text(json.dumps(data))
+            saved = moves.profile_submission_for_request(request)
+            assert saved is not None
+            self.assertIsNone(saved.pilot)
 
         def start(_identity: str, **_options: object) -> stop_resume.ClaudeUp:
             launch = member_launch.configured_launch(member.id)
@@ -747,6 +765,25 @@ class ProductionResumeTests(StaffTestCase):
               patch.object(shutdown, "_message", return_value={"kind": "accepted"}),
               patch.object(shutdown_record, "remove_started"), redirect_stdout(io.StringIO()),
               redirect_stderr(io.StringIO()) as errors):
+            other_registry = self.root / "other-models.conf"
+            _ = other_registry.write_bytes(before)
+            with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(other_registry)}):
+                self.assertEqual(shutdown.main(["resume", member.name]), 1, errors.getvalue())
+            if not legacy_group:
+                with (patch.object(role_map, "is_role_map_host", return_value=False),
+                      patch.object(role_map, "ssh_role_map", return_value=operation) as remote_pin,
+                      patch.object(moves, "store_file", return_value=self.root / "member-host/moves.jsonl")):
+                    self.assertEqual(shutdown.main(["resume", member.name]), 1, errors.getvalue())
+                remote_pin.assert_called_once_with(("member-pin-read", member.id, "showrunners",
+                                                    "test-role", "paused-profile"))
+            resume.assert_not_called()
+            current = staff.by_id(member.id)
+            assert current is not None
+            self.assertIsInstance(current.paused, staff.Paused)
+            self.assertEqual(registry.read_bytes(), before)
+            self.assertEqual(other_registry.read_bytes(), before)
+            self.assertEqual(moves.paused_profile_operation(member.id, "showrunners"), operation)
+            self.assertEqual(errors.getvalue().count(moves.PAUSED_PROFILE_PUBLICATION_PENDING), 1 if legacy_group else 2)
             self.assertEqual(shutdown.main(["resume", member.name]), 0, errors.getvalue())
         resume.assert_called_once()
         current = staff.by_id(member.id)

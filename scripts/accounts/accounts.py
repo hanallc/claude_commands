@@ -2176,24 +2176,35 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
     if saved is None:
         configuration = models_registry.preview_snapshot()
         settings = models_registry.requested_model(entry.target.model, entry.target.effort, configuration)
+        _ = scheduled_profile_destination(entry.target.account, settings.kind)
         known = refusals.registry_families(models_registry.parse_registry(configuration.text))
         if isinstance(entry.trigger, next_moves.TargetReset):
             fable = settings.kind == "claude" and refusals.model_family(settings.model, known) == refusals.FABLE_FAMILY
             if not _profile_reset_usage_ready(entry, entry.trigger.at, fable=fable):
                 print(f"{entry.target.account}: waiting for quota after the reset", file=sys.stderr)
                 return False
+        no_capacity = f"{entry.target.account}: no capacity for {settings.model}"
         capacity = profile_account_capacity(settings.kind, settings.model, known, datetime.now(timezone.utc))
         if not any(choice.label == entry.target.account for choice in capacity.choices):
-            print(f"{entry.target.account}: no capacity for {settings.model}", file=sys.stderr)
+            print(no_capacity, file=sys.stderr)
             return False
         preview = preview_move(entry.scope, entry.target, request, pilot=True)
+        if preview["reason"] == no_capacity:
+            print(no_capacity, file=sys.stderr)
+            return False
         if not preview["eligible"] or preview["profile"]["family"] != entry.family:
             raise ValueError(preview["reason"] or "The queued profile is unavailable.")
         preview_id = preview["preview_id"]
     else:
         preview_id = saved.preview_id
-    result = apply_move(preview_id, request, scope=entry.scope, target=entry.target,
-                        family=entry.family, pilot=True, admission=next_moves.profile_queue_admission(entry))
+    try:
+        result = apply_move(preview_id, request, scope=entry.scope, target=entry.target,
+                            family=entry.family, pilot=True, admission=next_moves.profile_queue_admission(entry))
+    except ValueError as error:
+        if saved is not None or str(error) != "the preview is stale or belongs to a different request":
+            raise
+        print(str(error), file=sys.stderr)
+        return False
     saved = moves.profile_submission_for_request(request)
     if saved is not None and saved.result:
         return True
