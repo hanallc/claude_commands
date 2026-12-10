@@ -11,7 +11,7 @@ import subprocess
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -44,6 +44,10 @@ class SubmissionConflict(SubmissionError):
     """The request ID already names different item data."""
 
     status: Literal[409] = 409
+
+
+class ListWriteLockBusy(BlockingIOError):
+    """The List write lock could not be acquired."""
 
 
 class RecordText(NamedTuple):
@@ -1481,7 +1485,13 @@ class NumberedRecords:
     def locked(self, *, check: Callable[[], object] | None = None) -> Generator[None]:
         lock = self.lock_path()
         lock.parent.mkdir(parents=True, exist_ok=True)
-        with exclusive(lock):
+        with ExitStack() as locks:
+            try:
+                _ = locks.enter_context(exclusive(lock))
+            except BlockingIOError as error:
+                if self.collection != "list":
+                    raise
+                raise ListWriteLockBusy(error.errno, error.strerror or str(error), lock) from error
             if check is not None:
                 _ = check()
             yield
