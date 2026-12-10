@@ -176,15 +176,25 @@ class RunTokenScriptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sets MAC_RUN_TOKEN from the claim"):
             _ = offload.remote_test_command(config, forwarded, self.repository, identity=IDENTITY)
 
-    def test_the_sccache_wrapper_removes_the_token(self) -> None:
-        sccache = self.root / ".cargo/bin/sccache"
+    def test_the_sccache_wrapper_starts_the_server_without_the_token(self) -> None:
+        log = self.root / "calls"
+        sccache = self.root / "nix/bin/sccache"
         sccache.parent.mkdir(parents=True)
-        _ = sccache.write_text('#!/bin/sh\nprintf "%s %s\\n" "${MAC_RUN_TOKEN-none}" "$*"\n')
+        _ = sccache.write_text(f'#!/bin/sh\nprintf "%s %s\\n" "${{MAC_RUN_TOKEN-none}}" "$*" >> {log}\n')
         sccache.chmod(0o700)
         wrapper = Path(__file__).with_name("run_token_bin") / "sccache"
-        result = subprocess.run([str(wrapper), "rustc", "-V"], env={**os.environ, "HOME": str(self.root),
+        path = f"{wrapper.parent}:{self.root / '.cargo/bin'}:{sccache.parent}:/usr/bin:/bin"
+        result = subprocess.run([str(wrapper), "rustc", "-V"], env={"PATH": path, "HOME": str(self.root),
                                 "MAC_RUN_TOKEN": TOKEN}, capture_output=True, text=True, timeout=10, check=False)
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "none rustc -V\n", ""))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(log.read_text(), f"none --start-server\n{TOKEN} rustc -V\n")
+
+    def test_the_sccache_wrapper_names_a_missing_sccache(self) -> None:
+        wrapper = Path(__file__).with_name("run_token_bin") / "sccache"
+        result = subprocess.run([str(wrapper), "rustc"], env={"PATH": f"{wrapper.parent}:/usr/bin:/bin"},
+                                capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, 127)
+        self.assertIn("no sccache on PATH after", result.stderr)
 
     def test_a_mac_signal_goes_only_through_the_run_token(self) -> None:
         signal_mode = offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES

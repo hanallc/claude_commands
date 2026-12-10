@@ -663,10 +663,14 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 
   On the Mac, only the run token selects a process for a signal (`run_token.py`).
   Each Mac run with a claim exports `MAC_RUN_TOKEN=<episode>/<attempt>` before its lint and test commands.
-  So each process of the run carries the token, pipe peers included.
+  So each process that the run starts after the export carries the token, pipe peers included.
+  The top SSH shell starts before the export, so it carries no token and gets no signal.
   The runner refuses a request that forwards `MAC_RUN_TOKEN`, and a token part that holds `/`, `=`, NUL or white space.
   The run PATH puts `scripts/mac_test/run_token_bin` after the cargo gate.
-  Its `sccache` runs `$HOME/.cargo/bin/sccache` with the token removed, so a server that a run starts belongs to no run.
+  Its `sccache` runs the next `sccache` on PATH after its own folder, and fails with exit 127 when none exists.
+  It first starts the shared server with the token removed, so the server belongs to no run.
+  The client keeps the token, and the server gives each compile the client's environment.
+  So a hung compiler of the run carries the token and gets the signal.
   The cleanup reads the start environment of each process of the user with `KERN_PROCARGS2`.
   It signals a process only when that environment holds the claim's exact token.
   A process whose record cannot be read, is cut, or has an empty `argv[0]` gets no signal.

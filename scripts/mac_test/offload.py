@@ -102,7 +102,7 @@ MAC_NEXTTEST_SETUP_FAILURE = "mac_nextest_setup=failed"
 STALL_TIMEOUT_KEY = "stall_timeout_seconds"
 # The Mac cargo gate's links (scripts/mac_test/cargo_gate/bin) in the installed copy.
 MAC_CARGO_GATE_BIN = "$HOME/.claude/scripts/mac_test/cargo_gate/bin"
-# Its sccache starts with no run token, so a run's cleanup never ends the shared server.
+# Its sccache starts the shared server with no run token, so a run's cleanup never ends the server.
 MAC_RUN_TOKEN_BIN = "$HOME/.claude/scripts/mac_test/run_token_bin"
 
 

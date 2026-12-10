@@ -1,3 +1,25 @@
 #!/bin/sh
-# Start sccache with no run token, so a run's cleanup never ends the shared server.
-exec /usr/bin/env -u MAC_RUN_TOKEN "$HOME/.cargo/bin/sccache" "$@"
+# Run the next sccache on PATH after this folder: the cargo one or the nix one.
+own=$(CDPATH= cd -- "${0%/*}" && pwd -P) || exit 127
+real=""
+rest=$PATH
+while [ -n "$rest" ]; do
+    folder=${rest%%:*}
+    case $rest in *:*) rest=${rest#*:} ;; *) rest="" ;; esac
+    [ -n "$folder" ] || continue
+    [ "$(CDPATH= cd -- "$folder" 2>/dev/null && pwd -P)" = "$own" ] && continue
+    if [ -x "$folder/sccache" ]; then
+        real=$folder/sccache
+        break
+    fi
+done
+if [ -z "$real" ]; then
+    echo "run_token_bin/sccache: no sccache on PATH after $own" >&2
+    exit 127
+fi
+# Start the shared server with no run token, so a run's cleanup never ends it.
+# The start fails at once when the server already runs.
+/usr/bin/env -u MAC_RUN_TOKEN "$real" --start-server >/dev/null 2>&1
+# The client keeps the token. The server gives each compile the client's environment,
+# so a hung compiler of the run carries the token and the cleanup ends it.
+exec "$real" "$@"
