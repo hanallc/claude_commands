@@ -573,9 +573,10 @@ class TurnEndTests(unittest.TestCase):
                         kept = scratch.new_worker()
                         atomic_file.write_text_atomic(kept / "peer.txt", "peer output")
                         kept_folders.extend((folder, kept))
-                    runs = self.case.run_dir / "detached_runs"
+                    runs = self.case.run_dir / detached_runs.DETACHED_RUNS_DIR
                     runs.mkdir(exist_ok=True)
-                    for run_id, owner, owner_id in (("own", name, str(row.id)), ("director", "director", "")):
+                    for run_id, owner, owner_id in (
+                            ("own", name, str(row.id)), ("tests", name, str(row.id)), ("director", "director", "")):
                         log = runs / f"{run_id}.log"
                         record: detached_runs.RunRecord = {
                             "run_id": run_id, "worker": owner, "staff_id": owner_id, "status": "finished",
@@ -583,6 +584,8 @@ class TurnEndTests(unittest.TestCase):
                             "label": "private verification", "log": str(log), "session_dir": str(self.case.run_dir),
                             "director_dir": str(self.case.run_dir), "done_message_file": "",
                         }
+                        if run_id == "tests":
+                            record["kind"] = "python-tests"
                         record["finished_at"] = datetime.now().astimezone().isoformat(timespec="microseconds")
                         atomic_file.write_text_atomic(log.with_suffix(".json"), json.dumps(record))
                         atomic_file.write_text_atomic(log, "output")
@@ -681,10 +684,11 @@ class TurnEndTests(unittest.TestCase):
                     self.assertEqual([line for line in messages[0].splitlines()
                                       if line.startswith("kept for a manual removal list:")],
                                      [f"kept for a manual removal list: {own_folder} (scratch, task {task} ended)"])
-                    # The pass end deletes the worker's finished runs; a director keeps its newest run.
-                    runs = self.case.run_dir / "detached_runs"
+                    # The worker keeps only its test log. The director keeps its newest run.
+                    runs = self.case.run_dir / detached_runs.DETACHED_RUNS_DIR
                     self.assertEqual(sorted(path.name for path in runs.iterdir() if not path.name.startswith(".")),
-                                     ["director.json", "director.log"])
+                                     ["director.json", "director.log", "tests.log"])
+                    self.assertEqual((runs / "tests.log").read_text(), "output")
                 self.assertEqual(staff.by_id(row.id), row)
                 log = self.case.fixture.root / "state/herdr/turn-end-ignored.jsonl"
                 entry = cast(dict[str, object], json.loads(log.read_text().splitlines()[-1]))

@@ -1273,7 +1273,10 @@ It sends TERM to the command group, waits for the command leader and reaps the r
 So a supervisor end never leaves the command running, and the worker gets a STOPPED result.
 If the supervisor dies, the next start, worker restore, or explicit `detached_runs.py reap` finishes its record and delivers its result.
 The result reports no exit status unless the command or the supervisor saved one. `verify.sh` saves its own status at exit.
-The record, the log and the exit code stay in the run folder's `detached_runs` directory.
+The run folder's `detached_runs` directory holds the record, the log, and the exit code.
+Pruning removes finished run records.
+It keeps `python-tests` run logs at their original paths until the run folder is removed.
+It removes the logs of other runs.
 After the command ends, the supervisor starts a new Python process to deliver the result from the current code tree.
 The supervisor waits for delivery before it marks the run finished.
 The result goes to the worker's fixed staff row and its current conversation.

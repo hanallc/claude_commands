@@ -1073,6 +1073,7 @@ A canceled pass permits closure when the agent is idle and no live run holds the
 An interrupted pass permits closure under the same conditions before the matching DONE arrives.
 Pruning checks the saved receipt and reply for results from the current pass.
 A finished hook permits closure of an idle pane after pruning removes the detached run records.
+The `python-tests` run logs remain available at their original paths until the run folder is removed.
 An idle worker parks when its pass waits only on live runs that name the pass.
 Parking closes the pane and keeps the pass, launch settings, and conversation.
 A failed close keeps the park marker while the pass waits only on live runs.

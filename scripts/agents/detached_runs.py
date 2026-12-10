@@ -1588,7 +1588,7 @@ def _complete_worker_dispatch(record: RunRecord, pane_wait: CompletionPaneWait) 
     return CompletionReplay.HANDLED
 
 
-_RUN_FILES = ("{}.log", "{}.stop-staged",
+_RUN_FILES = ("{}.stop-staged",
               "{}" + CONFIRMED_STOP_SUFFIX, "{}" + PENDING_STOP_SUFFIX,
               "{}" + process_stop.RUN_SLICE_RECORD_SUFFIX, "{}.json")
 _RUN_LOCKS = ("{}.completion.lock", ".{}.delivery.lock", ".{}.transport.lock", ".{}.alert.lock", ".{}.retry.lock",
@@ -1596,7 +1596,7 @@ _RUN_LOCKS = ("{}.completion.lock", ".{}.delivery.lock", ".{}.transport.lock", "
 
 
 def prune_finished(runs: Path) -> list[str]:
-    """Delete the folder's finished runs that no reader needs; the user keeps no old run files."""
+    """Delete finished runs that no reader needs. Keep Python test logs until the run folder is removed."""
     if not runs.is_dir():
         return []
     with (runs / ".start.lock").open("a") as admission:
@@ -1791,7 +1791,9 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                         print(f"detached_runs: kept {path}: could not copy hold stop confirmations: {error}",
                               file=sys.stderr)
                         continue
-            # Remove the record first so each holder can detect pruning and remove its lock.
+            if current.get("kind") != DetachedRunKind.PYTHON_TESTS:
+                path.with_suffix(".log").unlink(missing_ok=True)
+            # Remove the record before cleanup of the locks so each holder can detect pruning.
             for name in _RUN_FILES:
                 (runs / name.format(run_id)).unlink(missing_ok=True)
             for name in _RUN_LOCKS:
@@ -4797,7 +4799,7 @@ def _stop_record(argument: str) -> Path | None:
     """Resolve a record path or a bare run id; print the refusal when neither names one record."""
     path = Path(argument).resolve()
     run_id = Path(argument).name.removesuffix(".json")
-    if path.is_file():
+    if path.suffix == ".json" and path.is_file():
         return path
     if "/" in argument or not run_id:
         print(f"detached_runs: no run record at {path}", file=sys.stderr)

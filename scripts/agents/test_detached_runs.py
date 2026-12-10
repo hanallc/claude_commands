@@ -3497,9 +3497,13 @@ sys.exit(status)
     def test_stop_names_each_folder_it_searched_for_an_unknown_run_id(self) -> None:
         _ = staff.set_run(self.unit.id, staff.OpenRun(self.session))
         searched = self.session / detached_runs.DETACHED_RUNS_DIR
+        searched.mkdir(exist_ok=True)
+        log = searched / "20261202T000000-0-none.log"
+        write_text_atomic(log, "test output\n")
         cases = (
-            ("unknown id", "20261202T000000-0-none",
-             f"no record for run 20261202T000000-0-none in the open runs of the staff file; searched:\n  {searched}\n"),
+            ("test log run id", log.stem,
+             f"no record for run {log.stem} in the open runs of the staff file; searched:\n  {searched}\n"),
+            ("test log path", str(log), f"no run record at {log.resolve()}\n"),
             ("missing path", str(self.session / "missing.json"),
              f"no run record at {(self.session / 'missing.json').resolve()}\n"),
         )
