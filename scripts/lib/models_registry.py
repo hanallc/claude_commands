@@ -63,6 +63,8 @@ class ConfigurationSources(NamedTuple):
     @property
     def approved_roles(self) -> bool:
         keys = {row.key for row in self.rows if row.section == "roles"}
+        if "worker.model" in keys:
+            keys.update(key for key in ROLE_DEFAULT_KEYS if key.startswith("worker."))
         return keys.issuperset(ROLE_DEFAULT_KEYS)
 
 
@@ -95,14 +97,19 @@ class RoleSettingAbsent(NamedTuple):
 
 
 def role_setting(snapshot: ConfigurationSources, role: registry_rows.RoleKind,
-                 instance: str | tuple[str, ...], setting: registry_rows.RoleSettingName) -> RoleSettingValue | RoleSettingAbsent:
+                 instance: str | tuple[str, ...], setting: registry_rows.RoleSettingName, *,
+                 worker_kind: str = "") -> RoleSettingValue | RoleSettingAbsent:
     """Read a named role setting and fall back to the role default."""
     components = ((instance,) if instance else ()) if isinstance(instance, str) else instance
     instance_key = registry_rows.RoleKey(role, components, setting).encoded()
     _ = registry_rows.parse_role_key(instance_key)
     default_key = registry_rows.RoleKey(role, (), setting).encoded()
     saved = {row.key: row.value for row in snapshot.rows if row.section == "roles" and row.key}
-    for key in (instance_key, default_key):
+    keys = (instance_key, default_key)
+    if role == "worker" and worker_kind:
+        pass_key = registry_rows.RoleKey(role, (_WORKER_TASKS.get(worker_kind, worker_kind),), setting).encoded()
+        keys = (instance_key, pass_key, default_key) if components else (pass_key, default_key)
+    for key in keys:
         if key in saved:
             return RoleSettingValue(saved[key], key)
     return RoleSettingAbsent()
@@ -322,7 +329,7 @@ def _resolve_claude_model(model: str, configuration: LaunchModelConfiguration,
         ["bash", "-c", 'source "$1" && { IFS= read -r -d "" table; _models_table_load "$table"; } && '
          + '_agents_model_slug claude "$2"', "claude-model",
          str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"), model],
-        input=configuration_shell(configuration),
+        input=configuration_shell(configuration, project_roles=False),
         env={**environment, "MODELS_CONFIG_TIER_ONLY": "1"}, capture_output=True, text=True, check=True, timeout=timeout)
     return result.stdout.strip()
 
@@ -390,6 +397,50 @@ def parse_role_profile(value: str) -> RoleProfile:
             return role_profile(family, model, effort)
         case _:
             raise ValueError("expected <family>:<model>:<effort>")
+
+
+def parse_role_profiles(value: str) -> tuple[RoleProfile, ...]:
+    """Read one active profile and an optional profile for the other family."""
+    profiles = tuple(parse_role_profile(entry.strip()) for entry in value.split(","))
+    if len(profiles) > 2 or len({entry.family for entry in profiles}) != len(profiles):
+        raise ValueError("expected one profile per family")
+    return profiles
+
+
+def _profile_entries(profiles: Sequence[RoleProfile]) -> str:
+    return ", ".join(profile.value() for profile in profiles)
+
+
+def _replace_active_profile(value: str, replacement: RoleProfile) -> str:
+    others = tuple(profile for profile in parse_role_profiles(value) if profile.family != replacement.family) if value else ()
+    return _profile_entries((replacement, *others))
+
+
+def role_profile_changes(text: str, edits: Sequence[registry_rows.RowChange]) -> list[registry_rows.RowChange]:
+    """Keep the other family when changing an approved model row."""
+    if not registry_rows.approved_role_form(text):
+        return list(edits)
+    saved = registry_rows.role_values(text)
+    changes: list[registry_rows.RowChange] = []
+    worker_models: dict[str, str] = {}
+    for edit in edits:
+        role = registry_rows.role_row_key(registry_rows.RegistryRow(edit.section, edit.key, "", ""))
+        if role is None or role.setting != "model" or not edit.replacement:
+            changes.append(edit)
+            continue
+        previous = saved.get(("roles", role.encoded()))
+        if previous is None and role.role == "worker":
+            previous = saved.get(("roles", "worker.model"))
+        replacement = parse_role_profile(edit.replacement.partition("=")[2])
+        value = _replace_active_profile(previous or "", replacement)
+        changes.append(edit._replace(replacement=f"{edit.key}={value}"))
+        if role.role == "worker" and role.components and role.components[0] in _WORKER_TASKS.values():
+            worker_models[edit.key] = value
+    if len(worker_models) == len(set(_WORKER_TASKS.values())) and len(set(worker_models.values())) == 1:
+        shared = next(iter(worker_models.values()))
+        changes = [edit._replace(replacement="") if edit.key in worker_models else edit for edit in changes]
+        changes.append(registry_rows.RowChange("roles", "worker.model", f"worker.model={shared}"))
+    return registry_rows.approved_role_edits(changes)
 
 
 def parse_producer_profile(value: str) -> RoleProfile:
@@ -496,6 +547,13 @@ def _unit_namesakes(record: staff.StaffSnapshot, row: staff.StaffRow,
     return namesakes
 
 
+def _unit_profile_namesakes(record: staff.StaffSnapshot, row: staff.StaffRow) -> tuple[staff.StaffRow, ...]:
+    from scripts.production import staff
+
+    members = record.rows if is_test_role(row.name) else staff.active(record, "unit")
+    return _unit_namesakes(record, row, members)
+
+
 def member_profile_keys(record: staff.StaffSnapshot, row: staff.StaffRow) -> tuple[str, ...]:
     """Return the named keys a staff row can own in this snapshot."""
     if row.kind == "unit":
@@ -565,7 +623,7 @@ def resolve_profile_owner(role: str, selector: str,
     parent_name = parent.name if parent is not None else ""
     if kind == "unit":
         _ = _unit_parent(record, owner)
-        namesakes = _unit_namesakes(record, owner, record.rows if is_test_role(owner.name) else members)
+        namesakes = _unit_profile_namesakes(record, owner)
     else:
         namesakes = tuple(row for row in members if row.kind == kind and row.name == owner.name)
     unique_name = len(namesakes) == 1
@@ -627,20 +685,26 @@ def resolve_owned_profile(owner: ProfileOwner, snapshot: LaunchModelConfiguratio
 
 
 def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
-                    snapshot: LaunchModelConfiguration | RegistryEditBase) -> ResolvedProfile:
+                    snapshot: LaunchModelConfiguration | RegistryEditBase, *,
+                    requested_family: Literal["claude", "codex", "assigned"] = "assigned") -> ResolvedProfile:
     """Resolve the selected row, or its legacy equivalent, against one snapshot."""
     role, task = _role_task(role, task)
     keys = _profile_keys(role, name, parent, staff_id, task, False)
     _require_available_profile(keys, staff_id, test_member=is_test_role(name))
-    return _resolve_profile_keys(role, keys, snapshot)
+    return _resolve_profile_keys(role, keys, snapshot, requested_family=requested_family)
 
 
 def _resolve_profile_keys(role: str, keys: tuple[str, ...],
-                          snapshot: LaunchModelConfiguration | RegistryEditBase) -> ResolvedProfile:
+                          snapshot: LaunchModelConfiguration | RegistryEditBase, *,
+                          requested_family: Literal["claude", "codex", "assigned"] = "assigned") -> ResolvedProfile:
     launch_task = ROLE_LAUNCH_TASKS[keys[-1]]
-    setting = _profile_setting(keys, snapshot)
-    if isinstance(setting, RoleSettingValue):
-        key, profile = setting.key, parse_role_profile(setting.value)
+    saved = _role_settings(snapshot)
+    approved = registry_rows.approved_role_form(snapshot.text)
+    selected, key, active_family = _select_role_profile(keys, saved, requested_family, approved=approved)
+    if selected is not None:
+        profile = selected
+    elif active_family:
+        raise ValueError(f"{launch_task}: no configured {requested_family} model")
     else:
         rows = {(row.section, row.key): row.value for row in snapshot.rows if row.key}
         if role == "producer":
@@ -659,7 +723,7 @@ def _resolve_profile_keys(role: str, keys: tuple[str, ...],
     settings = _resolve_settings(
         snapshot, '_agents_resolve_pair "$2" "$3" "$4" "$5"',
         [launch_task, profile.family, profile.model_pair(), key], key,
-        role_tier=_profile_launch_tier(snapshot, launch_task, keys))
+        role_tier=_profile_launch_tier(snapshot, launch_task, keys, saved=saved))
     expanded = next((row.value for row in reversed(snapshot.rows)
                      if (row.section, row.key) == ("claude.families", profile.model)), settings.model)
     if profile.family != "claude":
@@ -667,13 +731,44 @@ def _resolve_profile_keys(role: str, keys: tuple[str, ...],
     return ResolvedProfile(profile, key, expanded, snapshot.revision, settings)
 
 
-def _profile_setting(keys: tuple[str, ...], snapshot: ConfigurationSources) -> RoleSettingValue | RoleSettingAbsent:
+def _role_settings(snapshot: ConfigurationSources) -> dict[str, str]:
+    return {row.key: row.value for row in snapshot.rows if row.section == "roles" and row.key}
+
+
+def _settings_at_profile_keys(saved: Mapping[str, str], keys: tuple[str, ...],
+                              setting: registry_rows.RoleSettingName) -> Generator[RoleSettingValue]:
+    if not keys:
+        return
+    if keys[-1].startswith("worker.") and keys[-1] != "worker.model":
+        keys = (*keys, "worker.model")
     for key in keys:
-        parsed = registry_rows.parse_role_key(key)
-        setting = role_setting(snapshot, parsed.role, parsed.components, "model")
-        if isinstance(setting, RoleSettingValue) and (setting.key == key or key == keys[-1]):
-            return setting
-    return RoleSettingAbsent()
+        address = registry_rows.parse_role_key(key)
+        selected = address._replace(setting=setting).encoded()
+        if selected in saved:
+            yield RoleSettingValue(saved[selected], selected)
+
+
+def _profile_setting(keys: tuple[str, ...], snapshot: ConfigurationSources) -> RoleSettingValue | RoleSettingAbsent:
+    return _setting_at_profile_keys(snapshot, keys, "model")
+
+
+def _setting_at_profile_keys(snapshot: ConfigurationSources, keys: tuple[str, ...],
+                             setting: registry_rows.RoleSettingName) -> RoleSettingValue | RoleSettingAbsent:
+    return next(_settings_at_profile_keys(_role_settings(snapshot), keys, setting), RoleSettingAbsent())
+
+
+def _select_role_profile(keys: tuple[str, ...], saved: Mapping[str, str], family: str, *, approved: bool,
+                         ) -> tuple[RoleProfile | None, str, str]:
+    active_family = ""
+    for setting in _settings_at_profile_keys(saved, keys, "model"):
+        profiles = parse_role_profiles(setting.value)
+        active_family = active_family or profiles[0].family
+        for profile in profiles:
+            if family in ("assigned", profile.family):
+                return profile, setting.key, active_family
+        if not approved:
+            break
+    return None, "", active_family
 
 
 def _shell_role_profile(configuration: LaunchModelConfiguration, arguments: Arguments) -> str:
@@ -694,25 +789,24 @@ def _shell_role_profile(configuration: LaunchModelConfiguration, arguments: Argu
         default = registry_rows.parse_role_key(default_key)
         if not task or selected.role != default.role or ROLE_LAUNCH_TASKS.get(default_key) != task:
             raise ValueError(f"{arguments.role_key}: profile does not match {default_key}")
-        if selected.role == "unit" and selected.components:
+        if selected_key in (default_key, "worker.model"):
+            keys = (selected_key,)
+        elif selected.role == "unit" and selected.components:
             parent = selected.components[0] if len(selected.components) == 2 else ""
             keys = _profile_keys("unit", selected.components[-1], parent, "", "", arguments.unique_name)
         else:
-            keys = (selected_key, default_key) if selected_key != default_key else (default_key,)
+            keys = (selected_key, default_key)
     else:
         keys = (default_key,) if default_key else ()
-    setting = _profile_setting(keys, configuration)
-    family, pair, key = "", "", ""
-    if isinstance(setting, RoleSettingValue):
-        profile = parse_role_profile(setting.value)
-        active_family = profile.family
-        if not arguments.family or arguments.family == profile.family:
-            family, pair, key = profile.family, profile.model_pair(), setting.key
-    else:
+    saved = _role_settings(configuration)
+    approved = registry_rows.approved_role_form(configuration.text)
+    profile, key, active_family = _select_role_profile(keys, saved, arguments.family or "assigned", approved=approved)
+    if not active_family:
         assignments = {row.key: row.value for row in configuration.rows if row.section == "assignments" and row.key}
         active_family = assignments.get(task) or assignments.get(task.partition(".")[0], "")
-    tier_keys = (default_key,) if arguments.family and not key and default_key else keys
-    tier = _profile_launch_tier(configuration, task, tier_keys)
+    family, pair = (profile.family, profile.model_pair()) if profile is not None else ("", "")
+    tier_keys = (default_key,) if not approved and arguments.family and not key and default_key else keys
+    tier = _profile_launch_tier(configuration, task, tier_keys, saved=saved)
     fields = {"task": task, "family": family, "active_family": active_family, "pair": pair, "key": key, "tier": tier}
     return "".join(f"_role_profile_{name}={shlex.quote(value)}\n" for name, value in fields.items())
 
@@ -836,11 +930,15 @@ def _unit_rekey_rows(owner: ProspectiveUnitOwner, snapshot: LaunchModelConfigura
                                   changes)
 
 
-def _profile_after_edit(edit: ConditionalProfileRows, role: str, keys: tuple[str, ...]) -> ResolvedProfile:
+def proposed_profile_configuration(edit: ConditionalProfileRows) -> LaunchModelConfiguration:
+    """Read the candidate rows with the same catalog as the edit."""
     base = edit.snapshot
     text = _edit_profiles(base.text, edit.changes)
-    snapshot = RegistryEditBase(base.path, text, registry_rows.configuration_rows(text), base.cli, base.frozen_catalog)
-    return _resolve_profile_keys(role, keys, snapshot)
+    return LaunchModelConfiguration(base.path, text, registry_rows.configuration_rows(text), base.cli, base.frozen_catalog)
+
+
+def _profile_after_edit(edit: ConditionalProfileRows, role: str, keys: tuple[str, ...]) -> ResolvedProfile:
+    return _resolve_profile_keys(role, keys, proposed_profile_configuration(edit))
 
 
 def prepare_unit_rekey(owner: ProspectiveUnitOwner,
@@ -933,8 +1031,15 @@ def prepare_profile_edit(role: str, owner: ProfileOwner, task: str,
         rekey = _unit_rekey_rows(owner, snapshot, keys)
         checks, changes = rekey.scope.keys, rekey.changes
     section, stored_key = registry_rows.role_write_address(registry_rows.parse_role_key(key),
-                                                         role_first=roles_configured(snapshot))
-    line = f"{stored_key}={replacement.value()}" if isinstance(replacement, RoleProfile) else ""
+        role_first=roles_configured(snapshot), approved=registry_rows.approved_role_form(snapshot.text))
+    line = ""
+    if isinstance(replacement, RoleProfile):
+        value = replacement.value()
+        if registry_rows.approved_role_form(snapshot.text) and not isinstance(owner, ProspectiveUnitOwner):
+            current = _profile_setting(keys, snapshot)
+            if isinstance(current, RoleSettingValue):
+                value = _replace_active_profile(current.value, replacement)
+        line = f"{stored_key}={value}"
     changes = (*changes, registry_rows.RowChange(section, stored_key, line))
     scope = ProfileEditScope(checks, (launch_task,), ())
     edit = ConditionalProfileRows(RegistryEditBase(*snapshot), scope, changes)
@@ -1059,7 +1164,7 @@ def producer_launch_settings(*, name: str = "", staff_id: str = "",
     """Read a named producer's profile or the producer default."""
     if isinstance(configuration, FreshLaunchConfiguration):
         configuration = launch_snapshot()
-    if producer_profile_is_bound(name, configuration):
+    if registry_rows.approved_role_form(configuration.text) or producer_profile_is_bound(name, configuration):
         return resolve_profile("producer", name, "", staff_id, "", configuration).settings
     if isinstance(role_setting(configuration, "producer", "", "model"), RoleSettingValue):
         return resolve_profile("producer", "", "", "", "", configuration).settings
@@ -1081,11 +1186,13 @@ def producer_launch_settings(*, name: str = "", staff_id: str = "",
 
 
 def producer_profile_is_bound(name: str, configuration: LaunchModelConfiguration) -> bool:
-    """Check whether a test producer uses a canonical profile."""
-    if not is_test_role(name):
+    """Check whether the producer has a named model row."""
+    if not name or (not is_test_role(name) and not registry_rows.approved_role_form(configuration.text)):
         return False
     keys = _profile_keys("producer", name, "", "", "", False)
-    return isinstance(_profile_setting(keys, configuration), RoleSettingValue)
+    setting = _profile_setting(keys, configuration)
+    return isinstance(setting, RoleSettingValue) and (setting.key == keys[0]
+        or not registry_rows.approved_role_form(configuration.text))
 
 
 def launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModelConfiguration:
@@ -1123,14 +1230,17 @@ def launch_settings(section: str, key: str, family: Literal["claude", "codex", "
         return _cli_launch_settings(key, family, configuration)
     task = f"{section}.{key}"
     role_key = next((role for role, legacy_task in ROLE_LAUNCH_TASKS.items() if legacy_task == task), "")
-    setting = (_profile_setting((role_key,), configuration)
-               if role_key and roles_configured(configuration) else RoleSettingAbsent())
-    if isinstance(setting, RoleSettingValue):
-        profile = parse_role_profile(setting.value)
-        if family in ("assigned", profile.family):
+    if role_key and roles_configured(configuration):
+        keys = (role_key,)
+        saved = _role_settings(configuration)
+        approved = registry_rows.approved_role_form(configuration.text)
+        profile, selected, active_family = _select_role_profile(keys, saved, family, approved=approved)
+        if profile is not None:
             return _resolve_settings(configuration, '_agents_resolve_pair "$2" "$3" "$4" "$5"',
-                                     [task, profile.family, profile.model_pair(), role_key], role_key,
-                                     role_tier=_role_launch_tier(configuration, task, role_key))
+                                     [task, profile.family, profile.model_pair(), role_key], selected,
+                                     role_tier=_profile_launch_tier(configuration, task, keys, saved=saved))
+        if approved and active_family:
+            raise ValueError(f"{task}: no configured {family} model")
     resolver = 'agents_resolve "$2.$3"' if family == "assigned" else '_agents_resolve_in_family "$2.$3" "$4"'
     resolver_arguments: list[str] = [] if family == "assigned" else [family]
     settings = _resolve_settings(configuration, resolver, [section, key, *resolver_arguments],
@@ -1227,6 +1337,10 @@ def cli_family(key: str, configuration: LaunchModelConfiguration | RegistryEditB
 def worker_registry_tier(text: str) -> str:
     """Return the worker default without a pass override."""
     configuration = ConfigurationSources(registry_path(), text, registry_rows.configuration_rows(text))
+    return _worker_registry_tier(configuration)
+
+
+def _worker_registry_tier(configuration: ConfigurationSources) -> str:
     if roles_configured(configuration):
         setting = role_setting(configuration, "worker", "", "service_tier")
         if isinstance(setting, RoleSettingValue) and setting.value:
@@ -1238,15 +1352,16 @@ def worker_registry_tier(text: str) -> str:
 def codex_catalog_pins(configuration: LaunchModelConfiguration) -> Generator[tuple[str, str, str]]:
     """List the Codex models selected by the captured role and CLI settings."""
     rows = registry_rows.role_values(configuration.text)
-    canonical_tasks = {task for role, task in ROLE_LAUNCH_TASKS.items() if ("roles", role) in rows}
+    canonical_tasks = {task for role, task in ROLE_LAUNCH_TASKS.items() if ("roles", role) in rows
+                       or (role.startswith("worker.") and ("roles", "worker.model") in rows)}
     for (section, key), value in rows.items():
         if section == "roles":
             role = registry_rows.parse_role_key(key)
             if role.setting != "model":
                 continue
-            family, _, pair = value.partition(":")
-            if family == "codex" and pair:
-                yield key, pair, _role_pin_correction(role)
+            for profile in parse_role_profiles(value):
+                if profile.family == "codex":
+                    yield key, profile.model_pair(), _role_pin_correction(role)
         elif section.endswith(".codex") and section != "cli.codex":
             function = section.removesuffix(".codex")
             task = f"{function}.{key}"
@@ -1295,8 +1410,11 @@ def _compact_role_choices() -> str:
                      for key in COMPACT_ROLES)
 
 
-def compact_window_arguments(role: CompactRole, *, session_id: str = "", unit_window: str = "",
-                             configuration: LaunchModelConfiguration | None = None) -> list[str]:
+def compact_window_arguments(role: registry_rows.RoleKind, *, session_id: str = "", unit_window: str = "",
+                             configuration: LaunchModelConfiguration | None = None,
+                             instance: str | tuple[str, ...] = "", worker_kind: str = "",
+                             member: staff.StaffRow | None = None, record: staff.StaffSnapshot | None = None,
+                             profile_owner: ProfileOwner | None = None) -> list[str]:
     """Give the `--autocompact <tokens>` option for a Claude launch of `role`, or no option.
 
     Use a unit session's own record even when the registry is unreadable.
@@ -1319,14 +1437,49 @@ def compact_window_arguments(role: CompactRole, *, session_id: str = "", unit_wi
             recorded = ""
         if recorded and recorded != autocompact.AUTO:
             return ["--autocompact", recorded]
-    setting = role_setting(configuration, role, "", "compact_window")
+    from scripts.production import staff
+
+    approved = registry_rows.approved_role_form(configuration.text)
+    if approved and role == "worker":
+        if not worker_kind and member is not None and isinstance(member.role, staff.KnownWorkerRole):
+            worker_kind = member.role.value
+        if worker_kind in ("astra-designer", "astra-reviewer"):
+            role = registry_rows.parse_role_address(_role_task(worker_kind, "")[0]).role
+            member, instance = None, ""
+    keys = (registry_rows.RoleKey(role, (), "model").encoded(),)
+    if approved:
+        if profile_owner is not None:
+            keys = _owner_profile_keys(role, worker_kind, profile_owner)
+        elif member is not None and member.kind != "worker":
+            if member.kind == "unit" and record is None:
+                record = staff.initial_snapshot()
+            if record is not None and member.kind == "unit" and isinstance(member.parent, staff.ReportsTo):
+                parent = _unit_parent(record, member)
+                unique = len(_unit_profile_namesakes(record, member)) == 1
+                keys = _profile_keys(role, member.name, parent.name, "", "", unique)
+            else:
+                keys = _profile_keys(role, member.name, "", "", "", True)
+        else:
+            components = ((instance,) if instance else ()) if isinstance(instance, str) else instance
+            if member is not None:
+                components = (member.id,)
+            if role == "worker" and worker_kind in _WORKER_TASKS:
+                keys = _profile_keys(role, "", "", components[0] if components else "", _WORKER_TASKS[worker_kind], False)
+            elif components:
+                keys = (registry_rows.RoleKey(role, components, "model").encoded(), *keys)
+    setting = _setting_at_profile_keys(configuration, keys, "compact_window")
     if isinstance(setting, RoleSettingAbsent):
         return []
     from scripts.lib import autocompact
     try:
         value = autocompact.checked(setting.value)
     except autocompact.BadAutocompact as error:
-        key = setting.key if ("roles", setting.key) in registry_rows.values(configuration.text) else f"{COMPACT_WINDOWS}.{role}"
+        if registry_rows.approved_role_form(configuration.text):
+            section, name = registry_rows.role_write_address(registry_rows.parse_role_key(setting.key),
+                role_first=True, approved=True)
+            key = f"{section}.{name}"
+        else:
+            key = setting.key if ("roles", setting.key) in registry_rows.values(configuration.text) else f"{COMPACT_WINDOWS}.{role}"
         print(f"anomaly: {configuration.path}: {key}: {error}. "
               + "Use the settings.json window.", file=sys.stderr)
         return []
@@ -1339,6 +1492,7 @@ def checked_compact_windows(text: str) -> dict[CompactRole, str]:
 
     seen: set[tuple[str, str]] = set()
     section_seen = False
+    approved = registry_rows.approved_role_form(text)
     for row in registry_rows.records(text):
         content = row.line.partition("#")[0].strip()
         if content.startswith("[") or (content.endswith("]") and "=" not in content):
@@ -1349,11 +1503,26 @@ def checked_compact_windows(text: str) -> dict[CompactRole, str]:
                     raise ValueError(f"Duplicate [{COMPACT_WINDOWS}] section.")
                 section_seen = True
             continue
-        key = registry_rows.role_row_key(row) if row.key else None
-        if row.section != COMPACT_WINDOWS and (key is None or key.setting != "compact_window"):
+        if row.section == COMPACT_WINDOWS:
+            if not approved and row.key not in COMPACT_ROLES:
+                raise ValueError(f"[{COMPACT_WINDOWS}] has an invalid role {row.key!r}.")
+            try:
+                key = registry_rows.parse_role_address(row.key, "compact_window")
+            except ValueError:
+                raise ValueError(f"[{COMPACT_WINDOWS}] has an invalid role {row.key!r}.") from None
+        elif not approved and row.key:
+            key = registry_rows.role_row_key(row)
+            if key is None or key.setting != "compact_window":
+                continue
+        else:
             continue
-        if key is None or key.role not in COMPACT_ROLES:
+        if not approved and key.role not in COMPACT_ROLES:
             raise ValueError(f"[{COMPACT_WINDOWS}] has an invalid role {row.key!r}.")
+        if approved:
+            try:
+                _ = autocompact.checked(row.value)
+            except autocompact.BadAutocompact as error:
+                raise ValueError(f"[{row.section}] {row.key}: {error}") from error
         address = row.section, row.key
         if address in seen:
             raise ValueError(f"[{COMPACT_WINDOWS}] has more than one {row.key} row.")
@@ -1384,7 +1553,7 @@ def save_compact_window(role: CompactRole, window: int) -> SavedRegistry:
 
     def edit(text: str) -> str:
         _ = checked_compact_windows(text)
-        if not roles_configured(text):
+        if not roles_configured(text) or registry_rows.approved_role_form(text):
             return registry_rows.replay(text, [registry_rows.RowChange(COMPACT_WINDOWS, role, f"{role}={value}")], False)
         return registry_rows.replay_role_edits(text, changes)
 
@@ -1431,7 +1600,7 @@ def _resolve_settings(configuration: LaunchModelConfiguration | RegistryEditBase
          + '{ ' + resolver + '; } && '
          + 'printf "%s\\n%s\\n%s\\n%s\\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_SERVICE_TIER"',
          "launch-settings", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"), *arguments],
-        input=configuration_shell(configuration), text=True, capture_output=True, check=False,
+        input=configuration_shell(configuration, project_roles=False), text=True, capture_output=True, check=False,
         env=environment)
     values = result.stdout.splitlines()
     kind = values[0] if values else ""
@@ -1496,15 +1665,39 @@ def _shell_rows(rows: tuple[registry_rows.RegistryRow, ...]) -> str:
                                         ("keys", [row.key for row in rows]), ("values", [row.value for row in rows])))
 
 
-def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBase) -> str:
+def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBase, *,
+                        project_roles: bool = True) -> str:
     frozen_catalog = configuration.frozen_catalog and not isinstance(configuration, _MigrationLaunchConfiguration)
+    approved = registry_rows.approved_role_form(configuration.text)
+    rows = list(configuration.rows)
+    if approved:
+        old_model_sections = {f"{task.partition('.')[0]}.{family}"
+                              for task in ROLE_LAUNCH_TASKS.values() for family in ("claude", "codex")}
+        rows = [row for row in rows if row.section not in old_model_sections]
+        sections: set[str] = set()
+        for key, task in ROLE_LAUNCH_TASKS.items() if project_roles else ():
+            setting = _profile_setting((key,), configuration)
+            if isinstance(setting, RoleSettingAbsent):
+                continue
+            function, _, name = task.partition(".")
+            try:
+                profiles = parse_role_profiles(setting.value)
+            except ValueError:
+                continue
+            for profile in profiles:
+                section = f"{function}.{profile.family}"
+                if section not in sections:
+                    rows.append(registry_rows.RegistryRow(section, "", "", ""))
+                    sections.add(section)
+                rows.append(registry_rows.RegistryRow(section, name, profile.model_pair(), ""))
     return (f"MODELS_REGISTRY_PATH={shlex.quote(str(configuration.path))}\n"
             + f"MODELS_REGISTRY_BASE={shlex.quote(configuration.text)}\n"
             + f"{OPERATION_ENVIRONMENT[0]}={shlex.quote(_encoded(configuration))}\n"
             + f"_models_frozen_catalog={int(frozen_catalog)}\n"
+            + f"_models_approved_role_form={int(approved)}\n"
             + "_models_legacy_tasks=(" + " ".join(ROLE_LAUNCH_TASKS.values()) + ")\n"
             + "_models_role_keys=(" + " ".join(ROLE_LAUNCH_TASKS) + ")\n"
-            + _shell_rows(configuration.rows))
+            + _shell_rows(tuple(rows)))
 
 
 def _git(repo: Path, *arguments: str, input_text: str | None = None,
@@ -1624,13 +1817,14 @@ def _role_launch_tier(configuration: ConfigurationSources, task: str, selected: 
     return _legacy_tier({(row.section, row.key): row.value for row in configuration.rows}, task)
 
 
-def _profile_launch_tier(configuration: ConfigurationSources, task: str, keys: tuple[str, ...]) -> str:
-    for candidate in keys[:-1]:
-        parsed = registry_rows.parse_role_key(candidate)
-        tier = role_setting(configuration, parsed.role, parsed.components, "service_tier")
-        if isinstance(tier, RoleSettingValue) and tier.key == parsed._replace(setting="service_tier").encoded() and tier.value:
-            return tier.value
-    return _role_launch_tier(configuration, task, keys[-1] if keys else "")
+def _profile_launch_tier(configuration: ConfigurationSources, task: str, keys: tuple[str, ...], *,
+                         saved: Mapping[str, str] | None = None) -> str:
+    if saved is None:
+        saved = _role_settings(configuration)
+    setting = next(_settings_at_profile_keys(saved, keys, "service_tier"), None)
+    if setting is not None and setting.value:
+        return setting.value
+    return _legacy_tier({(row.section, row.key): row.value for row in configuration.rows}, task)
 
 
 def _migration_role_tiers(rows: ConfigurationRows, canonical: ConfigurationRows) -> dict[tuple[str, str], str]:
@@ -1660,41 +1854,30 @@ def _configuration_cli_tasks(cli: Mapping[str, conf.Setting]) -> tuple[str, ...]
     return tuple(sorted(tasks))
 
 
-def _migrate_cli(rows: ConfigurationRows, source: str,
-                 edits: dict[tuple[str, str], str]) -> str:
+def _migrate_cli(rows: ConfigurationRows, source: str) -> str:
     from scripts.lib import waiting_rows
 
-    cli = conf.settings(source)
-    candidates: dict[str, str] = {}
-    for (section, key), value in rows.items():
-        if section == "assignments" and (key == "cli" or key.startswith("cli.")):
-            if key == "cli":
-                candidates["family"] = value
-            elif "family" not in cli:
-                task_family = f"{key.removeprefix('cli.')}.family"
-                if task_family not in cli:
-                    candidates[task_family] = value
-                    # A task key takes precedence over a host's CLI family.
-                    for setting, current in cli.items():
-                        if setting.startswith("family."):
-                            host = setting.removeprefix("family.")
-                            candidates[f"{task_family}.{host}"] = current.value
-        else:
-            continue
-        edits[section, key] = ""
-    new_keys = [key for key in candidates if key not in cli]
-    if new_keys:
-        source = source.rstrip() + "\n\n# Omit :effort from a model setting to use the native effort.\n"
-    for key in new_keys:
-        description = ("Default CLI family. A task or host can override this value." if key == "family"
-                       else "CLI family for this task.")
-        source = waiting_rows.append_setting(
-            source.rstrip() + f"\n\n# {description}\n# one of: claude, codex\n", key, candidates[key])
+    settings = conf.settings(source)
+    generic = {key: setting for key, setting in settings.items() if key == "family" or key.startswith("family.")}
+    for task in _configuration_cli_tasks(settings):
+        key = f"{task}.family"
+        if key not in settings:
+            value = ("claude" if task == "hand_made" else generic["family"].value if "family" in generic else
+                     rows.get(("assignments", f"cli.{task}")) or rows.get(("assignments", "cli"), ""))
+            if value:
+                source = waiting_rows.append_setting(
+                    source.rstrip() + "\n\n# Select the model family for this tool.\n# one of: claude, codex\n", key, value)
+        if key not in settings and task != "hand_made":
+            for host_key, setting in generic.items():
+                if host_key != "family" and (host := f"{key}.{host_key.removeprefix('family.')}") not in settings:
+                    source = waiting_rows.append_setting(
+                        source.rstrip() + "\n\n# Select the model family on this host.\n# one of: claude, codex\n",
+                        host, setting.value)
     return source
 
 
 def _migration_configuration(repo: Path, pair: ConfigurationPair) -> _MigrationLaunchConfiguration:
-    return _MigrationLaunchConfiguration(repo / REGISTRY_PATH, pair.models, registry_rows.configuration_rows(pair.models),
+    return _MigrationLaunchConfiguration(repo / REGISTRY_PATH, pair.models, registry_rows.migration_rows(pair.models),
                                         CliConfiguration(repo / CLI_PATH, pair.cli), True)
 
 
@@ -1721,12 +1904,12 @@ def _migration_resolved_launch(
 def _migration_selection(
     configuration: LaunchModelConfiguration, settings: LaunchSettings, stored_tier: str,
     claude_home: Callable[[], MigrationClaudeLaunchAccount | agent_accounts.ClaudeConfigHome],
-    *, role: registry_rows.RoleKind | None = None,
+    *, role: registry_rows.RoleKind | None = None, profile_keys: tuple[str, ...] = (),
 ) -> MigrationSelection:
     settings = _migration_resolved_launch(configuration, settings, claude_home)
     tier = stored_tier if settings.kind == "claude" or stored_tier == "pace" else settings.service_tier
-    window = (role_setting(configuration, role, "", "compact_window")
-              if role is not None and role in COMPACT_ROLES else RoleSettingAbsent())
+    window = (_setting_at_profile_keys(configuration, profile_keys, "compact_window") if profile_keys else
+              role_setting(configuration, role, "", "compact_window") if role is not None else RoleSettingAbsent())
     return MigrationSelection(role_profile(settings.kind, settings.model, settings.effort), tier,
                               window.value if isinstance(window, RoleSettingValue) else "")
 
@@ -1738,7 +1921,8 @@ class _MigrationRoleLaunch(NamedTuple):
 
 
 def _migration_role_selections(configuration: LaunchModelConfiguration, *,
-                               canonical: bool) -> tuple[dict[str, MigrationSelection], dict[str, str],
+                               canonical: bool, producer_alternate: bool = False
+                               ) -> tuple[dict[str, MigrationSelection], dict[str, str],
                                                           dict[str, _MigrationRoleLaunch]]:
     rows = registry_rows.values(configuration.text)
     selections: dict[str, MigrationSelection] = {}
@@ -1748,9 +1932,8 @@ def _migration_role_selections(configuration: LaunchModelConfiguration, *,
         role = registry_rows.parse_role_key(key).role
         label = key.removesuffix(".model")
         function, _, name = task.partition(".")
-        if canonical:
-            if isinstance(_profile_setting((key,), configuration), RoleSettingAbsent):
-                raise ValueError(f"{label}: missing from the candidate role configuration")
+        setting = _profile_setting((key,), configuration)
+        if canonical and isinstance(setting, RoleSettingValue):
             launch = _resolve_profile_keys(role, (key,), configuration).settings
         elif role == "producer":
             launch = producer_launch_settings(configuration=configuration)
@@ -1761,41 +1944,42 @@ def _migration_role_selections(configuration: LaunchModelConfiguration, *,
                 raise ValueError(f"unit directors launch only on claude; {task} resolves to {launch.kind} ({launch.model})")
         tier = _role_launch_tier(configuration, task, key)
         claude_home = partial(_migration_role_claude_home, role)
-        selections[label] = _migration_selection(configuration, launch, tier, claude_home, role=role)
+        selections[label] = _migration_selection(configuration, launch, tier, claude_home, profile_keys=(key,))
         if role != "worker":
             member_launches[label] = _MigrationRoleLaunch(role, launch, tier)
-            if role == "producer":
+            if role == "producer" and not producer_alternate:
                 continue
         else:
             selections[f"{label}@{launch.kind}"] = selections[label]
         alternate = "claude" if launch.kind == "codex" else "codex"
         label = f"{label}@{alternate}"
-        pair = rows.get((f"{function}.{alternate}", name), "")
+        profiles = parse_role_profiles(setting.value) if isinstance(setting, RoleSettingValue) else ()
+        pair = next((profile.model_pair() for profile in profiles if profile.family == alternate),
+                    rows.get((f"{function}.{alternate}", name), ""))
         if not pair:
             unavailable[label] = pair
             continue
         try:
-            selected = _resolve_settings(configuration, '_agents_resolve_in_family "$2" "$3"',
-                                         [task, alternate], task, role_tier=tier)
+            selected = _resolve_settings(configuration, '_agents_resolve_pair "$2" "$3" "$4"',
+                                         [task, alternate, pair], task, role_tier=tier)
         except ValueError:
             unavailable[label] = pair
         else:
-            selections[label] = _migration_selection(configuration, selected, tier, claude_home, role=role)
+            selections[label] = _migration_selection(configuration, selected, tier, claude_home, profile_keys=(key,))
             if alternate == "claude":
                 member_launches[label] = _MigrationRoleLaunch(role, selected, tier)
     return selections, unavailable, member_launches
 
 
 def _migration_pinned_selections(
-    record: staff.StaffSnapshot, current: LaunchModelConfiguration, proposed: LaunchModelConfiguration,
-    before: Mapping[str, _MigrationRoleLaunch], after: Mapping[str, _MigrationRoleLaunch],
-) -> tuple[dict[str, MigrationSelection], dict[str, MigrationSelection]]:
+    record: staff.StaffSnapshot, configuration: LaunchModelConfiguration,
+    launches: Mapping[str, _MigrationRoleLaunch],
+) -> dict[str, MigrationSelection]:
     from scripts.production import staff
 
     worker_panes = _migration_worker_accounts()
-    roles = {launch.role for launches in (before, after) for launch in launches.values() if launch.settings.kind == "claude"}
+    roles = {launch.role for launch in launches.values() if launch.settings.kind == "claude"}
     selections: dict[str, MigrationSelection] = {}
-    candidate: dict[str, MigrationSelection] = {}
     for row in record.rows:
         role = row.kind
         if role == "worker" and isinstance(row.role, staff.KnownWorkerRole) and row.role.value.startswith("astra-"):
@@ -1803,12 +1987,11 @@ def _migration_pinned_selections(
         if role not in roles or not worker_panes.claude_member_pin(row):
             continue
         claude_home = partial(_migration_role_claude_home, role, row)
-        for configuration, launches, result in ((current, before, selections), (proposed, after, candidate)):
-            for label, launch in launches.items():
-                if launch.role == role:
-                    key = f"{label}@{registry_rows.encode_component(row.id)}"
-                    result[key] = _migration_selection(configuration, launch.settings, launch.tier, claude_home, role=launch.role)
-    return selections, candidate
+        for label, launch in launches.items():
+            if launch.role == role:
+                key = f"{label}@{registry_rows.encode_component(row.id)}"
+                selections[key] = _migration_selection(configuration, launch.settings, launch.tier, claude_home, role=launch.role)
+    return selections
 
 
 def _migration_cli_selections(configuration: LaunchModelConfiguration, cli: str, *,
@@ -2033,12 +2216,14 @@ def _migration_worker_hold_settings(configuration: LaunchModelConfiguration, rec
 
 def _role_window_comments(text: str) -> str:
     """Put a format comment before each role compact window."""
-    windows = {row.line for row in registry_rows.records(text)
-               if row.section == "roles" and row.key.endswith(".compact_window")}
     lines: list[str] = []
+    section = ""
     for line in text.splitlines(keepends=True):
-        if line.rstrip("\r\n") in windows and (not lines or not lines[-1].lstrip().startswith(
-                ("# whole:", "# range:", "# text:"))):
+        content = line.partition("#")[0].strip()
+        if content.startswith("[") and content.endswith("]"):
+            section = content
+        if section == "[compact_windows]" and "=" in content and not lines[-1].lstrip().startswith(
+                ("# whole:", "# range:", "# text:")):
             if lines and "=" in lines[-1].partition("#")[0]:
                 lines.append("\n")
             lines.append("# text: auto or a token count\n")
@@ -2047,63 +2232,55 @@ def _role_window_comments(text: str) -> str:
 
 
 def _role_migration_candidate(before: ConfigurationPair) -> ConfigurationPair:
+    """Convert either installed form without changing its settings."""
     rows = registry_rows.values(before.models)
-    canonical = registry_rows.role_values(before.models)
-    edits = _migration_role_tiers(rows, canonical)
-    cli = _migrate_cli(rows, before.cli, edits)
-    for section, key in rows:
-        if section == "assignments" and key.partition(".")[0] in ("direct", "production", "design_roles"):
-            edits[section, key] = ""
-    removed = {"role_service_tiers", COMPACT_WINDOWS, "producer_defaults",
-               "production.claude", "production.codex", "design_roles.claude", "design_roles.codex"}
-    sections = registry_rows.parse_registry(before.models)
-    for section in ("assignments", "direct.options", "production.options", "design_roles.options", "producer_defaults.options"):
-        if section in sections and all(edits.get((section, key)) == "" for key in sections[section]):
-            removed.add(section)
-    source = registry_rows.without_sections(before.models, frozenset(removed))
-    if "roles" not in sections:
-        first_section = re.search(r"^\s*\[", source, re.MULTILINE)
-        remainder = source[first_section.start():].lstrip("\n") if first_section else source
-        remainder = re.sub(
-            r"^\[direct\.codex\]\n(?:# Model and effort for each unit worker pass\.\n)?",
-            "[direct.codex]\n# Use these rows when a caller requests Codex for a pass with a Claude role profile.\n",
-            remainder, count=1, flags=re.MULTILINE)
-        source = """\
-# Model settings for the agent launchers.
-
-[roles]
-# Set family, model, and effort as family:model:effort.
-# Use a model or alias from the selected family catalog.
-# Leave the effort empty to use the native effort.
-
-""" + remainder
-    replacements: list[registry_rows.RowChange] = []
+    if registry_rows.approved_role_form(before.models):
+        return before._replace(cli=_migrate_cli(rows, before.cli))
+    canonical = {(row.section, row.key): row.value for row in registry_rows.migration_rows(before.models) if row.key}
+    tier_edits = _migration_role_tiers(rows, canonical)
+    settings = {key: value for (section, key), value in (tier_edits | canonical).items()
+                if section == "roles" and not key.endswith(".code_mode")}
     for key, task in ROLE_LAUNCH_TASKS.items():
-        if ("roles", key) not in canonical:
-            role = registry_rows.parse_role_key(key).role
-            profile = _legacy_role_profile(role, task, rows).value()
-            comment = ("# A call for a designer or a reviewer asks for a high end design or a high end review.\n"
-                       if key == "designer.model" else "")
-            replacements.append(registry_rows.RowChange("roles", key, f"{comment}{key}={profile}"))
-    translated = {key: value for (section, key), value in canonical.items()
-                  if section == "roles" and (section, key) not in rows and (section, key) not in edits}
-    windows: list[registry_rows.RowChange] = []
-    for role in COMPACT_ROLES:
-        key = f"{role}.compact_window"
-        if key in translated:
-            windows.append(registry_rows.RowChange("roles", key, f"{key}={translated.pop(key)}"))
-    if windows and "roles" not in sections:
-        first = windows[0]
-        windows[0] = first._replace(replacement=f"""\
-# Set compact windows to auto or a token count from 100k to 1M.
-# Claude uses settings.json when no compact window applies.
-{first.replacement}""")
-    replacements.extend(registry_rows.RowChange("roles", key, f"{key}={value}") for key, value in translated.items())
-    replacements.extend(registry_rows.RowChange(section, key, f"{key}={value}" if value else "")
-                        for (section, key), value in edits.items() if section not in removed)
-    replacements.extend(windows)
-    models = registry_rows.replay(source, replacements, False) if replacements else source
-    return ConfigurationPair(_role_window_comments(models), cli)
+        address = registry_rows.parse_role_key(key)
+        value = settings.get(key) or (settings.get("worker.model") if address.role == "worker" else "")
+        profiles = (parse_role_profiles(value) if value else (_legacy_role_profile(address.role, task, rows),))
+        if address.role != "producer" and len(profiles) == 1:
+            alternate = "claude" if profiles[0].family == "codex" else "codex"
+            function, _, name = task.partition(".")
+            model, _, effort = rows.get((f"{function}.{alternate}", name), "").partition(":")
+            if model:
+                profiles = (*profiles, role_profile(alternate, model, effort))
+        settings[key] = _profile_entries(profiles)
+    shared = settings.get("worker.model") or settings["worker.implement.model"]
+    settings["worker.model"] = shared
+    for key in ROLE_DEFAULT_KEYS:
+        if key.startswith("worker.") and settings[key] == shared:
+            del settings[key]
+
+    removed = frozenset({"roles", "assignments", "role_service_tiers", COMPACT_WINDOWS,
+        "producer_defaults", "production.claude", "production.codex", "design_roles.claude", "design_roles.codex",
+        "direct.claude", "direct.codex"})
+    source = registry_rows.without_sections(before.models, removed)
+    source = registry_rows.replay(source, [registry_rows.RowChange(section, key, "")
+        for (section, key), value in tier_edits.items() if not value and section not in removed], False)
+
+    groups: dict[str, list[str]] = {}
+    headers = {"roles": "# Set the active model first. Add the other family after a comma.\n",
+               "compact_windows": "# Use auto or a token count from 100k to 1M.\n",
+               "service_tiers": "# Apply these settings to Codex profiles.\n"}
+    limits = {"roles": "family:model:effort for one or both families", COMPACT_WINDOWS: "auto or a token count"}
+    for key, value in settings.items():
+        address = registry_rows.parse_role_key(key)
+        section, name = registry_rows.role_write_address(address, role_first=True, approved=True)
+        comment = (f"# text: {limits[section]}\n" if section in limits else "# one of: default, fast, flex, pace\n")
+        groups.setdefault(section, []).append(f"{comment}{name}={value}\n")
+    prefix = "# Model settings for the agent launchers.\n\n"
+    for section in ("roles", COMPACT_WINDOWS, "service_tiers"):
+        if lines := groups.get(section):
+            prefix += f"[{section}]\n{headers.get(section, '')}" + "\n".join(lines) + "\n"
+    name = re.search(r"^\s*\[", source, re.MULTILINE)
+    remainder = source[name.start():].lstrip("\n") if name else ""
+    return ConfigurationPair(prefix + remainder, _migrate_cli(rows, before.cli))
 
 
 def _migration_named_owner(key: registry_rows.RoleKey, record: staff.StaffSnapshot) -> staff.StaffRow | None:
@@ -2118,11 +2295,9 @@ def _migration_named_owner(key: registry_rows.RoleKey, record: staff.StaffSnapsh
 
 
 def _migration_named_selections(configuration: LaunchModelConfiguration,
-                                record: staff.StaffSnapshot, tier_keys: set[str]) -> dict[str, MigrationSelection]:
+                                record: staff.StaffSnapshot, named_keys: set[str]) -> dict[str, MigrationSelection]:
     selections: dict[str, MigrationSelection] = {}
-    model_keys = {row.key for row in configuration.rows
-                  if row.section == "roles" and row.key.endswith(".model")}
-    for key in sorted((model_keys | tier_keys) - ROLE_LAUNCH_TASKS.keys()):
+    for key in sorted(named_keys):
         address = registry_rows.parse_role_key(key)
         if not address.components:
             continue
@@ -2137,31 +2312,43 @@ def _migration_named_selections(configuration: LaunchModelConfiguration,
             label = key.removesuffix(".model")
             if role == "worker":
                 label = f"{label}.{default.removeprefix('worker.').removesuffix('.model')}"
-            selections[label] = _migration_selection(configuration, launch, tier, claude_home, role=role)
+            selections[label] = _migration_selection(configuration, launch, tier, claude_home, profile_keys=keys)
     return selections
 
 
-def _verify_role_migration(repo: Path, before: ConfigurationPair, after: ConfigurationPair) -> dict[str, MigrationSelection]:
+def _verify_role_migration(repo: Path, before: ConfigurationPair, after: ConfigurationPair, *,
+                           publication: bool, preview: bool
+                           ) -> tuple[ConfigurationPair, dict[str, MigrationSelection]]:
     from scripts.accounts import role_map
     from scripts.production import staff
 
     current = _migration_configuration(repo, before)
-    legacy = current if current.approved_roles else current._replace(rows=tuple(
+    has_assignments = any(row.section == "assignments" for row in current.rows)
+    role_first = current.approved_roles or (roles_configured(current) and not has_assignments)
+    legacy = current if role_first else current._replace(rows=tuple(
         row for row in current.rows if row.section != "roles" or not row.key.endswith(".model")))
     proposed = _migration_configuration(repo, after)
-    if worker_registry_tier(before.models) != worker_registry_tier(after.models):
+    if _worker_registry_tier(current) != _worker_registry_tier(proposed):
         raise ValueError("effective migration settings changed: the pacer's worker default tier")
     try:
         record = staff.local_snapshot()
     except staff.StaffAbsent:
         record = staff.StaffSnapshot(())
-    selections, legacy_unavailable, legacy_launches = _migration_role_selections(legacy, canonical=current.approved_roles)
+    selections, legacy_unavailable, legacy_launches = _migration_role_selections(legacy, canonical=role_first)
     candidate, candidate_unavailable, candidate_launches = _migration_role_selections(proposed, canonical=True)
-    tier_keys = {address._replace(setting="model").encoded() for source in (current, proposed) for row in source.rows
-                 if row.section == "roles" and row.key.endswith(".service_tier")
-                 and (address := registry_rows.parse_role_key(row.key)).components}
-    selections.update(_migration_named_selections(current, record, tier_keys))
-    candidate.update(_migration_named_selections(proposed, record, tier_keys))
+    def named_settings(configuration: LaunchModelConfiguration) -> dict[registry_rows.RoleKey, str]:
+        return {address: row.value for row in configuration.rows
+                if row.section == "roles" and row.key and (address := registry_rows.parse_role_key(row.key)).components
+                and address.setting in registry_rows.ROLE_SECTIONS
+                and address._replace(setting="model").encoded() not in ROLE_DEFAULT_KEYS}
+
+    current_named, proposed_named = named_settings(current), named_settings(proposed)
+    if differences := sorted(key.encoded() for key in current_named.keys() | proposed_named.keys()
+                             if current_named.get(key) != proposed_named.get(key)):
+        raise ValueError(f"effective migration settings changed: {', '.join(differences)}")
+    named_keys = {key._replace(setting="model").encoded() for key in current_named}
+    selections.update(_migration_named_selections(current, record, named_keys))
+    candidate.update(_migration_named_selections(proposed, record, named_keys))
     # A host without an override uses the same settings as the unsuffixed keys.
     for host in ("", *_migration_cli_hosts(before.cli, after.cli)):
         suffix = f"@{host}" if host else ""
@@ -2175,26 +2362,68 @@ def _verify_role_migration(repo: Path, before: ConfigurationPair, after: Configu
                              if legacy_choices.get(key) != candidate_choices.get(key)):
         raise ValueError(f"effective migration settings changed: {', '.join(differences)}")
     with role_map.stored_role_map():
-        legacy_holds = _migration_worker_hold_settings(legacy, record, canonical=current.approved_roles)
+        legacy_holds = _migration_worker_hold_settings(legacy, record, canonical=role_first)
         candidate_holds = _migration_worker_hold_settings(proposed, record, canonical=True)
     if differences := [key for key, settings in legacy_holds.items() if settings != candidate_holds[key]]:
         raise ValueError(f"effective migration worker hold settings changed: {', '.join(differences)}")
-    legacy_pins, candidate_pins = _migration_pinned_selections(record, legacy, proposed, legacy_launches, candidate_launches)
+    legacy_pins = _migration_pinned_selections(record, legacy, legacy_launches)
+    candidate_pins = _migration_pinned_selections(record, proposed, candidate_launches)
     if differences := sorted(key for key in legacy_pins.keys() | candidate_pins.keys()
                              if legacy_pins.get(key) != candidate_pins.get(key)):
         raise ValueError(f"effective migration settings changed: {', '.join(differences)}")
     selections.update(legacy_pins)
-    return selections
+    if publication and not registry_rows.approved_role_form(before.models):
+        after = _migration_publication_edits(after)
+        if preview:
+            proposed = _migration_configuration(repo, after)
+            roles, unavailable, launches = _migration_role_selections(proposed, canonical=True, producer_alternate=True)
+            for key in unavailable:
+                _ = selections.pop(key, None)
+            selections.update(roles)
+            selections.update(_migration_named_selections(proposed, record, named_keys))
+            selections.update(_migration_pinned_selections(record, proposed, launches))
+    return after, selections
 
 
-def preview_role_migration(repo: Path, base: str = "HEAD") -> RoleMigrationPreview:
+MIGRATION_APPROVED_PROFILES = (
+    ("producer", role_profile("codex", "astra", "medium")),
+    ("showrunner", role_profile("codex", "sol", "high")),
+    ("worker.review", role_profile("claude", "", "")),
+)
+
+
+def _migration_publication_edits(pure: ConfigurationPair) -> ConfigurationPair:
+    """Add the approved alternate profiles and remove the Claude review effort."""
+    roles = registry_rows.parse_registry(pure.models)["roles"]
+    edits: list[registry_rows.RowChange] = []
+    for key, replacement in MIGRATION_APPROVED_PROFILES:
+        value = roles.get(key, roles["worker"])
+        profiles = parse_role_profiles(value)
+        if replacement.model:
+            if profiles[0].family == replacement.family:
+                continue
+            updated = (profiles[0], replacement)
+        else:
+            updated = tuple(profile._replace(effort=NativeDefaultEffort()) if profile.family == replacement.family
+                            and profile.effort == ConfiguredEffort("xhigh") else profile for profile in profiles)
+        if updated != profiles:
+            edits.append(registry_rows.RowChange("roles", key, f"{key}={_profile_entries(updated)}"))
+    return pure._replace(models=registry_rows.replay(pure.models, edits, False)) if edits else pure
+
+
+def _verified_migration(repo: Path, before: ConfigurationPair, *,
+                        publication: bool, preview: bool = False) -> tuple[ConfigurationPair, dict[str, MigrationSelection]]:
+    pure = _role_migration_candidate(before)
+    return _verify_role_migration(repo, before, pure, publication=publication, preview=preview)
+
+
+def preview_role_migration(repo: Path, base: str = "HEAD", *, publication: bool = False) -> RoleMigrationPreview:
     """Build and compare the candidate files from one committed revision."""
     from difflib import unified_diff
 
     parent = _git(repo, "rev-parse", "--verify", f"{base}^{{commit}}")
     before = _configuration_at(repo, parent)
-    after = _role_migration_candidate(before)
-    selections = _verify_role_migration(repo, before, after)
+    after, selections = _verified_migration(repo, before, publication=publication, preview=True)
     diffs = {path: "".join(unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
                                       f"a/{path}", f"b/{path}"))
              for path, old, new in ((REGISTRY_PATH, before.models, after.models), (CLI_PATH, before.cli, after.cli))}
@@ -2352,10 +2581,14 @@ def _migration_publication_pair(repo: Path, preview: RoleMigrationPreview | Migr
         revision = preview.revision or "HEAD"
         parent = _git(repo, "rev-parse", "--verify", f"{revision}^{{commit}}")
         before = _configuration_at(repo, parent)
-        return parent, before, _role_migration_candidate(before)
+        after, _ = _verified_migration(repo, before, publication=True)
+        return parent, before, after
     if _configuration_at(repo, preview.parent) != preview.before:
         raise ValueError("the migration preview does not match its base")
-    return preview.parent, preview.before, preview.after
+    after, _ = _verified_migration(repo, preview.before, publication=True)
+    if after != preview.after:
+        raise ValueError("the migration preview does not match the approved candidate")
+    return preview.parent, preview.before, after
 
 
 def publish_role_migration(repo: Path, migration_id: str, preview: RoleMigrationPreview | MigrationPublicationBase,
@@ -2387,12 +2620,6 @@ def publish_role_migration(repo: Path, migration_id: str, preview: RoleMigration
             head_blobs = _migration_blobs(repo, head)
             if not _migration_base_matches(head_blobs, before_blobs, blobs):
                 raise ValueError("the local configuration revision differs from the migration preview")
-            # A retry can find either file already installed. Keep the recorded legacy text for that file.
-            live = _configuration_at(repo, head)
-            legacy = ConfigurationPair(live.models if head_blobs[0] == before_blobs[0] else before.models,
-                                       live.cli if head_blobs[1] == before_blobs[1] else before.cli,
-                                       live.cli_exists if head_blobs[1] == before_blobs[1] else before.cli_exists)
-            _ = _verify_role_migration(repo, legacy, after)
             if entry is not None and _contains_commit(repo, tip, entry.target_commit):
                 _verify_migration_commit(repo, entry)
                 _migration_move(repo, entry.target_commit, pending)
@@ -2524,7 +2751,7 @@ class PilotProfilePublication(NamedTuple):
 
     def row(self, text: str) -> registry_rows.RowChange:
         section, key = registry_rows.role_write_address(registry_rows.parse_role_key(self.key),
-                                                        role_first=roles_configured(text))
+            role_first=roles_configured(text), approved=registry_rows.approved_role_form(text))
         return registry_rows.RowChange(section, key, f"{key}={self.triple.value()}")
 
 
@@ -2772,11 +2999,12 @@ def store_registry(registry: Path, before: str, after: str, description: str, *,
 def _check_migration_editor(before: str, latest: str, changes: Sequence[registry_rows.RowChange]) -> None:
     if not changes or not roles_configured(latest):
         return
+    approved = registry_rows.approved_role_form(latest)
     current = registry_rows.role_values(latest)
-    if not all(("roles", key) in current for key in ROLE_DEFAULT_KEYS):
+    if not approved and not all(("roles", key) in current for key in ROLE_DEFAULT_KEYS):
         return
-    previous = registry_rows.role_values(before)
-    if all(("roles", key) in previous for key in ROLE_DEFAULT_KEYS):
+    if (registry_rows.approved_role_form(before) if approved
+            else all(("roles", key) in registry_rows.role_values(before) for key in ROLE_DEFAULT_KEYS)):
         return
     for change in changes:
         section, key = change.section, change.key
@@ -2785,6 +3013,8 @@ def _check_migration_editor(before: str, latest: str, changes: Sequence[registry
                 or (section, key) == PRODUCER_PROFILE_ROW or section in ("cli.claude", "cli.codex")
                 or any(f"{function}.{key}" == task and section in (f"{function}.claude", f"{function}.codex")
                        for task in ROLE_LAUNCH_TASKS.values())
+                or (approved and (section == "role_service_tiers"
+                    or (section == "roles" and key.rpartition(".")[2] in registry_rows.ROLE_SETTINGS)))
                 or (section == f"{function}.options" and key.partition(".")[0] == "codex_service_tier"
                     and function in ("cli", "direct", "production", "design_roles", "producer_defaults"))):
             raise ValueError("role configuration changed during this edit. Read the current settings and retry.")
@@ -2796,7 +3026,8 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
                   profile_operation: str = "", confirm_revision: Callable[[str], None] | None = None) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
     path = registry.resolve()
-    if not additive_catalog:
+    approved = registry_rows.approved_role_form(after)
+    if not additive_catalog and not approved:
         role_edits = [change for change in registry_rows.changes(before, after)
                       if change.section == "roles" and change.key.rpartition(".")[2] in registry_rows.ROLE_SETTINGS]
         if role_edits:
@@ -2805,7 +3036,8 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
                if not additive_catalog or row.section in ("codex.agents", "codex.families")]
     profile_keys = tuple(role._replace(setting="model").encoded() for row in changes
                          if (role := registry_rows.role_row_key(registry_rows.RegistryRow(
-                             row.section, row.key, "", ""))) is not None and _test_profile_key(role.encoded()))
+                             row.section, row.key, "", ""), approved=approved)) is not None
+                         and _test_profile_key(role.encoded()))
     if profile_keys:
         from scripts.production import staff
 
@@ -2938,6 +3170,7 @@ class Arguments(argparse.Namespace):
     description: str = "update registry"
     additive_catalog: bool = False
     launch: bool = False
+    no_role_projection: bool = False
     launch_configuration_stdin: bool = False
     edit: bool = False
     family: str = ""
@@ -2968,6 +3201,7 @@ def main() -> int:
         "role-store", "role-tier", "role-profile", "changed-rows", "codex-pins", "migration-preview", "migration-publish",
         "migration-reconcile", "migration-reader-revision"))
     _ = parser.add_argument("--launch", action="store_true")
+    _ = parser.add_argument("--no-role-projection", action="store_true")
     _ = parser.add_argument("--launch-configuration-stdin", action="store_true")
     _ = parser.add_argument("--edit", action="store_true")
     _ = parser.add_argument("--registry", type=Path)
@@ -2995,7 +3229,7 @@ def main() -> int:
             print(deployed_reader_revision())
             return 0
         if arguments.command == "migration-preview":
-            preview = preview_role_migration(arguments.repo, arguments.migration_base or "HEAD")
+            preview = preview_role_migration(arguments.repo, arguments.migration_base or "HEAD", publication=True)
             print(json.dumps({"parent": preview.parent, "before_hashes": preview.before.hashes,
                               "candidate_hashes": preview.after.hashes, "diffs": preview.diffs,
                               "selections": {key: {"profile": value.profile.value(), "tier": value.tier,
@@ -3065,7 +3299,9 @@ def main() -> int:
                 and (bool(arguments.role_key) or arguments.task in ROLE_LAUNCH_TASKS.values()))
             profile = _shell_role_profile(configuration, arguments) if resolve_role else ""
             if arguments.launch:
-                print(configuration_shell(configuration), end="")
+                print(configuration_shell(configuration,
+                                          project_roles=not (arguments.no_role_projection or arguments.task
+                                                             or arguments.role_key)), end="")
             print(profile, end="")
             return 0
         if arguments.command == "role-store":
@@ -3089,7 +3325,9 @@ def main() -> int:
         if arguments.command == "worker-window":
             configuration = LaunchModelConfiguration(*_snapshot(
                 os.environ, OPERATION_ENVIRONMENT[0], arguments.registry))
-            print(" ".join(compact_window_arguments("worker", configuration=configuration)))
+            section, _, task = arguments.task.partition(".")
+            worker_kind = task if section == "direct" else f"astra-{task}" if section == "design_roles" else ""
+            print(" ".join(compact_window_arguments("worker", configuration=configuration, worker_kind=worker_kind)))
             return 0
         if arguments.command == "shell":
             if arguments.edit:

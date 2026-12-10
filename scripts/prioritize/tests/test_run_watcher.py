@@ -600,6 +600,30 @@ raise SystemExit(renumber.main())
         self.assertIn("refreshed vault git index after ranking writes; stale entries=2",
                       self.fixture.event_log.read_text())
 
+    def test_index_refresh_unstages_an_edit_made_during_the_refresh(self) -> None:
+        issue = self._make_filtered_git_vault()
+        vault = str(self.fixture.root)
+        self._install_ranking_stubs(issue, rank="900008")
+        # The stub edits the note after the diff reads it and before the add runs.
+        _ = self.stub("git", f'''import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--renormalize" in args:
+    note = Path({str(issue)!r})
+    _ = note.write_text(note.read_text(encoding="utf-8") + "an edit during the refresh\\n", encoding="utf-8")
+os.execv(os.environ["TEST_REAL_GIT"], ["git", *args])
+''')
+
+        result = self.run_in_repo("bash", str(self.fixture.watcher))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("-C", vault, "diff", "--cached", "--name-only").stdout, "")
+        self.assertEqual(self._vault_status(), " M issues/issue.md\n")
+        self.assertIn("unstaged real edits that arrived during the index refresh=1",
+                      self.fixture.event_log.read_text())
+
     def test_index_refresh_aborts_when_git_diff_fails_mid_path(self) -> None:
         issue = self._make_filtered_git_vault()
         vault = str(self.fixture.root)
