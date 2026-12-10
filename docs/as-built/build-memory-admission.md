@@ -1705,7 +1705,9 @@ On acceptance the service writes the actor, the staff id and the words in the jo
 It answers no other request after that.
 When the `Ok` has left the caller's connection, it saves its state and runs the same `execv` reload.
 The journal line before `execv` names the actor and the words.
-The client then reads the view from the new process and prints three lines:
+The client then reads the view from the new process.
+The new process answers only when it is ready, so the client asks again each `query_timeout_seconds` until `unreachable_limit_seconds` ends.
+It then prints three lines:
 the request time in the user zone with the actor and the words,
 the reload time and the source revision,
 and the waiting and running run counts before and after the reload.
@@ -3697,7 +3699,7 @@ A move gives the moved row a new anchor and keeps its former successor in place.
 Absent and unnamed waits stay in the full order.
 The page omits waits with no name source.
 Placement, memory admission, and continuation claims use the eligible rows in this order.
-The head-stall snapshot uses the order of local waits.
+The head-stall check uses the first waiter that can run on natedev.
 The grant pass shows a newly granted row in Waiting without a move handle.
 The first pass that counts its reservation shows the row in Running and includes the memory charge.
 When run times tie, the earlier step arrival comes first. PID breaks a tie in step arrival.

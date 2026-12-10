@@ -1,7 +1,7 @@
 """Check feed configuration and publication with private queue readings."""
 from __future__ import annotations
 
-from scripts.review_links.browser_test_support import assert_status_states, chrome_page_dom
+from scripts.review_links.browser_test_support import Chrome, assert_status_states, chrome_page_dom, shared_chrome
 from scripts.build_queue import admission_records, admission_service, execution_identity, limits_view, placement, queue_evidence, queue_wait
 from scripts.build_queue.remote_use import BoxCpu, CpuNotReported, NOT_READ, PidNotReported, RemoteUse, UnknownUse
 from scripts.build_queue import snapshot_codec as codec
@@ -34,7 +34,8 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import IO, ClassVar, Literal, cast, override
+from types import SimpleNamespace
+from typing import IO, ClassVar, Literal, TypedDict, cast, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -50,7 +51,7 @@ from scripts.buildlog.mac_idle_test_support import UNRECORDED_WORDS, write_idle_
 from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator, progress_profile, queue_lines, queue_view, queue_snapshot, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue import kill_action, memory_trace, rustc_cpu
-from scripts.build_queue.memory_files import PAGE_NAME
+from scripts.build_queue.memory_files import PAGE_NAME, PAGE_SOURCE
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
@@ -77,10 +78,10 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, HAND_MADE,
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.build_steps import OTHER_COMMAND, RECORDED_STEP_NAMES, RECORDED_VERBS, StepNames, command_job, live_process_arguments, read_step_names
 from scripts.message import sessions, unit_labels
-from scripts.production import hold_words, staff
+from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, record_store, staff, the_list
 from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.production.gate import SuiteMode
-from scripts.review_links import staff_names
+from scripts.review_links import item_links, staff_names
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.mac_test.claim_state import WHOLE_MAC, RepositoryScope
@@ -89,6 +90,11 @@ from scripts.message.session_send_test_support import forbid_real_sender
 
 def setUpModule() -> None:
     forbid_real_sender()
+
+
+class _MergeFeedRows(TypedDict):
+    walk: list[dict[str, object]]
+    waiters: list[dict[str, object]]
 
 
 REQUEST_TOKEN_DUMP = memory_feed.request_token_dump
@@ -343,6 +349,10 @@ class MemoryFeedTests(unittest.TestCase):
     root: Path = Path()
     output: Path = Path()
     configuration: Path = Path()
+
+    @functools.cached_property
+    def merge_archive(self) -> memory_feed.MergeArchive:
+        return memory_feed.MergeArchive()
 
     def test_outside_queue_counts_only_the_live_command_below_the_launcher(self) -> None:
         owners = memory_feed.FeedStaff(write_outside_queue_fixture(self.root))
@@ -1264,8 +1274,10 @@ class MemoryFeedTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "CONF_DIR": str(self.root),
             "BUILDLOG_DIR": str(self.root / "buildlog"),
+            "GATE_STATE_DIR": str(self.root / "gate-state"),
             "BUILD_TARGETS_STATE_DIR": str(self.root / "target-state"),
             "HOME": str(self.root),
+            "SHOWRUNNER_STATE_DIR": str(self.root / "list-state"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "USER_ZONE": "UTC",
@@ -3268,7 +3280,7 @@ document.getElementById("result").textContent =
                 claim = adopt_assignment(fixture, request, assignment)
                 with mock.patch.object(mac_run, "claim_held", return_value=True):
                     granted, = fixture.server.handle_request(consume_permission("guest-launch", assignment, claim))
-                self.assertEqual(granted, wire.FirstAuthorization(assignment, claim))
+                self.assertEqual(granted, wire.FirstAuthorization(assignment, claim, item=admission_records.MISSING_ITEM))
                 folder = "/home/gate-runner/build/claude/guest/8"
                 started = execution_identity.GuestExecution("mac-linux", assignment.attempt, folder, "/home/gate-runner")
                 report = wire.ExecutionReport("guest-started", assignment, claim, execution_identity.ObservedExecution(started))
@@ -3405,8 +3417,9 @@ process.stdout.write(JSON.stringify({
   tools:[tipText('tools',data)],
   table:$("walk").innerHTML}));
 """
-        executable = node_executable()
-        result = subprocess.run([executable, "-e", javascript], input=json.dumps(payload), text=True,
+        script = self.root / "render-assignment-table.cjs"
+        _ = script.write_text(javascript, encoding="utf-8")
+        result = subprocess.run([node_executable(), str(script)], input=json.dumps(payload), text=True,
             capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rendered = cast(dict[str, object], json.loads(result.stdout))
@@ -4395,7 +4408,11 @@ process.stdout.write(JSON.stringify({
         baseline = reservation_reading()
         now = baseline.explanation.now
         build = queue_view.MacBuild(710001, "/Users/nate/mac-clone", now - 120)
-        for read_at, error in ((now - 90, ""), (now - 30, "Mac unreachable"), (0, "Mac reading missing")):
+        for read_at, error, status in (
+            (now - 90, "", "Mac reading is old · age 2m"),
+            (now - 30, "Mac unreachable", "Mac reading is old · age 30s"),
+            (0, "Mac reading missing", "Mac not read yet"),
+        ):
             with self.subTest(read_at=read_at, error=error):
                 native = queue_view.MacBuildReading(read_at, (build,), error)
                 with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(baseline)),
@@ -4403,7 +4420,7 @@ process.stdout.write(JSON.stringify({
                     page = memory_feed.reading()
                 self.assertFalse(any(row["pid"] == 710001 for row in page["walk"]))
                 payload = memory_feed.page_json(page)
-                self.assertIn("Mac reading is old", payload)
+                self.assertIn(json.dumps(status), payload)
                 if error:
                     self.assertNotIn(error, payload)
                 self.assertEqual(sum(row.get("kind") == "mac-unavailable" for row in page["walk"]), 1)
@@ -4554,8 +4571,7 @@ process.stdout.write(JSON.stringify({
         self.assertEqual(response.status, 200)
         self.assertNotIn(response.getheader("X-Frame-Options", "").upper(), ("DENY",))
         self.assertNotIn("frame-ancestors 'none'", response.getheader("Content-Security-Policy", "").lower())
-        page = response.read().decode()
-        self.assertEqual(page, self.expected_page())
+        self.assertEqual(response.read(), page_frame.complete_detail(self.expected_page().encode()))
 
     def test_start_publishes_the_page_before_the_first_queue_reading(self) -> None:
         def view(_folder: Path) -> queue_snapshot.PublishedView:
@@ -5138,6 +5154,8 @@ const refresh = createPageRefresh(tick);
             page = memory_feed.reading()
         grouped, = [cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("group")]
         self.assertNotIn("machine_name", grouped)
+        self.assertEqual((grouped["group"], grouped["used"]), ("unowned processes", 0.25))
+        self.assertNotIn("merge_group", grouped)
         part, = grouped["parts"]
         self.assertEqual(part.get("who_parts"), [{"kind": "staff", "text": "builder"},
             {"kind": "text", "text": " · check_rows.py"}])
@@ -7744,6 +7762,381 @@ const refresh = createPageRefresh(tick);
                     self.assertEqual(cloud_row["name"], "fixture unit: nextest")
                     self.assertEqual(cloud_row["title"], {"unit": "fixture unit", "step": "nextest"})
 
+    def test_local_and_cloud_rows_show_each_item_source(self) -> None:
+        self._check_item_rows(old_record=False)
+
+    def test_rows_from_an_old_record_show_no_item(self) -> None:
+        self._check_item_rows(old_record=True)
+
+    def merge_group_fixture(self, changes: int = 3, *, keeper: str = "",
+                            shared_commit: bool = False, queued: bool = False) -> merge_group_record.GroupRecord:
+        members: list[merge_group_record.Member] = []
+        for unit, letter, number in (("alpha", "a", 2467), ("beta", "b", 2468), ("gamma", "c", 2469)):
+            commit = ("a" if shared_commit and unit == "beta" else letter) * 40
+            row = land_queue.BatchCommit(unit, "1", commit)
+            item = f"{keeper}/L{number}" if keeper else f"L{number}"
+            members.append(merge_group_record.Member(row, f"{unit} 1 {commit}", item, f"Change {unit}",
+                                                      "fixture-producer", commit))
+        base = "1" * 40
+        if queued:
+            for member in members[:changes]:
+                land_queue.add(f"{member.row.unit} 1", invocation=f"{member.line} --started __STARTED__",
+                               destination="sdlc", branch="main", policy="full", item=member.item,
+                               approved_by=member.approved_by)
+            with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=None):
+                claim = land_queue.claim_group()
+            assert claim is not None
+            return merge_group_record.load(claim.group_id).update(main_commit=base, base_commit=base)
+        return merge_group_record.create(members[:changes], merge_group_record.Pinned("main", "sdlc", "full", base, base))
+
+    def feed_json(self, reading: admission_records.QueueRead) -> _MergeFeedRows:
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
+            page = memory_feed.reading(merge_archive=self.merge_archive)
+        return cast(_MergeFeedRows, json.loads(memory_feed.page_json(page)))
+
+    def seed_merge_archive(self, group: merge_group_record.GroupRecord, count: int) -> None:
+        folder = land_runs.state_dir() / "groups" / "done"
+        folder.mkdir(parents=True, exist_ok=True)
+        members = tuple(replace(member, outcome=merge_bisect.Outcome.MERGED) for member in group.members)
+        for index in range(count):
+            archived = replace(group, group_id=f"g-20000101T000000-{index:08x}", members=members,
+                               progress=merge_group_record.Step.DONE)
+            merge_group_record._write(folder / f"{archived.group_id}.json", archived)  # pyright: ignore[reportPrivateUsage]
+
+    def test_a_feed_refresh_decodes_no_unchanged_archive_files(self) -> None:
+        self.seed_merge_archive(self.merge_group_fixture(changes=1), 30)
+        changed = land_runs.state_dir() / "groups" / "done" / "g-20000101T000000-00000000.json"
+        read = merge_group_record._read  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(merge_group_record, "_read", wraps=read) as decode:
+            _ = self.feed_json(captured_reading())
+            _ = self.feed_json(captured_reading())
+            decode.assert_not_called()
+
+            info = changed.stat()
+            os.utime(changed, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+            _ = self.feed_json(captured_reading())
+            _ = self.feed_json(captured_reading())
+            decode.assert_called_once_with(changed)
+
+    def _fixture_list_keeper(self) -> staff.StaffRow:
+        keeper = fixture_member("producer", name="fixture producer")
+        with (self.root / "console.conf").open("a", encoding="utf-8") as config:
+            _ = config.write(f"page.list.owner={keeper.id}\n")
+        return keeper
+
+    def test_the_merge_feed_reads_the_list_item_title(self) -> None:
+        with isolated_staff_file(self.root / "staff.json", {}):
+            keeper = self._fixture_list_keeper()
+            _ = the_list.add(keeper.id, "The List short title", owner=keeper.id, source="test", number=2467, changes={})
+            group, active = self.running_bisect_fixture(keeper=keeper.id)
+            reading, _ = self.running_bisect_reading(group, active)
+
+            page = self.merge_group_feed(group, reading, group_id=group.group_id)
+
+        members = cast(list[dict[str, object]], self.merge_group_json(page["walk"])["members"])
+        self.assertEqual([member["title"] for member in members], ["The List short title", "Change beta", "Change gamma"])
+
+    def test_the_merge_feed_reads_each_needed_list_file_once(self) -> None:
+        with isolated_staff_file(self.root / "staff.json", {}):
+            keeper = self._fixture_list_keeper()
+            _ = the_list.add(keeper.id, "A change", owner=keeper.id, source="test", number=2467, changes={})
+            _ = the_list.add(keeper.id, "Another item", owner=keeper.id, source="test", number=2470, changes={})
+            _ = land_queue.add("delta 1", invocation=f"delta 1 {'d' * 40} --started __STARTED__",
+                               destination="sdlc", branch="main", policy="all", item=f"{keeper.id}/L2467")
+            land_queue.hold_rows(["delta 1"], [land_queue.ListDestination(keeper.id, 2467)])
+            group, active = self.running_bisect_fixture()
+            reading, _ = self.running_bisect_reading(group, active)
+            folder = the_list.folder(keeper.id)
+            with (mock.patch.object(Path, "glob", autospec=True, side_effect=Path.glob) as glob,
+                  mock.patch.object(Path, "iterdir", autospec=True, side_effect=Path.iterdir) as iterdir,
+                  mock.patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened):
+                page = self.merge_group_feed(group, reading, group_id=group.group_id)
+
+        self.assertFalse([call.args for call in glob.call_args_list + iterdir.call_args_list if call.args[0] == folder])
+        opened_paths = [cast(Path, call.args[0]) for call in opened.call_args_list]
+        self.assertEqual([path.name for path in opened_paths if path.parent == folder], ["L2467.md"])
+        member = cast(list[dict[str, object]], self.merge_group_json(page["walk"])["members"])[0]
+        self.assertEqual(member["item_key"], f"{keeper.id}/L2467")
+        self.assertFalse(any(row["name"] == "delta 1" for row in page["waiters"]))
+
+    def test_the_feed_fixture_uses_private_record_roots(self) -> None:
+        for path in (record_store.state_root(), land_runs.state_dir()):
+            self.assertTrue(path.is_relative_to(self.root), path)
+        self.assertEqual(record_store.state_root(), self.root / "list-state")
+
+    def test_the_feed_shows_rows_that_wait_for_approval(self) -> None:
+        with isolated_staff_file(self.root / "staff.json", {}):
+            producer = self._fixture_list_keeper()
+            item = the_list.add(producer.id, "A queued change", owner=producer.id, source="test",
+                                changes={"producer": producer.id})
+            for unit, letter, reference in (("alpha", "a", f"{producer.id}/{item.id}"),
+                                            ("beta", "b", ""), ("gamma", "c", "")):
+                commit = letter * 40
+                land_queue.add(f"{unit} 1", invocation=f"{unit} 1 {commit} --started __STARTED__",
+                               destination="sdlc", branch="main", policy="all", item=reference)
+            land_queue.hold_rows(["gamma 1"], [land_queue.ListDestination(producer.id, item.number)])
+            page = self.feed_json(reservation_reading())
+
+        self.assertEqual({row["name"]: row["reason"] for row in page["waiters"]
+                          if row["name"] in ("alpha 1", "beta 1", "gamma 1")},
+                         {"alpha 1": "waits for approve by fixture producer", "beta 1": "waits for approve"})
+
+    def merge_group_feed(self, group: merge_group_record.GroupRecord, reading: admission_records.QueueRead,
+                         *, group_id: str = "", nested_land_pid: int | None = None) -> _MergeFeedRows:
+        proc, land_pid = self.root / "proc", 73
+        write_process(proc, land_pid, name="merge_checkpoint")
+        child_parent = land_pid
+        folder = land_runs.lands_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        if nested_land_pid is not None:
+            write_process(proc, nested_land_pid, parent=land_pid, name="merge_checkpoint")
+            nested: land_runs.LandRecord = {"pid": nested_land_pid, "start": str(nested_land_pid), "commits": ["f" * 40]}
+            _ = (folder / f"{nested_land_pid}.json").write_text(json.dumps(nested), encoding="utf-8")
+            child_parent = nested_land_pid
+        for step in (*reading.view.running, *reading.view.waiting):
+            if isinstance(step.pid, int):
+                write_process(proc, step.pid, parent=child_parent)
+            if isinstance(step.run, LiveBuildRun):
+                write_process(proc, step.run.pid, parent=child_parent, start=step.run.start_time)
+        rows = [member.row for member in group.members]
+        record: land_runs.LandRecord = {"pid": land_pid, "start": str(land_pid),
+                                      "commits": [row.commit for row in rows],
+                                      "owners": [f"{row.unit} {row.phase}" for row in rows]}
+        if group_id:
+            record["group_id"] = group_id
+        _ = (folder / f"{land_pid}.json").write_text(json.dumps(record), encoding="utf-8")
+        read_start = functools.partial(process_start.proc_table_start, proc_root=proc)
+        with mock.patch.object(land_runs, "process_start", side_effect=read_start):
+            return self.feed_json(reading)
+
+    def _assert_merge_group_json(self, rows: list[dict[str, object]], group: merge_group_record.GroupRecord,
+                                 *, active: int, pending: int, merged: int = 0, sent_back: int = 0) -> None:
+        entry = self.merge_group_json(rows)
+        facts = {"id": group.group_id, "subset": group.subset_id, "changes": 3,
+                 "active": active, "merged": merged, "sent_back": sent_back, "pending": pending}
+        self.assertEqual({key: entry.get(key) for key in facts}, facts)
+        members = cast(list[dict[str, object]], entry["members"])
+        expected = [{"item": member.item, "title": member.title, "commit": member.row.commit,
+                     "outcome": member.outcome.value} for member in group.members]
+        self.assertEqual([{key: member.get(key) for key in expected[0]} for member in members], expected)
+
+    def merge_group_json(self, rows: list[dict[str, object]]) -> dict[str, object]:
+        entries = [row["merge_group"] for row in rows if "merge_group" in row]
+        self.assertEqual(len(entries), 1, rows)
+        return cast(dict[str, object], entries[0])
+
+    def test_a_claimed_group_waits_as_one_row_before_its_land_starts(self) -> None:
+        group = self.merge_group_fixture(queued=True)
+
+        page = self.feed_json(reservation_reading())
+
+        self._assert_merge_group_json(page["waiters"], group, active=0, pending=3)
+        view = self.merge_group_json(page["waiters"])
+        self.assertIs(view.get("waiting"), True)
+        self.assertEqual((view.get("round"), view.get("rounds"), view.get("active_items")), (0, [], []))
+        self.assertFalse(any("merge_group" in row for row in page["walk"]))
+
+    def test_a_builds_refresh_does_not_save_a_queue_disposition(self) -> None:
+        commit = "a" * 40
+        land_queue.add("alpha 1", invocation=f"alpha 1 {commit} --started __STARTED__",
+                       destination="sdlc", branch="main", policy="all", item="L2467", approved_by="fixture-producer")
+        with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=None):
+            claim = land_queue.claim_group()
+        assert claim is not None
+        group = merge_group_record.load(claim.group_id)
+        _ = group.set_outcome(group.members[0].row, merge_bisect.Outcome.SENT_BACK, completion_receipt=commit)
+        before = land_queue.line_path().read_bytes()
+
+        with mock.patch.object(land_queue, "write_text_atomic", wraps=atomic_file.write_text_atomic) as write:
+            _ = self.feed_json(reservation_reading())
+        write.assert_not_called()
+        self.assertEqual(land_queue.line_path().read_bytes(), before)
+
+    def test_a_claimed_group_without_a_land_adds_no_admission_row(self) -> None:
+        reading = with_wait_reason(captured_reading(), admission_records.ReadyForAdmission())
+        before = self.feed_json(reading)
+        _ = self.merge_group_fixture()
+        page = self.feed_json(reading)
+
+        for table in ("walk", "waiters"):
+            self.assertEqual([row["key"] for row in page[table]], [row["key"] for row in before[table]])
+
+    def test_a_standalone_land_does_not_inherit_a_matching_group(self) -> None:
+        group = self.merge_group_fixture(changes=1).begin(merge_group_record.Step.GATING)
+        page = self.merge_group_feed(group, reservation_reading())
+
+        self.assertFalse(any("merge_group" in row for row in page["walk"]))
+        self.assertFalse(any("merge_group" in row for row in page["waiters"]))
+
+    def test_a_nested_standalone_land_does_not_inherit_its_parent_group(self) -> None:
+        group = self.merge_group_fixture().begin(merge_group_record.Step.GATING)
+        reading = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
+        grouped = self.merge_group_feed(group, reading, group_id=group.group_id)
+        self.assertEqual(self.merge_group_json(grouped["walk"])["id"], group.group_id)
+        self.assertEqual(self.merge_group_json(grouped["waiters"])["id"], group.group_id)
+
+        nested = self.merge_group_feed(group, reading, group_id=group.group_id, nested_land_pid=74)
+
+        for table in ("walk", "waiters"):
+            self.assertEqual([row["key"] for row in nested[table]], [row["key"] for row in grouped[table]])
+            self.assertFalse(any("merge_group" in row for row in nested[table]), nested[table])
+
+    def test_land_lookup_distinguishes_standalone_from_no_land_record(self) -> None:
+        group = self.merge_group_fixture()
+        _ = self.merge_group_feed(group, reservation_reading())
+        proc = self.root / "proc"
+        read_start = functools.partial(process_start.proc_table_start, proc_root=proc)
+        with mock.patch.object(land_runs, "process_start", side_effect=read_start):
+            lands, _, _ = memory_feed._land_queue_views(staff.StaffSnapshot(()), self.merge_archive)  # pyright: ignore[reportPrivateUsage]
+        processes = {**gate.process_table(proc), 74: gate.ProcessIdentity(0, "74")}
+        lookup = memory_feed._process_land_group  # pyright: ignore[reportPrivateUsage]
+        match = memory_feed._LandMatch  # pyright: ignore[reportPrivateUsage]
+        self.assertIs(lookup(processes, lands, 73, "73"), match.STANDALONE)
+        self.assertIs(lookup(processes, lands, 74, "74"), match.NO_RECORD)
+
+    def running_bisect_fixture(self, *, keeper: str = "", group: merge_group_record.GroupRecord | None = None
+                               ) -> tuple[merge_group_record.GroupRecord, tuple[land_queue.BatchCommit, ...]]:
+        if group is None:
+            group = self.merge_group_fixture(keeper=keeper)
+        group = group.begin(merge_group_record.Step.GATING)
+        base, tip = group.base_commit, "2" * 40
+        command = merge_bisect.CommandId(".", ("gate.py",))
+        red = merge_bisect.GateResult(tip, tip, (command,), {command: merge_bisect.Failed(frozenset({"test_x"}))})
+        evidence = merge_group_record.Evidence(group.subset_id, base, merge_bisect.Purpose.BISECT, red)
+        group = group.update(plan=group.start_plan(red), evidence=(evidence,))
+        group = group.begin(merge_group_record.Step.GATING)
+        plan, progress = group.plan, group.progress
+        assert plan is not None and isinstance(progress, merge_group_record.Gating)
+        self.assertIs(progress.run.purpose, merge_bisect.Purpose.MAIN)
+        green = merge_bisect.GateResult(base, base, (command,), {command: merge_bisect.PASSED})
+        evidence = merge_group_record.Evidence(group.subset_id, base, progress.run.purpose, green)
+        group = group.update(plan=merge_bisect.observe(plan, progress.run, green), evidence=(*group.evidence, evidence))
+        plan = group.plan
+        assert plan is not None
+        subset = merge_bisect.next_action(plan)
+        assert isinstance(subset, merge_bisect.Run)
+        self.assertIs(subset.purpose, merge_bisect.Purpose.BISECT)
+        active = tuple(member.row for member in group.members_for_run_rows(subset.rows))
+        group = group.begin(merge_group_record.Step.GATING)
+        self.assertEqual(group.subset_id, f"{group.group_id}/s3")
+        self.assertGreater(len(active), 0)
+        self.assertLess(len(active), 3)
+        return group, active
+
+    def running_bisect_reading(self, group: merge_group_record.GroupRecord,
+                               active: tuple[land_queue.BatchCommit, ...]) -> tuple[admission_records.QueueRead,
+                                                                                   admission_records.ItemRecord]:
+        inputs = reservation_reading().explanation.decided_from
+        step, = inputs.running
+        member = next(member for member in group.members if member.row == active[0])
+        member_item = admission_records.ItemRecord(member.item.rsplit("/", 1)[-1], "SUBMITTED")
+        inputs = replace(inputs, running=(replace(step, item=member_item),))
+        return gate.queue_read_from(inputs, admission_policy_fixture()), member_item
+
+    def test_the_running_bisect_shows_its_subset_and_active_count(self) -> None:
+        group, active = self.running_bisect_fixture()
+        reading, member_item = self.running_bisect_reading(group, active)
+        page = self.merge_group_feed(group, reading, group_id=group.group_id)
+
+        self._assert_merge_group_json(page["walk"], group, active=len(active), pending=3)
+        child, = [row for row in page["walk"] if "merge_group" in row]
+        self.assertEqual(child["item"], {"kind": "ItemRecord", **member_item.payload()})
+        self.assertFalse(any("merge_group" in row for row in page["waiters"]))
+
+    def test_the_bisect_round_uses_saved_group_tests_and_current_members(self) -> None:
+        group, active = self.running_bisect_fixture()
+        reading, _ = self.running_bisect_reading(group, active)
+
+        page = self.merge_group_feed(group, reading, group_id=group.group_id)
+
+        view = self.merge_group_json(page["walk"])
+        with self.subTest(field="round"):
+            self.assertEqual(view.get("round"), 3)
+            self.assertIs(view.get("waiting"), False)
+        with self.subTest(field="earlier rounds"):
+            self.assertEqual(view.get("rounds"), [
+                {"round": 1, "purpose": "bisect", "result": "failed"},
+                {"round": 2, "purpose": "main", "result": "passed"},
+            ])
+        members = cast(list[dict[str, object]], view["members"])
+        with self.subTest(field="active members"):
+            self.assertEqual(view.get("active_items"), [member.item for member in group.members if member.row in active])
+            self.assertEqual({member["commit"]: member.get("active") for member in members},
+                             {member.row.commit: member.row in active for member in group.members})
+
+    def test_the_finished_merge_group_shows_each_saved_outcome(self) -> None:
+        group = self.merge_group_fixture()
+        first, second, third = (member.row for member in group.members)
+        group = group.set_outcome(first, merge_bisect.Outcome.MERGED)
+        group = group.set_outcome(second, merge_bisect.Outcome.SENT_BACK)
+        group = group.set_outcome(third, merge_bisect.Outcome.MERGED)
+        for row in (first, second, third):
+            request = cast(merge_checkpoint.MergeRequest, cast(object, SimpleNamespace(
+                commit=row.commit, production=SimpleNamespace(name="sdlc"), unit=SimpleNamespace(name=row.unit),
+                phase=row.phase)))
+            merge_checkpoint._group_land_receipt(request, group, landed=row != second,  # pyright: ignore[reportPrivateUsage]
+                                                 step="", state="", detail="")
+        results = land_runs.last_results()
+        self.assertEqual({result.get("group_id") for result in results.values()}, {group.group_id})
+        group_id = results[first.commit].get("group_id", "")
+
+        page = self.merge_group_feed(group, reservation_reading(), group_id=group_id)
+
+        self._assert_merge_group_json(page["walk"], group, active=0, pending=0, merged=2, sent_back=1)
+        self.assertFalse(any("merge_group" in row for row in page["waiters"]))
+        archived = self.merge_group_feed(group.close(), reservation_reading(), group_id=group_id)
+        self.assertFalse(any("merge_group" in row for row in archived["walk"]))
+
+    def test_running_and_waiting_rows_without_a_merge_group_omit_its_key(self) -> None:
+        page = self.feed_json(with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission()))
+
+        self.assertTrue(page["walk"])
+        self.assertTrue(page["waiters"])
+        for row in (*page["walk"], *page["waiters"]):
+            self.assertNotIn("merge_group", row)
+
+    def _check_item_rows(self, *, old_record: bool) -> None:
+        submitted = admission_records.ItemRecord("L2467", "SUBMITTED")
+        delivery = admission_records.ItemRecord("L2468", "DELIVERY_RECORD")
+        phase = admission_records.ItemRecord("L2469", "PHASE")
+        standing = admission_records.ItemRecord("L2470", "STANDING")
+
+        initial = reservation_reading()
+        inputs = initial.explanation.decided_from
+        running, = inputs.running
+        assert isinstance(running.run, LiveBuildRun)
+        reading = gate.queue_read_from(replace(inputs, running=(replace(running, item=submitted),)),
+                                       admission_policy_fixture())
+        reading = with_wait_reason(reading, admission_records.ReadyForAdmission())
+        waiting, = reading.view.waiting
+        local = replace(reading, view=replace(reading.view, waiting=(replace(waiting, item=delivery),)))
+        cloud = cloud_reading(local)
+        cloud_running, cloud_waiting = cloud.cloud
+        cloud = replace(cloud, cloud=(replace(cloud_running, identity=replace(cloud_running.identity, item=phase)),
+                                     replace(cloud_waiting, identity=replace(cloud_waiting.identity, item=standing))))
+        reply = wire.encode_reply(wire.ViewReply(cloud))
+        if old_record:
+            def remove_item(record: dict[str, object]) -> dict[str, object]:
+                if record.get("kind") in ("RunningStep", "WaitingStep", "Identity"):
+                    _ = record.pop("item", None)
+                return record
+
+            reply = json.dumps(cast(object, json.loads(reply, object_hook=remove_item)))
+        directory = self.root / "buildlog/admission"
+        directory.mkdir(parents=True)
+        queue_snapshot.write_view_snapshot(directory, inputs.now, inputs.now + 30, reply.encode())
+        page = memory_feed.reading()
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        running_rows = cast(list[dict[str, object]], payload["walk"])
+        waiting_rows = cast(list[dict[str, object]], payload["waiters"])
+        for pid, expected, rows in ((running.run.pid, submitted, running_rows), (waiting.pid, delivery, waiting_rows),
+                                    (cloud_running.owner.pid, phase, running_rows),
+                                    (cloud_waiting.owner.pid, standing, waiting_rows)):
+            with self.subTest(pid=pid, old_record=old_record):
+                row, = [row for row in rows if row["pid"] == pid]
+                item = admission_records.MISSING_ITEM if old_record else expected
+                self.assertEqual(row["item"], {"kind": "ItemRecord", **item.payload()})
+
     def caller_selection_page(self, *, stored_caller: str | None = None,
                               reservation_caller: str = "") -> memory_feed.MemoryPage:
         """Decode work rows with both usable and unusable names."""
@@ -9326,6 +9719,11 @@ const refresh = createPageRefresh(tick);
 
 
 class PageTextTests(unittest.TestCase):
+    def test_the_builds_template_has_no_local_item_overlay(self) -> None:
+        template = PAGE_SOURCE.read_text(encoding="utf-8")
+        overlay = r"review-bug-dialog|studio-card-host|studio-item-dialog|(?:builds-)?item-(?:overlay|modal|dialog)"
+        self.assertNotRegex(template, rf"(?i)<iframe\b|(?<![\w-])(?:{overlay})\b")
+
     def test_aws_run_row_shows_the_gpu_bundle_transfer_estimate_next_to_cost(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text(encoding="utf-8")
         renderer = html[html.index("const AWS_DAY_MS ="):html.index("function awsRunGroups(")]
@@ -9424,6 +9822,258 @@ def shared_chrome_debugger(case: type[unittest.TestCase]) -> str:
     case.addClassCleanup(chrome.wait, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
     case.addClassCleanup(chrome.terminate)
     return match[1]
+
+
+class BuildsMergeGroupTests(unittest.TestCase):
+    def evaluate(self, browser: Chrome, expression: str) -> object:
+        result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                 "returnByValue": True}, browser.session)
+        self.assertNotIn("exceptionDetails", result)
+        return cast(dict[str, object], result["result"]).get("value")
+
+    def merge_group_browser(self, *, handoff: bool = False, finish: bool = False,
+                            shared_commit: bool = False) -> Chrome:
+        browser = shared_chrome(self)
+        fixture = MemoryFeedTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        group = fixture.merge_group_fixture(keeper="fixture-producer", shared_commit=shared_commit, queued=handoff)
+        feeds: list[_MergeFeedRows] = []
+        idle = captured_reading() if handoff else None
+        if idle is not None:
+            feeds.append(fixture.feed_json(idle))
+        if shared_commit:
+            group = group.begin(merge_group_record.Step.GATING)
+            active = tuple(member.row for member in group.members)
+        else:
+            group, active = fixture.running_bisect_fixture(group=group)
+        reading, _ = fixture.running_bisect_reading(group, active)
+        reading = with_wait_reason(reading, admission_records.ReadyForAdmission())
+        waiting = tuple(replace(row, item=admission_records.ItemRecord("L2470", "SUBMITTED")) for row in reading.view.waiting)
+        reading = replace(reading, view=replace(reading.view, waiting=waiting))
+        decode = None
+        if finish:
+            fixture.seed_merge_archive(group, 30)
+            decode = self.enterContext(mock.patch.object(merge_group_record, "_read",
+                wraps=merge_group_record._read))  # pyright: ignore[reportPrivateUsage]
+        if idle is not None:
+            feeds.append(fixture.merge_group_feed(group, idle, group_id=group.group_id))
+        feeds.append(fixture.merge_group_feed(group, reading, group_id=group.group_id))
+        if decode is not None:
+            for member, outcome in zip(group.members, (merge_bisect.Outcome.MERGED, merge_bisect.Outcome.SENT_BACK,
+                                                        merge_bisect.Outcome.MERGED), strict=True):
+                group = group.set_outcome(member.row, outcome)
+            group = group.update(failure_items=tuple(merge_group_record.FailureItem(key, "L2501")
+                                                     for key in group.missing_final_failure_items))
+            _ = group.close()
+            # The browser can miss the first refresh after the group finishes.
+            _ = fixture.feed_json(captured_reading())
+            feeds.append(fixture.feed_json(captured_reading()))
+            paths = [cast(Path, call.args[0]) for call in decode.call_args_list]
+            archived_reads = [path.stem for path in paths if path.parent.name == "done"]
+            self.assertEqual(archived_reads, [group.group_id])
+        source = memory_feed.page_document(3600)
+        setup = "<script>const fixtureReadings = " + json.dumps(feeds).replace("<", "\\u003c") + ";" + """
+          let fixtureReading = fixtureReadings[0];
+          window.fetch = async url => String(url) === 'memory.json' ? Response.json(fixtureReading) : new Response('', {status:404});
+          const studioCalls = [];
+          let studioReturn;
+          window.studioCard = {
+            prepare() { studioCalls.push(['prepare']); },
+            release() { studioCalls.push(['release']); },
+            open(item, returnTo) { studioCalls.push(['open', item]); studioReturn = returnTo; }
+          };
+        </script>"""
+        path = fixture.root / "builds.html"
+        _ = path.write_text(source.replace("<head>", "<head>" + setup, 1), encoding="utf-8")
+        browser.navigate(path.as_uri())
+        self.assertEqual(self.evaluate(browser, """(async () => {
+          await pageRefresh.refresh(true);
+          return document.querySelector('#walk table') !== null;
+        })()"""), True)
+        return browser
+
+    def press_escape(self, browser: Chrome) -> None:
+        for event in ("rawKeyDown", "keyUp"):
+            _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Escape", "code": "Escape",
+                                "windowsVirtualKeyCode": 27}, browser.session)
+
+    def test_the_merge_change_list_retains_focus_on_refresh_and_closes_on_escape(self) -> None:
+        browser = self.merge_group_browser()
+        self.assertEqual(self.evaluate(browser, """(() => {
+          const icon = document.querySelector('#walk .merge-group-icon');
+          if (!icon) return null;
+          icon.focus();
+          icon.click();
+          const dialog = document.getElementById(icon.getAttribute('aria-controls'));
+          return [dialog.open, dialog.querySelector('h2').textContent,
+            dialog.querySelector('#merge-group-round:not([hidden])')?.textContent,
+            dialog.querySelector('#merge-group-context').textContent.includes('Round 1 tested all 3 changes and failed.'),
+            [...dialog.querySelectorAll('th')].map(cell => cell.textContent.trim()),
+            [...dialog.querySelectorAll('tbody tr')].map(row => [...row.cells].map(cell => cell.textContent.trim()))];
+        })()"""), [True, "Merge group: 3 changes", "Bisect round 3: this test has 2 of 3 changes.", True,
+                    ["Item", "Description", "State"], [["L2467", "Change alpha", "In this test"],
+                    ["L2468", "Change beta", "In this test"],
+                    ["L2469", "Change gamma", "Waits for the next round"]]])
+        self.assertEqual(self.evaluate(browser, """(async () => {
+          const dialog = document.querySelector('#merge-group-dialog');
+          const link = dialog.querySelector('tbody a');
+          link.focus();
+          fixtureReading.read_at += 1;
+          const group = fixtureReading.walk.find(row => row.merge_group).merge_group;
+          group.members[0].title = 'Updated change';
+          group.members[2].outcome = 'merged';
+          group.merged += 1;
+          group.pending -= 1;
+          await pageRefresh.refresh(true);
+          const row = dialog.querySelector('tbody tr');
+          return [dialog.open, row.cells[1].textContent, !link.isConnected,
+            document.activeElement === row.querySelector('a'), dialog.querySelector('tbody tr:last-child td:last-child').textContent];
+        })()"""), [True, "Updated change", True, True, "Merged"])
+        self.press_escape(browser)
+        self.assertEqual(self.evaluate(browser, """[
+          document.querySelector('#merge-group-dialog').open,
+          document.activeElement === document.querySelector('#walk .merge-group-icon'),
+          studioCalls
+        ]"""), [False, True, [["prepare"], ["release"]]])
+
+    def test_refresh_keeps_focus_on_the_member_when_two_changes_share_a_commit(self) -> None:
+        browser = self.merge_group_browser(shared_commit=True)
+        self.assertEqual(self.evaluate(browser, """(async () => {
+          const group = fixtureReading.walk.find(row => row.merge_group).merge_group;
+          document.querySelector('#walk .merge-group-icon').click();
+          const links = () => [...document.querySelectorAll('#merge-group-members a')];
+          const second = links()[1];
+          second.focus();
+          group.members[1].title = 'Updated second change';
+          fixtureReading.read_at += 1;
+          await pageRefresh.refresh(true);
+          return [group.members[0].commit === group.members[1].commit,
+            !second.isConnected, document.activeElement === links()[1]];
+        })()"""), [True, True, True])
+
+    def test_group_completion_preserves_final_outcomes_and_focus(self) -> None:
+        for during_item in (False, True):
+            with self.subTest(during_item=during_item):
+                browser = self.merge_group_browser(finish=True)
+                self.assertEqual(self.evaluate(browser, f"""(async () => {{
+                  const duringItem = {json.dumps(during_item)};
+                  document.querySelector('#walk .merge-group-icon').click();
+                  const dialog = document.querySelector('#merge-group-dialog');
+                  const link = () => dialog.querySelector('tbody tr:nth-child(2) a');
+                  link().focus();
+                  if (duringItem) link().click();
+                  const reading = fixtureReadings[1];
+                  reading.read_at = fixtureReading.read_at + 1;
+                  fixtureReading = reading;
+                  await pageRefresh.refresh(true);
+                  if (duringItem) {{
+                    studioReturn.focus();
+                    return [dialog.open, document.activeElement === document.querySelector('#walk-title')];
+                  }}
+                  return [dialog.open, document.activeElement === link(),
+                    [...dialog.querySelectorAll('tbody tr')].map(row => row.cells[2].textContent)];
+                }})()"""), [False, True] if during_item else [True, True, ["Merged", "Sent back", "Merged"]])
+                if not during_item:
+                    self.press_escape(browser)
+                self.assertEqual(self.evaluate(browser, """[
+                  document.querySelector('#merge-group-dialog').open,
+                  document.activeElement === document.querySelector('#walk-title')
+                ]"""), [False, True])
+        with self.subTest(outcomes_available=False):
+            browser = self.merge_group_browser()
+            self.assertEqual(self.evaluate(browser, """(async () => {
+              const icon = document.querySelector('#walk .merge-group-icon');
+              const key = icon.closest('tr').dataset.tip;
+              icon.click();
+              const dialog = document.querySelector('#merge-group-dialog');
+              dialog.querySelector('tbody a').click();
+              fixtureReading.walk[0].queued = true;
+              for (const row of [...fixtureReading.walk, ...fixtureReading.waiters]) delete row.merge_group;
+              fixtureReading.read_at += 1;
+              await pageRefresh.refresh(true);
+              studioReturn.focus();
+              const row = document.querySelector(`#walk tr[data-tip="${CSS.escape(key)}"]`);
+              const returnedToRow = row !== null && document.activeElement === row;
+              fixtureReading.walk = [];
+              fixtureReading.read_at += 1;
+              await pageRefresh.refresh(true);
+              return [dialog.open, returnedToRow, document.activeElement === document.querySelector('#walk-title')];
+            })()"""), [False, True, True])
+
+    def test_clicking_a_merge_member_passes_its_list_key_to_the_shared_item_host(self) -> None:
+        browser = self.merge_group_browser()
+        self.assertEqual(self.evaluate(browser, """(async () => {
+          const icon = document.querySelector('#walk .merge-group-icon');
+          if (!icon) return null;
+          const queueRow = icon.closest('tr');
+          icon.click();
+          const dialog = document.querySelector('#merge-group-dialog');
+          dialog.querySelector('tbody tr:nth-child(2) td:nth-child(2)').click();
+          if (!studioReturn) return [dialog.open, studioCalls];
+          document.activeElement.blur();
+          fixtureReading.read_at += 1;
+          await pageRefresh.refresh(true);
+          studioReturn.focus();
+          return [dialog.open, studioCalls, !queueRow.isConnected,
+            document.activeElement === document.querySelector('#walk .merge-group-icon')];
+        })()"""), [False, [["prepare"], ["open", "fixture-producer/L2468"], ["release"]], True, True])
+
+    def test_the_merge_change_fallback_opens_the_list_item_in_studio(self) -> None:
+        browser = self.merge_group_browser()
+        target = item_links.ItemLinkTarget("fixture-producer", 2467, "Change alpha", closed=False)
+        markup = item_links.link_html("L2467", lambda _number: target, item_links.ItemLinkLocation.STUDIO_PAGE)
+        expected = unescape(markup.split(' href="', 1)[1].split('"', 1)[0])
+        self.assertEqual(self.evaluate(browser, """(() => {
+          window.studioCard = undefined;
+          document.querySelector('#walk .merge-group-icon').click();
+          const dialog = document.querySelector('#merge-group-dialog');
+          let navigation;
+          document.addEventListener('click', event => {
+            if (event.target.matches('a[target="_top"]')) {
+              navigation = event.target.getAttribute('href');
+              event.preventDefault();
+            }
+          });
+          const row = dialog.querySelector('tbody tr');
+          const href = row.querySelector('a').getAttribute('href');
+          row.cells[1].click();
+          return [href, navigation, dialog.open];
+        })()"""), [expected, expected, False])
+
+    def test_the_open_change_list_follows_the_group_from_claim_to_running_step(self) -> None:
+        browser = self.merge_group_browser(handoff=True)
+        self.assertEqual(self.evaluate(browser, """(async () => {
+          const button = () => document.querySelector('#walk .merge-group-icon');
+          const rowKey = () => button()?.closest('tr').dataset.tip.split(':')[0];
+          const dialog = document.querySelector('#merge-group-dialog');
+          const initial = rowKey();
+          button()?.click();
+          const results = [initial];
+          for (const reading of fixtureReadings.slice(1)) {
+            reading.read_at = fixtureReading.read_at + 1;
+            fixtureReading = reading;
+            await pageRefresh.refresh(true);
+            results.push([rowKey(), dialog.open,
+              dialog.querySelector('#merge-group-context').textContent.includes('starts')]);
+          }
+          return results;
+        })()"""), ["wait", ["wait", True, True], ["row", True, False]])
+        self.press_escape(browser)
+        self.assertEqual(self.evaluate(browser, """[
+          document.querySelector('#merge-group-dialog').open,
+          document.activeElement === document.querySelector('#walk tr[data-tip^="row:"] .merge-group-icon')
+        ]"""), [False, True])
+
+    def test_build_rows_show_the_merge_icon_without_item_numbers_or_an_item_column(self) -> None:
+        browser = self.merge_group_browser()
+        self.assertEqual(self.evaluate(browser, r"""(() => {
+          const queue = document.querySelector('#walk');
+          return [queue.querySelector('.merge-group-icon')?.textContent.trim(),
+            [...queue.querySelectorAll('th')].some(cell => cell.textContent.trim() === 'Item'),
+            /\bL(?:2467|2468|2469|2470)\b/.test(queue.innerText),
+            !!queue.querySelector('tr[data-tip^="wait:"]')];
+        })()"""), ["3", False, False, True])
 
 
 class BuildsPageProofTests(unittest.TestCase):
@@ -9895,10 +10545,11 @@ def write_browser_fixture(folder: Path) -> None:
               mock.patch.object(copies, "held_remote_mirrors", return_value=()),
               mock.patch.object(unit_labels, "unit_labels_for", return_value={"claim-owner": unit_labels.UnitLabels("worker", "hana", "trunk")})):
             pages["mac_three"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
-        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(base)),
-              mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(
-                  base.explanation.now - 540, mac_builds, "awk: private raw error"))):
-            pages["mac_failed"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
+        for name, read_at in (("mac_failed", base.explanation.now - 540), ("mac_not_read", 0)):
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(base)),
+                  mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(
+                      read_at, mac_builds, "awk: private raw error"))):
+                pages[name] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
         call_id = "v20261115T234230-2719419-21122"
         index_file = index.index_path()
         index_file.parent.mkdir(exist_ok=True)

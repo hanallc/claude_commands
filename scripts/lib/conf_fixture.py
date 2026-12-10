@@ -374,6 +374,8 @@ TEST_CONFIG_DEFAULTS = {
         "gpu_size_trial_result_poll_s=10\n"
         "result_poll_s=2\n"
         "result_margin_s=60\n"
+        "# range: 0..100\n"
+        "estimate_headroom_percent=25\n"
         "credential_file=~/.config/aws-build/credentials\n"
         "clone_url=https://github.com/natepiano/claude_commands.git\n"
         "regions=us-east-2 us-west-2 eu-north-1 eu-south-2 us-east-1 us-west-1 eu-south-1 eu-west-1 eu-west-2 eu-west-3 eu-central-1\n"

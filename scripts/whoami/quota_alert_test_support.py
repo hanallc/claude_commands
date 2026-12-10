@@ -27,7 +27,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.message import session_send
 from scripts.lib.test_models_registry import ExactRows, registry_text, write_registry
 from scripts.whoami.credit_accounts_test_support import hold_credit_accounts, set_credits
-from scripts.whoami.account_test_support import create_claude_account
+from scripts.whoami.account_test_support import create_claude_account, store_usage
 
 
 from scripts.whoami import quota_alert
@@ -536,6 +536,26 @@ always=quota-notices
             create_claude_account(label, login)
         self.set_claude_activity("claude3")
 
+    def configure_reminder_models(self, *, producer: str = "opus") -> None:
+        _ = write_registry(conf.path("models"), {
+            "claude.agents": {"fable": "high"},
+            "claude.families": {"opus": "opus", "fable": "fable"},
+            "production.claude": {"director": "opus:high", "showrunner": "opus:high"},
+            "roles": {"producer.model": f"claude:{producer}:high"},
+        }, update=True)
+
+    def save_reminder_target(self, label: str, left: float, at: datetime, *, fable: float | None = None,
+                             reset: datetime | None = None, login_ends_at: datetime | None = None) -> None:
+        login = f"{label}@example.invalid"
+        directory = accounts.account_dir(label)
+        if not directory.is_dir():
+            create_claude_account(label, login)
+        window = usage_store.StoredWindow(left=left, at=at.isoformat(), resets=(reset or at + timedelta(days=1)).isoformat())
+        usage = usage_store.StoredUsage(weekly=window, login_ends_at=(login_ends_at or at + timedelta(days=2)).isoformat())
+        if fable is not None:
+            usage["weekly_fable"] = {**window, "left": fable}
+        store_usage("Claude", login, usage)
+
     def assignments(self) -> dict[str, str]:
         return quota_alert.registry_assignments()
 
@@ -796,7 +816,7 @@ class CodexRerunFixture(CodexZeroEpisodeFixture):
             checked_homes.append(replace(checked, report=replace(checked.report, quotas=quotas)))
         return replace(readings, checked_homes=tuple(checked_homes))
 
-    def read_assignments(self) -> dict[str, str]:
+    def read_assignments(self, _text: str | None = None) -> dict[str, str]:
         return cast(dict[str, str], json.loads((self.root / "rerun-assignments.json").read_text()))
 
     def edit_assignments(self, editor: str, *arguments: str) -> str | None:
