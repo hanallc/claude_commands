@@ -789,9 +789,9 @@ class ImagesTests(ImagesFixture):
    check(!card.getClientRects().length && !group(), 'The card and its group leave when the toast appears.');
    check(!document.querySelector('[data-empty]').hidden, 'The empty message shows when the last card is held.');
    const button = toast.querySelector('button'), box = toast.getBoundingClientRect();
-   check(text.textContent === 'Sent to ' + delivered + '.' && button.textContent === 'Undo',
-         'The toast names the receivers and offers Undo.');
-   check(text.textContent === 'Sent to ' + receiver + '.', 'The image button and toast name the same receiver.');
+   const notice = action === 'question' ? 'Sent to ' + delivered + '.' : 'Sending.';
+   check(text.textContent === notice && button.textContent === 'Undo',
+         'The toast offers Undo before feedback has a result.');
    if (action === 'approved')
     approval = {body:posts.at(-1).toString(),receiver,toast:text.textContent};
    check(box.left >= 0 && box.right <= view.innerWidth && button.getBoundingClientRect().right < box.right,
@@ -848,7 +848,7 @@ class ImagesTests(ImagesFixture):
         receivers = [names[recipient] for recipient, _, message in self.sent if "Too dark." in message]
         self.assertIn(producer.name, receivers)
         self.assertEqual(approval["receiver"], " and ".join(receivers))
-        self.assertEqual(approval["toast"], f"Sent to {approval['receiver']}.")
+        self.assertEqual(approval["toast"], "Sending.")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_an_open_page_reloads_after_rollback_to_a_script_without_snapshot_order(self) -> None:
@@ -1654,7 +1654,9 @@ class ImagesTests(ImagesFixture):
         })
         with patch.object(change_page, "send_message", side_effect=send):
             moved = the_list.update(keeper.id, item.id, {"producer": keeper.id}, source="morty")
-            self.submit(body)
+            result = images.submit(self.root, body, self.status)
+            assert isinstance(result, images.ImageAnswerSent)
+            self.assertEqual(result.accepted, (self.owner_id(),))
             self.assertEqual([recipient for recipient, _ in calls], [self.owner_id()])
             self.assertEqual(the_list.load(keeper.id, item.id), moved)
             calls.clear()
@@ -4655,7 +4657,8 @@ function refreshImages() {
         self.assertEqual((status, cast(dict[str, str], json.loads(answer))),
                          (503, {"reason": "shot-owner did not get the message (session gone). Try again."}))
         status, _, answer = self.http("POST", images.PAGE_PATH, body)
-        self.assertEqual((status, cast(dict[str, str], json.loads(answer))), (200, {"state": "done"}))
+        self.assertEqual((status, json.loads(answer)),
+                         (200, {"state": "done", "accepted": ["shot-owner"]}))
         self.assertEqual(len(self.sent), 1)
         self.assertNotIn(record["id"], self.http("GET", images.PAGE_PATH)[2].decode())
 
@@ -4673,7 +4676,9 @@ function refreshImages() {
                     status, _, payload = self.http("POST", images.PAGE_PATH, body)
                     wire.assert_called_once()
                 self.assertEqual(status, 200, payload)
-                self.assertEqual(json.loads(payload), {"state": "done", "waits": [{"recipient": "shot-owner", "wait": wait}]})
+                self.assertEqual(json.loads(payload),
+                                 {"state": "done", "accepted": ["shot-owner"],
+                                  "waits": [{"recipient": "shot-owner", "wait": wait}]})
                 page = self.http("GET", images.PAGE_PATH)[2]
                 self.assertNotIn(f'data-image="{identity}"'.encode(), page)
                 self.assertNotIn(b'value="retry"', page)
@@ -4703,7 +4708,7 @@ function refreshImages() {
                 self.assertIn(f'data-image="{identity}"'.encode(), self.http("GET", images.PAGE_PATH)[2])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_keeps_pending_words_and_shows_the_wait_after_retry(self) -> None:
+    def test_browser_refresh_checks_saved_pending_words_and_restores_the_wait(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         identity = self.register()["id"]
         browser = Chrome(self.temporary)
@@ -4711,9 +4716,6 @@ function refreshImages() {
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
         browser.navigate(url)
         words = "Use a darker border."
-        token = images.request_token(images.console_token(self.root), identity)
-        body = urlencode({"image": identity, "token": token, "action": "feedback", "feedback": words,
-                          "feedback_round": images.feedback_round(set())})
 
         def run(expression: str) -> object:
             result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
@@ -4751,15 +4753,34 @@ function refreshImages() {
         self.assertEqual(pending, {"words": words, "readonly": False, "notice": images.ANSWER_PENDING, "retry": []})
 
         images.delete(self.root, identity)
-        with patch.object(change_page, "send_message", side_effect=RuntimeError("The owner is offline.")):
-            self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 503)
         browser.navigate(url)
+        self.assertEqual(run("""(() => {
+ const status = document.querySelector('[data-image-send-check]');
+ return [status.textContent, status.previousElementSibling.textContent,
+         Boolean(document.querySelector('button[value=retry]'))];
+})()"""), [images.ANSWER_PENDING, "Image " + identity + ": " + images.ANSWERS["feedback"] + "\n" + words, False])
+        _ = run("""(() => {
+ const realFetch = window.fetch.bind(window);
+ window.fetch = async (url, options) => {
+   const response = await realFetch(url, options);
+   if (options?.body?.get?.('action') === 'check') throw new Error('The reply was interrupted.');
+   return response;
+ };
+})()""")
         reply = send_result.send_outcome(0, "KEPT: The batch has the words.\nSEND_HANDOFF: batch")
         with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
-              patch.object(unrouted_alert, "message_outcome", return_value=(reply, ""))):
-            held = run(send_and_read.replace("BUTTON", json.dumps('button[value=retry]')))
+              patch.object(unrouted_alert, "message_outcome", return_value=(reply, "")) as wire):
+            held = run(send_and_read.replace(
+                " const button=list.querySelector(BUTTON);", "").replace(
+                " button.click();",
+                """ window.dispatchEvent(new MessageEvent('message', {source:window, origin:location.origin,
+                 data:'console-shown'}));"""))
+            wire.assert_called_once()
         self.assertEqual(held, {"words": None, "readonly": None,
                                 "notice": "shot-owner · Waits for the next batch.", "retry": []})
+        browser.navigate(url)
+        self.assertEqual(run("document.getElementById('image-action-failure').textContent"),
+                         "shot-owner · Waits for the next batch.")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
     def test_browser_keeps_the_draft_until_the_response_confirms_completion(self) -> None:
@@ -4817,9 +4838,9 @@ function refreshImages() {
         body = self.feedback_body(record, "Keep the darker border.")
         held = send_result.send_outcome(0, "KEPT: Send has the words.\nSEND_HANDOFF: resume"), ""
         failed = send_result.send_outcome(3, "FAILED: The producer is offline."), ""
-        sent = send_result.send_outcome(0, "SENT: The producer has the words."), ""
+        queued = send_result.send_outcome(1, "QUEUED: The producer is offline."), ""
         with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
-              patch.object(unrouted_alert, "message_outcome", side_effect=(held, failed, sent)) as wire):
+              patch.object(unrouted_alert, "message_outcome", side_effect=(held, failed, queued)) as wire):
             status, _, payload = self.http("POST", images.PAGE_PATH, body)
             self.assertEqual(status, 503, payload)
             (key, attempt), = image_store.read_answers(directory, identity)["attempts"].items()
@@ -4831,7 +4852,9 @@ function refreshImages() {
                 status, _, payload = self.http("POST", images.PAGE_PATH, retry)
                 self.assertEqual(status, 200, payload)
                 self.assertEqual(json.loads(payload),
-                                 {"state": "done", "waits": [{"recipient": "shot-owner", "wait": "resume"}]})
+                                 {"state": "done", "accepted": ["shot-owner", producer.name],
+                                  "waits": [{"recipient": "shot-owner", "wait": "resume"},
+                                            {"recipient": producer.name, "wait": "queued"}]})
             self.assertEqual(wire.call_count, 3)
             self.assertEqual(wire.call_args.args[0], f"session:{producer.current_session}")
 
@@ -4937,6 +4960,16 @@ function refreshImages() {
                     item_path.unlink()
                 words = "Keep the darker border."
                 body = self.feedback_body(record, words) + "&" + urlencode({"owner_reference": html.unescape(reference[1])})
+                if damage == "picture":
+                    with patch.object(change_page, "send_message", side_effect=RuntimeError("Owner offline.")):
+                        status, _, payload = self.http("POST", images.PAGE_PATH, body)
+                    self.assertEqual(status, 503, payload)
+                    page = self.http("GET", images.PAGE_PATH)[2]
+                    self.assertIn(f"Unreadable picture {identity}".encode(), page)
+                    self.assertNotIn(f"Removed picture {identity}".encode(), page)
+                    (key,) = image_store.read_answers(directory, identity)["attempts"]
+                    body = urlencode({"image": identity, "action": "retry", "retry_key": key,
+                                      "token": images.request_token(images.console_token(self.root), identity)})
                 for _ in range(2):
                     status, _, payload = self.http("POST", images.PAGE_PATH, body)
                     self.assertEqual(status, 200, payload)
@@ -4948,6 +4981,8 @@ function refreshImages() {
                 saved = image_store.read_answers(directory, identity)
                 self.assertEqual((saved.get("list_item"), saved.get("list_keeper")), (item.id, keeper.id))
                 if damage == "picture":
+                    self.assertIn(f"Picture {identity} is unreadable.", message)
+                    self.assertNotIn("was removed", message)
                     self.assertEqual(the_list.load(keeper.id, item.id), item)
                 else:
                     self.assertFalse(the_list.change_backfill_item_path(keeper.id, item.id).exists())

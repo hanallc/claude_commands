@@ -3849,7 +3849,10 @@ A retry uses the saved delivery key. It sends only to recipients whose messages 
 An accepted pause hold completes the handoff for that recipient.
 A retry uses Send's saved acceptance result for the same delivery key.
 If Send cannot confirm acceptance, Mockups keeps the draft and returns HTTP 202.
-Mockups shows any wait that Send reports.
+The card shows the saved words and the pending status after a reload.
+A page refresh checks the existing send with its saved delivery key.
+Pending sends have no **Check send** button.
+Mockups shows the wait from the saved answer after a reload or an interrupted reply.
 The message system releases the original words with the resume continuation.
 The live picture gets `feedback_at` after the transport accepts the answer for every recipient.
 The page then hides the card unless a new question answer needs review.
@@ -3875,10 +3878,12 @@ An open List overlay refreshes the Links box when its rows change.
 The Links box omits removed pictures. Picture links in item text still open the kept files.
 Recovery closes unsent questions for removed pictures.
 An open card can still send an answer after deletion.
-The page shows only the fading Undo message, which names the recipients.
+The Undo message shows that the send is in progress.
+The send result names the recipients that accepted the answer.
+If the picture record is unreadable, Mockups shows it as unreadable.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
 On reload, one card groups the saved attempts for a removed picture under one title and set of look-for points.
-Each attempt shows its saved words, **Not sent yet**, and a **Retry** button.
+Each failed attempt shows its saved words, **Not sent yet**, and a **Retry** button.
 The same card shows a different draft when the draft can still be sent.
 The card folds earlier questions when the picture record remains.
 An image link opens the picture on that card with its saved attempts and draft.

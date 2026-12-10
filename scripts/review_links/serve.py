@@ -5189,10 +5189,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 result["draft_confirmed"] = True
             if delivery.keep_picture:
                 result["keep_picture"] = True
-            if delivery.waits:
+            if delivery.accepted or delivery.waits:
                 members = staff.snapshot()
-                result["waits"] = [{"recipient": members.page_name(identity), "wait": wait}
-                                   for identity, wait in delivery.waits]
+                if delivery.accepted:
+                    result["accepted"] = [members.page_name(identity) for identity in delivery.accepted]
+                if delivery.waits:
+                    result["waits"] = [{"recipient": members.page_name(identity), "wait": wait}
+                                       for identity, wait in delivery.waits]
             self.json_response(202 if delivery.pending else 200, result)
             return
         if self.headers.get(send_hold.REPLAY_HEADER) == "1" and isinstance(delivery, change_page.MessageDelivery):
