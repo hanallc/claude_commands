@@ -1,7 +1,7 @@
 """Cost evidence must survive retries and refuse unsafe spending."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, MutableMapping, Sequence
+from collections.abc import Callable, Generator, Iterator, MutableMapping, Sequence
 from contextlib import closing, contextmanager, redirect_stderr
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -2062,13 +2062,14 @@ class LedgerTests(CostFixture):
                     fcntl.flock(launch, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(holder, fcntl.LOCK_UN)
 
-            clock = SimpleNamespace(monotonic=lambda: 1, sleep=mock.Mock(side_effect=release_during_wait))
+            wait = mock.Mock(side_effect=release_during_wait)
+            clock = SimpleNamespace(monotonic=lambda: 1, sleep=wait)
             with mock.patch('scripts.aws_target.ledger.time', clock):
                 with self.assertRaises(ledger.LedgerLockBusy):
                     publish_close(lock_wait=ledger.LedgerLockDeadline(1, 1))
                 self.assertEqual(book.path.read_bytes(), before)
                 publish_close(lock_wait=ledger.LedgerLockDeadline(2, 1))
-            clock.sleep.assert_called_once_with(1)
+            wait.assert_called_once_with(1)
         closed = book.read_gate_booking(running.attempt)
         assert closed is not None
         self.assertEqual(closed.state, outcome)
@@ -3641,7 +3642,7 @@ class SpotPriceEvidenceTests(CostFixture):
         prepare = atomic_file.prepared_replacement
 
         @contextmanager
-        def prepare_after_write(target: Path, content: str | bytes, *, mode: int) -> Iterator[Path]:
+        def prepare_after_write(target: Path, content: str | bytes, *, mode: int) -> Generator[Path]:
             with prepare(target, content, mode=mode) as temporary:
                 write_text_atomic(path, concurrent)
                 yield temporary
